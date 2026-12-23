@@ -468,7 +468,39 @@ TEST_CASE("run: what the judge asked for and nobody owes is named under the repo
         "gaps": ["item 1: open it on a phone"], "verdict": "not_met", "progress": true})"));
     const auto result = drive_rig(rig, "go");
     CHECK(result.status == RunResult::Status::met);
-    CHECK(result.report == std::format("{}\n\nNot checked: item 1: open it on a phone", kReport));
+    CHECK(result.report == std::format("{}\n\nNot checked: it opens on a phone", kReport));
+}
+
+TEST_CASE("run: what any round let go is named, by words the user can read", "[agent][run]") {
+    Rig rig;
+    rig.goal.set_done_when({"it opens on a phone", "it adds"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([judged = 0](const auto&) mutable {
+        ++judged;
+        return FakeProvider::Reply(
+            say(judged == 1 ? R"({"items": [{"item": 1, "asked": "", "call": 0}], "progress": true,
+                "gaps": ["item 1: open it, see #31", "item 2: 2 and 2 is 5"], "verdict": "not_met"})"
+                            : verdict(true)));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == std::format("{}\n\nNot checked: it opens on a phone", kReport));
+    CHECK(not_checked({"the report: the calls (#31, #32) and #7 prove less"}) ==
+          "\n\nNot checked: the report: the calls and prove less");
+}
+
+TEST_CASE("run: a judge that waits for nothing sends nobody back with an empty list",
+          "[agent][run]") {
+    Rig rig;
+    rig.goal.set_done_when({"it opens on a phone"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([](const auto&) {
+        return FakeProvider::Reply(say(R"({"items": [{"item": 1, "asked": "", "call": 0}],
+            "gaps": ["item 1: open it"], "verdict": "not_met", "progress": true, "wait": true})"));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(rig.model.requests().size() == 1);
 }
 
 TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
@@ -801,7 +833,11 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
         const auto told = last_text(rig.model.requests()[1]);
         CHECK(told.contains("- \"tests/fee_test.py\": this run changed what it checks (line 4: 1 "
                             "existing assertion changed or removed)"));
-        CHECK(told.contains("First put back"));
+        // Never an order to change it: the user's words may have replaced what it tested, and a
+        // run that put such tests back ended red, with a question instead of a report.
+        CHECK(told.contains("Leave the test as it is now and say in the report what it expected"));
+        CHECK(told.contains("the code is wrong: fix the code"));
+        CHECK_FALSE(told.contains("`ask`"));
         CHECK_FALSE(result.verdicts.at(0).met);
     }
 }

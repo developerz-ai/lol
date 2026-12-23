@@ -365,12 +365,13 @@ jobs:
               sed 's/^ */  - /' tmp/lol/check/last/reruns.txt
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # A key is written once: what a red or cancelled leg has, perhaps nothing, gets one of its own.
       - name: Save vcpkg packages
         if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       # Only from a green leg: it configured, so the clone holds every file configure reads.
       # Every leg on a cold key tries; the first one to finish wins, the rest are told it exists.
       - name: Save vcpkg clone
@@ -447,8 +448,15 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
-      # The compiler's major is fixed, its patch release is Homebrew's of the day: 35 s.
-      - run: brew install --quiet ccache llvm@22 ripgrep
+      # The compiler's major is fixed, its patch release is Homebrew's of the day: 35 s. vcpkg keys
+      # each package by the compiler, so its version (22.1.8_1) is in the packages' cache key.
+      - name: Install tools
+        id: tools
+        run: |
+          tools() { brew install --quiet ccache llvm@22 ripgrep; }
+          tools || { sleep 10 && tools; } || { sleep 30 && tools; }
+          llvm=$(brew list --versions llvm@22)
+          echo "llvm=${llvm##* }" >> "$GITHUB_OUTPUT"
       - name: Restore vcpkg clone
         id: vcpkg-clone
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -465,8 +473,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-macos-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
-          restore-keys: vcpkg-macos-
+          key: vcpkg-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
+          restore-keys: |
+            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
+            vcpkg-macos-
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -494,7 +504,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       - name: Save vcpkg clone
         if: success() && steps.vcpkg-clone.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

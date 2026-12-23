@@ -57,10 +57,22 @@ else
     base="$releases/download/$version"
 fi
 
+# fetch URL FILE [curl's progress]: 22 where there is no such file, 1 for any other failure.
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" "$1"; }
+    # Told by the status: at a 404 a Mac's curl exits 56, as it does for a connection that broke.
+    fetch() {
+        http=$(curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" -w '%{http_code}' "$1") && return 0
+        case $?/$http in
+        */404 | 37/*) return 22 ;; # 37: a file:// that is not there
+        *) return 1 ;;
+        esac
+    }
 elif command -v wget >/dev/null 2>&1; then
-    fetch() { wget -q -O "$2" "$1"; }
+    fetch() {
+        wget -q -O "$2" "$1" && return 0
+        [ $? != 8 ] || return 22 # GNU wget's: the server answered with an error
+        return 1
+    }
 else
     die "needs curl or wget"
 fi
@@ -225,19 +237,27 @@ trap 'exit 130' INT TERM
 say "downloading $asset ($version)"
 bar=-s
 [ ! -t 2 ] || bar=-# # 8 MB on a slow line: show that it moves
-get() { # $1 a file of the release, $2 curl's progress
-    fetch "$base/$1" "$tmp/$1" "${2:--s}" ||
-        die "download failed: $base/$1; check the network, or your proxy (https_proxy), then run this again"
-}
-get "$asset" "$bar"
-get SHA256SUMS
+failed() { die "download failed: $base/$1; check the network, or your proxy (https_proxy), then run this again"; }
+code=0
+fetch "$base/$asset" "$tmp/$asset" "$bar" || code=$?
+[ "$os/$code" != Darwin/22 ] ||
+    die "this release ($version) has no build for macOS: v1.4.0 is the first that has one; nothing was installed"
+[ $code = 0 ] || failed "$asset"
+fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || failed SHA256SUMS
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
-# A release before v1.4 has no ssh signature.
-[ "$verify" != ssh ] || fetch "$base/SHA256SUMS.sshsig" "$tmp/SHA256SUMS.sshsig" || unverifiable
+if [ "$verify" = ssh ]; then
+    code=0
+    fetch "$base/SHA256SUMS.sshsig" "$tmp/SHA256SUMS.sshsig" || code=$?
+    case $code in
+    0) ;;
+    22) unverifiable ;; # a release before v1.4 has none
+    *) failed SHA256SUMS.sshsig ;;
+    esac
+fi
 unsigned="SHA256SUMS is not signed by the lol release key; nothing was installed"
 if [ "$verify" = openssl ]; then
-    get SHA256SUMS.sig
+    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || failed SHA256SUMS.sig
     printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
     openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
         -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||

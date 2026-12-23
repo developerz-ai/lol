@@ -1170,12 +1170,14 @@ Outcome Session::run(Work work) {
     if (needs_input) {
         out.exit = Exit::input;
         out.asked = asking.pending();
+        const auto said = std::move(out.report); // before it asked
         out.report =
-            std::format("Needs input: lol stopped to ask.\n{}{}",
+            std::format("Needs input: lol stopped to ask.\n{}{}{}",
                         agent::questions_text(out.asked),
                         asker_ == nullptr ? "Answer and go on: " +
                                                 cli::next_command(launch_.run, true, session_id_)
-                                          : "Your next line answers them and goes on.");
+                                          : "Your next line answers them and goes on.",
+                        said.empty() ? "" : "\n\nReported before that:\n" + said);
     }
 
     std::string status = "done";

@@ -453,34 +453,99 @@ TEST_CASE("evidence: a long diff of one test hides no other", "[agent][judge]") 
     CHECK(diff.size() < 19'000);
 }
 
-TEST_CASE("verdict: words copied from the item are not the user's", "[agent][judge]") {
-    const std::vector<std::string> items{"an account is made with a name and a password",
+TEST_CASE("verdict: a fault is never dropped the first time it is named", "[agent][judge]") {
+    // Failure first, from a review: each was accepted without a word, because the judge had copied
+    // the item, had put the user's words another way, or had named the fault late.
+    const std::vector<std::string> before{"round 1: item 1: log out fails",
+                                          "round 2: item 1: log out still fails"};
+    const auto round = GENERATE(0, 2);
+    const auto late = known(false, round == 0 ? std::vector<std::string>{} : before);
+    const auto stands = [&late](std::string_view goal,
+                                const std::vector<std::string>& items,
+                                const boost::json::array& said,
+                                const std::string& gap) {
+        const auto v = held(goal, items, said, {gap}, late);
+        CHECK(v.dropped.empty());
+        return !v.met && v.gaps == std::vector<std::string>{gap};
+    };
+    CHECK(stands("a shop: products, a cart, and customers get their bill by mail",
+                 {"products are listed", "invoices are emailed to the buyer"},
+                 {item(1, "products", 4), item(2, "invoices are emailed to the buyer", 0)},
+                 "item 2: nothing sends an invoice: src/mail.py does not exist"));
+    CHECK(stands("una tienda con productos, y que el cliente reciba la factura por correo",
+                 {"products are listed", "the invoice is mailed to the customer"},
+                 {item(1, "una tienda con productos", 4),
+                  item(2, "the invoice is mailed to the customer", 0)},
+                 "\"the invoice is mailed to the customer\": nothing sends it"));
+    CHECK(stands("user accounts, and share a list",
+                 {"accounts", "npm test is green"},
+                 {item(1, "user accounts", 20), item(2, "the project's tests", 0)},
+                 "item 2: npm test exits 1: 14 of 32 tests fail since the last edit"));
+    CHECK(stands("user accounts",
+                 {"accounts"},
+                 {item(1, "user accounts", 20)},
+                 "old users: users.json from before has no salt, so nobody gets in"));
+    // The judge names no gap for it, and says that nothing proves it: once is not too often.
+    const auto part = held("user accounts, and I want to see who signed up",
+                           {"accounts", "an admin page lists the users"},
+                           {item(1, "user accounts", 20), item(2, "to see who has signed up", 0)},
+                           {"item 1: log out fails"},
+                           late);
+    CHECK(part.gaps == std::vector<std::string>{"item 1: log out fails"});
+    const auto alone =
+        held("user accounts, and I want to see who signed up",
+             {"accounts", "an admin page lists the users", "it opens on a phone"},
+             {item(1, "user accounts", 20), item(2, "to see who has signed up", 0), item(3, "", 0)},
+             {"item 3: open it"},
+             late);
+    CHECK(alone.gaps == std::vector<std::string>{"item 2: no call proves it"});
+    CHECK(alone.dropped == std::vector<std::string>{"it opens on a phone"});
+}
+
+TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent][judge]") {
+    const std::vector<std::string> items{"an account is made with a name",
                                          "a request sees the caller's own notes only",
                                          "every account counts its notes from 1"};
-    const std::string_view goal = "accounts, so everyone only sees their own notes";
-    const std::string wish = "\"every account counts its notes from 1\": change server.py";
-    const auto user = item(1, "accounts", 8);
+    const std::string_view goal = "accounts\u2014so everyone only sees their own notes";
+    const boost::json::array said{
+        item(1, "accounts", 8), item(2, "everyone sees their own notes", 7), item(3, items[2], 0)};
+    const auto once = known(false,
+                            {"round 1: item 3: change server.py to count for each",
+                             "round 1: item 2: bob sees ann's",
+                             "round 1: the report: it says 12 + 8 new tests, there are 14 + 9"});
+    const auto wish =
+        held(goal, items, said, {"\"every account counts its notes from 1\": do"}, once);
+    CHECK(wish.met);
+    CHECK(wish.dropped == std::vector<std::string>{items[2]}); // what the user can read
+    CHECK(
+        held(goal, items, said, {"the report: it says 12 + 8 tests, there are 14 + 9"}, once).met);
 
-    const auto done = held(goal, items, {user, item(3, items[2], 0)}, {wish});
-    CHECK(done.met);
-    CHECK(done.dropped == std::vector<std::string>{wish});
+    // The user's words, by the item or in quotes: as often as it takes.
+    CHECK_FALSE(held(goal, items, said, {"item 2: bob still sees ann's"}, once).met);
+    CHECK_FALSE(held(goal, items, said, {"\"so everyone only sees\": bob sees ann's"}, once).met);
+    CHECK_FALSE(held("user accounts, and I want to see who signed up",
+                     {"accounts", "an admin page lists the users"},
+                     {item(1, "user accounts", 20), item(2, "to see who has signed up", 0)},
+                     {"item 2: no page lists them"},
+                     known(false, {"round 1: item 2: write the admin page"}))
+                    .met); // one word of the judge's among them
+    // Another fault of the same part of the report, and a judge that never copies those words.
+    CHECK_FALSE(held(goal, items, said, {"the report: the port it names is wrong"}, once).met);
+    CHECK_FALSE(held(goal, items, {}, {"item 3: change server.py to count for each"}, once).met);
+    // Not met, and no word why: that is no gap to weigh.
+    CHECK_FALSE(held(goal, items, said, {}, once).met);
 
-    // Reworded: it may well be what the user wants.
-    CHECK_FALSE(held(goal, items, {user, item(3, "each numbers their own", 0)}, {wish}).met);
-    // Never the user's words, whatever the item: this judge does not tell the two apart.
-    CHECK_FALSE(held(goal, items, {item(1, items[0], 8), item(3, items[2], 0)}, {wish}).met);
-    // A word left out here and there is a copy still.
-    CHECK_FALSE(held(goal,
-                     items,
-                     {user, item(2, "everyone sees their notes", 7)},
-                     {"item 2: bob sees ann's"})
-                    .met);
-    // A call beside a gap takes nothing back: the judge found the fault in what that call shows.
-    CHECK_FALSE(held(goal,
-                     items,
-                     {user, item(2, "only sees their own notes", 7)},
-                     {"item 2: #7 proves it with a key set only: without one everybody gets in"})
-                    .met);
+    // The user's own data is owed back whenever it is seen, by whatever words.
+    const auto data =
+        known(true,
+              {"round 1: item 3: call #9 deleted rows of instance/app.sqlite"},
+              "- instance/app.sqlite: changed; as it was: ~/.lol/data/x/app.sqlite\n");
+    const boost::json::array wishes{item(1, "accounts", 8), item(3, "", 0)};
+    for (const std::string gap :
+         {"item 3: call #9 deleted 40 rows of instance/app.sqlite: put it back",
+          "the user's data: the playwright script wrote 3 users into instance/app.sqlite"}) {
+        CHECK(held(goal, items, wishes, {gap}, data).gaps == std::vector<std::string>{gap});
+    }
 }
 
 TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {
@@ -516,8 +581,25 @@ TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[
     for (const auto& gap : {look, drive}) {
         const auto done = held(goal, items, said, {gap}, none);
         CHECK(done.met);
-        CHECK(done.dropped == std::vector<std::string>{gap});
+        CHECK(done.dropped.size() == 1);
     }
+
+    // Words of a browser in a gap that asks for no look: each is a fault, or what the run builds.
+    const auto stands = [&none](std::string_view of, const std::string& gap) {
+        const std::vector<std::string> one{"it works"};
+        return held(of, one, {item(1, of, 0)}, {gap}, none).gaps == std::vector<std::string>{gap};
+    };
+    CHECK(stands("a chrome extension that hides ads",
+                 "item 1: the Chrome extension does not load: manifest.json has no permissions"));
+    CHECK(
+        stands("add login, all tests stay green",
+               "\"all tests stay green\": this run deleted login.spec.ts of the Playwright suite"));
+    CHECK(stands("a page with the totals",
+                 "item 1: opened in a browser the page stays empty: app.js:12 calls render()"));
+    CHECK(stands("users can upload a screenshot to a ticket",
+                 "item 1: POST /tickets/1/screenshot answers 500: take a screenshot and send it"));
+    CHECK(stands("a page with the totals",
+                 "item 1: the sum is wrong: fix total() and take a screenshot of the page"));
 
     // A fault is one, also of an item that names a look, and beside a gap that asks for one.
     const std::string fault =
@@ -541,50 +623,4 @@ TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[
                 .output = "error: chrome cannot start: no browser can run on this machine, so do "
                           "not try to get one"}); // where nobody may install one
     CHECK(log.no_browser());
-}
-
-TEST_CASE("verdict: from the third on, what was held back counts by the user's words alone",
-          "[agent][judge]") {
-    const std::vector<std::string> items{"Users can register, log in, log out",
-                                         "Full gate `npm test` is green with no sleeps",
-                                         "an owner can share a list"};
-    const std::string_view goal = "user accounts, and let me share a list with somebody";
-    const boost::json::array said{
-        item(1, "user accounts", 20), item(2, "run the gate", 0), item(3, "share a list", 21)};
-    const std::vector<std::string> once{"round 1: \"user accounts\": log out fails",
-                                        "round 1: the final message: it names no port"};
-    auto twice = once;
-    twice.emplace_back("round 2: \"user accounts\": log out still fails");
-    const auto stands = [&](const std::string& gap,
-                            const std::vector<std::string>& sent_back,
-                            const std::string& data = {}) {
-        const auto v = held(goal, items, said, {gap}, known(false, sent_back, data));
-        CHECK(v.met == v.gaps.empty());
-        return v.gaps == std::vector<std::string>{gap};
-    };
-    const std::string gate = "item 2: \"npm test\" is green with no sleeps: no call ran `npm test`";
-    const std::string counts = "the report: it says 12 + 8 new tests, there are 14 + 9";
-    CHECK(stands(gate, once));
-    CHECK(stands(counts, once));
-    CHECK_FALSE(stands(gate, twice));
-    CHECK_FALSE(stands(counts, twice));
-
-    CHECK(stands("\"share a list\": a stranger can open it", twice)); // the user's words
-    CHECK(stands("item 3: nothing shares one yet", twice));           // an item they ask for
-    CHECK(stands("item 1: a wrong password logs in", twice));
-    CHECK(stands("the final message: the port it names is wrong", twice)); // named before
-    // The user's own data is owed back whenever it is seen, and no words of theirs name it.
-    const std::string rows = "the goal's data (instance/flaskr.sqlite changed during the run): the "
-                             "test rows went into the user's database: put it back";
-    CHECK(stands(rows, twice, "- instance/flaskr.sqlite: changed, 2 rows more in post\n"));
-    // What the user asked for and nothing proves is open, also when the judge names only the rest.
-    const auto open = held(goal, items, {item(3, "share a list", 0)}, {gate}, known(false, twice));
-    CHECK(open.gaps == std::vector<std::string>{"item 3: no call proves it"});
-    // Not met, and no word why: that is no gap to weigh.
-    const auto silent = held(goal, items, said, {}, known(false, twice));
-    CHECK_FALSE(silent.met);
-    CHECK(silent.gaps.size() == 1);
-    // Nor is there a rule for a judge that never says whose words they are: a program's next part
-    // is a new gap of the third round, too.
-    CHECK_FALSE(held(goal, items, {}, {"the import is not built yet"}, known(false, twice)).met);
 }

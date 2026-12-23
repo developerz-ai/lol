@@ -368,9 +368,10 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     }
     std::vector<std::string> gaps;
     for (const auto& file : unasked(**answer, files, goal, sources)) {
-        // Without its diff nobody sees what the test was before.
-        gaps.push_back(
-            put_back(file, rows_of(evidence.loosened, {file}), !part_about(diff, file).empty()));
+        gaps.push_back(name_change(file,
+                                   rows_of(evidence.loosened, {file}),
+                                   !part_about(diff, file).empty(),
+                                   gaps.empty()));
     }
     co_return gaps;
 }
@@ -451,6 +452,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
+    std::vector<std::string> dropped;     // by without_wishes(), over all rounds
     std::set<std::uint64_t> asked_about;  // change_key() of each test the run bent
     std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
@@ -589,6 +591,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             co_return result;
         }
         auto verdict = std::move(**judged);
+        std::ranges::copy_if(verdict.dropped, std::back_inserter(dropped), [&](const auto& gap) {
+            return !std::ranges::contains(dropped, gap);
+        });
+        if (verdict.gaps.empty() && !agent.awaits(Agent::Since::session)) {
+            verdict.met = true; // it would wait, and nothing runs that could still bring anything
+        }
         if (verdict.met) {
             auto gaps = co_await bent_gaps(agent, *judging, pins, evidence, asked_about, observer);
             if (agent.cancelled()) {
@@ -626,7 +634,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                                                    whole.error()));
                 }
             }
-            result.report = with_all_sections(report.text()) + not_checked(verdict.dropped);
+            result.report = with_all_sections(report.text()) + not_checked(dropped);
             result.status = RunResult::Status::met;
             co_return result;
         }
@@ -665,6 +673,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         if (!end.stopped) {
             report.stands(); // the judge sends it back for more: what comes now adds to it
+        }
+        if (verdict.gaps.empty()) {
+            verdict.gaps.emplace_back(kStillAtWork);
         }
         keep_owed(verdict.gaps, pins);
         ++round;

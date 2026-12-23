@@ -10,7 +10,7 @@
 - **Signed ad hoc, not notarized.** Apple silicon runs no unsigned program; an ad-hoc signature is enough for what `curl` fetched, which macOS does not quarantine. Notarization needs a paid Apple account, for a browser download nobody is told to make.
 - **The release signature has a second form, `SHA256SUMS.sshsig`.** A Mac's `openssl` is LibreSSL, which has no command that checks Ed25519 over a file. Its `ssh-keygen` does, over a signature in OpenSSH's own format, so the release key signs that too, for the purpose `lol-release` and no other.
 
-**Nothing outlives lol, without `PR_SET_PDEATHSIG`.** macOS has no such call. A small process lol starts with its first child (the keeper) is told each child's pid by the child itself, before its exec; kqueue tells it when one ends; the EOF of its pipe, which is lol's end however it came, makes it kill those still running. The process guard (`app/guard.cpp`) works as on Linux: it is a pipe and signals.
+**Nothing outlives lol, without `PR_SET_PDEATHSIG`.** macOS has no such call. A small process lol starts with its first child (the keeper) is told each child's pid by the child itself, before its exec; kqueue tells it when one ends; the EOF of its pipe, which is lol's end, a crash and `kill -9` included, makes it kill those still running. The process guard (`app/guard.cpp`) works as on Linux: it is a pipe and signals. Both are forks of lol with its name, so `killall -9 lol` ends them with it, and what a tool was running goes on: on Linux the kernel kills it.
 
 **Why not the alternatives.**
 - *Apple's compiler and the system libc++:* no `std::jthread`; and each macOS version would run other library code than the one tested.

@@ -59,7 +59,7 @@ struct Verdict {
     };
 
     std::vector<Asked> asked{};
-    std::vector<std::string> dropped{}; // the gaps without_wishes() took out, for the report
+    std::vector<std::string> dropped{}; // what without_wishes() took out: the item, or the gap
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.
@@ -202,10 +202,10 @@ struct Evidence {
 };
 
 // Without the gaps that cost the user a round for nothing they asked for (contracts § 4, "Whose
-// words"): a wish of the agent's own; a look with a browser this machine does not have; from the
-// third verdict on, what the judge held back until then and no words of the user name. With no gap
-// left the goal is met, unless there is something to wait for, or an item the user asked for has no
-// proof: then that is the gap.
+// words"): a wish of the agent's own, as the judge says; a look with a browser this machine does
+// not have; and what was sent back once and no words of the user ask for. With no gap left the goal
+// is met, unless there is something to wait for, or an item the user asked for has no proof: then
+// that is the gap. A data file of the user's that changed is always one.
 [[nodiscard]] Verdict without_wishes(Verdict verdict,
                                      std::string_view goal,
                                      const std::vector<std::string>& done_when,

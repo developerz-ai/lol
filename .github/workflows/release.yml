@@ -202,7 +202,13 @@ jobs:
         with:
           bun-version: 1.5.0
           no-cache: true # a tag's cache is restored by no other run
-      - run: brew install --quiet ccache llvm@22
+      - name: Install tools # as in ci.yml's macos job, which says why the compiler's version is wanted
+        id: tools
+        run: |
+          tools() { brew install --quiet ccache llvm@22; }
+          tools || { sleep 10 && tools; } || { sleep 30 && tools; }
+          llvm=$(brew list --versions llvm@22)
+          echo "llvm=${llvm##* }" >> "$GITHUB_OUTPUT"
       - name: Cache keys
         id: keys
         run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
@@ -223,8 +229,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-macos-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
-          restore-keys: vcpkg-macos-
+          key: vcpkg-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
+          restore-keys: |
+            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
+            vcpkg-macos-
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

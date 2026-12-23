@@ -26,6 +26,6 @@ tried_failed:
   - "a wording of the batch tool against needless turns: at most 5 % to gain, below what three runs a side can show"
   - "sixteen agents with a build directory each on 8 cores: one shared build, rebuilt by a loop, was faster for all"
 deviations:
-  - "macOS came from its own branch, last"
+  - "macOS came from its own branch, last: 3,840 tests on a real runner, none red"
 next_step: "v1.5, from findings/dogfood.md: the last report is rewritten after the verdict and nobody reads it (G28); `Root cause:` of something that never happened (G39); a test of code that the request replaces is ordered back (G34); the exit code of a suite with another command behind its pipe (G29); OpenRouter's hosts differ by three times for the same work"
 last_updated: 2026-12-23

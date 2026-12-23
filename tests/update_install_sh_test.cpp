@@ -413,13 +413,6 @@ TEST_CASE("install.sh without OpenSSL 3 checks the signature with ssh-keygen", "
     const auto path = f.box("LibreSSL 3.3.6", "brew"); // a Mac's
     std::filesystem::create_symlink("/usr/bin/ssh-keygen",
                                     std::filesystem::path{path} / "ssh-keygen");
-    SECTION("the release key's: installed") {
-        CHECK(f.run(path) == 0);
-        INFO(f.output());
-        CHECK(f.output().contains("signature ok"));
-        CHECK(std::filesystem::exists(f.bin / "lol"));
-        return;
-    }
     std::string_view why = "not signed by the lol release key";
     SECTION("a changed binary under the old signature") {
         f.forge();
@@ -437,6 +430,38 @@ TEST_CASE("install.sh without OpenSSL 3 checks the signature with ssh-keygen", "
     SECTION("none: a release from before there was one") {
         std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
         why = "brew install openssl";
+    }
+    // What a Mac's curl does: 56 for both, told apart by the status.
+    const auto curl_ends = [&](std::string_view status) {
+        const auto curl = std::filesystem::path{path} / "curl";
+        const auto real = std::filesystem::read_symlink(curl).string();
+        std::filesystem::remove(curl);
+        test::write_file(curl,
+                         std::format("#!/bin/sh\ncase \"$*\" in\n"
+                                     "*SHA256SUMS.sshsig*) printf {}; exit 56 ;;\n"
+                                     "esac\nexec {} \"$@\"\n",
+                                     status,
+                                     real),
+                         0755);
+    };
+    SECTION("none, as a server says it") {
+        curl_ends("404");
+        why = "brew install openssl";
+    }
+    SECTION("it did not arrive: no reason to go without, nor to install OpenSSL") {
+        curl_ends(GENERATE("000", "200", "503"));
+        why = "download failed: ";
+        CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains(why));
+        CHECK_FALSE(f.output().contains("OpenSSL"));
+    }
+    // Last: a section behind one that returns is never seen, nor run.
+    SECTION("the release key's: installed") {
+        CHECK(f.run(path) == 0);
+        INFO(f.output());
+        CHECK(f.output().contains("signature ok"));
+        CHECK(std::filesystem::exists(f.bin / "lol"));
+        return;
     }
     CHECK(f.run(path) == 1);
     INFO(f.output());
@@ -480,6 +505,10 @@ TEST_CASE("install.sh picks the build for the machine, and says when there is no
     CHECK(f.run(box.string(), {"LOL_SKIP_SIGNATURE=1"}) == 1);
     INFO(f.output());
     CHECK(f.output().contains(m.says));
+    if (m.says.ends_with(" (v0.2.0)")) { // before v1.4.0 no release has a Mac's build
+        CHECK(f.output().contains("(v0.2.0) has no build for macOS") == (m.os == "Darwin"));
+        CHECK(f.output().contains("check the network") == (m.os != "Darwin"));
+    }
     CHECK_FALSE(std::filesystem::exists(f.bin / "lol"));
 }
 

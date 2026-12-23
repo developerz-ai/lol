@@ -51,7 +51,6 @@ std::string one_line(std::string_view command) {
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 constexpr std::size_t kSentBackShown = 12; // gaps of earlier rounds, the newest
-constexpr int kRoundsForAnyGap = 2; // then only the user's words, or what was named before, count
 constexpr std::string_view kNoGapNamed =
     "The judge found the goal not met but named no gap: re-check every done-when item against a "
     "command run in this session.";
@@ -529,11 +528,15 @@ struct Opening {
 
 std::vector<std::string> words_in(std::string_view text) {
     std::vector<std::string> out(1);
-    for (const char c : folded(text)) {
-        const auto u = static_cast<unsigned char>(c);
-        if (std::isalnum(u) != 0 || c == '_' || u >= 0x80) {
-            out.back() += c;
-        } else if (!out.back().empty()) {
+    const auto all = folded(text);
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const auto u = static_cast<unsigned char>(all[i]);
+        if (std::isalnum(u) != 0 || all[i] == '_' || (u >= 0x80 && u != 0xE2)) {
+            out.back() += all[i];
+            continue;
+        }
+        i += u == 0xE2 ? 2 : 0; // a dash, a curly quote or another sign of three bytes
+        if (!out.back().empty()) {
             out.emplace_back();
         }
     }
@@ -592,19 +595,22 @@ opening_of(std::string_view gap, std::string_view goal, const std::vector<std::s
             .size = close + 1};
 }
 
-// "in the browser" may tell of a fault; these ask for a look with one.
-bool wants_a_browser(std::string_view folded_text) {
-    constexpr std::array<std::string_view, 9> kLooks{"web look",
-                                                     "screenshot",
-                                                     "puppeteer",
-                                                     "playwright",
-                                                     "chrome",
-                                                     "chromium",
-                                                     "a browser",
-                                                     "real browser",
-                                                     "headless"};
-    return std::ranges::any_of(kLooks,
-                               [&](std::string_view word) { return folded_text.contains(word); });
+// A plain request for a look with a browser. One that is to fix something tells of a fault, and a
+// word of the goal's is of what the run builds.
+bool asks_for_a_look(std::string_view gap, std::string_view goal) {
+    using Ask = std::pair<std::string_view, std::string_view>; // the words, and what they are about
+    constexpr std::array<Ask, 9> kAsks{Ask{"web look", "web look"},
+                                       {"take screenshot", "screenshot"},
+                                       {"takes screenshot", "screenshot"},
+                                       {"read screenshots", "screenshot"},
+                                       {"get browser", "browser"},
+                                       {"install browser", "browser"},
+                                       {"install chrome", "chrome"},
+                                       {"puppeteer script", "puppeteer"},
+                                       {"playwright script", "playwright"}};
+    return !holds_words(gap, "fix") && std::ranges::any_of(kAsks, [&](const Ask& ask) {
+        return holds_words(gap, ask.first) && !goal.contains(ask.second);
+    });
 }
 
 // A file of the user's that this run changed is owed back, whatever words name it, and whenever.
@@ -628,81 +634,90 @@ Verdict without_wishes(Verdict verdict,
     for (const auto& item : done_when) {
         items.push_back(folded(item));
     }
-    // Under `asked` some judges copy the item itself. That is no word of the user's, where the same
-    // judge copied those beside another item; where it never did, it says nothing.
     std::set<std::size_t> of_user;
+    bool copies = false; // the user's words as they stand; put nearly so, they count as well
+    const auto goal_says = words_of(goal);
     for (const auto& [item, words] : verdict.asked) {
-        if (holds_words(goal, words)) {
+        const bool copied = holds_words(goal, words);
+        copies = copies || copied;
+        if (copied || said_in(words_of(words), goal_says) >= 70) {
             of_user.insert(item);
         }
     }
-    for (const auto& [item, words] : verdict.asked) {
-        if (!of_user.empty() && !of_user.contains(item) && item <= items.size() &&
-            holds_words(items[item - 1], words)) {
-            verdict.wishes.push_back(item);
+    // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
+    // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
+    // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
+    // judge itself calls a wish, and a look for which there is no browser.
+    const auto heard = [&](const Opening& opening, std::string_view gap) {
+        if (!copies || !opening.users.empty() || of_user.contains(opening.item)) {
+            return false;
         }
-    }
-    // What was sent back so far (`round 2: <gap>`), each by the item it named, or what owed it.
-    const auto owes = [](std::string_view gap) { return gap.substr(0, gap.find(": ")); };
-    std::set<std::size_t> items_before;
-    std::set<std::string, std::less<>> owed_before;
-    std::string_view last_round;
-    int rounds = 0;
-    for (const std::string_view sent : evidence.sent_back) {
-        const auto colon = sent.find(": ");
-        if (const auto round = sent.substr(0, colon); round != last_round) {
-            last_round = round;
-            ++rounds;
-        }
-        const auto gap = folded(sent.substr(colon == sent.npos ? 0 : colon + 2));
-        items_before.insert(opening_of(gap, goal, items).item);
-        owed_before.emplace(owes(gap));
-    }
-    const auto held_back = [&](const Opening& opening, std::string_view gap) {
-        return rounds >= kRoundsForAnyGap && !of_user.empty() && opening.users.empty() &&
-               !of_user.contains(opening.item) && !names_data(gap, evidence.data) &&
-               !owed_before.contains(owes(gap)) &&
-               (opening.item == 0 || !items_before.contains(opening.item));
+        const auto words = words_of(gap);
+        return std::ranges::any_of(evidence.sent_back, [&](std::string_view sent) {
+            const auto before = folded(sent.substr(std::min(sent.find(": ") + 2, sent.size())));
+            return opening.item != 0 ? opening_of(before, goal, items).item == opening.item
+                                     : said_in(words, words_of(before)) >= 60;
+        });
     };
     std::set<std::size_t> let_go;
-    std::vector<std::string> owed;
-    for (auto& gap : verdict.gaps) {
-        const auto text = folded(gap);
-        const auto opening = opening_of(text, goal, items);
-        if (gap == kNoGapNamed ||
-            (!std::ranges::contains(verdict.wishes, opening.item) && !held_back(opening, text) &&
-             !(evidence.no_browser &&
-               wants_a_browser(std::string_view(text).substr(opening.size))))) {
-            owed.push_back(std::move(gap));
-            continue;
-        }
+    const auto drop = [&](const Opening& opening, const std::string& gap) {
         let_go.insert(opening.item);
         for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
             if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
                 let_go.insert(item);
             }
         }
-        verdict.dropped.push_back(std::move(gap));
-    }
-    verdict.gaps = std::move(owed);
-    if (!verdict.gaps.empty()) {
-        return verdict;
+        const bool named = opening.item != 0 && opening.item <= done_when.size();
+        verdict.dropped.push_back(named ? done_when[opening.item - 1] : gap);
+    };
+    std::vector<std::string> owed;
+    const auto goal_words = folded(goal);
+    for (auto& gap : verdict.gaps) {
+        const auto text = folded(gap);
+        const auto opening = opening_of(text, goal, items);
+        const bool goes =
+            gap != kNoGapNamed && !names_data(text, evidence.data) &&
+            (std::ranges::contains(verdict.wishes, opening.item) || heard(opening, text) ||
+             (evidence.no_browser &&
+              asks_for_a_look(std::string_view(text).substr(opening.size), goal_words)));
+        if (goes) {
+            drop(opening, gap);
+        } else {
+            owed.push_back(std::move(gap));
+        }
     }
     // The judge named nothing that is owed, and beside it says that something the user asked for
     // has no proof: that is what is open.
-    for (const auto item : verdict.unproved) {
-        if (!let_go.contains(item) && !held_back({.item = item}, {})) {
-            verdict.gaps.push_back(std::format("item {}: no call proves it", item));
+    verdict.gaps = std::move(owed);
+    if (verdict.gaps.empty()) {
+        for (const auto item : verdict.unproved) {
+            if (let_go.contains(item)) {
+                continue;
+            }
+            auto gap = std::format("item {}: no call proves it", item);
+            if (const Opening opening{.item = item}; heard(opening, gap)) {
+                drop(opening, gap);
+            } else {
+                verdict.gaps.push_back(std::move(gap));
+            }
         }
+        verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
     }
-    verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
     return verdict;
 }
 
 std::string not_checked(const std::vector<std::string>& dropped) {
     std::string out;
     for (const auto& gap : dropped) {
-        out += std::format("\nNot checked: {}", first_line(gap, 300));
+        out += "\nNot checked:";
+        for (const auto part : std::views::split(first_line(gap, 300), ' ')) {
+            const std::string_view word(part);
+            const auto at = word.find('#'); // `(#31)`: a call of the run, which the user never saw
+            if (at == word.npos || at + 1 >= word.size() ||
+                std::isdigit(static_cast<unsigned char>(word[at + 1])) == 0) {
+                out += std::format(" {}", word);
+            }
+        }
     }
     return out.empty() ? out : "\n" + out;
 }

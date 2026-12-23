@@ -100,6 +100,45 @@ TEST_CASE("unpushed: without a remote there is nowhere to push to", "[app]") {
     CHECK(repo.line().empty());
 }
 
+// As `git clone --depth 1` and `--single-branch` leave it: only `main` has a remote-tracking
+// branch.
+TEST_CASE("unpushed: where a push leaves no trace nothing is said to have stayed", "[app]") {
+    Repo repo;
+    repo.sh("git config remote.origin.fetch '+refs/heads/main:refs/remotes/origin/main'");
+    const auto first = repo.commit();
+    CHECK(repo.line() == std::format("Committed, not pushed: {} (main, origin).", first));
+    repo.sh("git push -q origin main");
+    repo.sh("git switch -q -c feat/x");
+    (void)repo.commit();
+    repo.sh("git push -q -u origin HEAD");
+    CHECK(repo.line().empty());
+    repo.sh("git switch -q --detach");
+    CHECK(repo.line().empty());
+    repo.sh("git switch -q main && git config --unset-all remote.origin.fetch");
+    (void)repo.commit();
+    CHECK(repo.line().empty());
+    repo.sh("git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'");
+    CHECK_FALSE(repo.line().empty());
+    repo.sh("git remote add -t main fork ../origin"); // it may have gone there
+    repo.sh("git switch -q feat/x && git push -q origin :feat/x");
+    CHECK(repo.line().empty());
+}
+
+TEST_CASE("unpushed: a pull request whose head the forge made was pushed as well", "[app]") {
+    Repo repo;
+    repo.sh("git switch -q -c feat/x");
+    (void)repo.commit();
+    repo.sh("git push -q origin feat/x && git push -q origin :feat/x"); // merged, and pruned
+    REQUIRE_FALSE(repo.line().empty());
+    SECTION("`Update branch`: this checkout never had it") {
+        repo.landed("0000000000000000000000000000000000000001");
+    }
+    SECTION("nobody told which it was") {
+        repo.landed("");
+    }
+    CHECK(repo.line().empty());
+}
+
 TEST_CASE("unpushed: a pull request that landed was pushed, though its branch is gone", "[app]") {
     Repo repo;
     repo.sh("git switch -q -c feat/x");
@@ -107,18 +146,29 @@ TEST_CASE("unpushed: a pull request that landed was pushed, though its branch is
     const auto head = repo.out("git rev-parse HEAD");
     repo.sh("git push -q origin feat/x && git push -q origin :feat/x");
     REQUIRE_FALSE(repo.line().empty());
-    repo.landed("0000000000000000000000000000000000000001"); // one that this checkout never had
     repo.landed(head);
     CHECK(repo.line().empty());
+    const auto later = repo.commit();
+    CHECK(repo.line() == std::format("Committed, not pushed: {} (feat/x, origin).", later));
 }
 
 TEST_CASE("unpushed: the user's word that nothing is to be pushed is heard", "[app]") {
     for (const std::string_view said : {"fix the fee, but don't push",
                                         "Fix it. Do NOT push!",
                                         "commit it, no push",
-                                        "commit without pushing anything"}) {
+                                        "commit without pushing anything",
+                                        "don't push to main, commit here",
+                                        "commit it (no push)",
+                                        "commit, but don't push it yet",
+                                        "don't push yet",
+                                        "no push\nand keep the tests as they are"}) {
         CAPTURE(said);
         CHECK(says_not_to_push(said));
     }
-    CHECK_FALSE(says_not_to_push("fix the push notifications and push it"));
+    for (const std::string_view said : {"fix the push notifications and push it",
+                                        "no push notifications arrive: fix it",
+                                        "users cannot push to the queue, fix it"}) {
+        CAPTURE(said);
+        CHECK_FALSE(says_not_to_push(said));
+    }
 }
