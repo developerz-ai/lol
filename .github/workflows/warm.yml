@@ -12,10 +12,8 @@ on:
 permissions:
   contents: read
 
-# A newer merge ends it: what is compiled by then is saved.
-concurrency:
-  group: warm
-  cancel-in-progress: true
+# No concurrency group: a newer merge may be docs alone and warm nothing, so it ends no older run
+# and takes no waiting one's place.
 
 jobs:
   legs:

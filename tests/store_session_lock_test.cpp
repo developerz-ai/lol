@@ -1,4 +1,5 @@
 #include "lol/store/session_lock.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/store_fakes.hpp"
 #include <fcntl.h>
@@ -8,12 +9,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <thread>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -114,31 +112,18 @@ TEST_CASE("session lock: a file that cannot be opened counts as held", "[store]"
         path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
 }
 
-TEST_CASE("session lock: a probe that falls asleep with the lock does not make a session look live",
-          "[store][concurrency]") {
-    using std::chrono::steady_clock;
+TEST_CASE("session lock: a probe that never lets go does not make a session look live",
+          "[store][slow]") { // 5 s: as long as a probe is waited for
     const TempDir dir;
     const auto locks = dir.path() / "locks";
     lol::store::test::write_file(locks / "1.lock", "0 0\n");
-    // Again when this thread was the one asleep, and the probe gone before it asked.
-    for (bool waited = false; !waited;) {
-        const int probe = ::open((locks / "1.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        REQUIRE(probe >= 0);
-        REQUIRE(::flock(probe, LOCK_SH | LOCK_NB) == 0);
-        std::atomic<bool> asks = false;
-        const std::jthread wakes([&asks, probe] { // long after a holder would be given up on
-            asks.wait(false);
-            std::this_thread::sleep_for(std::chrono::milliseconds{200});
-            ::close(probe);
-        });
-        const auto start = steady_clock::now();
-        asks = true;
-        asks.notify_one();
-        const auto taken = SessionLock::acquire(locks, 1);
-        waited = steady_clock::now() - start >= std::chrono::milliseconds{100};
-        INFO((taken ? std::string{} : taken.error().message));
-        REQUIRE(taken);
-    }
+    const lol::tools::UniqueFd probe(::open((locks / "1.lock").c_str(), O_RDONLY | O_CLOEXEC));
+    REQUIRE(probe.get() >= 0);
+    REQUIRE(::flock(probe.get(), LOCK_SH | LOCK_NB) == 0);
+    const auto taken = SessionLock::acquire(locks, 1);
+    REQUIRE_FALSE(taken);
+    CHECK(taken.error().code == Code::io); // a holder's is Code::locked
+    CHECK(taken.error().message.contains("another lol has been looking at it"));
 }
 
 TEST_CASE("session lock: another lol's probe never makes a free session look live",

@@ -119,6 +119,7 @@ for bad in nan inf; do
   refused run --lol /bin/true --slow "$bad"
   refused compare --results x --baseline x --budgets x --tolerance "$bad"
 done
+refused run --lol /bin/true --slow 1e20
 
 # A binary that fails `-v` must fail the run, not produce a number.
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then

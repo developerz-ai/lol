@@ -1702,7 +1702,7 @@ int run(std::span<char*> args) {
     if (f->contains("slow")) {
         o.slow = number(f->at("slow"), 0.0);
     }
-    if (o.runs < 1 || o.slow <= 0) {
+    if (o.runs < 1 || o.slow <= 0 || o.slow > 1000) { // scaled() must fit its milliseconds
         return usage();
     }
     for (const auto& name : o.only) {

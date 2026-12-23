@@ -24,10 +24,18 @@ primaries() {
     awk -F: '$1 == "pub" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }'
 }
 
+# The entries of a source file that apt reads: not a comment's, nor a stanza's that is switched off.
+entries() {
+  case $1 in
+    *.sources) awk -v RS= '!/(^|\n)Enabled: *(no|false)/ { print $0 "\n" }' "$1" ;;
+    *) cat "$1" ;;
+  esac 2>/dev/null | grep -v '^ *#'
+}
+
 if [[ -f $list && $(<"$list") == "$entry" && $(primaries "$key") == "$fingerprint" ]]; then exit 0; fi
-for file in "$etc/sources.list" "$etc/sources.list.d"/*; do
+for file in "$etc/sources.list" "$etc/sources.list.d"/*.{list,sources}; do
   # apt refuses one suite with two keys, and this one's is not known.
-  if [[ $file != "$list" ]] && grep -v '^ *#' "$file" 2>/dev/null | grep -qw -- "$suite"; then
+  if [[ $file != "$list" ]] && entries "$file" | grep -w -- "$suite" >/dev/null; then
     echo "llvm-apt: $file has $suite already, with a key this script did not check: if you trust it," \
       "run sudo apt-get install clang-tidy-$major, else remove it and run this again" >&2
     exit 1

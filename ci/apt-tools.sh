@@ -3,8 +3,8 @@
 # With LOL_APT_DEBS=<dir>, a directory GitHub's cache holds between runs: the packages in it go in
 # without a mirror; an empty one is filled. Why: the mirrors take 10 s on most days, and once took
 # 14 minutes of a leg whose tests need 5.
-# The runner image lists Microsoft's apt repositories, which lol never installs from and which
-# answer 403 now and then: that fails `apt-get update` for nothing, so they are removed first.
+# The runner image lists more repositories than Ubuntu's (Microsoft's, …). lol installs nothing from
+# them, and one that answers 403 or hangs would hold up `apt-get update`: they are removed first.
 # Each step gets 3 tries, 10 s and 30 s apart, and a limit: what a slow mirror has sent by then is
 # kept, and the next try asks another one.
 set -euo pipefail
@@ -25,8 +25,8 @@ if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
   rm -f "$debs"/*.deb
 fi
 
-for file in "$sources"/*.list "$sources"/*.sources; do
-  [[ -f $file ]] && grep -q 'packages\.microsoft\.com' "$file" && sudo rm -f "$file"
+for file in "$sources"/*; do
+  [[ ${file##*/} == ubuntu.sources || ${file##*/} == lol-llvm-*.list ]] || sudo rm -f "$file"
 done
 for package in "$@"; do # an LLVM that Ubuntu 24.04 does not have
   [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)) &&
@@ -47,10 +47,8 @@ try() {
 }
 get=(apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 install=(install -y --no-install-recommends --fix-broken)
-# An index that did not come is only a warning to apt. The last word is the download's, though: the
-# one that is down may belong to a source of the image's that lol takes nothing from.
-try 90 "apt-get update" "${get[@]}" -o APT::Update::Error-Mode=any update ||
-  sudo timeout 90 "${get[@]}" update || true
+# An index that did not come is only a warning to apt.
+try 90 "apt-get update" "${get[@]}" -o APT::Update::Error-Mode=any update
 try 180 "the download" "${get[@]}" "${install[@]}" --download-only "$@"
 if [[ -n $debs ]]; then
   mkdir -p "$debs"

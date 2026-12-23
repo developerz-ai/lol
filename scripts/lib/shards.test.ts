@@ -117,12 +117,24 @@ describe('runShards', () => {
     expect(v.report).toContain('in case X');
   });
 
-  test('a hung shard ends the run: none starts after it, and it is told at once', async () => {
-    const { run, calls } = fakeRunner(() => ({ code: 124, timedOut: true, stdout: 'in case X\n' }));
-    const v = await runShards(run, '/b/lol_tests', plain(3), 5000, 1);
-    expect(calls.length).toBe(1);
+  test('a hung shard ends the run at once: the one beside it is stopped, none starts', async () => {
+    const started: string[] = [];
+    const result = { code: 0, stdout: '', stderr: '', timedOut: false, ms: 0 };
+    const run: Runner = (argv, options) => {
+      started.push(indexOf(argv));
+      if (indexOf(argv) === '0')
+        return Promise.resolve({ ...result, code: 124, timedOut: true, stdout: 'in case X\n' });
+      // Runs until it is stopped: were it waited for, this test would never end.
+      return new Promise((resolve) => {
+        options?.signal?.addEventListener('abort', () => resolve({ ...result, code: 130 }));
+      });
+    };
+    const v = await runShards(run, '/b/lol_tests', plain(3), 5000, 2);
+    expect(started).toEqual(['0', '1']);
     expect(v.failed).toEqual([1]);
-    expect(v.report).toContain('shard 3/3: not started, one before it timed out');
+    expect(v.report).toContain('in case X');
+    expect(v.report).toContain('shard 2/3: stopped or not started, as shard 1 timed out');
+    expect(v.report).toContain('shard 3/3: stopped or not started, as shard 1 timed out');
   });
 
   test('a green shard is its summary, and the cases that took long', async () => {

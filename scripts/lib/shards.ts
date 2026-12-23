@@ -127,17 +127,25 @@ export async function runShards(
   const n = shards.length;
   // A pool of `slots`: more, smaller shards than cores even out (one long shard no longer ends last
   // alone), and never more processes than cores at once.
-  // A hung shard ends the run: the others that run finish, no new one starts, and it is told.
+  // A hung shard ends the run: it is red already, and said at once and not after the others.
   const results: (RunResult | undefined)[] = Array.from({ length: n }, () => undefined);
   let next = 0;
-  let hung = false;
+  let hung: number | undefined;
+  const others = new AbortController();
   const worker = async (): Promise<void> => {
-    for (let shard = shards[next]; shard !== undefined && !hung; shard = shards[next]) {
+    for (
+      let shard = shards[next];
+      shard !== undefined && hung === undefined;
+      shard = shards[next]
+    ) {
       const at = next;
       next += 1;
-      const result = await run(shardArgv(binary, shard), { timeoutMs });
+      const result = await run(shardArgv(binary, shard), { timeoutMs, signal: others.signal });
+      if (hung !== undefined && !result.timedOut) return; // stopped below
       results[at] = result;
-      hung ||= result.timedOut;
+      if (!result.timedOut) continue;
+      hung ??= at + 1;
+      others.abort();
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(slots, n)) }, worker));
@@ -145,7 +153,7 @@ export async function runShards(
   let report = '';
   results.forEach((r, k) => {
     if (r === undefined) {
-      report += `--- shard ${k + 1}/${n}: not started, one before it timed out\n`;
+      report += `--- shard ${k + 1}/${n}: stopped or not started, as shard ${hung} timed out\n`;
       return;
     }
     const ok = !r.timedOut && (r.code === 0 || r.code === ALL_SKIPPED);

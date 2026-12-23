@@ -63,7 +63,8 @@ describe('ci/apt-tools.sh (CI11)', () => {
     const [sources, archives, debs] = ['sources', 'archives', 'debs'].map((d) => join(dir, d));
     for (const d of [sources, archives]) mkdirSync(d as string);
     writeFileSync(`${sources}/microsoft-prod.list`, 'deb https://packages.microsoft.com/x y\n');
-    writeFileSync(`${sources}/azure.sources`, 'URIs: https://packages.microsoft.com/repos\n');
+    writeFileSync(`${sources}/other.sources`, 'URIs: https://hangs.example/repos\n');
+    writeFileSync(`${sources}/lol-llvm-22.list`, 'deb https://apt.llvm.org/noble/ x main\n');
     writeFileSync(`${sources}/ubuntu.sources`, 'URIs: mirror+file:/etc/apt/apt-mirrors.txt\n');
     writeFileSync(join(dir, 'mirrors'), 'http://azure.example/ubuntu\nhttps://archive.example\n');
     if (o.cached !== undefined) {
@@ -108,7 +109,7 @@ esac`,
       `${install} ninja-build clang-19`,
     ]);
     expect(r.debs).toEqual(['clang-19.deb']);
-    expect(r.sources).toEqual(['ubuntu.sources']); // Microsoft's, which lol does not use, are gone
+    expect(r.sources).toEqual(['lol-llvm-22.list', 'ubuntu.sources']); // what lol takes nothing from is gone
     expect(r.mirrors).toContain('azure');
   });
 
@@ -131,20 +132,16 @@ esac`,
     expect(r.debs).toEqual(['clang-19.deb']);
   });
 
-  test('a failed update is tried twice more, past the first mirror; then the download decides', async () => {
+  test('a failed update is tried twice more, past the first mirror, then the step fails', async () => {
     const twice = await apt({ updateFailures: 2 });
     expect(twice.code).toBe(0);
     expect(twice.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
     expect(twice.mirrors).toBe('https://archive.example\n');
-    // One of the image's own sources is down: what lol needs may be there all the same.
-    const other = await apt({ updateFailures: 3 });
-    expect(other.code).toBe(0);
-    expect(other.calls.filter((c) => c.endsWith(' update')).at(-1)).toBe(`${get} update`);
     const never = await apt({ updateFailures: 9 });
     expect(never.code).not.toBe(0);
-    expect(never.calls.at(-1)).toContain('--download-only');
+    expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
+    expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
-    expect(never.stderr).toContain('apt-tools: the download failed 3 times');
   });
 
   test('the build legs install through it', () => {
@@ -208,7 +205,18 @@ describe('ci/llvm-apt.sh', () => {
     const r = await add([pinned], { 'theirs.list': line });
     expect(r.code).toBe(1);
     expect(r.stderr).toContain(`theirs.list has ${suite} already`);
-    expect((await add([pinned], { 'off.list': `# ${line}` })).code).toBe(0);
+    const stanza = `Types: deb\nURIs: https://apt.llvm.org/noble/\nSuites: ${suite}\nComponents: main\n`;
+    expect((await add([pinned], { 'theirs.sources': stanza })).code).toBe(1);
+    // What apt does not read is nobody's.
+    for (const [name, text] of [
+      ['off.list', `# ${line}`],
+      ['theirs.list.save', line],
+      ['off.sources', `Types: deb\nSuites: other\n\nEnabled: no\n${stanza}`],
+    ] as const)
+      expect({ name, code: (await add([pinned], { [name]: text })).code }).toEqual({
+        name,
+        code: 0,
+      });
   });
 });
 
