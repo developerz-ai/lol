@@ -507,7 +507,7 @@ jobs:
           key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
       - name: Drop objects this run did not use
         if: success()
-        run: ccache --evict-older-than 2h
+        run: ccache --evict-older-than 7200s
       - name: Save ccache
         if: always()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
