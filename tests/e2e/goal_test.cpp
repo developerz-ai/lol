@@ -45,7 +45,7 @@ TEST_CASE("e2e: a line typed mid-run still counts for the judge after an Esc or 
     repl.type("MAKE-IT-ASYNC");
     REQUIRE(repl.reaches(at_one));
     repl.type("KEEP-THE-SERVER-SYNC");
-    REQUIRE(repl.shows("KEEP-THE-SERVER-SYNC"));
+    REQUIRE(repl.shows("⧗ queued  KEEP-THE-SERVER-SYNC")); // taken, not only echoed
     at_one.open();
     REQUIRE(repl.sends("KEEP-THE-SERVER-SYNC")); // the model has read it
     REQUIRE(repl.reaches(at_two));
