@@ -416,19 +416,24 @@ std::string stopped_by(std::optional<int> sig) {
                              : "stopped by SIGHUP";
 }
 
-// What the run took by lol's own measure: `done · 26s · 104k tok · $0.12`, then what it changed.
-std::vector<std::string>
-took(const RunBoard& board, const std::string& outcome, const Ledger::Totals& spent) {
-    return ui::render_report(board.report(outcome, spent), kReportWidth, {});
+// The rows of a report as one text, the last one without its end.
+std::string rows_of(ui::Report report, std::size_t width, const config::Scrubber& scrubber) {
+    std::string out;
+    const auto safe = scrubbed(std::move(report),
+                               [&scrubber](std::string_view text) { return scrubber.scrub(text); });
+    for (const auto& row : ui::render_report(safe, width, {})) {
+        out += (out.empty() ? "" : "\n") + row;
+    }
+    return out;
 }
 
 // What lol measured, for a run that ended before main could report: what it changed, checked and
 // opened, and what it was waiting for.
-std::string measured(RunBoard& board, const std::string& outcome, const Ledger::Totals& spent) {
-    std::string out;
-    for (const auto& line : took(board, outcome, spent)) {
-        out += (out.empty() ? "" : "\n") + line;
-    }
+std::string measured(RunBoard& board,
+                     const std::string& outcome,
+                     const Ledger::Totals& spent,
+                     const config::Scrubber& scrubber) {
+    auto out = rows_of(board.report(outcome, spent), kReportWidth, scrubber);
     const auto view = board.view(spent, std::nullopt);
     if (!view.resumes_at.empty()) {
         out += "\nwaiting   out of quota until " + view.resumes_at;
@@ -659,7 +664,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         outcome.report += (outcome.report.empty() ? "" : "\n\n") +
                           measured(board,
                                    outcome.paused ? stopped_by(StopSignals::heard()) : "so far",
-                                   (*session)->ledger().totals());
+                                   (*session)->ledger().totals(),
+                                   (*session)->scrubber());
     }
     for (const auto& command : (*session)->commands_at_work()) {
         outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
@@ -690,13 +696,19 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         delivered = !events.failed();
         exit = settled();
-        events.done(code(exit), outcome.report, next);
+        const auto all = board.report({}, (*session)->ledger().totals());
+        events.done(code(exit), outcome.report, next, &all);
         delivered = !events.failed();
     } else {
         if (outcome.exit == Exit::config) {
             // The provider's error, not a report: stdout stays for what the run delivers.
             tell_stderr(std::format(
                 "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
+            // The run is kept, so the same command goes on with it once this is put right.
+            tell_stderr(
+                std::format("fix: {}try another model: {} -m <model> (lol models)\n",
+                            outcome.blocked.empty() ? "" : "add credit or a working key, or ",
+                            next.empty() ? "lol -p" : next));
         } else {
             const auto report =
                 for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
@@ -704,14 +716,12 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
             exit = settled();
         }
         if (!cut_short && !stdout_widowed()) { // else the report has it
-            tell_stderr(std::format(
-                "lol: {}\n",
-                took(board, exit == Exit::done ? "done" : "stopped", (*session)->ledger().totals())
-                    .front()));
-            const auto measured = board.report({}, (*session)->ledger().totals());
-            for (const auto& what : measured.unknown) {
-                tell_stderr(std::format("lol: unknown: {}\n", what));
-            }
+            const auto size = ui::terminal_size(STDERR_FILENO);
+            tell_stderr(rows_of(board.report(exit == Exit::done ? "lol: done" : "lol: stopped",
+                                             (*session)->ledger().totals()),
+                                size ? size->cols : kReportWidth,
+                                (*session)->scrubber()) +
+                        "\n");
         }
     }
     log::info("run ended, exit {}", code(exit));

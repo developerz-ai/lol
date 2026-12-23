@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Installs Ubuntu packages on a CI runner: ci/apt-tools.sh <package>...
+# With --key first it installs nothing and prints the key GitHub's cache holds those packages under:
+# what is asked for, how (this script), and the runner image they go into.
 # With LOL_APT_DEBS=<dir>, a directory GitHub's cache holds between runs: the packages in it go in
 # without a mirror; an empty one is filled. Why: the mirrors take 10 s on most days, and once took
 # 14 minutes of a leg whose tests need 5.
@@ -8,7 +10,15 @@
 # Each step gets 3 tries, 10 s and 30 s apart, and a limit: what a slow mirror has sent by then is
 # kept, and the next try asks another one.
 set -euo pipefail
-(($#)) || { echo "usage: ci/apt-tools.sh <package>..." >&2; exit 64; }
+key=
+if [[ ${1:-} == --key ]]; then key=1; shift; fi
+(($#)) || { echo "usage: ci/apt-tools.sh [--key] <package>..." >&2; exit 64; }
+here=$(dirname "$0")
+if [[ -n $key ]]; then
+  how=$(echo "$* ${ImageOS:-} ${ImageVersion:-}" | cat - "$here/apt-tools.sh" "$here/llvm-apt.sh" | sha256sum)
+  echo "apt-${how%% *}"
+  exit 0
+fi
 sources=${APT_SOURCES_DIR:-/etc/apt/sources.list.d}
 mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt} # GitHub's image: Azure's first, then Ubuntu's
 archives=${APT_ARCHIVES:-/var/cache/apt/archives}
@@ -30,7 +40,7 @@ for file in "$sources"/*; do
 done
 for package in "$@"; do # an LLVM that Ubuntu 24.04 does not have
   [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)) &&
-    "$(dirname "$0")/llvm-apt.sh" "${BASH_REMATCH[1]}"
+    "$here/llvm-apt.sh" "${BASH_REMATCH[1]}"
 done
 
 # try <seconds> <what> <command...>: 3 tries, then fail with what failed.

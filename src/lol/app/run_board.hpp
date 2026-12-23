@@ -164,4 +164,9 @@ private:
     std::map<std::string, std::string, std::less<>> down_; // provider → "openrouter since 14:05"
 };
 
+// `report` with every text in it scrubbed. Before it is drawn: a row that ends in the middle of a
+// key leaves two halves that nobody knows for one.
+[[nodiscard]] ui::Report scrubbed(ui::Report report,
+                                  const std::function<std::string(std::string_view)>& scrub);
+
 } // namespace lol::app

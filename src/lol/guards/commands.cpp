@@ -204,25 +204,20 @@ std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
         }
         // Only the word in command position counts (behind do/then/!/env…): `echo for sleep done`
         // is an echo, not a loop.
-        if (i >= w.size()) {
-            continue;
-        }
-        const auto& word = w[i];
-        if (word == "for") {
+        const auto word = i < w.size() ? basename(w[i]) : std::string_view();
+        const std::span before(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i));
+        if (std::ranges::contains(before, "while") || std::ranges::contains(before, "until")) {
+            // `while sleep 5; do …`: the condition itself is the sleep
+            loops.push_back(word == "sleep"  ? Loop::sleeps
+                            : word == "read" ? Loop::bounded
+                                             : Loop::quiet);
+        } else if (word == "for") {
             // `for ((;;))` has no end: no first command between its brackets.
             const bool endless = i + 1 == w.size() && (at + 1 == parsed.commands.size() ||
                                                        parsed.commands[at + 1].empty() ||
                                                        !is_assignment(parsed.commands[at + 1][0]));
             loops.push_back(endless ? Loop::quiet : Loop::bounded);
-        } else if (word == "while" || word == "until") {
-            const Words condition(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
-            const auto c = command_index(condition);
-            const auto test = c < condition.size() ? basename(condition[c]) : std::string_view();
-            // `while sleep 5; do …`: the condition itself is the sleep
-            loops.push_back(test == "sleep"  ? Loop::sleeps
-                            : test == "read" ? Loop::bounded
-                                             : Loop::quiet);
-        } else if (basename(word) == "sleep") { // also for the loops around this one
+        } else if (word == "sleep") { // also for the loops around this one
             std::ranges::replace(loops, Loop::quiet, Loop::sleeps);
         } else if (!loops.empty() && word == "done") {
             if (loops.back() == Loop::sleeps) {
@@ -441,8 +436,7 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
     return std::nullopt;
 }
 
-Verdict inspect_one(std::string_view command, const Where& start, int depth) {
-    const auto parsed = parse_commands(command);
+Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
     const auto& commands = parsed.commands;
     // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it,
     // one that fails goes nowhere, and one may not run at all: then both places count (as
@@ -492,13 +486,12 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
         if (auto r = check_gh(parsed, at, wheres)) {
             return *r;
         }
+        const auto inner =
+            depth < 3 && i < w.size() ? parse_commands(inner_line(parsed, at, i)) : Parsed{};
         for (const auto& where : wheres) {
-            if (depth < 3 && i + 2 < w.size()) {
-                const auto shell = basename(w[i]);
-                if ((shell == "bash" || shell == "sh" || shell == "zsh") && w[i + 1] == "-c") {
-                    if (auto v = inspect_one(w[i + 2], where, depth + 1); !allowed(v)) {
-                        return v;
-                    }
+            if (!inner.commands.empty()) {
+                if (auto v = inspect_one(inner, where, depth + 1); !allowed(v)) {
+                    return v;
                 }
             }
             const auto g = git_call(w, where.cwd);
@@ -521,10 +514,11 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
 } // namespace
 
 Verdict inspect_command(std::string_view command, const Where& where) {
-    if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {
+    const auto parsed = parse_commands(command);
+    if (auto v = inspect_one(parsed, where, 0); !allowed(v) || where.user_work == nullptr) {
         return v;
     }
-    return keeps_user_work(command, where, *where.user_work);
+    return keeps_user_work(command, parsed, where, *where.user_work);
 }
 
 } // namespace lol::guards

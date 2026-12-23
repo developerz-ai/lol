@@ -33,6 +33,8 @@ struct ModelLimits {
     std::int64_t max_output = 0;   // tokens of one reply
     std::optional<bool> images;    // accepts image input
     std::optional<bool> reasons{}; // takes a reasoning request (the catalog's `reasoning`)
+    // From this prompt size on the whole request costs more (ModelHub: dear_from()); 0 = one price.
+    std::int64_t dear_from = 0;
 };
 
 // Why a run could not go on.

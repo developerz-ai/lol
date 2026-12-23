@@ -81,10 +81,30 @@ private:
     // Do two claims share a path?
     [[nodiscard]] static bool overlaps(std::string_view a, std::string_view b);
     [[nodiscard]] std::optional<std::string> owner_locked(std::string_view rel) const;
+    [[nodiscard]] std::expected<void, std::string> allowed_locked(std::string_view agent,
+                                                                  std::string_view rel) const;
+
+    // One claimed path or glob, and who holds it: views into claims_.
+    struct Held {
+        std::string_view glob;
+        std::string_view holder;
+    };
+
+    // The claims `at` or a directory it is in names, in paths_.
+    template <typename Visit>
+    bool any_above_locked(std::string_view at, Visit&& visit) const;
+    // Another agent's claim that shares a path with `glob`; nullopt = it is free for `agent`.
+    [[nodiscard]] std::optional<Held> met_locked(std::string_view agent,
+                                                 std::string_view glob) const;
+    void index_locked();
 
     std::filesystem::path root_;
     mutable std::mutex mu_;
     std::map<std::string, std::vector<std::string>, std::less<>> claims_; // agent → its globs
+    // The same, to be found by a path: an agent may hold thousands, and each write asks. Rebuilt
+    // when claims_ changes.
+    std::vector<Held> paths_; // without a wildcard, sorted
+    std::vector<Held> globs_; // with one: tried in turn
 
     struct Write {
         std::string agent;

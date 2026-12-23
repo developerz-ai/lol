@@ -1,0 +1,93 @@
+[
+  {
+    "release": "v1.0.0-rc.2",
+    "date": "2026-12-19",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/50521615654",
+    "metrics": {
+      "startup_ms": 1.069,
+      "binary_mb": 16.279,
+      "idle_rss_mb": 14.199,
+      "stream_rss_mb": 55.281,
+      "first_token_ms": 9.732
+    }
+  },
+  {
+    "release": "v1.0.0",
+    "date": "2026-12-19",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/50525204643",
+    "metrics": {
+      "startup_ms": 1.375,
+      "binary_mb": 16.279,
+      "idle_rss_mb": 14.172,
+      "stream_rss_mb": 55.043,
+      "first_token_ms": 12.038
+    }
+  },
+  {
+    "release": "v1.0.1",
+    "date": "2026-12-19",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/50538259623",
+    "metrics": {
+      "startup_ms": 1.326,
+      "binary_mb": 16.279,
+      "idle_rss_mb": 14.266,
+      "stream_rss_mb": 55.109,
+      "first_token_ms": 11.483
+    }
+  },
+  {
+    "release": "v1.1.0",
+    "date": "2026-12-21",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/50888598647",
+    "metrics": {
+      "startup_ms": 1.188,
+      "binary_mb": 17.604,
+      "idle_rss_mb": 15.105,
+      "stream_rss_mb": 57.09,
+      "first_token_ms": 12.446
+    }
+  },
+  {
+    "release": "v1.2.0",
+    "date": "2026-12-22",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51196426891",
+    "metrics": {
+      "startup_ms": 0.925,
+      "binary_mb": 16.3,
+      "idle_rss_mb": 12.211,
+      "stream_rss_mb": 25.734,
+      "first_token_ms": 7.908
+    }
+  },
+  {
+    "release": "v1.2.1",
+    "date": "2026-12-23",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51221996610",
+    "metrics": {
+      "startup_ms": 0.821,
+      "binary_mb": 16.304,
+      "idle_rss_mb": 12.227,
+      "stream_rss_mb": 22.523,
+      "first_token_ms": 6.333
+    }
+  },
+  {
+    "release": "v1.3.0",
+    "date": "2026-12-23",
+    "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51316213842",
+    "metrics": {
+      "startup_ms": 1.008,
+      "binary_mb": 16.702,
+      "idle_rss_mb": 12.547,
+      "stream_rss_mb": 21.543,
+      "first_token_ms": 9.799
+    }
+  }
+]

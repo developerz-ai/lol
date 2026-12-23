@@ -191,9 +191,13 @@ describe('Steps', () => {
       GITHUB_ACTIONS: 'true',
       GITHUB_STEP_SUMMARY: join(root, 'sum.md'),
     });
+    ci.steps.note('a note before the first step');
     await ci.steps.step('build', ['cmake', '--build'], { heavy: true });
+    await ci.steps.step('tests', ['ctest']);
     expect(line(ci.fake.calls[0] ?? [])).toBe('cmake --build');
-    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe('| build | ok | 0s |\n');
+    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe(
+      '### bin/t\n\n| stage | result | time |\n| --- | --- | --- |\n| build | ok | 0s |\n| tests | ok | 0s |\n',
+    );
     expect(out.join('')).toContain('::group::bin/t: build');
     // `heavy` exists only on some boxes: assert the shape, whichever this one is.
     const first = shared.fake.calls[0] ?? [];

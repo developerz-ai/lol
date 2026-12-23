@@ -12,6 +12,15 @@
 #include <exception>
 #include <type_traits>
 
+// The time a session is used at, `now` a parameter (ms): the clock's, but never before another
+// session of its scope. Once a clock went back (two systems that read it differently, a VM that
+// slept) the one used last would else stand behind those used in a time that has not come yet, and
+// `lol -c`, the list and retention go by that order. A macro, so the SQL stays a literal.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define LOL_USED_AT(now)                                                                           \
+    "COALESCE((SELECT MAX(o.updated_at) + 1 FROM sessions o WHERE o.scope = sessions.scope"        \
+    " AND o.parent_id IS NULL AND o.id != sessions.id AND o.updated_at > " now "), " now ")"
+
 namespace lol::store::detail {
 
 [[nodiscard]] Error from_sqlite(const SQLite::Exception& e);

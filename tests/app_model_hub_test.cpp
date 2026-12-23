@@ -24,6 +24,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
@@ -93,6 +94,9 @@ public:
         requests.push_back(std::move(request));
         if (url.contains("models.dev")) {
             co_return response(503, "down"); // every price below is the router's own
+        }
+        if (url.ends_with("/key")) {
+            co_return response(200, R"({"data":{"limit":50,"limit_remaining":41.7}})");
         }
         if (url.contains("/providers")) {
             if (pool_hangs) {
@@ -171,6 +175,7 @@ struct Rig {
     provider::Catalog catalog{net, kv, clock};
     Usage usage;
     agent::test::RecordingObserver seen;
+    std::string base{kBase};
     std::string key = "not-a-key";
     std::string printed = "token-1"; // by a `!command` key
     int renewed = 0;
@@ -182,8 +187,7 @@ struct Rig {
 
     app::ModelHub hub(bool priced_only) {
         return app::ModelHub{
-            {config::Provider{
-                .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = key}},
+            {config::Provider{.name = "openrouter", .profile = "", .url = base, .key = key}},
             keys,
             app::HubDeps{.transport = net,
                          .cache = kv,
@@ -243,6 +247,7 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
           "[app][provider]") {
     // Failure first: the first request of every run waited up to 2 s for a line of the status bar.
     Rig r;
+    r.base = "https://router.example.com/v1";
     r.net.gateway = true;
     r.net.pool_hangs = true; // for a minute: a wait for it would show
     std::vector<std::string> told;
@@ -255,7 +260,8 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
     CHECK(asked_pool() == 0);
     CHECK_FALSE(r.gauge.reading("openrouter").has_value());
-    CHECK(told == std::vector<std::string>{"openrouter"});
+    CHECK_FALSE(told.empty());
+    told.clear();
 
     r.net.pool_hangs = false;
     // What its owner does in the background; models.dev is down here, the pool is read all the
@@ -265,8 +271,264 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
     CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
     REQUIRE(run(hub.models("openrouter")).has_value());
     std::ignore = run(hub.refresh("openrouter"));
-    CHECK(asked_pool() == 1); // read once; an outage reads it again
-    CHECK(told.size() == 1);
+    CHECK(asked_pool() == 1); // just read; an outage reads it again
+    CHECK(told.empty());
+
+    // It changes as it is spent: a reply minutes later has it read again.
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(told.empty());
+    r.clock.advance(std::chrono::minutes{5});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK_FALSE(told.empty());
+    CHECK(asked_pool() == 1); // by its owner, never on the way of a request
+    std::ignore = run(hub.refresh("openrouter"));
+    CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: OpenRouter is asked what is left of the key's credit, and nobody else is",
+          "[app][provider]") {
+    for (const bool openrouter : {true, false}) {
+        Rig r;
+        if (!openrouter) {
+            r.base = "https://llm.example.com/v1"; // no gateway either: it has nothing to say
+        }
+        std::vector<std::string> told;
+        r.on_stale = [&](const std::string& provider) { told.push_back(provider); };
+        auto hub = r.hub(false);
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+        CHECK(told.empty() != openrouter);
+        std::ignore = run(hub.refresh("openrouter"));
+        const auto account = std::ranges::count_if(r.net.requests, [](const net::Request& q) {
+            return q.url.ends_with("/key") || q.url.ends_with("/providers");
+        });
+        CHECK(account == (openrouter ? 1 : 0));
+        const auto left = r.gauge.reading("openrouter");
+        REQUIRE(left.has_value() == openrouter);
+        if (openrouter) {
+            CHECK(r.net.requests.back().url == "https://openrouter.ai/api/v1/key");
+            CHECK(must(left).label == "$41.70 of $50 left");
+        }
+    }
+}
+
+namespace {
+
+// multi-ai-router: many vendors behind one address, one row per model, no word of its own on
+// models.dev. Rows as routes/v1/models.ts writes them for a Bearer key.
+constexpr std::string_view kGatewayRows = R"json({"object":"list","data":[
+  {"id":"gpt-6.2-sol","object":"model","created":1765000000,"owned_by":"openai-oauth",
+   "reasoning":{"supported":true,"effort":["low","medium","high"]},
+   "billing_class":"subscription","billing_classes":["subscription"]},
+  {"id":"glm-5.4","object":"model","created":1765000000,"owned_by":"zai",
+   "billing_class":"metered","billing_classes":["metered"]},
+  {"id":"glm-plan","object":"model","created":1765000000,"owned_by":"zai",
+   "preferred_dialect":"anthropic","billing_class":"subscription"},
+  {"id":"gpt-chat","object":"model","created":1765000000,"owned_by":"openai-oauth",
+   "preferred_dialect":"openai-chat","billing_class":"subscription"},
+  {"id":"sonnet","object":"model","created":1765000000,"owned_by":"anthropic-oauth",
+   "resolved_model":"claude-sonnet-5-5","billing_class":"subscription"},
+  {"id":"coder","object":"model","created":1765000000,"owned_by":"openai-compatible",
+   "resolved_model":"deepseek-flash","billing_class":"metered"},
+  {"id":"flash-x","object":"model","created":1765000000,"owned_by":"zai",
+   "billing_class":"metered"},
+  {"id":"house-model","object":"model","created":1765000000,"owned_by":"openai-compatible",
+   "billing_class":"metered"}]})json";
+
+struct Gateway final : provider::Transport {
+    std::vector<net::Request> calls; // to a model
+    std::vector<std::string> asked;  // every other path
+    std::vector<net::Header> says;   // on each reply
+    std::string anthropic = "router/sealed_tool_call.sse";
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request request) override {
+        asked.push_back(request.url);
+        const bool list = request.url.ends_with("/v1/models");
+        co_return list ? response(200, std::string{kGatewayRows}) : response(503, "none");
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request request, net::OnChunk on_chunk) override {
+        const bool messages = request.url.ends_with("/messages");
+        calls.push_back(std::move(request));
+        auto reply = fixture(messages ? std::string_view{anthropic} : "zai/tool_call.sse");
+        (void)on_chunk(std::span<const char>(reply.body.data(), reply.body.size()));
+        reply.body.clear();
+        reply.headers.insert(reply.headers.end(), says.begin(), says.end());
+        co_return reply;
+    }
+};
+
+struct GatewayRig {
+    Gateway net;
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
+    app::ModelHub hub{
+        {config::Provider{
+            .name = "mar", .profile = "", .url = "https://router.example.com", .key = "k"}},
+        keys,
+        app::HubDeps{.transport = net,
+                     .cache = kv,
+                     .clock = clock,
+                     .gauge = gauge,
+                     .catalog = catalog,
+                     .roll = [] { return 0.0; }}};
+
+    // One more step of a tool loop: the reply and its result join the history.
+    void step(provider::Request& request) {
+        RecordingSink sink;
+        auto reply = run(hub.stream(request, sink));
+        REQUIRE(reply.has_value());
+        provider::Message results{.role = provider::Role::tool};
+        for (const auto& part : reply->parts) {
+            if (const auto* call = std::get_if<provider::ToolCall>(&part)) {
+                results.parts.emplace_back(
+                    provider::ToolResult{.call_id = call->id, .content = "ok"});
+            }
+        }
+        request.messages.push_back(std::move(*reply));
+        request.messages.push_back(std::move(results));
+    }
+};
+
+provider::Request first_step(std::string model) {
+    return {.model = std::move(model),
+            .system = "You are lol.",
+            .messages = {provider::Message{.parts = {provider::Text{"fix the bug"}}}},
+            .tools = {provider::ToolDef{.name = "read", .schema = {{"type", "object"}}}},
+            .agent = "main",
+            .session_secret = "s3cret"};
+}
+
+} // namespace
+
+TEST_CASE("hub: behind a router each model is asked in the format the router says",
+          "[app][provider]") {
+    struct Case {
+        const char* model;
+        const char* path;
+        const char* why;
+    };
+
+    const auto c = GENERATE(
+        Case{"gpt-6.2-sol", "/v1/messages", "an OpenAI account, before the router said formats"},
+        Case{"glm-5.4", "/v1/chat/completions", "nothing said: by the name"},
+        Case{"glm-plan", "/v1/messages", "its word beats the name"},
+        Case{"gpt-chat", "/v1/chat/completions", "its word beats the account"},
+        Case{"sonnet", "/v1/messages", "an alias, by what it stands for"},
+        Case{"coder", "/v1/chat/completions", "an alias of another vendor's"});
+    CAPTURE(c.model, c.why);
+    GatewayRig r;
+    auto request = first_step(std::string{"mar/"} + c.model);
+    r.step(request);
+    REQUIRE(r.net.calls.size() == 1);
+    CHECK(r.net.calls[0].url == std::string{"https://router.example.com"} + c.path);
+    CHECK(boost::json::parse(r.net.calls[0].body).at("model").as_string() == c.model);
+    // It says how it bills, so it speaks both formats: no test message to find out.
+    CHECK(
+        std::ranges::none_of(r.net.asked, [](const auto& u) { return u.ends_with("/messages"); }));
+}
+
+TEST_CASE("hub: a GPT model on a router's OpenAI account keeps its sealed reasoning",
+          "[app][provider]") {
+    // The router seals each reasoning item to its account and takes it back in this format alone;
+    // without it the vendor's cache ends at the last reply, at every step.
+    GatewayRig r;
+    auto request = first_step("mar/gpt-6.2-sol");
+    for (int i = 0; i < 3; ++i) {
+        r.step(request);
+    }
+    REQUIRE(r.net.calls.size() == 3);
+    const auto sealed = [&](std::size_t call) {
+        const auto body = boost::json::parse(r.net.calls[call].body);
+        std::size_t n = 0;
+        for (const auto& m : body.at("messages").as_array()) {
+            for (const auto& block : m.at("content").as_array()) {
+                n += block.at("type") == "redacted_thinking" &&
+                     block.at("data") == "mrs1.c2VhbGVk.bWFj";
+                n += block.at("type") == "thinking" &&
+                     block.at("signature") == "mrs1.c2VhbGVkLTI.bWFjMg";
+            }
+        }
+        return n;
+    };
+    CHECK(sealed(0) == 0);
+    CHECK(sealed(1) == 2);
+    CHECK(sealed(2) == 4);
+    // As the catalog says it can reason, it is told how much: the router makes "low" of it.
+    CHECK(boost::json::parse(r.net.calls[0].body).at("thinking").at("budget_tokens") == 2048);
+}
+
+TEST_CASE("hub: what an alias stands for decides its quirks", "[app][provider]") {
+    struct Case {
+        const char* model;
+        const char* what;
+    };
+
+    const auto c = GENERATE(Case{"coder", "resolved_model says deepseek"},
+                            Case{"flash-x", "no name says a vendor, but its seller is one"});
+    CAPTURE(c.model, c.what);
+    GatewayRig r;
+    auto request = first_step(std::string{"mar/"} + c.model);
+    r.step(request);
+    request.messages.edit(1).parts.insert(request.messages.edit(1).parts.begin(),
+                                          provider::Thinking{.text = "look first"});
+    r.step(request);
+    CHECK(r.net.calls[1].body.contains(R"("reasoning_content":"look first")"));
+}
+
+TEST_CASE("hub: the prompt size a price jumps at, where it is worth a compaction",
+          "[app][provider]") {
+    using provider::Pricing;
+    const auto model = [](Pricing pricing, std::string billing = {}) {
+        return provider::ModelInfo{
+            .id = "m", .pricing = std::move(pricing), .billing = std::move(billing)};
+    };
+    // As models.dev lists them on 2026-12-23.
+    const Pricing haiku{.in = 0.1, .out = 0.5, .steps = {{.from = 100'000, .in = 0.5, .out = 2.5}}};
+    const Pricing gpt{.in = 2, .out = 10, .steps = {{.from = 272'000, .in = 4, .out = 15}}};
+    const Pricing qwen{.in = 0.03,
+                       .out = 0.13,
+                       .steps = {{.from = 32'000, .in = 0.1, .out = 0.4},
+                                 {.from = 256'000, .in = 0.2, .out = 0.8}}};
+    const Pricing mild{.in = 0.4, .out = 2.4, .steps = {{.from = 256'000, .in = 0.5, .out = 3}}};
+    CHECK(app::dear_from(model(haiku)) == 100'000);
+    CHECK(app::dear_from(model(gpt)) == 272'000);
+    CHECK(app::dear_from(model(qwen)) == 256'000); // at 32k there is no room to work in
+    CHECK(app::dear_from(model(mild)) == 0);       // a quarter more is no reason to forget
+    CHECK(app::dear_from(model(Pricing{.in = 1, .out = 2})) == 0);
+    CHECK(app::dear_from(provider::ModelInfo{.id = "m"}) == 0);
+    CHECK(app::dear_from(model(haiku, "subscription")) == 0); // no price per token
+    CHECK(app::dear_from(model(haiku, "metered")) == 100'000);
+}
+
+TEST_CASE("hub: a name that says no vendor is learned from the reply, once", "[app][provider]") {
+    GatewayRig r;
+    auto request = first_step("mar/house-model");
+    r.step(request); // nothing is known: the generic set
+    request.messages.edit(1).parts.insert(request.messages.edit(1).parts.begin(),
+                                          provider::Thinking{.text = "look first"});
+    r.step(request);
+    CHECK_FALSE(r.net.calls[1].body.contains("reasoning_content"));
+
+    r.net.says = {{"x-router-served-model", "kimi-k3"}, {"x-router-provider", "kimi"}};
+    r.step(request);
+    r.net.says.clear();
+    r.step(request);
+    CHECK(r.net.calls[3].body.contains(R"("reasoning_content":"look first")"));
+
+    // The next lol knows it from its first request on.
+    GatewayRig next;
+    next.kv.values = r.kv.values;
+    auto again = first_step("mar/house-model");
+    again.messages = request.messages;
+    next.step(again);
+    CHECK(next.net.calls[0].body.contains(R"("reasoning_content":"look first")"));
 }
 
 TEST_CASE("hub: an answer cached by a version that probed wrongly is not used", "[app][provider]") {

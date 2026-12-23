@@ -18,6 +18,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/list_refresher.hpp"
 #include "lol/app/live_scrubber.hpp"
+#include "lol/app/loosened.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
 #include "lol/app/new_hosts.hpp"
@@ -396,9 +397,11 @@ private:
     void begin_bill(SoFar& run);
     [[nodiscard]] Earlier earlier_of(const SoFar& run);
     void keep_plan_status();
+    // Keeps what main's last request had before the conversation (sent_).
+    void note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable);
     // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
-    [[nodiscard]] std::string work_json();
-    // Stores work_json() with the session, and its status when given.
+    [[nodiscard]] WorkState work_state();
+    // Stores work_state() with the session, and its status when given.
     void save_work(std::string_view status = {});
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
@@ -493,11 +496,12 @@ private:
     [[nodiscard]] Error scrubbed(Error error) const;
     // Appends what `history` holds past the saved prefix, keys scrubbed; when a compaction or an
     // extended last message changed that prefix, the stored messages are replaced (any thread;
-    // under db_mutex_). `work` (work_json()) goes into the same transaction: a crash never leaves
-    // a todo or done-when call in the transcript without what it set.
+    // under db_mutex_). `work` (work_state()) goes into the same transaction: a crash never leaves
+    // a todo or done-when call in the transcript without what it set, nor messages beside a
+    // sent_ that is another history's.
     // So does `status`, when given. False = nothing was saved, and the log says why.
     bool save_messages(const provider::Messages& history,
-                       const std::optional<std::string>& work = {},
+                       std::optional<WorkState> work = {},
                        std::string_view status = {});
 
     // lol.db is one thread at a time; usage arrives from io threads. Declared before everything
@@ -536,6 +540,10 @@ private:
     // either; deleted in the destructor, by the guard when lol dies before that.
     std::optional<config::Scratchpad> scratchpad_;
     std::int64_t saved_last_id_ = 0; // saved_last_'s row
+    Sent saved_sent_;                // with the stored messages; guarded by db_mutex_
+    // No stored message differs from the one that was sent (a masked key, a picture left out);
+    // guarded by db_mutex_.
+    bool saved_as_sent_ = true;
     std::int64_t session_id_ = 0;
     // The session's stored secret: every model call's session key is hashed from it and the
     // provider's host (RT1), so the row id, a path or a name never leaves the machine.
@@ -597,9 +605,9 @@ private:
     // What the checkout loosened before the run, which its report leaves out (09 § No gate
     // loosening). The one slow read of a large diff, so it goes on beside the first request.
     struct GateBefore {
-        std::string commit;                                       // what it was compared with
-        std::optional<std::vector<guards::Loosening>> loosened{}; // nullopt: git did not answer
-        std::optional<Hosts> hosts{};                             // the user's own uncommitted ones
+        std::string commit;                 // what it was compared with
+        std::optional<Loosened> loosened{}; // nullopt: git did not answer
+        std::optional<Hosts> hosts{};       // the user's own uncommitted ones
     };
 
     // What `/compact` must not lose, with no run in flight.
@@ -683,6 +691,10 @@ private:
     // The conversation so far; each run builds a fresh Agent (its Goal and done_when are per
     // run) and restores this into it.
     provider::Messages history_;
+    // What history_ was last sent behind, and that request without its messages: for the next
+    // run and a /compact between two. Main's strand while a run works.
+    Sent sent_;
+    std::optional<provider::Request> last_request_;
     // Guards agent_ for cancel() from the UI thread, and main_model_ once the session is open.
     mutable std::mutex agent_mutex_;
     std::function<void()> stop_compacting_; // set while compact_now() waits

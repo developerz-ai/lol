@@ -3,6 +3,7 @@
 #include "lol/agent/ports.hpp"
 #include "lol/agent/staff.hpp"
 #include "lol/provider/message.hpp"
+#include "lol/provider/router.hpp"
 
 #include <functional>
 #include <mutex>
@@ -43,21 +44,19 @@ public:
 
     // A run starts: nothing spent above main yet.
     void begin_run();
-    // The plan is in, and this is what the run is expected to cost: at most half of that above
-    // main, what the plan took included. Never raises a limit.
-    void expect(double run_usd);
+    // Each bill of the router's, as --max-cost counts it: also of a reply that was cut off,
+    // stopped, or asked for again. Any thread.
+    void on_usage(const provider::UsageRecord& record);
     [[nodiscard]] double spent_above() const;
 
 private:
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
-    void count(std::string_view ref, std::string_view agent, const provider::Usage& usage);
 
     Deps deps_;
     const StaffLimits limits_;
     mutable std::mutex mutex_;
-    double above_limit_ = limits_.above;
     double plan_spent_ = 0;
     double above_spent_ = 0;
     bool told_ = false;     // the notice that a limit is reached

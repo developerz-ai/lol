@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -28,6 +29,24 @@ constexpr std::size_t kMaxPictureUrl = 200;
 
 bool is_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+bool is_alnum(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0;
+}
+
+bool is_xdigit(char c) {
+    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+}
+
+std::string_view trim(std::string_view s) {
+    while (!s.empty() && is_space(s.front())) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && is_space(s.back())) {
+        s.remove_suffix(1);
+    }
+    return s;
 }
 
 std::string lower(std::string_view s) {
@@ -80,6 +99,9 @@ constexpr std::array<std::string_view, 41> kBlock{
     "h6",      "header",  "hr",    "html",       "li",       "main",       "nav",
     "ol",      "p",       "pre",   "section",    "summary",  "table",      "tbody",
     "td",      "tfoot",   "th",    "thead",      "tr",       "ul"};
+
+constexpr std::array<std::string_view, 8> kTableParts{
+    "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption"};
 
 // Page chrome, never content.
 constexpr std::array<std::string_view, 21> kDrop{"script",
@@ -140,18 +162,95 @@ constexpr std::array<std::string_view, 25> kBoilerplate{"cookie",
 
 struct Entity {
     std::string_view name;
-    std::string_view utf8;
+    std::uint16_t code;
 };
 
-constexpr std::array<Entity, 32> kEntities{{
-    {"amp", "&"},   {"lt", "<"},     {"gt", ">"},    {"quot", "\""},  {"apos", "'"},
-    {"nbsp", " "},  {"mdash", "—"},  {"ndash", "–"}, {"hellip", "…"}, {"copy", "©"},
-    {"reg", "®"},   {"trade", "™"},  {"laquo", "«"}, {"raquo", "»"},  {"lsquo", "‘"},
-    {"rsquo", "’"}, {"ldquo", "“"},  {"rdquo", "”"}, {"middot", "·"}, {"bull", "•"},
-    {"times", "×"}, {"divide", "÷"}, {"deg", "°"},   {"euro", "€"},   {"pound", "£"},
-    {"yen", "¥"},   {"cent", "¢"},   {"sect", "§"},  {"para", "¶"},   {"larr", "←"},
-    {"rarr", "→"},  {"shy", ""},
+// HTML 4's named characters, and the ones of HTML 5 that documentation generators write for
+// punctuation. In byte order, for a binary search.
+constexpr std::array<Entity, 297> kEntities{{
+    {"AElig", 0xC6},     {"AMP", 0x26},       {"Aacute", 0xC1},   {"Acirc", 0xC2},
+    {"Agrave", 0xC0},    {"Alpha", 0x391},    {"Aring", 0xC5},    {"Atilde", 0xC3},
+    {"Auml", 0xC4},      {"Beta", 0x392},     {"COPY", 0xA9},     {"Ccedil", 0xC7},
+    {"Chi", 0x3A7},      {"Dagger", 0x2021},  {"Delta", 0x394},   {"ETH", 0xD0},
+    {"Eacute", 0xC9},    {"Ecirc", 0xCA},     {"Egrave", 0xC8},   {"Epsilon", 0x395},
+    {"Eta", 0x397},      {"Euml", 0xCB},      {"GT", 0x3E},       {"Gamma", 0x393},
+    {"Hat", 0x5E},       {"Iacute", 0xCD},    {"Icirc", 0xCE},    {"Igrave", 0xCC},
+    {"Iota", 0x399},     {"Iuml", 0xCF},      {"Kappa", 0x39A},   {"LT", 0x3C},
+    {"Lambda", 0x39B},   {"Mu", 0x39C},       {"NewLine", 0xA},   {"Ntilde", 0xD1},
+    {"Nu", 0x39D},       {"OElig", 0x152},    {"Oacute", 0xD3},   {"Ocirc", 0xD4},
+    {"Ograve", 0xD2},    {"Omega", 0x3A9},    {"Omicron", 0x39F}, {"Oslash", 0xD8},
+    {"Otilde", 0xD5},    {"Ouml", 0xD6},      {"Phi", 0x3A6},     {"Pi", 0x3A0},
+    {"Prime", 0x2033},   {"Psi", 0x3A8},      {"QUOT", 0x22},     {"REG", 0xAE},
+    {"Rho", 0x3A1},      {"Scaron", 0x160},   {"Sigma", 0x3A3},   {"THORN", 0xDE},
+    {"Tab", 0x9},        {"Tau", 0x3A4},      {"Theta", 0x398},   {"Uacute", 0xDA},
+    {"Ucirc", 0xDB},     {"Ugrave", 0xD9},    {"Upsilon", 0x3A5}, {"Uuml", 0xDC},
+    {"Xi", 0x39E},       {"Yacute", 0xDD},    {"Yuml", 0x178},    {"Zeta", 0x396},
+    {"aacute", 0xE1},    {"acirc", 0xE2},     {"acute", 0xB4},    {"aelig", 0xE6},
+    {"agrave", 0xE0},    {"alefsym", 0x2135}, {"alpha", 0x3B1},   {"amp", 0x26},
+    {"and", 0x2227},     {"ang", 0x2220},     {"apos", 0x27},     {"aring", 0xE5},
+    {"ast", 0x2A},       {"asymp", 0x2248},   {"atilde", 0xE3},   {"auml", 0xE4},
+    {"bdquo", 0x201E},   {"beta", 0x3B2},     {"brvbar", 0xA6},   {"bsol", 0x5C},
+    {"bull", 0x2022},    {"cap", 0x2229},     {"ccedil", 0xE7},   {"cedil", 0xB8},
+    {"cent", 0xA2},      {"check", 0x2713},   {"chi", 0x3C7},     {"circ", 0x2C6},
+    {"clubs", 0x2663},   {"colon", 0x3A},     {"comma", 0x2C},    {"commat", 0x40},
+    {"cong", 0x2245},    {"copy", 0xA9},      {"crarr", 0x21B5},  {"cross", 0x2717},
+    {"cup", 0x222A},     {"curren", 0xA4},    {"dArr", 0x21D3},   {"dagger", 0x2020},
+    {"darr", 0x2193},    {"deg", 0xB0},       {"delta", 0x3B4},   {"diams", 0x2666},
+    {"divide", 0xF7},    {"dollar", 0x24},    {"eacute", 0xE9},   {"ecirc", 0xEA},
+    {"egrave", 0xE8},    {"empty", 0x2205},   {"emsp", 0x2003},   {"ensp", 0x2002},
+    {"epsilon", 0x3B5},  {"equals", 0x3D},    {"equiv", 0x2261},  {"eta", 0x3B7},
+    {"eth", 0xF0},       {"euml", 0xEB},      {"euro", 0x20AC},   {"excl", 0x21},
+    {"exist", 0x2203},   {"fnof", 0x192},     {"forall", 0x2200}, {"frac12", 0xBD},
+    {"frac14", 0xBC},    {"frac34", 0xBE},    {"frasl", 0x2044},  {"gamma", 0x3B3},
+    {"ge", 0x2265},      {"geq", 0x2265},     {"grave", 0x60},    {"gt", 0x3E},
+    {"hArr", 0x21D4},    {"harr", 0x2194},    {"hearts", 0x2665}, {"hellip", 0x2026},
+    {"iacute", 0xED},    {"icirc", 0xEE},     {"iexcl", 0xA1},    {"igrave", 0xEC},
+    {"image", 0x2111},   {"infin", 0x221E},   {"int", 0x222B},    {"iota", 0x3B9},
+    {"iquest", 0xBF},    {"isin", 0x2208},    {"iuml", 0xEF},     {"kappa", 0x3BA},
+    {"lArr", 0x21D0},    {"lambda", 0x3BB},   {"lang", 0x27E8},   {"laquo", 0xAB},
+    {"larr", 0x2190},    {"lbrace", 0x7B},    {"lbrack", 0x5B},   {"lceil", 0x2308},
+    {"lcub", 0x7B},      {"ldquo", 0x201C},   {"le", 0x2264},     {"leq", 0x2264},
+    {"lfloor", 0x230A},  {"lowast", 0x2217},  {"lowbar", 0x5F},   {"loz", 0x25CA},
+    {"lpar", 0x28},      {"lrm", 0x200E},     {"lsaquo", 0x2039}, {"lsqb", 0x5B},
+    {"lsquo", 0x2018},   {"lt", 0x3C},        {"macr", 0xAF},     {"mdash", 0x2014},
+    {"micro", 0xB5},     {"middot", 0xB7},    {"minus", 0x2212},  {"mu", 0x3BC},
+    {"nabla", 0x2207},   {"nbsp", 0xA0},      {"ndash", 0x2013},  {"ne", 0x2260},
+    {"ni", 0x220B},      {"not", 0xAC},       {"notin", 0x2209},  {"nsub", 0x2284},
+    {"ntilde", 0xF1},    {"nu", 0x3BD},       {"num", 0x23},      {"oacute", 0xF3},
+    {"ocirc", 0xF4},     {"oelig", 0x153},    {"ograve", 0xF2},   {"oline", 0x203E},
+    {"omega", 0x3C9},    {"omicron", 0x3BF},  {"oplus", 0x2295},  {"or", 0x2228},
+    {"ordf", 0xAA},      {"ordm", 0xBA},      {"oslash", 0xF8},   {"otilde", 0xF5},
+    {"otimes", 0x2297},  {"ouml", 0xF6},      {"para", 0xB6},     {"part", 0x2202},
+    {"percnt", 0x25},    {"period", 0x2E},    {"permil", 0x2030}, {"perp", 0x22A5},
+    {"phi", 0x3C6},      {"pi", 0x3C0},       {"piv", 0x3D6},     {"plus", 0x2B},
+    {"plusmn", 0xB1},    {"pound", 0xA3},     {"prime", 0x2032},  {"prod", 0x220F},
+    {"prop", 0x221D},    {"psi", 0x3C8},      {"quest", 0x3F},    {"quot", 0x22},
+    {"rArr", 0x21D2},    {"radic", 0x221A},   {"rang", 0x27E9},   {"raquo", 0xBB},
+    {"rarr", 0x2192},    {"rbrace", 0x7D},    {"rbrack", 0x5D},   {"rceil", 0x2309},
+    {"rcub", 0x7D},      {"rdquo", 0x201D},   {"real", 0x211C},   {"reg", 0xAE},
+    {"rfloor", 0x230B},  {"rho", 0x3C1},      {"rlm", 0x200F},    {"rpar", 0x29},
+    {"rsaquo", 0x203A},  {"rsqb", 0x5D},      {"rsquo", 0x2019},  {"sbquo", 0x201A},
+    {"scaron", 0x161},   {"sdot", 0x22C5},    {"sect", 0xA7},     {"semi", 0x3B},
+    {"shy", 0xAD},       {"sigma", 0x3C3},    {"sigmaf", 0x3C2},  {"sim", 0x223C},
+    {"sol", 0x2F},       {"spades", 0x2660},  {"star", 0x2606},   {"starf", 0x2605},
+    {"sub", 0x2282},     {"sube", 0x2286},    {"sum", 0x2211},    {"sup", 0x2283},
+    {"sup1", 0xB9},      {"sup2", 0xB2},      {"sup3", 0xB3},     {"supe", 0x2287},
+    {"szlig", 0xDF},     {"tau", 0x3C4},      {"there4", 0x2234}, {"theta", 0x3B8},
+    {"thetasym", 0x3D1}, {"thinsp", 0x2009},  {"thorn", 0xFE},    {"tilde", 0x2DC},
+    {"times", 0xD7},     {"trade", 0x2122},   {"uArr", 0x21D1},   {"uacute", 0xFA},
+    {"uarr", 0x2191},    {"ucirc", 0xFB},     {"ugrave", 0xF9},   {"uml", 0xA8},
+    {"upsih", 0x3D2},    {"upsilon", 0x3C5},  {"uuml", 0xFC},     {"verbar", 0x7C},
+    {"vert", 0x7C},      {"weierp", 0x2118},  {"xi", 0x3BE},      {"yacute", 0xFD},
+    {"yen", 0xA5},       {"yuml", 0xFF},      {"zeta", 0x3B6},    {"zwj", 0x200D},
+    {"zwnj", 0x200C},
 }};
+static_assert(std::ranges::is_sorted(kEntities, {}, &Entity::name));
+
+// Windows-1252's 0x80–0x9F; the five holes keep their C1 code point, as browsers do.
+constexpr std::array<std::uint16_t, 32> kHigh{
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+    0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+    0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
 
 void append_utf8(std::string& out, unsigned cp) {
     if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
@@ -172,6 +271,24 @@ void append_utf8(std::string& out, unsigned cp) {
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
+}
+
+// A character reference's character: 0x80–0x9F mean Windows-1252 (WHATWG), a fixed-width or
+// no-break space is a space, a soft hyphen nothing.
+void append_reference(std::string& out, unsigned code) {
+    if (code >= 0x80 && code < 0xA0) {
+        append_utf8(out, kHigh.at(code - 0x80U));
+    } else if (code == 0xA0 || code == 0x2002 || code == 0x2003 || code == 0x2009) {
+        out.push_back(' ');
+    } else if (code != 0xAD) {
+        append_utf8(out, code);
+    }
+}
+
+// The characters browsers read from their name also without its `;`: Latin-1's, and `& < > "`.
+bool ends_itself(unsigned code) {
+    return (code >= 0xA0 && code <= 0xFF) || code == '&' || code == '<' || code == '>' ||
+           code == '"';
 }
 
 class Builder {
@@ -227,11 +344,24 @@ private:
         pos_ = at == std::string_view::npos ? html_.size() : at + token.size();
     }
 
+    // A comment, from its `<!--`: `<!-->` is a whole one, and `--!>` ends one too.
+    void skip_comment() {
+        for (auto at = html_.find("--", pos_ + 2); at != std::string_view::npos;
+             at = html_.find("--", at + 1)) {
+            const auto after = html_.substr(at + 2, 2);
+            // The opening `--` may be the closing one only in `<!-->`.
+            if (after.starts_with('>') || (after == "!>" && at >= pos_ + 4)) {
+                pos_ = at + (after.starts_with('>') ? 3 : 4);
+                return;
+            }
+        }
+        pos_ = html_.size();
+    }
+
     std::string name() {
         const auto start = pos_;
-        while (pos_ < html_.size() &&
-               (std::isalnum(static_cast<unsigned char>(html_[pos_])) != 0 || html_[pos_] == '-' ||
-                html_[pos_] == ':' || html_[pos_] == '_')) {
+        while (pos_ < html_.size() && (is_alnum(html_[pos_]) || html_[pos_] == '-' ||
+                                       html_[pos_] == ':' || html_[pos_] == '_')) {
             ++pos_;
         }
         return lower(html_.substr(start, pos_ - start));
@@ -239,8 +369,7 @@ private:
 
     void tag() {
         if (html_.substr(pos_).starts_with("<!--")) {
-            pos_ += 4;
-            skip_past("-->");
+            skip_comment();
             return;
         }
         if (pos_ + 1 < html_.size() && (html_[pos_ + 1] == '!' || html_[pos_ + 1] == '?')) {
@@ -336,6 +465,14 @@ private:
         if (in(tag, kBlock) && top()->tag == "p") {
             stack_.pop_back();
         }
+        if (tag == "a") { // links do not nest: one left open ends here, within its own block
+            for (auto i = stack_.size(); i-- > 1 && !in(stack_[i]->tag, kBlock);) {
+                if (stack_[i]->tag == "a") {
+                    stack_.resize(i);
+                    return;
+                }
+            }
+        }
         if (tag == "li") {
             close_upto({"li"}, {"ul", "ol", "table"});
         } else if (tag == "dt" || tag == "dd") {
@@ -420,11 +557,26 @@ private:
             templates_ -= templates_ > 0 ? 1 : 0;
             return;
         }
+        if (tag == "body" || tag == "html") {
+            return; // what comes after them is still the page
+        }
+        // An end tag does not reach out of its table, nor out of its cell but for the table's
+        // parts.
+        const bool part = in(tag, kTableParts);
         for (auto i = stack_.size(); i-- > 1;) {
-            if (stack_[i]->tag == tag) {
+            const auto& around = stack_[i]->tag;
+            if (around == tag) {
                 stack_.resize(i);
                 return;
             }
+            if (around == "table" || (!part && in(around, kTableParts))) {
+                break;
+            }
+        }
+        if (tag == "br" || tag == "p") { // a stray one still breaks the line
+            auto node = std::make_unique<Node>();
+            node->tag = tag;
+            open(std::move(node), true);
         }
     }
 
@@ -600,6 +752,10 @@ std::size_t collapsed_size(std::string_view s) {
     return n;
 }
 
+bool is_link(const Node& n) {
+    return n.tag == "a" && n.has_attr("href");
+}
+
 bool content_root(const Node& n) {
     return n.tag == "main" || n.attr("role") == "main";
 }
@@ -613,36 +769,56 @@ void each_element(Node& n, const std::function<void(Node&)>& f) {
     }
 }
 
+// The text bytes below every node, hidden or not (measure() replaces them with what it finds).
+std::size_t weigh(Node& n) {
+    n.facts.text = collapsed_size(n.text);
+    for (auto& c : n.children) {
+        n.facts.text += weigh(*c);
+    }
+    return n.facts.text;
+}
+
 // Marks the ancestors of the page's main content: of <main> (or role=main) when there is one, else
-// of every <article>.
+// of every <article>, else of what is in a <form> that holds most of the page (ASP.NET wraps every
+// page in one).
 void mark_content(Node& root) {
     std::vector<Node*> mains;
     std::vector<Node*> articles;
+    std::vector<Node*> forms;
+    const auto all = weigh(root);
     each_element(root, [&](Node& n) {
         if (content_root(n)) {
             mains.push_back(&n);
         } else if (n.tag == "article") {
             articles.push_back(&n);
+        } else if (n.tag == "form" && n.facts.text > all / 2 && !n.children.empty()) {
+            forms.push_back(n.children.front().get());
         }
     });
-    for (Node* n : mains.empty() ? articles : mains) {
+    for (Node* n : !mains.empty() ? mains : !articles.empty() ? articles : forms) {
         for (Node* p = n->parent; p != nullptr && !p->facts.holds_main; p = p->parent) {
             p->facts.holds_main = true;
         }
     }
 }
 
-// The text of n without the parts `dropped` names.
-std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
+void append_kept(const Node& n, bool (*dropped)(const Node&), std::string& out) {
     if (n.is_text()) {
-        return n.text;
+        out += n.text;
+        return;
     }
-    std::string out = n.tag == "br" ? "\n" : "";
+    out += n.tag == "br" ? "\n" : "";
     for (const auto& c : n.children) {
         if (!dropped(*c)) {
-            out += kept_text(*c, dropped);
+            append_kept(*c, dropped, out);
         }
     }
+}
+
+// The text of n without the parts `dropped` names.
+std::string kept_text(const Node& n, bool (*dropped)(const Node&)) {
+    std::string out;
+    append_kept(n, dropped, out);
     return out;
 }
 
@@ -689,7 +865,7 @@ void measure(Node& n, bool inside_chrome) {
         n.facts.holds_code =
             n.facts.holds_code || f.holds_code || c->tag == "table" || c->tag == "pre" || f.sample;
         text += c->facts.text;
-        links += c->tag == "a" ? c->facts.text : c->facts.links;
+        links += is_link(*c) ? c->facts.text : c->facts.links;
     }
     n.facts.text = n.facts.chrome ? 0 : text;
     n.facts.links = n.facts.chrome ? 0 : links;
@@ -763,10 +939,20 @@ std::string code_text(const Node& n) {
     return kept_text(n, unseen);
 }
 
-// Shown on lines of its own.
+// The number an attribute holds, else `otherwise`.
+template <typename T>
+T number(const Node& n, std::string_view name, T otherwise) {
+    const auto text = n.attr(name);
+    (void)std::from_chars(text.data(), text.data() + text.size(), otherwise); // unchanged on error
+    return otherwise;
+}
+
+// Shown on lines of its own. An <a> that leads nowhere marks a place, often without an end tag:
+// what comes after it is no part of a line.
 bool stands_alone(const Node& n) {
     return !n.is_text() &&
-           (in(n.tag, kBlock) || n.facts.sample || (n.facts.holds_block && !in(n.tag, kInline)));
+           (in(n.tag, kBlock) || n.facts.sample ||
+            (n.facts.holds_block && (!in(n.tag, kInline) || (n.tag == "a" && !is_link(n)))));
 }
 
 // The mark a heading's link to itself shows on hover; any other text may be a footnote's.
@@ -859,6 +1045,7 @@ private:
     // The link as it is written: a path when it stays on the page's host. Empty for one that leads
     // nowhere: within the page, a script, a form's worth of query.
     [[nodiscard]] std::string href(std::string_view raw) const {
+        raw = trim(raw);
         if (raw.empty() || raw.front() == '#' || lower(raw.substr(0, 11)) == "javascript:" ||
             raw.starts_with("data:")) {
             return {};
@@ -932,10 +1119,20 @@ private:
         if (n.tag == "img") {
             return n.has_class("avatar") ? std::string() : picture(n); // its owner's name is by it
         }
+        if (n.tag == "code" || n.tag == "pre" || n.tag == "kbd" || n.tag == "samp" ||
+            n.tag == "tt") {
+            // A delimiter longer than any backtick run inside, padded when the code touches one.
+            const auto code = collapse(code_text(n));
+            const std::string ticks(backtick_run(code) + 1, '`');
+            const auto pad = code.starts_with('`') || code.ends_with('`') ? " " : "";
+            return code.empty() ? code : std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks);
+        }
+        links_open_ += is_link(n) ? 1 : 0;
         std::string inner;
         for (const auto& c : n.children) {
             inner += inline_text(*c);
         }
+        links_open_ -= is_link(n) ? 1 : 0;
         const auto trimmed = collapse(inner);
         if (n.tag == "a") {
             const auto raw = n.attr("href");
@@ -954,51 +1151,58 @@ private:
         if (n.tag == "em" || n.tag == "i") {
             return std::format("*{}*", trimmed);
         }
-        if (n.tag == "code" || n.tag == "pre" || n.tag == "kbd" || n.tag == "samp" ||
-            n.tag == "tt") {
-            const auto raw = code_text(n);
-            // A delimiter longer than any backtick run inside, padded when the code touches one.
-            const auto code = collapse(raw);
-            const std::string ticks(backtick_run(code) + 1, '`');
-            const auto pad = code.starts_with('`') || code.ends_with('`') ? " " : "";
-            return std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks);
-        }
         return inner;
     }
 
-    std::string list(const Node& n) {
-        std::string out;
-        int index = 1;
-        const bool ordered = n.tag == "ol";
+    struct List {
+        bool ordered = false;
+        std::int64_t next = 1; // the next item's number
+        std::size_t width = 0; // of the last item's marker
+        std::string out{};
+    };
+
+    // The items below n, those in a wrapper (a <div>, a page's own element) included. Anything else
+    // there, as a list written beside its item, goes below the item before it.
+    void items(const Node& n, List& list) {
         for (const auto& c : n.children) {
-            if (c->is_text() || c->tag != "li" || unseen(*c)) {
+            if (unseen(*c)) {
                 continue;
             }
-            const auto marker = ordered ? std::format("{}. ", index++) : std::string("- ");
-            const auto body = blocks(*c, "\n");
-            if (body.empty()) {
+            std::string marker;
+            std::string body;
+            if (c->tag == "li") {
+                body = blocks(*c, "\n");
+                if (body.empty()) {
+                    continue;
+                }
+                list.next = c->has_attr("value") ? number(*c, "value", 0) : list.next;
+                marker = list.ordered ? std::format("{}. ", list.next++) : "- ";
+                list.width = marker.size();
+            } else if (c->tag != "ul" && c->tag != "ol" &&
+                       std::ranges::any_of(c->children,
+                                           [](const auto& k) { return k->tag == "li"; })) {
+                items(*c, list);
                 continue;
+            } else {
+                body = stands_alone(*c) ? block(*c) : tidy(inline_text(*c));
+                if (body.empty()) {
+                    continue;
+                }
+                marker.assign(list.width, ' ');
             }
-            const std::string indent(marker.size(), ' ');
-            bool first = true;
-            std::size_t i = 0;
-            while (i <= body.size()) {
-                const auto nl = body.find('\n', i);
-                const auto line = std::string_view(body).substr(
-                    i, nl == std::string::npos ? std::string::npos : nl - i);
-                if (!out.empty()) {
-                    out += '\n';
-                }
-                out += first ? marker : indent;
-                out += line;
-                first = false;
-                if (nl == std::string::npos) {
-                    break;
-                }
-                i = nl + 1;
+            for (const auto line : std::views::split(body, '\n')) {
+                list.out += list.out.empty() ? "" : "\n";
+                list.out += marker;
+                list.out += std::string_view(line);
+                marker.assign(list.width, ' ');
             }
         }
-        return out;
+    }
+
+    std::string list(const Node& n) {
+        List all{.ordered = n.tag == "ol", .next = number(n, "start", 1)};
+        items(n, all);
+        return std::move(all.out);
     }
 
     // GitHub's diff table: one line of code a row, the sign in a class name.
@@ -1011,13 +1215,14 @@ private:
                 }
                 std::string line;
                 for (const auto& c : td->children) {
-                    auto text = code_text(*c);
+                    const auto text = code_text(*c);
                     // A line break in the cell's own text, and the indentation after it, is markup.
-                    for (auto nl = text.find('\n'); c->is_text() && nl != std::string::npos;
-                         nl = text.find('\n')) {
-                        text.erase(nl, text.find_first_not_of(" \t\r\n", nl) - nl);
+                    for (std::size_t at = 0; c->is_text() && at < text.size();) {
+                        const auto nl = std::min(text.find('\n', at), text.size());
+                        line.append(text, at, nl - at);
+                        at = text.find_first_not_of(" \t\r\n", nl);
                     }
-                    line += text;
+                    line += c->is_text() ? "" : text;
                 }
                 std::erase(line, '\n');
                 out += td->has_class("blob-code-addition")   ? '+'
@@ -1080,12 +1285,22 @@ private:
         }
         std::size_t width = 0;
         bool cut = false;
+        // How many more rows the cell above reaches into, per column: its place there stays blank,
+        // so the cells beside it stay under their headers.
+        std::array<std::size_t, kMaxTableColumns> held{};
         for (const auto* tr : trs) {
             std::vector<std::string> cells;
+            const auto skip_held = [&] {
+                while (cells.size() < held.size() && held[cells.size()] > 0) {
+                    --held[cells.size()];
+                    cells.emplace_back();
+                }
+            };
             for (const auto& td : tr->children) {
                 if ((td->tag != "td" && td->tag != "th") || not_rendered(*td)) {
                     continue;
                 }
+                skip_held();
                 if (cells.size() >= kMaxTableColumns) {
                     cut = true; // the row is full: the rest is never rendered
                     break;
@@ -1104,22 +1319,24 @@ private:
                     }
                     escaped += ch;
                 }
+                const auto first = cells.size();
                 cells.push_back(std::move(escaped));
                 // colspan=N fills N columns, so the cells after it stay under their headers.
-                std::size_t span = 1;
-                const auto cs = td->attr("colspan");
-                (void)std::from_chars(cs.data(), cs.data() + cs.size(), span);
-                for (std::size_t k = 1;
-                     k < std::clamp(span, 1UZ, kMaxTableColumns) && cells.size() < kMaxTableColumns;
-                     ++k) {
-                    cells.emplace_back();
+                cells.resize(
+                    std::min(first + std::clamp(number(*td, "colspan", 1UZ), 1UZ, kMaxTableColumns),
+                             kMaxTableColumns));
+                const auto rows_down = number(*td, "rowspan", 1UZ); // 0: to the last one
+                std::fill(held.begin() + static_cast<std::ptrdiff_t>(first),
+                          held.begin() + static_cast<std::ptrdiff_t>(cells.size()),
+                          rows_down == 0 ? trs.size() : rows_down - 1);
+            }
+            for (auto k = cells.size(); k < held.size(); ++k) {
+                if (held[k] > 0) {
+                    --held[k];
+                    cells.resize(k + 1);
                 }
             }
             if (!cells.empty()) {
-                if (cells.size() > kMaxTableColumns) {
-                    cells.resize(kMaxTableColumns);
-                    cut = true;
-                }
                 width = std::max(width, cells.size());
                 rows.push_back(std::move(cells));
             }
@@ -1193,8 +1410,8 @@ private:
             const auto cls = x->attr("class");
             for (const std::string_view prefix : {"language-", "lang-"}) {
                 if (const auto at = cls.find(prefix); at != std::string_view::npos) {
-                    auto rest = cls.substr(at + prefix.size());
-                    return std::string(rest.substr(0, rest.find(' ')));
+                    const auto rest = cls.substr(at + prefix.size());
+                    return std::string(rest.substr(0, rest.find_first_of(" \t\r\n\f`")));
                 }
             }
         }
@@ -1204,22 +1421,20 @@ private:
     std::string block(const Node& n) {
         const auto& t = n.tag;
         if (t.size() == 2 && t[0] == 'h' && t[1] >= '1' && t[1] <= '6') {
-            const auto text = tidy(blocks(n, " "));
-            return text.empty() ? std::string()
-                                : std::string(static_cast<std::size_t>(t[1] - '0'), '#') + " " +
-                                      collapse(text);
+            auto text = collapse(blocks(n, " "));
+            if (text.empty() || links_open_ > 0) { // in a link it is the link's text
+                return text;
+            }
+            return std::string(static_cast<std::size_t>(t[1] - '0'), '#') + " " + text;
         }
         if (t == "ul" || t == "ol") {
             return list(n);
         }
         if (t == "pre" || n.facts.sample) {
             auto raw = code_text(n);
-            while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
-                raw.pop_back();
-            }
-            while (!raw.empty() && raw.front() == '\n') {
-                raw.erase(0, 1);
-            }
+            std::erase(raw, '\r');
+            raw.erase(raw.find_last_not_of('\n') + 1);
+            raw.erase(0, raw.find_first_not_of('\n'));
             // A fence longer than any backtick run in the sample, so ``` inside cannot close it.
             const std::string fence(std::max(3UZ, backtick_run(raw) + 1), '`');
             return raw.empty() ? std::string()
@@ -1245,7 +1460,12 @@ private:
             return inner.empty() ? std::string() : out;
         }
         if (t == "table") {
-            return table(n);
+            std::string caption;
+            for (const auto& c : n.children) {
+                caption += c->tag == "caption" && !unseen(*c) ? collapse(blocks(*c, " ")) : "";
+            }
+            const auto rows = table(n);
+            return caption + (caption.empty() || rows.empty() ? "" : "\n\n") + rows;
         }
         if (t == "hr") {
             return "---";
@@ -1264,6 +1484,7 @@ private:
     std::string page_;   // without its fragment
     std::string origin_; // scheme://host[:port] of the page
     std::unordered_set<std::string> linked_;
+    int links_open_ = 0; // links around what is being written
 };
 
 // At most one blank line between blocks, but never inside a fenced code block: a sample's blank
@@ -1357,53 +1578,45 @@ std::string decode_entities(std::string_view text) {
             break;
         }
         out.append(text.substr(i, amp - i));
-        // Look for the ';' only inside the 32-byte entity window: a text full of bare '&' stays
-        // linear.
-        const auto window = text.substr(amp, 33);
-        const auto rel = window.find(';');
-        const auto semi = rel == std::string_view::npos ? rel : amp + rel;
-        if (semi == std::string_view::npos) {
-            out.push_back('&');
-            i = amp + 1;
-            continue;
-        }
-        const auto name = text.substr(amp + 1, semi - amp - 1);
-        bool done = false;
-        if (!name.empty() && name.front() == '#') {
-            unsigned cp = 0;
-            const bool hex = name.size() > 1 && (name[1] == 'x' || name[1] == 'X');
-            const auto digits = name.substr(hex ? 2 : 1);
-            const auto r =
-                std::from_chars(digits.data(), digits.data() + digits.size(), cp, hex ? 16 : 10);
-            if (!digits.empty() && r.ec == std::errc{} && r.ptr == digits.data() + digits.size()) {
-                append_utf8(out, cp);
-                done = true;
+        i = amp + 1;
+        const bool numeric = text.substr(i).starts_with('#');
+        const bool hex =
+            numeric && i + 1 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X');
+        const auto start = i + (hex ? 2 : numeric ? 1 : 0);
+        if (numeric) {
+            unsigned code = 0;
+            const auto* first = text.data() + start;
+            const auto r = std::from_chars(first, text.data() + text.size(), code, hex ? 16 : 10);
+            if (r.ptr == first) {
+                out.push_back('&');
+                continue;
             }
+            append_reference(out, r.ec == std::errc{} ? code : 0); // 0: U+FFFD
+            i = start + static_cast<std::size_t>(r.ptr - first);
         } else {
-            for (const auto& e : kEntities) {
-                if (e.name == name) {
-                    out.append(e.utf8);
-                    done = true;
-                    break;
-                }
+            // No name is longer than the window: a text full of bare '&' stays linear.
+            const auto window = text.substr(start, 16);
+            const auto name =
+                window.substr(0,
+                              static_cast<std::size_t>(std::ranges::find_if_not(window, is_alnum) -
+                                                       window.begin()));
+            const auto* e = std::ranges::lower_bound(kEntities, name, {}, &Entity::name);
+            const char after = start + name.size() < text.size() ? text[start + name.size()] : ' ';
+            // Without its `;`, never before a `=`: a query's `&copy=2`.
+            if (e == kEntities.end() || e->name != name ||
+                (after != ';' && (after == '=' || !ends_itself(e->code)))) {
+                out.push_back('&');
+                continue;
             }
+            append_reference(out, e->code);
+            i = start + name.size();
         }
-        if (done) {
-            i = semi + 1;
-        } else {
-            out.push_back('&');
-            i = amp + 1;
-        }
+        i += i < text.size() && text[i] == ';' ? 1 : 0;
     }
     return out;
 }
 
 std::string windows1252_to_utf8(std::string_view text) {
-    // 0x80–0x9F; the five holes keep their C1 code point, as browsers do.
-    static constexpr std::array<std::uint16_t, 32> kHigh{
-        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
-        0x2039, 0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
-        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
     std::string out;
     out.reserve(text.size() + text.size() / 8);
     for (const char ch : text) {
@@ -1419,16 +1632,41 @@ std::string windows1252_to_utf8(std::string_view text) {
     return out;
 }
 
+std::string encode_url(std::string_view url) {
+    url = trim(url);
+    const auto scheme = url.find("://");
+    const auto host = url.starts_with("//")               ? 2UZ
+                      : scheme < url.find_first_of("/?#") ? scheme + 3
+                                                          : std::string_view::npos;
+    // Brackets are an IPv6 host's; anywhere else they are data.
+    const auto path =
+        host == std::string_view::npos ? 0 : std::min(url.find_first_of("/?#", host), url.size());
+    constexpr std::string_view kNever = "\"<>\\^`{|}";
+    std::string out;
+    out.reserve(url.size());
+    bool fragment = false;
+    for (std::size_t i = 0; i < url.size(); ++i) {
+        const auto c = static_cast<unsigned char>(url[i]);
+        if (c == '\t' || c == '\n' || c == '\r') {
+            continue; // as browsers do: a URL wrapped over lines
+        }
+        const bool escape =
+            c == '%' && i + 2 < url.size() && is_xdigit(url[i + 1]) && is_xdigit(url[i + 2]);
+        if (c <= 0x20 || c >= 0x7F || kNever.contains(url[i]) || (c == '%' && !escape) ||
+            ((c == '[' || c == ']') && i >= path) || (c == '#' && std::exchange(fragment, true))) {
+            out += std::format("%{:02X}", c);
+        } else {
+            out += url[i];
+        }
+    }
+    return out;
+}
+
 std::optional<std::string> resolve_url(std::string_view base, std::string_view ref) {
-    auto b = boost::urls::parse_uri(base);
-    std::string trimmed(ref);
-    while (!trimmed.empty() && is_space(trimmed.front())) {
-        trimmed.erase(0, 1);
-    }
-    while (!trimmed.empty() && is_space(trimmed.back())) {
-        trimmed.pop_back();
-    }
-    auto r = boost::urls::parse_uri_reference(trimmed);
+    const auto from = encode_url(base);
+    const auto to = encode_url(ref);
+    auto b = boost::urls::parse_uri(from);
+    auto r = boost::urls::parse_uri_reference(to);
     if (!r) {
         return std::nullopt;
     }
@@ -1449,6 +1687,12 @@ Page extract(std::string_view html,
              std::string_view base_url,
              bool main_only,
              std::stop_token stop) {
+    std::string clean;
+    if (html.contains('\0')) { // as browsers drop it
+        clean = html;
+        std::erase(clean, '\0');
+        html = clean;
+    }
     const auto doc = parse_html(html);
     Page page;
     if (stop.stop_requested()) {
@@ -1516,7 +1760,9 @@ Page extract(std::string_view html,
 }
 
 std::optional<std::string> meta_refresh(std::string_view html) {
-    const auto doc = parse_html(html);
+    // It stands in the head. The tree of a whole page of megabytes would hold the caller's strand.
+    constexpr std::size_t kHead = 64UZ * 1024;
+    const auto doc = parse_html(html.substr(0, html.find('<', kHead)));
     for (const auto* m : find_all(*doc, "meta")) {
         if (lower(m->attr("http-equiv")) != "refresh") {
             continue;

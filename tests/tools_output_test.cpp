@@ -262,14 +262,62 @@ TEST_CASE("the spilled log is for its owner only, one from an older lol too", "[
 }
 
 TEST_CASE("a long line is cut between characters", "[tools][output]") {
-    // a valid line whose 4 KiB cut lands inside a three-byte character
+    // a valid line with both cuts inside a three-byte character
     lol::test::TempDir dir;
     OutputCapture c(dir / "x.log");
-    c.feed(std::string(4095, 'a') + "\u20AC\u20AC tail\n");
+    c.feed(std::string(3071, 'a') + "\u20AC" + std::string(3000, 'b') + "\u20AC" +
+           std::string(1022, 'c') + "\n");
     c.finish();
     const auto text = c.render();
-    CHECK(text.starts_with(std::string(4095, 'a') + " …[line cut]"));
+    CHECK(text.starts_with(std::string(3071, 'a') + " …[line cut]… " + std::string(1022, 'c')));
     CHECK(lol::simd::valid_utf8(text) == text);
+}
+
+TEST_CASE("the end of a long line is shown: the error is often there", "[tools][output]") {
+    lol::test::TempDir dir;
+    for (const std::size_t size : {5'000UZ, 65'536UZ, 200'000UZ}) {
+        INFO(size);
+        OutputCapture c(dir / std::format("{}.log", size));
+        const auto json =
+            "{\"log\":\"" + std::string(size, 'v') + "\",\"error\":\"no such table\"}";
+        for (std::size_t at = 0; at < json.size(); at += 3000) {
+            c.feed(std::string_view(json).substr(at, 3000));
+        }
+        CHECK(c.render().contains("\"error\":\"no such table\"}")); // still running
+        CHECK(c.render().size() < 5'000);
+        c.finish();
+        CHECK(c.render().starts_with("{\"log\":\"vvv"));
+        CHECK(c.render().contains("\"error\":\"no such table\"}"));
+        // a reminder has less room than the line needs: its end, never nothing
+        CHECK(c.tail_text(5, 60).ends_with("\"error\":\"no such table\"}"));
+    }
+}
+
+TEST_CASE("an escape sequence cut short hides nothing after it", "[tools][output]") {
+    // a program killed while it set the terminal's title, or in the middle of a colour
+    lol::test::TempDir dir;
+    for (const std::string_view cut : {"\x1b]0;build", "\x1bPq#0", "\x1b[3", "\x1b", "\x1b("}) {
+        INFO(cut.substr(1));
+        OutputCapture c(dir / "x.log");
+        c.feed("one");
+        c.feed(cut);
+        c.feed("\nerror: it broke\nmake: *** [all] Error 2\n");
+        c.finish();
+        CHECK(c.render() == "one\nerror: it broke\nmake: *** [all] Error 2");
+    }
+    OutputCapture next(dir / "x.log"); // an ESC inside a title starts a sequence of its own
+    next.feed("\x1b]0;build\x1b[31mred\x1b[0m\n");
+    next.finish();
+    CHECK(next.render() == "red");
+}
+
+TEST_CASE("pictures and other device strings are no text", "[tools][output]") {
+    // sixel (DCS), kitty (APC), a private message (PM), and `ESC % G`
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    c.feed("a\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\b\x1b_Gf=24;AAAA\x1b\\c\x1b^note\x1b\\d\x1b%Ge\x7f\n");
+    c.finish();
+    CHECK(c.render() == "abcde");
 }
 
 TEST_CASE("a character-set escape leaves no letter behind", "[tools][output]") {
@@ -294,4 +342,20 @@ TEST_CASE("a line over 64 KiB never reaches on_line; the lines around it do", "[
     c.feed("after\n");
     c.finish();
     CHECK(seen == std::vector<std::string>{"before", "after"});
+}
+
+TEST_CASE("what a program colours anyway reaches the model plain, and the cap counts that",
+          "[tools][output]") {
+    lol::test::ToolHarness h;
+    const auto r =
+        h.call(lol::tools::bash_tool(),
+               {{"command",
+                 "printf '\\033[31mred\\033[0m\\n'; echo plain | grep --color=always plain; "
+                 "for i in $(seq 900); do printf '\\033[1;38;5;196m%s\\033[0m\\n' $i; done"}});
+    INFO(r.content);
+    CHECK(r.content.contains("\nred\nplain\n1\n2\n"));
+    CHECK_FALSE(r.content.contains('\x1b'));
+    // 900 short lines are 3.5 KB of text and 21 KB with their colours: under the cap, shown whole
+    CHECK(r.content.ends_with("\n899\n900"));
+    CHECK_FALSE(r.content.contains("elided"));
 }

@@ -838,6 +838,10 @@ TEST_CASE("probe: list shapes and dialect choice", "[provider][probe]") {
     CHECK(pick_dialect({.openai_chat = true, .openai_responses = true}, "gpt-test") ==
           Dialect::openai_responses);
     CHECK(pick_dialect({}, "x") == Dialect::openai_chat);
+    // What a gateway says of the model itself beats the guess from its name, never what the host
+    // speaks at all.
+    CHECK(pick_dialect(both, "gpt-test", Dialect::anthropic) == Dialect::anthropic);
+    CHECK(pick_dialect(both, "claude-opus-test", Dialect::openai_chat) == Dialect::openai_chat);
 }
 
 TEST_CASE("probe: a refused key is an error and is not cached", "[provider][probe]") {

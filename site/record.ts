@@ -1,13 +1,15 @@
 // Records the run the landing page plays: one task, two workers, a pull request, the report.
-// Usage: bun site/record.ts [--lol <path>]     writes site/run.json; needs tmux, git, make, python3
+// Usage: bun site/record.ts [--lol <path>]     writes site/run.json and the README's pictures of it
+//                                              (site/demo-svg.ts); needs tmux, git, make, python3
 //
 // lol is the real binary in a real terminal (tmux), once wide and once as narrow as a phone. The
 // model and GitHub are scripted, below: nothing leaves this machine and nothing is spent. Record
-// again when lol's screen changes and for each release, look at the page, commit run.json.
+// again when lol's screen changes and for each release, look at the page, commit what it wrote.
 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { writeDemos } from "./demo-svg";
 import { bare, cut, type Recording, type Sample, type Screen } from "./run";
 
 const ASK = "add discount codes to the checkout";
@@ -241,7 +243,7 @@ async function record(lol: string, cols: number): Promise<Screen> {
       look();
     }
     tmux("send-keys", "Enter");
-    await until(/^PRs +#12 merged/m, 60);
+    await until(/^done · /m, 60);
     await Bun.sleep(1500); // the rows of the finished run go
     look();
     // What the report says of main, asked of main.
@@ -266,4 +268,5 @@ if (import.meta.main) {
   const out = join(import.meta.dir, "run.json");
   writeFileSync(out, `${JSON.stringify(recording)}\n`);
   console.log(`site: lol ${version}, ${recording.wide.frames.length} + ${recording.narrow.frames.length} frames → ${out}`);
+  writeDemos(recording);
 }

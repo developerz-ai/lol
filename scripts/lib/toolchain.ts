@@ -3,6 +3,7 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import pkg from '../../package.json' with { type: 'json' };
 import type { Runner } from './exec';
 import { refuse } from './exit';
 
@@ -83,6 +84,17 @@ export function needTools(script: string, tools: readonly string[]): void {
   const PATH = process.env['PATH'] ?? '';
   const missing = tools.filter((t) => Bun.which(t, { PATH }) === null);
   if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
+}
+
+/** The Bun the scripts are written for: what CI has. */
+export const NEEDS_BUN: string = pkg.engines.bun;
+
+/** Refuse (exit 75) on an older Bun: its test runner lacks flags the scripts stage passes. */
+export function needBun(script: string, version = Bun.version): void {
+  if (!Bun.semver.satisfies(version, NEEDS_BUN))
+    throw refuse(
+      `${script}: bun ${version} is too old (package.json wants ${NEEDS_BUN}): bun upgrade`,
+    );
 }
 
 export const vcpkgRoot = (

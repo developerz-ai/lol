@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <string>
 #include <utility>
@@ -20,7 +21,7 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 17> kBoolFields{{
+constexpr std::array<BoolField, 18> kBoolFields{{
     {"effort_none", &Quirks::effort_none},
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
@@ -34,6 +35,7 @@ constexpr std::array<BoolField, 17> kBoolFields{{
     {"reasoning_details", &Quirks::reasoning_details},
     {"keep_thinking", &Quirks::keep_thinking},
     {"prompt_cache_key", &Quirks::prompt_cache_key},
+    {"cache_options", &Quirks::cache_options},
     {"cache_marks", &Quirks::cache_marks},
     {"require_parameters", &Quirks::require_parameters},
     {"billed_cost", &Quirks::billed_cost},
@@ -56,10 +58,11 @@ struct Vendor {
     bool cache_marks = false;
 };
 
-constexpr std::array<Vendor, 7> kVendors{{
+constexpr std::array<Vendor, 8> kVendors{{
     {.word = "claude", .cache_marks = true},
     // Reasoning is part of the cached prefix: left out, the cache misses from that turn on.
     {.word = "glm", .efforts = Efforts::low_high, .replay_reasoning = true},
+    {.word = "zai", .efforts = Efforts::low_high, .replay_reasoning = true}, // GLM's seller
     // "reasoning_content must be fully passed back in all subsequent requests", else a 400.
     {.word = "deepseek",
      .efforts = Efforts::low_high,
@@ -199,9 +202,33 @@ bool sent_param(const boost::json::value& v, std::string_view param) {
 
 } // namespace
 
+bool says_vendor(std::string_view model) {
+    return vendor_of(model) != nullptr;
+}
+
 bool cached_by_mark(std::string_view model) {
     const auto* vendor = vendor_of(model);
     return vendor != nullptr && vendor->cache_marks;
+}
+
+bool pays_to_cache(std::string_view model) {
+    constexpr std::string_view kFamily = "gpt-";
+    const auto at = model.find(kFamily);
+    if (at == std::string_view::npos) {
+        return false;
+    }
+    const auto version = model.substr(at + kFamily.size());
+    int major = 0;
+    int minor = 0;
+    const auto* const end = version.data() + version.size();
+    const auto first = std::from_chars(version.data(), end, major);
+    if (first.ec != std::errc{}) {
+        return false; // "gpt-oss-120b"
+    }
+    if (first.ptr != end && *first.ptr == '.') {
+        std::from_chars(first.ptr + 1, end, minor);
+    }
+    return std::pair{major, minor} >= std::pair{5, 6};
 }
 
 ThinkingForm thinking_form_for(std::string_view model) {
@@ -287,7 +314,9 @@ Quirks quirks_for_host(std::string_view host) {
         q.effort_none = true;
         q.developer_role = true;
         q.prompt_cache_key = true;
+        q.cache_options = true;
     } else if (host_is(host, "openrouter.ai")) {
+        q.cache_options = true;
         q.thinking = ThinkingFormat::openrouter;
         q.effort_none = true;
         q.replay_reasoning = true;
@@ -413,8 +442,9 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (refused("developer")) {
         quirks.developer_role = false;
     }
-    if (refused("prompt_cache_key")) {
+    if (refused("prompt_cache_key") || refused("prompt_cache_options")) {
         quirks.prompt_cache_key = false;
+        quirks.cache_options = false;
     }
     if (refused("reasoning_details")) {
         quirks.reasoning_details = false;

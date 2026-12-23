@@ -4,7 +4,7 @@
 // Pure parsers here; the git calls go through a Runner so tests use real throwaway repos.
 
 import type { Runner } from './exec';
-import { red, ScriptExit } from './exit';
+import { red } from './exit';
 
 /**
  * The old-side line ranges one file's `git diff -U0` loses: [first line, count]. Only hunk headers
@@ -57,10 +57,10 @@ export function parseBlame(porcelain: string): Map<number, string> {
   return lines;
 }
 
-/** The reason in a `revert-ok: <reason>` line of the PR body, or undefined. */
-export function revertOk(body: string): string | undefined {
+/** The reason in a `revert-ok: <reason>` line of commit messages, or undefined. */
+export function revertOk(messages: string): string | undefined {
   // The reason on the marker's own line: a blank marker never borrows the next line's prose.
-  return /^[ \t]*revert-ok:[ \t]*(\S[^\n]*?)[ \t]*$/im.exec(body)?.[1];
+  return /^[ \t]*revert-ok:[ \t]*(\S[^\n]*?)[ \t]*$/im.exec(messages)?.[1];
 }
 
 export interface Finding {
@@ -106,17 +106,39 @@ export async function localRefs(
   return { main: 'origin/main', head };
 }
 
-/** Every line main added after the branch forked that the merged result deletes. */
-export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<Finding[]> {
-  const git = async (args: readonly string[], okCodes = [0]): Promise<string> => {
+type GitOut = (args: readonly string[]) => Promise<string>;
+
+/** `git <args>`'s output; any failure is red. */
+const gitOut =
+  (run: Runner, cwd: string): GitOut =>
+  async (args) => {
     const r = await run(['git', ...args], { cwd });
-    if (!okCodes.includes(r.code))
-      throw new ScriptExit(
-        1,
-        `git ${args.slice(0, 3).join(' ')} failed (${r.code}): ${r.stderr.trim()}`,
-      );
+    if (r.code !== 0)
+      throw red(`git ${args.slice(0, 3).join(' ')} failed (${r.code}): ${r.stderr.trim()}`);
     return r.stdout;
   };
+
+export interface Verdict {
+  readonly findings: readonly Finding[];
+  /** Why the lines must go: `revert-ok: <reason>` in a message of the branch's own commits. */
+  readonly reason: string | undefined;
+}
+
+/**
+ * The guard's findings and the branch's own word on them. Both come from commits alone, so the same
+ * commits always get the same verdict: the override once was a line of the PR body, which anyone
+ * can edit between two runs of one job. Main's commits, merged in, do not speak for the branch.
+ */
+export async function verdict(run: Runner, cwd: string, refs: GuardRefs): Promise<Verdict> {
+  const findings = await guard(run, cwd, refs);
+  if (findings.length === 0) return { findings, reason: undefined };
+  const own = await gitOut(run, cwd)(['log', '--format=%B', refs.head, `^${refs.main}`]);
+  return { findings, reason: revertOk(own) };
+}
+
+/** Every line main added after the branch forked that the merged result deletes. */
+export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<Finding[]> {
+  const git = gitOut(run, cwd);
   // Where the branch forked: the parent of its first own commit on its first-parent chain. A
   // later merge of main into the branch moves the merge base but not this, so a branch that merged
   // main and then overwrote its files with stale copies is still caught.
@@ -134,12 +156,8 @@ export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<
     // deleted): never graded. GitHub cannot merge it either.
     const r = await run(['git', 'merge-tree', '--write-tree', refs.main, refs.head], { cwd });
     if (r.code === 1)
-      throw new ScriptExit(
-        1,
-        `bin/revert-guard: ${refs.head} conflicts with ${refs.main}: rebase first`,
-      );
-    if (r.code !== 0)
-      throw new ScriptExit(1, `git merge-tree failed (${r.code}): ${r.stderr.trim()}`);
+      throw red(`bin/revert-guard: ${refs.head} conflicts with ${refs.main}: rebase first`);
+    if (r.code !== 0) throw red(`git merge-tree failed (${r.code}): ${r.stderr.trim()}`);
     merged = r.stdout.split('\n')[0] ?? '';
   }
   // Renames detected (-M): a file moved with main's lines intact loses nothing.
@@ -178,8 +196,7 @@ export async function guard(run: Runner, cwd: string, refs: GuardRefs): Promise<
         let after = afterBase.get(commit);
         if (after === undefined) {
           const r = await run(['git', 'merge-base', '--is-ancestor', commit, base], { cwd });
-          if (r.code > 1)
-            throw new ScriptExit(1, `git merge-base --is-ancestor failed: ${r.stderr.trim()}`);
+          if (r.code > 1) throw red(`git merge-base --is-ancestor failed: ${r.stderr.trim()}`);
           after = r.code === 1;
           afterBase.set(commit, after);
         }

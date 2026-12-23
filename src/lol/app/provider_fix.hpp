@@ -1,0 +1,29 @@
+#pragma once
+
+#include "lol/config/config.hpp"
+#include "lol/net/proxy.hpp"
+#include "lol/provider/error.hpp"
+
+#include <string>
+
+namespace lol::app {
+
+// Why a provider gave no list of its models, and what to do about it. No part holds a key value.
+struct NoList {
+    std::string why;    // the error, without the provider's name
+    std::string look;   // what to see to first; may be empty
+    std::string change; // the command that gives the provider another key or url; may be empty
+    // Another key may cure it. Else the url, the network or the provider is at fault, and asking
+    // for the key again would only go round in a circle.
+    bool key = false;
+
+    // Both as the one `fix:` line.
+    [[nodiscard]] std::string fix() const;
+};
+
+// For someone who has just installed lol, so it names the variable or the entry to change. `proxy`:
+// what lol's own requests go through.
+[[nodiscard]] NoList
+no_list(const config::Provider& provider, provider::Error error, const net::ProxyConfig& proxy);
+
+} // namespace lol::app

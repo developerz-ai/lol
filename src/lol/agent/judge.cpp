@@ -2,6 +2,7 @@
 
 #include "lol/agent/change_shown.hpp"
 #include "lol/agent/commands.hpp"
+#include "lol/agent/context.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
@@ -151,13 +152,17 @@ std::string shown_call(std::string_view tool, const std::string& command) {
     return middle_cut(one_line(command), command_max(tool));
 }
 
+bool stale(const CommandRecord& c, std::uint64_t now) {
+    return c.of_tree && c.epoch < now;
+}
+
 std::uint64_t fact_of(const CommandRecord& c) {
     return fnv1a(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
                              c.agent,
                              c.tool,
                              c.command,
                              c.exit_code,
-                             c.epoch,
+                             c.of_tree ? c.epoch : 0, // the same page after an edit is no news
                              c.result));
 }
 
@@ -790,7 +795,7 @@ std::string Evidence::render() const {
                            : c.exit_code == 0 ? "ok"
                                               : "failed",
                            trees[i] != nullptr ? tree_mark(*trees[i])
-                           : c.epoch < epoch   ? " (stale: files were edited after it ran)"
+                           : stale(c, epoch)   ? " (stale: files were edited after it ran)"
                                                : "");
         if (!shown[i]) {
             out += c.output.empty() ? "" : "  | [left out: no room]\n";
@@ -822,7 +827,7 @@ std::string Evidence::render() const {
                                c.tool == "bash"   ? std::format("exit {}", c.exit_code)
                                : c.exit_code == 0 ? "ok"
                                                   : "failed",
-                               c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+                               stale(c, epoch) ? " (stale: files were edited after it ran)" : "");
             if (!c.output.empty()) {
                 out += fits[i] ? quoted_output(c.output) : "  | [left out: no room]\n";
             }
@@ -1243,7 +1248,7 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
     }
     if (prs.empty()) {
         // A shell line may have opened one behind the ledger's back.
-        auto list = co_await shell_.run(
+        const auto list = co_await shell_.run(
             "command -v gh >/dev/null 2>&1 || exit 127; "
             "gh pr list --author @me --state all --limit 10 "
             "--json number,state,mergedAt,headRefName,headRefOid,statusCheckRollup --jq "
@@ -1252,12 +1257,22 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
             R"jq([.conclusion, .state, .status] | map(select((. // "") != ""))[0]] | )jq"
             R"jq(group_by(.) | map("\(length) \(.[0])") | join(", "))')jq",
             cwd_);
-        if (list && list->exit_code == 127) {
-            co_return "unavailable: gh is not installed";
-        }
         if (list && list->exit_code == 0 && !list->truncated) {
             co_return "(lol recorded no PR of this run; your newest 10)\n" +
                 std::string(trim(list->output));
+        }
+        // No forge serves a path: a judge that is not told so sends the run to look at its CI.
+        const auto remotes = co_await shell_.run("git remote -v", cwd_);
+        if (remotes && remotes->exit_code == 0) {
+            if (const auto remote = Remote::from(remotes->output); remote.host.empty()) {
+                co_return std::format("none: {}, so there is no PR and no CI",
+                                      remote.name.empty()
+                                          ? "this repository has no remote"
+                                          : remote.name + " is a repository by path");
+            }
+        }
+        if (list && list->exit_code == 127) {
+            co_return "unavailable: gh is not installed";
         }
         co_return !list ? "unavailable: " + list.error()
                         : std::format("unavailable: exit {}: {}",

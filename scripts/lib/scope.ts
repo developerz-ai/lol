@@ -49,6 +49,10 @@ export function tidyScope(i: TidyInputs): string[] {
   return includers(cxx, i.sources);
 }
 
+/** A source clang-tidy checks: not boost_impl.cpp, which only compiles Boost's own implementation. */
+export const isLinted = (file: string): boolean =>
+  file.endsWith('.cpp') && file !== 'src/boost_impl.cpp';
+
 /** "k/n" → [k, n], or undefined unless 1 <= k <= n. */
 export function parseShard(text: string): [number, number] | undefined {
   const match = /^(\d+)\/(\d+)$/.exec(text);

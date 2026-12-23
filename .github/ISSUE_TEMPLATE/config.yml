@@ -1,0 +1,12 @@
+# Questions and docs mistakes have no form of their own.
+blank_issues_enabled: true
+contact_links:
+  - name: How do I …? The guide
+    url: https://developerz-ai.github.io/lol/guide/
+    about: Install, first task, models and cost, scripts, CI.
+  - name: Something goes wrong
+    url: https://developerz-ai.github.io/lol/guide/trouble.html
+    about: Error messages and what to do about each.
+  - name: Report a vulnerability, in private
+    url: https://github.com/developerz-ai/lol/security/advisories/new
+    about: Never in a public issue. What counts as one is in SECURITY.md.

@@ -124,7 +124,7 @@ constexpr std::array kShapes{
     "the terminal's title: {e}"sv,
     "other lols here: {e}"sv,
     "worktree {}: {e}"sv,
-    "{}: no pool status: {e}"sv,
+    "{}: account not read: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };
 

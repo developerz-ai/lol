@@ -9,6 +9,11 @@ set(VCPKG_CMAKE_SYSTEM_NAME Linux)
 set(VCPKG_BUILD_TYPE release)
 set(VCPKG_C_FLAGS "-ffunction-sections -fdata-sections")
 set(VCPKG_CXX_FLAGS "-ffunction-sections -fdata-sections")
+# C that no exception goes through: OpenSSL's and SQLite's callbacks into lol do not throw. Their
+# unwind tables are 0.3 MiB nothing reads. md4c and isocline keep theirs.
+if(PORT MATCHES "^(openssl|sqlite3)$")
+  string(APPEND VCPKG_C_FLAGS " -fno-asynchronous-unwind-tables -fno-unwind-tables")
+endif()
 # OpenSSL without what a TLS client over TCP cannot reach: QUIC, DTLS, SRP, S/MIME, CMP, time stamps,
 # the legacy ciphers and digests, DSA, the post-quantum signatures no CA issues, and TLS 1.0's
 # multi-block CBC assembly. ML-KEM stays: servers negotiate X25519MLKEM768 today.

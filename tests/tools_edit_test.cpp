@@ -1037,3 +1037,44 @@ TEST_CASE("edit: an error does not repeat the path the call gave", "[tools][edit
     CHECK(r.content.starts_with("edit 1: `old` not found; the closest region is lines 1-1"));
     CHECK(r.content.ends_with("1: self.reply(200, store.get(note_id))"));
 }
+
+TEST_CASE("edit paths: build output that git tracks is changed like any other file",
+          "[tools][edit]") {
+    // glob listed src/build/b.cpp and the rename left it out without a word.
+    ToolHarness h;
+    put(h.dir, "src/a.cpp", "old();\n");
+    put(h.dir, "src/build/b.cpp", "old();\n");
+    put(h.dir, "build/c.cpp", "old();\n"); // not tracked: a build's own
+    REQUIRE_FALSE(
+        h.call(lol::tools::bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{{"paths", "**/*.cpp"},
+                     {"edits", json::array{json::object{{"old", "old()"}, {"new", "neu()"}}}}});
+    INFO(r.content);
+    CHECK(slurp(h.dir, "src/a.cpp") == "neu();\n");
+    CHECK(slurp(h.dir, "src/build/b.cpp") == "neu();\n");
+    CHECK(slurp(h.dir, "build/c.cpp") == "old();\n");
+}
+
+TEST_CASE("edit: a file that ends without a line break still does", "[tools][edit]") {
+    // `old` copied with a line break the last line does not have is matched by whole lines.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "one\n  two");
+    read_it(h, p);
+    REQUIRE_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "  two\n", "  2\n")).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "one\n  2");
+    REQUIRE_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "2\n", "two\n")).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "one\n  two");
+}
+
+TEST_CASE("edit and write: a name as long as the file system takes", "[tools][edit]") {
+    // The temp file beside it had a longer one: "File name too long".
+    ToolHarness h;
+    const std::string name = std::string(251, 'n') + ".txt";
+    REQUIRE_FALSE(
+        h.call(lol::tools::write_tool(), {{"path", name}, {"content", "one\n"}}).is_error);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(h.dir / name, "one", "two"));
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, name) == "two\n");
+}

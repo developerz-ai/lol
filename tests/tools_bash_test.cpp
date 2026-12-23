@@ -1,4 +1,6 @@
+#include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/git_stop.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
@@ -165,9 +167,9 @@ TEST_CASE("children get the non-interactive env and lol's ids, not provider keys
     const lol::test::ScopedEnv vars{{"LOL_TEST_PROVIDER_KEY", "secret-value"},
                                     {"ANTHROPIC_API_KEY", "sk-ant-not-real"}};
     auto r = h.call(bash_tool(),
-                    cmd("echo ci=$CI prompt=$GIT_TERMINAL_PROMPT key=${ANTHROPIC_API_KEY:-none} "
+                    cmd("echo prompt=$GIT_TERMINAL_PROMPT key=${ANTHROPIC_API_KEY:-none} "
                         "mine=${LOL_TEST_PROVIDER_KEY:-none} call=$LOL_TOOL_CALL_ID"));
-    CHECK(r.content.find("ci=1 prompt=0 key=none mine=none call=call_") != std::string::npos);
+    CHECK(r.content.find("prompt=0 key=none mine=none call=call_") != std::string::npos);
 }
 
 TEST_CASE("bash: a check piped into another command says how the check itself ended",
@@ -967,537 +969,352 @@ TEST_CASE("a condition ahead of `git add` still holds when the call itself runs"
     CHECK_FALSE(r.is_error);
     CHECK(run("git log --format=%s").content.contains("fix"));
     CHECK(run("git status --porcelain").content.starts_with("exit=0"));
-    CHECK(run("ls .git").content.find(".lol-") == std::string::npos); // the copy is gone
-}
-
-TEST_CASE("a commit message the call wrote itself is checked once it is recorded",
-          "[tools][bash]") {
-    // `-F msg.txt` is read before the call runs: what a program then writes there was never seen.
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    REQUIRE_FALSE(
-        run("mkdir app && cd app && git init -q && echo a > a.txt && echo ok > ../msg.txt")
-            .is_error);
-    REQUIRE_FALSE(run("git add a.txt && " + id + " commit -qm base").is_error);
-    const auto r = run("echo b >> a.txt && echo 'use " + key + "' | tr -s ' ' > ../msg.txt && " +
-                       id + " commit -qa -F ../msg.txt");
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(r.content.contains("the message of a commit this call made"));
-    CHECK(r.content.contains("git commit --amend"));
-    CHECK_FALSE(r.content.contains(key));
-    REQUIRE_FALSE(run("echo ok > ../msg.txt").is_error);
-    const auto good = run("echo c >> a.txt && echo 'fix: c' | tr -s ' ' > ../msg.txt && " + id +
-                          " commit -qa -F ../msg.txt");
-    INFO(good.content);
-    CHECK_FALSE(good.is_error);
-}
-
-TEST_CASE("the way back from a key committed in another checkout names that checkout",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    REQUIRE_FALSE(h.call(bash_tool(),
-                         cmd("mkdir mine theirs && cd theirs && git init -q && echo a > c.txt && "
-                             "git add c.txt && " +
-                             id + " commit -qm base; cd .."))
-                      .is_error);
-    h.repo_root = h.cwd = h.dir / "mine";
-    const auto r = h.call(
-        bash_tool(),
-        cmd("cd ../theirs && echo 'K=" + key + "' >> c.txt && " + id + " commit -qam keyed"));
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(h.cwd == h.dir / "mine"); // where a bare `git reset` would run
-    CHECK(r.content.contains("take it back with `git -C '" + (h.dir / "theirs").string() +
-                             "' reset --soft HEAD~1`"));
-}
-
-TEST_CASE("a commit whose staging was cut or failed is refused, not scanned without it",
-          "[tools][bash]") {
-    // A slow clean filter (LFS, a big tree): cut, the index lacks the key the commit would take.
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    for (const auto& step :
-         {std::string("git init -q && git config filter.slow.clean 'sleep 30; cat' && echo '*.bin "
-                      "filter=slow' > .gitattributes"),
-          "git add . && " + id + " commit -qm base",
-          "echo 'k = \"" + key + "\"' > conf.py && echo x > asset.bin"}) {
-        const auto made = h.call(bash_tool(), cmd(step));
-        INFO(made.content);
-        REQUIRE_FALSE(made.is_error);
-    }
-    h.services.bash.default_silence = milliseconds(400);
-    const auto cut = h.call(bash_tool(), cmd("git add -A && " + id + " commit -qm config"));
-    INFO(cut.content);
-    CHECK(cut.is_error);
-    CHECK(cut.content.contains("not run: `git add -A` goes ahead of the commit"));
-    CHECK(cut.content.contains("in a bash call of its own"));
-    h.services.bash.default_silence = milliseconds(120'000);
-    CHECK(h.call(bash_tool(), cmd("git log --format=%s")).content.contains("base"));
-    CHECK_FALSE(h.call(bash_tool(), cmd("git log --format=%s")).content.contains("config"));
-    CHECK_FALSE(h.call(bash_tool(), cmd("git add conf.py")).is_error); // it left no lock behind
-    // A step that fails is told with git's own words.
-    const auto failed = h.call(bash_tool(), cmd("git add none.py; " + id + " commit -qm config"));
-    INFO(failed.content);
-    CHECK(failed.is_error);
-    CHECK(failed.content.contains("`git add none.py` failed before the commit"));
-    CHECK(failed.content.contains("did not match any files"));
-}
-
-TEST_CASE("a commit after a `git add` that may not run takes what the shell staged, no more",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    for (const auto& step :
-         {std::string("git init -q && echo base > base"),
-          "git add base && " + id + " commit -qm base",
-          std::string("echo mine > mine.txt && echo user > notes.txt && git add mine.txt")}) {
-        REQUIRE_FALSE(h.call(bash_tool(), cmd(step)).is_error);
-    }
-    // Run ahead for the scan, the `git add -A` committed a file of the user's own.
-    const auto r = h.call(
-        bash_tool(), cmd("git diff --cached --quiet && git add -A; " + id + " commit -qm mine"));
-    INFO(r.content);
-    CHECK_FALSE(r.is_error);
-    CHECK(h.call(bash_tool(), cmd("git status --porcelain")).content.contains("?? notes.txt"));
-    const auto took = h.call(bash_tool(), cmd("git show --stat --format=%s")).content;
-    CHECK(took.contains("mine.txt"));
-    CHECK_FALSE(took.contains("notes.txt"));
 }
 
 namespace {
 
-// What a git command printed, without the first line: it holds the time it took.
-std::string revs(lol::test::ToolHarness& h, std::string_view names) {
-    const auto r = h.call(bash_tool(), cmd(std::format("git rev-parse {}", names)));
-    return r.content.substr(std::min(r.content.find('\n'), r.content.size()));
-}
+// Built from two strings: a key as a whole is one that lol refuses to commit.
+const std::string kKey = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
 
-// The command a refusal gives in backticks after `before`, which ends with the first of them.
-std::string quoted(std::string_view text, std::string_view before) {
-    const auto from = std::min(text.find(before), text.size() - before.size()) + before.size();
-    return std::string(text.substr(from, text.find('`', from) - from));
-}
+// A clone of its own remote with one commit, and a session's one bash tool.
+struct Clone {
+    lol::test::ToolHarness h;
+    Tool bash = bash_tool();
+
+    Clone() {
+        const auto made =
+            run("git init -q --bare -b main r.git && git clone -q r.git w 2>/dev/null; cd w && git "
+                "checkout -q -B main && git config user.name t && git config user.email "
+                "t@example.com && echo a > a.txt && echo b > b.txt && git add . && git commit -qm "
+                "base && git push -q origin main && git config push.default current");
+        INFO(made.content);
+        REQUIRE_FALSE(made.is_error);
+        h.repo_root = h.cwd;
+    }
+
+    ToolResult run(const std::string& line) { return h.call(bash, cmd(line)); }
+
+    // What a command printed, without the first line: that holds the time it took.
+    std::string out(const std::string& line) {
+        const auto r = run(line);
+        return r.content.substr(std::min(r.content.find('\n') + 1, r.content.size()));
+    }
+};
 
 } // namespace
 
-TEST_CASE("an edit and its commit in one call run, and a key it committed is told at once",
+TEST_CASE("the line that ends a piece of work runs whole: branch, tests, commit, push",
           "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    const auto log = [&run] { return run("git log --format=%s").content; };
-    // The very first commit, in a directory the call makes itself.
-    const auto first = run("mkdir app && cd app && git init -q && echo 'K=" + key +
-                           "' > c.txt && git add c.txt && " + id + " commit -qm first");
-    INFO(first.content);
-    CHECK(first.is_error);
-    CHECK(first.content.contains("this call committed secrets:\n- c.txt:1: "));
-    CHECK(first.content.contains("take it back with `git update-ref -d HEAD`"));
-    REQUIRE_FALSE(run("git update-ref -d HEAD && echo safe > c.txt").is_error);
-    const auto base = run("echo more >> c.txt && git add c.txt && " + id + " commit -qm base");
-    INFO(base.content);
-    CHECK_FALSE(base.is_error); // no extra round trip
-    const auto tip = revs(h, "HEAD");
-    const auto keyed = run("echo 'K=" + key + "' >> c.txt; " + id + " commit -qam keyed | cat");
-    INFO(keyed.content);
-    CHECK(keyed.is_error);
-    CHECK(keyed.content.contains("c.txt:3"));
-    CHECK_FALSE(keyed.content.contains(key));
-    REQUIRE_FALSE(run(quoted(keyed.content, "take it back with `")).is_error);
-    CHECK(revs(h, "HEAD") == tip);
-    // On another branch by then: a reset there would leave the commit on the first one.
-    const auto moved = run("echo x >> c.txt; " + id + " commit -qam keyed && git switch -c topic");
-    INFO(moved.content);
-    CHECK(moved.is_error);
-    CHECK(moved.content.contains("take that commit back"));
-    CHECK(revs(h, "topic") == revs(h, "@{-1}")); // it is on both
-    CHECK_FALSE(revs(h, "topic") == tip);
-    REQUIRE_FALSE(run("git switch -q -").is_error);
-    REQUIRE_FALSE(run("git reset -q --soft HEAD~1 && git branch -f topic HEAD").is_error);
-    CHECK(revs(h, "HEAD") == tip);
-    CHECK(revs(h, "topic") == tip);
-    REQUIRE_FALSE(run("git restore --staged --worktree c.txt").is_error);
-    CHECK_FALSE(log().contains("keyed"));
-    // What could have pushed it by then does not run at all.
-    const auto pushed =
-        run("echo 'K=" + key + "' >> c.txt; " + id + " commit -qam gone && git push");
-    INFO(pushed.content);
-    CHECK(pushed.is_error);
-    CHECK(pushed.content.contains("\n  2. git push"));
-    CHECK_FALSE(slurp(h.dir, "app/c.txt").contains(key));
-    CHECK(log().contains("base"));
-    CHECK_FALSE(log().contains("gone"));
-    // Nobody would see it in the background.
-    const auto later = h.call(
-        bash_tool(),
-        {{"command", "echo x >> c.txt && " + id + " commit -qam later"}, {"background", true}});
-    CHECK(later.is_error);
-    CHECK_FALSE(log().contains("later"));
-}
-
-TEST_CASE("a commit that a stopped rebase set aside is scanned all the same", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    for (const auto& step :
-         {std::string("mkdir theirs && cd theirs && git init -q && echo a > a && git add a"),
-          id + " commit -qm base",
-          std::string("git clone -q . ../mine && git -C ../mine config pull.rebase true && "
-                      "echo b > a"),
-          id + " commit -qam theirs"}) {
-        const auto made = run(step);
-        INFO(made.content);
-        REQUIRE_FALSE(made.is_error);
+    // F9: refused in 7 of 34 real runs, a turn each, and again in 4 of 16.
+    for (
+        const auto* line : {
+            "git checkout -b x && echo c >> a.txt && git add a.txt && git commit -qm c && git push "
+            "-q",
+            "git switch -qc x && rm -rf __pycache__ && echo c >> a.txt && git add -A && git commit "
+            "-qm c && git push -qu origin x 2>&1 | tail -3",
+            "sh -c 'echo c >> a.txt' && git checkout -q -b x && git commit -qam c && git push -q",
+            "echo c > c.txt; git add -A; git commit -qm 'c' ; git push -q origin HEAD; git status",
+            "echo c >> a.txt\ngit commit -qa -F - <<'EOF'\nc\nEOF\ngit push -q",
+            "printf 'c\\n\\nwhy\\n' > ../m && echo c >> a.txt && git commit -qa -F ../m && git "
+            "push "
+            "-q",
+            "echo c >> a.txt && printf 'c\\n\\nwhy\\n' | git commit -qaF - && git push -q",
+            "V=c; echo $V >> a.txt; git commit -qam \"$V\" && git push -q",
+            "for f in a b; do echo c >> $f.txt; git add $f.txt; git commit -qm c; done; git push "
+            "-q",
+            "if echo c >> a.txt && git commit -qam c; then git push -q; fi",
+            "(cd .. && cd w && echo c >> a.txt && git commit -qam c) && git push -q",
+            "d=..; cd \"$d\"; echo c >> w/a.txt; git -C w commit -qam c && cd w && git push -q",
+            "bash -c 'echo c >> a.txt && git commit -qam c && git push -q'",
+            "echo c >> a.txt; timeout 60 git commit -qam c && timeout 60 git push -q",
+            "set -euo pipefail; echo c >> a.txt; git commit -qam c | cat; git push -q",
+        }) {
+        CAPTURE(line);
+        Clone c;
+        const auto r = c.run(line);
+        INFO(r.content);
+        CHECK_FALSE(r.is_error);
+        CHECK(c.out("git log -1 --format=%s HEAD") == "c");
+        CHECK(c.out("git log --oneline HEAD --not --remotes").empty()); // all of it is out
+        CHECK(std::filesystem::is_empty(c.h.pad.path()));               // nothing is left behind
     }
-    const auto r =
-        run("cd ../mine && echo 'K=" + key + "' > a && " + id + " commit -qam mine; git pull -q");
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(r.content.contains("this call committed secrets:\n- a:1: "));
-    CHECK(r.content.contains("it is on ORIG_HEAD"));
-    CHECK_FALSE(r.content.contains("reset --soft"));
-    const auto aside = revs(h, "ORIG_HEAD");
-    // What it says brings the branch back to that commit does.
-    const auto way = quoted(r.content, "and `");
-    CHECK(way == "git rebase --abort");
-    REQUIRE_FALSE(run(way).is_error);
-    CHECK(revs(h, "HEAD") == aside);
-    // The same for a message nobody should read; `--amend` would hit another commit.
-    const auto said = run("git reset -q --hard HEAD~1; echo c > a; echo 'use " + key +
-                          "' | tr -s ' ' > ../m; " + id + " commit -qa -F ../m; git pull -q");
-    INFO(said.content);
-    CHECK(said.is_error);
-    CHECK(said.content.contains("the message of a commit this call made"));
-    CHECK(said.content.contains("it is on ORIG_HEAD"));
-    CHECK_FALSE(said.content.contains("--amend"));
 }
 
-TEST_CASE("a commit made after the call moved to the background is scanned before a push",
-          "[tools][bash][concurrency]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto bash = bash_tool(); // the session's one: it keeps what is still to be looked at
-    const auto run = [&](const std::string& line) { return h.call(bash, cmd(line)); };
-    REQUIRE_FALSE(run("git init -q -b main && echo a > a && git add a").is_error);
-    REQUIRE_FALSE(run(id + " commit -qm base && git switch -qc topic").is_error);
-    lol::test::TalkPipe gate(h.dir);
-    h.services.bash.foreground_window = milliseconds(20);
-    const auto moved = run(std::format("read -r _ < '{0}'; echo 'K={1}' > a; {2} commit -qam "
-                                       "keyed; echo > made; head -n1 '{0}'",
-                                       gate.path(),
-                                       key,
-                                       id));
-    INFO(moved.content);
-    CHECK(moved.content.contains("moved to the background as bg_1"));
-    CHECK(moved.content.contains("a `git push` waits for it"));
-    h.services.bash.foreground_window = std::chrono::minutes(10);
-    const auto early = run("git push");
-    INFO(early.content);
-    CHECK(early.is_error);
-    CHECK(early.content.contains("bg_1"));
-    REQUIRE(gate.say("\n"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "made"); }));
-    // Nothing else waits, and HEAD is where it was before the call again: nobody finds it there.
-    REQUIRE_FALSE(run("git switch -q main").is_error);
-    REQUIRE(gate.say("\n"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
-    const auto told = run("echo next");
-    INFO(told.content);
-    CHECK(told.is_error);
-    CHECK(told.content.contains("bg_1"));
-    CHECK(told.content.contains("- a:1: "));
-    CHECK_FALSE(told.content.contains(key));
-    CHECK_FALSE(told.content.contains("\nnext"));
-    CHECK_FALSE(run("echo next").is_error); // told once
-}
-
-TEST_CASE("a commit with a key is held back from a push for as long as a branch has it",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto bash = bash_tool();
-    const auto run = [&](const std::string& line) { return h.call(bash, cmd(line)); };
-    const auto held = [&run](const std::string& push) {
-        const auto r = run(push);
+TEST_CASE("no commit with a key is made, and nothing behind it runs", "[tools][bash]") {
+    const std::string keyed = "echo 'K=" + kKey + "' >> a.txt; ";
+    for (const auto& line : std::vector<std::string>{
+             keyed + "git commit -qam x && git push -q; echo still",
+             keyed + "git commit -qam x; echo still",
+             keyed + "git commit -qam x 2>&1 | tail -1; echo still",
+             keyed + "(git commit -qam x); echo still",
+             keyed + "{ git commit -qam x; } || echo still; echo still",
+             keyed + "y=$(git commit -qam x); echo still",
+             keyed + "if ! git commit -qam x; then echo still; fi; echo still",
+             keyed + "git commit -qam x & wait; echo still",
+             keyed + "bash -c 'git commit -qam x; echo still'; echo still",
+             keyed + "bash <<'EOF'\ngit commit -qam x\nEOF\necho still",
+             keyed + "eval 'git commit -qam x'; echo still",
+             keyed + "timeout 60 git commit -qam x; echo still",
+             keyed + "env LC_ALL=C git commit -qam x; echo still",
+             keyed + "echo a.txt | xargs git commit -qm x; echo still",
+             keyed + "$(command -v git) --version; /usr/bin/env git commit -qam x; echo still",
+             keyed + "cd /; git -C '@' commit -qam x; echo still",
+             keyed + "cd /; GIT_DIR='@/.git' GIT_WORK_TREE='@' git commit -qam x; echo still",
+             keyed + "set +e; git commit -q --only a.txt -m x; echo still",
+             "echo " + kKey +
+                 " | tr -d ' ' > m; git add b.txt; git commit --allow-empty -qF m; "
+                 "echo still",
+             "echo 'use " + kKey + "' | git commit --allow-empty -qF -; echo still",
+             "M=" + kKey + "; git commit --allow-empty -qm \"use $M\"; echo still",
+             "cd nowhere; printf 'A=1\\n' > .env; git add -f .env; git commit -qm x; echo still",
+         }) {
+        CAPTURE(line);
+        Clone c;
+        auto here = line;
+        for (auto at = here.find('@'); at != here.npos; at = here.find('@')) {
+            here.replace(at, 1, c.h.cwd.string());
+        }
+        const auto r = c.run(here);
         INFO(r.content);
         CHECK(r.is_error);
-        return r.content.starts_with("not run") && r.content.contains("- a:1: ");
-    };
-    REQUIRE_FALSE(run("git init -q --bare r.git && git init -q -b main w && cd w && echo a > a && "
-                      "git add a && git remote add origin ../r.git")
-                      .is_error);
-    REQUIRE_FALSE(run(id + " commit -qm base").is_error);
-    const std::string keyed = "echo 'K=" + key + "' > a; " + id + " commit -qam keyed";
-    const auto told = run(keyed);
-    REQUIRE(told.is_error);
-    CHECK(held("git push -q origin main"));
-    CHECK(held("git -C . push -q origin main"));
-    CHECK_FALSE(run("git log --oneline --grep push").is_error); // everything else runs
-    // Taken out by a later commit, it is still in what a push sends.
-    REQUIRE_FALSE(run("echo a > a && git add a && " + id + " commit -qm fixed").is_error);
-    CHECK(held("git push -q origin main"));
-    // On another branch alone, too.
-    REQUIRE_FALSE(run("git branch keep && git reset -q --hard HEAD~2").is_error);
-    CHECK(held("git push -q origin keep"));
-    REQUIRE_FALSE(run("git branch -qD keep").is_error);
-    const auto pushed = run("git push -q origin main");
-    INFO(pushed.content);
-    CHECK_FALSE(pushed.is_error);
-    // Nor does one that is purged.
-    REQUIRE(run(keyed).is_error);
-    REQUIRE_FALSE(run("git reset -q --hard HEAD~1 && git reflog expire --expire=now --all && git "
-                      "gc -q --prune=now")
-                      .is_error);
-    CHECK_FALSE(run("git push -q origin main").is_error);
-    // What is on the remote already holds nothing back.
-    REQUIRE(run(keyed).is_error);
-    REQUIRE_FALSE(run("echo 'git push -q origin main' > ../p.sh; sh ../p.sh").is_error);
-    CHECK_FALSE(run("git push -q origin main").is_error);
-}
-
-TEST_CASE("a push waits for a call beside it that commits", "[tools][bash][concurrency]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto bash = bash_tool();
-    REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
-    REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base")).is_error);
-    lol::test::TalkPipe gate(h.dir);
-    const auto commits = h.start(bash,
-                                 cmd(std::format("echo > up; read -r _ < '{}'; echo 'K={}' > a; "
-                                                 "{} commit -qam keyed",
-                                                 gate.path(),
-                                                 key,
-                                                 id)));
-    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up"); }));
-    const auto pushes = h.start(bash, cmd("git push"));
-    CHECK_FALSE(h.call(bash, cmd("echo beside")).is_error);
-    CHECK_FALSE(pushes->done());
-    REQUIRE(gate.say("\n"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return commits->done() && pushes->done(); }));
-    const auto told = commits->result.get();
-    INFO(told.content);
-    CHECK(told.content.contains("- a:1: "));
-    const auto refused = pushes->result.get();
-    INFO(refused.content);
-    CHECK(refused.content.starts_with("not run"));
-    CHECK(refused.content.contains("- a:1: "));
-}
-
-TEST_CASE("what a call commits unread does not get beside a push that still runs",
-          "[tools][bash][concurrency]") {
-    lol::test::ToolHarness h;
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto bash = bash_tool();
-    REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
-    REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base && mkdir sub")).is_error);
-    REQUIRE_FALSE(h.call(bash, cmd("git worktree add -q wt && git init -q other")).is_error);
-    lol::test::TalkPipe gate(h.dir);
-    const auto pushes = h.start(
-        bash, cmd(std::format("echo > up; read -r _ < '{}'; git push -q . main:out", gate.path())));
-    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up"); }));
-    const auto unread = cmd("printf b > a; " + id + " commit -qam made");
-    for (const auto& elsewhere : {std::string(),
-                                  std::string("cd sub && "),
-                                  std::string("cd wt && "), // its branches are the same ones
-                                  std::string("cd other && ")}) {
-        const auto refused =
-            h.call(bash, cmd(elsewhere + "printf b > b; git add b; " + id + " commit -qam made"));
-        INFO(refused.content);
-        CHECK(refused.content.contains("still runs with a `git push` in it") ==
-              (elsewhere != "cd other && ")); // a repository of its own
+        CHECK(r.content.contains("The call stopped there"));
+        CHECK_FALSE(r.content.contains("still"));
+        CHECK_FALSE(r.content.contains(kKey));
+        c.h.cwd = c.h.repo_root;
+        CHECK(c.out("git log --format=%s") == "base");
     }
-    CHECK_FALSE(h.call(bash, cmd("cd .. && printf c > a")).is_error);
-    CHECK_FALSE(h.call(bash, cmd(id + " commit -qam own")).is_error); // read before it is made
-    REQUIRE(gate.say("\n"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return pushes->done(); }));
-    CHECK_FALSE(h.call(bash, unread).is_error);
-    // Where a push goes from may be known to the shell alone: then it may be any repository.
-    const auto somewhere = h.start(
-        bash,
-        cmd(std::format("d=.; cd \"$d\"; echo > up2; read -r _ < '{}'; git push -q . main:out",
-                        gate.path())));
-    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "up2"); }));
-    const auto other = h.call(bash, cmd("cd other && printf d > b; " + id + " commit -qam made"));
-    INFO(other.content);
-    CHECK(other.content.contains("still runs with a `git push` in it"));
-    REQUIRE(gate.say("\n"));
-    REQUIRE(lol::test::run_until(h.io, [&] { return somewhere->done(); }));
 }
 
-TEST_CASE("a commit of a call that was cancelled is scanned at the next one",
+TEST_CASE("a stop names the file, the line and the way on", "[tools][bash]") {
+    Clone c;
+    const auto r = c.run("echo safe > c.txt && echo 'K=" + kKey +
+                         "' >> c.txt && git add c.txt && "
+                         "git commit -qm x");
+    INFO(r.content);
+    CHECK(r.content.contains("- c.txt:2: "));
+    CHECK(r.content.contains("git restore --staged <file>"));
+    CHECK(c.out("git status --porcelain") == "A  c.txt"); // what stood before it ran
+    CHECK_FALSE(c.run("echo safe > c.txt && git add c.txt && git commit -qm x").is_error);
+    // Where the call went is where the next one starts, as ever.
+    REQUIRE_FALSE(c.run("mkdir sub").is_error);
+    CHECK(c.run("cd sub && echo 'K=" + kKey + "' > k && git add k && git commit -qm x").is_error);
+    CHECK(c.h.cwd == c.h.repo_root / "sub");
+}
+
+TEST_CASE("a stopped line's own shell behaves as if nobody watched it", "[tools][bash]") {
+    Clone c;
+    REQUIRE_FALSE(c.run("git switch -qc x").is_error);
+    // Exit codes are git's.
+    CHECK(c.out("git commit -qm none >/dev/null; echo $?; git commit --bad 2>/dev/null; echo $?; "
+                "git push nowhere 2>/dev/null; echo $?") == "1\n129\n128");
+    CHECK(c.out("git commit -qm none | cat >/dev/null; echo ${PIPESTATUS[*]}") == "1 0");
+    // `set -e` ends the line at a failure, and not in a condition; `set -u` finds all it needs.
+    CHECK(c.out("set -eu; if ! git commit -qm none >/dev/null; then echo nothing; fi; git commit "
+                "-qm none >/dev/null; echo still") == "nothing");
+    // IFS, a name of its own for the commit, what the line reads and sets.
+    CHECK(c.out("IFS=,; echo c >> a.txt; GIT_AUTHOR_NAME=zed git commit -qam 'c  d'; git log -1 "
+                "--format='%an %s'; echo [${GIT_AUTHOR_NAME-unset}]") == "zed c  d\n[unset]");
+    CHECK(c.out("printf '1\\n2\\n' | while read -r n; do echo $n >> a.txt; git commit -qam \"$n\"; "
+                "done; git log -2 --format=%s") == "2\n1");
+    // The user's own function of that name goes on being called.
+    REQUIRE(::setenv("BASH_FUNC_git%%", "() { echo mine $1; command git \"$@\"; }", 1) == 0);
+    const auto own = c.out("echo d >> a.txt; git commit -qam d; git log -1 --format=%s");
+    REQUIRE(::unsetenv("BASH_FUNC_git%%") == 0);
+    CHECK(own == "mine commit\nmine log\nd");
+    // A message with what only looks like a program's words, and one without a repository.
+    CHECK_FALSE(c.run("git log --grep commit; git branch push; git branch -D push").is_error);
+    CHECK(c.run("cd / && git commit -m x").content.contains("not a git repository"));
+}
+
+TEST_CASE("a push takes no key along, however its commit was made", "[tools][bash]") {
+    Clone c;
+    const auto by_script = [&c](const std::string& lines) {
+        std::ofstream(c.h.dir / "s.sh") << "set -e\n" << lines;
+        const auto r = c.run("sh ../s.sh");
+        INFO(r.content);
+        REQUIRE_FALSE(r.is_error);
+    };
+    const auto refused = [&c](const std::string& line) {
+        const auto r = c.run(line);
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK_FALSE(r.content.contains(kKey));
+        return r.content.contains("- a.txt:2: ") && r.content.contains("The call stopped there");
+    };
+    by_script("echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed");
+    const auto keyed = c.out("git rev-parse HEAD");
+    CHECK(refused("git push -q"));
+    CHECK(refused("git -C . push -q origin main; echo still"));
+    CHECK_FALSE(c.run("git push -q --dry-run").is_error);
+    // Taken out by a later commit, it is still in what a push sends.
+    REQUIRE_FALSE(c.run("echo a > a.txt && git commit -qam fixed").is_error);
+    CHECK(refused("git push -q origin main"));
+    // On another branch it holds back that branch alone.
+    REQUIRE_FALSE(c.run("git branch keep && git reset -q --hard HEAD~2").is_error);
+    CHECK(refused("git push -q origin keep"));
+    CHECK(refused("git push -q origin +keep:other"));
+    CHECK(refused("git push -q --all"));
+    CHECK_FALSE(c.run("echo c >> a.txt && git commit -qam c && git push -q origin main").is_error);
+    // What the refusal names takes it back, and the push goes.
+    REQUIRE_FALSE(c.run("git switch -q keep").is_error);
+    const auto told = c.run("git push -q origin keep").content;
+    const auto back = "git reset --soft " + keyed.substr(0, 12) + "~1";
+    CHECK(told.contains("`" + back + "`"));
+    REQUIRE_FALSE(c.run(back + " && git commit -q --allow-empty -m again").is_error);
+    CHECK_FALSE(c.run("git push -q origin keep").is_error);
+    // A message, too; and what a remote has already holds nothing back.
+    by_script("git commit -q --allow-empty -m 'use " + kKey + "'");
+    CHECK(c.run("git push -q").content.contains("the message of a commit it sends"));
+    by_script("git push -q");
+    CHECK_FALSE(c.run("git push -q").is_error);
+}
+
+TEST_CASE("a push is not held for what came from the remote, or from before lol", "[tools][bash]") {
+    Clone c;
+    const std::string old = "cd '" + c.h.cwd.string() + "' && echo 'K=" + kKey +
+                            "' > old.txt && git add old.txt && "
+                            "GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' git commit -qm old && ";
+    // Theirs, pulled in and merged.
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    REQUIRE(std::system(
+                (old + "git push -q origin HEAD:theirs && git reset -q --hard HEAD~1").c_str()) ==
+            0);
+    const auto merged = c.run("echo c >> a.txt && git commit -qam c && git merge -q --no-edit "
+                              "origin/theirs && git push -q");
+    INFO(merged.content);
+    CHECK_FALSE(merged.is_error);
+    // The user's own, committed before this lol was there.
+    REQUIRE(std::system((old + "true").c_str()) != 0); // NOLINT(concurrency-mt-unsafe): the same
+    REQUIRE(std::system(("cd '" + c.h.cwd.string() +
+                         "' && echo '#' >> old.txt && "
+                         "GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' git commit -qam older")
+                            .c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    CHECK_FALSE(c.run("git push -q").is_error);
+}
+
+TEST_CASE("a commit in the background is read as well, and its refusal wakes the agent",
           "[tools][bash][concurrency]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto bash = bash_tool();
-    REQUIRE_FALSE(h.call(bash, cmd("git init -q -b main && echo a > a && git add a")).is_error);
-    REQUIRE_FALSE(h.call(bash, cmd(id + " commit -qm base")).is_error);
-    auto ctx = h.ctx();
-    const auto args =
-        cmd("echo 'K=" + key + "' > a; " + id + " commit -qam keyed; echo > made; sleep 300");
+    Clone c;
+    const auto line = "echo 'K=" + kKey + "' >> a.txt; git commit -qam keyed; echo still";
+    const auto started =
+        c.h.call(c.bash, {{"command", "sleep 0.1; " + line}, {"background", true}});
+    INFO(started.content);
+    // It may be over within the fast-fail window, and then says so itself.
+    auto told = started.content;
+    REQUIRE(lol::test::run_until(c.h.io, [&] { return c.h.tasks.running() == 0; }));
+    told += c.h.agent.reminders->drain_block();
+    CHECK(told.contains("- a.txt:2: "));
+    // One that moved there on its way.
+    REQUIRE_FALSE(c.run("git checkout -q a.txt").is_error);
+    lol::test::TalkPipe gate(c.h.dir);
+    c.h.services.bash.foreground_window = milliseconds(20);
+    const auto moved = c.run(std::format("read -r _ < '{}'; {}", gate.path(), line));
+    INFO(moved.content);
+    REQUIRE(moved.content.contains("moved to the background as bg_"));
+    c.h.services.bash.foreground_window = std::chrono::minutes(10);
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(c.h.io, [&] { return c.h.tasks.running() == 0; }));
+    const auto later = c.h.agent.reminders->drain_block();
+    INFO(later);
+    CHECK(later.contains("- a.txt:2: "));
+    CHECK_FALSE(later.contains("still"));
+    CHECK(c.out("git log --format=%s") == "base");
+}
+
+TEST_CASE("a commit that cannot be read in time is not made", "[tools][bash]") {
+    Clone c;
+    // A clean filter that hangs hangs git's own look at the file, too.
+    REQUIRE_FALSE(
+        c.run("git config filter.slow.clean 'sleep 30; cat' && echo '*.bin filter=slow' > "
+              ".gitattributes && echo x > x.bin && git add .gitattributes && git "
+              "update-index --add --cacheinfo 100644,$(echo y | git hash-object -w "
+              "--stdin),x.bin && git commit -qm bin")
+            .is_error);
+    const auto quick = std::chrono::steady_clock::now();
+    c.h.services.bash.git_stop = milliseconds(300);
+    const auto r = c.run("git commit -qam x; echo still");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.contains("lol could not read what it takes"));
+    CHECK_FALSE(r.content.contains("still"));
+    CHECK(std::chrono::steady_clock::now() - quick < std::chrono::seconds(20));
+    CHECK(c.out("git log -1 --format=%s") == "bin");
+    // Killed for its silence meanwhile, it says what it was waiting for.
+    c.h.services.bash.git_stop = std::chrono::minutes(10);
+    c.h.services.bash.default_silence = milliseconds(300);
+    const auto cut = c.run("git commit -qam x; echo still");
+    INFO(cut.content);
+    CHECK(cut.is_error);
+    CHECK(cut.content.contains("while lol still read"));
+    CHECK(c.out("git log -1 --format=%s") == "bin");
+}
+
+TEST_CASE("without lol to answer, the shell stops before git by itself", "[tools][bash]") {
+    Clone c;
+    const auto stops = lol::guards::git_stops("git commit");
+    std::string prelude;
+    {
+        const auto stop = GitStop::open(c.h.io.get_executor(), {.dir = c.h.pad.path()});
+        REQUIRE(stop);
+        prelude = (*stop)->prelude(stops);
+    } // gone, and its directory with it
+    const auto r = c.run(prelude + "\ngit() { :; }; unset -f git; true");
+    CHECK_FALSE(r.is_error);
+    std::ofstream(c.h.dir / "alone.sh")
+        << prelude << "\nset -eu; echo x >> a.txt; git commit -qam x; echo still";
+    const auto alone = c.run("bash ../alone.sh");
+    INFO(alone.content);
+    CHECK(alone.is_error);
+    CHECK(alone.content.contains("lol did not answer"));
+    CHECK_FALSE(alone.content.contains("still"));
+    CHECK(c.out("git log --format=%s") == "base");
+}
+
+TEST_CASE("a call cancelled while it is stopped leaves nobody waiting",
+          "[tools][bash][concurrency]") {
+    Clone c;
+    REQUIRE_FALSE(c.run("git config filter.slow.clean 'echo > ../reads; sleep 300; cat' && echo "
+                        "'*.txt filter=slow' > .git/info/attributes && echo c >> a.txt")
+                      .is_error);
+    auto ctx = c.h.ctx();
+    const auto args = cmd("echo \"pid=$$\" > ../pid; git commit -qam x");
     asio::cancellation_signal cancel;
     bool done = false;
     asio::co_spawn(
-        h.io,
-        bash.run(args, ctx),
+        c.h.io,
+        c.bash.run(args, ctx),
         asio::bind_cancellation_slot(
             cancel.slot(), [&](const std::exception_ptr&, const ToolResult&) { done = true; }));
-    REQUIRE(lol::test::run_until(h.io, [&] { return std::filesystem::exists(h.dir / "made"); }));
+    REQUIRE(
+        lol::test::run_until(c.h.io, [&] { return std::filesystem::exists(c.h.dir / "reads"); }));
     cancel.emit(asio::cancellation_type::terminal);
-    REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
-    bool told = false; // once
-    lol::test::run_until(h.io, [&] {
-        told = told || h.call(bash, cmd("echo next")).content.contains("- a:1: ");
-        return told;
-    });
-    CHECK(told);
+    REQUIRE(lol::test::run_until(c.h.io, [&] { return done; }));
+    // lol's own git and the shell are gone, and so is the directory they met in.
+    CHECK(lol::test::run_until(c.h.io, [&] { return std::filesystem::is_empty(c.h.pad.path()); }));
+    CHECK(all_dead(pids_in(slurp(c.h.dir, "pid"))));
+    CHECK(zombie_children().empty());
 }
 
-TEST_CASE("a commit that a stopped rebase set aside is found without a reflog", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    for (const auto& step :
-         {std::string("mkdir theirs && cd theirs && git init -q && echo a > a && git add a"),
-          id + " commit -qm base",
-          std::string("git clone -q -c core.logAllRefUpdates=false -c pull.rebase=true . ../mine "
-                      "&& echo b > a"),
-          id + " commit -qam theirs"}) {
-        REQUIRE_FALSE(run(step).is_error);
-    }
-    REQUIRE_FALSE(std::filesystem::exists(h.dir / "mine/.git/logs"));
-    const auto r =
-        run("cd ../mine && echo 'K=" + key + "' > a && " + id + " commit -qam mine; git pull -q");
-    INFO(r.content);
-    CHECK(r.content.contains("this call committed secrets:\n- a:1: "));
-    CHECK(r.content.contains("it is on ORIG_HEAD"));
-}
-
-TEST_CASE("a commit after a reset is read against where the reset went", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    for (const auto& step :
-         {std::string("git init -q -b main && echo a > a && git add a"),
-          id + " commit -qm base",
-          std::string("git switch -qc feature && echo b > a"),
-          id + " commit -qam ahead",
-          std::string("echo 'K=sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > k.txt"}) {
-        REQUIRE_FALSE(run(step).is_error);
-    }
-    const auto before = revs(h, "HEAD main");
-    const std::string squash = "git reset -q --soft main && " + id + " commit -qm squashed";
-    const auto r = run(squash + " && git push");
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(r.content.contains("\n  2. git push"));
-    CHECK(revs(h, "HEAD main") == before);
-    // Without the push it runs, and the commit is read against main: a key of an earlier commit
-    // of the branch is in it.
+TEST_CASE("a commit after a `git add` that may not run takes what the shell staged, no more",
+          "[tools][bash]") {
+    Clone c;
     REQUIRE_FALSE(
-        run("echo 'git add k.txt && " + id + " commit -qm keyed' > ../c.sh; sh ../c.sh").is_error);
-    const auto made = run(squash);
-    INFO(made.content);
-    CHECK(made.is_error);
-    CHECK(made.content.contains("k.txt:1"));
-    // It does not stand on what HEAD was: no command is offered that could go one too far.
-    CHECK(made.content.contains("take that commit back"));
-    CHECK_FALSE(made.content.contains("reset --soft"));
-}
-
-TEST_CASE("a message too long to read whole is said to be unread", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo a > a && git add a")).is_error);
-    std::ofstream(h.dir / "big.txt") << "x\n\n" << std::string((1UZ << 20U) + 100, 'x') << "\n";
-    const auto r =
-        h.call(bash_tool(), cmd("cp big.txt m.txt && " + id + " commit -qF m.txt && echo made"));
-    INFO(r.content.substr(0, 400));
-    CHECK(r.is_error);
-    CHECK(r.content.contains("could not check what this call committed (its message: "));
-    CHECK(r.content.contains("`git push` waits"));
-}
-
-TEST_CASE("a commit after a `cd` that failed is scanned where it ran", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    REQUIRE_FALSE(h.call(bash_tool(), cmd("git init -q && echo safe > c.txt")).is_error);
-    const auto r = h.call(bash_tool(),
-                          cmd("cd missing; echo 'K=" + key +
-                              "' > c.txt; git add c.txt; git -c user.name=t -c "
-                              "user.email=t@example.com commit -qm x"));
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(r.content.contains("c.txt:1"));
-    CHECK(r.content.contains("git update-ref -d HEAD"));
-}
-
-TEST_CASE("commits a call pulls in are not told as its own", "[tools][bash]") {
-    lol::test::ToolHarness h;
-    const std::string key = std::string("sk-or-v1-") + "a83b5c71d9e24f6a8b0c2d4e6f80a1b3";
-    const std::string id = "git -c user.name=t -c user.email=t@example.com";
-    const auto run = [&h](const std::string& line) { return h.call(bash_tool(), cmd(line)); };
-    const std::array<std::string, 4> steps{"mkdir theirs && cd theirs && git init -q && echo a > a",
-                                           "git add a && " + id + " commit -qm base",
-                                           "git clone -q . ../mine && echo 'K=" + key +
-                                               "' > old.txt",
-                                           "git add old.txt"};
-    for (const auto& step : steps) {
-        const auto made = run(step);
-        INFO(made.content);
-        REQUIRE_FALSE(made.is_error);
-    }
-    // Theirs, made last week with another tool.
-    const std::string old = "cd '" + (h.dir / "theirs").string() +
-                            "' && GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' " + id +
-                            " commit -qm old";
-    REQUIRE(std::system(old.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
-    const auto r =
-        run("cd ../mine && git pull -q --ff-only && echo b >> a && " + id + " commit -qam mine");
+        c.run("echo mine > mine.txt && echo user > notes.txt && git add mine.txt").is_error);
+    const auto r = c.run("git diff --cached --quiet && git add -A; git commit -qm mine");
     INFO(r.content);
     CHECK_FALSE(r.is_error);
-    CHECK(run("git log --format=%s").content.contains("old"));
-    CHECK(run("git log --format=%s").content.contains("mine"));
+    CHECK(c.out("git status --porcelain") == "?? notes.txt");
 }
 
-TEST_CASE("a key staged in the same call as its commit is refused, no commit made",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    REQUIRE_FALSE(h.call(bash_tool(),
-                         cmd(std::string("git init -q && echo 'K=sk-or-v1-") +
-                             "a83b5c71d9e24f6a8b0c2d4e6f80a1b3' > key.txt"))
-                      .is_error);
-    const auto r = h.call(bash_tool(), cmd("git add key.txt && git commit -m 'first one'"));
-    INFO(r.content);
+TEST_CASE("a message too long to read whole is refused", "[tools][bash]") {
+    Clone c;
+    std::ofstream(c.h.cwd / "m") << "x\n\n" << std::string((1UZ << 20U) + 100, 'x') << "\n";
+    const auto r = c.run("git commit -q --allow-empty -F m && echo made");
+    INFO(r.content.substr(0, 400));
     CHECK(r.is_error);
-    CHECK(r.content.contains("key.txt:1"));
-    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
-    CHECK(h.call(bash_tool(), cmd("git status --porcelain")).content.contains("?? key.txt"));
-}
-
-TEST_CASE("a commit after a `cd` to a missing directory is refused, not run where it is",
-          "[tools][bash]") {
-    lol::test::ToolHarness h;
-    REQUIRE_FALSE(
-        h.call(bash_tool(), cmd("git init -q && printf 'A=1\\n' > .env && git add -f .env"))
-            .is_error);
-    const auto r = h.call(bash_tool(), cmd("cd missing; git commit -m update"));
-    INFO(r.content);
-    CHECK(r.is_error);
-    CHECK(r.content.find("is not a directory") != std::string::npos);
-    CHECK(h.call(bash_tool(), cmd("git rev-parse -q --verify HEAD")).is_error);
+    CHECK(r.content.contains("not committed: the commit message is public text"));
+    CHECK_FALSE(r.content.contains("\nmade"));
+    CHECK(c.run("git commit -q --allow-empty -F <(echo x)").content.contains("git commit -F -"));
 }
 
 TEST_CASE("`git commit --include` with a credential staged in another file is refused",

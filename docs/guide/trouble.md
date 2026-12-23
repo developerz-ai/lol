@@ -6,13 +6,19 @@ Most errors come with a `fix:` line. Try that first.
 | lol says | Do this |
 |---|---|
 | `no provider configured` | the `fix:` line under it says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([Start](start.md#give-it-a-key)) |
-| `no provider answered: … 401 the key was refused` | the key is wrong or expired: `lol init`, then `r <name>` |
-| `no provider answered: … Connection refused` | the URL is wrong, or the provider or your proxy is down |
+| `no provider answered: … 401 the key was refused` | the key is wrong or expired. The `fix:` line names the variable it came from; a key from `lol init` is changed there: `r <name>` |
+| `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
+| `… model list is not JSON`, `404 model list` | the URL is a web page, not an API: it often ends in `/v1` or `/api/v1` ([recipes](providers.md)) |
+| `provider error: … 402 …`, `… credit balance is too low` | add credit, or go on with another model: the `fix:` line has the command, and the run is kept |
 | `cannot write …` (install.sh) | mostly a `sudo` that left `~/.local/bin` to root: run the command after `fix:`, or set `LOL_INSTALL_DIR` to a directory of yours |
 | `lol: command not found` | the shell you installed from does not have the new `PATH` yet: open a new one, or run the `export PATH=…` line the installer printed last |
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol |
 | `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
-| `no model matches "nosuch"` | `lol models` lists the names |
+| `no model matches "opsu": did you mean …?` | `lol models` lists the names |
+| `no command modles: did you mean lol models?` | one mistyped word is not sent to a model. If it is your prompt: `lol -- modles` |
+| `git is not installed` | lol works, but makes no branches, commits or pull requests: install `git` |
+| `cannot create …/.lol` | lol keeps its state in your home directory, and cannot write there (common in containers): `export HOME=…` to a directory you can write |
+| `database or disk is full` | free some space where `~/.lol` is: `df -h ~/.lol` |
 | `lol.db is damaged` | run the `fix:` line it prints: it moves `lol.db` with its `-wal` and `-shm` into a new `~/.lol/broken-lol.db.*` directory, and lol starts a fresh one. You lose your sessions and the usage history, not your code |
 | `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |

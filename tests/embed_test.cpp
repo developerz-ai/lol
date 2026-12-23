@@ -206,6 +206,33 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/plan.md", "Your report, one line per item, no prose");
 }
 
+// One rule per case, the same for the agent and for the judge that holds it to it (08 § Rules).
+TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->contains(needle));
+    };
+    // A version that does not exist: the home-made one was accepted twice and reverted twice.
+    contains("prompts/system.md", "which way when the version or API they named does not exist");
+    contains("prompts/system.md", "never swapped for another or for one you write");
+    contains("prompts/judge.md", "with nothing put in its place, is `met`");
+    contains("prompts/judge.md", "A stand-in for it, written by the run or taken from elsewhere");
+    // "ci is red every other time": one of two flaky tests was looped, the suite ran once.
+    contains("prompts/system.md", "loop what the user sees red, the whole suite or job");
+    contains("prompts/judge.md", "what the user sees fail, the whole suite or command, ran many");
+    // An address nobody here reaches, a browser that is not there: neither is hunted for.
+    contains("prompts/judge.md", "What this machine lacks");
+    // "Root cause: not a bug": a model fills every line of the shape it is shown.
+    const auto system = lol::embedded::get("prompts/system.md").value_or("");
+    CHECK_FALSE(system.contains("\n  Root cause:"));
+    contains("prompts/system.md", "Only a fixed bug adds `Root cause: <chain>`, above Changed.");
+    contains("prompts/system.md", "nor on a wrong gap of lol's judge: the user never saw it");
+    contains("prompts/system.md", "never one that deletes data");
+}
+
 // The owner's model for a hive: main is the boss, workers own self-contained slices
 // (decision 015: only main spawns; decision 017: workers report gaps, main asks).
 TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]") {

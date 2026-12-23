@@ -5,7 +5,8 @@ Delete it when nothing changes for them. -->
 ## What and why
 
 ## How verified
-- [ ] `heavy bin/check` green
+<!-- The commands you ran and how they ended. For a fix: the test that was red before. -->
+- [ ] `bin/check <changed paths>` ended with 79 (passed; CI does the rest), or `bin/check` with 0
 
 ## Deviations from `docs/idea/` (doc changed in this PR?)
 

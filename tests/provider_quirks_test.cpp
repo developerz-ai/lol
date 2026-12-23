@@ -153,6 +153,25 @@ TEST_CASE("learn_from_400 never turns replay off when the body asks for the reas
     CHECK(q == before);
 }
 
+TEST_CASE("the GPT models that charge for what they write to the cache", "[provider][quirks]") {
+    for (const auto* model :
+         {"gpt-5.6", "gpt-5.6-sol", "openai/gpt-6-luna", "gpt-6.2-sol", "gpt-10"}) {
+        CAPTURE(model);
+        CHECK(pays_to_cache(model));
+    }
+    for (const auto* model : {"gpt-5",
+                              "gpt-5.4",
+                              "gpt-4o",
+                              "openai/gpt-oss-120b",
+                              "gpt-",
+                              "claude-opus-5-5",
+                              "o3",
+                              ""}) {
+        CAPTURE(model);
+        CHECK_FALSE(pays_to_cache(model));
+    }
+}
+
 TEST_CASE("host defaults", "[provider][quirks]") {
     const Quirks generic;
     CHECK(quirks_for_host("llm.example.com") == generic);

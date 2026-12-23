@@ -32,6 +32,36 @@ Pick pick(std::string ref, std::string family, double price) {
             .price = price};
 }
 
+using Prices = std::map<std::string, provider::Pricing, std::less<>>;
+
+// The hub with the router's bills: one for each reply, and for one that was cut off, too.
+struct Billed final : Model {
+    FakeProvider& hub;
+    const Prices& prices;
+    std::function<void(const provider::UsageRecord&)> bill{};
+
+    Billed(FakeProvider& h, const Prices& p) : hub(h), prices(p) {}
+
+    asio::awaitable<std::expected<provider::Message, provider::Error>>
+    stream(const provider::Request& request, provider::EventSink& sink) override {
+        auto reply = co_await hub.stream(request, sink);
+        const auto slash = request.model.find('/');
+        provider::UsageRecord record{.agent = request.agent,
+                                     .provider = request.model.substr(0, slash),
+                                     .model = request.model.substr(slash + 1),
+                                     .usage = reply ? reply->usage : reply.error().at_most};
+        if (const auto it = prices.find(request.model); it != prices.end()) {
+            record.ceiling_usd = provider::cost_ceiling(record.usage, it->second);
+        }
+        bill(record);
+        co_return reply;
+    }
+
+    asio::awaitable<ModelLimits> limits(std::string ref) override {
+        return hub.limits(std::move(ref));
+    }
+};
+
 // Every reply of the fake hub: 10 tokens out, and a little in.
 struct Rig {
     FakeProvider hub;
@@ -39,15 +69,15 @@ struct Rig {
     StaffBoard staff{Staff::all("r/main"), names, [](const Staff&, bool) {
                          return std::expected<void, std::string>{};
                      }};
-    std::map<std::string, provider::Pricing, std::less<>> prices{
-        {"r/main", {.in = 1, .out = 1, .cache_read = 1}},
-        {"r/cheap", {.in = 0.1, .out = 0.1, .cache_read = 0.1}},
-        {"r/smart", {.in = 0, .out = 50'000, .cache_read = 2}}}; // a reply costs $0.50
+    Prices prices{{"r/main", {.in = 1, .out = 1, .cache_read = 1}},
+                  {"r/cheap", {.in = 0.1, .out = 0.1, .cache_read = 0.1}},
+                  {"r/smart", {.in = 0, .out = 50'000, .cache_read = 2}}}; // a reply costs $0.50
     std::vector<std::string> notices;
+    Billed billed{hub, prices};
     app::StaffedModel model;
 
     explicit Rig(app::StaffLimits limits = {})
-        : model({.model = hub,
+        : model({.model = billed,
                  .staff = staff,
                  .price = [this](std::string_view ref) -> std::optional<provider::Pricing> {
                      const auto it = prices.find(ref);
@@ -55,6 +85,7 @@ struct Rig {
                  },
                  .notice = [this](const std::string& n) { notices.push_back(n); }},
                 limits) {
+        billed.bill = [this](const provider::UsageRecord& r) { model.on_usage(r); };
         staff.offer({.main = pick("r/main", "main", 1),
                      .plan = "r/smart",
                      .worker = "r/cheap",
@@ -178,12 +209,14 @@ TEST_CASE("staffed model: the planner stops at its limit, and main goes on", "[a
           "plan:docs/plans goes on with r/main: $1.00 spent above it in this run");
     // The rest of the $2.00 is for judges and escalations.
     CHECK(rig.model.acting("r/smart", "worker:a") == "r/smart");
-    rig.model.expect(1.5); // half of what the run should cost is already gone
+    for (int i = 0; i < 2; ++i) {
+        CHECK(rig.ask("r/smart", "judge").has_value());
+    }
     CHECK(rig.model.acting("r/smart", "worker:a") == "r/main");
     CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap"); // never bounded: it saves money
     rig.model.begin_run();
     CHECK(rig.model.acting("r/smart", "plan") == "r/smart");
-    CHECK(rig.denied == std::vector<bool>{true, true, false}); // main is the user's choice
+    CHECK(rig.denied == std::vector<bool>{true, true, false, true, true}); // main is the user's
 }
 
 TEST_CASE("staffed model: --max-cost lowers the limits, and an unknown price counts as dear",
@@ -197,4 +230,20 @@ TEST_CASE("staffed model: --max-cost lowers the limits, and an unknown price cou
     Rig rig{{.plan = 1, .above = 0}};
     rig.prices.erase("r/cheap");
     CHECK(rig.model.acting("r/cheap", "worker:a") == "r/main");
+}
+
+TEST_CASE("staffed model: a reply that was cut off is billed, and counts toward the limits",
+          "[app][staff]") {
+    Rig rig; // $1.00 for the plan
+    auto cut = fake_error(0, "the connection closed");
+    cut.kind = provider::ErrorKind::truncated;
+    cut.output_started = true;
+    cut.at_most = {.out = 10}; // $0.50
+    // Failure first: a planner whose replies were all cut spent without end, none of them counted.
+    for (int i = 0; i < 2; ++i) {
+        rig.hub.push(FakeProvider::Reply(std::unexpected(cut)));
+        (void)rig.ask("r/smart", "plan");
+    }
+    CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
+    CHECK(rig.model.acting("r/smart", "plan") == "r/main");
 }

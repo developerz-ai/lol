@@ -1,5 +1,7 @@
 #include "lol/app/worktree_git.hpp"
 
+#include "lol/app/log.hpp"
+
 #include <sys/file.h>
 
 #include <algorithm>
@@ -120,7 +122,7 @@ rev_parse_path(const RunCommand& run, const fs::path& dir, std::string_view what
     if (r->exit != 0) {
         return std::nullopt;
     }
-    return fs::path{std::string{trim(r->out)}};
+    return fs::path{r->out.substr(0, r->out.rfind('\n'))}; // the path may end in a blank
 }
 
 std::expected<bool, Error>
@@ -130,6 +132,48 @@ is_ancestor(const RunCommand& run, const fs::path& dir, std::string_view a, std:
         return std::unexpected(r.error());
     }
     return r->exit == 0;
+}
+
+std::expected<bool, Error> landed(const RunCommand& run,
+                                  const fs::path& dir,
+                                  const std::string& commit,
+                                  const std::string& base) {
+    if (auto in_history = is_ancestor(run, dir, commit, base); !in_history || *in_history) {
+        return in_history;
+    }
+    const auto same_patches = [&](const std::string& tip) -> std::expected<bool, Error> {
+        auto out = git_ok(run, dir, {"cherry", base, tip}); // `- <commit>`: base has its patch
+        return out.transform([](const std::string& lines) {
+            return !lines.empty() && !lines.starts_with('+') && !lines.contains("\n+");
+        });
+    };
+    if (auto each = same_patches(commit); !each || *each) {
+        return each;
+    }
+    const auto fork = git(run, dir, {"merge-base", base, commit});
+    if (!fork) {
+        return std::unexpected(fork.error());
+    }
+    if (fork->exit != 0) {
+        return false; // nothing in common
+    }
+    // All of it as one commit, which no ref holds.
+    auto whole = git_ok(run,
+                        dir,
+                        {"-c",
+                         "user.name=lol",
+                         "-c",
+                         "user.email=lol@localhost",
+                         "commit-tree",
+                         commit + "^{tree}",
+                         "-p",
+                         trim(fork->out),
+                         "-m",
+                         "as one"});
+    if (!whole) {
+        return std::unexpected(whole.error());
+    }
+    return same_patches(std::string{trim(*whole)});
 }
 
 std::expected<std::string, Error> read_file(const fs::path& path) {
@@ -308,6 +352,20 @@ stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& 
                        : std::optional<std::string>{std::format(
                              "commit {} is on no branch: only this worktree's history has it",
                              sha.substr(0, 12))};
+}
+
+void free_name(const fs::path& root,
+               const fs::path& path,
+               const std::string& branch,
+               const RunCommand& run) {
+    const auto trashed = path.filename().string(); // <secs>-<name>
+    if (branch != "lol/" + trashed.substr(trashed.find('-') + 1)) {
+        return;
+    }
+    if (auto renamed = git_ok(run, root, {"branch", "-m", branch, "lol/trash/" + trashed});
+        !renamed) {
+        log::warn("worktrees: {}", renamed.error().message);
+    }
 }
 
 std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir) {

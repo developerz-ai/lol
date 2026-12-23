@@ -5,20 +5,20 @@ import { join } from 'node:path';
 import { run } from './exec';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
-import { LLVM_MAJOR, llvmTool, reportedMajor, TIDY_MAJOR } from './llvm';
+import { clangTidy, LLVM_MAJOR, reportedMajor, TIDY_MAJOR } from './llvm';
 
 const version = (major: number) =>
   fakeRunner(() => ({ stdout: `Ubuntu LLVM version ${major}.1.8\n` }));
 
 test('another major on PATH is refused with the install line, never used', async () => {
   const which = (name: string) => (name === 'clang-tidy' ? '/usr/bin/clang-tidy' : null);
-  const error = (await llvmTool(version(19).run, 'bin/check', 'clang-tidy', which).catch(
+  const error = (await clangTidy(version(19).run, 'bin/check', which).catch(
     (e: unknown) => e,
   )) as ScriptExit;
   expect(error.code).toBe(75);
   expect(error.message).toContain(`ci/llvm-apt.sh ${TIDY_MAJOR} && `);
   expect(error.message).toContain(`sudo apt-get install -y clang-tidy-${TIDY_MAJOR}`);
-  const none = (await llvmTool(version(19).run, 'bin/check', 'clang-format', () => null).catch(
+  const none = (await clangTidy(version(19).run, 'bin/check', () => null).catch(
     (e: unknown) => e,
   )) as ScriptExit;
   expect(none.code).toBe(75);
@@ -70,13 +70,9 @@ test('bin/tidy refuses another major, and runs the pinned one it finds', async (
 test('the pinned name first, else a plain one that reports the pinned major', async () => {
   const pinned = (name: string) =>
     name === `clang-tidy-${TIDY_MAJOR}` ? '/usr/bin/clang-tidy-22' : '/usr/bin/clang-tidy';
-  expect(await llvmTool(version(22).run, 'bin/check', 'clang-tidy', pinned)).toBe(
-    '/usr/bin/clang-tidy-22',
-  );
-  const plain = (name: string) => (name === 'clang-format' ? '/usr/bin/clang-format' : null);
-  expect(await llvmTool(version(LLVM_MAJOR).run, 'bin/check', 'clang-format', plain)).toBe(
-    '/usr/bin/clang-format',
-  );
+  expect(await clangTidy(version(19).run, 'bin/check', pinned)).toBe('/usr/bin/clang-tidy-22');
+  const plain = (name: string) => (name === 'clang-tidy' ? '/usr/bin/clang-tidy' : null);
+  expect(await clangTidy(version(TIDY_MAJOR).run, 'bin/check', plain)).toBe('/usr/bin/clang-tidy');
 });
 
 test('reportedMajor', () => {

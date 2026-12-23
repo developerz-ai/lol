@@ -36,10 +36,10 @@ std::vector<std::string> walked(const std::filesystem::path& root,
     std::vector<std::string> out;
     (void)walk(WalkOptions{.root = root,
                            .skip = std::move(skip),
-                           .gitignore = true,
+
                            .root_may_be_ignored = root_may_be_ignored},
                [&](const WalkEntry& e) {
-                   out.push_back(e.rel);
+                   out.emplace_back(e.rel);
                    return true;
                });
     return out;
@@ -257,7 +257,7 @@ TEST_CASE("walk stops when the callback says so", "[tools][walk]") {
     (void)put(t, "a.txt", "x");
     (void)put(t, "b.txt", "x");
     int seen = 0;
-    (void)walk(WalkOptions{.root = t.path(), .skip = {}, .gitignore = true}, [&](const WalkEntry&) {
+    (void)walk(WalkOptions{.root = t.path(), .skip = {}}, [&](const WalkEntry&) {
         ++seen;
         return false;
     });
@@ -298,7 +298,7 @@ TEST_CASE("walk: many workers give the files in the order one gives them",
         const auto stats =
             walk(WalkOptions{.root = t.path(), .pool = pool.get_executor(), .threads = threads},
                  [&](const WalkEntry& e) {
-                     out.push_back(e.rel);
+                     out.emplace_back(e.rel);
                      return true;
                  });
         CHECK(stats.files == out.size());
@@ -320,7 +320,7 @@ TEST_CASE("walk: an early stop with many workers ends the walk", "[tools][walk][
     }
     std::vector<std::string> seen;
     (void)walk(WalkOptions{.root = t.path(), .pool = pool.get_executor()}, [&](const WalkEntry& e) {
-        seen.push_back(e.rel);
+        seen.emplace_back(e.rel);
         return seen.size() < 3;
     });
     CHECK(seen == std::vector<std::string>{"d00/f.txt", "d01/f.txt", "d02/f.txt"});
@@ -374,7 +374,7 @@ TEST_CASE("walk: build output is pruned unless git tracks it, and the prune is s
         std::vector<std::string> out;
         auto stats = walk(WalkOptions{.root = t.path(), .tracked = std::move(tracked)},
                           [&](const WalkEntry& e) {
-                              out.push_back(e.rel);
+                              out.emplace_back(e.rel);
                               return true;
                           });
         return std::pair{out, stats.pruned};
@@ -536,4 +536,96 @@ TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ah
     // A lister checks the limit, then lists one directory: each may land one past it.
     CHECK(stats.peak_ahead <= kAhead + ((helpers + 1) * kPerDir));
     CHECK(WalkOptions{}.ahead == kWalkAhead);
+}
+
+TEST_CASE("IgnoreRules: `**` counts right after the literal part, as in git", "[tools][walk]") {
+    // git compares the part before the first wildcard as it is and gives wildmatch the rest.
+    const auto rules = IgnoreRules::parse("/foo**/bar\n");
+    CHECK(rules.match("foo/bar", true) == std::optional(true));
+    CHECK(rules.match("foobar", true) == std::nullopt);
+    CHECK(rules.match("foo/a/b/bar", true) == std::optional(true)); // was not
+    CHECK(rules.match("food/x/bar", true) == std::optional(true));  // was not
+}
+
+TEST_CASE("IgnoreRules: the spaces git drops from the end of a line", "[tools][walk]") {
+    CHECK(IgnoreRules::parse("a\\  \n").match("a ", false) == std::optional(true));
+    CHECK(IgnoreRules::parse("a\\\\ \n").match("a\\", false) == std::optional(true)); // was not
+    CHECK(IgnoreRules::parse("{a,b}\n").match("{a,b}", false) == std::optional(true));
+    CHECK(IgnoreRules::parse("{a,b}\n").match("a", false) == std::nullopt);
+}
+
+TEST_CASE("walk: an .ignore file hides like .gitignore and wins over it", "[tools][walk]") {
+    // rg reads it, so grep hid what glob listed.
+    const TempDir t;
+    (void)put(t, ".gitignore", "secret.txt\n");
+    (void)put(t, ".ignore", "fixtures/\n!secret.txt\n");
+    (void)put(t, "fixtures/huge.json", "x");
+    (void)put(t, "secret.txt", "x");
+    CHECK(walked(t.path()) == std::vector<std::string>{".gitignore", ".ignore", "secret.txt"});
+    (void)put(t, "sub/a.txt", "x");
+    (void)put(t, "sub/.ignore", "a.txt\n");
+    CHECK(walked(t / "sub") == std::vector<std::string>{".ignore"});
+}
+
+TEST_CASE("rules_for: a directory that git ignores is searched without what hides it",
+          "[tools][walk]") {
+    const TempDir t;
+    std::filesystem::create_directories(t / ".git");
+    (void)put(t, ".gitignore", "/log/*\n!/log/.keep\ndist/\n");
+    (void)put(t, "log/.keep", "");
+    (void)put(t, "log/dev.log", "x");
+    (void)put(t, "dist/a.js", "x");
+    (void)put(t, "dist/sub/b.js", "x");
+    (void)put(t, "own/.gitignore", "*\n");
+    (void)put(t, "own/a.txt", "x");
+    (void)put(t, "src/a.txt", "x");
+    std::filesystem::create_directories(t / "empty");
+    CHECK(rules_for(t.path()) == Rules::all);
+    CHECK(rules_for(t / "src") == Rules::all);
+    CHECK(rules_for(t / "empty") == Rules::all);
+    CHECK(rules_for(t / "log") == Rules::own);
+    CHECK(rules_for(t / "dist") == Rules::own);
+    CHECK(rules_for(t / "dist/sub") == Rules::own);
+    CHECK(rules_for(t / "own") == Rules::none);
+}
+
+TEST_CASE("walk: lol's state stays out under a root named through a link", "[tools][walk]") {
+    const TempDir home;
+    const TempDir elsewhere;
+    const lol::test::ScopedEnv env({{"HOME", home.path().c_str()}});
+    (void)put(home, ".lol/config.toml", "key = 1\n");
+    (void)put(home, "a.txt", "x");
+    std::filesystem::create_directory_symlink(home.path(), elsewhere / "link");
+    CHECK(walked(elsewhere / "link") == std::vector<std::string>{"a.txt"});
+}
+
+TEST_CASE("walk: every kept file is prepared once, whatever the directory's size",
+          "[tools][walk][concurrency]") {
+    boost::asio::thread_pool pool(4);
+    const TempDir t;
+    for (int i = 0; i < 300; ++i) {
+        (void)put(t, std::format("big/{}.txt", i), "x");
+    }
+    (void)put(t, "a/b/c.txt", "x");
+    for (const std::size_t threads : {1UZ, 0UZ}) {
+        std::atomic<std::size_t> prepared{0};
+        std::size_t right = 0;
+        const auto stats = walk(WalkOptions{.root = t.path(),
+                                            .prepare =
+                                                [&prepared](const WalkEntry& e) {
+                                                    prepared.fetch_add(1);
+                                                    return std::make_shared<std::string>(e.rel);
+                                                },
+                                            .pool = pool.get_executor(),
+                                            .threads = threads},
+                                [&](const WalkEntry& e) {
+                                    const auto made =
+                                        std::static_pointer_cast<std::string>(e.prepared);
+                                    right += made && *made == e.rel ? 1 : 0;
+                                    return true;
+                                });
+        CHECK(stats.files == 301);
+        CHECK(right == 301);
+        CHECK(prepared.load() == 301);
+    }
 }

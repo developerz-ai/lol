@@ -16,7 +16,6 @@ namespace {
 constexpr std::size_t kRecentMax = 10;           // tool lines kept for Ctrl-O and the pulse
 constexpr std::size_t kOutputKept = 64UZ * 1024; // of one tool's output, for Ctrl-O
 constexpr std::size_t kFilesNamed = 5;           // in the done report; the rest are counted
-constexpr std::size_t kChecksShown = 5;
 constexpr std::string_view kMain = "main";
 
 std::uint64_t unsigned_of(std::int64_t n) {
@@ -357,31 +356,18 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
                                         files.size() == 1 ? "" : "s"));
     }
     r.decided = run_.decided;
-    const auto checks = facts_->checks();
-    for (const auto& check : checks) {
-        // An older one only when it is all there is: silence would read as "nothing was checked".
-        if (check.standing.still != Still::changed ||
-            (&check == &checks.back() && r.verified.empty())) {
-            r.verified.push_back(std::format(
-                "{} (exit {}){}", check.command, check.exit, standing_text(check.standing)));
+    auto checks = facts_->check_rows();
+    r.failed = std::move(checks.failed);
+    r.verified = std::move(checks.verified);
+    std::ranges::move(checks.unknown, std::back_inserter(r.unknown));
+    std::ranges::move(facts_->unknown_prs(), std::back_inserter(r.unknown));
+    for (const auto& pr : facts_->ledger().entries()) {
+        if (!pr.state.empty()) { // one that was only reviewed is not the run's
+            r.prs.push_back({.number = pr.number, .state = pr.state, .repo = {}, .url = pr.url});
         }
     }
-    std::vector<std::string> before;
-    for (const auto& past : facts_->earlier_checks()) {
-        before.push_back(std::format("{} (exit {}){}",
-                                     past.command,
-                                     past.exit,
-                                     standing_text({.why = "the run was stopped after it"})));
-    }
-    r.verified.insert(r.verified.begin(),
-                      std::make_move_iterator(before.begin()),
-                      std::make_move_iterator(before.end()));
-    if (r.verified.size() > kChecksShown) { // the latest say how it stands
-        r.verified.erase(r.verified.begin(),
-                         r.verified.end() - static_cast<std::ptrdiff_t>(kChecksShown));
-    }
-    for (const auto& pr : prs()) {
-        r.prs.push_back({.number = pr.number, .state = pr.state});
+    for (const auto& pr : facts_->other_prs()) {
+        r.prs.push_back({.number = pr.number, .state = pr.state, .repo = pr.repo, .url = pr.url});
     }
     if (!run_.met) {
         r.deferred = run_.gaps;
@@ -408,6 +394,9 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
             if (!all_met && open(t)) {
                 r.plan.push_back("○ " + t.text);
             }
+        }
+        if (done == of && r.plan.size() == 1) {
+            r.plan.clear(); // all of it, and nothing dropped: `done` says that
         }
     }
     return r;
@@ -642,6 +631,22 @@ void RunBoard::on_wait_over(std::string_view provider, bool /*answered*/) {
     if (const auto it = down_.find(provider); it != down_.end()) {
         down_.erase(it);
     }
+}
+
+ui::Report scrubbed(ui::Report report, const std::function<std::string(std::string_view)>& scrub) {
+    report.outcome = scrub(report.outcome);
+    for (auto* const items : {&report.decided,
+                              &report.changed,
+                              &report.verified,
+                              &report.failed,
+                              &report.deferred,
+                              &report.plan,
+                              &report.unknown}) {
+        for (auto& item : *items) {
+            item = scrub(item);
+        }
+    }
+    return report;
 }
 
 } // namespace lol::app

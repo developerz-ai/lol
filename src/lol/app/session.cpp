@@ -398,7 +398,8 @@ std::expected<void, Error> Session::open_config() {
     }
     if (!launch_.run.worktree.empty()) {
         if (repo_root_.empty()) {
-            return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
+            return std::unexpected(
+                setup_error("-w needs a git repository", "cd into it, or: git init"));
         }
         if (auto ok = check_worktree_name(launch_.run.worktree, *scrubber_); !ok) {
             return std::unexpected(std::move(ok.error()));
@@ -466,6 +467,10 @@ CommandOwner Session::harness_owner() {
 // The git and gh processes the first request waits for (settle_probes), started side by side as
 // soon as the checkout is known.
 void Session::probe_repo() {
+    if (tools::find_program("git").empty()) {
+        warnings_.push_back("git is not installed: no branches, commits or pull requests until it "
+                            "is (your package manager calls it git)");
+    }
     const auto owner = harness_owner();
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
     probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), probe_limit(), owner);
@@ -548,6 +553,9 @@ std::expected<void, Error> Session::open_net() {
             cancel();
         },
         [this](const provider::UsageRecord& r) {
+            if (staffed_) { // made after this, and before anything is billed
+                staffed_->on_usage(r);
+            }
             const std::scoped_lock lock(db_mutex_);
             if (session_id_ == 0) {
                 return;
@@ -1045,7 +1053,8 @@ std::optional<std::int64_t> Session::compact_at() const {
     const std::scoped_lock lock(agent_mutex_);
     return agent::compact_threshold(autocompact_,
                                     limits.window > 0 ? limits.window : spec.window,
-                                    agent::reply_room(limits, spec.max_tokens));
+                                    agent::reply_room(limits, spec.max_tokens),
+                                    limits.dear_from);
 }
 
 std::string Session::fuel() const {

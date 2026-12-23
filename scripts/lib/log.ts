@@ -172,7 +172,7 @@ export interface StepsOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs'> {
+export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs' | 'input'> {
   /** Queue the command through `heavy` (builds, test suites). */
   readonly heavy?: boolean;
   /**
@@ -196,6 +196,8 @@ export class Steps {
   private readonly write: (text: string) => void;
   private readonly started = performance.now();
   private readonly times: string[] = [];
+  /** The job summary's table has its header (GitHub Actions). */
+  private summaryTable = false;
   private n = 0;
   private readonly logPaths = new Map<string, string>();
   private ccacheStart: { hits: number; misses: number } | undefined;
@@ -256,6 +258,7 @@ export class Steps {
     const result = await this.options.run(command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.input === undefined ? {} : { input: options.input }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       fds: this.locks.map((l) => l.fd),
       logFile: log,
@@ -333,6 +336,11 @@ export class Steps {
   private summaryRow(name: string, code: number, secs: number): void {
     const file = this.env['GITHUB_STEP_SUMMARY'];
     if (file === undefined || file === '') return;
+    if (!this.summaryTable) {
+      this.summaryTable = true;
+      const head = '| stage | result | time |\n| --- | --- | --- |\n';
+      appendFileSync(file, `### ${this.options.script}\n\n${head}`);
+    }
     appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${secs}s |\n`);
   }
 }

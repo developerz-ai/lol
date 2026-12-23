@@ -28,7 +28,7 @@
       if (i === frames.length) return stop();
       const [ms, shown, ...now] = frames[i];
       lines.forEach((line, n) => (line.style.opacity = n < shown ? "" : 0));
-      live.style.top = lines[shown] ? `${lines[shown].offsetTop}px` : "auto";
+      live.style.transform = `translateY(${lines[shown]?.offsetTop ?? screen.firstChild.offsetHeight}px)`; // moved, not laid out again
       live.innerHTML = now.map((n) => rows[n]).join("\n");
       timer = setTimeout(show, ms, i + 1);
     };
@@ -41,5 +41,5 @@
     if (!seen[0].isIntersecting) return;
     observer.disconnect();
     play();
-  }, { threshold: 0.4 }).observe(button.closest("section"));
+  }, { threshold: 0.2 }).observe(button.closest("section"));
 })();

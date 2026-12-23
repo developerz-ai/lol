@@ -69,11 +69,14 @@ std::expected<void, Error> Session::choose_models() {
         const auto names = wanted.empty() ? std::vector<std::string>{} : std::vector{wanted};
         const auto listing = models_->list({}, names);
         const auto& listed = listing.providers;
-        if (listed.empty()) {
-            return std::unexpected(setup_error(
-                std::format("no provider answered: {}",
-                            listing.failed.empty() ? std::string{} : listing.failed.back()),
-                "check the key, or run: lol init"));
+        if (listed.empty() && !listing.failed.empty()) {
+            // One that works is enough: the fix is for the first, which lol would start on.
+            std::string why;
+            for (const auto& failed : listing.failed) {
+                why += (why.empty() ? "" : "; ") + failed.line;
+            }
+            return std::unexpected(
+                setup_error("no provider answered: " + why, listing.failed.front().fix));
         }
         if (!wanted.empty()) {
             // `-m "glm 5.1 then openrouter/z-ai/glm-5.1"`: the first, with the rest as fallbacks.
@@ -91,7 +94,9 @@ std::expected<void, Error> Session::choose_models() {
                 listed, [](const config::CatalogProvider& cp) { return !cp.models.empty(); });
             if (first == listed.end()) {
                 return std::unexpected(
-                    setup_error("no provider lists any model", "check the keys, or run: lol init"));
+                    setup_error("no provider lists any model",
+                                "load one on a server of your own (ollama pull <model>), or add "
+                                "another provider: lol init"));
             }
             std::vector<std::string> ids;
             for (const auto& m : first->models) {

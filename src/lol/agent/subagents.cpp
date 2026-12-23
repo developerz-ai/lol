@@ -56,12 +56,6 @@ bool read_only_role(std::string_view role) {
     return role == "explore" || role == "review" || role == "advisor";
 }
 
-// Two spellings of one commit: one is a prefix of the other, of at least 7 digits.
-bool same_commit(std::string_view a, std::string_view b) {
-    const auto n = std::min(a.size(), b.size());
-    return n >= 7 && a.substr(0, n) == b.substr(0, n);
-}
-
 // `id` first, whatever stands behind it.
 void lead_with(std::vector<std::string>& models, const std::string& id) {
     std::erase(models, id);
@@ -301,12 +295,13 @@ struct Hive::Member {
     std::unique_ptr<ToolSet> tools;
     std::unique_ptr<Agent> agent; // null while evicted
     std::shared_ptr<Mailbox> inbox;
-    std::string summary; // its last report, short: what stays of an evicted member
-    fs::path saved;      // its history while evicted
-    std::shared_ptr<const std::string> parked;       // that history until its file is complete
-    int sent_back = 0;                               // follow-ups: how often its work did not pass
-    int unanswered = 0;                              // main's messages since it last said anything
-    std::chrono::steady_clock::time_point started{}; // its run
+    std::string summary;      // its last report, short: what stays of an evicted member
+    fs::path saved;           // its history while evicted
+    std::uint64_t prefix = 0; // and what it was sent behind (Agent::prefix)
+    std::shared_ptr<const provider::Messages> parked; // that history until its file is complete
+    int sent_back = 0;                                // follow-ups: how often its work did not pass
+    int unanswered = 0;                               // main's messages since it last said anything
+    std::chrono::steady_clock::time_point started{};  // its run
 
     // Since when it is at the step it is at: it looks at its mail between two.
     [[nodiscard]] std::chrono::steady_clock::time_point step_since() const {
@@ -904,7 +899,9 @@ void Hive::build(const std::shared_ptr<Member>& member) {
     spec.name = member->name;
     spec.role = member->role;
     spec.models = member->models;
-    spec.system = member->system;
+    auto system = split_volatile(member->system); // what one of a role wrote to the cache, all read
+    spec.system = std::move(system.stable);
+    spec.system_tail = std::move(system.tail);
     spec.max_tokens = setup_.max_tokens;
     spec.window = setup_.window;
     spec.compact = setup_.compact;
@@ -955,11 +952,8 @@ std::expected<std::string, std::string> read_all(const fs::path& path) {
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
-// A saved history back as messages: from memory while its file is still being written, else
-// from the file.
-std::expected<std::vector<provider::Message>, std::string>
-load_history(const std::shared_ptr<const std::string>& parked, const fs::path& saved) {
-    auto text = parked ? std::expected<std::string, std::string>(*parked) : read_all(saved);
+std::expected<provider::Messages, std::string> load_history(const fs::path& saved) {
+    const auto text = read_all(saved);
     if (!text) {
         return std::unexpected(text.error());
     }
@@ -967,12 +961,17 @@ load_history(const std::shared_ptr<const std::string>& parked, const fs::path& s
     if (!history) {
         return std::unexpected("it does not parse: " + history.error());
     }
-    return history;
+    return std::move(*history);
 }
 
 // A saved history holds the user's prompts and tool output: 0600, in a directory only its owner
 // may list.
-bool write_all(const fs::path& path, const std::string& text) {
+bool save_history(const fs::path& path, const provider::Messages& history) {
+    std::string text;
+    for (const auto& message : history) {
+        text += boost::json::serialize(provider::to_json(message));
+        text += '\n';
+    }
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     if (ec) {
@@ -1008,7 +1007,7 @@ asio::awaitable<std::invoke_result_t<F>> on_blocking(const asio::any_io_executor
 asio::awaitable<std::expected<void, std::string>> Hive::reload(std::shared_ptr<Member> member) {
     // Busy (the caller took it), so no eviction touches it; mu_ only for the fields a spill's
     // writer still checks. Reading and parsing run on the blocking pool.
-    std::shared_ptr<const std::string> parked;
+    std::shared_ptr<const provider::Messages> parked;
     fs::path saved;
     {
         std::scoped_lock lock(mu_);
@@ -1018,8 +1017,12 @@ asio::awaitable<std::expected<void, std::string>> Hive::reload(std::shared_ptr<M
         parked = member->parked;
         saved = member->saved;
     }
-    auto history = co_await on_blocking(deps_.blocking,
-                                        [parked, saved] { return load_history(parked, saved); });
+    std::expected<provider::Messages, std::string> history;
+    if (parked) { // its file is still being written
+        history = *parked;
+    } else {
+        history = co_await on_blocking(deps_.blocking, [saved] { return load_history(saved); });
+    }
     if (!history) {
         co_return std::unexpected(std::format(
             "agent {}: its saved history {}: {}", member->name, saved.string(), history.error()));
@@ -1027,15 +1030,11 @@ asio::awaitable<std::expected<void, std::string>> Hive::reload(std::shared_ptr<M
     {
         std::scoped_lock lock(mu_); // build reads the compactor and policy use() may change
         build(member);
-        if (auto ok = member->agent->restore(std::move(*history)); !ok) {
+        if (auto ok = member->agent->restore(std::move(*history), member->prefix); !ok) {
             co_return std::unexpected(ok.error());
         }
         member->parked.reset();
         saved = std::exchange(member->saved, {});
-        if (member->cancel_requested) { // Esc while it was being read back: its turn starts stopped
-            member->agent->cancel();
-            member->cancel_requested = false;
-        }
     }
     if (!saved.empty()) {
         // A spill still being written removes its own file when it sees this.
@@ -1045,12 +1044,12 @@ asio::awaitable<std::expected<void, std::string>> Hive::reload(std::shared_ptr<M
 }
 
 asio::awaitable<void> Hive::evict_idle() {
-    // A spill: the history as text, taken under the lock (no I/O there), then written on the
-    // blocking pool. Until its file is complete the text stays on the member, so a follow-up
-    // meanwhile reloads from memory, never from half a file.
+    // A spill: the history (its messages shared, not copied), taken under the lock, then written
+    // on the blocking pool. Until its file is complete it stays on the member, so a follow-up
+    // meanwhile goes on from memory, never from half a file.
     struct Spill {
         std::shared_ptr<Member> member;
-        std::shared_ptr<const std::string> text;
+        std::shared_ptr<const provider::Messages> history;
         fs::path path;
     };
 
@@ -1063,17 +1062,13 @@ asio::awaitable<void> Hive::evict_idle() {
             if (m->busy || !m->agent) {
                 continue;
             }
-            std::string text;
-            for (const auto& msg : m->agent->history()) {
-                text += boost::json::serialize(provider::to_json(msg));
-                text += '\n';
-            }
-            auto parked = std::make_shared<const std::string>(std::move(text));
+            auto parked = std::make_shared<const provider::Messages>(m->agent->history());
             // A path of its own per spill: a late writer never touches a newer spill's file.
             m->saved = deps_.scratch_dir / "agents" /
                        (setup_.id.empty() ? std::string("session") : file_slug(setup_.id)) /
                        std::format("{}-{}.jsonl", file_slug(m->name), ++spills_);
             m->parked = parked;
+            m->prefix = m->agent->prefix();
             m->agent.reset();
             m->tools.reset();
             spills.push_back(Spill{std::move(m), std::move(parked), {}});
@@ -1081,12 +1076,14 @@ asio::awaitable<void> Hive::evict_idle() {
         }
     }
     for (auto& s : spills) {
-        const bool written = co_await on_blocking(
-            deps_.blocking, [path = s.path, text = s.text] { return write_all(path, *text); });
+        const bool written =
+            co_await on_blocking(deps_.blocking, [path = s.path, history = s.history] {
+                return save_history(path, *history);
+            });
         bool stale = false;
         {
             std::scoped_lock lock(mu_);
-            if (s.member->parked != s.text) {
+            if (s.member->parked != s.history) {
                 stale = true; // reloaded meanwhile: this file is nobody's
             } else if (written) {
                 s.member->parked.reset(); // on disk now: the memory goes
@@ -1570,7 +1567,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
             co_return not_started("could not start: " + claimed.error());
         }
     }
-    deps_.post.attach(member->name, member->inbox);
     deps_.observer.on_agent(
         member->name, member->role, AgentPhase::start, member->agent->model(), member->files);
     // `bash` can write anywhere (read-only roles too): snapshot the tree to audit after.
@@ -1909,6 +1905,12 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                                             id));
             }
             running = it->second->busy;
+            if (running && deps_.post.box(id) == nullptr) { // it reads no more mail
+                co_return error(call,
+                                std::format("{} has just ended, and its work is being looked over: "
+                                            "its report comes at once. Send the follow-up after it",
+                                            id));
+            }
             if (!running) {
                 // A follow-up in a worktree makes that worktree live again: the cap holds here too.
                 if (!it->second->worktree.empty()) {
@@ -1922,7 +1924,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                 member->waiting = true;
                 member->unanswered = 0; // here, not as its run begins: main may write before that
                 taken.emplace(*this, member, false);
-                std::erase(warm_, member); // at most kWarmMembers + 1 long
+                deps_.post.attach(member->name, member->inbox); // read once its run begins
+                std::erase(warm_, member);                      // at most kWarmMembers + 1 long
                 // A new turn: the last one's Esc is spent. One arriving from here on counts.
                 member->cancel_requested = false;
                 if (member->agent) {

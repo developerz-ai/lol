@@ -75,6 +75,13 @@ TEST_CASE("threshold: over 500k at 60 %, up to 500k only when full, override, of
     CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
     CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
     CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 200'000, 32'000));
+
+    // A prompt whose whole price jumps from 100k tokens on (Claude Haiku 5.5: five times) is
+    // compacted just before that, never at 60 % of its million; the user's own word stands.
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000, 100'000) == 97'000);
+    CHECK(compact_threshold(automatic, 200'000, 32'000, 272'000) == 200'000 - 32'000 - 10'000);
+    CHECK(compact_threshold(half, 1'000'000, 32'000, 100'000) == 500'000);
+    CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 1'000'000, 32'000, 100'000));
 }
 
 TEST_CASE("estimate: last reported usage plus what came after", "[agent][compact]") {
@@ -164,7 +171,7 @@ TEST_CASE("summary: a failing compact call is an error, history untouched", "[ag
         p,
         h);
     REQUIRE_FALSE(r);
-    CHECK(r.error().message == "compaction failed: 429 http — slow down");
+    CHECK(r.error().message == "compaction failed: 429 — slow down");
     CHECK(h.size() == before);
 }
 
@@ -793,6 +800,21 @@ TEST_CASE("elision: superseded and stale reads become stubs, in batches", "[agen
     CHECK(h[7].usage.in < 9'000); // the reading stays, less what the stubs took out
     CHECK(h[7].usage.in > 4'000);
     CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) == 0); // once
+}
+
+TEST_CASE("elision: a call id a provider uses again names its newest call", "[agent][compact]") {
+    // "call_0" in every reply: the output of bash is no read of the file read before it.
+    const auto step = [](Messages& h, std::string name, std::string arg, char fill) {
+        h.push_back(calls({call("call_0", std::move(name), {{"path", std::move(arg)}})}));
+        h.push_back(tool_turn("call_0", std::string(8000, fill)));
+    };
+    Messages h{user_message("go")};
+    step(h, "read", "a.cpp", 'a');
+    step(h, "bash", "a.cpp", 'b');
+    step(h, "read", "a.cpp", 'c');
+    CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) > 0);
+    CHECK(std::get<lol::provider::ToolResult>(h[2].parts[0]).content.starts_with("[superseded"));
+    CHECK(std::get<lol::provider::ToolResult>(h[4].parts[0]).content == std::string(8000, 'b'));
 }
 
 TEST_CASE("pins: the plan, what is done and the PRs, read again at every compaction",
@@ -1457,6 +1479,59 @@ TEST_CASE("summary: on the agent's model it sends the agent's tools, system and 
             CHECK(summary->tools.empty());
             CHECK_FALSE(summary->cache); // nothing on another model reads that cache
         }
+    }
+}
+
+TEST_CASE("summary: it reads the history as the vendor has it cached, not with results elided",
+          "[agent][compact]") {
+    // Eliding old results first moves the prefix at the oldest of them: the summary then pays the
+    // full price for a context that a tenth of it would have read.
+    for (const bool same : {true, false}) {
+        INFO("compact model is the agent's: " << same);
+        FakeProvider model;
+        FakeTools tools;
+        RecordingObserver obs;
+        TempDir dir;
+        tools.add(
+            "read",
+            [](const auto& c, const auto&) { return ok(c, std::string(8'000, 'r')); },
+            true);
+        for (int i = 0; i < 13; ++i) { // three steps older than what elision keeps
+            model.push(calls({call(std::format("r{}", i), "read", {{"path", std::to_string(i)}})}));
+        }
+        model.respond([](const lol::provider::Request& req) {
+            return FakeProvider::Reply(
+                say(last_text(req).contains("SUMMARISE") ? "summary" : "done"));
+        });
+        run_async([&](auto ex) {
+            return [](auto ex2,
+                      FakeProvider& m,
+                      FakeTools& t,
+                      RecordingObserver& o,
+                      TempDir& d,
+                      bool on_same) -> asio::awaitable<void> {
+                Compactor compactor(m, on_same ? "main" : "cheap", "SUMMARISE", 0);
+                AgentSpec spec;
+                spec.models = {"main"};
+                spec.window = 200'000;
+                spec.max_tokens = 32'000;
+                Agent agent(
+                    ex2,
+                    spec,
+                    Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+                (void)co_await agent.run("read them all");
+                auto compacted = co_await agent.compact_now();
+                REQUIRE(compacted);
+            }(ex, model, tools, obs, dir, same);
+        });
+        const auto reqs = model.requests();
+        REQUIRE(reqs.size() == 15);
+        const auto& last = reqs[13].messages;
+        const auto& summary = reqs[14].messages;
+        REQUIRE(last_text(summary).contains("SUMMARISE"));
+        REQUIRE(summary.size() > last.size());
+        const bool as_sent = std::equal(last.begin(), last.end(), summary.begin());
+        CHECK(as_sent == same); // another model has nothing cached: the shorter history is cheaper
     }
 }
 

@@ -133,6 +133,7 @@ private:
 struct ToolHarness {
     boost::asio::io_context io;
     TempDir dir;
+    TempDir pad; // the session's scratchpad: outside the repo, as lol's is
     tools::PathLocks locks;
     tools::TaskTable tasks;
     tools::Services services{.executor = io.get_executor(), .tasks = tasks, .locks = locks};
@@ -151,6 +152,7 @@ struct ToolHarness {
         return tools::Ctx{.cwd = cwd,
                           .repo_root = repo_root,
                           .scratch_dir = dir.path() / "tmp" / "lol",
+                          .scratchpad = pad.path(),
                           .session_id = "test-session",
                           .call_id = "call_" + std::to_string(++calls),
                           .services = services,

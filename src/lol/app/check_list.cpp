@@ -6,6 +6,7 @@
 #include "lol/tools/heavy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <iterator>
 #include <ranges>
@@ -172,11 +173,133 @@ std::vector<CheckList::Check> CheckList::checks() const {
             out.push_back({.command = std::string{agent::first_line(e.check.command, kNameLength)},
                            .line = e.ran.line,
                            .exit = *e.check.exit,
+                           .suite = e.check.suite,
                            .took = e.ran.took,
                            .standing = e.standing,
                            .as_of = e.ran.as_of});
         }
     }
+    return out;
+}
+
+std::vector<PastCheck> CheckList::hidden() const {
+    const auto told = [](const Entry& e) {
+        return PastCheck{.command = std::string{agent::first_line(e.check.command, kNameLength)},
+                         .exit = -1,
+                         .hidden_by = e.check.hidden_by};
+    };
+    std::vector<PastCheck> out;
+    const Entry* last = nullptr;
+    for (const auto& e : entries_) {
+        if (e.check.exit) {
+            continue;
+        }
+        last = &e;
+        if (e.check.suite && e.standing.still != Still::changed) {
+            out.push_back(told(e));
+        }
+    }
+    const bool nothing_else = out.empty() && std::ranges::none_of(entries_, [](const Entry& e) {
+                                  return e.check.exit.has_value();
+                              });
+    if (nothing_else && last != nullptr) {
+        out.push_back(told(*last));
+    }
+    return out;
+}
+
+namespace {
+
+// `pytest -x -q` → `pytest`: the same run told another way. An option that is not known to leave
+// alone what runs stays (`go test -run=TestFee ./...`): green for a part is no word on the whole.
+std::string what_runs(std::string_view command) {
+    static constexpr std::array<std::string_view, 12> kHowItIsTold{"-v",
+                                                                   "-vv",
+                                                                   "-q",
+                                                                   "-qq",
+                                                                   "-s",
+                                                                   "-x",
+                                                                   "--verbose",
+                                                                   "--quiet",
+                                                                   "--silent",
+                                                                   "--no-color",
+                                                                   "--tb=short",
+                                                                   "-count=1"};
+    std::string out;
+    for (const auto& word : words_of(command)) {
+        if (std::ranges::find(kHowItIsTold, std::string_view{word}) == kHowItIsTold.end()) {
+            out += " " + word;
+        }
+    }
+    return out;
+}
+
+// The last few, which say how it stands, and how many came before them.
+void keep_last(std::vector<std::string>& rows) {
+    constexpr std::size_t kShown = 5;
+    if (rows.size() <= kShown) {
+        return;
+    }
+    const auto more = rows.size() - kShown;
+    rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(more));
+    rows.insert(rows.begin(), std::format("{} earlier check{}", more, more == 1 ? "" : "s"));
+}
+
+} // namespace
+
+CheckRows rows_of(std::span<const CheckList::Check> checks,
+                  std::span<const PastCheck> hidden,
+                  std::span<const PastCheck> earlier) {
+    CheckRows out;
+    const auto ended = [](const auto& check) {
+        return std::format("{} (exit {})", check.command, check.exit);
+    };
+    std::vector<std::string> green; // whole suites
+    for (const auto& check : checks) {
+        if (check.exit == 0 && check.suite && check.standing.still == Still::holds) {
+            green.push_back(what_runs(check.command));
+        }
+    }
+    const auto is_green = [&green](std::string_view command) {
+        return std::ranges::find(green, what_runs(command)) != green.end();
+    };
+    const auto not_told = [&](const PastCheck& check) {
+        if (!is_green(check.command)) {
+            out.unknown.push_back(
+                std::format("{} (result hidden: {})", check.command, check.hidden_by));
+        }
+    };
+    for (const auto& past : earlier) {
+        if (past.hidden_by.empty()) {
+            out.unknown.push_back(ended(past) +
+                                  standing_text({.why = "the run was stopped after it"}));
+        } else {
+            not_told(past);
+        }
+    }
+    const CheckList::Check* older = nullptr;
+    for (const auto& check : checks) {
+        const auto still = check.standing.still;
+        if (still == Still::holds) {
+            (check.exit == 0 ? out.verified : out.failed)
+                .push_back(check.exit == 0 ? check.command : ended(check));
+        } else if (still == Still::unknown ||
+                   (check.exit != 0 && check.suite && !is_green(check.command))) {
+            // A gate that was red, and that nobody ran again after the fix, is no small thing.
+            out.unknown.push_back(ended(check) + standing_text(check.standing));
+        } else {
+            older = &check;
+        }
+    }
+    std::ranges::for_each(hidden, not_told);
+    // One of older files only when it is all there is: silence would read as "nothing was checked".
+    if (older != nullptr && older == &checks.back() && out.failed.empty() && out.verified.empty() &&
+        out.unknown.empty()) {
+        out.unknown.push_back(ended(*older) + standing_text(older->standing));
+    }
+    keep_last(out.failed);
+    keep_last(out.verified);
+    keep_last(out.unknown);
     return out;
 }
 

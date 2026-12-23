@@ -40,6 +40,7 @@ export const PUBLIC_REPOS: ReadonlySet<string> = new Set([
   `${org}/gold-standards-in-ai`,
   `${org}/mcp-ssh`,
   `${org}/mini`,
+  `${org}/multi-ai-router`,
   `${org}/open-remote-ssh-tmux`,
   `${org}/claude-task-master`,
   `${org}/ai-task-master`,

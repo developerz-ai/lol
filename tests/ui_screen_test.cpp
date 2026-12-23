@@ -813,3 +813,61 @@ TEST_CASE("ui screen: the app thread and the line editor's thread write through 
         CHECK(std::ranges::count(transcript, std::format("line {}", i)) == 1);
     }
 }
+
+TEST_CASE("ui screen: after a stop it draws under what the shell wrote", "[ui]") {
+    test::VtSink sink{14, 30};
+    Screen screen{sink, opts(14, 30)};
+    screen.set_title("lol · shop");
+    screen.set_frame({"status", "agent"});
+    REQUIRE(screen.open(1));
+    const V said{"one"};
+    REQUIRE(screen.print(said));
+    REQUIRE(screen.begin_input());
+    edited(screen, "typed", {.row = 0, .col = 7});
+    REQUIRE(screen.paint_now());
+    answer(screen, sink.vt());
+    REQUIRE(
+        sink.vt().screen() ==
+        V{"one", rule(30), "❯ typed", rule(30), "status", "agent", "", "", "", "", "", "", "", ""});
+    // The shell knows nothing of the rows under the prompt, and names the window itself.
+    sink.stop("\r\n[1]+  Stopped  lol\r\n$ fg\r\nlol\r\n\x1b]2;~/shop\x07");
+    const auto before = sink.bytes().size();
+    // The first to write after it is the agent, not the clock.
+    const V next{"two"};
+    REQUIRE(screen.print(next));
+    REQUIRE(screen.paint_now());
+    const V shell{"one", rule(30), "❯ typed", "[1]+  Stopped  lol" + rule(12), "$ fgus", "lol"};
+    auto want = shell;
+    want.insert(want.end(), {"two", rule(30), "❯ typed", rule(30), "status", "agent"});
+    CHECK(sink.vt().transcript() == want);
+    CHECK(sink.vt().cursor_row() == 8);
+    CHECK(sink.vt().cursor_col() == 7);
+    CHECK(sink.vt().title() == "lol · shop");
+    CHECK(sink.bytes().substr(before).contains("\x1b[?2004h")); // the shell turned them off
+    answer(screen, sink.vt());
+    // From there on all is as ever: a line more goes over the prompt, a key into it.
+    const V last{"three"};
+    REQUIRE(screen.print(last));
+    want = shell;
+    want.insert(want.end(), {"two", "three", rule(30), "❯ typed", rule(30), "status", "agent"});
+    CHECK(sink.vt().transcript() == want);
+    CHECK_FALSE(*screen.tick(std::chrono::steady_clock::now() + 1h)); // nothing is left to draw
+}
+
+TEST_CASE("ui screen: a window that changed size while lol was stopped", "[ui]") {
+    test::VtSink sink{12, 30};
+    Screen screen{sink, opts(12, 30)};
+    screen.set_frame({"status"});
+    REQUIRE(screen.open(1));
+    REQUIRE(screen.begin_input());
+    edited(screen, "", {.row = 0, .col = 2});
+    REQUIRE(screen.paint_now());
+    answer(screen, sink.vt());
+    sink.vt().resize(12, 20);
+    sink.stop("\x1b[1;1H\x1b[J$ fg\r\nlol\r\n"); // after a `clear`
+    const auto from = sink.vt().history().size();
+    REQUIRE(*screen.tick(std::chrono::steady_clock::now()));
+    const auto rows = sink.vt().transcript();
+    CHECK(V(rows.begin() + static_cast<std::ptrdiff_t>(from), rows.end()) ==
+          V{"$ fg", "lol", rule(20), "❯", rule(20), "status"});
+}

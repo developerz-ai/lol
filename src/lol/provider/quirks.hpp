@@ -49,6 +49,7 @@ struct Quirks {
     bool reasoning_details = false;           // OpenRouter's signed reasoning, sent back as it came
     bool keep_thinking = false;               // thinking.clear_thinking: false (z.ai)
     bool prompt_cache_key = false;            // prompt_cache_key = the session key
+    bool cache_options = false;               // OpenAI's cache fields for a pays_to_cache() model
     bool cache_marks = false;                 // cache_control blocks for a model cached_by_mark()
     bool require_parameters = false;          // OpenRouter provider.require_parameters
     bool billed_cost = false; // usage.cost is what the call cost, in USD (OpenRouter)
@@ -79,15 +80,23 @@ enum class ThinkingForm : std::uint8_t {
 // dashscope, api.openai.com, localhost → vLLM/Ollama); anything else gets the generic set.
 [[nodiscard]] Quirks quirks_for_host(std::string_view host);
 
+// Whether a model's name says who makes it ("glm-5.4", "moonshotai/kimi-k3"), so that lol knows
+// what it needs: any of the vendors below.
+[[nodiscard]] bool says_vendor(std::string_view model);
+
 // `quirks` (the host's) as `model` needs them. A host lol does not know is a gateway: what counts
-// is the vendor that serves the model behind it, and only the model's name says who that is. A
-// known host keeps its own set.
+// is the vendor that serves the model behind it, as the model's name says it (Request::stands_for
+// where the gateway's own word is another). A known host keeps its own set.
 [[nodiscard]] Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model);
 
 // The vendor caches this model's prompt where a `cache_control` block says so (Claude, and Qwen,
 // whose automatic cache promises no hit). Every other vendor caches the prefix by itself: marks
 // would buy nothing (OpenAI, z.ai, DeepSeek, Kimi, MiniMax), and Gemini pays to store each one.
 [[nodiscard]] bool cached_by_mark(std::string_view model);
+
+// GPT-5.6 and later: what is written to the cache costs a quarter more than plain input, and is
+// written unless the request says no.
+[[nodiscard]] bool pays_to_cache(std::string_view model);
 
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back (and on every turn, when it was sent already), tools beside a tool

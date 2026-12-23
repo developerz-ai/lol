@@ -46,6 +46,9 @@ struct AgentSpec {
     // The volatile end of the system prompt (split_volatile: date, staff, git, tree): sent after
     // the cached block, so a resume or a staff change keeps the long stable part warm.
     std::string system_tail{};
+    // Takes system_tail's place once a compaction rewrites the history: until then the vendor has
+    // it cached behind the old one, and the session told the agent what changed. Empty: nothing.
+    std::string next_tail{};
     int max_tokens = 32000;
     std::int64_t window = 128'000; // for a model whose real one nobody knows
     CompactPolicy compact;
@@ -147,10 +150,24 @@ public:
     ~Agent() = default;
 
     // Resume (-c/-r): seeds the history from the store. Only before the first run: a live
-    // history is never swapped underneath the loop.
-    [[nodiscard]] std::expected<void, std::string> restore(provider::Messages history);
+    // history is never swapped underneath the loop. `prefix`: prefix() of the agent that sent it
+    // last; behind the same prompt and tools its signed thinking still holds. 0: nobody knows, and
+    // it goes.
+    [[nodiscard]] std::expected<void, std::string> restore(provider::Messages history,
+                                                           std::uint64_t prefix = 0);
 
-    // Appends `user_text` and loops model ↔ tools until end_turn, Esc, or a hard error.
+    [[nodiscard]] std::uint64_t prefix() const { return prefix_; }
+
+    // What its next request carries besides the messages: model, system, tools, thinking, session.
+    // A summary on the same model, and a /compact between two runs, ask with the same, so the
+    // vendor reads the conversation from its cache.
+    [[nodiscard]] provider::Request request_shape() const;
+
+    // What of the system prompt is behind the cached part now (AgentSpec::next_tail).
+    [[nodiscard]] const std::string& system_tail() const { return spec_.system_tail; }
+
+    // Appends `user_text` (empty: what news() brought is there) and loops model ↔ tools until
+    // end_turn, Esc, or a hard error.
     // Mail that arrives while the model is ending its turn keeps the loop going. A cancelled
     // agent stays cancelled (run returns at once) until clear_cancel: Esc stops a whole drive,
     // and an agent cancelled while it waited for a slot never starts.
@@ -161,15 +178,14 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
     closing_report(std::string ask);
     // Waits until a background agent, a `pr` wait or a command started in this run, or since the
-    // session began, reports; its text is the next turn. Empty: nothing is left to wait for, or
-    // Esc, or `at_most` passed.
+    // session began, reports. True: it is in the conversation as the next turn, and run({}) goes on
+    // with it, whatever comes between the two. False: nothing is left to wait for, or an Esc came
+    // first, or `at_most` passed.
     enum class Since : std::uint8_t { run, session };
-    [[nodiscard]] boost::asio::awaitable<std::string>
+    [[nodiscard]] boost::asio::awaitable<bool>
     news(Since since, std::optional<std::chrono::milliseconds> at_most = std::nullopt);
     // Is any of that still at work? After a news() that came back empty: it did not end in time.
     [[nodiscard]] bool awaits(Since since) const;
-    // An Esc came just as that arrived: the conversation has it, and a typed line is unread again.
-    void keep_unread(std::string news);
 
     // Esc: aborts the in-flight model stream and tool calls; safe from any thread.
     void cancel();
@@ -234,6 +250,12 @@ private:
     enum class Why : std::uint8_t { due, overflow, user };
     boost::asio::awaitable<std::expected<void, Failure>> maybe_compact(Why why);
     boost::asio::awaitable<std::optional<TurnEnd>> compact_for_request(Why why);
+    // The history was rewritten from `before` tokens to what it has now: what was remembered of
+    // where its results stand, and of which calls said nothing new, no longer holds. `summarised`:
+    // a summary stands for its older messages.
+    void rewritten(std::int64_t before, bool summarised);
+    // Results that carried a directory's rules may be gone: the next touch of it shows them again.
+    void show_rules_again();
     boost::asio::awaitable<Pins> gather_pins();
     // Before each request: what changed on disk, what background work said, and the context note,
     // on the message the request ends with.
@@ -246,11 +268,10 @@ private:
     [[nodiscard]] std::int64_t window() const;
     // Where it compacts, for the model the next request goes to; nullopt = /autocompact off.
     [[nodiscard]] std::optional<std::int64_t> threshold() const;
-    // The system prompt or the tools changed since the last request: no thinking is replayed.
-    void drop_thinking_on_new_prefix(const provider::Request& req);
-    // Everything of this agent's next request but its messages: model, system, tools, thinking,
-    // session. A summary on the same model sends the same, so it reads the cached prefix.
-    [[nodiscard]] provider::Request request_shape() const;
+    // The tools as every request of this run offers them (a run changes nothing of them, nor of the
+    // system prompt). When they differ from the last run's, no thinking made behind those is
+    // replayed.
+    void take_tools();
     // Nothing cached would survive anyway: no request yet, a gap past kCacheTtl, another model.
     [[nodiscard]] bool cache_cold() const;
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
@@ -266,6 +287,8 @@ private:
         Since since,
         std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     [[nodiscard]] std::vector<std::string> collect_news();
+    boost::asio::awaitable<bool> take_news(Since since,
+                                           std::chrono::steady_clock::time_point until);
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
     boost::asio::awaitable<std::expected<std::string, std::string>>
     close_on_strand(std::string ask);
@@ -341,7 +364,9 @@ private:
     ModelLimits limits_{};           // of the model the next request goes to
     std::uint64_t started_from_ = 0; // background commands of an earlier run are not waited for
     AgentSpec spec_;
+    std::optional<imports::InstructionSet> rules_; // spec_.instructions, none shown yet
     Services services_;
+    std::vector<provider::ToolDef> tools_; // take_tools()
     provider::Messages history_; // shared with each request made from it, and the session's copy
     provider::Usage usage_;
     std::size_t model_index_ = 0;
@@ -384,7 +409,7 @@ private:
     bool started_ = false;     // run() was called: restore() is refused from here on
     bool heard_ = false;
     bool switch_model_ = false;     // the streak crossed kMalformedSwitch in this reply
-    bool opens_batches_ = false;    // this step's agent has the batch tool
+    bool opens_batches_ = false;    // the batch tool is among tools_
     bool settling_ = false;         // the first count after a compaction becomes settled_
     bool thinking_retried_ = false; // sent once more without the thinking a 400 refused
     bool elide_hard_ = false;       // the last compaction left it above kAfterCompactPercent

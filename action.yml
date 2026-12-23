@@ -1,0 +1,71 @@
+# uses: developerz-ai/lol@v1: `lol -p` in a job, from one task, or from an issue somebody labelled `lol`.
+# For users: docs/guide/ci.md. Why it is as it is: docs/decisions/023-github-action.md.
+name: lol
+description: One task, or an issue with the label lol, becomes a pull request. lol is a coding agent CLI.
+author: developerz-ai
+branding:
+  icon: terminal
+  color: green
+
+inputs:
+  task:
+    description: What lol should do. Leave it out on an issue that gets the label `lol`; the issue is the task.
+  max-cost:
+    description: Stop at this many US dollars (lol --max-cost). Empty is no limit.
+    default: "5"
+  model:
+    description: The model (lol -m). Without it, lol's own pick for the key it finds.
+
+outputs:
+  exit-code:
+    description: How lol ended. 0 done, 1 stopped, 2 setup or provider, 3 max-cost reached, 4 it has a question.
+    value: ${{ steps.report.outputs.exit-code }}
+  pr-url:
+    description: The pull request it opened, the last one if several.
+    value: ${{ steps.report.outputs.pr-url }}
+  cost:
+    description: What the run cost in US dollars. Empty when the price of the model is unknown.
+    value: ${{ steps.report.outputs.cost }}
+  log:
+    description: A file with the run's events, as `lol -p --json` prints them.
+    value: ${{ steps.report.outputs.log }}
+
+runs:
+  using: composite
+  steps:
+    # Who started this, may they, and what is the task. No `dir` in its outputs: nothing else runs.
+    - name: Start
+      id: start
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/ci/action.sh" start
+      env:
+        GH_TOKEN: ${{ env.GH_TOKEN || github.token }}
+        TASK: ${{ inputs.task }}
+    # Only when the workflow has not done it itself.
+    - name: Checkout
+      if: steps.start.outputs.checkout == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0 # lol reads the history, and compares with the default branch
+        token: ${{ env.GH_TOKEN || github.token }}
+        persist-credentials: false # git asks gh, which has GH_TOKEN
+    - name: Run
+      id: run
+      if: steps.start.outputs.dir != ''
+      shell: bash
+      run: exec bash "$GITHUB_ACTION_PATH/ci/action.sh" run # exec: the runner signals this process alone
+      env:
+        ACTION_REF: ${{ github.action_ref }}
+        DIR: ${{ steps.start.outputs.dir }}
+        GH_TOKEN: ${{ env.GH_TOKEN || github.token }}
+        MAX_COST: ${{ inputs.max-cost }}
+        MODEL: ${{ inputs.model }}
+    # Also after a cancelled or timed-out run: whoever labelled the issue hears how it ended.
+    - name: Report
+      id: report
+      if: always() && steps.start.outputs.dir != ''
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/ci/action.sh" report
+      env:
+        DIR: ${{ steps.start.outputs.dir }}
+        GH_TOKEN: ${{ env.GH_TOKEN || github.token }}

@@ -4,28 +4,54 @@ A provider is a URL and a key. `lol init` writes them to `~/.lol/config.toml` an
 
 lol finds the rest itself: the API format, the model names, their context size, output limit and prices ([how](../idea/02-providers-and-profiles.md#everything-else-automatic)).
 
-## A router in front of many accounts (multi-ai-router)
-Most runs go through a router like multi-ai-router: one URL, one key, many accounts and vendors behind it.
+## Pool your subscriptions and keys
+Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) is a server you run yourself: you add the accounts to it once, and it gives you one address and one key. When a plan reaches its limit, the router sends the next request to another account that has the model. The logins stay on your server. Pool accounts that are yours to use that way: each plan has its own terms.
+
+**Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), create a key in its console, and run `lol init`:
+```
+provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL)
+> 7
+name > router
+url > https://router.example.com
+key (hidden) ['-' none] > $ROUTER_KEY
+✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
+```
+By hand, the same in `~/.lol/config.toml`:
 ```toml
 [router]
 url = "https://router.example.com"
 key = "$ROUTER_KEY"
 ```
-What lol does for a router:
 
-- **One account per agent.** Every model call carries a session key (`x-session-id`). The router keeps each agent's conversation on one account by it, also after a retry, a summary or `lol -c`, so the account's prompt cache stays warm. The key is a hash with a secret in it: it names no path, no repo and no person, and no two routers see the same one.
-- **Caching.** For Claude models lol marks the prompt for caching, and asks for the 1-hour cache when an agent waits long, so a slow CI run doesn't pay for the whole context again. Other models cache on their own. The router's model list and `/v1/catalog` (windows, output limits, prices) are kept for 6 hours.
-- **The pool.** The status line shows how many accounts are ready: `pool 4/5 ready, 1 needs login`. When none is, the run waits for the first to come back and goes on by itself.
-- **A refusal no wait can cure** (every account needs a login) ends the run at once with the router's message, which names the fix.
-- **Slow first bytes.** lol waits up to 10 minutes for the first byte of a reply, so it doesn't cancel one the router is still moving to another account.
+**What lol shows of the pool.** `/usage` has a line for it:
+```
+ account  router · pool 3/5 ready, 1 needs login
+```
+In a big run the status line shows it too. lol reads it in the background, at most every 5 minutes, so no request waits for it.
 
-Behind one router, lol picks the API format by the model's name (Anthropic for Claude models, OpenAI for the rest), not by the account that serves it: see the [limits](../idea/00-thesis.md#limits).
+**When an account can't go on:**
+
+| What happened | What lol does |
+|---|---|
+| one account reached its limit | nothing: the router takes another one |
+| every account reached its limit | the run waits and goes on by itself: `⏸ out of fuel until 13:18` |
+| one account needs a login | `/usage` says so, the others go on |
+| no account is left without a login | the run ends with the router's message, which says where to log in. `lol -c` goes on after that |
+
+**Which model for which role.** Pick the strongest model of your best plan with `/model`: it plans, decides and talks to you. lol gives the other roles to other models of the pool by itself: the code to a cheaper one, the check to one of another family ([who runs on what](models-and-cost.md#who-runs-on-what)). A plan's limit counts tokens, and the workers use most of them. To keep them on another plan or key, say so in the task: "… workers on glm" ([more wordings](models-and-cost.md#say-it-in-the-task)).
+
+**What lol does to save the pool's tokens:**
+- Each agent stays on one account, also after a retry or `lol -c`, so the account's prompt cache stays warm. lol sends a session key for that (`x-session-id`). It is a hash: it names no path, no repo and no person.
+- lol waits up to 10 minutes for the first byte of a reply. The router may still be moving it to another account.
+- GPT models on a ChatGPT plan or an OpenAI key are asked in Anthropic's format, because only there the router gives GPT's reasoning back to it. lol knows from the router's model list which models those are.
+
+**Limits.** The router's list says which vendor is behind a model name of your own (`fast`, `team-default`). If it doesn't, lol learns that from the first reply, and that first request goes without the vendor's special settings. A name that moves to another vendor later is noticed when the list is read again, after 6 hours at most.
 
 ## OpenRouter
 ```bash
 export OPENROUTER_API_KEY=…
 ```
-That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude models for caching. Free models work too; their 429s are waited out like an outage.
+That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude models for caching. Free models work too; when their daily limit is reached, the run waits for the next day. `/usage` shows what is left of the key's credit limit, if you gave it one: ` account  openrouter · $41.70 of $50 left`.
 
 ## z.ai
 ```bash

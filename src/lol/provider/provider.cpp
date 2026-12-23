@@ -296,45 +296,65 @@ SystemTime Provider::now() const {
     return deps_.clock != nullptr ? deps_.clock->now() : std::chrono::system_clock::now();
 }
 
-Provider::Learned& Provider::learned_for(std::string_view model) {
+Provider::Learned& Provider::learned_for(std::string_view model, std::string_view stands_for) {
     if (const auto it = learned_.find(model); it != learned_.end()) {
         return it->second;
     }
     const auto host = host_of(endpoint_.base_url);
-    Learned learned{.quirks = quirks_for_model(endpoint_.quirks, host, model)};
-    if (deps_.cache != nullptr) {
-        // What a week-old 400 taught may no longer hold: the host's defaults come back.
-        const auto cached = deps_.cache->get(quirks_cache_key(host, model));
-        boost::system::error_code ec{};
-        const auto json = cached ? boost::json::parse(*cached, ec) : boost::json::value{};
-        const auto* o = cached && !ec ? json.if_object() : nullptr;
-        const auto at = o != nullptr ? json::int_at(*o, "at") : std::nullopt;
-        const auto age = at ? now() - SystemTime{std::chrono::seconds{*at}} : kLearnedLife;
-        if (o != nullptr && age < kLearnedLife) {
-            if (const auto* quirks = o->if_contains("quirks")) {
-                learned.quirks = quirks_from_json(*quirks, learned.quirks).value_or(learned.quirks);
-            }
-            const auto form = json::string_at(*o, "thinking");
-            if (form == kAdaptive || form == kBudget) {
-                learned.thinking =
-                    form == kAdaptive ? ThinkingForm::adaptive : ThinkingForm::budget;
-            }
+    // What a week-old 400 taught may no longer hold: the host's defaults come back. So do they
+    // when the gateway has moved the alias to another model.
+    const auto cached = deps_.cache != nullptr ? deps_.cache->get(quirks_cache_key(host, model))
+                                               : std::optional<std::string>{};
+    boost::system::error_code ec{};
+    const auto json = cached ? boost::json::parse(*cached, ec) : boost::json::value{};
+    const auto* o = ec ? nullptr : json.if_object();
+    const auto at = o != nullptr ? json::int_at(*o, "at") : std::nullopt;
+    const auto before = o != nullptr ? json::string_at(*o, "stands_for") : std::string_view{};
+    const bool holds = at && now() - SystemTime{std::chrono::seconds{*at}} < kLearnedLife &&
+                       (stands_for.empty() || stands_for == before);
+
+    Learned learned{.stands_for = std::string{holds ? before : stands_for}};
+    learned.quirks = quirks_for_model(
+        endpoint_.quirks, host, learned.stands_for.empty() ? model : learned.stands_for);
+    if (holds) {
+        if (const auto* quirks = o->if_contains("quirks")) {
+            learned.quirks = quirks_from_json(*quirks, learned.quirks).value_or(learned.quirks);
+        }
+        if (const auto form = json::string_at(*o, "thinking");
+            form == kAdaptive || form == kBudget) {
+            learned.thinking = form == kAdaptive ? ThinkingForm::adaptive : ThinkingForm::budget;
         }
     }
     return learned_.emplace(std::string{model}, learned).first->second;
 }
 
-Endpoint Provider::endpoint_for(std::string_view model) {
+Endpoint Provider::endpoint_for(std::string_view model, std::string_view stands_for) {
     const std::scoped_lock lock(mutex_);
     Endpoint endpoint = endpoint_;
-    const auto& learned = learned_for(model);
+    const auto& learned = learned_for(model, stands_for);
+    endpoint.stands_for = learned.stands_for;
     endpoint.quirks = learned.quirks;
     endpoint.thinking = learned.thinking;
     return endpoint;
 }
 
-Quirks Provider::quirks_for(std::string_view model) {
-    return endpoint_for(model).quirks;
+Quirks Provider::quirks_for(std::string_view model, std::string_view stands_for) {
+    return endpoint_for(model, stands_for).quirks;
+}
+
+void Provider::note_served(const Request& request, std::span<const net::Header> headers) {
+    const auto served = net::find_header(headers, "x-router-served-model");
+    if (!served || says_vendor(request.model) || !says_vendor(*served)) {
+        return;
+    }
+    const std::scoped_lock lock(mutex_);
+    auto& learned = learned_for(request.model, request.stands_for);
+    if (!learned.stands_for.empty()) {
+        return; // the list's word, or an earlier reply's
+    }
+    learned.stands_for = *served;
+    learned.quirks = quirks_for_model(learned.quirks, host_of(endpoint_.base_url), *served);
+    remember(request.model, learned);
 }
 
 void Provider::remember(std::string_view model, const Learned& learned) {
@@ -347,6 +367,9 @@ void Provider::remember(std::string_view model, const Learned& learned) {
     if (learned.thinking) {
         o["thinking"] = *learned.thinking == ThinkingForm::adaptive ? kAdaptive : kBudget;
     }
+    if (!learned.stands_for.empty()) {
+        o["stands_for"] = learned.stands_for;
+    }
     // Under the lock, so an older snapshot can never overwrite a newer one.
     deps_.cache->put(quirks_cache_key(host_of(endpoint_.base_url), model),
                      boost::json::serialize(o));
@@ -357,7 +380,7 @@ bool Provider::learn(std::string_view body,
                      const Endpoint& tried,
                      const Request& request) {
     const std::scoped_lock lock(mutex_);
-    auto& learned = learned_for(request.model);
+    auto& learned = learned_for(request.model, request.stands_for);
     if (dialect_ == Dialect::anthropic) {
         if (auto wanted = thinking_form_from_400(body, thinking_form(tried, request))) {
             learned.thinking = wanted;
@@ -386,7 +409,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
     // flips once, or two that refuse each other's would be asked in turn.
     const int attempts = dialect_ == Dialect::anthropic ? 2 : 3;
     for (int attempt = 1;; ++attempt) {
-        const Endpoint endpoint = endpoint_for(request.model);
+        const Endpoint endpoint = endpoint_for(request.model, request.stands_for);
         Error base{.provider = name_, .model = request.model};
         if (auto safe = check_endpoint(endpoint); !safe) {
             co_return std::unexpected(std::move(safe.error()));
@@ -481,6 +504,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             message.provider = name_;
             co_return message;
         }
+        note_served(request, response->headers);
         if (deps_.gauge != nullptr && deps_.clock != nullptr) {
             if (auto reading =
                     reading_from_rate_limit_headers(response->headers, deps_.clock->now())) {

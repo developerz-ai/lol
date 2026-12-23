@@ -77,6 +77,19 @@ TEST_CASE("thinking form: golden request for each form, GLM unchanged", "[provid
         body_of(encode_anthropic(anthropic(), thinking("claude-opus-5-5", Reasoning::off)));
     CHECK_FALSE(off.contains("thinking"));
     CHECK_FALSE(off.contains("output_config"));
+
+    // To one the list says can think, it is the least there is: said nothing, Claude 5 and later
+    // think at their own medium or high, and GLM at its dearest.
+    auto pulse = thinking("claude-opus-5-5", Reasoning::off);
+    pulse.reasons = true;
+    const auto least = body_of(encode_anthropic(anthropic(), pulse));
+    CHECK_FALSE(least.contains("thinking"));
+    CHECK(least.at("output_config") == boost::json::parse(R"({"effort":"low"})"));
+    pulse.model = "glm-5.4";
+    CHECK(body_of(encode_anthropic(anthropic(), pulse)).at("thinking") ==
+          boost::json::parse(R"({"type":"enabled","budget_tokens":2048})"));
+    pulse.model = "claude-haiku-4-5"; // does not think unless asked to
+    CHECK_FALSE(body_of(encode_anthropic(anthropic(), pulse)).contains("thinking"));
 }
 
 TEST_CASE("thinking form: a 400 wins over the list, the list over the name",

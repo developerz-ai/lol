@@ -75,12 +75,19 @@ export function shardsOf(n: number, cases: number, slow: number): Shard[] {
 /** A case (or a section of one) that takes longer is named in the report, of a green shard too. */
 const LONG_CASE_S = 5;
 
-/** A shard's argv: the same cases ctest runs, in declaration order. */
+/**
+ * A shard's argv. The cases in a shuffled order, the same in every run: a shard is a slice of that
+ * order, and in the order of the files the cases that remove worktrees made one shard of 232 s,
+ * alone at the end of a run of 271 (GCC, run 51307700466). A case that is red only among others is
+ * found again with the argv that ends its shard's report.
+ */
 export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
   spec,
   '--order',
-  'decl',
+  'rand',
+  '--rng-seed',
+  '1',
   '--shard-count',
   String(n),
   '--shard-index',
@@ -166,7 +173,8 @@ export async function runShards(
       report += `${[...long, lines.at(-1) ?? ''].join('\n')}\n`;
     } else {
       failed.push(k + 1);
-      report += `${r.stdout}${r.stderr}\n`;
+      const again = shards[k] === undefined ? '' : shardArgv(binary, shards[k]).join(' ');
+      report += `${r.stdout}${r.stderr}\nagain: ${again}\n`;
     }
   });
   const cases = results.reduce((sum, r) => sum + casesRun(r?.stdout ?? ''), 0);

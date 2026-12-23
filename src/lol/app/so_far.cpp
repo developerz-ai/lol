@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace lol::app {
@@ -27,6 +28,22 @@ void add_files(std::vector<FileChange>& files, const std::vector<FileChange>& mo
         it->added += change.added;
         it->removed += change.removed;
     }
+}
+
+void add(SoFar& run, SoFar more) {
+    add_files(run.files, more.files);
+    add_checks(run.checks, std::move(more.checks));
+    for (auto& pr : more.other_prs) {
+        std::erase_if(run.other_prs, [&pr](const OtherPr& known) {
+            return known.repo == pr.repo && known.number == pr.number;
+        });
+        run.other_prs.push_back(std::move(pr));
+    }
+    std::ranges::copy_if(more.unknown, std::back_inserter(run.unknown), [&run](const auto& row) {
+        return !std::ranges::contains(run.unknown, row);
+    });
+    run.worked += more.worked;
+    run.estimated = run.estimated || more.estimated;
 }
 
 } // namespace lol::app

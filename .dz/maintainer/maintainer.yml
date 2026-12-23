@@ -66,9 +66,10 @@ escalate:
 scout:
   survey: broken_only
 
-# branches: a branch with no new commit this long is tagged archive/<branch>/<date>, then deleted.
+# branches: never deleted for age. `v1` is the ref of the GitHub Action (decision 023) and moves only
+# with a release; the schema has no list of exceptions.
 branches:
-  close_inactive_after_days: 60
+  close_inactive_after_days: false
 
 # devops: off. Dependabot (.github/dependabot.yml) is the update lane.
 devops:

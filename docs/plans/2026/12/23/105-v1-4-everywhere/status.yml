@@ -1,0 +1,13 @@
+plan: 105-v1-4-everywhere
+title: "v1.4: everywhere"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + seats"
+owner: developerz-ai
+percent: 5
+current_focus: "round 1: the rows"
+slices:
+  - { file: overview.md, status: in_progress, percent: 5 }
+prs: []
+next_step: "round 1 seats report; combine; draft PR for CI's verdict"
+last_updated: 2026-12-23

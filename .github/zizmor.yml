@@ -1,0 +1,5 @@
+# zizmor, the security half of the workflow lint (bin/check's scripts stage).
+rules:
+  # `uses: $/…` for this repository's own files (GitHub, July 2026): actionlint 1.7.12 refuses it.
+  self-repository:
+    disable: true

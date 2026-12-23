@@ -1,3 +1,4 @@
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/user_work.hpp"
 #include "lol/app/log.hpp"
@@ -39,15 +40,6 @@ asio::awaitable<std::vector<agent::CheckFact>>
 judge_checks(asio::awaitable<std::vector<CheckList::Check>> checks) {
     const auto now = co_await std::move(checks);
     co_return for_judge(now);
-}
-
-std::vector<PastCheck> past(const std::vector<CheckList::Check>& checks) {
-    std::vector<PastCheck> out;
-    out.reserve(checks.size());
-    for (const auto& check : checks) {
-        out.push_back({.command = check.command, .exit = check.exit});
-    }
-    return out;
 }
 
 constexpr std::size_t kNamed = 5; // of what a run leaves, in a line under its question
@@ -307,14 +299,31 @@ agent::Pins Session::pins_between_runs() {
     return pins;
 }
 
+void Session::note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable) {
+    if (!main.heard()) {
+        return; // no request of its own went out: what the last run sent holds
+    }
+    const auto& tail = main.system_tail();
+    sent_ = Sent{.model = model,
+                 .stable = stable,
+                 .tail = tail,
+                 .told = tail == sent_.tail ? sent_.told : std::string{},
+                 .prefix = main.prefix(),
+                 .at = agent::wall_clock_ns()};
+}
+
 asio::awaitable<std::expected<void, std::string>>
 Session::compact_history(Session& s, provider::Messages& history) {
     try {
-        auto summarised = co_await s.compactors_.back()->summarise(
-            history,
-            s.system_,
-            s.pins_between_runs(),
-            agent::verbatim_budget(s.hub_->known_limits(s.model()).window));
+        const auto keep = agent::verbatim_budget(s.hub_->known_limits(s.model()).window);
+        auto& compactor = *s.compactors_.back();
+        // Asked as main last asked, tools and all, the summary reads the conversation from the
+        // vendor's cache.
+        auto summarised =
+            s.last_request_
+                ? co_await compactor.summarise(
+                      history, *s.last_request_, s.pins_between_runs(), keep)
+                : co_await compactor.summarise(history, s.system_, s.pins_between_runs(), keep);
         co_return std::move(summarised).transform_error([](agent::Failure why) {
             return std::move(why.message);
         });
@@ -370,9 +379,11 @@ std::expected<void, std::string> Session::compact_now() {
     }
     std::swap(history_, history);
     const bool rewrite = compacted_.exchange(true);
+    const auto sent = std::exchange(sent_, {}); // nothing is cached of what it is now
     if (!save_history()) {
         history_ = std::move(history);
         compacted_ = rewrite;
+        sent_ = sent;
         return std::unexpected(std::string{"the summary could not be saved, so the conversation "
                                            "stays as it was (see ~/.lol/logs/)"});
     }
@@ -461,7 +472,8 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
             return had.find(what.file) == nullptr;
         };
         if (found.loosened) {
-            std::erase_if(*found.loosened, own);
+            std::erase_if(found.loosened->rows, own);
+            std::erase_if(found.loosened->floors, own);
         }
         if (found.hosts) {
             std::erase_if(*found.hosts, own);
@@ -660,9 +672,7 @@ Outcome Session::run(Work work) {
     // A run that goes on keeps the PRs it had and what it did.
     facts_->begin(work.run.plan, work.run.prs, before_now);
     const auto so_far = [&] {
-        auto out = before_now;
-        out.files = facts_->files();
-        add_checks(out.checks, past(facts_->checks()));
+        auto out = facts_->so_far(before_now);
         out.worked += std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - at_work_since);
         out.estimated = ledger_->run_estimated();
@@ -702,6 +712,8 @@ Outcome Session::run(Work work) {
         [this](const std::string& line) { fanout_.on_notice(line); },
         &facts_->ledger());                // a hand-over at every merge of the run's PRs
     const agent::Agent* working = nullptr; // once there is one
+    auto system = agent::split_volatile(system_);
+    const auto stable = agent::fnv1a(system.stable);
     // The goal as it stands: what the user typed while the run worked is part of it, and an agent
     // knows only the lines of its own run.
     const auto pinned = [&goal, &working] {
@@ -766,7 +778,10 @@ Outcome Session::run(Work work) {
         fanout_,
         [&](const provider::Messages& history) {
             mark(goal.pins().gaps);
-            (void)save_messages(history, work_json()); // logged; the next one saves it too
+            if (working != nullptr) {
+                note_sent(*working, model, stable);
+            }
+            (void)save_messages(history, work_state()); // logged; the next one saves it too
             if (auto prs = facts_->ledger().entries(); prs != ledger_seen) {
                 ledger_seen = std::move(prs);
                 keep_plan_status();
@@ -787,11 +802,20 @@ Outcome Session::run(Work work) {
     agent::AgentSpec spec;
     spec.models = {model};
     spec.session = session_secret_; // the session key's secret (RT1)
-    // The stable part is cached on its own; the environment (date, git, staff) follows it, so a
-    // resume or a staff change keeps the long prefix warm.
-    auto system = agent::split_volatile(system_);
     spec.system = std::move(system.stable);
     spec.system_tail = std::move(system.tail);
+    // The conversation is cached behind the environment it was sent with: a new one (a resume's
+    // scratchpad, a staff change) is told at its end, and takes its place at the next summary.
+    if (sent_.warm(model, stable, agent::wall_clock_ns())) {
+        if (const auto& known = sent_.told.empty() ? sent_.tail : sent_.told;
+            known != spec.system_tail) {
+            main_tools_.toolbox->reminders("main")->push(environment_news(known, spec.system_tail));
+            sent_.told = spec.system_tail;
+        }
+        if (sent_.tail != spec.system_tail) {
+            spec.next_tail = std::exchange(spec.system_tail, sent_.tail);
+        }
+    }
     spec.instructions = project()->instructions;
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
@@ -818,7 +842,7 @@ Outcome Session::run(Work work) {
                                        .progress = &progress});
     agent.on_cancel([this] { hive_->cancel_all(); });
     working = &agent;
-    if (auto ok = agent.restore(history_); !ok) {
+    if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
         listen_for_news(); // the agent had taken it over
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
@@ -977,6 +1001,10 @@ Outcome Session::run(Work work) {
     }
     fanout_.finish_text("main");
     history_ = agent.history();
+    note_sent(agent, model, stable);
+    if (agent.heard()) {
+        last_request_ = agent.request_shape();
+    }
     if (recorded) {
         auto kept = std::make_shared<const guards::UserWork>(work.run.user_work.value());
         const std::scoped_lock lock(agent_mutex_);
@@ -994,6 +1022,11 @@ Outcome Session::run(Work work) {
 
     using S = agent::RunResult::Status;
     using Cause = agent::Failure::Cause;
+    // Before the run is stored, which keeps what it learns of its PRs. Nothing is asked when its
+    // tools have told how each of them stands.
+    if (forge_ && !closing && result.status != S::cancelled) {
+        block_on(look_at_prs(facts_, *probe_shell_, repo_root_.empty() ? cwd_ : repo_root_));
+    }
     Outcome out{.exit = Exit::stopped, .report = std::move(result.report)};
     const bool turns_cap =
         result.status == S::failed && out.report.starts_with("stopped: --max-turns");
@@ -1088,11 +1121,7 @@ Outcome Session::run(Work work) {
         open->prs = facts_->ledger().entries(); // what news did to its PRs is the run's, too
         if (work.wake) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
-            const auto news = so_far();
-            add_files(open->so_far.files, news.files);
-            add_checks(open->so_far.checks, news.checks);
-            open->so_far.worked += news.worked;
-            open->so_far.estimated = open->so_far.estimated || news.estimated;
+            add(open->so_far, so_far());
             open->so_far.killed = before_run && before_run->so_far.killed; // it was not
             if (!open->stop_commit.empty() && open->stop_commit != before.commit) {
                 open->start_commit = before.commit; // the user committed before the news came

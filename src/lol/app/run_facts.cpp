@@ -4,8 +4,10 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/command_line.hpp"
+#include "lol/app/pr_acts.hpp"
 #include "lol/app/toolbox.hpp"
 #include "lol/config/project.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <boost/asio/error.hpp>
@@ -56,19 +58,31 @@ bool scratch(const std::string& path, const std::string& rel) {
             (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
 }
 
-// `cd ../other && gh pr merge 7`, by an agent that works in `home`: maybe #7 of another repo, or of
-// a submodule. lol's worktrees are of this one.
-bool may_leave(std::string_view line, const std::string& home, const fs::path& root) {
-    const auto commands = commands_of(line);
-    return std::ranges::any_of(dirs_of(commands), [&](const std::string& at) {
-        const auto dir = after_cd(home, at);
-        if (dir == home) {
-            return false;
-        }
-        const auto top = config::repo_root(dir);
-        return !dir.starts_with('/') || !top ||
-               (*top != root && !in_repo(top->string(), root).empty());
-    });
+// `cd ../other && gh pr merge 7`: the directory when it may be of another repo, or of a submodule;
+// empty in this one. lol's worktrees are of this one.
+std::string outside(const std::string& dir, const fs::path& root) {
+    if (dir == root) {
+        return {};
+    }
+    const auto top = config::repo_root(dir);
+    const bool here =
+        dir.starts_with('/') && top && (*top == root || in_repo(top->string(), root).empty());
+    return here ? std::string{} : dir;
+}
+
+// A small file that a shell runs; empty for a program, or when it is not there.
+std::string shell_script(const fs::path& path) {
+    constexpr std::size_t kLargest = std::size_t{64} * 1024;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || fs::file_size(path, ec) > kLargest || ec) {
+        return {};
+    }
+    auto text = tools::read_file(path, kLargest);
+    if (!text || text->contains('\0')) {
+        return {};
+    }
+    const auto first = agent::first_line(*text);
+    return !first.starts_with("#!") || first.contains("sh") ? std::move(*text) : std::string{};
 }
 
 // The checkout `dir` is in: one of lol's worktrees, or `root`.
@@ -152,12 +166,6 @@ int leading_number(std::string_view text) {
     int n = 0;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
     return ec == std::errc{} && end != text.data() ? n : 0;
-}
-
-// The number right after the first `label` in `text`.
-int number_after(std::string_view text, std::string_view label) {
-    const auto at = text.find(label);
-    return at == std::string_view::npos ? 0 : leading_number(text.substr(at + label.size()));
 }
 
 std::string lowered(std::string_view text) {
@@ -265,6 +273,7 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     plan_ = std::move(from);
     files_ = std::move(so_far.files);
     earlier_checks_ = std::move(so_far.checks);
+    shell_prs_.begin(std::move(so_far.other_prs), std::move(so_far.unknown));
     begun_ = false;
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
@@ -277,14 +286,62 @@ std::vector<FileChange> RunFacts::files() const {
     return files_;
 }
 
-std::vector<PastCheck> RunFacts::earlier_checks() const {
+CheckRows RunFacts::check_rows() const {
     const std::scoped_lock lock(mutex_);
-    auto out = earlier_checks_;
-    const auto now = checks_.checks();
-    std::erase_if(out, [&](const PastCheck& past) {
-        return std::ranges::contains(now, past.command, &CheckList::Check::command);
+    const auto now = checks_locked();
+    const auto hidden = checks_.hidden();
+    auto earlier = earlier_checks_;
+    std::erase_if(earlier, [&](const PastCheck& past) {
+        return std::ranges::contains(now, past.command, &CheckList::Check::command) ||
+               std::ranges::contains(hidden, past.command, &PastCheck::command);
     });
-    return out;
+    return rows_of(now, hidden, earlier);
+}
+
+SoFar RunFacts::so_far(SoFar from) const {
+    const std::scoped_lock lock(mutex_);
+    from.files = files_;
+    add_checks(from.checks, checks_.hidden());
+    std::vector<PastCheck> known;
+    for (auto& check : checks_.checks()) {
+        known.push_back({.command = std::move(check.command), .exit = check.exit});
+    }
+    add_checks(from.checks, std::move(known));
+    from.other_prs = shell_prs_.others();
+    from.unknown = shell_prs_.unknown();
+    return from;
+}
+
+std::vector<OtherPr> RunFacts::other_prs() const {
+    const std::scoped_lock lock(mutex_);
+    return shell_prs_.others();
+}
+
+std::vector<std::string> RunFacts::unknown_prs() const {
+    const std::scoped_lock lock(mutex_);
+    return shell_prs_.unknown();
+}
+
+std::vector<ShellPrs::Question> RunFacts::pr_questions() const {
+    const auto own = ledger_.entries();
+    const std::scoped_lock lock(mutex_);
+    return shell_prs_.questions(own);
+}
+
+void RunFacts::prs_answered(const ShellPrs::Question& question, std::string_view answer) {
+    std::vector<agent::PrEntry> learned;
+    {
+        const std::scoped_lock lock(mutex_);
+        learned = shell_prs_.answered(question, answer);
+        for (const auto& pr : learned) {
+            if (pr.state == "merged") {
+                note_pr_locked(pr.number, true);
+            }
+        }
+    }
+    for (const auto& entry : learned) {
+        ledger_.upsert(entry);
+    }
 }
 
 bool RunFacts::is_scratch(const std::string& path) const {
@@ -327,7 +384,8 @@ void RunFacts::on_tool(std::string_view agent, const provider::ToolCall& call) {
                   .agent = std::string{agent},
                   .home = home_locked(agent),
                   .started = ++started_,
-                  .at = clock_()};
+                  .at = clock_(),
+                  .since = std::chrono::system_clock::now()};
     if (fresh.trees = trees_written_by(call, fresh.home, root_); !fresh.trees.empty()) {
         ++writers_;
         meet_locked(fresh);
@@ -356,10 +414,9 @@ void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult
         const auto& call = node.mapped().call;
         note_checks_locked(node.mapped(), result);
         note_trees_locked(agent, call, result);
-        const auto prs = prs_of(agent, call, result);
-        learned = ledger_facts_locked(agent, call, result, prs);
+        learned = ledger_facts_locked(node.mapped(), result);
         review_heads_.erase({std::string{agent}, result.call_id});
-        note_result_locked(agent, call, result, prs);
+        note_result_locked(agent, call, result);
         if (auto task = left_running(result.content);
             call.name == "bash" && !task.empty() && over_.erase(task) == 0) {
             left_.insert_or_assign(std::move(task), std::move(node.mapped()));
@@ -412,7 +469,7 @@ void RunFacts::starts(const std::string& agent,
                       const fs::path& cwd,
                       const std::stop_token& stop) {
     const std::pair key{agent, call};
-    std::map<std::string, CheckList::Look> looks;
+    provider::ToolCall begun;
     {
         const std::scoped_lock lock(mutex_);
         const auto it = calls_.find(key);
@@ -420,9 +477,17 @@ void RunFacts::starts(const std::string& agent,
             return;
         }
         it->second.home = cwd.string();
-        for (const auto& dir : dirs_checked_in(it->second.call)) {
-            looks.try_emplace(dir);
+        begun = it->second.call;
+    }
+    Scripts scripts;
+    for (const auto& path : scripts_run(begun)) {
+        if (auto text = shell_script(after_cd(cwd.string(), path)); !text.empty()) {
+            scripts.insert_or_assign(path, std::move(text));
         }
+    }
+    std::map<std::string, CheckList::Look> looks;
+    for (const auto& dir : dirs_checked_in(begun, scripts)) {
+        looks.try_emplace(dir);
     }
     const auto patience = from_now(stop);
     for (auto& [dir, look] : looks) {
@@ -438,6 +503,7 @@ void RunFacts::starts(const std::string& agent,
     const std::scoped_lock lock(mutex_);
     if (const auto it = calls_.find(key); it != calls_.end()) {
         it->second.looks = std::move(looks);
+        it->second.scripts = std::move(scripts);
         it->second.at = clock_();
     }
 }
@@ -484,6 +550,7 @@ void RunFacts::task_ended(const std::string& task,
                           std::string result,
                           const std::stop_token& stop) {
     std::optional<Pending> pending;
+    std::vector<agent::PrEntry> learned;
     {
         const std::scoped_lock lock(mutex_);
         if (const auto it = left_.find(task); it != left_.end()) {
@@ -500,10 +567,17 @@ void RunFacts::task_ended(const std::string& task,
     if (reader_) {
         look_after(*pending, stop);
     }
-    const std::scoped_lock lock(mutex_);
-    if (const auto node = left_.extract(task); !node.empty()) {
-        pending->beside = node.mapped().beside;
-        note_checks_locked(*pending, {.call_id = {}, .content = std::move(result)});
+    {
+        const std::scoped_lock lock(mutex_);
+        if (const auto node = left_.extract(task); !node.empty()) {
+            const provider::ToolResult ended{.call_id = {}, .content = std::move(result)};
+            pending->beside = node.mapped().beside;
+            note_checks_locked(*pending, ended);
+            learned = prs_acted_locked(*pending, ended);
+        }
+    }
+    for (const auto& entry : learned) {
+        ledger_.upsert(entry);
     }
 }
 
@@ -576,13 +650,25 @@ checks_now(std::shared_ptr<RunFacts> facts, boost::asio::any_io_executor pool) {
     co_return checks;
 }
 
+boost::asio::awaitable<void>
+look_at_prs(std::shared_ptr<RunFacts> facts, agent::Shell& shell, fs::path home) {
+    const auto questions = facts->pr_questions();
+    for (const auto& question : questions) {
+        const auto cwd = question.dir.empty() ? home : fs::path{question.dir};
+        const auto answer = co_await shell.run(question.command(), cwd);
+        if (answer && !answer->truncated) {
+            facts->prs_answered(question, answer->output);
+        }
+    }
+}
+
 void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolResult& result) {
     const auto shown = [&](const std::string& dir) {
         return from_root(after_cd(pending.home, dir), root_);
     };
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
         pending.over.value_or(clock_()) - pending.at);
-    for (const auto& check : check_facts(pending.call, result, shown)) {
+    for (const auto& check : check_facts(pending.call, result, shown, pending.scripts)) {
         CheckList::Ran ran{.line = text_arg(pending.call, "command"),
                            .started = pending.started,
                            .took = took,
@@ -622,8 +708,7 @@ std::vector<CheckList::Check> RunFacts::checks_locked() const {
 
 void RunFacts::note_result_locked(std::string_view agent,
                                   const provider::ToolCall& call,
-                                  const provider::ToolResult& result,
-                                  const std::vector<PrEvent>& prs) {
+                                  const provider::ToolResult& result) {
     commands_ += call.name == "bash" ? 1U : 0U;
     begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
     if (const auto edit = edit_fact(call, result)) {
@@ -633,83 +718,73 @@ void RunFacts::note_result_locked(std::string_view agent,
                       {{.path = edit->path, .added = edit->added, .removed = edit->removed}});
         }
     }
-    for (const auto& pr : prs) {
-        note_pr_locked(pr.number, pr.merged);
-    }
 }
 
-// The PRs a call opened or merged. One of the ledger that a look finds merged is, too.
-std::vector<PrEvent> RunFacts::prs_of(std::string_view agent,
-                                      const provider::ToolCall& call,
-                                      const provider::ToolResult& result) const {
-    if (may_leave(text_arg(call, "command"), home_locked(agent), root_)) {
-        return {};
+// The agent's newest check goes with the PR it opens or reads next, but not when files changed
+// since. Where nobody could look it does: its own row says what is not known.
+agent::PrEntry RunFacts::with_gate_locked(std::string_view agent, agent::PrEntry entry) {
+    if (const auto gate = gates_.find(agent); gate != gates_.end()) {
+        for (const auto& check : checks_locked()) {
+            if (check.command == gate->second && check.standing.files.empty()) {
+                entry.gate_cmd = check.command;
+                entry.gate_exit = check.exit;
+            }
+        }
+        gates_.erase(gate);
     }
-    if (call.name != "pr") {
-        return pr_events(call, result);
-    }
-    const auto entry = agent::pr_entry_of_status(result.content);
-    return entry && entry->state == "merged" && ledger_.find(entry->number)
-               ? std::vector<PrEvent>{{.number = entry->number, .merged = true}}
-               : std::vector<PrEvent>{};
+    return entry;
 }
 
-std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent,
-                                                          const provider::ToolCall& call,
-                                                          const provider::ToolResult& result,
-                                                          const std::vector<PrEvent>& prs) {
+// The run's own PRs that a finished call opened, merged or asked to merge.
+std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
+                                                       const provider::ToolResult& result) {
     std::vector<agent::PrEntry> out;
+    const auto now = std::chrono::system_clock::now();
+    for (auto& act : pr_acts(pending.call, result)) {
+        const auto did = act.did;
+        // An agent's own directory is of this repo.
+        const auto dir = after_cd(pending.home, act.dir);
+        const auto elsewhere =
+            dir == home_locked(pending.agent) ? std::string{} : outside(dir, root_);
+        auto entry = shell_prs_.note(std::move(act), elsewhere, pending.since, now);
+        if (!entry) {
+            continue;
+        }
+        if (did == PrAct::Did::merged) {
+            entry->merged_at = now_iso();
+        } else if (did == PrAct::Did::opened) {
+            entry = with_gate_locked(pending.agent, std::move(*entry));
+        }
+        if (did != PrAct::Did::asked) {
+            note_pr_locked(entry->number, did == PrAct::Did::merged);
+        }
+        out.push_back(std::move(*entry));
+    }
+    return out;
+}
+
+std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(const Pending& pending,
+                                                          const provider::ToolResult& result) {
+    const auto& call = pending.call;
+    const auto& agent = pending.agent;
     const std::string_view said = result.content;
-    // The agent's newest check goes with the PR it opens or reads next, but not when files changed
-    // since. Where nobody could look it does: its own row says what is not known.
-    const auto with_gate = [&](agent::PrEntry entry) {
-        if (const auto gate = gates_.find(agent); gate != gates_.end()) {
-            for (const auto& check : checks_locked()) {
-                if (check.command == gate->second && check.standing.files.empty()) {
-                    entry.gate_cmd = check.command;
-                    entry.gate_exit = check.exit;
-                }
-            }
-            gates_.erase(gate);
-        }
-        return entry;
-    };
-    if (call.name == "bash") {
-        for (const auto& pr : prs) {
-            out.push_back(with_gate({.number = pr.number, .state = "open"}));
-        }
-        if (!may_leave(text_arg(call, "command"), home_locked(agent), root_)) {
-            for (const int number : merges_asked(call, result)) {
-                out.push_back({.number = number, .state = "asked to merge"});
-            }
-        }
-    } else if (result.is_error) {
+    auto out = prs_acted_locked(pending, result);
+    if (result.is_error) {
         return out;
-    } else if (call.name == "pr_write" && said.starts_with("created PR #")) {
-        out.push_back(with_gate({.number = number_after(said, "PR #"),
-                                 .base = text_arg(call, "base"),
-                                 .state = "open"}));
-    } else if (call.name == "pr_write" && said.starts_with("PR #") &&
-               agent::first_line(said).contains(" merged: ")) {
-        const auto line = agent::first_line(said);
-        const auto head = line.find("(head ");
-        out.push_back({.number = number_after(said, "PR #"),
-                       .head_sha = head == std::string_view::npos
-                                       ? std::string{}
-                                       : std::string(line.substr(
-                                             head + 6, line.find(' ', head + 6) - head - 6)),
-                       .state = "merged",
-                       .merged_at = now_iso()});
-    } else if (call.name == "pr") {
+    }
+    if (call.name == "pr") {
         // A look at a PR is no claim to it: only one this run opened or merged is updated.
         if (auto entry = agent::pr_entry_of_status(said); entry && ledger_.find(entry->number)) {
-            out.push_back(with_gate(std::move(*entry)));
+            if (entry->state == "merged") {
+                note_pr_locked(entry->number, true);
+            }
+            out.push_back(with_gate_locked(agent, std::move(*entry)));
         }
     } else if (call.name == "task" && text_arg(call, "role") == "review") {
         const auto brief = text_arg(call, "prompt");
         Review review{
             .pr = pr_named(brief), .head_sha = sha_in(brief), .model = text_arg(call, "model")};
-        if (const auto at = review_heads_.find({std::string{agent}, call.id});
+        if (const auto at = review_heads_.find({agent, call.id});
             review.head_sha.empty() && at != review_heads_.end()) {
             review.head_sha = at->second; // empty when the PR's head was not known yet
         }

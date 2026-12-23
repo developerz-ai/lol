@@ -2,6 +2,7 @@
 
 #include "lol/provider/json_util.hpp"
 
+#include <boost/json/monotonic_resource.hpp>
 #include <boost/json/parse.hpp>
 
 #include <array>
@@ -85,7 +86,9 @@ std::expected<Part, DecodeError> part_from_json(const boost::json::value& v) {
         const auto* args = json::object_at(*o, "args");
         return ToolCall{.id = std::string{json::string_at(*o, "id")},
                         .name = std::string{json::string_at(*o, "name")},
-                        .args = args != nullptr ? *args : boost::json::object{},
+                        // Its own storage: a plain copy keeps the arena the text was parsed in.
+                        .args = args != nullptr ? boost::json::object(*args, {})
+                                                : boost::json::object{},
                         .raw_args = std::string{json::string_at(*o, "raw_args")}};
     }
     if (type == "tool_result") {
@@ -99,10 +102,14 @@ std::expected<Part, DecodeError> part_from_json(const boost::json::value& v) {
 } // namespace
 
 bool bound_to_prefix(const Thinking& thinking) {
+    const std::string_view signature = thinking.signature;
+    // multi-ai-router's own, over a GPT account's reasoning or plain text: bound to the account.
+    if (signature.starts_with("mrs1.") || signature.starts_with("mar1:")) {
+        return false;
+    }
     if (thinking.redacted) {
         return true;
     }
-    const std::string_view signature = thinking.signature;
     if (signature.empty() || signature.starts_with('{')) { // plain text; an OpenAI reasoning item
         return false;
     }
@@ -178,7 +185,10 @@ std::expected<Message, DecodeError> parse_message(std::string_view text) {
     boost::json::parse_options options{};
     options.max_depth = kMaxMessageDepth;
     boost::system::error_code ec{};
-    const auto json = boost::json::parse(text, ec, {}, options);
+    // Gone with this call: message_from_json() copies what it keeps out of the arena.
+    std::array<unsigned char, 4096> first;
+    boost::json::monotonic_resource arena(first.data(), first.size());
+    const auto json = boost::json::parse(text, ec, &arena, options);
     if (ec) {
         return std::unexpected(DecodeError{"message is not JSON: " + ec.message()});
     }

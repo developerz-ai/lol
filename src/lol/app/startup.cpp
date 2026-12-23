@@ -8,6 +8,7 @@
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/process.hpp"
 
 #include <sched.h>
 #include <sys/resource.h>
@@ -230,6 +231,9 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
 
 std::string
 prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop) {
+    if (tools::find_program("git").empty()) {
+        return {}; // the session says so, once; here it would be a failure per project
+    }
     auto roots = store::sessions::repo_roots(db);
     if (!roots) {
         return std::format("worktrees: {}; ", roots.error().message);

@@ -15,15 +15,23 @@ import {
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
-import { buildName, build as buildTargets, configure, useSeat } from './lib/cmake';
+import {
+  buildName,
+  build as buildTargets,
+  compileEntries,
+  configure,
+  real,
+  useSeat,
+} from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, shutdown, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { inSlot, type SlotOptions, takeSlot } from './lib/heavy';
 import { Holds } from './lib/holds';
-import { llvmTool } from './lib/llvm';
+import { clangTidy } from './lib/llvm';
 import { holderOf, tryLock } from './lib/lock';
 import { Steps } from './lib/log';
+import { isLinted } from './lib/scope';
 import {
   type CompileEntry,
   cacheDir,
@@ -373,27 +381,10 @@ export async function takeTurn(
 
 // ---- the command ----------------------------------------------------------------------------
 
-/** Our translation units; boost_impl.cpp only includes Boost's implementation. */
 async function allSources(git: Git): Promise<string[]> {
-  const listed = await git.paths(['ls-files', '--', 'src/*.cpp', 'tests/*.cpp', 'bench/*.cpp']);
-  return listed.filter((f) => f !== 'src/boost_impl.cpp');
-}
-
-const real = (path: string): string => (existsSync(path) ? realpathSync(path) : path);
-
-/** A preset's compile database, by repo-relative path. */
-export function compileEntries(
-  root: string,
-  build: string,
-): Map<string, CompileEntry[]> | undefined {
-  const db = join(build, 'compile_commands.json');
-  if (!existsSync(db)) return undefined;
-  const byFile = new Map<string, CompileEntry[]>();
-  for (const entry of JSON.parse(readFileSync(db, 'utf8')) as CompileEntry[]) {
-    const file = relative(root, real(resolve(entry.directory, entry.file)));
-    byFile.set(file, [...(byFile.get(file) ?? []), entry]);
-  }
-  return byFile;
+  return (await git.paths(['ls-files', '--', 'src/*.cpp', 'tests/*.cpp', 'bench/*.cpp'])).filter(
+    isLinted,
+  );
 }
 
 /** What the run says after the files' own output; the exit code. */
@@ -443,7 +434,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   const named = [...new Set(args.positional.map((p) => relative(root, real(resolve(root, p)))))];
   needTools(SCRIPT, ['git']);
   // CI's major or a refusal (75): another one flags code that CI passes.
-  const tool = await llvmTool(run, SCRIPT, 'clang-tidy', d.which);
+  const tool = await clangTidy(run, SCRIPT, d.which);
   const deps = {
     run,
     tool,

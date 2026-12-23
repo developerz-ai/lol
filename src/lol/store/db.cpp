@@ -32,6 +32,11 @@ std::string broken_fix(std::string_view db, std::string_view aside) {
     return std::format("lol_aside=$(mktemp -d {1}) && mv {0}* \"$lol_aside\"/", db, aside);
 }
 
+// `dir` is a shell word.
+std::string full_fix(std::string_view dir) {
+    return std::format("free some space there: df -h {}", dir);
+}
+
 // The path as one shell word.
 std::string quoted(const fs::path& path) {
     std::string out = "'";
@@ -47,11 +52,13 @@ Error about(const fs::path& path, Error error) {
         error.message = std::format("{}: {}", path.string(), error.message);
     }
     if (error.code == Code::corrupt) {
-        error.message += "; moved aside, lol starts a fresh one";
+        error.message += "; the line below moves it aside, and lol starts a fresh one";
         // Quoted, then the glob outside the quotes: the file and its -wal, -shm.
         error.fix = broken_fix(
             quoted(path),
             quoted(path.parent_path() / ("broken-" + path.filename().string() + ".XXXXXX")));
+    } else if (error.code == Code::full) {
+        error.fix = full_fix(quoted(path.parent_path()));
     }
     return error;
 }
@@ -71,6 +78,8 @@ Error from_sqlite(const SQLite::Exception& e) {
         return Error{.code = Code::interrupted,
                      .message = std::format("lol.db work stopped: {}", e.what()),
                      .fix = {}};
+    case SQLITE_FULL:
+        return Error{.code = Code::full, .message = e.what(), .fix = full_fix("~/.lol")};
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB:
         return Error{.code = Code::corrupt,
@@ -146,6 +155,29 @@ Result<void> migrate(SQLite::Database& db, const fs::path& path) {
     }
 }
 
+// While it lives, commits sync nothing, and none starts a checkpoint: that would copy the WAL into
+// lol.db with no sync between the two.
+class Unsynced {
+public:
+    explicit Unsynced(SQLite::Database& db) : db_(&db) {
+        db.exec("PRAGMA wal_autocheckpoint = 0; PRAGMA synchronous = OFF");
+    }
+
+    Unsynced(const Unsynced&) = delete;
+    Unsynced& operator=(const Unsynced&) = delete;
+    Unsynced(Unsynced&&) = delete;
+    Unsynced& operator=(Unsynced&&) = delete;
+
+    ~Unsynced() {
+        // Outside a transaction neither can fail: each sets a field of the connection.
+        static_cast<void>(db_->tryExec("PRAGMA synchronous = NORMAL"));
+        static_cast<void>(db_->tryExec("PRAGMA wal_autocheckpoint = 1000")); // SQLite's default
+    }
+
+private:
+    SQLite::Database* db_;
+};
+
 } // namespace
 
 struct Db::Impl {
@@ -159,8 +191,34 @@ struct Db::Impl {
         : path(file)
         , db(uri, SQLite::OPEN_READONLY | SQLite::OPEN_URI, static_cast<int>(wait.count())) {}
 
+    // Where SQLite keeps the WAL: lol.db may be a symlink, and it lies beside the file itself.
+    [[nodiscard]] fs::path wal() const {
+        return sqlite3_filename_wal(sqlite3_db_filename(db.getHandle(), "main"));
+    }
+
+    // BEGIN IMMEDIATE. The first transaction in a new WAL syncs nothing. SQLite would sync the
+    // file's header and its directory there, 2 to 13 ms the first request waits for, and that
+    // protects one thing: old frames a power cut could bring back under a new header. A new WAL
+    // has none. What a commit promises stays the same: a kill -9 loses nothing (the kernel has
+    // the pages), a power cut loses the last commits and never damages lol.db.
+    void begin() {
+        auto first = wal_is_new ? std::make_unique<Unsynced>(db) : nullptr;
+        db.exec("BEGIN IMMEDIATE");
+        std::error_code ec;
+        if (first && fs::file_size(wal(), ec) != 0) {
+            // Another lol wrote to it since. Asked under the write lock, so the answer holds.
+            db.exec("ROLLBACK");
+            first.reset();
+            wal_is_new = false;
+            db.exec("BEGIN IMMEDIATE");
+        }
+        unsynced = std::move(first);
+    }
+
     fs::path path;
     SQLite::Database db;
+    bool wal_is_new = false;            // there was none when this connection opened
+    std::unique_ptr<Unsynced> unsynced; // set for the length of the first transaction
     std::unordered_map<std::string, std::unique_ptr<SQLite::Statement>, StringHash, std::equal_to<>>
         statements;
     int savepoints = 0;
@@ -185,11 +243,18 @@ Db::~Db() {
 Result<Db> Db::open(const fs::path& path, std::chrono::milliseconds busy_wait) {
     const auto dir = path.parent_path();
     if (const auto ec = config::create_private_dir(dir)) {
-        return fail(Code::io, std::format("cannot create {}: {}", dir.string(), ec.message()));
+        // ~/.lol: a container's read-only HOME, or one that is no directory.
+        return fail(Code::io,
+                    std::format("cannot create {}: {}", dir.string(), ec.message()),
+                    std::format("HOME must be a directory you can write: export HOME=/path/to/one "
+                                "(now: {})",
+                                dir.parent_path().string()));
     }
     auto attempt = [&] {
         return detail::guard([&]() -> Result<Db> {
             auto impl = std::make_unique<Impl>(path, busy_wait);
+            std::error_code ec;
+            impl->wal_is_new = !fs::exists(impl->wal(), ec) && !ec; // SQLite makes it below
             impl->db.exec(std::string(kPragmas));
             if (auto migrated = migrate(impl->db, path); !migrated) {
                 return std::unexpected(migrated.error());
@@ -291,7 +356,7 @@ Result<Txn> Txn::begin(Db& db) {
     return detail::guard([&]() -> Txn {
         SQLite::Database& raw = db.raw();
         if (sqlite3_get_autocommit(raw.getHandle()) != 0) {
-            raw.exec("BEGIN IMMEDIATE");
+            db.impl_->begin();
             return {db, {}};
         }
         std::string name = std::format("lol_sp{}", ++db.impl_->savepoints);
@@ -313,6 +378,9 @@ Result<void> Txn::commit() {
         // A failed COMMIT (SQLITE_BUSY on a WAL checkpoint, disk full) leaves the txn open: undo
         // it so the connection is usable and the caller sees exactly one outcome.
         db_ = db;
+    } else if (savepoint_.empty()) {
+        db->impl_->unsynced.reset();
+        db->impl_->wal_is_new = false;
     }
     return done;
 }
@@ -326,6 +394,7 @@ Txn::~Txn() {
     SQLite::Database& raw = db_->raw();
     if (savepoint_.empty()) {
         static_cast<void>(raw.tryExec("ROLLBACK"));
+        db_->impl_->unsynced.reset();
     } else {
         static_cast<void>(raw.tryExec(std::format("ROLLBACK TO {0}; RELEASE {0}", savepoint_)));
     }

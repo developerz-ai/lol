@@ -1,6 +1,7 @@
 #include "lol/tools/fs.hpp"
 
 #include "lol/simd/simd.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/lru.hpp"
 #include "lol/tools/state.hpp"
 
@@ -140,7 +141,11 @@ std::string temp_name(const std::filesystem::path& target) {
         c = kHex[bits & 0xfU];
         bits >>= 4U;
     }
-    return std::format(".{}.lol-{}", target.filename().string(), suffix);
+    // No longer than a name may be: a target's own may be that long.
+    constexpr std::size_t kMaxName = 255;
+    const auto name = target.filename().string();
+    return std::format(
+        ".{}.lol-{}", name.substr(0, simd::utf8_floor(name, kMaxName - 6 - suffix.size())), suffix);
 }
 
 } // namespace

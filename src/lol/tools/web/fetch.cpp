@@ -9,6 +9,7 @@
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/web/charset.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/html.hpp"
 #include "lol/tools/web/summarizer.hpp"
@@ -22,6 +23,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/json/monotonic_resource.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
@@ -78,70 +80,57 @@ bool looks_html(std::string_view content_type, std::string_view body) {
            head.find("<!doctype html") != std::string::npos;
 }
 
-void pretty(const json::value& v, std::string& out, int depth) {
-    const auto pad = [&out](int d) { out.append(static_cast<std::size_t>(d) * 2, ' '); };
-    if (v.is_object()) {
-        const auto& o = v.get_object();
-        if (o.empty()) {
-            out += "{}";
-            return;
-        }
-        out += "{\n";
-        std::size_t i = 0;
-        for (const auto& [k, x] : o) {
-            pad(depth + 1);
-            out += json::serialize(json::string(k));
-            out += ": ";
-            pretty(x, out, depth + 1);
-            out += ++i < o.size() ? ",\n" : "\n";
-        }
-        pad(depth);
-        out += '}';
-    } else if (v.is_array()) {
-        const auto& a = v.get_array();
-        if (a.empty()) {
-            out += "[]";
-            return;
-        }
-        out += "[\n";
-        std::size_t i = 0;
-        for (const auto& x : a) {
-            pad(depth + 1);
-            pretty(x, out, depth + 1);
-            out += ++i < a.size() ? ",\n" : "\n";
-        }
-        pad(depth);
-        out += ']';
-    } else {
-        out += json::serialize(v);
-    }
-}
-
-// Does the document hold a number that is not an exact integer? Re-serializing one rewrites it
-// (1.10 → 1.1E0, an id past 2^64 loses digits), so such a body is shown as sent.
-bool has_double(const json::value& v) {
-    if (v.is_double()) {
-        return true;
-    }
-    if (v.is_object()) {
-        return std::ranges::any_of(v.get_object(),
-                                   [](const auto& kv) { return has_double(kv.value()); });
-    }
-    if (v.is_array()) {
-        return std::ranges::any_of(v.get_array(), [](const auto& x) { return has_double(x); });
-    }
-    return false;
-}
-
+// The document on lines of its own, its numbers and keys as sent: a value of its own type would
+// rewrite some (1.10, an id past 2^64, a key given twice). Not JSON, or so deep that it would be
+// mostly indentation: nothing.
 std::optional<std::string> pretty_json(std::string_view body) {
-    boost::system::error_code ec;
-    const auto v = json::parse(body, ec);
-    if (ec || has_double(v)) {
-        return std::nullopt;
+    {
+        json::monotonic_resource memory; // freed at once, however deep the document
+        boost::system::error_code ec;
+        constexpr std::size_t kDeep = 100; // a syntax tree's; the parser recurses, so no more
+        (void)json::parse(body, ec, &memory, {.max_depth = kDeep});
+        if (ec) {
+            return std::nullopt;
+        }
     }
+    const auto limit = body.size() * 16 + 4096;
     std::string out;
-    pretty(v, out, 0);
-    return out;
+    std::size_t depth = 0;
+    const auto line = [&] { out.append("\n").append(depth * 2, ' '); };
+    for (std::size_t i = 0; i < body.size() && out.size() < limit; ++i) {
+        const char c = body[i];
+        if (c == '"') {
+            auto end = i + 1;
+            while (body[end] != '"') {
+                end += body[end] == '\\' ? 2 : 1;
+            }
+            const auto quoted = body.substr(i, end - i + 1);
+            out += quoted.contains('\\') ? json::serialize(json::parse(quoted)) : quoted;
+            i = end;
+        } else if (c == '{' || c == '[') {
+            out += c;
+            if (const auto next = body.find_first_not_of(" \t\r\n", i + 1);
+                body[next] == '}' || body[next] == ']') {
+                out += body[next];
+                i = next;
+            } else {
+                ++depth;
+                line();
+            }
+        } else if (c == '}' || c == ']') {
+            --depth;
+            line();
+            out += c;
+        } else if (c == ',') {
+            out += c;
+            line();
+        } else if (c == ':') {
+            out += ": ";
+        } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            out += c;
+        }
+    }
+    return out.size() < limit ? std::optional(std::move(out)) : std::nullopt;
 }
 
 std::string hex_id(std::string_view s) {
@@ -178,6 +167,33 @@ struct Item {
     std::filesystem::path file{}; // where that text is saved; empty when it is not
 };
 
+// Where the code blocks of a Markdown text are, told line by line.
+class Fence {
+public:
+    // Whether the line is part of a code block.
+    bool take(std::string_view line) {
+        // In a list or a quote it starts after the mark, which the lines below it do not have.
+        const auto marks = std::string_view(" >-0123456789.").substr(0, open_ > 0 ? 2 : 14);
+        line.remove_prefix(std::min(line.find_first_not_of(marks), line.size()));
+        const auto ticks = std::min(line.find_first_not_of('`'), line.size());
+        if (open_ == 0 && ticks >= 3 && !line.substr(ticks).contains('`')) {
+            open_ = ticks;
+            return true;
+        }
+        const bool code = open_ > 0;
+        if (code && ticks >= open_ && ticks == line.size()) {
+            open_ = 0;
+        }
+        return code;
+    }
+
+    // What closes the block that is open; empty outside of one.
+    [[nodiscard]] std::string end() const { return std::string(open_, '`'); }
+
+private:
+    std::size_t open_ = 0;
+};
+
 // `page` cut to `limit` bytes at the end of a block or a line, then the sections left out (at most
 // `names` bytes of them), each by its line in `file`, which holds the page whole.
 std::string shown_part(std::string_view page,
@@ -199,14 +215,16 @@ std::string shown_part(std::string_view page,
     std::size_t next = 0; // the first line left out, or cut short
     std::size_t line = 0;
     std::size_t at = 0;
-    bool code = false;
+    Fence fence;
+    std::string closing; // of the code block the cut falls in
     for (const auto part : std::views::split(page, '\n')) {
         const std::string_view text(part);
         ++line;
+        const bool code = fence.take(text);
         if (at <= cut) {
             next = page[cut] == '\n' ? line + 1 : line;
+            closing = fence.end();
         }
-        code = text.starts_with("```") ? !code : code;
         if (at > cut && !code && text.starts_with('#')) {
             const auto name = std::format("\n  line {}: {}", line, utf8_prefix(text, kSectionName));
             if (more == 0 && sections.size() + name.size() <= names) {
@@ -217,8 +235,10 @@ std::string shown_part(std::string_view page,
         }
         at += text.size() + 1;
     }
-    auto out = std::format("{}\n\n[left out: {} of {} KB",
+    auto out = std::format("{}{}{}\n\n[left out: {} of {} KB",
                            page.substr(0, cut),
+                           closing.empty() ? "" : "\n",
+                           closing,
                            (page.size() - cut) / 1024,
                            page.size() / 1024);
     if (!file.empty()) {
@@ -361,51 +381,17 @@ asio::awaitable<std::string> pdf_text(const std::filesystem::path& pdf,
         co_return std::format(
             "PDF saved: {} (pdftotext exit {}: {})", pdf.string(), out->exit_code, out->err);
     }
+    if (out->out.find_first_not_of(" \t\r\n\f") == std::string::npos) {
+        co_return std::format("PDF saved: {} (it holds no text: scanned pages)", pdf.string());
+    }
     co_return out->out;
 }
 
-// The charset a page declares: its Content-Type, else a <meta> in its first 1024 bytes.
-std::string declared_charset(std::string_view content_type, std::string_view body) {
-    const auto find = [](std::string_view s) {
-        const auto low = lower(s);
-        auto at = low.find("charset=");
-        if (at == std::string::npos) {
-            return std::string();
-        }
-        at += std::string_view("charset=").size();
-        while (at < low.size() && (low[at] == '"' || low[at] == '\'' || low[at] == ' ')) {
-            ++at;
-        }
-        auto end = at;
-        while (end < low.size() && (std::isalnum(static_cast<unsigned char>(low[end])) != 0 ||
-                                    low[end] == '-' || low[end] == '_')) {
-            ++end;
-        }
-        return low.substr(at, end - at);
-    };
-    auto declared = find(content_type);
-    constexpr std::size_t kPrescan = 1024; // as a browser's prescan
-    return declared.empty() ? find(body.substr(0, kPrescan)) : declared;
-}
-
-// A Latin-1 or Windows-1252 page as UTF-8. A page that declares one but is valid UTF-8 was
-// mislabelled (common), and is kept as it is.
-void to_utf8(std::string& body, std::string_view charset) {
-    static constexpr std::array<std::string_view, 8> kWestern{"iso-8859-1",
-                                                              "iso8859-1",
-                                                              "latin1",
-                                                              "l1",
-                                                              "windows-1252",
-                                                              "cp1252",
-                                                              "x-cp1252",
-                                                              "us-ascii"};
-    if (std::ranges::find(kWestern, charset) == kWestern.end()) {
-        return;
-    }
-    if (const auto checked = simd::valid_utf8(body); checked == body) {
-        return;
-    }
-    body = windows1252_to_utf8(body);
+// A body to be read as text, whatever its bytes look like (UTF-16 has a NUL in every second one).
+bool textual(std::string_view content_type) {
+    return content_type.empty() || content_type.starts_with("text/") ||
+           std::ranges::any_of(std::array<std::string_view, 4>{"json", "xml", "html", "javascript"},
+                               [&](std::string_view t) { return content_type.contains(t); });
 }
 
 std::string_view picture_type(std::string_view content_type) {
@@ -510,10 +496,7 @@ asio::awaitable<std::expected<Shown, std::string>> through_chrome(const Request&
 }
 
 asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index) {
-    if (!url.contains("://")) { // `docs.example.com/x`, `localhost:3000`, as typed in a browser
-        const auto host = url.substr(0, url.find_first_of("/:?#"));
-        url.insert(0, private_host(host) ? "http://" : "https://");
-    }
+    url = full_url(url);
     const auto file = req.raw ? std::string() : file_url(url);
     auto got = co_await req.state->get(*req.http, file.empty() ? url : file, req.raw);
     if (!file.empty() && (!got || got->status >= 400)) { // the page may say more: a login, a 404
@@ -558,6 +541,13 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
     }
     std::string title;
     std::string content;
+    std::string body = f.body;
+    if (!shown && (textual(type) || !looks_binary(body)) &&
+        !(req.raw && simd::valid_utf8(body) == body)) { // raw: as sent, when it can be shown so
+        auto decoded = decode_body(body, type);
+        body = std::move(decoded.text);
+        note = std::move(decoded.note);
+    }
     auto where = f.final_url; // of what is shown: Chrome may land elsewhere
     auto status = f.status;
     std::string ext = "md";
@@ -568,7 +558,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         content = std::move(shown->page.markdown);
         where = std::move(shown->final_url);
         status = shown->status;
-    } else if (req.raw && (pdf_body || looks_binary(f.body))) {
+    } else if (req.raw && (pdf_body || looks_binary(body))) {
         // raw: no extraction. A body that is not text is saved and pointed at, never decoded.
         auto bin = save(req.dir, id + (pdf_body ? ".pdf" : ".bin"), f.body);
         co_return Item{
@@ -589,11 +579,9 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         content = co_await pdf_text(*pdf, req.hooks, req.secret_env);
         ext = "txt";
     } else if (!req.raw && type.find("json") != std::string::npos) {
-        content = pretty_json(f.body).value_or(f.body);
+        content = pretty_json(body).value_or(body);
         ext = "json";
-    } else if (!req.raw && looks_html(type, f.body)) {
-        auto body = f.body;
-        to_utf8(body, declared_charset(type, body));
+    } else if (!req.raw && looks_html(type, body)) {
         // Off the agent's strand: a page of megabytes must not hold the agent's other calls.
         auto page = co_await offload(req.pool, [&body, &f](std::stop_token stop) {
             return extract(body, f.final_url, true, std::move(stop));
@@ -611,6 +599,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 where = std::move(r->final_url);
                 status = r->status;
                 via = "headless Chrome: the page builds itself with JavaScript";
+                note.clear();
             } else {
                 const auto failed = std::format("headless Chrome could not read it: {}; see it "
                                                 "with web {{urls: [\"{}\"], look: \"desktop\"}}",
@@ -621,11 +610,13 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                     content = std::format(
                         "(no text: the page builds itself with JavaScript, and {})", failed);
                 } else { // what little it has is kept, and saved: the fallback's failure is a note
-                    note = std::format("the page may build itself with JavaScript, and {}", failed);
+                    note += std::format("{}the page may build itself with JavaScript, and {}",
+                                        note.empty() ? "" : "; ",
+                                        failed);
                 }
             }
         }
-    } else if (!req.raw && looks_binary(f.body)) {
+    } else if (!req.raw && looks_binary(body)) {
         auto bin = save(req.dir, id + ".bin", f.body);
         content = bin ? std::format("[binary content, {} bytes, {}] saved: {}",
                                     f.body.size(),
@@ -637,10 +628,7 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
         co_return Item{.text = std::format("## {}\nstatus: {}\n{}", f.final_url, f.status, content),
                        .ok = f.status < 400 && bin.has_value()};
     } else {
-        content = f.body;
-        if (type.starts_with("text/")) {
-            to_utf8(content, declared_charset(type, {}));
-        }
+        content = std::move(body);
         ext = type.starts_with("text/markdown") ? "md" : "txt";
     }
     auto saved = save(req.dir, std::format("{}.{}", id, ext), content);
@@ -775,12 +763,14 @@ bool looks_blocked(int status, std::string_view content_type, std::string_view b
         return std::ranges::any_of(
             markers, [&low](std::string_view m) { return low.find(m) != std::string::npos; });
     };
+    if (!looks_html(content_type, body)) {
+        return false; // an API's own refusal: its words are the answer
+    }
     if (status == 403 || status == 429 || status == 503) {
         return any_of(kMarkers);
     }
-    // A 200 that is only a "turn on JavaScript" shell: an HTML page, never JSON or text.
-    return status < 300 && body.size() < kTinyBody && any_of(kShellMarkers) &&
-           looks_html(content_type, body);
+    // A 200 that is only a "turn on JavaScript" shell.
+    return status < 300 && body.size() < kTinyBody && any_of(kShellMarkers);
 }
 
 bool private_host(std::string_view host) {
@@ -813,19 +803,15 @@ bool private_host(std::string_view host) {
                [&name](std::string_view tld) { return name.ends_with(tld); });
 }
 
-std::string encode_url(std::string_view url) {
-    constexpr std::string_view kNever = "\"<>\\^`{|}";
-    std::string out;
-    out.reserve(url.size());
-    for (const char ch : url) {
-        const auto c = static_cast<unsigned char>(ch);
-        if (c <= 0x20 || c >= 0x7F || kNever.find(ch) != std::string_view::npos) {
-            out += std::format("%{:02X}", c);
-        } else {
-            out += ch;
-        }
+std::string full_url(std::string_view typed) {
+    auto url = encode_url(typed);
+    // A scheme is letters: `example.com/?next=https://b.example` has none yet.
+    const auto scheme = url.find("://");
+    if (scheme == std::string::npos || url.find_first_of("/?#.") < scheme) {
+        const auto host = std::string_view(url).substr(0, url.find_first_of("/:?#"));
+        url.insert(0, private_host(host) ? "http://" : "https://");
     }
-    return out;
+    return url;
 }
 
 std::shared_ptr<Semaphore> FetchState::host_slots(const std::string& host) {
@@ -913,6 +899,23 @@ void FetchState::abandon(const std::string& key, const std::shared_ptr<Flight>& 
 
 asio::awaitable<std::expected<Fetched, std::string>>
 FetchState::get(Http& http, std::string url, bool raw) {
+    // Two places of a page are one page: the server never sees the fragment. A redirect that names
+    // none keeps it, as in a browser.
+    std::string fragment;
+    if (const auto at = url.find('#'); at != std::string::npos) {
+        fragment = encode_url(std::string_view(url).substr(at));
+        url.erase(at);
+    }
+    auto got = co_await shared(http, std::move(url), raw);
+    if (got) {
+        got->url += fragment;
+        got->final_url += got->final_url.contains('#') ? "" : fragment;
+    }
+    co_return got;
+}
+
+asio::awaitable<std::expected<Fetched, std::string>>
+FetchState::shared(Http& http, std::string url, bool raw) {
     const auto key = (raw ? "raw " : "") + url; // the two may differ: a page and its Markdown
     std::shared_ptr<Flight> flight;
     for (;;) {
@@ -1024,7 +1027,7 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
             if (const auto loc = resp->header("location"); !loc.empty()) {
                 next = loc;
             }
-        } else if (!refreshed && resp->status < 300 &&
+        } else if (!raw && !refreshed && resp->status < 300 &&
                    looks_html(lower(resp->header("content-type")), resp->body)) {
             if (auto target = meta_refresh(resp->body)) {
                 refreshed = true;
@@ -1041,7 +1044,7 @@ FetchState::fetch(Http& http, std::string url, bool raw) {
             co_return std::unexpected(std::format(
                 "more than {} redirects (last: {})", limits_.max_redirects, out.final_url));
         }
-        auto resolved = resolve_url(out.final_url, encode_url(*next));
+        auto resolved = resolve_url(out.final_url, *next);
         if (!resolved) {
             co_return std::unexpected(
                 std::format("bad redirect target \"{}\" from {}", *next, out.final_url));

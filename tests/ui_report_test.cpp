@@ -6,13 +6,12 @@
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
+using V = std::vector<std::string>;
 
 TEST_CASE("ui report: empty sections are left out", "[ui]") {
     Report r;
     r.elapsed = 3min;
-    const auto lines = render_report(r, 80, Style{});
-    REQUIRE(lines.size() == 1);
-    CHECK(lines[0] == "done · 3m · 0 tok");
+    CHECK(render_report(r, 80, Style{}) == V{"done · 3m · 0 tok"});
 }
 
 TEST_CASE("ui report: the done report", "[ui]") {
@@ -23,36 +22,79 @@ TEST_CASE("ui report: the done report", "[ui]") {
     r.cost.usd = 6.10;
     r.decided = {"Page style?: match the docs (default)"};
     r.changed = {"src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)"};
-    r.verified = {"cmake --build build && ctest (green)", "lol -p smoke (exit 0)"};
+    r.verified = {"cmake --build build && ctest", "lol -p smoke"};
     r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "merged"}};
     r.deferred = {"Windows console colors: no Windows CI runner yet"};
     std::string out = test::joined(render_report(r, 100, Style{}));
-    out += test::joined(render_report(r, 50, Style{.color = true}));
+    out += test::joined(render_report(r, 45, Style{.color = true}));
     r.outcome = "stopped: Esc";
     r.cost = Cost{};
-    r.prs = {{.number = 12, .state = "open"}};
-    out += test::joined(render_report(r, 100, Style{}));
+    r.failed = {"make lint (exit 2)"};
+    r.prs = {{.number = 12, .state = "open", .url = "https://github.com/acme/shop/pull/12"}};
+    out += test::joined(render_report(r, 100, Style{.color = true}));
     test::check_golden("report", out);
 }
 
-TEST_CASE("ui report: the plan cuts nothing: what was dropped and what is open", "[ui]") {
+TEST_CASE("ui report: a narrow head keeps what a reader wants first", "[ui]") {
+    Report r;
+    r.elapsed = 41min;
+    r.tokens = 1'200'000;
+    r.tokens_subs = 860'000;
+    r.cost.usd = 6.10;
+    r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "open"}};
+    CHECK(report_head(r, 45, Style{}) == "done · 1 PR merged · 1 open · 41m · $6.10 · …");
+    CHECK(render_report(r, 45, Style{}).back() == report_head(r, 45, Style{}));
+}
+
+TEST_CASE("ui report: a PR that waits for a person says where it is", "[ui]") {
+    Report r;
+    r.prs = {{.number = 12, .state = "merged", .url = "https://github.com/acme/shop/pull/12"},
+             {.number = 13, .state = "open", .url = "https://github.com/acme/shop/pull/13"},
+             {.number = 7, .state = "merged", .repo = "acme/docs"}};
+    CHECK(render_report(r, 100, Style{}).front() ==
+          "PRs       #12 merged · #13 open https://github.com/acme/shop/pull/13 · "
+          "acme/docs#7 merged");
+    CHECK(render_report(r, 60, Style{}) ==
+          V{"PRs       #12 merged",
+            "          #13 open",
+            "            https://github.com/acme/shop/pull/13", // whole: a terminal links it
+            "          acme/docs#7 merged",
+            "done · 2 PRs merged · 1 open · 0s · 0 tok"});
+    r.prs.resize(1); // the only one says so too
+    CHECK(render_report(r, 100, Style{}).front() ==
+          "PRs       #12 merged https://github.com/acme/shop/pull/12");
+}
+
+TEST_CASE("ui report: items that do not fit one row have one each", "[ui]") {
     Report r;
     r.elapsed = 3min;
     r.plan = {"4 of 6 done",
               "✗ export as CSV: the API has it",
               "✗ a legend: no reason given",
               "○ as PDF"};
-    const auto lines = render_report(r, 120, Style{});
-    REQUIRE(lines.size() == 2);
-    CHECK(lines[1] == "plan      4 of 6 done · ✗ export as CSV: the API has it · ✗ a legend: no "
-                      "reason given · ○ as PDF");
+    CHECK(render_report(r, 120, Style{}).front() ==
+          "plan      4 of 6 done · ✗ export as CSV: the API has it · ✗ a legend: no reason given · "
+          "○ as PDF");
+    CHECK(render_report(r, 80, Style{}) == V{"plan      4 of 6 done",
+                                             "          ✗ export as CSV: the API has it",
+                                             "          ✗ a legend: no reason given",
+                                             "          ○ as PDF",
+                                             "done · 3m · 0 tok"});
+    CHECK(render_report(r, 30, Style{}) == V{"plan",
+                                             "  4 of 6 done",
+                                             "  ✗ export as CSV: the API",
+                                             "    has it",
+                                             "  ✗ a legend: no reason given",
+                                             "  ○ as PDF",
+                                             "done · 3m · 0 tok"});
 }
 
 TEST_CASE("ui report: what nobody kept of the run has a row of its own", "[ui]") {
     Report r;
     r.deferred = {"the docs"};
     r.unknown = {"what it changed under an older lol", "what it cost before"};
-    const auto lines = render_report(r, 100, Style{});
-    REQUIRE(lines.size() == 3);
-    CHECK(lines[2] == "unknown   what it changed under an older lol · what it cost before");
+    CHECK(render_report(r, 100, Style{}) ==
+          V{"unknown   what it changed under an older lol · what it cost before",
+            "deferred  the docs",
+            "done · 0s · 0 tok"});
 }

@@ -288,8 +288,10 @@ std::string CompactPolicy::str() const {
     return "auto";
 }
 
-std::optional<std::int64_t>
-compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output) {
+std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
+                                              std::int64_t window,
+                                              std::int64_t max_output,
+                                              std::int64_t dear_from) {
     switch (policy.mode) {
     case CompactPolicy::Mode::off:
         return std::nullopt;
@@ -298,11 +300,11 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
     case CompactPolicy::Mode::automatic:
         break;
     }
-    if (window > kBigWindow) {
-        return static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio);
-    }
     // Only when full: the next request plus its output plus a 5 % margin would not fit.
-    return window - max_output - window * 5 / 100;
+    const auto full = window > kBigWindow
+                          ? static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio)
+                          : window - max_output - window * 5 / 100;
+    return dear_from > 0 ? std::min(full, dear_from * (100 - kBeforeDearPercent) / 100) : full;
 }
 
 bool has_reading(const provider::Messages& history) {
@@ -459,11 +461,11 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
         for (std::size_t p = 0; p < parts.size(); ++p) {
             if (const auto* c = std::get_if<provider::ToolCall>(&parts[p])) {
                 const bool read = same_word(c->name, "read");
-                if (!read && !same_word(c->name, "edit") && !same_word(c->name, "write")) {
-                    continue;
-                }
-                auto path = path_of(*c);
+                auto path = read || same_word(c->name, "edit") || same_word(c->name, "write")
+                                ? path_of(*c)
+                                : std::string{};
                 if (path.empty()) {
+                    calls.erase(c->id); // its result is not an earlier read's of the same id
                     continue;
                 }
                 Call call{read ? Kind::read : Kind::change,
@@ -736,7 +738,8 @@ Compactor::summarise(provider::Messages& history,
                      const provider::Request& like,
                      const Pins& pins,
                      std::int64_t keep,
-                     OnSwitch on_switch) {
+                     OnSwitch on_switch,
+                     provider::Messages as_sent) {
     const auto tail = verbatim_tail_start(history, keep);
     // The summary request: the history (the cached prefix), then the compact prompt last. Past the
     // compact model's input, one request per part that fits, then one that merges their summaries.
@@ -808,12 +811,15 @@ Compactor::summarise(provider::Messages& history,
         bytes_to_tokens(part_header(kMost, kMost).size() + 2 +
                         (part_prompt(kMost, kMost).size() - prompt_.size()) + 2) +
         8; // the joins, and the per-message rounding of the header
-    auto parts = room > 0 && bytes_tokens(history) > room
+    const bool cached =
+        !as_sent.empty() && req.model == like.model && (room == 0 || bytes_tokens(as_sent) <= room);
+    auto parts = !cached && room > 0 && bytes_tokens(history) > room
                      ? split_parts(history, std::max<std::int64_t>(room - part_extra, 1))
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        summary = co_await ask(request(history, prompt_), models, on_switch);
+        summary = co_await ask(
+            request(cached ? std::move(as_sent) : history, prompt_), models, on_switch);
     } else {
         std::string merged;
         for (std::size_t i = 0; i < parts.size(); ++i) {

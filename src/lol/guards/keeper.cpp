@@ -39,9 +39,10 @@ class Keeper {
 public:
     Keeper(const Where& where, const UserWork& work) : where_(where), work_(work) {}
 
-    [[nodiscard]] std::optional<Redirect>
-    check(std::string_view command, const std::filesystem::path& cwd, int depth) {
-        const auto parsed = parse_commands(command);
+    [[nodiscard]] std::optional<Redirect> check(std::string_view command,
+                                                const Parsed& parsed,
+                                                const std::filesystem::path& cwd,
+                                                int depth) {
         const auto outer = std::exchange(variables_, variables_of(parsed));
         auto refused = check_all(command, parsed, cwd, depth);
         variables_ = outer;
@@ -65,7 +66,7 @@ private:
                 stayed.clear();
             }
             const auto& line = parsed.commands[at];
-            const auto i = program_at(line);
+            const auto i = command_index(line);
             if (i >= line.size()) {
                 continue;
             }
@@ -79,11 +80,15 @@ private:
                 continue;
             }
             const Words args(w.begin() + 1, w.end());
+            const auto line_in_it = depth < 3 ? inner_line(parsed, at, i) : std::string();
+            const auto inner = parse_commands(line_in_it);
             for (const auto& dir : dirs) {
                 // The shell remembers the links it came through, the kernel does not.
                 dir_ = std::filesystem::weakly_canonical(dir, ignored_);
-                if (auto refused = nested(name, args, depth)) {
-                    return refused;
+                if (const auto here = dir_; !inner.commands.empty()) {
+                    if (auto refused = check(line_in_it, inner, here, depth + 1)) {
+                        return refused;
+                    }
                 }
                 // `rm $(…)`: the words come from another command.
                 const bool spliced =
@@ -253,83 +258,6 @@ private:
             g->dir = work_.root;
         }
         return g;
-    }
-
-    // Where the program stands: past `if` and `do`, assignments, and `sudo -n`, `timeout 5` or
-    // `nice -n 5` with their options.
-    static std::size_t program_at(std::span<const std::string> w) {
-        struct Wrapper {
-            std::string_view name;
-            std::string_view with_value; // the letters of options with one
-            std::size_t operands = 0;
-        };
-
-        static constexpr std::array<Wrapper, 14> kWrappers{{{"sudo", "ughpCrtTDRU"},
-                                                            {"doas", "uC"},
-                                                            {"env", "uC"},
-                                                            {"nice", "n"},
-                                                            {"ionice", "cnpPu"},
-                                                            {"timeout", "ks", 1},
-                                                            {"stdbuf", "ioe"},
-                                                            {"setsid", ""},
-                                                            {"nohup", ""},
-                                                            {"time", "fo"},
-                                                            {"command", ""},
-                                                            {"builtin", ""},
-                                                            {"exec", "a"},
-                                                            {"busybox", ""}}};
-        static constexpr std::array<std::string_view, 9> kKeywords{
-            "if", "while", "until", "do", "then", "else", "elif", "{", "!"};
-        static constexpr std::array<std::string_view, 6> kLongWithValue{
-            "--signal", "--kill-after", "--user", "--group", "--chdir", "--adjustment"};
-        std::size_t i = 0;
-        while (i < w.size()) {
-            if (is_assignment(w[i]) || std::ranges::contains(kKeywords, w[i])) {
-                ++i;
-                continue;
-            }
-            const auto* const wrapper =
-                std::ranges::find(kWrappers, basename(w[i]), &Wrapper::name);
-            if (wrapper == kWrappers.end()) {
-                break;
-            }
-            for (++i; i < w.size() && w[i].size() > 1 && w[i].starts_with('-');) {
-                const std::string_view a = w[i++];
-                if (a == "--") {
-                    break;
-                }
-                i += (a.size() == 2 && wrapper->with_value.contains(a[1])) ||
-                             std::ranges::contains(kLongWithValue, a)
-                         ? 1U
-                         : 0U;
-            }
-            i += wrapper->operands;
-        }
-        return std::min(i, w.size());
-    }
-
-    // `bash -c '…'`, `bash -lc '…'`, `eval …`.
-    Found nested(std::string_view name, const Words& args, int depth) {
-        if (depth == 3) {
-            return std::nullopt;
-        }
-        const auto dir = dir_;
-        if (name == "eval") {
-            std::string joined;
-            for (const auto& a : args) {
-                joined += a + " ";
-            }
-            return check(joined, dir, depth + 1);
-        }
-        if (name != "bash" && name != "sh" && name != "zsh") {
-            return std::nullopt;
-        }
-        for (std::size_t k = 0; k + 1 < args.size() && args[k].starts_with('-'); ++k) {
-            if (!args[k].starts_with("--") && args[k].ends_with('c')) {
-                return check(args[k + 1], dir, depth + 1);
-            }
-        }
-        return std::nullopt;
     }
 
     Found one(std::string_view command,
@@ -887,8 +815,8 @@ private:
         static constexpr std::array<std::string_view, 4> kTakes{
             "checkout", "restore", "clean", "rm"};
         const Words all(args.begin(), args.end());
-        Runs out{.words =
-                     Words(all.begin() + static_cast<std::ptrdiff_t>(program_at(all)), all.end())};
+        Runs out{.words = Words(all.begin() + static_cast<std::ptrdiff_t>(command_index(all)),
+                                all.end())};
         if (out.words.empty()) {
             return out;
         }
@@ -1112,9 +1040,12 @@ private:
 
 } // namespace
 
-Verdict keeps_user_work(std::string_view command, const Where& where, const UserWork& work) {
+Verdict keeps_user_work(std::string_view command,
+                        const Parsed& parsed,
+                        const Where& where,
+                        const UserWork& work) {
     Keeper keeper(where, work);
-    if (auto refused = keeper.check(command, where.cwd, 0)) {
+    if (auto refused = keeper.check(command, parsed, where.cwd, 0)) {
         return *refused;
     }
     return Allow{.keep = std::move(keeper).kept()};

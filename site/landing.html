@@ -1,6 +1,6 @@
 <section class="hero">
 <h1>One line in. Merged pull requests out.</h1>
-<p class="lead">lol is a coding agent for the terminal that works without you. It plans, builds, tests, opens the pull requests, fixes what CI and reviewers find, merges, and tells you what it did. It never asks for permission. If only you can decide something, it asks before its first change, then never again.</p>
+<p class="lead">A coding agent for your terminal that finishes without you: it plans, writes, tests, opens the pull request, fixes what CI and reviewers find, and merges. No permission prompts.</p>
 <div class="install"><code id="cmd">curl -fsSL {{site}}install.sh | sh</code><button type="button" hidden onclick="navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(()=>{this.textContent='Copied'},()=>{getSelection().selectAllChildren(document.getElementById('cmd'))})">Copy</button></div>
 <script>if(navigator.clipboard)document.currentScript.previousElementSibling.lastChild.hidden=false</script>
 <p class="muted">Linux, x86_64 and aarch64. One signed file, MIT. You bring the model: a key for Anthropic, OpenAI, OpenRouter or z.ai, or <a href="guide/providers.html">any URL that speaks their API</a>. Next: <a href="guide/start.html">your first task</a>.</p>
@@ -11,7 +11,7 @@
 <div>
 <h2 id="run">Marked: all you type, and all you have to read</h2>
 <p>A strong model plans and decides, a cheaper one writes the code in two workers. Each writes its failing test first. Then a separate check, the judge, compares the result with the task.</p>
-<p>The lines from <code>done</code> on are measured by lol, not written by a model.</p>
+<p>The lines below <code>judge: met</code> are measured by lol, not written by a model.</p>
 <button type="button" class="play" hidden>Play the run</button>
 <p class="muted">Recorded from {{recorded}}, in a real terminal, with a script standing in for the models and for GitHub. It plays faster than it ran: the clock is the run's own.</p>
 </div>
@@ -21,24 +21,28 @@
 <h2 id="away">Life's too short to guide AIs</h2>
 <dl class="points">
 <div><dt>It ends when the work is done</dt><dd>Not when the model stops talking. The judge wants proof for every item: a command that ran and how it ended. Something is missing, the run goes on.</dd></div>
-<div><dt>It gets through the night</dt><dd>A provider that is down, a reply cut off, a usage limit: it waits and goes on by itself. After a reboot, <code>lol -c</code> goes on from the last finished step. <a href="guide/long-runs.html">Long runs</a></dd></div>
+<div><dt>It doesn't need you there</dt><dd>If only you can decide something, it asks before its first change, never after. Through an outage or a usage limit it waits and goes on. After a reboot, <code>lol -c</code> does. <a href="guide/long-runs.html">Long runs</a></dd></div>
 <div><dt>It takes big asks</dt><dd>A small fix gets no ceremony. A big goal gets a plan in your repo, then workers side by side, each on its own files. <a href="guide/big-tasks.html">Big tasks</a></dd></div>
 <div><dt>You can still steer</dt><dd>Type a line while it works and it counts as part of the task. Esc pauses, your next line goes on.</dd></div>
 <div><dt>You see the bill</dt><dd>Tokens and cost are always on screen, and <code>--max-cost 5</code> stops a run at about 5 USD. A strong model plans, a cheaper one builds, if you have both. <a href="guide/models-and-cost.html">Models and cost</a></dd></div>
 <div><dt>It takes your repo as it is</dt><dd>It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, Cursor, Gemini and others. <a href="guide/project-setup.html">Project setup</a></dd></div>
 </dl>
 </section>
+<section class="plans" aria-labelledby="plans">
+<h2 id="plans">Several plans, one address</h2>
+<p>Two Claude plans, a ChatGPT plan and an API key can work as one provider: <a href="https://github.com/developerz-ai/multi-ai-router">multi-ai-router</a>, our open-source server that you host, puts them behind one URL and one key. When an account hits its limit the next one takes over, and lol's status line shows what is left: <code>pool 4/5 ready</code>. <a href="guide/providers.html#pool-your-subscriptions-and-keys">Set it up</a></p>
+</section>
 <div class="pair">
 <section aria-labelledby="measured">
 <h2 id="measured">Measured</h2>
-<p><strong>5 of 5 tasks done, nobody helped, $2.34 in all.</strong> Small tasks on real Python projects, graded by hidden tests, one run each on GLM 5.1. <a href="https://github.com/developerz-ai/lol/blob/main/evals/results/2026-12-16-lol-live-glm-5.1.md">The record, 2026-12-16</a></p>
+<p><strong>5 of 5 tasks done, nobody helped, $2.34 in all.</strong> Small tasks on real Python projects, graded by hidden tests, one run each on GLM 5.1, with an early lol. <a href="https://github.com/developerz-ai/lol/blob/main/evals/results/2026-12-16-lol-live-glm-5.1.md">The record, 2026-12-16</a></p>
 <table>
 <thead><tr><th scope="col">{{version}}, {{date}}</th><th scope="col">measured</th><th scope="col">budget</th></tr></thead>
 <tbody>
 {{measured}}
 </tbody>
 </table>
-<p class="muted">The static binary on one developer machine. <a href="https://github.com/developerz-ai/lol/tree/main/bench">How it is measured</a></p>
+<p class="muted">The released binary on a GitHub runner, in <a href="{{source}}">this run</a>. <a href="measured.html">Every release</a></p>
 </section>
 <section aria-labelledby="before">
 <h2 id="before">Before you install</h2>

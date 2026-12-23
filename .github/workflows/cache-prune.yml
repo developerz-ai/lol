@@ -12,7 +12,7 @@ name: cache-prune
 # runs with the cache-write token. It never checks out or runs any code. Not on pull_request_target
 # (closed): GitHub blocks that event on public repositories, and a run can save after the close.
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] no code of the run it follows is fetched or run
     workflows: [ci, warm]
     types: [completed]
 

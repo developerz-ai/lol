@@ -1,13 +1,30 @@
-# Dependency updates. C++ deps are pinned by vcpkg.json's builtin-baseline and bumped by hand
-# (one baseline move, one PR, bin/check green); Dependabot has no vcpkg ecosystem.
+# Dependency updates: the workflows' actions and the Bun packages of scripts/ (bun.lock), each as one
+# pull request a month. The cooldown: a release is taken once it is 14 days old, so one that was
+# hijacked or is broken is found by others first; a security update does not wait.
+# The C++ libraries move by hand (vcpkg.json's builtin-baseline: one move, one PR, bin/check and the
+# size budget green): one step there changes and rebuilds all of them. So do the linters by checksum
+# (scripts/lib/pinned-tools.ts).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 14
     groups:
       github-actions:
         patterns: ["*"]
     commit-message:
       prefix: ci
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      bun:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore(deps)

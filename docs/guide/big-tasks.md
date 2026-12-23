@@ -73,7 +73,7 @@ Start with three lines:
 
 1. **`Assumed:`** is where lol guessed. A wrong guess costs you one line: "percent is a fraction, not 0 to 100".
 2. **`Deferred:`** is what it did not do, and why.
-3. **`verified`**, at the very end, lists the tests and builds that ran, with their exit codes. If it is missing, lol saw nothing of that kind run, whatever the text above says; `before the last change` names the files that changed since, whoever changed them: an edit, a script, a formatter, you. `not known whether it still holds` says why lol cannot tell (no git, files that changed while it ran).
+3. **`failed`, `verified` and `unknown`**, at the very end, are the tests and builds lol saw run. `verified` were green, on the files as they are now; `failed` were red. If neither is there, lol saw nothing of that kind end, whatever the text above says. `unknown` is what needs your second look: a test whose result its own command line threw away (`make test || true`), a check that is older than the last change, with the files that changed since, or a pull request that lol could not follow.
 
 Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line.
 

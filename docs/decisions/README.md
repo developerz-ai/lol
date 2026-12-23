@@ -25,3 +25,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [019](019-until-on-bash.md) | `until` on `bash`: a command that says it is ready wakes the agent |
 | [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |
 | [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |
+| [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |

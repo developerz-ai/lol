@@ -17,4 +17,7 @@ namespace lol::provider {
 [[nodiscard]] std::string
 session_key(std::string_view secret, std::string_view host, std::string_view agent);
 
+// Its `<id>` alone: the session at this host, whichever agent asks.
+[[nodiscard]] std::string session_group(std::string_view secret, std::string_view host);
+
 } // namespace lol::provider

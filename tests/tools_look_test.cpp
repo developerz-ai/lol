@@ -14,11 +14,13 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -182,6 +184,36 @@ TEST_CASE("look: a page that never loads stops at the limit and kills the browse
     check_nothing_left(traces, profile);
 }
 
+TEST_CASE("look: a page that stands still in an alert() is let go on", "[tools][web][look]") {
+    lol::test::TempDir dir;
+    const auto asked = dir.path() / "navigated";
+    FakeDevTools devtools(
+        {.answer_navigate = false, .on_navigate = [&asked] { std::ofstream(asked) << "yes"; }});
+    // Once the page is asked for, the browser says that it opened a dialog.
+    const auto exe = browser_script(
+        dir.path(),
+        devtools,
+        std::format(
+            R"((while [ ! -e '{}' ]; do sleep 0.02; done; printf '%s\0' )"
+            R"('{{"method":"Page.javascriptDialogOpening","params":{{}},"sessionId":"S1"}}' >&4) &)",
+            asked.string()));
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    (void)lol::test::net::run(
+        ioc,
+        look_once({.exe = exe, .profile_dir = profile, .hooks = traces.hooks(), .page_limit = 2s},
+                  "http://127.0.0.1:1/",
+                  tools::web::kDesktop));
+    const auto calls = devtools.calls();
+    const auto answer = std::ranges::find_if(
+        calls, [](const auto& c) { return c.at("method") == "Page.handleJavaScriptDialog"; });
+    REQUIRE(answer != calls.end());
+    CHECK(answer->at("sessionId") == "S1");
+    CHECK(answer->at("params").at("accept") == true);
+    check_nothing_left(traces, profile);
+}
+
 TEST_CASE("look: a cancelled look kills the browser and removes its profile",
           "[tools][web][look]") {
     lol::test::TempDir dir;
@@ -264,9 +296,9 @@ TEST_CASE("web look: through the tool, the text then the picture", "[tools][web]
     (void)devtools.browser(bin.path(), "chromium");
     const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
     test::ToolHarness h;
-    const auto r = h.call(
+    const auto r = h.call( // the URL as typed in a browser
         tools::web_tool(),
-        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"phone"})").as_object());
+        boost::json::parse(R"({"urls":["127.0.0.1:1/"],"look":"phone"})").as_object());
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("## http://127.0.0.1:1/cart\ntitle: Shop\nviewport: 390×844 "
                                 "(phone)\n\noutline:\nheading \"Cart\" level=1\n"));

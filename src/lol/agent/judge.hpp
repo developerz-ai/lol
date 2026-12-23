@@ -68,7 +68,8 @@ struct CommandRecord {
     std::string agent;
     std::string command;     // of bash; of any other tool its arguments. CommandLog cuts a long one
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
-    std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
+    std::uint64_t epoch = 0; // the change epoch when it started
+    bool of_tree = true;     // it looked at the tree or ran on it: an edit after it → stale
     std::string tool = "bash";
     std::string output{};     // bounded (excerpt())
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not

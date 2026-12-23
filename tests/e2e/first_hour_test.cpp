@@ -1,0 +1,203 @@
+// The first hour of a new user: what goes wrong between the install and the first task, and what
+// lol says about it. Each message names the next command, and the exit codes are 01's.
+#include "support/fake_provider.hpp"
+#include "support/fixture_repo.hpp"
+#include "support/lol.hpp"
+#include "support/repl.hpp"
+#include "support/requests.hpp"
+#include "support/scripted_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <format>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace lol::e2e;
+using namespace std::chrono_literals;
+
+namespace {
+
+ScriptedModel answers() {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{report("ANSWERED")}}});
+    model.judge({ScriptedModel::met()});
+    return model;
+}
+
+// One lol in a repo of its own, against a provider that answers as `respond` says.
+struct FirstHour {
+    std::unique_ptr<FakeProvider> provider;
+    FixtureRepo repo;
+    LolWorld world;
+
+    explicit FirstHour(Responder respond)
+        : provider(FakeProvider::start(std::move(respond)).value())
+        , repo(FixtureRepo::create("calc", {.with_origin = false}).value())
+        , world(provider->base_url()) {}
+
+    Captured run(std::vector<std::string> args) {
+        auto ran = world.run(repo.root(), std::move(args));
+        REQUIRE(ran.has_value());
+        return std::move(*ran);
+    }
+
+    [[nodiscard]] std::size_t model_calls() const {
+        const auto all = provider->requests();
+        return static_cast<std::size_t>(
+            std::ranges::count(all, std::string{"POST"}, &HttpRequest::method));
+    }
+};
+
+Responder refuses(int status, std::string type, std::string message) {
+    return [=](const HttpRequest&) {
+        return HttpResponse{.status = status,
+                            .body = std::format(R"({{"type":"error","error":{{"type":"{}",)"
+                                                R"("message":"{}"}}}})",
+                                                type,
+                                                message)};
+    };
+}
+
+} // namespace
+
+TEST_CASE("e2e: without a key lol names the variables and lol init", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_API_KEY=");
+    const auto ran = first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("lol: no provider configured\nfix: export OPENROUTER_API_KEY="));
+    CHECK(ran.err.contains("or run: lol init"));
+}
+
+TEST_CASE("e2e: lol init without a terminal does not send the user back to lol init", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_API_KEY=");
+    const auto ran = first.run({"init"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 1);
+    CHECK(ran.err.contains("\nlol: init cancelled; nothing saved\n")); // on a line of its own
+    CHECK(ran.err.contains("fix: run it in a terminal; a script needs no init, only a key: export "
+                           "ANTHROPIC_API_KEY="));
+}
+
+TEST_CASE("e2e: a refused key says so once and names its variable", "[e2e]") {
+    FirstHour first{refuses(401, "authentication_error", "invalid x-api-key")};
+    for (const auto& args : {std::vector<std::string>{"-p", "hello"}, {"models"}}) {
+        const auto ran = first.run(args);
+        INFO(show(ran));
+        CHECK(ran.exit.code == (args.front() == "models" ? 1 : 2));
+        CHECK(ran.err.contains("env.anthropic: 401 the key was refused"));
+        CHECK_FALSE(ran.err.contains("env.anthropic: env.anthropic")); // the name was there twice
+        CHECK(ran.err.contains("fix: export ANTHROPIC_API_KEY=… (a key that works), or: lol init"));
+        CHECK_FALSE(ran.err.contains("e2e-not-a-real-key"));
+    }
+}
+
+TEST_CASE("e2e: a web page at the url is not blamed on the key", "[e2e]") {
+    FirstHour first{[](const HttpRequest&) {
+        return HttpResponse{.content_type = "text/html", .body = "<!doctype html><h1>Hi</h1>"};
+    }};
+    const auto ran = first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("fix: its url must be that of an API"));
+    CHECK(ran.err.contains("ANTHROPIC_BASE_URL"));
+}
+
+TEST_CASE("e2e: a server that is not running is named, not the key", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_BASE_URL=http://127.0.0.1:9");
+    const auto ran = first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("fix: start the server at http://127.0.0.1:9"));
+}
+
+TEST_CASE("e2e: a mistyped model gets the one that was meant", "[e2e]") {
+    FirstHour first{answers().responder()};
+    const auto ran = first.run({"-m", "cluade", "-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains(
+        "no model matches \"cluade\": did you mean env.anthropic/claude-e2e-1?\nfix: lol models"));
+    CHECK(first.model_calls() == 0);
+}
+
+TEST_CASE("e2e: a key without credit: what to do, and the command goes on with the run", "[e2e]") {
+    auto model = answers();
+    model.also_lists("glm-e2e");
+    FirstHour first{[scripted = model.responder()](const HttpRequest& r) {
+        const bool poor = r.method == "POST" && r.body.contains("\"model\":\"claude-e2e-1\"");
+        return poor ? refuses(402, "billing_error", "Your credit balance is too low")(r)
+                    : scripted(r);
+    }};
+    const auto ran = first.run({"-m", "env.anthropic/claude-e2e-1", "-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("Your credit balance is too low"));
+    CHECK(ran.err.contains("fix: add credit or a working key, or try another model: "
+                           "lol -p --resume=id:1 -m <model> (lol models)\n"));
+
+    const auto again = first.run({"-p", "--resume=id:1", "-m", "glm-e2e"});
+    INFO(show(again));
+    CHECK(again.exit.code == 0);
+    CHECK(again.out.contains("ANSWERED"));
+}
+
+TEST_CASE("e2e: the first start says what to type, later ones do not", "[e2e]") {
+    constexpr std::string_view kWelcome = "/help lists the commands";
+    Repl repl{answers()};
+    repl.start();
+    CHECK(repl.shows(kWelcome));
+    REQUIRE(repl.quit());
+    repl.start();
+    CHECK_FALSE(repl.out().contains(kWelcome));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: in the REPL a refusal is shown whole, with what to do", "[e2e]") {
+    const auto model = answers();
+    Repl repl{Responder{[scripted = model.responder()](const HttpRequest& r) {
+        return r.method == "POST"
+                   ? refuses(
+                         402,
+                         "billing_error",
+                         "Your credit balance is too low to access the Anthropic API. Please go "
+                         "to Plans & Billing to upgrade or purchase credits.")(r)
+                   : scripted(r);
+    }}};
+    repl.start();
+    repl.type("hello");
+    CHECK(repl.shows("purchase credits.")); // the end of it used to be cut off
+    CHECK(repl.shows("fix: add credit"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a mistyped command is never sent to a model", "[e2e]") {
+    FirstHour first{answers().responder()};
+    const auto ran = first.run({"modles"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err == "lol: no command modles: did you mean lol models?\n"
+                     "fix: lol models, or, when it is your prompt: lol -- modles\n");
+    CHECK(first.provider->requests().empty());
+}
+
+TEST_CASE("e2e: without git lol works, and says once what it cannot do", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("PATH=/nonexistent");
+    const auto ran = first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 0);
+    CHECK(ran.out.contains("ANSWERED"));
+    CHECK(ran.err.contains("lol: git is not installed"));
+    CHECK_FALSE(ran.err.contains("maintenance"));
+}

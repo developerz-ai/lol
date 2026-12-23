@@ -977,3 +977,189 @@ TEST_CASE("of many pictures the first URL's is attached, whichever lands first",
     CHECK(test::must(r.image).media_type == "image/gif");
     CHECK(r.content.find("[picture, 16 bytes, image/png] saved: ") != std::string::npos);
 }
+
+TEST_CASE("a URL as typed in a browser is fetched, whatever its query holds",
+          "[tools][web][fetch]") {
+    using tools::web::full_url;
+    CHECK(full_url("docs.example/x?next=https://b.example/") ==
+          "https://docs.example/x?next=https://b.example/");
+    CHECK(full_url(" localhost:3000/a b\n") == "http://localhost:3000/a%20b");
+    CHECK(full_url("[::1]:3000/x") == "http://[::1]:3000/x");
+    CHECK(full_url("http://[::1]:3000/x[1]") == "http://[::1]:3000/x%5B1%5D");
+    CHECK(full_url("file:///etc/hosts") == "file:///etc/hosts"); // refused by name, not changed
+    Fixture f;
+    f.http.on("https://a.example/issues?f%5Bstate%5D=open&done=100%25",
+              test::response(200, "<p>the issues</p>"));
+    const auto r = f.fetch(urls({"https://a.example/issues?f[state]=open&done=100%"}));
+    INFO(r.content);
+    CHECK(r.content.ends_with("the issues"));
+}
+
+TEST_CASE("a redirect to a URL no RFC allows is followed as a browser does",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/1",
+              test::response(302, "", {{"Location", "/my files?f[a]=1&b=50%"}}));
+    f.http.on("https://a.example/my%20files?f%5Ba%5D=1&b=50%25",
+              test::response(302, "", {{"Location", "?page=2"}}));
+    f.http.on("https://a.example/my%20files?page=2", test::response(200, "<p>landed</p>"));
+    const auto r = f.fetch(urls({"https://a.example/1"}));
+    INFO(r.content);
+    CHECK(r.content.ends_with("landed"));
+}
+
+TEST_CASE("a redirect loop that a cookie ends is followed to its end", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/", test::response(302, "", {{"Location", "/set"}}));
+    f.http.on("https://a.example/", test::response(200, "<p>let in</p>"));
+    f.http.on("https://a.example/set",
+              test::response(302, "", {{"Location", "/"}, {"Set-Cookie", "seen=1; Path=/"}}));
+    CHECK(f.fetch(urls({"https://a.example/"})).content.ends_with("let in"));
+    CHECK(f.http.requests.back().headers.back() ==
+          std::pair<std::string, std::string>("Cookie", "seen=1"));
+}
+
+TEST_CASE("two places of one page are one request, and a redirect keeps the place",
+          "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on("https://a.example/doc", test::response(301, "", {{"Location", "/docs/"}}));
+    f.http.on("https://a.example/docs/", test::response(200, "<p>the page</p>"));
+    const auto r = f.fetch(urls({"https://a.example/doc#one", "https://a.example/doc#two"}));
+    INFO(r.content);
+    CHECK(f.http.requests.size() == 2);
+    CHECK(f.http.requests.front().url == "https://a.example/doc");
+    CHECK(r.content.contains("## https://a.example/docs/#one\n"));
+    CHECK(r.content.contains("## https://a.example/docs/#two\n"));
+}
+
+TEST_CASE("raw shows the page itself, not where its meta refresh leads", "[tools][web][fetch]") {
+    Fixture f;
+    const std::string page = "<meta http-equiv=refresh content=\"0;url=/b\"><p>moved</p>";
+    f.http.on("https://a.example/", test::response(200, page));
+    f.http.on("https://a.example/b", test::response(200, "<p>b</p>"));
+    auto args = urls({"https://a.example/"});
+    args["raw"] = true;
+    CHECK(f.fetch(args).content.ends_with(page));
+}
+
+TEST_CASE("a page in any charset reads as UTF-8", "[tools][web][fetch]") {
+    struct Page {
+        std::string type;
+        std::string body;
+        std::string_view text;
+    };
+
+    const auto html = [](std::string_view charset, std::string_view text) {
+        return std::format(
+            "<html><head><meta charset=\"{}\"></head><body><p>{}</p></body></html>", charset, text);
+    };
+    const std::string wide_le("\xFF\xFE<\0p\0>\0\xE9\0t\0\xE9\0", 14);
+    const std::string wide_be("\0<\0p\0>\x04\x34\x04\x30", 10);
+    const std::vector<Page> pages{
+        {"text/html; charset=windows-1251", "<p>\xCF\xF0\xE8\xE2\xE5\xF2</p>", "Привет"},
+        {"text/html; charset=\"KOI8-R\"", "<p>\xF0\xD2\xC9\xD7\xC5\xD4</p>", "Привет"},
+        {"text/html", html("iso-8859-2", "\xB3\xF3\x64\xBC"), "łódź"},
+        {"text/html", html("Shift_JIS", "\x93\xFA\x96{\x8C\xEA\x87@"), "日本語①"},
+        {"text/html", html("euc-jp", "\xC6\xFC\xCB\xDC\xB8\xEC"), "日本語"},
+        {"text/html", html("gb2312", "\xC4\xE3\xBA\xC3\xE9\x46"), "你好镕"},
+        {"text/html", html("big5", "\xA7\x41\xA6\x6E"), "你好"},
+        {"text/html", html("euc-kr", "\xBE\xC8\xB3\xE7"), "안녕"},
+        {"text/html", wide_le, "été"},
+        {"text/html; charset=utf-16be", wide_be, "да"},
+        // The header names it, the page itself is wrong about it; a byte order mark beats both.
+        {"text/html; charset=windows-1251", html("utf-8", "\xE4\xE0"), "да"},
+        {"text/html; charset=windows-1251", "\xEF\xBB\xBF<p>да</p>", "да"},
+        // Mislabelled, UTF-8 in truth, also when it was cut inside its last character.
+        {"text/html; charset=iso-8859-1", "<p>déjà vu, été", "déjà vu, été"},
+        {"text/html; charset=iso-8859-1", "<p>déjà vu, été, na\xC3", "déjà vu, été, na\uFFFD"},
+        {"text/html; charset=utf-8", "<p>one \xFF byte</p>", "one \uFFFD byte"},
+        {"text/xml",
+         "<?xml version=\"1.0\" encoding='windows-1251'?><t>\xE4\xE0</t>",
+         "<?xml version=\"1.0\" encoding='windows-1251'?><t>да</t>"},
+        // No charset at all, and no UTF-8.
+        {"text/html", "<p>caf\xE9</p>", "café"},
+        {"text/plain", "caf\xE9", "café"},
+        {"text/plain; charset=utf-16le", std::string("o\0k\0\xE9\0", 6), "oké"},
+    };
+    for (const auto& p : pages) {
+        Fixture f;
+        f.http.on("https://a.example/", test::response(200, p.body, {{"Content-Type", p.type}}));
+        const auto r = f.fetch(urls({"https://a.example/"}));
+        INFO(p.type << "\n" << r.content);
+        CHECK(r.content.ends_with(std::format("\n\n{}", p.text)));
+    }
+}
+
+TEST_CASE("a page in a charset lol cannot read says so", "[tools][web][fetch]") {
+    Fixture f;
+    f.http.on(
+        "https://a.example/",
+        test::response(200, "<p>a \xE9 b</p>", {{"Content-Type", "text/html; charset=x-odd"}}));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    CHECK(r.content.contains("\nnote: its charset, x-odd, is unknown here"));
+    CHECK(r.content.ends_with("a \uFFFD b"));
+}
+
+TEST_CASE("an API's refusal is its answer, not a challenge page", "[tools][web][fetch]") {
+    Fixture f;
+    const std::string why = R"({"message":"Access denied: the token lacks the scope repo"})";
+    f.http.on("https://api.example/x",
+              test::response(403, why, {{"Content-Type", "application/json"}}));
+    const auto r = f.fetch(urls({"https://api.example/x"}));
+    CHECK(r.is_error);
+    CHECK(r.content.contains("the token lacks the scope repo"));
+    CHECK_FALSE(r.content.contains("blocked"));
+}
+
+TEST_CASE("JSON is laid out without changing a value", "[tools][web][fetch]") {
+    const auto shown = [](const std::string& body) {
+        Fixture f;
+        f.http.on("https://api.example/",
+                  test::response(200, body, {{"Content-Type", "application/json"}}));
+        const auto r = f.fetch(urls({"https://api.example/"}));
+        return r.content.substr(std::min(r.content.find("\n\n") + 2, r.content.size()));
+    };
+    CHECK(
+        shown(R"({"price":1.10,"id":18446744073709551617,"e":-0,"x":1E400})") ==
+        "{\n  \"price\": 1.10,\n  \"id\": 18446744073709551617,\n  \"e\": -0,\n  \"x\": 1E400\n}");
+    CHECK(shown(R"( {"k" : 1, "k":2, "s": "a,{\"\\", "u":"\u00e9", "o":{ }, "a":[ ] } )") ==
+          "{\n  \"k\": 1,\n  \"k\": 2,\n  \"s\": \"a,{\\\"\\\\\",\n  \"u\": \"é\",\n  \"o\": {},\n"
+          "  \"a\": []\n}");
+    CHECK(shown("\xEF\xBB\xBF[1]") == "[\n  1\n]"); // with a byte order mark
+    // A syntax tree nests deeper than a parser's default 32.
+    const auto nested = [](std::size_t depth) {
+        return std::string(depth, '[') + "7" + std::string(depth, ']');
+    };
+    CHECK(shown(nested(40)).contains("\n" + std::string(80, ' ') + "7\n"));
+    for (const auto& as_sent :
+         {nested(100'000), std::string("{\"a\":1}\n{\"a\":2}"), std::string("[1,")}) {
+        CHECK(as_sent.starts_with(shown(as_sent).substr(0, 1000)));
+    }
+}
+
+TEST_CASE("a page cut inside a code block closes it", "[tools][web][fetch]") {
+    Fixture f;
+    std::string html = "<main><h1>Top</h1><ul><li>x<pre>in a list</pre></li></ul><pre>";
+    for (int i = 0; i < 4000; ++i) {
+        html += std::format("line {} of ``` the code\n# a comment\n", i);
+    }
+    f.http.on("https://a.example/", test::response(200, html + "</pre><h2>After it</h2></main>"));
+    const auto r = f.fetch(urls({"https://a.example/"}));
+    const auto left = r.content.find("\n````\n\n[left out: ");
+    REQUIRE(left != std::string::npos);
+    const auto note = r.content.substr(left);
+    CHECK(note.contains(": ## After it"));
+    CHECK_FALSE(note.contains("a comment"));
+}
+
+TEST_CASE("a PDF without text says so and where it is", "[tools][web][fetch]") {
+    Fixture f;
+    const auto tool = test::put(f.h.dir, "bin/pdftotext", "#!/bin/sh\nprintf '\\f\\n\\f'\n");
+    std::filesystem::permissions(tool, std::filesystem::perms::owner_all);
+    const test::ScopedEnv path({{"PATH", tool.parent_path().c_str()}});
+    f.http.on("https://a.example/scan.pdf",
+              test::response(200, "%PDF-1.7 body", {{"Content-Type", "application/pdf"}}));
+    const auto r = f.fetch(urls({"https://a.example/scan.pdf"}));
+    CHECK(r.content.contains("PDF saved: "));
+    CHECK(r.content.ends_with(".pdf (it holds no text: scanned pages)"));
+}

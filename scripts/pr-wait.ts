@@ -3,7 +3,7 @@
 // pr_status / pr_wait tools (docs/idea/15-contracts.md § 3b) replace it, verdicts included.
 //
 // It sleeps on GitHub's event stream (`gh event listen`: check suites, reviews, pushes, state)
-// and re-reads the PR after each event, so many waiting agents cost nothing between events.
+// and reads the PR once per event, so many waiting agents cost nothing between events.
 
 import { join } from 'node:path';
 import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
@@ -12,6 +12,7 @@ import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh, needGh, withRepo } from './lib/gh';
 import { exitFor, type PrFacts, prStatus, type Status } from './lib/pr-status';
+import { patient } from './lib/quota';
 
 export const HELP = `Usage: bin/pr-wait <pr> [--timeout <dur>] [--repo <owner/name>]
   dur: 90s, 30m, 1h or seconds (default 30m) · --repo: the PR's repo (default: lol's own; the
@@ -30,10 +31,12 @@ Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
   stalled      no check registered for 15 minutes, or pending for 2 hours (a push restarts both)
 A failed check ends the wait at once: the fix is a push. That includes revert-guard (bin/revert-guard):
 the PR, merged, deletes lines main added since the branch forked; each file:line is listed with
-the commit that added it. Rebase and keep them, or add "revert-ok: <reason>" to the PR body.
+the commit that added it. Rebase and keep them, or push a commit with "revert-ok: <reason>" in its
+message.
 
 Exit codes: 0 green (it prints the bin/pr-merge line that lands it) · 1 any other
-verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`;
+verdict · 2 timed out while pending, or GitHub's hourly quota is used up and refills after the
+timeout (before it, the wait goes on) · 64 bad usage · 75 gh or bun is missing`;
 
 /** The developerz.ai reviewer's GitHub App account, exactly. */
 const DZ_LOGIN = 'developerz-ai[bot]';
@@ -71,25 +74,17 @@ export function requiredChecks(yaml: string): string[] {
  * never "no policy".
  */
 export async function basePolicy(
-  runner: Runner,
   root: string,
+  left: () => number,
   repo?: string,
+  runner: Runner = run,
 ): Promise<string | undefined> {
-  const r = await runner(
-    [
-      'gh',
-      ...withRepo(
-        [
-          'api',
-          '-H',
-          'Accept: application/vnd.github.raw',
-          'repos/{owner}/{repo}/contents/.dz/maintainer/maintainer.yml',
-        ],
-        repo,
-      ),
-    ],
-    { cwd: root },
-  );
+  const path = 'repos/{owner}/{repo}/contents/.dz/maintainer/maintainer.yml';
+  const args = withRepo(['api', '-H', 'Accept: application/vnd.github.raw', path], repo);
+  const r = await patient(runner, { left })(['gh', ...args], {
+    cwd: root,
+    timeoutMs: Math.max(1, left()),
+  });
   if (r.code === 0) return r.stdout;
   if (r.timedOut)
     throw new ScriptExit(EXIT.timeout, 'bin/pr-wait: timed out reading the review policy');
@@ -257,47 +252,46 @@ export async function waitPr(
     if (head !== current.head) current = { head, since: current.head === '' ? start : deps.now() };
     return deps.now() - current.since;
   };
-  for (;;) {
-    const waited = deps.now() - start;
-    let f = await facts(deps, pr, watched);
-    let status = prStatus(f);
-    if (status.verdict !== 'pending') {
-      summary(deps, f, status);
-      verdict.head = f.pr.head;
-      return exitFor(status.verdict);
+  // Attached before each read but the first: an event between a read and the attach is not
+  // replayed, so the read after it is the one to trust, and one read an event is enough.
+  let listening: Listening | undefined;
+  try {
+    for (;;) {
+      const waited = deps.now() - start;
+      const f = await facts(deps, pr, watched);
+      const status = prStatus(f);
+      if (status.verdict !== 'pending') {
+        summary(deps, f, status);
+        verdict.head = f.pr.head;
+        return exitFor(status.verdict);
+      }
+      if (waited >= budgetMs) {
+        summary(deps, f, status, 'timed out, still pending');
+        return EXIT.timeout;
+      }
+      const code = await listening?.done;
+      listening = undefined;
+      if (code !== undefined && code !== 0 && code !== 8) {
+        eventsWork = false;
+        deps.write('bin/pr-wait: gh event listen is unavailable here; reading every 30-45 s\n');
+      }
+      const left = budgetMs - (deps.now() - start);
+      if (left <= 0) continue;
+      if (eventsWork) {
+        listening = deps.listen(
+          f.pr.url,
+          Math.max(1, Math.ceil(Math.min(left, LISTEN_CAP_S * 1000) / 1000)),
+        );
+        await listening.attached;
+      } else {
+        // No event stream: one read per 30-45 s, jittered so many waiters do not move together.
+        await deps.sleep(Math.min(left, 30_000 + Math.floor(Math.random() * 15_000)));
+      }
     }
-    const left = budgetMs - waited;
-    if (left <= 0) {
-      summary(deps, f, status, 'timed out, still pending');
-      return EXIT.timeout;
-    }
-    if (!eventsWork) {
-      // No event stream: one read per 30-45 s, jittered so many waiters do not move together.
-      await deps.sleep(Math.min(left, 30_000 + Math.floor(Math.random() * 15_000)));
-      continue;
-    }
-    const listening = deps.listen(
-      f.pr.url,
-      Math.max(1, Math.ceil(Math.min(left, LISTEN_CAP_S * 1000) / 1000)),
-    );
-    let code: number;
-    try {
-      await listening.attached;
-      // Read again now that the stream is attached: an event between the read and the attach is
-      // not replayed.
-      f = await facts(deps, pr, watched);
-      status = prStatus(f);
-      if (status.verdict !== 'pending') continue;
-      code = await listening.done;
-    } finally {
-      // Leaving the wait any way (a verdict, an error, Ctrl-C) stops and reaps the listener.
-      listening.stop();
-      await listening.done;
-    }
-    if (code !== 0 && code !== 8) {
-      eventsWork = false;
-      deps.write('bin/pr-wait: gh event listen is unavailable here; reading every 30-45 s\n');
-    }
+  } finally {
+    // Leaving the wait any way (a verdict, an error, Ctrl-C) stops and reaps the listener.
+    listening?.stop();
+    await listening?.done;
   }
 }
 
@@ -322,11 +316,7 @@ if (import.meta.main) {
     // The deadline starts now, and the policy read is bounded by it like every verdict read.
     const started = Date.now();
     const left = (): number => remaining(budget, started, Date.now());
-    const policy = await basePolicy(
-      (argv, o = {}) => run(argv, { ...o, timeoutMs: Math.max(1, left()) }),
-      root,
-      repo,
-    );
+    const policy = await basePolicy(root, left, repo);
     const env = process.env['LOL_REQUIRED_CHECKS'];
     const required =
       env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');

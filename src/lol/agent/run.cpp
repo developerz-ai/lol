@@ -126,7 +126,7 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
 // Ends each gap turn. The judge does not always see what the user meant. A whole report again is
 // paid for only when the work changed (Report joins anything else to the one it gave).
 constexpr std::string_view kUserWins =
-    "\n\nA gap that goes against the user's own words is wrong: leave it and say so. ";
+    "\n\nA gap that goes against the user's own words is wrong: leave it. ";
 // For a gap that comes back: some have no way out but the user.
 constexpr std::string_view kCannotBeMet =
     "If it cannot be met at all (two things the user wants rule each other out), show that once "
@@ -138,8 +138,8 @@ constexpr std::string_view kMainWayIn =
     "After the fix, use the main way in again as the user would: a round that breaks it is worse "
     "than the gap. ";
 constexpr std::string_view kReportKept =
-    "Your last report is kept: end with what is new since, in a few lines. If the work changed, "
-    "lol asks for the whole report once, at the end.";
+    "Your last report is kept: end with what is new since for the user, who never saw these gaps, "
+    "in a few lines. If the work changed, lol asks for the whole report once, at the end.";
 constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was missing.";
 
 constexpr std::string_view kOneReport =
@@ -413,19 +413,20 @@ std::optional<std::string> Watchdog::overdue(Sample now) {
     const auto spend = now.spent - open_since_.spent;
     const auto wall_median = median(walls_);
     const auto spend_median = median(spends_);
-    const auto bound = kFactor * scale_;
-    std::string why;
-    if (wall_median > 0 && wall > bound * wall_median) {
-        why = std::format("{:.0f}x the median wall time", wall / wall_median);
-    } else if (spend_median > 0 && spend > bound * spend_median) {
-        why = std::format("{:.0f}x the median spend", spend / spend_median);
-    } else {
+    const auto walls = wall_median > 0 ? wall / wall_median : 0;
+    const auto spends = spend_median > 0 ? spend / spend_median : 0;
+    const bool by_wall = walls > kFactor * scale_;
+    const auto times = by_wall ? walls : spends;
+    if (times <= kFactor * scale_) {
         return std::nullopt;
     }
-    scale_ *= 2;
-    return std::format("Watchdog: the open done-when items have taken {} of the {} items closed so "
-                       "far. Stop and change approach.",
-                       why,
+    while (kFactor * scale_ < times) { // however far it is by now: one rung, till it doubles
+        scale_ *= 2;
+    }
+    return std::format("Watchdog: the open done-when items have taken {:.0f}x the median {} of the "
+                       "{} items closed so far. Stop and change approach.",
+                       times,
+                       by_wall ? "wall time" : "spend",
                        walls_.size());
 }
 
@@ -490,6 +491,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         // What lol had to stop is the ladder's in a judged run; in any other nobody takes over.
         if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
+            if (!strong_try.empty() && end.cause != Failure::Cause::other) {
+                // The one more try did not come about: what was done and tried before it stands.
+                result.status = RunResult::Status::deferred;
+                result.report = reported(
+                    std::format("{}\n- once more on {}: {}", strong_try, agent.model(), end.text));
+                co_return result;
+            }
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
             if (!report.kept()) { // written in this very turn, with more to do after it
@@ -626,16 +634,16 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             // For a while, longer each time it is still at work: a judge that took a server for a
             // suite would wait for ever.
             const auto longest = judging->end_wait * (1 << std::clamp(idle_waits - 1, 0, 3));
-            prompt = co_await agent.news(Agent::Since::session, longest);
+            if (co_await agent.news(Agent::Since::session, longest)) {
+                prompt.clear();
+                continue;
+            }
             if (agent.cancelled()) {
-                agent.keep_unread(std::move(prompt));
                 co_return cancelled();
             }
-            if (prompt.empty() && agent.awaits(Agent::Since::session)) {
+            if (agent.awaits(Agent::Since::session)) {
                 // No reason to change approach, which is what a gap turn would ask for.
                 prompt = kStillAtWork;
-            }
-            if (!prompt.empty()) {
                 continue;
             }
         }
@@ -733,13 +741,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             // The judge did not say that nothing is needed from a command that still runs. Ending
             // would stop it in `lol -p`, so what it brings comes first; for a while, as a server
             // that keeps printing never reports.
-            prompt = co_await agent.news(Agent::Since::run, judging->end_wait);
-            if (agent.cancelled()) {
-                agent.keep_unread(std::move(prompt));
-                co_return cancelled();
-            }
-            if (!prompt.empty()) {
+            if (co_await agent.news(Agent::Since::run, judging->end_wait)) {
+                prompt.clear();
                 continue;
+            }
+            if (agent.cancelled()) {
+                co_return cancelled();
             }
         }
         if (end.stopped && !report.kept() && !changed_something(evidence)) {

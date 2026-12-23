@@ -3,7 +3,8 @@
 // Bounded capture of a child's output (16 § Memory "tool output never fully in RAM"): a head
 // buffer, a tail ring and, from the first overflow on, the whole sanitized stream appended to a log
 // file. Sanitizing happens before any cut: ANSI escapes stripped, `\r` redraws collapsed to their
-// final segment, stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule.
+// final segment, stray control bytes dropped, binary output detected by git's NUL-in-8-KiB rule. A
+// line over 4 KiB is shown as its start and its end.
 
 #include "lol/tools/fs.hpp"
 
@@ -80,9 +81,11 @@ public:
 
 private:
     void sanitize(std::string_view raw);
+    [[nodiscard]] bool in_escape(unsigned char c);
     void end_line();
     void push_line(std::string line, bool to_spill);
     void spill_partial();
+    void keep_partial_end();
     void overflow_to_disk();
     void flush_spill();
     void write_spill(std::string_view text);
@@ -92,9 +95,10 @@ private:
     std::filesystem::path spill_path_;
     Limits limits_;
     std::string line_; // the line being assembled, carried across chunks
-    // A line longer than kMaxPartialLine: its first chunk (kept in RAM, cut like any long line);
+    // A line longer than kMaxPartialLine: its start and its end, kept in RAM like any long line's;
     // the whole line goes to the spill in pieces, with no newline invented between them.
     std::string partial_head_;
+    std::string partial_end_;
     std::string last_line_; // the last completed line (its first kMaxLineInRam bytes)
     std::vector<std::string> head_;
     std::deque<std::string> tail_;
@@ -115,7 +119,7 @@ private:
     std::size_t back_to_ = std::string::npos; // a backspace moved the cursor here; npos: at end
 
     // sanitizer state, carried across chunks
-    enum class Esc : std::uint8_t { none, esc, csi, osc, osc_esc, charset };
+    enum class Esc : std::uint8_t { none, esc, csi, string, string_esc };
     Esc esc_ = Esc::none;
     bool pending_cr_ = false;
     bool head_full_ = false;

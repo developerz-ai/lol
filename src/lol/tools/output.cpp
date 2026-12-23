@@ -21,16 +21,31 @@ namespace {
 
 constexpr std::size_t kSniffBytes = 8UZ * 1024;      // git's buffer_is_binary window
 constexpr std::size_t kMaxLineInRam = 4UZ * 1024;    // longer lines are cut in RAM, whole on disk
+constexpr std::size_t kLineEnd = 1UZ * 1024;         // of which this much is the line's end
 constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
 constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
 constexpr int kMaxLogSuffix = 1000;                  // fresh_log: `<stem>.2.log` … then an error
 
-std::string cut_line(std::string line) {
-    if (line.size() > kMaxLineInRam) {
-        line.resize(simd::utf8_floor(line, kMaxLineInRam)); // never half a character
-        line += " …[line cut]";
+// The last `n` bytes of `line`, from a character's first byte on.
+std::string_view line_end(std::string_view line, std::size_t n) {
+    auto at = line.size() - std::min(n, line.size());
+    while (at < line.size() && (static_cast<unsigned char>(line[at]) & 0xC0U) == 0x80U) {
+        ++at;
     }
-    return line;
+    return line.substr(at);
+}
+
+// A line over kMaxLineInRam as its start and its end: what went wrong is as often in the end (one
+// line of JSON with the error last). `start` and `end` may be the same whole line.
+std::string cut_line(std::string_view start, std::string_view end) {
+    std::string out(start.substr(0, simd::utf8_floor(start, kMaxLineInRam - kLineEnd)));
+    out += " …[line cut]… ";
+    out += line_end(end, kLineEnd);
+    return out;
+}
+
+std::string cut_line(std::string line) {
+    return line.size() > kMaxLineInRam ? cut_line(line, line) : line;
 }
 
 } // namespace
@@ -124,39 +139,8 @@ void OutputCapture::sanitize(std::string_view raw) {
         }
         const char ch = raw[i++];
         const auto c = static_cast<unsigned char>(ch);
-        switch (esc_) {
-        case Esc::esc:
-            // `ESC ( B` and its kin pick a character set: the byte after them is not text
-            if (c == '[') {
-                esc_ = Esc::csi;
-            } else if (c == ']') {
-                esc_ = Esc::osc;
-            } else if (c == '(' || c == ')' || c == '*' || c == '+') {
-                esc_ = Esc::charset;
-            } else {
-                esc_ = Esc::none;
-            }
+        if (esc_ != Esc::none && in_escape(c)) {
             continue;
-        case Esc::charset:
-            esc_ = Esc::none;
-            continue;
-        case Esc::csi:
-            if (c >= 0x40 && c <= 0x7e) {
-                esc_ = Esc::none;
-            }
-            continue;
-        case Esc::osc:
-            if (c == 0x07) {
-                esc_ = Esc::none;
-            } else if (c == 0x1b) {
-                esc_ = Esc::osc_esc;
-            }
-            continue;
-        case Esc::osc_esc:
-            esc_ = c == '\\' ? Esc::none : Esc::osc;
-            continue;
-        case Esc::none:
-            break;
         }
         if (c == 0x1b) {
             esc_ = Esc::esc;
@@ -188,7 +172,7 @@ void OutputCapture::sanitize(std::string_view raw) {
             back_to_ = at;
             continue;
         }
-        if (c < 0x20 && c != '\t') {
+        if ((c < 0x20 && c != '\t') || c == 0x7f) {
             continue;
         }
         if (pending_cr_) {
@@ -205,6 +189,62 @@ void OutputCapture::sanitize(std::string_view raw) {
             spill_partial();
         }
     }
+}
+
+// One byte after an ESC, as a terminal takes it (ECMA-48); false: it is no part of the sequence,
+// which was cut short there. A line break always ends one: a program killed in the middle of a
+// title (`ESC ] 0;…` with no end) must not hide every line that follows.
+bool OutputCapture::in_escape(unsigned char c) {
+    const bool cut_short = c == '\n' || c == '\r' || c == 0x18 || c == 0x1a;
+    switch (esc_) {
+    case Esc::string: // a title, a link, a picture: up to BEL or `ESC \`
+        if (c == 0x07) {
+            esc_ = Esc::none;
+        } else if (c == 0x1b) {
+            esc_ = Esc::string_esc;
+        } else if (cut_short) {
+            esc_ = Esc::none;
+            return false;
+        }
+        return true;
+    case Esc::string_esc:
+        if (c == '\\') {
+            esc_ = Esc::none;
+            return true;
+        }
+        esc_ = Esc::esc; // another sequence starts, and the string is over
+        return in_escape(c);
+    case Esc::csi:
+        if (c >= 0x40 && c <= 0x7e) {
+            esc_ = Esc::none;
+            return true;
+        }
+        if (c >= 0x20 && c < 0x40) {
+            return true;
+        }
+        break;
+    case Esc::esc:
+        if (c == '[') {
+            esc_ = Esc::csi;
+            return true;
+        }
+        if (c == ']' || c == 'P' || c == '_' || c == '^' || c == 'X') {
+            esc_ = Esc::string;
+            return true;
+        }
+        if (c >= 0x20 && c < 0x30) {
+            return true; // `ESC ( B`: what picks a character set, then the byte that names it
+        }
+        if (c >= 0x30 && c <= 0x7e) {
+            esc_ = Esc::none;
+            return true;
+        }
+        break;
+    case Esc::none:
+        break;
+    }
+    esc_ = Esc::none;
+    return false;
 }
 
 bool OutputCapture::novel(std::string_view line) {
@@ -227,12 +267,18 @@ void OutputCapture::spill_partial() {
     }
     write_spill(line_);
     if (!partial_) {
-        partial_head_ = line_;
+        partial_head_.assign(line_, 0, kMaxLineInRam);
         partial_ = true;
     }
+    keep_partial_end();
     line_.clear();
     reach_ = 0;
     back_to_ = std::string::npos;
+}
+
+void OutputCapture::keep_partial_end() {
+    partial_end_ += line_end(line_, kLineEnd);
+    partial_end_.erase(0, partial_end_.size() - std::min(partial_end_.size(), kLineEnd));
 }
 
 void OutputCapture::end_line() {
@@ -242,14 +288,15 @@ void OutputCapture::end_line() {
     if (partial_) {
         write_spill(line_);
         write_spill("\n");
+        keep_partial_end();
         line_.clear();
         partial_ = false;
-        auto head = std::exchange(partial_head_, {});
-        if (novel(head)) {
+        last_line_ = std::exchange(partial_head_, {});
+        auto shown = cut_line(last_line_, std::exchange(partial_end_, {}));
+        if (novel(shown)) {
             saw_novel_ = true;
         }
-        last_line_.assign(head, 0, std::min(head.size(), kMaxLineInRam));
-        push_line(std::move(head), false);
+        push_line(std::move(shown), false);
         return;
     }
     if (on_line_) {
@@ -273,7 +320,9 @@ void OutputCapture::push_line(std::string line, bool to_spill) {
         write_spill(line);
         write_spill("\n");
     }
-    line = cut_line(std::move(line));
+    if (to_spill) {
+        line = cut_line(std::move(line)); // else its start and end already
+    }
     if (!head_full_) {
         if (head_size_ + line.size() + 1 <= limits_.head_bytes) {
             head_size_ += line.size() + 1;
@@ -403,8 +452,11 @@ std::string OutputCapture::render() const {
         out += l;
         out += '\n';
     }
-    if (!line_.empty()) {
-        out += line_;
+    if (partial_) {
+        out += cut_line(partial_head_, partial_end_ + line_);
+        out += '\n';
+    } else if (!line_.empty()) {
+        out += cut_line(line_);
         out += '\n';
     }
     if (truncated()) {
@@ -441,10 +493,15 @@ std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_byte
         picked.push_back(l);
         return true;
     };
-    if (!line_.empty() && !take(line_)) {
-        return {};
+    // The newest line may be over the budget by itself: its end is shown, never nothing.
+    const std::string_view newest = !line_.empty()   ? std::string_view(line_)
+                                    : !tail_.empty() ? std::string_view(tail_.back())
+                                    : !head_.empty() ? std::string_view(head_.back())
+                                                     : std::string_view();
+    if (max_lines > 0 && newest.size() >= max_bytes) {
+        return std::string(line_end(newest, max_bytes));
     }
-    bool more = true;
+    bool more = line_.empty() || take(line_);
     for (auto it = tail_.rbegin(); more && it != tail_.rend(); ++it) {
         more = take(*it);
     }

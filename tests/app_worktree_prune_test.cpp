@@ -95,12 +95,18 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, w
     cmake_tree(built / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o", "tests/t"});
     write_file(built / "build/debug/compile_commands.json", "[]");
     write_file(built / "tmp/lol/x.log", "a run's log\n"); // lol's scratch: the next run makes more
-    // A squash merge: its commit is not on main, but the forge merged this very head.
+    // A squash merge, of two commits: neither is on main, and main has changed the line since.
+    // Failure first: "not merged into origin/main", for each PR lol ever landed.
     const auto squashed = p.worktree("squashed");
-    PruneOptions forge;
-    forge.merged_heads.insert(p.head(squashed).substr(0, 12));
+    write_file(squashed / "more.txt", "more\n");
+    p.git.git(squashed, {"add", "-A"});
+    p.git.git(squashed, {"commit", "-q", "-m", "more"});
+    p.squash(squashed);
+    write_file(p.root / "more.txt", "changed since\n");
+    p.git.git(p.root, {"commit", "-q", "-am", "later"});
+    p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
 
-    const auto first = p.prune(forge);
+    const auto first = p.prune();
     INFO(p.kept_why(first, built) << " / " << p.kept_why(first, squashed));
     REQUIRE(first.quarantined.size() == 2);
     CHECK(listed(first, built));
@@ -720,7 +726,7 @@ TEST_CASE("app: what a worktree run left is told: its place, its branch, what is
     p.git.git(tags, {"commit", "-q", "-m", "more"});
     CHECK(work_left(tags, p.git.runner()) ==
           ".claude/worktrees/tags on lol/tags: 2 commits not in origin/main");
-    p.land(tags);
+    p.squash(tags); // failure first: "2 commits not in origin/main", of a PR that had landed
     CHECK_FALSE(work_left(tags, p.git.runner()).has_value());
     CHECK_FALSE(work_left(p.dir.path(), p.git.runner()).has_value()); // no repo: nothing claimed
 }
@@ -918,6 +924,17 @@ TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a 
     INFO((back ? std::string{} : back.error().message));
     REQUIRE(back.has_value());
     CHECK(p.head(back->path) == p.head(p.root));
+
+    // Nor one that landed squashed, whose commits are nowhere else: its branch moves aside.
+    const auto squashed = p.worktree("squashed");
+    const auto squashed_head = p.head(squashed);
+    p.squash(squashed);
+    p.git.git(p.root, {"worktree", "remove", squashed.string()});
+    const auto fresh = ensure_worktree(p.root, "squashed", p.git.runner(), p.git.runner());
+    INFO((fresh ? std::string{} : fresh.error().message));
+    REQUIRE(fresh.has_value());
+    CHECK(p.head(fresh->path) == p.head(p.root));
+    CHECK(p.git.git(p.root, {"branch", "--contains", squashed_head}).contains("lol/trash/"));
 
     // Work not merged is joined, as before.
     const auto open = p.worktree("open");

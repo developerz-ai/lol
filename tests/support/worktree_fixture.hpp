@@ -100,6 +100,19 @@ struct Pruning {
         git.git(root, {"update-ref", "refs/remotes/origin/main", "main"}); // as a push leaves it
     }
 
+    // It lands as one commit, as lol merges its PRs: the branch's own are in no history of main.
+    void squash(const std::filesystem::path& wt) {
+        const auto branch = git.git(wt, {"branch", "--show-current"});
+        git.git(root, {"merge", "-q", "--squash", branch.substr(0, branch.size() - 1)});
+        git.git(root,
+                {"commit",
+                 "-q",
+                 "--allow-empty", // it landed before
+                 "-m",
+                 branch.substr(0, branch.size() - 1) + " (#1)"});
+        git.git(root, {"update-ref", "refs/remotes/origin/main", "main"});
+    }
+
     std::string head(const std::filesystem::path& wt) {
         auto h = git.git(wt, {"rev-parse", "HEAD"});
         return h.substr(0, h.size() - 1);

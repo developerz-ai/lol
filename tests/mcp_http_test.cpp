@@ -349,6 +349,7 @@ TEST_CASE("mcp http: after a session expiry the next call opens a new session; n
     const auto first = h.call(tool, args); // dials (lazily), then the call meets the expiry
     CHECK(first.is_error);
     CHECK(first.content.find("session expired") != std::string::npos);
+    CHECK(first.content.find("the next call opens a new one") != std::string::npos);
     const auto second = h.call(tool, args);
     INFO(second.content);
     CHECK_FALSE(second.is_error);

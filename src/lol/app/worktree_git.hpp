@@ -18,6 +18,9 @@
 // Theirs alone.
 namespace lol::app::worktrees {
 
+// In .claude/worktrees/: where a merged worktree waits before it is emptied.
+inline constexpr std::string_view kTrash = ".trash";
+
 [[nodiscard]] std::string_view trim(std::string_view s);
 [[nodiscard]] std::string tail(std::string_view text, std::size_t max = 2000);
 
@@ -79,6 +82,14 @@ list_worktrees(const std::filesystem::path& dir, const RunCommand& run);
 [[nodiscard]] std::optional<std::string>
 base_ref(const std::filesystem::path& root, const std::string& named, const RunCommand& run);
 
+// Is what `commit` brings on `base`: in its history, or as the same patch there, all of it in one
+// commit (a squash merge, how lol lands its PRs) or commit by commit (a rebase merge)? As of the
+// last fetch.
+[[nodiscard]] std::expected<bool, Error> landed(const RunCommand& run,
+                                                const std::filesystem::path& dir,
+                                                const std::string& commit,
+                                                const std::string& base);
+
 // Did the branch ever get a commit of its own? Its reflog has the creation, then one entry per
 // commit, merge or reset: a single entry is a branch made and never worked on, whose head is an
 // ancestor of the base only because it was cut from it.
@@ -90,6 +101,14 @@ base_ref(const std::filesystem::path& root, const std::string& named, const RunC
 // it), in no ref's and not in its branch's. What a rebase made on its way is not one.
 [[nodiscard]] std::expected<std::optional<std::string>, Error>
 stray_commit(const std::filesystem::path& tree, const std::string& branch, const RunCommand& run);
+
+// The name of the worktree at `path` in the trash is free again: a new `lol -w <name>` starts a
+// fresh lol/<name>, while this one keeps its work, and its reflog, on lol/trash/<secs>-<name>.
+// Nothing when `branch`, the one it is on, is renamed already, or one of the user's.
+void free_name(const std::filesystem::path& root,
+               const std::filesystem::path& path,
+               const std::string& branch,
+               const RunCommand& run);
 
 // `dir` with its exclusive flock taken, when no live agent holds its shared one (the Worktrees
 // lease): held while the worktree is moved or emptied, so no agent opens it meanwhile and no other

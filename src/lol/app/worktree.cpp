@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
+#include <optional>
+#include <ranges>
 #include <sstream>
 #include <system_error>
 
@@ -196,7 +198,11 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
         const auto name = entry.path().filename().string();
-        if (!name.starts_with(".env") || !entry.is_regular_file() || fs::exists(tree / name)) {
+        // Asked with error codes: a link to itself is no file, and no reason to throw. In the
+        // worktree a link counts, whatever it leads to: a copy would go through it.
+        std::error_code none;
+        if (!name.starts_with(".env") || !entry.is_regular_file(none) ||
+            fs::exists(fs::symlink_status(tree / name, none))) {
             continue;
         }
         auto ignored = is_ignored(run, root, name);
@@ -280,7 +286,7 @@ std::expected<void, Error> check_worktree_name(std::string_view name,
                                 return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
                                        c == '.' || c == '_' || c == '-';
                             }) &&
-        !name.contains("..") && !name.ends_with(".lock");
+        !name.contains("..") && !name.ends_with(".lock") && !name.ends_with('.') && name != "trash";
     if (!ok) {
         return std::unexpected(Error{
             .exit = Exit::config,
@@ -389,14 +395,114 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
     return {};
 }
 
-// Is `branch` merged work: commits of its own, all on the remote's base? Joining it would bring a
-// landed PR back to life; it goes, and the name starts fresh.
+// What the worktree at `tree`, whose git dir is `git_dir`, holds and its commit does not, of one
+// that git was killed in the middle of checking out: a path, nullopt = nothing. Git compares, with
+// an index of its own, as the worktree has none yet.
+std::expected<std::optional<std::string>, Error>
+only_in_half_made(const fs::path& tree, const fs::path& git_dir, const RunCommand& run) {
+    struct Index {
+        fs::path path;
+
+        explicit Index(fs::path p) : path(std::move(p)) {}
+
+        Index(const Index&) = delete;
+        Index& operator=(const Index&) = delete;
+        Index(Index&&) = delete;
+        Index& operator=(Index&&) = delete;
+
+        ~Index() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    };
+
+    const Index index{git_dir / "lol-look"};
+    const auto look =
+        [&](const std::vector<std::string>& args) -> std::expected<std::string, Error> {
+        std::vector<std::string> argv{
+            "env", "GIT_INDEX_FILE=" + index.path.string(), "git", "-C", tree.string()};
+        argv.insert(argv.end(), args.begin(), args.end());
+        auto r = run(argv, tree);
+        if (!r || r->exit != 0 || r->truncated) {
+            return std::unexpected(
+                Error{.exit = Exit::stopped,
+                      .message = std::format("git cannot say what is in {}, whose checkout was cut "
+                                             "short: {}",
+                                             tree.string(),
+                                             r ? trim(tail(r->err)) : r.error()),
+                      .fix = {}});
+        }
+        return std::move(r->out);
+    };
+    if (auto read = look({"read-tree", "HEAD"}); !read) {
+        return std::unexpected(read.error());
+    }
+    const auto status = look({"status", "--porcelain", "-z", "--ignored", "--untracked-files=all"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    for (const auto part : std::views::split(std::string_view{*status}, '\0')) {
+        const std::string_view record{part}; // `XY <path>`
+        if (record.size() < 4 || record.starts_with(" D")) {
+            continue; // not written yet
+        }
+        const auto path = record.substr(3);
+        std::error_code ec;
+        if (record.starts_with(" M") && fs::file_size(tree / path, ec) == 0 && !ec) {
+            continue; // made, and nothing in it yet
+        }
+        return std::optional{std::string{path}};
+    }
+    return std::optional<std::string>{};
+}
+
+// Takes the worktree away when git was killed while it checked the files out (a timeout, an exit, a
+// power cut). Git writes a worktree's index last: without one, every file of the commit passes for
+// deleted, and the next commit there would delete them.
+std::expected<void, Error>
+drop_half_made(const fs::path& repo_root, const fs::path& tree, const RunCommand& run) {
+    const auto found = rev_parse_path(run, tree, "--git-dir");
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    const std::optional<fs::path>& git_dir = *found;
+    if (!git_dir || fs::exists(*git_dir / "index")) {
+        return {};
+    }
+    auto only = only_in_half_made(tree, *git_dir, run);
+    if (!only) {
+        return std::unexpected(only.error());
+    }
+    if (const std::optional<std::string>& path = *only; path.has_value()) {
+        return std::unexpected(
+            Error{.exit = Exit::config,
+                  .message = std::format("{} was never finished: git was stopped while it checked "
+                                         "the files out, and {} in it is not as committed",
+                                         tree.string(),
+                                         *path),
+                  .fix = std::format("keep what you need of it, then: git -C {} worktree remove "
+                                     "--force --force {}",
+                                     shell_word(repo_root.string()),
+                                     shell_word(tree.string()))});
+    }
+    log::info("worktrees: {} was never finished: made anew", tree.string());
+    // Twice: git still has its own lock on it.
+    auto removed =
+        git_ok(run, repo_root, {"worktree", "remove", "--force", "--force", tree.string()});
+    if (!removed) {
+        return std::unexpected(removed.error());
+    }
+    return {};
+}
+
+// Is `branch` merged work: commits of its own, all landed on the remote's base? Joining it would
+// bring a landed PR back to life; it moves aside, and the name starts fresh.
 bool merged_branch(const fs::path& root, const std::string& branch, const RunCommand& run) {
     const auto base = worktrees::base_ref(root, {}, run);
     if (!base) {
         return false; // nothing to tell merged by: joined, as before
     }
-    const auto merged = worktrees::is_ancestor(run, root, "refs/heads/" + branch, *base);
+    const auto merged = worktrees::landed(run, root, "refs/heads/" + branch, *base);
     return merged && *merged && worktrees::has_own_commits(root, branch, run);
 }
 
@@ -456,25 +562,37 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         if (auto ok = check_reusable(repo_root, wt, run); !ok) {
             return std::unexpected(ok.error());
         }
-    } else {
-        // Gone, yet git still has it (a drive not mounted, a checkout removed by hand): its record
-        // holds what only git knows (the index, staged edits). lol never drops it; the user does.
-        auto listed = git_ok(run, repo_root, {"worktree", "list", "--porcelain", "-z"});
+        if (auto ok = drop_half_made(repo_root, wt.path, run); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
+    if (!fs::exists(wt.path)) {
+        auto listed = worktrees::list_worktrees(repo_root, run);
         if (!listed) {
             return std::unexpected(listed.error());
         }
         std::error_code real_ec;
         const auto real = fs::weakly_canonical(wt.path, real_ec);
-        if (std::string_view{*listed}.contains(std::format("worktree {}", real.string()) + '\0')) {
-            return std::unexpected(Error{
-                .exit = Exit::config,
-                .message = std::format("{} is gone, but git still has it as a worktree (a drive "
-                                       "not mounted? removed by hand?)",
-                                       wt.path.string()),
-                .fix = std::format("mount it again, or drop git's record: git -C {} worktree "
-                                   "remove {}",
-                                   shell_word(repo_root.string()),
-                                   shell_word(wt.path.string()))});
+        for (const auto& other : *listed) {
+            // Gone, yet git still has it (a drive not mounted, a checkout removed by hand): its
+            // record holds what only git knows (the index, staged edits). lol never drops it; the
+            // user does.
+            if (other.path == real) {
+                return std::unexpected(Error{
+                    .exit = Exit::config,
+                    .message = std::format("{} is gone, but git still has it as a worktree (a "
+                                           "drive not mounted? removed by hand?)",
+                                           wt.path.string()),
+                    .fix = std::format("mount it again, or drop git's record: git -C {} worktree "
+                                       "remove {}",
+                                       shell_word(repo_root.string()),
+                                       shell_word(wt.path.string()))});
+            }
+            // In the trash, and lol was killed before it renamed the branch.
+            if (other.branch == wt.branch &&
+                other.path.parent_path() == real.parent_path() / worktrees::kTrash) {
+                worktrees::free_name(repo_root, other.path, other.branch, run);
+            }
         }
         auto branch =
             git(run, repo_root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch});
@@ -482,9 +600,12 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
             return std::unexpected(branch.error());
         }
         if (branch->exit == 0 && merged_branch(repo_root, wt.branch, run)) {
-            if (auto dropped = git_ok(run, repo_root, {"branch", "-D", wt.branch}); !dropped) {
-                return std::unexpected(dropped.error());
-            }
+            // As a pruned one's: lol deletes no branch, and a squash merge left its commits there.
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            worktrees::free_name(
+                repo_root, wt.path.parent_path() / std::format("{}-{}", now, name), wt.branch, run);
             branch->exit = 1; // made again from HEAD below
         }
         const auto path = wt.path.string();
@@ -614,7 +735,9 @@ std::optional<std::string> work_left(const fs::path& tree, const RunCommand& run
     const auto ahead =
         base ? git_ok(run, tree, {"rev-list", "--count", std::format("{}..HEAD", *base)})
              : std::expected<std::string, Error>{"0"};
-    if (const auto commits = ahead ? std::string{trim(*ahead)} : std::string{"0"}; commits != "0") {
+    const auto there = base ? worktrees::landed(run, tree, "HEAD", *base) : false;
+    if (const auto commits = ahead ? std::string{trim(*ahead)} : std::string{"0"};
+        commits != "0" && !there.value_or(false)) {
         left += std::format("{}{} commit{} not in {}",
                             left.empty() ? "" : ", ",
                             commits,

@@ -360,8 +360,12 @@ std::expected<void, Error> Session::open_record() {
                         back.why,
                         back.lost == 1 ? "it" : "them"));
     }
+    const bool repaired = std::ranges::any_of(*stored, &store::StoredMessage::repaired);
     if (back.changed) {
-        compacted_ = true; // the next save writes the mended ones in their place
+        compacted_ = true;  // the next save writes the mended ones in their place
+    } else if (!repaired) { // else they are not what was sent
+        sent_ = std::move(work.sent);
+        saved_sent_ = sent_;
     }
     history_ = std::move(back.messages);
     saved_messages_ = history_.size();
@@ -508,7 +512,7 @@ void Session::set_unfinished(std::optional<Unfinished> run) {
     unfinished_ = std::move(run);
 }
 
-std::string Session::work_json() {
+WorkState Session::work_state() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     if (state.run) {
@@ -528,13 +532,14 @@ std::string Session::work_json() {
         scrub(item.why);
         std::ranges::for_each(item.needs, scrub);
     }
-    return to_json(state);
+    return state;
 }
 
 void Session::save_work(std::string_view status) {
-    const auto work = work_json();
+    auto work = work_state();
     const std::scoped_lock lock(db_mutex_);
-    auto ok = store::sessions::set_run(*db_, session_id_, work);
+    work.sent = saved_sent_; // the stored messages' own, whatever was sent since
+    auto ok = store::sessions::set_run(*db_, session_id_, to_json(work));
     if (ok && !status.empty()) {
         ok = store::sessions::set_status(*db_, session_id_, scrubber_->scrub(status));
     }
@@ -560,16 +565,16 @@ void Session::title_session(std::string_view line) {
 
 bool Session::save_history() {
     if (end_saved_) {
-        return save_messages(history_);
+        return save_messages(history_, work_state());
     }
     // The last run's end did not fit then: with its messages alone, a resume would do it again.
-    end_saved_ = save_messages(history_, work_json(), end_status_);
+    end_saved_ = save_messages(history_, work_state(), end_status_);
     return end_saved_;
 }
 
 void Session::save_end(std::string status) {
     end_status_ = std::move(status);
-    end_saved_ = save_messages(history_, work_json(), end_status_);
+    end_saved_ = save_messages(history_, work_state(), end_status_);
     if (!end_saved_) {
         fanout_.on_notice("the end of this run could not be saved: a resume goes on from the last "
                           "step that was (see ~/.lol/logs/)");
@@ -581,11 +586,12 @@ bool Session::keep_end() {
 }
 
 bool Session::save_messages(const provider::Messages& history,
-                            const std::optional<std::string>& work,
+                            std::optional<WorkState> work,
                             std::string_view status) {
     const std::scoped_lock lock(db_mutex_);
     const auto now = std::chrono::system_clock::now();
     auto last_id = saved_last_id_;
+    auto as_sent = compacted_ || saved_as_sent_;
     const auto save = [&]() -> store::Result<void> {
         auto txn = store::Txn::begin(*db_);
         if (!txn) {
@@ -597,6 +603,7 @@ bool Session::save_messages(const provider::Messages& history,
         const bool rewrite = compacted_;
         if (extended && !rewrite) {
             const auto m = stored_form(history[saved_messages_ - 1], *scrubber_);
+            as_sent = as_sent && m == history[saved_messages_ - 1];
             if (auto ok = store::messages::update(*db_,
                                                   last_id,
                                                   boost::json::serialize(provider::to_json(m)),
@@ -614,6 +621,7 @@ bool Session::save_messages(const provider::Messages& history,
         }
         for (std::size_t i = rewrite ? 0 : saved_messages_; i < history.size(); ++i) {
             const auto m = stored_form(history[i], *scrubber_);
+            as_sent = as_sent && m == history[i];
             auto ok = store::messages::append(
                 *db_,
                 session_id_,
@@ -629,7 +637,10 @@ bool Session::save_messages(const provider::Messages& history,
             last_id = *ok;
         }
         if (work) {
-            if (auto ok = store::sessions::set_run(*db_, session_id_, *work); !ok) {
+            work->sent = as_sent ? sent_ : Sent{};
+            work->sent.tail = scrubber_->scrub(work->sent.tail);
+            work->sent.told = scrubber_->scrub(work->sent.told);
+            if (auto ok = store::sessions::set_run(*db_, session_id_, to_json(*work)); !ok) {
                 return ok;
             }
         }
@@ -646,6 +657,10 @@ bool Session::save_messages(const provider::Messages& history,
         return false; // the next save retries from the same place
     }
     saved_last_id_ = last_id;
+    saved_as_sent_ = as_sent;
+    if (work) {
+        saved_sent_ = std::move(work->sent);
+    }
     saved_messages_ = history.size();
     saved_last_ = history.empty() ? provider::Message{} : history.back();
     compacted_ = false;

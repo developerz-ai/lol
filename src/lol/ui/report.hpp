@@ -19,6 +19,8 @@ namespace lol::ui {
 struct PrOutcome {
     int number = 0;
     std::string state{}; // merged · open · closed
+    std::string repo{};  // `owner/name` when it is not this one
+    std::string url{};   // where it is, when known
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -32,7 +34,8 @@ struct Report {
     Cost cost{};
     std::vector<std::string> decided{};  // what the user was asked at the start, and the answer
     std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 9 files)`
-    std::vector<std::string> verified{}; // `ctest (green)`: the commands and their result
+    std::vector<std::string> verified{}; // the checks that are green on the files as they are now
+    std::vector<std::string> failed{};   // and the red ones: `make lint (exit 2)`
     std::vector<PrOutcome> prs{};
     std::vector<std::string> deferred{}; // what was left and why
     std::vector<std::string> plan{};     // `4 of 6 done`, then what was dropped and what is open
@@ -42,16 +45,22 @@ struct Report {
 // NOLINTEND(readability-redundant-member-init)
 
 // ```
-// done · 41 min · 1.2M tok (subs 860k) · $6.10 · 2 PRs merged
-// plan      4 of 6 done · ✗ export as CSV: the API has it · ○ as PDF
-// changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
-// verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
-// PRs       #12 merged · #13 merged
-// deferred  Windows console colors: no Windows CI runner yet
 // unknown   what it changed in the last moments before lol was killed
+// deferred  Windows console colors: no Windows CI runner yet
+// plan      4 of 6 done · ✗ export as CSV: the API has it · ○ as PDF
+// verified  cmake --build build && ctest
+// changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
+// PRs       #12 merged · #13 open https://github.com/acme/shop/pull/13
+// failed    make lint (exit 2)
+// done · 1 PR merged · 1 open · 41m · $6.10 · 1.2M tok (subs 860k)
 // ```
-// Empty sections are left out; long ones wrap under their label.
+// The head is the last row, as a test runner's: however long the rest is, whether it is done, where
+// the PR is and what changed stand right over the prompt. Empty sections are left out. The items of
+// one share a row when they fit it, else each has its own.
 [[nodiscard]] std::vector<std::string>
 render_report(const Report& report, std::size_t width, const Style& style);
+
+// Its last row alone.
+[[nodiscard]] std::string report_head(const Report& report, std::size_t width, const Style& style);
 
 } // namespace lol::ui

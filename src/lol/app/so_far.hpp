@@ -25,14 +25,28 @@ struct FileChange {
 struct PastCheck {
     std::string command;
     int exit = 0;
+    // Not empty: its line hid how it ended (`make test || true`), and `exit` is -1.
+    std::string hidden_by{};
 
     bool operator==(const PastCheck&) const = default;
+};
+
+// A PR the run opened or merged in another repo than its own.
+struct OtherPr {
+    std::string repo; // `o/r`; a directory as the shell line named it, while nobody knows more
+    int number = 0;
+    std::string state{}; // open | asked to merge | merged | closed
+    std::string url{};
+
+    bool operator==(const OtherPr&) const = default;
 };
 
 // Kept with the unfinished run (sessions.run_json).
 struct SoFar {
     std::vector<FileChange> files{};    // in the order first changed
     std::vector<PastCheck> checks{};    // in the order they ran, the newest result of each
+    std::vector<OtherPr> other_prs{};   // those of its own repo are in its ledger
+    std::vector<std::string> unknown{}; // what its shell lines hid of PRs, a row each
     std::chrono::milliseconds worked{}; // without the time it lay stopped
     // The session's last usage row before the run: what it cost is the sum of those after it.
     // Unset until it starts.
@@ -49,6 +63,9 @@ struct SoFar {
 void add_checks(std::vector<PastCheck>& checks, std::vector<PastCheck> newer);
 // The files `more` changed too, their lines added up.
 void add_files(std::vector<FileChange>& files, const std::vector<FileChange>& more);
+
+// What `more` did, a later part of the same run, on top of `run`.
+void add(SoFar& run, SoFar more);
 
 // What the run used before the lol, or the board, that goes on with it began to count.
 struct Earlier {

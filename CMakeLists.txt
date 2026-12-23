@@ -160,12 +160,21 @@ add_custom_target(lol_embedded DEPENDS ${lol_embedded_sources})
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  target_sources(lol PRIVATE src/aes_gcm.cpp) # leaves OpenSSL's AVX-512 AES-GCM out, 0.66 MiB
+endif()
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
   endif()
   # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
   target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
+  # Alpine's crtbeginS.o registers .eh_frame with the unwinder at start: a walk over all of it before
+  # main(), and a sort of it at the first throw, 16 M instructions. The unwinder needs neither, it
+  # finds the linker's sorted table (PT_GNU_EH_FRAME) by itself. The calls are weak: wrapped and with
+  # no definition of the wrapper, they are null and crtbeginS.o skips them. GNU ld only, lld refuses.
+  target_link_options(lol PRIVATE
+    -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
 endif()

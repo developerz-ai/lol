@@ -16,6 +16,15 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.3 to 1.4
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **lol is a GitHub Action**: with `uses: developerz-ai/lol@v1`, an issue that gets the label `lol` becomes a pull request, and so does any task you give it. It replaces the 40-line job that [lol in CI](ci.md) had, which still works.
+- **A mistyped command is not a task any more.** `lol` with the one word `modles` or `help` started a run on it; now it exits 2 and names the command. After `-p` or `--`, or with a second word, it is a prompt as before.
+- **Errors at the start name the cause**: the variable of a refused key, the proxy, a URL that is no API, the model you likely meant.
+- **The closing report says what it does not know.** A check whose line threw its result away (`make test || true`), a merge by a number only the shell knew, a pull request in another repo: they were missing, now they are named, or stand under `unknown`. A red check has a line of its own, `failed`; `verified` holds only what is green on the files as they are. `lol -p` prints these lines on stderr when it is done, and `--json` has them in `done.measured`.
+- **`lol init`** takes a provider's name as well as its number, and asks for the URL again when that is what is wrong.
+
 ## From 1.2 to 1.3
 Your config, your sessions and your repos' `.claude/` are kept.
 

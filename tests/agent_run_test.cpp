@@ -560,6 +560,28 @@ TEST_CASE("run: a piece out of rungs runs once on the strongest model before it 
     CHECK(rig.observer.notices.size() == 1);
 }
 
+TEST_CASE("run: a strongest model that cannot be reached leaves what the run did and tried",
+          "[agent][run][ladder]") {
+    Rig rig;
+    rig.strongest = [] { return std::string("strong-model"); };
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"bug"}, false))); });
+    for (int i = 0; i < 5; ++i) {
+        rig.model.push(calls(
+            {call(std::format("b{}", i), "bash", {{"command", std::format("echo idea {}", i)}})}));
+        rig.model.push(say(std::format("Tried {}.\nChanged: none\nVerified: none", i)));
+    }
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(402, "no credit"))));
+    const auto result = drive_rig(rig, "fix the bug");
+    REQUIRE(rig.model.requests().back().model == "strong-model");
+    // Failure first: a failed run, "provider error: 402", and no word of the four rungs before it.
+    CHECK(result.status == RunResult::Status::deferred);
+    INFO(result.report);
+    CHECK(result.report.contains("Deferred: no progress after all 4 escalation rungs."));
+    CHECK(result.report.contains("- once more on strong-model: provider error: 402"));
+    CHECK(rig.models_after == std::vector<std::string>{"main-model"});
+}
+
 TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][run][ladder]") {
     Rig rig;
     rig.strongest = [] { return std::string("main-model"); };
@@ -981,6 +1003,19 @@ TEST_CASE("watchdog: an item far slower than the run's median escalates, once pe
     dog.close({.at = t0 + 90s, .spent = 3}); // closed: the bound starts over
     const auto spend = dog.overdue({.at = t0 + 91s, .spent = 50});
     CHECK(spend.value_or("").contains("median spend"));
+}
+
+TEST_CASE("watchdog: an item that took a hundred times the median climbs once, not at every look",
+          "[agent][run]") {
+    // Two quick items, then a slow one: each round after it climbed a rung, until the ladder was
+    // out and a run that got on was given up.
+    const auto t0 = std::chrono::steady_clock::time_point{};
+    Watchdog dog({.at = t0, .spent = 0});
+    dog.close({.at = t0 + 10s, .spent = 1}, 2);
+    CHECK(dog.overdue({.at = t0 + 510s, .spent = 1.5})); // 100x of 5 s
+    CHECK_FALSE(dog.overdue({.at = t0 + 520s, .spent = 1.5}));
+    CHECK_FALSE(dog.overdue({.at = t0 + 900s, .spent = 1.5}));
+    CHECK(dog.overdue({.at = t0 + 1100s, .spent = 1.5})); // more than twice as long as then
 }
 
 TEST_CASE("run: a server that restarts every round holds the run for a while only",

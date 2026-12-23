@@ -12,13 +12,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { compileEntries } from './lib/cmake';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
 import { TIDY_MAJOR } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
 import {
-  compileEntries,
   filter,
   judge,
   type Lint,

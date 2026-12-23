@@ -82,17 +82,24 @@ bool on_mount(const fs::path& path, const config::MountId& mount) {
     return dir && config::same_mount(config::mount_id(dir.get()), mount);
 }
 
+struct Swept {
+    int removed = 0;
+    int left = 0;      // files that could not be removed
+    std::string why{}; // of the first of them
+};
+
 // Deletes entries older than `cutoff` under `root`, then empty dirs below it, except `exempt`
 // files. Never follows a directory symlink nor enters a mount, so nothing outside `root` is
-// reachable. A stop request
+// reachable. A file that cannot go (a container's, written as root) stops nothing. A stop request
 // ends the walk before anything is deleted.
-Result<int> sweep_old(const fs::path& root,
-                      TimePoint cutoff,
-                      const std::set<std::string, std::less<>>& exempt,
-                      const std::stop_token& stop) {
+Result<void> sweep_old(const fs::path& root,
+                       TimePoint cutoff,
+                       const std::set<std::string, std::less<>>& exempt,
+                       const std::stop_token& stop,
+                       Swept& swept) {
     std::error_code ec;
     if (!fs::is_directory(fs::symlink_status(root, ec))) {
-        return 0;
+        return {};
     }
     const config::Fd top{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     const auto mount = top ? config::mount_id(top.get()) : config::MountId{};
@@ -127,12 +134,13 @@ Result<int> sweep_old(const fs::path& root,
     if (ec) {
         return fail(Code::io, std::format("cannot walk {}: {}", root.string(), ec.message()));
     }
-    int removed = 0;
     for (const fs::path& file : files) {
-        if (!fs::remove(file, ec) || ec) {
-            return fail(Code::io, std::format("cannot remove {}: {}", file.string(), ec.message()));
+        fs::remove(file, ec); // gone since the walk is as good
+        if (!ec) {
+            ++swept.removed;
+        } else if (swept.left++ == 0) {
+            swept.why = std::format("cannot remove {}: {}", file.string(), ec.message());
         }
-        ++removed;
     }
     // Deepest first, so a dir emptied by its children's removal goes too.
     std::ranges::sort(dirs, std::ranges::greater{}, [](const fs::path& p) {
@@ -144,7 +152,7 @@ Result<int> sweep_old(const fs::path& root,
         }
         ec.clear();
     }
-    return removed;
+    return {};
 }
 
 // SQLite's temporary storage on disk while it lives, back in RAM after (a VACUUM that is
@@ -368,15 +376,17 @@ Result<std::string> Maintenance::scratch() {
         return std::unexpected(keep.error());
     }
     const TimePoint cutoff = now_() - kScratchAge;
-    int removed = 0;
+    Swept swept;
     for (const fs::path& dir : dirs) {
-        auto swept = sweep_old(dir, cutoff, *keep, stop_);
-        if (!swept) {
-            return std::unexpected(swept.error());
+        if (auto done = sweep_old(dir, cutoff, *keep, stop_, swept); !done) {
+            return std::unexpected(done.error());
         }
-        removed += *swept;
     }
-    return std::format("removed {} scratch files", removed);
+    auto report = std::format("removed {} scratch files", swept.removed);
+    if (swept.left > 0) {
+        report += std::format("; {} left ({})", swept.left, swept.why);
+    }
+    return report;
 }
 
 Result<std::string> Maintenance::scratchpads() {

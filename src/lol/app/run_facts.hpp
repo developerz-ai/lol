@@ -3,6 +3,7 @@
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/app/check_list.hpp"
+#include "lol/app/shell_prs.hpp"
 #include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/app/tree_print.hpp"
@@ -55,6 +56,9 @@ public:
     // A new run, or one that goes on from `from`, the PRs it had and what it did so far.
     void begin(PlanProgress from, std::vector<agent::PrEntry> prs = {}, SoFar so_far = {});
 
+    // What it did up to now, on top of `from`, what it had done before it began here.
+    [[nodiscard]] SoFar so_far(SoFar from) const;
+
     // The run's own PRs (09 § 4), from the pr_write, pr, bash and review-task results of all its
     // agents. The judge's evidence reads it; run_json stores it (`prs`).
     [[nodiscard]] agent::PrLedger& ledger() { return ledger_; }
@@ -67,9 +71,16 @@ public:
     // The files all its agents changed by `edit` and `write`, before it last stopped too, without
     // those of is_scratch().
     [[nodiscard]] std::vector<FileChange> files() const;
-    // The checks from before it last stopped, that were not run again. For its report alone: they
-    // prove nothing of the files as they are now.
-    [[nodiscard]] std::vector<PastCheck> earlier_checks() const;
+    // Its checks as the closing report tells them. One from before it last stopped, that was not
+    // run again, proves nothing of the files as they are now.
+    [[nodiscard]] CheckRows check_rows() const;
+
+    // PRs its shell lines opened or merged in other repos, and what they hid of any PR, a row each.
+    [[nodiscard]] std::vector<OtherPr> other_prs() const;
+    [[nodiscard]] std::vector<std::string> unknown_prs() const;
+    // What to ask GitHub about the PRs whose state no tool of the run told, and what it answered.
+    [[nodiscard]] std::vector<ShellPrs::Question> pr_questions() const;
+    void prs_answered(const ShellPrs::Question& question, std::string_view answer);
 
     // The checks all its agents ran since begin(), in order, the newest result of each.
     // How each stands to the files is as of the last look().
@@ -135,11 +146,13 @@ private:
         std::string home{};        // the directory it began in
         std::uint64_t started = 0; // the how-manieth call
         std::chrono::steady_clock::time_point at{};
+        std::chrono::system_clock::time_point since{}; // the same by the clock on the wall
         std::optional<std::chrono::steady_clock::time_point> over{};
         std::set<std::string> trees{}; // the checkouts it may write to
         bool beside = false;           // another one was at work in one of them meanwhile
         std::uint64_t as_of = 0;       // CheckList::Ran::as_of
         std::map<std::string, CheckList::Look> looks{}; // by the directory a check runs in
+        Scripts scripts{};                              // that its line runs
     };
 
     void note_trees_locked(std::string_view agent,
@@ -153,19 +166,17 @@ private:
     [[nodiscard]] std::vector<CheckList::Check> checks_locked() const;
 
     // What the ledger learns from one finished call; outside the lock, since a merge calls out.
-    std::vector<agent::PrEntry> ledger_facts_locked(std::string_view agent,
-                                                    const provider::ToolCall& call,
-                                                    const provider::ToolResult& result,
-                                                    const std::vector<PrEvent>& prs);
-    std::vector<PrEvent> prs_of(std::string_view agent,
-                                const provider::ToolCall& call,
-                                const provider::ToolResult& result) const;
+    std::vector<agent::PrEntry> ledger_facts_locked(const Pending& pending,
+                                                    const provider::ToolResult& result);
+    std::vector<agent::PrEntry> prs_acted_locked(const Pending& pending,
+                                                 const provider::ToolResult& result);
+    // `entry` with the agent's newest check, unless files changed since.
+    agent::PrEntry with_gate_locked(std::string_view agent, agent::PrEntry entry);
     [[nodiscard]] std::string home_locked(std::string_view agent) const;
     std::optional<agent::PrEntry> reviewed(const Review& review, std::string_view report) const;
     void note_result_locked(std::string_view agent,
                             const provider::ToolCall& call,
-                            const provider::ToolResult& result,
-                            const std::vector<PrEvent>& prs);
+                            const provider::ToolResult& result);
     void note_file_locked(const std::string& path, bool written);
     void note_pr_locked(int number, bool merged);
 
@@ -192,12 +203,18 @@ private:
     std::map<std::string, std::string, std::less<>> models_; // review agents' models, by name
     // A review task's PR head when it started, by agent and call id (its brief named no sha).
     std::map<std::pair<std::string, std::string>, std::string> review_heads_;
+    ShellPrs shell_prs_;
     agent::PrLedger ledger_;
 };
 
 // Its checks, held against the files as they are now, on `pool`.
 [[nodiscard]] boost::asio::awaitable<std::vector<CheckList::Check>>
 checks_now(std::shared_ptr<RunFacts> facts, boost::asio::any_io_executor pool);
+
+// Asks GitHub, once, how the PRs stand that the run's shell lines opened or merged without saying
+// so. `home`: the run's checkout. What it does not answer stays unknown.
+[[nodiscard]] boost::asio::awaitable<void>
+look_at_prs(std::shared_ptr<RunFacts> facts, agent::Shell& shell, std::filesystem::path home);
 
 // How a reviewer's report counts what it found: `findings: 3, open: 0`, `3 findings`, `no
 // findings`. Unknown counts are open: a review that says nothing proves nothing.

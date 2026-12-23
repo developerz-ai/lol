@@ -150,13 +150,28 @@ TEST_CASE("the environment is non-interactive and free of provider keys", "[tool
     CHECK_FALSE(has_key("OPENAI_API_KEY"));
     CHECK_FALSE(has_key("LOL_PRIVATE_SOCKET"));
     CHECK_FALSE(has_key("MY_CONFIGURED_KEY"));
-    CHECK(has("CI=1"));
     CHECK(has("GIT_TERMINAL_PROMPT=0"));
     CHECK(has("PAGER=cat"));
-    CHECK(has("NO_COLOR=1"));
     CHECK(has("PYTHONUNBUFFERED=1"));
     CHECK(has("LOL_AGENT=1"));
     CHECK(has("LOL_TOOL_CALL_ID=c1"));
+}
+
+TEST_CASE("a project's own tests see the user's NO_COLOR and CI, never lol's", "[tools][process]") {
+    // NO_COLOR=1 failed the colour tests of a green suite, CI=1 a new snapshot (Bun, Jest and
+    // Vitest write none there): red under lol alone, and an agent then "fixes" healthy code.
+    asio::io_context io;
+    const auto seen = [&io] {
+        auto out = lol::test::run(
+            io, run_command(sh("echo ${NO_COLOR-unset} ${CI-unset}"), 4096, milliseconds(10'000)));
+        REQUIRE(out);
+        return out->out;
+    };
+    const lol::test::ScopedEnv own{{"NO_COLOR", "yes"}, {"CI", "true"}}; // puts back what was there
+    CHECK(seen() == "yes true\n");
+    ::unsetenv("NO_COLOR"); // NOLINT(concurrency-mt-unsafe)
+    ::unsetenv("CI");       // NOLINT(concurrency-mt-unsafe)
+    CHECK(seen() == "unset unset\n");
 }
 
 TEST_CASE("the user's git config from the environment is kept, lol's added after it",

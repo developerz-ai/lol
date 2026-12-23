@@ -426,13 +426,25 @@ private:
     std::string inline_tail_{};
 };
 
+// Does `text` hold `name`, and not only as a part of a longer one: `05-api` is not in
+// `105-api/01-db.md`, nor `02-ui` in `02-ui-tests`?
+bool holds(std::string_view text, std::string_view name) {
+    const auto goes_on = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '-' || c == '_';
+    };
+    for (auto at = text.find(name); at != text.npos; at = text.find(name, at + 1)) {
+        const auto end = at + name.size();
+        if ((at == 0 || !goes_on(text[at - 1])) && (end == text.size() || !goes_on(text[end]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // A slice is named by an item that holds its file name, or the name without `.md`.
 bool names(std::string_view text, std::string_view file) {
-    if (text.contains(file)) {
-        return true;
-    }
     const auto stem = file.ends_with(".md") ? file.substr(0, file.size() - 3) : file;
-    return stem.size() >= 4 && text.contains(stem);
+    return holds(text, file) || (stem.size() >= 4 && holds(text, stem));
 }
 
 bool finished(std::string_view status) {
@@ -476,7 +488,7 @@ bool update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
             item.map.set("percent", std::to_string(percent));
             item.changed = true;
         }
-        sum += std::max(percent, 0);
+        sum += finished(status) ? 100 : std::max(percent, 0); // also where none is written
         ++count;
         started = started || status != "not_started";
         all_done = all_done && finished(status);
@@ -492,7 +504,8 @@ bool update_slices(Doc& doc, const std::vector<tools::TodoItem>& todo) {
     return all_done && list->unreadable() == 0;
 }
 
-// The lines of a section's value: what `key: []` or `key:` holds, ready for appended items.
+// The lines of a section's value: what `key: []`, `key: null` or `key:` holds, ready for appended
+// items.
 void open_list(Doc& doc, std::string_view key, std::string_view before) {
     auto at = doc.section(key);
     auto& lines = doc.lines();
@@ -502,7 +515,9 @@ void open_list(Doc& doc, std::string_view key, std::string_view before) {
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(where), std::format("{}:", key));
         return;
     }
-    if (trim(lines[at->first].substr(key.size() + 1)) == "[]") {
+    const std::string_view head = lines[at->first];
+    if (const auto value = trim(head.substr(key.size() + 1));
+        value == "[]" || value == "null" || value == "~") {
         lines[at->first] = std::format("{}:", key);
     }
 }
@@ -574,7 +589,9 @@ bool update_prs(Doc& doc, const std::vector<agent::PrEntry>& prs) {
         auto& map = item.map;
         const auto before = map.text();
         map.set("number", std::to_string(pr.number));
-        map.set("state", pr.state == "merged" || pr.state == "closed" ? pr.state : "open");
+        if (map.get("state") != "merged") { // for good, whatever a later run has not read yet
+            map.set("state", pr.state == "merged" || pr.state == "closed" ? pr.state : "open");
+        }
         if (!pr.base.empty() && !map.get("base")) {
             map.set("base", pr.base);
         }
@@ -707,16 +724,20 @@ void update_evidence(Doc& doc, const std::vector<std::string>& evidence) {
         --end;
     }
     std::vector<std::string> known;
+    std::string dash = "  - "; // as deep as the items that are there: YAML needs the same
     for (auto i = at->first + 1; i < end; ++i) {
         const auto item = trim(lines[i]);
         if (item.starts_with("- ")) {
+            if (known.empty()) {
+                dash = lines[i].substr(0, lines[i].find('-')) + "- ";
+            }
             known.push_back(proof_text(unquoted(item.substr(2))));
         }
     }
     std::vector<std::string> added;
     for (const auto& e : evidence) {
         if (auto line = proof_text(e); !std::ranges::contains(known, line)) {
-            added.push_back("  - " + yaml_quoted(line));
+            added.push_back(dash + yaml_quoted(line));
             known.push_back(std::move(line));
         }
     }
@@ -731,10 +752,15 @@ std::string with_mechanics(std::string_view yml, const PlanStatusFacts& facts) {
     const bool prs_landed = update_prs(doc, facts.prs);
     update_evidence(doc, facts.evidence);
     // Complete only when every slice is done and every PR of the plan landed: a done slice
-    // whose PR is still open is work in flight.
+    // whose PR is still open is work in flight, also when it was ticked before the PR was opened.
     const auto overall = doc.scalar("status").value_or("not_started");
+    const bool one_open = std::ranges::any_of(facts.prs, [](const agent::PrEntry& pr) {
+        return !pr.state.empty() && pr.state != "merged" && pr.state != "closed";
+    });
     if (slices_done && prs_landed && (overall == "not_started" || overall == "in_progress")) {
         doc.set_scalar("status", "complete");
+    } else if (overall == "complete" && one_open) {
+        doc.set_scalar("status", "in_progress");
     }
     if (!facts.today.empty()) {
         const auto before = doc.text();

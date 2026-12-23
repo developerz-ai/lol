@@ -996,9 +996,11 @@ constexpr std::array<std::string_view, 10> kAlwaysStripped{
     "GPG_TTY", // pinentry opens it even when the command has no terminal
 };
 
-// Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
-constexpr std::array<std::string_view, 20> kForced{
-    "CI=1",
+// Applied last, so neither the user's env nor lol's turns prompts or pagers back on. Not NO_COLOR
+// or CI: a project's own tests read them, and a green suite was red under lol alone (its colour
+// tests; new snapshots, which Bun, Jest and Vitest do not write in CI). Output loses its colours in
+// OutputCapture instead.
+constexpr std::array<std::string_view, 18> kForced{
     "GIT_TERMINAL_PROMPT=0",
     "GIT_PAGER=cat",
     "GH_PAGER=cat",
@@ -1011,7 +1013,6 @@ constexpr std::array<std::string_view, 20> kForced{
     "GCM_INTERACTIVE=never",
     "GH_PROMPT_DISABLED=1",
     "DEBIAN_FRONTEND=noninteractive",
-    "NO_COLOR=1",
     "TERM=dumb",
     "PIP_NO_INPUT=1",
     // Into a pipe Python holds its lines back until 8 KiB: a server's ready line never came, and

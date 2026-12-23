@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,8 +44,26 @@ using Words = std::vector<std::string>;
 // and the like.
 [[nodiscard]] std::span<const std::string> program_of(std::span<const std::string> words);
 
+// What `program` (git, gh) is told to do in a command, past the options before its verb: `gh -R o/r
+// pr merge 7` → `pr merge 7`. Empty for another program.
+[[nodiscard]] std::span<const std::string> told(std::span<const std::string> words,
+                                                std::string_view program);
+
+[[nodiscard]] bool starts(std::span<const std::string> words,
+                          std::initializer_list<std::string_view> with);
+
+// What a bash call printed, without the `exit=0 (3 ms)` the tool puts before it.
+[[nodiscard]] std::string_view printed_by(std::string_view result);
+
 // `command` as written, on one line: what a long text in it says after its first line is left out.
 [[nodiscard]] std::string one_line(std::string_view command);
+
+// The commands [first, last] for a reader: on one line, each cut at a screen's width.
+[[nodiscard]] std::string
+as_written(std::span<const Command> commands, std::size_t first, std::size_t last);
+// The same with the command beside them that hides how they ended: `make test || true`.
+[[nodiscard]] std::string
+with_what_hides(std::span<const Command> commands, std::size_t first, std::size_t last);
 
 // Where `cd to` leads from `from`, empty for where it all began: `app`, `lib` → `app/lib`. What
 // only the shell knows (`~/x`, `$DIR`) stays as written.

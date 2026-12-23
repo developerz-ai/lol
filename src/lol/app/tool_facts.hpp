@@ -4,6 +4,7 @@
 #include "lol/ui/panel.hpp"
 
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,26 +36,18 @@ namespace lol::app {
 [[nodiscard]] bool worth_showing(const provider::ToolCall& call,
                                  const provider::ToolResult& result);
 
-struct PrEvent {
-    int number = 0;
-    bool merged = false;
+// The text of the shell scripts a line runs, by their paths as scripts_run() has them.
+using Scripts = std::map<std::string, std::string, std::less<>>;
 
-    bool operator==(const PrEvent&) const = default;
-};
-
-// The pull requests that `pr_write` opened or merged, or `gh pr create` in bash opened: it prints
-// their URLs. That a shell line merged one is not told by it: GitHub can queue it.
-[[nodiscard]] std::vector<PrEvent> pr_events(const provider::ToolCall& call,
-                                             const provider::ToolResult& result);
-
-// The PRs of this repo that a `gh pr merge 7` in bash asked GitHub to merge, by their number.
-[[nodiscard]] std::vector<int> merges_asked(const provider::ToolCall& call,
-                                            const provider::ToolResult& result);
+// The files a `bash` call may run as shell scripts (`./ci.sh`, `sh tools/ci.sh`), seen from the
+// directory the line begins in.
+[[nodiscard]] std::vector<std::string> scripts_run(const provider::ToolCall& call);
 
 // The directories the commands of a `bash` call run in, and those of them it runs a check in, seen
 // from the one the line begins in (empty).
 [[nodiscard]] std::vector<std::string> dirs_worked_in(const provider::ToolCall& call);
-[[nodiscard]] std::vector<std::string> dirs_checked_in(const provider::ToolCall& call);
+[[nodiscard]] std::vector<std::string> dirs_checked_in(const provider::ToolCall& call,
+                                                       const Scripts& scripts = {});
 
 // The paths a `bash` call gives to `git worktree add`, as it writes them.
 [[nodiscard]] std::vector<std::string> opened_trees(const provider::ToolCall& call);
@@ -75,18 +68,22 @@ struct EditFact {
 // One of the checks a run is verified by (a test, a build, a gate), and how it ended.
 struct CheckFact {
     std::string command;       // `cd app && make test`, without where its output went
-    std::optional<int> exit{}; // unset: the shell line hides it (`make test || true`)
+    std::optional<int> exit{}; // unset: the shell line hides it, or the script it runs does
+    std::string hidden_by{};   // and how: `make test || true`
+    bool suite = false;        // a gate, a build or a whole suite, not one test out of it
     // Nothing else on the line ran before the last of its checks, or after the first of them.
     bool first = true;
     bool last = true;
     std::vector<std::string> dirs{}; // it ran in, as dirs_checked_in() has them
 };
 
-// The checks `call` ran, or may have run, in order. `shown` names a directory of the line (empty:
-// the one it began in) for the reader; without it they are as the line has them.
+// The checks `call` ran, or may have run, in order; a script that runs one is one. `shown` names a
+// directory of the line (empty: the one it began in) for the reader; without it they are as the
+// line has them.
 [[nodiscard]] std::vector<CheckFact>
 check_facts(const provider::ToolCall& call,
             const provider::ToolResult& result,
-            const std::function<std::string(const std::string&)>& shown = {});
+            const std::function<std::string(const std::string&)>& shown = {},
+            const Scripts& scripts = {});
 
 } // namespace lol::app

@@ -230,4 +230,8 @@ TEST_CASE("ledger: a CI verdict is of the head it was read on; a new head has no
     ledger.upsert(PrEntry{.number = 7, .head_sha = "bbb2222", .ci = "pending"});
     ledger.upsert(PrEntry{.number = 7, .state = "open"}); // no head said: the verdict stays
     CHECK(ledger.entries().front().ci == "pending");
+    // Its whole name after the short one: the same head, no push and no round of review.
+    ledger.upsert(PrEntry{.number = 7, .head_sha = "bbb2222333344445555"});
+    CHECK(ledger.entries().front().ci == "pending");
+    CHECK(ledger.entries().front().review_round == 1);
 }

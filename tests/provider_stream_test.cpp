@@ -98,7 +98,7 @@ TEST_CASE("stream: an HTTP error keeps status, body and headers", "[provider][st
     CHECK(lol::net::find_header(r.error().headers, "retry-after") == "3");
     CHECK(is_retryable(r.error()));
     const auto said = describe(r.error());
-    CHECK(said.starts_with("anthropic/m: 429 http — "));
+    CHECK(said.starts_with("anthropic/m: 429 — "));
     CHECK(said.ends_with(" (rate_limit_error)"));
     CHECK_FALSE(said.contains('{'));
 }
@@ -346,7 +346,22 @@ TEST_CASE("describe: the provider's own message and code, not its JSON", "[provi
         Case{R"({"unknown":true})", R"({"unknown":true})"}, // nothing recognised: as it is
         Case{R"({"error":{"message":"a\u001b[2J\u0007b\u009bc\r\nd"}})", "a [2J b c d"});
     const Error e{.kind = ErrorKind::http, .status = 402, .body = c.body};
-    CHECK(describe(e) == std::string{"402 http — "} + c.want);
+    CHECK(describe(e) == std::string{"402 — "} + c.want);
+}
+
+TEST_CASE("describe: no slash without a model, no kind where the server says more",
+          "[provider][error]") {
+    CHECK(describe(Error{.kind = ErrorKind::http,
+                         .status = 401,
+                         .message = "the key was refused",
+                         .provider = "env.anthropic"}) == "env.anthropic: 401 the key was refused");
+    CHECK(describe(Error{.kind = ErrorKind::http,
+                         .status = 402,
+                         .body = R"({"error":{"message":"Your credit balance is too low"}})",
+                         .provider = "work",
+                         .model = "m"}) == "work/m: 402 — Your credit balance is too low");
+    CHECK(describe(Error{.kind = ErrorKind::http, .status = 503}) == "503 http");
+    CHECK(describe(Error{.kind = ErrorKind::truncated}) == "truncated");
 }
 
 TEST_CASE("describe: a long message is cut at a character, its code kept", "[provider][error]") {

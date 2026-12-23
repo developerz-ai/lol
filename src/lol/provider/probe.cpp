@@ -72,7 +72,11 @@ ListShape model_list_shape(std::string_view body) {
     return o->contains("has_more") ? ListShape::anthropic : ListShape::openai;
 }
 
-Dialect pick_dialect(const Capabilities& caps, std::string_view model) {
+Dialect
+pick_dialect(const Capabilities& caps, std::string_view model, std::optional<Dialect> said) {
+    if (said) {
+        return *said;
+    }
     if (caps.anthropic &&
         (detail::is_claude(model) || (!caps.openai_chat && !caps.openai_responses))) {
         return Dialect::anthropic;
@@ -170,8 +174,12 @@ probe(Transport& transport, KvCache& cache, const Endpoint& endpoint) {
         caps.openai_chat = true;
         caps.openai_responses = host_of(endpoint.base_url) == "api.openai.com";
         // A router listing Claude models may also speak the Anthropic format: one token to see.
-        if (const auto claude = listed ? first_claude_id(list->body) : std::string{};
-            !claude.empty()) {
+        // One that says how it bills a model (multi-ai-router) speaks it, whatever it lists today
+        // and also while its Claude accounts are spent.
+        if (listed && list->body.contains("\"billing_class\"")) {
+            caps.anthropic = true;
+        } else if (const auto claude = listed ? first_claude_id(list->body) : std::string{};
+                   !claude.empty()) {
             const boost::json::object body{
                 {"model", claude},
                 {"max_tokens", 1},

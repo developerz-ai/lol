@@ -166,6 +166,7 @@ struct Rig {
     std::function<std::string(std::string_view)> scrub;
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     asio::any_io_executor blocking{}; // none: spills and reloads run inline
+    Shell* git = nullptr;             // the members' shell; null = shell
     std::atomic<int> arrived{0};      // members in `hold`
     std::atomic<bool> release{false}; // lets every `hold` go
 
@@ -222,7 +223,7 @@ struct Rig {
                             HiveDeps{.model = provider,
                                      .tools = tools,
                                      .observer = observer,
-                                     .shell = shell,
+                                     .shell = git != nullptr ? *git : shell,
                                      .post = post,
                                      .ownership = ownership,
                                      .staff = staff,
@@ -1301,6 +1302,184 @@ TEST_CASE("hive: an Esc while an evicted member's history is read back stops its
     INFO(out.result.content);
     CHECK(out.result.is_error);
     CHECK(out.result.content.contains("cancelled"));
+}
+
+namespace {
+
+struct StoppedReload {
+    bool at_once = false; // it ended while the only slot was still another's
+    std::string report;
+};
+
+// The only slot is taken by one that works on; the follow-up of an evicted member is stopped while
+// its history is read back.
+asio::awaitable<StoppedReload> stop_during_reload(std::shared_ptr<Hive> hive,
+                                                  Rig& rig,
+                                                  asio::thread_pool& pool,
+                                                  std::shared_ptr<std::promise<void>> held) {
+    for (int i = 0; i < 6; ++i) {
+        (void)co_await task(hive, {{"prompt", std::format("job {}", i)}});
+    }
+    (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
+    auto ex = co_await asio::this_coro::executor;
+    asio::steady_timer timer(ex);
+    while (rig.arrived.load() == 0) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+    }
+    auto gate = held->get_future().share();
+    asio::post(pool, [gate] { gate.wait(); });
+    const auto main_box = rig.post.join("main");
+    (void)main_box->drain();
+    auto follow = asio::co_spawn(
+        ex, task(hive, {{"id", "worker:1"}, {"prompt", "more"}}, "f"), asio::use_future);
+    for (bool stopped = false; !stopped;) { // an error until the follow-up is admitted
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+        stopped = !(co_await task(hive, {{"id", "worker:1"}, {"stop", true}}, "s")).result.is_error;
+    }
+    held->set_value();
+    StoppedReload out;
+    for (int i = 0; i < 500 && !out.at_once; ++i) {
+        timer.expires_after(2ms);
+        co_await timer.async_wait(asio::use_awaitable);
+        for (const auto& mail : main_box->drain()) {
+            if (mail.from == "worker:1") {
+                out.at_once = true;
+                out.report = mail.text;
+            }
+        }
+    }
+    rig.release = true;
+    (void)co_await asio::co_spawn(
+        ex,
+        [](std::future<CallOutcome>& f) -> asio::awaitable<void> {
+            asio::steady_timer t(co_await asio::this_coro::executor);
+            while (f.wait_for(0ms) != std::future_status::ready) {
+                t.expires_after(2ms);
+                co_await t.async_wait(asio::use_awaitable);
+            }
+        }(follow),
+        asio::as_tuple(asio::use_awaitable));
+    co_return out;
+}
+
+} // namespace
+
+TEST_CASE("hive: a follow-up stopped while its history is read back waits for no slot",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    asio::thread_pool pool{1};
+    auto held = std::make_shared<std::promise<void>>();
+    rig.blocking = pool.get_executor();
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return first_text(req).starts_with("hold") && req.messages.size() == 1
+                   ? calls({call("h", "hold", {})})
+                   : say("Status: done");
+    });
+    const auto out = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return stop_during_reload(std::move(hive), rig, pool, held);
+    });
+    pool.join();
+    CHECK(out.at_once);
+    CHECK(out.report.contains("cancelled before it started"));
+}
+
+namespace {
+
+// git, asked once the worker has said its last word: main's follow-up comes just then.
+class FollowUpDuringAudit final : public Shell {
+public:
+    explicit FollowUpDuringAudit(Shell& inner) : inner_(inner) {}
+
+    asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
+                                                                 fs::path cwd) override {
+        if (const auto hive = main_of.lock();
+            hive && command.starts_with("git status") && answered && !asked_.exchange(true)) {
+            said = (co_await task(hive, {{"id", "worker:src"}, {"prompt", "and the docs"}}, "f"))
+                       .result;
+        }
+        co_return co_await inner_.run(std::move(command), std::move(cwd));
+    }
+
+    std::weak_ptr<Hive> main_of;
+    std::atomic<bool> answered{false};
+    lol::provider::ToolResult said;
+
+private:
+    Shell& inner_;
+    std::atomic<bool> asked_{false};
+};
+
+} // namespace
+
+TEST_CASE("hive: a follow-up to one whose work is being looked over is told so", "[agent][hive]") {
+    Rig rig;
+    FollowUpDuringAudit git(rig.shell);
+    rig.git = &git;
+    rig.provider.respond([&git](const auto&) {
+        git.answered = true;
+        return FakeProvider::Reply(say("Status: done"));
+    });
+    (void)with_hive(rig, [&git](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        git.main_of = hive;
+        co_return co_await task(hive,
+                                {{"prompt", "x"}, {"files_owned", boost::json::array{"src/**"}}});
+    });
+    INFO(git.said.content);
+    CHECK(git.said.is_error);
+    // Failure first: "no agent named worker:src", of one that still holds its files.
+    CHECK(git.said.content.contains("worker:src has just ended"));
+    CHECK_FALSE(git.said.content.contains("no agent"));
+}
+
+TEST_CASE("hive: a word to one whose follow-up waits for a slot is read when it starts",
+          "[agent][hive][concurrency]") {
+    Rig rig;
+    rig.width = 1;
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return first_text(req).starts_with("hold") && req.messages.size() == 1
+                   ? calls({call("h", "hold", {})})
+                   : say("Status: done, told: " + last_text(req));
+    });
+    const auto said = with_hive(
+        rig, [&rig](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            const auto box = rig.post.join("main");
+            std::vector<std::string> out;
+            (void)co_await task(hive, {{"prompt", "job"}});
+            (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
+            asio::steady_timer timer(co_await asio::this_coro::executor);
+            const auto nap = [&timer] {
+                timer.expires_after(2ms);
+                return timer.async_wait(asio::use_awaitable);
+            };
+            while (rig.arrived.load() == 0) {
+                co_await nap();
+            }
+            // The only slot is taken: this one stands in line.
+            (void)co_await task(
+                hive, {{"id", "worker:1"}, {"prompt", "more"}, {"background", true}}, "f");
+            const auto word = co_await task(hive, {{"id", "worker:1"}, {"prompt", "use b"}}, "w");
+            out.push_back(word.result.content);
+            rig.release = true;
+            while (box->expected() > 0) {
+                co_await nap();
+            }
+            std::string mail;
+            for (const auto& m : box->drain()) {
+                mail += m.text + "\n";
+            }
+            out.push_back(mail);
+            co_return out;
+        });
+    // Failure first: "no agent named worker:1; live: main, worker:2".
+    CHECK(said.at(0).starts_with("delivered at worker:1's next tool boundary"));
+    INFO(said.at(1));
+    const bool read = std::ranges::any_of(rig.provider.requests(), [](const auto& r) {
+        return first_text(r).starts_with("job") && all_text(r.messages).contains("use b");
+    });
+    CHECK((read || said.at(1).contains("use b")));
 }
 
 // ---- one big ask -------------------------------------------------------------------------------

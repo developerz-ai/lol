@@ -118,6 +118,10 @@ public:
     [[nodiscard]] virtual bool leaving() const { return false; }
 };
 
+// What the user entered, as the scrollback keeps it: a blank row, then the text in bold behind the
+// prompt's mark, so a reader who scrolls back finds where each ask begins.
+[[nodiscard]] std::vector<std::string> asked_rows(std::string_view line, const Style& style);
+
 // Whether the line editor works on a terminal of this kind (the raw getenv("TERM")). Where it does
 // not, it reads plain lines, which the terminal itself echoes and edits.
 [[nodiscard]] bool can_edit(const char* term) noexcept;

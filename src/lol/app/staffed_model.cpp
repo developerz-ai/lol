@@ -2,9 +2,7 @@
 
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
-#include "lol/provider/catalog.hpp"
 #include "lol/provider/error.hpp"
-#include "lol/provider/router.hpp"
 
 #include <algorithm>
 #include <format>
@@ -57,7 +55,7 @@ bool StaffedModel::dearer(std::string_view ref) const {
 }
 
 bool StaffedModel::over_limit(std::string_view agent) const {
-    return above_spent_ >= above_limit_ || (is_planner(agent) && plan_spent_ >= limits_.plan);
+    return above_spent_ >= limits_.above || (is_planner(agent) && plan_spent_ >= limits_.plan);
 }
 
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
@@ -88,18 +86,15 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     return main;
 }
 
-void StaffedModel::count(std::string_view ref,
-                         std::string_view agent,
-                         const provider::Usage& usage) {
-    const auto price = deps_.price(ref);
-    if (!price || !deps_.staff.picked(ref) || !dearer(ref)) {
+void StaffedModel::on_usage(const provider::UsageRecord& record) {
+    const auto ref = std::format("{}/{}", record.provider, record.model);
+    if (!record.ceiling_usd || !deps_.staff.picked(ref) || !dearer(ref)) {
         return;
     }
-    const auto cost = provider::cost_ceiling(usage, *price);
     const std::scoped_lock lock(mutex_);
-    above_spent_ += cost;
-    if (is_planner(agent)) {
-        plan_spent_ += cost;
+    above_spent_ += *record.ceiling_usd;
+    if (is_planner(record.agent)) {
+        plan_spent_ += *record.ceiling_usd;
     }
 }
 
@@ -150,9 +145,6 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         sent.wait_out_outages = true;
         reply = co_await deps_.model.stream(sent, sink);
     }
-    if (reply) {
-        count(sent.model, request.agent, reply->usage);
-    }
     co_return reply;
 }
 
@@ -165,16 +157,10 @@ boost::asio::awaitable<agent::ModelLimits> StaffedModel::limits(std::string ref)
 
 void StaffedModel::begin_run() {
     const std::scoped_lock lock(mutex_);
-    above_limit_ = limits_.above;
     plan_spent_ = 0;
     above_spent_ = 0;
     told_ = false;
     planning_ = false;
-}
-
-void StaffedModel::expect(double run_usd) {
-    const std::scoped_lock lock(mutex_);
-    above_limit_ = std::min(above_limit_, run_usd / 2);
 }
 
 double StaffedModel::spent_above() const {

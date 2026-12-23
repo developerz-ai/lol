@@ -7,10 +7,16 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <format>
+#include <map>
+#include <optional>
+#include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -129,6 +135,64 @@ TEST_CASE("ownership: a roster of thousands of paths is one short line", "[agent
     const auto capped = crowd.roster("main");
     CHECK(capped.size() < kRosterBytes + 64);
     CHECK(capped.ends_with("more agents"));
+}
+
+TEST_CASE("ownership: whatever is claimed, the index answers as each glob on its own would",
+          "[agent][ownership]") {
+    TempDir dir;
+    std::mt19937_64 dice{7};
+    const auto pick = [&dice](std::size_t n) { return dice() % n; };
+    constexpr std::array<std::string_view, 7> kNames{"a", "b", "a-b", "a.c", "*", "?", "{a,b}"};
+    // `a/b`, `a-b/*/a`, `**/a.c`, `a/**`; without `wild` a path.
+    const auto any = [&](bool wild) {
+        std::string out = wild && pick(6) == 0 ? "**/" : "";
+        for (auto n = 1 + pick(3); n > 0; --n) {
+            out += std::string(kNames.at(pick(wild ? kNames.size() : 4))) + (n > 1 ? "/" : "");
+        }
+        return out + (wild && pick(6) == 0 ? "/**" : "");
+    };
+    for (int board = 0; board < 60; ++board) {
+        Ownership own{dir.path()};
+        std::map<std::string, std::vector<std::string>> held;
+        for (int turn = 0; turn < 12; ++turn) {
+            const auto agent = std::format("w{}", pick(5));
+            if (pick(5) == 0) {
+                own.release(agent);
+                held.erase(agent);
+            }
+            std::vector<std::string> globs;
+            for (auto n = 1 + pick(3); n > 0; --n) {
+                globs.push_back(any(pick(2) == 0));
+            }
+            bool free = true;
+            for (const auto& [holder, theirs] : held) {
+                for (const auto& mine : globs) {
+                    free = free && (holder == agent ||
+                                    std::ranges::none_of(theirs, [&](const std::string& g) {
+                                        return globs_overlap(mine, g).value_or(true);
+                                    }));
+                }
+            }
+            const auto claimed = own.claim(agent, globs);
+            INFO(agent << " claims " << globs.front() << " and " << globs.size() - 1
+                       << " more: " << (claimed ? std::string("free") : claimed.error()));
+            REQUIRE(claimed.has_value() == free);
+            if (free) {
+                held[agent] = globs;
+            }
+            const auto path = any(false);
+            std::optional<std::string> owner;
+            for (const auto& [holder, theirs] : held) {
+                if (std::ranges::any_of(theirs, [&](const std::string& g) {
+                        return glob_match_anchored(g, path);
+                    })) {
+                    owner = holder;
+                }
+            }
+            INFO(path);
+            REQUIRE(own.owner_of(path) == owner);
+        }
+    }
 }
 
 TEST_CASE("ownership: claims, writes and releases from many threads keep one owner per path",

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/app/error.hpp"
+#include "lol/app/provider_fix.hpp"
 #include "lol/config/config.hpp"
 
 #include <expected>
@@ -38,7 +39,7 @@ struct InitIo {
 
 // The live check: the provider's model ids (resolving its key spec), or why not.
 using ListModels =
-    std::function<std::expected<std::vector<std::string>, std::string>(const config::Provider&)>;
+    std::function<std::expected<std::vector<std::string>, NoList>(const config::Provider&)>;
 
 // Persists the default model ref (`provider/model`) where /model keeps it (lol.db); empty
 // forgets it.

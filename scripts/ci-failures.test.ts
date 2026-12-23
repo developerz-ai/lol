@@ -161,7 +161,7 @@ test('the local repro of a job: its bin/ci leg, or none', () => {
   expect(reproFor('bin/check (tidy-2)', legs, 7)).toBe('bin/ci tidy-2');
   expect(reproFor('bin/check (msvc)', legs, 7)).toBe('');
   expect(reproFor('revert-guard', legs, 7)).toBe('bin/ci revert-guard 7');
-  expect(reproFor('bin/check (lint)', ['lint'], 7)).toBe('bin/ci lint'); // public-tree runs in the lint leg
+  expect(reproFor('lint', ['gcc-14'], 7)).toBe('bin/ci lint');
   expect(reproFor('check', legs, 7)).toBe('');
 });
 

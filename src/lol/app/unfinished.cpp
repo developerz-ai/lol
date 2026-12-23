@@ -1,5 +1,6 @@
 #include "lol/app/unfinished.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
 
 #include <boost/json/parse.hpp>
@@ -173,10 +174,21 @@ json::object json_of(const SoFar& so_far) {
     }
     json::array checks;
     for (const auto& c : so_far.checks) {
-        checks.push_back(json::object{{"command", c.command}, {"exit", c.exit}});
+        json::object check{{"command", c.command}, {"exit", c.exit}};
+        if (!c.hidden_by.empty()) {
+            check["hidden_by"] = c.hidden_by;
+        }
+        checks.push_back(std::move(check));
+    }
+    json::array prs;
+    for (const auto& pr : so_far.other_prs) {
+        prs.push_back(json::object{
+            {"repo", pr.repo}, {"number", pr.number}, {"state", pr.state}, {"url", pr.url}});
     }
     json::object o{{"files", std::move(files)},
                    {"checks", std::move(checks)},
+                   {"other_prs", std::move(prs)},
+                   {"unknown", array_of(so_far.unknown)},
                    {"worked_ms", so_far.worked.count()},
                    {"subs_before", so_far.subs_before},
                    {"estimated", so_far.estimated},
@@ -199,7 +211,8 @@ SoFar so_far_at(const json::object& run) {
     if (o == nullptr) {
         return {.older = true};
     }
-    SoFar out{.worked = std::chrono::milliseconds{number_at(*o, "worked_ms").value_or(0)},
+    SoFar out{.unknown = list_at(*o, "unknown"),
+              .worked = std::chrono::milliseconds{number_at(*o, "worked_ms").value_or(0)},
               .usage_after = number_at(*o, "usage_after"),
               .subs_before = number_at(*o, "subs_before").value_or(0),
               .estimated = flag_at(*o, "estimated"),
@@ -223,7 +236,15 @@ SoFar so_far_at(const json::object& run) {
                              .removed = small(f, "removed")});
     });
     each("checks", [&](const json::object& c) {
-        out.checks.push_back({.command = text_at(c, "command"), .exit = small(c, "exit")});
+        out.checks.push_back({.command = text_at(c, "command"),
+                              .exit = small(c, "exit"),
+                              .hidden_by = text_at(c, "hidden_by")});
+    });
+    each("other_prs", [&](const json::object& pr) {
+        out.other_prs.push_back({.repo = text_at(pr, "repo"),
+                                 .number = small(pr, "number"),
+                                 .state = text_at(pr, "state"),
+                                 .url = text_at(pr, "url")});
     });
     return out;
 }
@@ -288,7 +309,11 @@ std::string to_json(const WorkState& state) {
         todo.push_back(std::move(entry));
     }
     o["todo"] = std::move(todo);
-    return json::serialize(o);
+    if (!state.sent.model.empty()) {
+        o["sent"] = to_json(state.sent);
+    }
+    // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
+    return simd::valid_utf8(json::serialize(o));
 }
 
 WorkState work_state_from(std::string_view text) {
@@ -344,6 +369,9 @@ WorkState work_state_from(std::string_view text) {
                                                      .left_out = flag_at(*item, "left_out")});
             }
         }
+    }
+    if (const auto* v = o->if_contains("sent"); v != nullptr) {
+        state.sent = sent_from(*v);
     }
     return state;
 }

@@ -296,6 +296,9 @@ TEST_CASE("app checks: a check run again with an end nobody knows is no longer t
         r.bash("cd app && make test"); // another one
         r.bash(again);
         CHECK(r.checks() == Names{"make lint", "cd app && make test"});
+        const auto told = r.facts->check_rows();
+        REQUIRE(told.unknown.size() == 1);
+        CHECK(told.unknown[0].contains("(result hidden: make "));
         r.bash("make test");
         CHECK(r.checks() == Names{"make lint", "cd app && make test", "make test"});
     }

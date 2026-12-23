@@ -29,7 +29,7 @@ namespace lol::tools::gitq {
 [[nodiscard]] std::vector<std::string> parse_generated(std::string_view check_attr_z);
 
 // What git tracks under `root` among the prunable names, minus what .gitattributes marks
-// linguist-generated or linguist-vendored. nullptr outside a repo.
+// linguist-generated or linguist-vendored. nullptr outside a repo. Kept until the index changes.
 [[nodiscard]] boost::asio::awaitable<
     std::expected<std::shared_ptr<const search::Tracked>, std::string>>
 tracked_prunables(std::filesystem::path root, const Ctx& ctx);

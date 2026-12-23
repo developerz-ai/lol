@@ -38,6 +38,9 @@ struct CompactPolicy {
 // they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
 inline constexpr std::int64_t kBigWindow = 500'000;
 inline constexpr double kBigWindowRatio = 0.60;
+// Where a longer prompt costs more, all of it (ModelLimits::dear_from), it compacts this much (in
+// %) before that: room for the summary's own request, and little to lose if the run ends here.
+inline constexpr std::int64_t kBeforeDearPercent = 3;
 inline constexpr std::int64_t kKeepVerbatimTokens = 20'000;
 inline constexpr std::size_t kElideAfterTurns = 10;
 // A hand-over compacts from here on; below, the summary costs more than it saves (contracts § 11).
@@ -54,9 +57,13 @@ inline constexpr std::int64_t kAfterCompactPercent = 60;
 // From this share of the threshold (in %), superseded and stale reads are elided early.
 inline constexpr std::int64_t kEarlyElidePercent = 50;
 
-// Tokens at which this window compacts; nullopt = never (`off`).
-[[nodiscard]] std::optional<std::int64_t>
-compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output);
+// Tokens at which this window compacts; nullopt = never (`off`). `dear_from`: the prompt size from
+// which the model's price is higher for the whole request, 0 = one price. A percentage the user
+// set stands as it is.
+[[nodiscard]] std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
+                                                            std::int64_t window,
+                                                            std::int64_t max_output,
+                                                            std::int64_t dear_from = 0);
 
 // History size in tokens: the last reported usage plus ~4 bytes/token for what came after.
 [[nodiscard]] std::int64_t estimate_tokens(const provider::Messages& history);
@@ -201,12 +208,16 @@ public:
     // model the summary sends the same system, tools and thinking, so the history before it is a
     // cache read; on another model nothing of it is cached, so no cache mark is sent.
     // `on_switch`: told when another model of the list stands in (failover_notice).
+    // `as_sent`: the history as the last request sent it, where `history` had results elided since.
+    // Still cached by the vendor, it is what the same model reads for the summary, ten times
+    // cheaper than the rewritten one, when it fits; empty: `history` itself.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(provider::Messages& history,
               const provider::Request& like,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens,
-              OnSwitch on_switch = {});
+              OnSwitch on_switch = {},
+              provider::Messages as_sent = {});
 
     // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>

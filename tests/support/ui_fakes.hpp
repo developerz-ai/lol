@@ -25,9 +25,9 @@ namespace lol::ui::test {
 
 // The subset of a VT100/xterm the UI emits: printable UTF-8 with autowrap, CR, LF (scrolling into
 // a history), BEL, DECSC/DECRC, CUP, CUU/CUD/CUF/CUB, CHA, VPA, ED 0, EL 0/2, IL, DL, SGR
-// (ignored), private modes (counted), OSC 2 (title). Unknown sequences fail the test: the UI should
-// not emit them. Where terminals differ it is tmux: what a clear from the first cell removes goes
-// to the history, and resize() drops, scrolls and wraps rows as tmux does.
+// (ignored), private modes (counted), OSC 2 (title), OSC 8 (links). Unknown sequences fail the
+// test: the UI should not emit them. Where terminals differ it is tmux: what a clear from the first
+// cell removes goes to the history, and resize() drops, scrolls and wraps rows as tmux does.
 class Vt {
 public:
     Vt(std::size_t rows, std::size_t cols) : rows_(rows), cols_(cols), grid_(rows, blank_row()) {}
@@ -129,6 +129,11 @@ public:
 
     [[nodiscard]] const std::string& title() const { return title_; }
 
+    // What it was given to click on, in the order written: the text and where it leads.
+    [[nodiscard]] const std::vector<std::pair<std::string, std::string>>& links() const {
+        return links_;
+    }
+
     [[nodiscard]] int bells() const { return bells_; }
 
     [[nodiscard]] int sync_begins() const { return sync_begins_; }
@@ -224,6 +229,9 @@ private:
     }
 
     void put(std::string_view glyph, std::size_t width) {
+        if (in_link_) {
+            links_.back().first += glyph;
+        }
         if (wrap_pending_) {
             col_ = 0;
             grid_[row_].wraps = true;
@@ -394,15 +402,20 @@ private:
                 return j + 1;
             }
             if (s[1] == ']') {
-                const auto bel = s.find('\a');
-                if (bel == std::string_view::npos) {
+                const auto end = std::min(s.find('\a'), s.find("\x1b\\"));
+                if (end == std::string_view::npos) {
                     return 0;
                 }
-                const auto body = s.substr(2, bel - 2);
+                const auto body = s.substr(2, end - 2);
                 if (body.starts_with("2;") || body.starts_with("0;")) {
                     title_ = std::string{body.substr(2)};
+                } else if (body.starts_with("8;;")) {
+                    in_link_ = body.size() > 3;
+                    if (in_link_) {
+                        links_.emplace_back("", body.substr(3));
+                    }
                 }
-                return bel + 1;
+                return end + (s[end] == '\a' ? 1 : 2);
             }
             FAIL("unexpected escape: ESC " << s[1]);
             return 2;
@@ -446,6 +459,8 @@ private:
     bool wrap_pending_ = false;
     std::pair<std::size_t, std::size_t> saved_{0, 0};
     std::string title_;
+    std::vector<std::pair<std::string, std::string>> links_;
+    bool in_link_ = false;
     std::vector<std::string> kept_titles_;
     std::vector<std::size_t> asked_;
     std::string pending_;
@@ -471,6 +486,14 @@ public:
 
     [[nodiscard]] std::optional<Size> size() const override { return vt_.size(); }
 
+    [[nodiscard]] std::size_t taken() const override { return taken_; }
+
+    // lol is stopped, a shell writes `shown` to the terminal, and lol goes on.
+    void stop(std::string_view shown) {
+        vt_.feed(shown);
+        ++taken_;
+    }
+
     [[nodiscard]] const std::string& bytes() const { return bytes_; }
 
     [[nodiscard]] const Vt& vt() const { return vt_; }
@@ -485,6 +508,7 @@ private:
     Vt vt_;
     bool fail_ = false;
     int writes_ = 0;
+    std::size_t taken_ = 0;
     std::string bytes_;
 };
 

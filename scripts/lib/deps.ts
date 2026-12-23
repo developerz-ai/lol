@@ -15,7 +15,7 @@ const STORAGE = ['net', 'store', 'config', ...LEAVES] as const;
 export const RULE: Readonly<Record<string, readonly string[]>> = {
   app: ['ui', 'agent', 'cli', 'update', 'tools', 'guards', 'provider', 'prompt', ...STORAGE],
   ui: LEAVES,
-  cli: LEAVES,
+  cli: ['tools', ...LEAVES],
   agent: ['tools', 'guards', 'provider', 'prompt', ...STORAGE],
   tools: ['guards', ...STORAGE],
   guards: ['tools', ...STORAGE],
@@ -29,8 +29,12 @@ export const RULE: Readonly<Record<string, readonly string[]>> = {
   proc: [],
 };
 
-/** Edges the rule allows only through some headers: guards sit in the tools tier, on fs and walk. */
+/**
+ * Edges the rule allows only through some headers: guards sit in the tools tier, on fs and walk; the
+ * command line on near.hpp (did you mean …).
+ */
 export const ONLY_HEADERS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  cli: { tools: ['src/lol/tools/near.hpp'] },
   guards: { tools: ['src/lol/tools/fs.hpp', 'src/lol/tools/walk.hpp'] },
 };
 

@@ -71,6 +71,12 @@ struct ModelInfo {
     // How a gateway bills the key for it: "subscription", "metered", "free"; empty = not said. A
     // subscription's price is what the same tokens would cost metered, not what is paid.
     std::string billing{};
+    // What a gateway says answers for the id where the id alone would mislead: the model an alias
+    // stands for ("sonnet", "coder"), else the seller behind a name that says no vendor. Empty:
+    // the id says it (Request::stands_for).
+    std::string stands_for{};
+    // The format a gateway says loses nothing on the way to this model; unset: not said.
+    std::optional<Dialect> dialect{};
 
     bool operator==(const ModelInfo&) const = default;
 };

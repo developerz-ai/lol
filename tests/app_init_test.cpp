@@ -51,16 +51,19 @@ struct User {
     }
 };
 
+NoList refused(std::string why) {
+    return {.why = std::move(why), .look = {}, .change = {}, .key = true};
+}
+
 // The live check: "good-key" works, and no key on localhost; anything else is a 401.
 ListModels fake_catalog() {
-    return
-        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
-            if (p.key != "good-key" && !p.key.starts_with('$') &&
-                !(p.key.empty() && p.url.starts_with("http://localhost"))) {
-                return std::unexpected(std::string{"401 unauthorized: invalid key"});
-            }
-            return std::vector<std::string>{"glm-5.4", "claude-opus-5-5", "claude-sonnet-5"};
-        };
+    return [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
+        if (p.key != "good-key" && !p.key.starts_with('$') &&
+            !(p.key.empty() && p.url.starts_with("http://localhost"))) {
+            return std::unexpected(refused("401 unauthorized: invalid key"));
+        }
+        return std::vector<std::string>{"glm-5.4", "claude-opus-5-5", "claude-sonnet-5"};
+    };
 }
 
 } // namespace
@@ -100,6 +103,7 @@ TEST_CASE("app: init retries a bad key, then saves 0600 with the default model",
     REQUIRE(r.has_value());
     CHECK(user.secrets == 2); // the key is read hidden, and asked again after the 401
     CHECK(user.heard("✗ mar: 401 unauthorized"));
+    CHECK(user.heard("try another key"));
     CHECK(user.heard("✓ mar: 3 models"));
     CHECK(saved_default == "mar/claude-opus-5-5");
 
@@ -111,6 +115,77 @@ TEST_CASE("app: init retries a bad key, then saves 0600 with the default model",
     struct stat st{};
     REQUIRE(::stat(file.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
+}
+
+TEST_CASE("app: init asks for the url again when the url is what failed, not the key",
+          "[app][init]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    std::vector<std::string> sent;
+    const ListModels web =
+        [&](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
+        sent.push_back(p.url + " " + p.key);
+        if (!p.url.ends_with("/api")) {
+            return std::unexpected(NoList{.why = "200 model list is not JSON",
+                                          .look = "its url must be that of an API",
+                                          .change = {},
+                                          .key = false});
+        }
+        return fake_catalog()(p);
+    };
+    const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
+
+    SECTION("the key that was typed stays with its server") {
+        User user{.answers = {"other",
+                              "mar",
+                              "https://m.example",
+                              "good-key",
+                              "https://m.example/api",
+                              "",
+                              "",
+                              ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        const auto r = run_init(file, user.io(), web, ok);
+        INFO((r ? std::string{} : r.error().message));
+        REQUIRE(r.has_value());
+        CHECK(user.heard("✗ mar: 200 model list is not JSON"));
+        CHECK(user.heard("its url must be that of an API"));
+        CHECK(std::ranges::count(user.prompts, "  url [https://m.example] > ") == 1);
+        CHECK(lol::config::load(file).value().providers.at(0).url == "https://m.example/api");
+        CHECK(sent.back() == "https://m.example/api good-key");
+    }
+    SECTION("another server gets no key by an Enter, the preset's neither") {
+        User user{.answers = {"openrouter", "", "", "https://other.example/api", ""},
+                  .prompts = {},
+                  .said = {},
+                  .secrets = 0};
+        CHECK_FALSE(run_init(file, user.io(), web, ok).has_value()); // the answers end
+        CHECK(sent == std::vector<std::string>{"https://openrouter.ai/api/v1 $OPENROUTER_API_KEY",
+                                               "https://other.example/api "});
+    }
+}
+
+TEST_CASE("app: init takes a provider by its name, as far as it is typed", "[app][init]") {
+    const auto picked = [](std::string line) {
+        const TempDir dir;
+        const auto file = dir.path() / "config.toml";
+        User user{
+            .answers = {std::move(line), "", "", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        const auto done =
+            run_init(file,
+                     user.io(),
+                     fake_catalog(),
+                     [](std::string_view) -> std::expected<void, std::string> { return {}; });
+        return done ? lol::config::load(file).value().providers.at(0).name : std::string{};
+    };
+    CHECK(picked("3") == "anthropic");
+    CHECK(picked("Anthropic") == "anthropic");
+    CHECK(picked("z.ai") == "zai");
+    CHECK(picked("openr") == "openrouter");
+    CHECK(picked("open").empty()); // openrouter or openai: asked again
+    CHECK(picked("8").empty());
 }
 
 TEST_CASE("app: init takes no key as keyless when the live check passes", "[app]") {
@@ -144,9 +219,9 @@ TEST_CASE("app: init saves a remote gateway that takes no key as keyless", "[app
               .secrets = 0};
     // A free gateway: any key at all is refused.
     const ListModels keyless_only =
-        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
         if (!p.key.empty()) {
-            return std::unexpected(std::string{"401 invalid token"});
+            return std::unexpected(refused("401 invalid token"));
         }
         return std::vector<std::string>{"auto/free"};
     };
@@ -372,7 +447,7 @@ TEST_CASE("app: an exact provider/model default wins over a router listing that 
     const auto r = run_init(
         file,
         user.io(),
-        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, std::string> {
+        [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
             return std::vector<std::string>{p.name == "router" ? "acme/model" : "model"};
         },
         [&](std::string_view ref) -> std::expected<void, std::string> {
@@ -450,8 +525,8 @@ TEST_CASE("app: init replace with two Enters keeps the key; '-' makes it keyless
     SECTION("a url on another origin never gets the old key") {
         start("good-key", "https://b.example/v1");
         std::vector<std::string> sent;
-        const ListModels spy = [&](const lol::config::Provider& p)
-            -> std::expected<std::vector<std::string>, std::string> {
+        const ListModels spy =
+            [&](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
             sent.push_back(p.url + " " + p.key);
             return fake_catalog()(p);
         };

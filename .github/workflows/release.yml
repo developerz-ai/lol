@@ -1,6 +1,7 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
-# install.sh + `lol update` checked against the published release on four distros per arch. Before
+# install.sh + `lol update` checked against the published release on four distros per arch, then the
+# branch v1, which is the GitHub Action (major). Before
 # signing, the shipped x86_64 binary meets the bench budgets (bench); before publishing, the
 # previous release's own `lol update` must take the new files (old-update).
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
@@ -58,7 +59,7 @@ jobs:
       actions: read # ci.yml's verdict on the tagged commit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # origin/main and the annotated tag object
+        with: { fetch-depth: 0, persist-credentials: false } # origin/main and the annotated tag object
       - run: sh ci/release-preflight.sh "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,14 +72,17 @@ jobs:
         (needs.preflight.result == 'skipped' && !startsWith(github.ref, 'refs/tags/')))
     strategy:
       fail-fast: true
-      # A pull request builds x86_64 only; main (which warms the cache a tag restores) and tags
-      # build both arches.
+      # Both arches on a pull request too: what ci/build-musl.sh proves of the static binary (its
+      # start-up, a caught exception) is proven for each before the merge, in the same minutes.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"target":"linux-x86_64","runner":"ubuntu-24.04"}]' || '[{"target":"linux-x86_64","runner":"ubuntu-24.04"},{"target":"linux-aarch64","runner":"ubuntu-24.04-arm"}]') }}
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       # restore/save are split so a red build still saves the packages it finished, under a key of
       # its own: caches are immutable, so the real key is kept for a complete set.
       - name: Restore vcpkg packages
@@ -185,6 +189,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: linux-x86_64, path: dist }
       - name: Unpack the binary
@@ -207,6 +212,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: linux-x86_64, path: dist }
       - name: Unpack the shipped binary
@@ -224,6 +230,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: linux-*, path: dist, merge-multiple: true } # not the symbols
       # One candidate set per gzip level, each with its own signed SHA256SUMS: which ones the
@@ -278,7 +285,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # the previous release's install.sh names the key it was signed with
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh names the key it was signed with
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -319,7 +326,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') # the only job with write access
+    if: startsWith(github.ref, 'refs/tags/v') # it and `major` are the only jobs with write access
     needs: old-update
     runs-on: ubuntu-24.04
     permissions:
@@ -329,7 +336,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # release notes read the commits since the previous tag
+        with: { fetch-depth: 0, persist-credentials: false } # release notes read the commits since the previous tag
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -382,6 +389,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -419,3 +427,18 @@ jobs:
             HOME=/tmp/prev "$old" update $pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
           '
+
+  # developerz-ai/lol@v1, the GitHub Action: its branch follows the full releases, each once it
+  # installs everywhere (docs/decisions/023-github-action.md).
+  major:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # The whole history: git refuses to move a branch back only when it knows it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 } # zizmor: ignore[artipacked] the next step pushes with this token
+      - run: sh ci/release-major.sh "$GITHUB_REF_NAME"

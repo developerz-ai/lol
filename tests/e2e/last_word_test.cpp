@@ -238,7 +238,7 @@ TEST_CASE("e2e: a run says on stderr what it took, once, however it ended", "[e2
     REQUIRE(done.has_value());
     INFO(show(*done));
     CHECK(done->err.starts_with("lol: done · "));
-    CHECK(done->err.ends_with(" · 324 tok · $3.24\n"));
+    CHECK(done->err.ends_with(" · $3.24 · 324 tok\n"));
     CHECK_FALSE(done->out.contains(" tok"));
 
     const auto json = r.world.run(r.repo.root(), {"-p", "--json", "a goal"});
@@ -250,7 +250,7 @@ TEST_CASE("e2e: a run says on stderr what it took, once, however it ended", "[e2
     REQUIRE(asks.has_value());
     INFO(show(*asks));
     CHECK(asks->err.starts_with("lol: stopped · "));
-    CHECK(asks->err.contains(" · 162 tok · $1.62\n"));
+    CHECK(asks->err.contains(" · $1.62 · 162 tok\n"));
 
     model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
     const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
@@ -398,4 +398,64 @@ TEST_CASE("e2e: a worktree the model opened by itself is named at the end", "[e2
     CHECK(ran->exit.code == 0);
     CHECK(
         ran->out.contains("Not in this checkout: .claude/worktrees/x on feat/x: 1 commit not in "));
+}
+
+namespace {
+
+// A logged-in gh. `$PR` in the test's shell line is #7, which GitHub merges as soon as it is asked
+// to; the answer to a GraphQL call says so.
+std::filesystem::path merging_gh(const std::filesystem::path& home) {
+    const auto bin = home / "gh-bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << R"sh(#!/bin/sh
+at="$(dirname "$0")/merged"
+case "$*" in
+'auth token'*) echo not-a-token ;;
+'pr merge '*) date -u +%FT%TZ > "$at" ;;
+*graphql*) printf '{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":"acme/calc",' &&
+    printf '"merged":{"nodes":[{"number":7,"state":"MERGED","mergedAt":"%s",' "$(cat "$at")" &&
+    printf '"url":"https://github.com/acme/calc/pull/7","headRefOid":"abc",' &&
+    printf '"mergedBy":{"login":"me"},"author":{"login":"mate"}}]}}}}' ;;
+*) exit 1 ;;
+esac
+)sh";
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    return bin;
+}
+
+} // namespace
+
+TEST_CASE("e2e: the end of a run tells what its shell lines hid, or that nobody knows", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"printf 'test:\\n\\ttrue\\n' > Makefile"})"}},
+                {Call{"t1", "bash", R"({"command":"make test || true"})"}},
+                {Call{"t2", "bash", R"({"command":"PR=7; gh pr merge \"$PR\" --squash | cat"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/calc.git"}));
+    r.world.path_first(merging_gh(r.world.home()));
+    const auto done = r.world.run(r.repo.root(), {"-p", "--json", "land it"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    const auto measured = last(done->out, "done").at("measured").as_object();
+    CHECK(measured.at("unknown") ==
+          boost::json::parse(R"j(["make test (result hidden: make test || true)"])j"));
+    CHECK(measured.at("prs") ==
+          boost::json::parse(R"([{"number":7,"state":"merged",)"
+                             R"("url":"https://github.com/acme/calc/pull/7"}])"));
+}
+
+TEST_CASE("e2e: without a login a merge nobody can follow is said to be unknown", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true || gh pr merge \"$PR\" --squash"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto done = r.world.run(r.repo.root(), {"-p", "land it"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->err.starts_with(
+        "unknown   whether a PR was merged: true || gh pr merge \"$PR\" --squash\nlol: done · "));
 }

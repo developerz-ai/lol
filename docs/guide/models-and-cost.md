@@ -7,7 +7,7 @@ You need not choose: without a choice lol starts on the newest model of the stro
 |---|---|
 | the best result | the strongest model your key reaches. It decides, cuts the work and reads every report |
 | a smaller bill | a cheaper main model. For big tasks lol still lets a strong one plan and check, within [limits](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check) |
-| a flat bill | a coding plan (z.ai) or a [router](providers.md#a-router-in-front-of-many-accounts-multi-ai-router) over your subscriptions |
+| a flat bill | a coding plan (z.ai) or a [router](providers.md#pool-your-subscriptions-and-keys) over your subscriptions |
 | the conversation to stay on your machine | a local server, with a model that can call tools and a context window of 128k or more |
 
 ```
@@ -82,7 +82,10 @@ Each agent row names the model that agent runs on. `/usage` shows the session an
  ● main   work/claude-opus-5-5   9.1k    530  90.9k   $0.10    26s
  session  104k tok · $0.12  (judge, compaction and pulses included)
  today    104k tok · $0.12  work/claude-opus-5-5
+ account  work · pool 4/5 ready, 1 needs login
 ```
+The last line is what is left on the account, for the two that say it: a [router's pool](providers.md#pool-your-subscriptions-and-keys), and the credit limit of an OpenRouter key (`openrouter · $41.70 of $50 left`). It is at most a few minutes old.
+
 A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
@@ -101,4 +104,6 @@ fix: pick a model with a known price (lol models), or cap with --max-turns
 - A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
-When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+
+Vendors keep a conversation for a while and charge a tenth for what they still have. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.

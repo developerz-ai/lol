@@ -68,8 +68,8 @@ Estimate estimate_usage(const Request& request, std::size_t received, const Usag
         out.likely.in = tokens(size.bytes, kLikelyBytes) + (size.pictures * kLikelyPicture);
         const auto most = tokens(size.bytes, kFewestBytes) + (size.pictures * kLargestPicture);
         // A prompt with cache marks may have been written to the cache whole, above its price.
-        (request.cache && cached_by_mark(request.model) ? out.most.cache_write : out.most.in) =
-            most;
+        const auto& model = request.stands_for.empty() ? request.model : request.stands_for;
+        (request.cache && cached_by_mark(model) ? out.most.cache_write : out.most.in) = most;
     }
     out.likely.out = std::max(reported.out, tokens(received, kLikelyBytes));
     out.most.out = std::max(reported.out, tokens(received, kFewestBytes));

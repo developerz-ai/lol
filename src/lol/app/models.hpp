@@ -27,10 +27,16 @@
 // model is agent::StaffBoard's.
 namespace lol::app {
 
+// A provider that gave no list.
+struct FailedList {
+    std::string line; // `name: why`
+    std::string fix;
+};
+
 // What the configured providers serve, as of the last refresh.
 struct ModelListing {
     std::vector<config::CatalogProvider> providers; // those that answered, in configured order
-    std::vector<std::string> failed;                // `name: why` for the others
+    std::vector<FailedList> failed;                 // the others
     std::vector<std::string> without_list; // of those, the endpoints that have no model list
 };
 

@@ -291,6 +291,33 @@ TEST_CASE("Parallel's snippets are plain text cut to size", "[tools][web][search
     CHECK((*hits)[1].snippet.size() < 310);
 }
 
+TEST_CASE("code in a title or a snippet is kept, the marks around found words are not",
+          "[tools][web][search]") {
+    const auto ddg = parse_duckduckgo(
+        R"(<div class="results"><a class="result__a" href="https://a.example/">Vec&lt;T&gt;</a>)"
+        R"(<a class="result__snippet">A <b>vector</b>&lt;int&gt; &amp;amp; a map&lt;K, V&gt;</a></div>)");
+    REQUIRE(ddg);
+    CHECK(ddg->at(0).title == "Vec<T>");
+    CHECK(ddg->at(0).snippet == "A vector<int> &amp; a map<K, V>");
+    // Plain text from one API, escaped and marked from another.
+    const auto tavily = parse_tavily(
+        R"({"results":[{"title":"Box<dyn Fn>","url":"https://a.example/","content":"a < b, Vec<u8>\n x"}]})");
+    REQUIRE(tavily);
+    CHECK(tavily->at(0).title == "Box<dyn Fn>");
+    CHECK(tavily->at(0).snippet == "a < b, Vec<u8> x");
+    const auto brave = parse_brave(
+        R"({"web":{"results":[{"title":"t","url":"https://a.example/","description":"<strong>Vec</strong>&lt;u8&gt; isn&#x27;t"}]}})");
+    REQUIRE(brave);
+    CHECK(brave->at(0).snippet == "Vec<u8> isn't");
+}
+
+TEST_CASE("Parallel's snippets keep brackets that are no link's", "[tools][web][search]") {
+    const auto hits = parse_parallel(
+        R"({"result":{"structuredContent":{"results":[{"title":"t","url":"https://a.example/","excerpts":["buf[head] of [a ring](https://a.example/C_(lang)) and x[0](y"]}]}}})");
+    REQUIRE(hits);
+    CHECK(hits->at(0).snippet == "buf[head] of a ring and x0");
+}
+
 TEST_CASE("API requests carry the vendor's auth and shape", "[tools][web][search]") {
     test::ToolHarness h;
     test::ScriptedHttp http;

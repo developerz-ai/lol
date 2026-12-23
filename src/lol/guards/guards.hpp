@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -65,41 +66,36 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
-// The repository git finds from `dir`, a bare one too, by the git directory all its worktrees
-// share, links resolved: they share the branches as well. `dir` itself where there is none.
-[[nodiscard]] std::filesystem::path repo_of(const std::filesystem::path& dir);
+// Where a bash call runs `git commit` or `git push`. No key gets into git unseen, whatever stands
+// before them on the line (an edit, a build, a `git add` that may not run): the shell itself stops
+// there and asks lol, which reads what is staged, or what a push would send, and says go or not
+// (tools/git_stop.hpp).
+struct GitStops {
+    // The words that call them, sorted: `git`, `timeout`, `xargs`. Empty: the call runs none.
+    std::vector<std::string> programs{};
+    bool in_shells = false; // one stands in a `bash -c`: that shell must stop, too
+    std::string refusal{};  // non-empty: refused, saying what to run instead
+};
 
-// The repositories (repo_of) that a `git push` in the command may push from, `cwd`'s always among
-// them: a `cd` may not last. An empty path: it may be any (`cd "$d"`, `--git-dir`). No path: the
-// command has no push.
-[[nodiscard]] std::vector<std::filesystem::path> pushed_from(std::string_view command,
-                                                             const std::filesystem::path& cwd);
+[[nodiscard]] GitStops git_stops(std::string_view command, const config::Scrubber* known = nullptr);
 
-// Does the command create a commit, and from what? The bash tool then scans that diff first.
 enum class CommitScope : std::uint8_t {
     none,   // no `git commit`
     staged, // `git commit …`: the index
-    all,    // `git commit -a/--all …`: index + tracked changes
+    all,    // `git commit -a/--all …`, or with paths: index + tracked changes
 };
-[[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a bash call would make, decided before it runs. No key is committed unseen: what the
-// commit takes is scanned first where nothing before it in the call can change that (`cd <dir>`,
-// commands that read, and `git add`, which `stage` runs ahead of the scan; it may run twice, and a
-// failure of it means the scan has not seen everything). After an edit, a build, or a `git add`
-// that may or may not run, what it takes is known too late: then the commit is scanned `after` it
-// is made. Refused is only what neither can check, such as one the same call may push.
-struct CommitPlan {
+// One such command as it is about to run, by its words, which the shell has expanded.
+struct GitAsk {
+    std::vector<std::string> git{}; // `git` and its own options: `git -C sub`; empty: neither
     CommitScope scope = CommitScope::none;
-    std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
-    std::string stage{};         // shell to run in the cwd before the scan; empty = nothing
-    bool after = false;          // scan what the call committed, once it ran
-    std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
+    std::string message{};                      // of a commit: its -m texts
+    std::vector<std::filesystem::path> files{}; // and what -F names
+    bool reads_input = false;                   // -F -
+    std::vector<std::string> revs{};            // what a push sends; empty: no commit
 };
 
-[[nodiscard]] CommitPlan commit_plan(std::string_view command,
-                                     const std::filesystem::path& cwd,
-                                     const config::Scrubber* known = nullptr);
+[[nodiscard]] GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd);
 
 struct SecretHit {
     std::string file{};
@@ -149,9 +145,10 @@ private:
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
 
-// The same for commits that are made already. `way_back`: how to get at them, up to the advice.
-[[nodiscard]] std::string secrets_committed(const std::vector<SecretHit>& hits,
-                                            std::string_view way_back);
+// The same for a push of commits that are made already. `way_back`: how to get at them, up to the
+// advice.
+[[nodiscard]] std::string secrets_pushed(const std::vector<SecretHit>& hits,
+                                         std::string_view way_back);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
@@ -189,6 +186,18 @@ inline constexpr std::string_view kInNewTest = ", in a new test";
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
 
+// A coverage floor that a diff moves, up or down: `fail_under` 80 → 90. Unset: there was none under
+// that key where the new one stands, or none is left where the old one stood.
+struct FloorMove {
+    std::string file{};
+    std::string key{};
+    std::uint64_t line = 0;
+    std::optional<double> was{};
+    std::optional<double> now{};
+
+    bool operator==(const FloorMove&) const = default;
+};
+
 // The tests a diff brings into test files, by name, in order; one that only moved is none.
 [[nodiscard]] std::vector<std::string> tests_added(std::string_view unified_diff);
 
@@ -206,6 +215,8 @@ public:
     void feed(std::string_view piece);
     // What the pieces held; the next piece starts a new diff.
     [[nodiscard]] std::vector<Loosening> finish();
+    // The coverage floors those pieces moved: of the diff finish() ended, until the next piece.
+    [[nodiscard]] std::vector<FloorMove> floors() const;
 
 private:
     class Impl;

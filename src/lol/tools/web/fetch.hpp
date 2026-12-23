@@ -41,9 +41,9 @@ struct Fetched {
 // label, .local, .internal, .lan, .home.arpa): a dev server, never cached.
 [[nodiscard]] bool private_host(std::string_view host);
 
-// A URL as a request line takes it: non-ASCII bytes, spaces and the characters RFC 3986 never
-// allows are percent-encoded; '%' and everything else stay.
-[[nodiscard]] std::string encode_url(std::string_view url);
+// A URL as typed in a browser: `docs.example.com/x` is https, `localhost:3000` http, and what no
+// URL may hold is encoded (encode_url).
+[[nodiscard]] std::string full_url(std::string_view typed);
 
 struct FetchLimits {
     std::chrono::milliseconds ttl{15 * 60 * 1000};
@@ -56,15 +56,17 @@ struct FetchLimits {
     std::function<std::filesystem::path()> browser = find_browser;
 };
 
-// 403/429/503 with a challenge page, or a tiny HTML page that only says to enable JavaScript (a
-// JSON or text 200 that mentions "captcha" is content, not a challenge).
+// 403/429/503 with a challenge page, or a tiny page that only says to enable JavaScript. HTML
+// alone: JSON or text that mentions a "captcha", or refuses with "access denied", is the answer
+// itself.
 [[nodiscard]] bool looks_blocked(int status, std::string_view content_type, std::string_view body);
 
 class FetchState {
 public:
     explicit FetchState(FetchLimits limits = {}) : limits_(limits), in_flight_(limits.in_flight) {}
 
-    // raw: as a browser gets it. Else the site may answer with the page's own Markdown.
+    // raw: as a browser gets it, a page's <meta refresh> not followed. Else the site may answer
+    // with the page's own Markdown.
     [[nodiscard]] boost::asio::awaitable<std::expected<Fetched, std::string>>
     get(Http& http, std::string url, bool raw = false);
 
@@ -83,6 +85,8 @@ private:
         std::chrono::steady_clock::time_point at;
     };
 
+    boost::asio::awaitable<std::expected<Fetched, std::string>>
+    shared(Http& http, std::string url, bool raw); // a URL without its fragment, cached
     boost::asio::awaitable<std::expected<Fetched, std::string>>
     fetch(Http& http, std::string url, bool raw);
     std::shared_ptr<Semaphore> host_slots(const std::string& host);

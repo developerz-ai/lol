@@ -128,6 +128,24 @@ std::string failover_line(const provider::Error& error, const provider::Target& 
                        why_down(error));
 }
 
+std::int64_t dear_from(const provider::ModelInfo& model) {
+    // Below it a compaction would leave too little room to work in (Qwen's first step is at 32k);
+    // a smaller rise is not worth a shorter memory.
+    constexpr std::int64_t kSmallest = 100'000;
+    constexpr double kRise = 1.5;
+    if (!model.pricing || model.billing == "subscription" || model.billing == "free") {
+        return 0;
+    }
+    auto below = model.pricing->in;
+    for (const auto& step : model.pricing->steps) {
+        if (step.from >= kSmallest && step.in >= below * kRise) {
+            return step.from;
+        }
+        below = step.in;
+    }
+    return 0;
+}
+
 std::optional<ModelRef> split_ref(std::string_view ref) {
     const auto slash = ref.find('/');
     if (slash == std::string_view::npos || slash == 0 || slash + 1 == ref.size()) {
@@ -397,11 +415,9 @@ ModelHub::connect(const HubConfig& snap, const config::Provider& entry, std::str
         auto resolved = keys_.resolve(entry.key);
         if (!resolved) {
             auto e = unknown_provider(provider_name);
-            e.message =
-                std::format("{}: {} {}",
-                            provider_name,
-                            resolved.error().message,
-                            resolved.error().fix.empty() ? "" : "(" + resolved.error().fix + ")");
+            // Without the provider's name: describe() puts Error::provider in front.
+            const auto& [code, message, fix] = resolved.error();
+            e.message = std::format("{}{}", message, fix.empty() ? "" : " (" + fix + ")");
             co_return std::unexpected(std::move(e));
         }
         key = std::move(*resolved);
@@ -422,7 +438,11 @@ ModelHub::connect(const HubConfig& snap, const config::Provider& entry, std::str
     if (!caps) {
         co_return std::unexpected(std::move(caps.error()));
     }
-    ep.dialect = provider::pick_dialect(*caps, model);
+    // What a gateway's list says of the model, else its name: an alias ("sonnet") by what it is.
+    const auto info = model.empty() ? std::nullopt : deps_.catalog.find(entry.name, model);
+    const bool alias = info && !info->stands_for.empty();
+    ep.dialect = provider::pick_dialect(
+        *caps, alias ? info->stands_for : model, info ? info->dialect : std::nullopt);
     co_return ep;
 }
 
@@ -436,26 +456,34 @@ ModelHub::listing(std::string_view provider_name) {
     if (!listed) {
         co_return listed;
     }
-    // A gateway says how many of its accounts are ready. Only the status line shows it, so no list
-    // and no request waits for it; an outage reads it again (stream()).
-    const bool unread = !deps_.gauge.reading(provider_name) &&
-                        std::ranges::any_of(listed->models, [](const provider::ModelInfo& m) {
-                            return !m.billing.empty();
-                        });
-    if (unread) {
+    // OpenRouter says what is left of the key's credit, a gateway how many of its accounts are
+    // ready. Only the screen shows it, so no list and no request waits for it.
+    if (provider::sells_credit(ep->base_url) ||
+        std::ranges::any_of(listed->models, [](const auto& m) { return !m.billing.empty(); })) {
         const std::scoped_lock lock(mutex_);
-        unread_pools_.emplace(provider_name);
+        accounts_.try_emplace(std::string{provider_name});
     }
-    if ((listed->stale || unread) && deps_.on_stale) {
+    if ((listed->stale || account_due(provider_name)) && deps_.on_stale) {
         deps_.on_stale(std::string{provider_name});
     }
     co_return listed;
 }
 
-boost::asio::awaitable<void> ModelHub::read_pool(const provider::Endpoint& endpoint) {
-    auto reading = co_await provider::read_router_providers(deps_.transport, endpoint);
+bool ModelHub::account_due(std::string_view provider_name) const {
+    constexpr std::chrono::minutes kAge{5};
+    const std::scoped_lock lock(mutex_);
+    const auto it = accounts_.find(provider_name);
+    return it != accounts_.end() && deps_.clock.now() - it->second >= kAge;
+}
+
+boost::asio::awaitable<void> ModelHub::read_account(const provider::Endpoint& endpoint) {
+    {
+        const std::scoped_lock lock(mutex_);
+        accounts_[endpoint.name] = deps_.clock.now(); // asked, whatever comes of it
+    }
+    auto reading = co_await provider::read_account(deps_.transport, endpoint);
     if (!reading) {
-        log::warn("{}: no pool status: {}", endpoint.name, provider::describe(reading.error()));
+        log::warn("{}: account not read: {}", endpoint.name, provider::describe(reading.error()));
         co_return;
     }
     if (auto& got = *reading; got.has_value()) {
@@ -479,16 +507,8 @@ ModelHub::refresh(std::string_view provider_name) {
         co_return std::unexpected(std::move(ep.error()));
     }
     auto refreshed = co_await deps_.catalog.refresh(*ep);
-    bool unread = false;
-    {
-        const std::scoped_lock lock(mutex_);
-        if (const auto it = unread_pools_.find(provider_name); it != unread_pools_.end()) {
-            unread_pools_.erase(it);
-            unread = true;
-        }
-    }
-    if (unread) {
-        co_await read_pool(*ep);
+    if (account_due(provider_name)) {
+        co_await read_account(*ep);
     }
     co_return refreshed;
 }
@@ -534,7 +554,8 @@ ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
     co_return Member{.endpoint = std::move(*ep),
                      .model = std::move(ref.model),
                      .reasons = info && info->reasoning == true,
-                     .thinking_form = info ? info->thinking_form : std::nullopt};
+                     .thinking_form = info ? info->thinking_form : std::nullopt,
+                     .stands_for = info ? info->stands_for : std::string{}};
 }
 
 provider::Target ModelHub::target_locked(Route& route, Member member) {
@@ -546,7 +567,8 @@ provider::Target ModelHub::target_locked(Route& route, Member member) {
     return {.provider = provider,
             .model = std::move(member.model),
             .reasons = member.reasons,
-            .thinking_form = member.thinking_form};
+            .thinking_form = member.thinking_form,
+            .stands_for = std::move(member.stands_for)};
 }
 
 boost::asio::awaitable<std::optional<provider::Target>> ModelHub::stand_in(Route& route,
@@ -672,7 +694,11 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         auto reply = co_await ask(*ref, request, sink);
         if (reply) {
             // A fallback may have answered: the first ref's provider is not known to work then.
-            outages_.answered(reply->provider.empty() ? ref->provider : reply->provider);
+            const auto& answered = reply->provider.empty() ? ref->provider : reply->provider;
+            outages_.answered(answered);
+            if (deps_.on_stale && account_due(answered)) {
+                deps_.on_stale(answered); // in the background: what is left changes as it is spent
+            }
             co_return reply;
         }
         auto& error = reply.error();
@@ -691,12 +717,13 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
             // A limit is the host answering: the URL and the network work, so it is waited out. A
-            // 429 (free tiers send it all the time), or a 403, which is_retryable() takes only for
-            // a plan's window that is used up. So is the outage of a fallback that has carried the
-            // run since its first ref was found dead.
+            // 429 (free tiers send it all the time), or a 403 or 402, which is_retryable() takes
+            // only for a plan's window that is used up and for money other requests still hold. So
+            // is the outage of a fallback that has carried the run since its first ref was found
+            // dead.
             if (!known_to_work(*ref) &&
                 !known_to_work({.provider = error.provider, .model = error.model}) &&
-                error.status != 429 && error.status != 403) {
+                error.status != 429 && error.status != 403 && error.status != 402) {
                 const auto configured = find(ref->provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "
@@ -710,7 +737,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
                 if (provider::gateway_verdict(error)) {
                     if (auto ep = co_await endpoint(ref->provider, ref->model)) {
-                        co_await read_pool(*ep); // the wait line can say how the pool stands
+                        co_await read_account(*ep); // the screen can say how the pool stands
                     }
                 }
                 waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
@@ -978,7 +1005,8 @@ agent::ModelLimits ModelHub::known_limits(std::string_view model) const {
         limits = {.window = info->context,
                   .max_output = info->max_output,
                   .images = info->images,
-                  .reasons = info->reasoning};
+                  .reasons = info->reasoning,
+                  .dear_from = dear_from(*info)};
     }
     const std::scoped_lock lock(mutex_);
     if (const auto it = learned_.find(model); it != learned_.end()) {

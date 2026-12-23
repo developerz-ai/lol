@@ -7,13 +7,13 @@ import { realpathSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { onlyFlags, parseArgs } from './lib/args';
+import { compileEntries } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, ScriptExit, shutdown, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { includers } from './lib/includes';
 import { type CompileEntry, preprocessFlags, words } from './lib/tidy-cache';
 import { jobs } from './lib/toolchain';
-import { compileEntries } from './tidy';
 
 export const HELP = `Usage: bun scripts/gcc-syntax.ts <g++> <build dir> <file>...
 Checks each .cpp and .hpp (repo-relative) with <g++> -fsyntax-only -Werror, on the build's own flags;

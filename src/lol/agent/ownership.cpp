@@ -9,9 +9,11 @@ namespace lol::agent {
 
 namespace {
 
+constexpr std::string_view kWild = "*?[{";
+
 // The literal directory prefix of a glob: `src/net/**` → `src/net`.
 std::string_view literal_prefix(std::string_view glob) {
-    auto wild = glob.find_first_of("*?[{");
+    auto wild = glob.find_first_of(kWild);
     auto head = glob.substr(0, wild);
     if (wild != std::string_view::npos) {
         auto slash = head.rfind('/');
@@ -87,7 +89,6 @@ std::string Ownership::resolve_claim(std::string_view glob) const {
 }
 
 bool Ownership::overlaps(std::string_view a, std::string_view b) {
-    constexpr std::string_view kWild = "*?[{";
     if (a.find_first_of(kWild) == std::string_view::npos &&
         b.find_first_of(kWild) == std::string_view::npos) {
         return under(a, b) || under(b, a); // two paths: one holds the other, or they differ
@@ -113,7 +114,7 @@ std::expected<void, std::string> Ownership::claim(std::string agent,
         }
         g = resolve_claim(normalize_claim(g));
         // Decided by the glob alone, never by a walk of the tree under the lock.
-        if (!globs_overlap(g, g)) {
+        if (!glob_expands(g)) {
             return std::unexpected(std::format(
                 "files_owned {} has more than {} {{a,b}} alternatives: split the braces into "
                 "several globs",
@@ -122,42 +123,95 @@ std::expected<void, std::string> Ownership::claim(std::string agent,
         }
     }
     std::scoped_lock lock(mu_);
-    for (const auto& [holder, held] : claims_) {
-        if (holder == agent) { // a follow-up claims its set again
-            continue;
-        }
-        for (const auto& g : globs) {
-            for (const auto& h : held) {
-                if (overlaps(g, h)) {
-                    return std::unexpected(std::format(
-                        "files_owned {} overlaps {} held by {}; two agents never write one file",
-                        g,
-                        h,
-                        holder));
-                }
-            }
+    for (const auto& g : globs) {
+        if (const auto met = met_locked(agent, g)) {
+            return std::unexpected(std::format(
+                "files_owned {} overlaps {} held by {}; two agents never write one file",
+                g,
+                met->glob,
+                met->holder));
         }
     }
     claims_[std::move(agent)] = std::move(globs);
+    index_locked();
     return {};
+}
+
+void Ownership::index_locked() {
+    paths_.clear();
+    globs_.clear();
+    for (const auto& [holder, held] : claims_) {
+        for (const auto& g : held) {
+            (g.find_first_of(kWild) == std::string::npos ? paths_ : globs_)
+                .push_back({.glob = g, .holder = holder});
+        }
+    }
+    std::ranges::sort(paths_, {}, &Held::glob);
+}
+
+template <typename Visit>
+bool Ownership::any_above_locked(std::string_view at, Visit&& visit) const {
+    while (true) {
+        if (const auto it = std::ranges::lower_bound(paths_, at, {}, &Held::glob);
+            it != paths_.end() && it->glob == at && visit(*it)) {
+            return true;
+        }
+        const auto slash = at.rfind('/');
+        if (slash == std::string_view::npos) {
+            return false;
+        }
+        at = at.substr(0, slash);
+    }
+}
+
+std::optional<Ownership::Held> Ownership::met_locked(std::string_view agent,
+                                                     std::string_view glob) const {
+    std::optional<Held> met;
+    const auto meets = [&](const Held& held) {
+        if (held.holder != agent &&
+            overlaps(glob, held.glob)) { // its own: a follow-up claims again
+            met = held;
+        }
+        return met.has_value();
+    };
+    // A path meets it only above or below its literal directories.
+    const auto dir = literal_prefix(glob);
+    if (any_above_locked(dir, meets)) {
+        return met;
+    }
+    const auto below = dir.empty() ? std::string{} : std::format("{}/", dir);
+    for (auto it = std::ranges::lower_bound(paths_, below, {}, &Held::glob);
+         it != paths_.end() && it->glob.starts_with(below);
+         ++it) {
+        if (meets(*it)) {
+            return met;
+        }
+    }
+    (void)std::ranges::any_of(globs_, meets);
+    return met;
 }
 
 void Ownership::release(std::string_view agent) {
     std::scoped_lock lock(mu_);
     if (auto it = claims_.find(agent); it != claims_.end()) {
         claims_.erase(it);
+        index_locked();
     }
 }
 
 std::optional<std::string> Ownership::owner_locked(std::string_view rel) const {
     // Claims never overlap: the first that matches is the only one.
-    for (const auto& [holder, held] : claims_) {
-        if (std::ranges::any_of(
-                held, [&](const std::string& g) { return glob_match_anchored(g, rel); })) {
-            return holder;
-        }
+    std::optional<std::string> owner;
+    const auto holds = [&owner](const Held& held) {
+        owner = held.holder;
+        return true;
+    };
+    if (!any_above_locked(rel, holds)) {
+        (void)std::ranges::any_of(globs_, [&](const Held& held) {
+            return glob_match_anchored(held.glob, rel) && holds(held);
+        });
     }
-    return std::nullopt;
+    return owner;
 }
 
 std::optional<std::string> Ownership::owner_of(const std::filesystem::path& path) const {
@@ -166,10 +220,8 @@ std::optional<std::string> Ownership::owner_of(const std::filesystem::path& path
     return owner_locked(rel);
 }
 
-std::expected<void, std::string> Ownership::check_write(std::string_view agent,
-                                                        const std::filesystem::path& path) const {
-    auto rel = relative(path);
-    std::scoped_lock lock(mu_);
+std::expected<void, std::string> Ownership::allowed_locked(std::string_view agent,
+                                                           std::string_view rel) const {
     auto owner = owner_locked(rel);
     if (owner == agent) {
         return {};
@@ -186,12 +238,19 @@ std::expected<void, std::string> Ownership::check_write(std::string_view agent,
         owner.value_or("main")));
 }
 
+std::expected<void, std::string> Ownership::check_write(std::string_view agent,
+                                                        const std::filesystem::path& path) const {
+    const auto rel = relative(path);
+    const std::scoped_lock lock(mu_);
+    return allowed_locked(agent, rel);
+}
+
 std::expected<void, std::string> Ownership::authorize(std::string_view agent,
                                                       const std::filesystem::path& path) {
-    auto allowed = check_write(agent, path);
+    auto rel = relative(path);
+    const std::scoped_lock lock(mu_);
+    auto allowed = allowed_locked(agent, rel);
     if (allowed) {
-        auto rel = relative(path);
-        std::scoped_lock lock(mu_);
         writers_.insert_or_assign(std::move(rel),
                                   Write{std::string(agent), ++writes_, std::nullopt});
     }

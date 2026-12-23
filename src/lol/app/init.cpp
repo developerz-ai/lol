@@ -134,28 +134,57 @@ bool same_origin(std::string_view before, std::string_view after) {
     return a && b && a->origin() == b->origin();
 }
 
-// `provider` with the models it lists now, said in one line; or why not.
-std::expected<Checked, std::string> check(const InitIo& io,
-                                          const ListModels& list_models,
-                                          config::Provider provider,
-                                          std::string_view called) {
+// `provider` with the models it lists now, said in one line; or why not, said as well.
+std::expected<Checked, NoList> check(const InitIo& io,
+                                     const ListModels& list_models,
+                                     config::Provider provider,
+                                     std::string_view called) {
     auto models = list_models(provider);
     if (models && models->empty()) {
-        models = std::unexpected(std::string{"the provider lists no models"});
+        models = std::unexpected(
+            NoList{.why = "the provider lists no models",
+                   .look = "on a server of your own, load one first (ollama pull <model>)",
+                   .change = {},
+                   .key = false});
     }
     if (!models) {
-        return std::unexpected(std::format("  ✗ {}: {}", called, models.error()));
+        io.say(std::format("  ✗ {}: {}", called, models.error().why));
+        return std::unexpected(std::move(models.error()));
     }
     io.say(std::format("  ✓ {}: {} models ({})", called, models->size(), listing(*models)));
     return Checked{.provider = std::move(provider), .models = std::move(*models)};
 }
 
-// Asks for the key until the live check passes. `url` and `name` are fixed by then. `-` is keyless
+bool is_url(std::string_view text) {
+    return text.starts_with("https://") || text.starts_with("http://");
+}
+
+// Asks for a url; Enter keeps `now`, where there is one.
+std::expected<std::string, Error> ask_url(const InitIo& io, std::string_view now) {
+    while (true) {
+        auto typed = ask(
+            io, now.empty() ? std::string{"  url       > "} : std::format("  url [{}] > ", now));
+        if (!typed) {
+            return std::unexpected(typed.error());
+        }
+        if (typed->empty() && !now.empty()) {
+            return std::string{now};
+        }
+        if (is_url(*typed)) {
+            return std::move(*typed);
+        }
+        io.say("  an http(s):// URL of an OpenAI- or Anthropic-compatible endpoint");
+    }
+}
+
+// Asks for the key until the live check passes, and for the url again when that, not the key, is
+// what failed: a wrong url would refuse every key. The name is fixed by then. `-` is keyless
 // whatever the default.
 std::expected<Checked, Error> ask_key(const InitIo& io,
                                       const ListModels& list_models,
                                       config::Provider provider,
                                       KeyDefault fallback) {
+    std::string typed; // what `fallback` keeps after a change of the url
     while (true) {
         auto key = io.ask_secret(fallback.prompt());
         if (!key) {
@@ -171,7 +200,20 @@ std::expected<Checked, Error> ask_key(const InitIo& io,
         if (checked) {
             return std::move(*checked);
         }
-        io.say(checked.error() + " — try again");
+        const auto& look = checked.error().look;
+        if (checked.error().key) {
+            io.say(std::format("  {}{}try another key", look, look.empty() ? "" : ", or "));
+            continue;
+        }
+        io.say("  " + look);
+        auto url = ask_url(io, provider.url);
+        if (!url) {
+            return std::unexpected(url.error());
+        }
+        // Offered again only where it was sent before: Enter hands no key to another server.
+        typed = same_origin(provider.url, *url) ? provider.key : std::string{};
+        fallback = {.keep = typed, .hint = {}};
+        provider.url = std::move(*url);
     }
 }
 
@@ -210,6 +252,26 @@ std::optional<std::string> name_problem(const config::Config& cfg, std::string_v
     return std::nullopt;
 }
 
+// The preset a line picks: its number, or its name or label as far as it is typed ("open" is none:
+// two start with it).
+const Preset* preset_of(std::string_view choice) {
+    const auto wanted = lower(choice);
+    const Preset* found = nullptr;
+    for (std::size_t i = 0; i < kPresets.size() && !wanted.empty(); ++i) {
+        const auto& p = kPresets[i];
+        if (wanted == std::to_string(i + 1) || wanted == p.name) {
+            return &p;
+        }
+        if (p.name.starts_with(wanted) || p.label.starts_with(wanted)) {
+            if (found != nullptr) {
+                return nullptr;
+            }
+            found = &p;
+        }
+    }
+    return found;
+}
+
 std::expected<Checked, Error>
 add_provider(const InitIo& io, const ListModels& list_models, const config::Config& cfg) {
     std::string menu = "  provider ";
@@ -223,11 +285,10 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
         if (!choice) {
             return std::unexpected(choice.error());
         }
-        if (choice->size() == 1 && (*choice)[0] >= '1' &&
-            static_cast<std::size_t>((*choice)[0] - '0') <= kPresets.size()) {
-            preset = &kPresets[static_cast<std::size_t>((*choice)[0] - '1')];
-        } else {
-            io.say(std::format("  pick 1-{}", kPresets.size()));
+        preset = preset_of(*choice);
+        if (preset == nullptr) {
+            io.say(std::format("  where is your key from? its number, 1-{}, or its name",
+                               kPresets.size()));
         }
     }
 
@@ -253,16 +314,12 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
     }
 
     std::string url{preset->url};
-    while (url.empty()) {
-        auto typed = ask(io, "  url       > ");
+    if (url.empty()) {
+        auto typed = ask_url(io, {});
         if (!typed) {
             return std::unexpected(typed.error());
         }
-        if (typed->starts_with("https://") || typed->starts_with("http://")) {
-            url = *typed;
-        } else {
-            io.say("  an http(s):// URL of an OpenAI- or Anthropic-compatible endpoint");
-        }
+        url = std::move(*typed);
     }
     const auto dot = name.find('.');
     return ask_key(
@@ -418,8 +475,8 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
             auto works = check(io, list_models, p, p.key.starts_with('$') ? p.key : p.name);
             if (works) {
                 checked.push_back(std::move(*works));
-            } else {
-                io.say(works.error());
+            } else if (!works.error().look.empty()) {
+                io.say("  " + works.error().look);
             }
         }
         for (bool wanted = checked.empty();; wanted = true) {
@@ -468,14 +525,12 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 cfg.providers.erase(it);
             } else if (verb == "r" && it != cfg.providers.end()) {
                 // Same name, new url and key: url defaults to the current one.
-                auto url = ask(io, std::format("  url [{}] > ", it->url));
+                auto url = ask_url(io, it->url);
                 if (!url) {
                     return std::unexpected(url.error());
                 }
                 auto replacement = *it;
-                if (!url->empty()) {
-                    replacement.url = *url;
-                }
+                replacement.url = std::move(*url);
                 // The key is offered again only where it was sent before: Enter must not hand
                 // the old credential to whatever server the new url names.
                 const auto keep = same_origin(it->url, replacement.url) ? std::string_view{it->key}
@@ -628,7 +683,14 @@ std::optional<std::string> read_line(std::string_view prompt) {
 
 InitIo terminal_io() {
     return InitIo{
-        .ask = read_line,
+        .ask =
+            [](std::string_view prompt) {
+                auto line = read_line(prompt);
+                if (!line) {
+                    std::fputc('\n', stderr); // what is said next is not on the prompt's line
+                }
+                return line;
+            },
         .ask_secret =
             [](std::string_view prompt) {
                 std::optional<std::string> line;

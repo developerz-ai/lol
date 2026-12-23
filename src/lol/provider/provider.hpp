@@ -20,7 +20,9 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 
 namespace lol::provider {
 
@@ -48,7 +50,7 @@ public:
 
     // The quirks `model` is sent with: the host's, behind a gateway those of the model's vendor,
     // with what 400s taught for it.
-    [[nodiscard]] Quirks quirks_for(std::string_view model);
+    [[nodiscard]] Quirks quirks_for(std::string_view model, std::string_view stands_for = {});
 
     // From the next request on.
     void set_key(std::string key);
@@ -59,19 +61,25 @@ public:
     stream(const Request& request, EventSink& sink);
 
 private:
-    // What 400s taught about one model on this host (quirks:v3:<host>:<model>, kLearnedLife).
+    // What 400s taught about one model on this host (quirks:v3:<host>:<model>, kLearnedLife), and
+    // which model a gateway's reply said it was.
     struct Learned {
         Quirks quirks{};
         std::optional<ThinkingForm> thinking{};
+        std::string stands_for{};
     };
 
     static constexpr std::chrono::hours kLearnedLife{24 * 7};
 
     [[nodiscard]] SystemTime now() const;
     // The endpoint as `model` is sent to: the host's, with what 400s taught for that model.
-    [[nodiscard]] Endpoint endpoint_for(std::string_view model);
+    // `stands_for`: Request::stands_for.
+    [[nodiscard]] Endpoint endpoint_for(std::string_view model, std::string_view stands_for);
     // Loaded from the cache on first use. Requires mutex_.
-    [[nodiscard]] Learned& learned_for(std::string_view model);
+    [[nodiscard]] Learned& learned_for(std::string_view model, std::string_view stands_for);
+    // A gateway's reply names the model that answered: where neither the id nor the list said what
+    // that is, the next request has its vendor's quirks.
+    void note_served(const Request& request, std::span<const net::Header> headers);
     // Requires mutex_.
     void remember(std::string_view model, const Learned& learned);
     // Learns from a 400 to `sent` (the body encoded with `tried`): a quirk, or in the Anthropic

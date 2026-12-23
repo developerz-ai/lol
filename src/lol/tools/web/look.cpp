@@ -277,12 +277,13 @@ void hang_up(Wire& w, std::string why) {
     }
 }
 
-// A message goes to who waits for it.
-void deliver(Wire& w, std::string_view text) {
+// A message goes to who waits for it. Returns the session whose page opened a dialog, when it says
+// so.
+std::string deliver(Wire& w, std::string_view text) {
     boost::system::error_code ec;
     const auto v = json::parse(text, ec);
     if (ec || !v.is_object()) {
-        return;
+        return {};
     }
     const auto& msg = v.get_object();
     const std::scoped_lock lock(w.mutex);
@@ -300,7 +301,11 @@ void deliver(Wire& w, std::string_view text) {
                it != w.tabs.end()) {
         it->second->events.take(msg);
         (void)it->second->wake.try_send(boost::system::error_code{});
+        if (str_at(msg, "method") == "Page.javascriptDialogOpening") {
+            return it->first;
+        }
     }
+    return {};
 }
 
 // The browser's own output, kept to its last bytes: why it ended, when it ends early.
@@ -321,6 +326,14 @@ asio::awaitable<void> listen(asio::readable_pipe pipe, std::shared_ptr<Wire> w) 
     }
 }
 
+asio::awaitable<Reply>
+call(Wire& w, std::string_view method, json::object params = {}, std::string_view session = {});
+
+// A page that opens an alert() stands still, its load too, until somebody answers it.
+asio::awaitable<void> dismiss_dialog(std::shared_ptr<Wire> w, std::string session) {
+    (void)co_await call(*w, "Page.handleJavaScriptDialog", {{"accept", true}}, session);
+}
+
 asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
     std::string buf;
     std::vector<char> chunk(64UZ * 1024);
@@ -333,7 +346,11 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
         for (auto end = fresh.find('\0'); end != std::string_view::npos;
              end = fresh.find('\0', at)) {
             buf.append(fresh.substr(at, end - at));
-            deliver(*w, buf);
+            if (auto session = deliver(*w, buf); !session.empty()) {
+                asio::co_spawn(co_await asio::this_coro::executor,
+                               dismiss_dialog(w, std::move(session)),
+                               asio::detached);
+            }
             buf.clear();
             at = end + 1;
             spoke = true;
@@ -367,7 +384,7 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
 
 // One DevTools call; its reply, or why there is none.
 asio::awaitable<Reply>
-call(Wire& w, std::string_view method, json::object params = {}, std::string_view session = {}) {
+call(Wire& w, std::string_view method, json::object params, std::string_view session) {
     auto pending = std::make_shared<Pending>(co_await asio::this_coro::executor);
     std::int64_t id = 0;
     {

@@ -140,15 +140,15 @@ ThinkingForm thinking_form(const Endpoint& endpoint, const Request& request) {
     if (endpoint.thinking) {
         return *endpoint.thinking;
     }
-    return request.thinking_form.value_or(thinking_form_for(request.model));
+    return request.thinking_form.value_or(thinking_form_for(detail::true_name(endpoint, request)));
 }
 
 net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) {
     // An agent that waits longer than five minutes between calls (for subagents, CI, the user)
     // would write its whole context again after each wait: a Claude model's marks then last an
     // hour, unless the host refused the ttl.
-    const bool hour =
-        request.cache_hour && endpoint.quirks.cache_ttl && detail::is_claude(request.model);
+    const auto model = detail::true_name(endpoint, request);
+    const bool hour = request.cache_hour && endpoint.quirks.cache_ttl && detail::is_claude(model);
     boost::json::object body{
         {"model", request.model}, {"max_tokens", request.max_tokens}, {"stream", true}};
     boost::json::array system{};
@@ -168,7 +168,7 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
 
     std::vector<WireTurn> turns{};
     for (const auto& m : request.messages) {
-        append_message(turns, m, endpoint, request.model);
+        append_message(turns, m, endpoint, model);
     }
     if (request.cache) {
         // The newest user turn, and the one the request before this one ended with: its entry is
@@ -198,14 +198,20 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
         }
         body["tools"] = std::move(tools);
     }
-    // Off sends nothing: "disabled" is refused by the models that always think.
+    // Off is no `thinking` for Claude: "disabled" is refused by its models that always think. Any
+    // other model thinks at its own level unless told one, so it is told the least.
+    const bool least =
+        request.reasoning == Reasoning::off && request.reasons && !detail::is_claude(model);
+    const auto reasoning = least ? Reasoning::low : request.reasoning;
     if (thinking_form(endpoint, request) == ThinkingForm::adaptive) {
-        if (const auto level = detail::effort(request.reasoning); !level.empty()) {
+        if (const auto level = detail::effort(reasoning); !level.empty()) {
             body["thinking"] = {{"type", "adaptive"}};
             body["output_config"] = {{"effort", level}};
+        } else if (request.reasons) {
+            // Claude 5 and later think when nothing is said, at their medium or high.
+            body["output_config"] = {{"effort", "low"}};
         }
-    } else if (const auto budget = thinking_budget(request.reasoning, request.max_tokens);
-               budget > 0) {
+    } else if (const auto budget = thinking_budget(reasoning, request.max_tokens); budget > 0) {
         body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
     }
 

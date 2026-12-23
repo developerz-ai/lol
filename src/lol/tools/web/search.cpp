@@ -84,32 +84,65 @@ std::string clip(std::string out) {
     return out;
 }
 
+// Some APIs mark the words they found with a tag and escape the text. Any other `<…>` is the text's
+// own: `vector<int>`.
 std::string clean(std::string_view text) {
-    // Some APIs put <strong>/<b> highlights and entities in snippets.
-    return clip(text_of(*parse_html(text)));
+    static constexpr std::array<std::string_view, 6> kMarks{
+        "b", "br", "em", "mark", "span", "strong"};
+    Node out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '<') {
+            const auto tag = text.substr(i + 1, 64); // a mark is short
+            const auto name = tag.substr(tag.starts_with('/') ? 1 : 0);
+            const auto end = tag.find('>');
+            if (end != std::string_view::npos &&
+                std::ranges::contains(kMarks, name.substr(0, name.find_first_of(" />")))) {
+                i += end + 1;
+                continue;
+            }
+        }
+        out.text.push_back(text[i]);
+    }
+    out.text = decode_entities(out.text);
+    return clip(text_of(out));
 }
 
 // `[text](url)` → text, and no heading, quote or table marks: a snippet of a few hundred bytes
-// has no room for markdown.
+// has no room for markdown. Brackets that are no link's stay: `a[i]`.
 std::string plain(std::string_view markdown) {
     std::string out;
     out.reserve(markdown.size());
+    std::vector<std::size_t> opened; // where in `out` each open '[' is
     for (std::size_t i = 0; i < markdown.size(); ++i) {
         const char c = markdown[i];
         if (c == '\\' && i + 1 < markdown.size() &&
             std::ispunct(static_cast<unsigned char>(markdown[i + 1])) != 0) {
             out.push_back(markdown[++i]);
-        } else if (c == ']' && markdown.substr(i + 1).starts_with('(')) {
-            const auto close = markdown.find(')', i);
-            i = close == std::string_view::npos ? markdown.size() : close;
+        } else if (c == ']' && !opened.empty()) {
+            const auto at = opened.back();
+            opened.pop_back();
+            if (!markdown.substr(i + 1).starts_with('(')) {
+                out.push_back(c);
+                continue;
+            }
+            out[at] = '\0'; // a link's: dropped below
+            int depth = 0;  // a URL may hold parentheses of its own
+            do {
+                ++i;
+                depth += markdown[i] == '(' ? 1 : markdown[i] == ')' ? -1 : 0;
+            } while (depth > 0 && i + 1 < markdown.size());
         } else if (c == '\n') {
             out.push_back(' ');
             const auto text = markdown.find_first_not_of(" \t\r\n#>|", i);
             i = (text == std::string_view::npos ? markdown.size() : text) - 1;
-        } else if (c != '[' && c != '`' && !(c == '#' && out.empty())) {
+        } else if (c != '`' && !(c == '#' && out.empty())) {
+            if (c == '[') {
+                opened.push_back(out.size());
+            }
             out.push_back(c);
         }
     }
+    std::erase(out, '\0');
     return clip(std::move(out));
 }
 
@@ -509,7 +542,7 @@ std::expected<std::vector<SearchHit>, std::string> parse_duckduckgo(std::string_
             out.push_back(SearchHit{.title = text_of(*n), .url = std::move(url), .snippet = {}});
         } else if (n->has_class("result__snippet") && !skipping && !out.empty() &&
                    out.back().snippet.empty()) {
-            out.back().snippet = clean(text_of(*n));
+            out.back().snippet = clip(text_of(*n));
         }
     }
     // No hit and no results block (nor DuckDuckGo's "No results."): not a results page at all

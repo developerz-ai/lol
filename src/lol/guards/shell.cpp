@@ -100,7 +100,7 @@ bool expansion_at(std::string_view text, std::size_t i) {
     }
     const char next = text[i + 1];
     return next == '(' || next == '{' || next == '_' ||
-           std::isalpha(static_cast<unsigned char>(next)) != 0;
+           std::isalnum(static_cast<unsigned char>(next)) != 0;
 }
 
 // The text of `$(cat <<'EOF' … EOF)` at text[i], the usual way to give an argument of many lines:
@@ -148,10 +148,7 @@ std::optional<std::string> literal_substitution(std::string_view text, std::size
 
 Parsed parse_commands(std::string_view text) {
     Parsed out;
-    std::size_t here = 0;                         // where the character being read is
-    std::size_t remark = std::string_view::npos;  // where a comment behind the command starts
-    bool ticked = false;                          // between two backticks
-    std::size_t started = std::string_view::npos; // where the command being read starts
+    bool ticked = false; // between two backticks
     Words words;
     std::string word;
     bool in_word = false;
@@ -184,10 +181,7 @@ Parsed parse_commands(std::string_view text) {
             out.expands.push_back(std::exchange(flags, {}));
             out.redirects.push_back(std::exchange(redirs, {}));
             out.links.push_back(link);
-            const auto source = text.substr(started, std::min(here, remark) - started);
-            out.sources.push_back(source.substr(0, source.find_last_not_of(" \t\n") + 1));
         }
-        started = remark = std::string_view::npos;
     };
     // A bare `$(…)` ends the command here: its output lands in the word before it.
     auto splice = [&] {
@@ -219,14 +213,9 @@ Parsed parse_commands(std::string_view text) {
     std::vector<Heredoc> pending; // opened on this line, their bodies start after the newline
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
-        here = i;
         if (c == '#' && quote == 0 && !in_word) { // to the end of the line, or of its backticks
-            remark = std::min(remark, i);
             i = std::min(text.find_first_of(ticked ? "\n`" : "\n", i), text.size()) - 1;
             continue;
-        }
-        if (started == std::string_view::npos && !std::string_view(" \t\n;&|()").contains(c)) {
-            started = i;
         }
         const auto at = [&](std::string_view s) { return text.substr(i, s.size()) == s; };
         // The two-character operator at text[i], else the one-character one.
@@ -380,7 +369,6 @@ Parsed parse_commands(std::string_view text) {
             break;
         }
     }
-    here = text.size();
     end_command(Link::next);
     return out;
 }
@@ -404,14 +392,69 @@ bool is_assignment(std::string_view w) {
     });
 }
 
-std::size_t command_index(const Words& w) {
-    static constexpr std::array<std::string_view, 12> kSkip{
-        "do", "then", "else", "elif", "{", "!", "time", "sudo", "exec", "command", "nohup", "env"};
-    std::size_t i = 0;
-    while (i < w.size() && (std::ranges::find(kSkip, w[i]) != kSkip.end() || is_assignment(w[i]))) {
+namespace {
+
+std::size_t past_keywords(const Words& w, std::size_t i) {
+    static constexpr std::array<std::string_view, 9> kKeywords{
+        "if", "while", "until", "do", "then", "else", "elif", "{", "!"};
+    while (i < w.size() && (is_assignment(w[i]) || std::ranges::contains(kKeywords, w[i]))) {
         ++i;
     }
     return i;
+}
+
+} // namespace
+
+std::size_t program_index(const Words& w) {
+    auto i = past_keywords(w, 0);
+    if (i < w.size() && w[i] == "time") { // a keyword as well, with `-p` alone
+        i = past_keywords(w, i + (i + 1 < w.size() && w[i + 1] == "-p" ? 2 : 1));
+    }
+    return i;
+}
+
+std::size_t command_index(const Words& w) {
+    struct Wrapper {
+        std::string_view name;
+        std::string_view with_value; // the letters of options with one
+        std::size_t operands = 0;
+    };
+
+    static constexpr std::array<Wrapper, 14> kWrappers{{{"sudo", "ughpCrtTDRU"},
+                                                        {"doas", "uC"},
+                                                        {"env", "uC"},
+                                                        {"nice", "n"},
+                                                        {"ionice", "cnpPu"},
+                                                        {"timeout", "ks", 1},
+                                                        {"stdbuf", "ioe"},
+                                                        {"setsid", ""},
+                                                        {"nohup", ""},
+                                                        {"time", "fo"},
+                                                        {"command", ""},
+                                                        {"builtin", ""},
+                                                        {"exec", "a"},
+                                                        {"busybox", ""}}};
+    static constexpr std::array<std::string_view, 6> kLongWithValue{
+        "--signal", "--kill-after", "--user", "--group", "--chdir", "--adjustment"};
+    auto i = past_keywords(w, 0);
+    while (i < w.size()) {
+        const auto* const wrapper = std::ranges::find(kWrappers, basename(w[i]), &Wrapper::name);
+        if (wrapper == kWrappers.end()) {
+            break;
+        }
+        for (++i; i < w.size() && w[i].size() > 1 && w[i].starts_with('-');) {
+            const std::string_view a = w[i++];
+            if (a == "--") {
+                break;
+            }
+            i += (a.size() == 2 && wrapper->with_value.contains(a[1])) ||
+                         std::ranges::contains(kLongWithValue, a)
+                     ? 1U
+                     : 0U;
+        }
+        i = past_keywords(w, i + wrapper->operands);
+    }
+    return std::min(i, w.size());
 }
 
 namespace {
@@ -432,6 +475,28 @@ const Redir* here_document(const Parsed& parsed, std::size_t at) {
     return at > 0 && parsed.pipes(at - 1) && is_cat(parsed.commands[at - 1])
                ? here_document(parsed, at - 1)
                : nullptr;
+}
+
+std::string inner_line(const Parsed& parsed, std::size_t at, std::size_t k) {
+    static constexpr std::array<std::string_view, 5> kShells{"bash", "sh", "zsh", "dash", "ksh"};
+    const auto& w = parsed.commands[at];
+    std::string line;
+    if (w[k] == "eval") {
+        for (const auto& word : std::span(w).subspan(k + 1)) {
+            line += word + " ";
+        }
+        return line;
+    }
+    if (!std::ranges::contains(kShells, basename(w[k]))) {
+        return line;
+    }
+    for (++k; k < w.size() && w[k].starts_with('-'); ++k) {
+        if (!w[k].starts_with("--") && w[k].contains('c')) {
+            return k + 1 < w.size() ? w[k + 1] : line;
+        }
+    }
+    const auto* const here = k == w.size() ? here_document(parsed, at) : nullptr;
+    return here == nullptr ? line : here->body;
 }
 
 namespace {

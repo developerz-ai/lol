@@ -30,11 +30,13 @@ import { Git } from './lib/git';
 import type { SlotOptions } from './lib/heavy';
 import { Holds } from './lib/holds';
 import { includers, isTooling, moduleOf } from './lib/includes';
-import { llvmTool, TIDY_MAJOR } from './lib/llvm';
+import { clangTidy, TIDY_MAJOR } from './lib/llvm';
 import { eachLine, Steps } from './lib/log';
+import { pinnedTool } from './lib/pinned-tools';
 import {
   e2eScope,
   FAST,
+  isLinted,
   parseShard,
   shardOf,
   targetsFor,
@@ -44,7 +46,7 @@ import {
   withEntryPoints,
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
-import { configureLine, jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
+import { configureLine, jobs, needBun, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const STAGES = [
   'public-tree',
@@ -63,9 +65,10 @@ export const HELP = `Usage: bin/check [--only <stages>] [--skip <stages>]     th
 
 The full gate's stages, in order (<stages> is a comma list):
   public-tree  bin/check-public-tree --self-test, then the scan
-  format       clang-format 19 (CI's major, refused otherwise) --dry-run --Werror on every C++ file
+  format       clang-format (CI's version, refused otherwise) --dry-run --Werror on every C++ file
   scripts      the bin/ tooling: bun install --frozen-lockfile, tsc --noEmit, biome, bun test
-               scripts, shellcheck bin/; and the module dependency rule (bun scripts/deps.ts)
+               scripts, shellcheck bin/ and ci/; the workflows, by actionlint and zizmor (CI's
+               versions, refused otherwise); and the module dependency rule (bun scripts/deps.ts)
   asan         configure + build with ASan+UBSan (LSan on), -Werror, no PCH; run every test but
                the end-to-end suite
   e2e          the end-to-end suite (ctest e2e/...) on the asan build; alone, it builds only what
@@ -98,7 +101,7 @@ tmp/lol/check@<name>/, so no two of them share a build dir. Without it, a second
 build dir waits for the first.
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
-scripts stage when bin/ or scripts/ changed, and for C++: the debug build; the touched files read
+scripts stage when bin/, scripts/, ci/ or a workflow changed, and for C++: the debug build; the touched files read
 by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
 so when there is none: scripts/gcc-syntax.ts); clang-tidy on the touched .cpp files and those
 including a touched header; and the tests of every module those files belong to (ctest label
@@ -147,8 +150,44 @@ export interface Ctx {
   readonly queue?: Partial<SlotOptions>;
 }
 
+/** Files git knows or would add, by pathspec. */
+const listed = (c: Ctx, ...specs: string[]): Promise<string[]> =>
+  c.git.lines(['ls-files', '--cached', '--others', '--exclude-standard', '--', ...specs]);
+
+/** clang-format over `files`, on every core: `xargs` ends 123 when one of its runs is red. */
+async function formatStep(c: Ctx, files: readonly string[]): Promise<void> {
+  const clangFormat = await pinnedTool(c.run, SCRIPT, 'clang-format', { env: c.env });
+  const cores = String(jobs(c.env, availableParallelism()));
+  await c.steps.step(
+    'format',
+    ['xargs', '-0', '-n', '32', '-P', cores, clangFormat, '--dry-run', '--Werror'],
+    { cwd: c.root, input: files.join('\0') },
+  );
+}
+
+/**
+ * The workflows and the action: actionlint for syntax, expressions and their shell, zizmor for what
+ * lets a stranger run code or read a secret. Offline: the verdict is this tree's, not that of what
+ * an advisory database says today.
+ */
+async function workflowSteps(c: Ctx, actionlint: string, zizmor: string): Promise<void> {
+  const files = await listed(c, '.github/workflows/*.yml', '.github/workflows/*.yaml');
+  await c.steps.step('actionlint', [actionlint, ...files], { cwd: c.root });
+  const more = await listed(c, '.github/dependabot.yml', 'action.yml');
+  await c.steps.step(
+    'zizmor',
+    [zizmor, '--offline', '--no-progress', '--config', '.github/zizmor.yml', ...files, ...more],
+    {
+      cwd: c.root,
+    },
+  );
+}
+
 async function scriptsStage(c: Ctx): Promise<void> {
-  needTools(SCRIPT, ['bun']);
+  needBun(SCRIPT);
+  // Refused before the tests run, not after.
+  const actionlint = await pinnedTool(c.run, SCRIPT, 'actionlint', { env: c.env });
+  const zizmor = await pinnedTool(c.run, SCRIPT, 'zizmor', { env: c.env });
   await c.steps.step('bun install', ['bun', 'install', '--frozen-lockfile'], { cwd: c.root });
   await c.steps.step('typecheck', ['bun', 'x', 'tsc', '--noEmit', '-p', 'tsconfig.json'], {
     cwd: c.root,
@@ -158,15 +197,18 @@ async function scriptsStage(c: Ctx): Promise<void> {
   });
   // The tests make build dirs of their own: this run's seat is not theirs.
   const env = { LOL_BUILD_SUFFIX: undefined };
-  await c.steps.step('scripts tests', ['bun', 'test', 'scripts'], { cwd: c.root, env });
+  await c.steps.step('scripts tests', ['bun', 'test', '--parallel', 'scripts'], {
+    cwd: c.root,
+    env,
+  });
   await depsStep(c);
+  await workflowSteps(c, actionlint, zizmor);
   if (Bun.which('shellcheck') === null) {
     if (c.env['GITHUB_ACTIONS'] !== undefined) throw refuse(`${SCRIPT}: shellcheck missing in CI`);
     c.steps.note('shellcheck: not installed here (CI runs it)');
     return;
   }
-  const listed = ['ls-files', '--cached', '--others', '--exclude-standard', '--', 'bin/*'];
-  const shell = await c.git.lines(listed);
+  const shell = await listed(c, 'bin/*', 'ci/*.sh');
   await c.steps.step('shellcheck', ['shellcheck', '-x', ...shell], { cwd: c.root });
 }
 
@@ -270,9 +312,8 @@ async function tidyFiles(
   const sources = await c.git.sources();
   const files = tidyScope({ scope, changed, deleted, sources });
   const built = compiledFiles(c.root, preset);
-  // boost_impl.cpp only compiles Boost's own implementation; a file the preset does not build is
-  // another preset's sanitizer canary.
-  const mine = files.filter((f) => f !== 'src/boost_impl.cpp' && built.has(f));
+  // A file the preset does not build is another preset's sanitizer canary.
+  const mine = files.filter((f) => isLinted(f) && built.has(f));
   const weigh = (f: string): number => tidyWeight(f, sources.get(f)?.length ?? 0);
   return shardOf(new Map(mine.map((f) => [f, weigh(f)])), k, n);
 }
@@ -287,7 +328,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   const asanBuild = has('asan') || has('e2e') || has('tidy');
   const cxxStages = asanBuild || has('tsan');
   let cxx = { cxx: '', cc: '' };
-  if (has('tidy')) await llvmTool(c.run, SCRIPT, 'clang-tidy'); // refuse before any build
+  if (has('tidy')) await clangTidy(c.run, SCRIPT); // refuse before any build
   if (cxxStages) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
@@ -301,21 +342,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     });
     await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
   }
-  if (has('format')) {
-    const clangFormat = await llvmTool(c.run, SCRIPT, 'clang-format');
-    const sources = await c.git.lines([
-      'ls-files',
-      '--cached',
-      '--others',
-      '--exclude-standard',
-      '--',
-      '*.cpp',
-      '*.hpp',
-    ]);
-    await c.steps.step('format', [clangFormat, '--dry-run', '--Werror', ...sources], {
-      cwd: c.root,
-    });
-  }
+  if (has('format')) await formatStep(c, await listed(c, '*.cpp', '*.hpp'));
   if (has('scripts')) await scriptsStage(c);
   // bench builds nothing, but both its steps fill the machine: it takes the run's slot too.
   if (cxxStages || has('bench'))
@@ -399,12 +426,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   const cpp = rel.filter((p) => /\.[ch]pp$/.test(p) && existsSync(join(c.root, p)));
   const modules = [...new Set(rel.flatMap((p) => moduleOf(p) ?? []))].sort();
   await c.steps.step('public tree', ['bin/check-public-tree'], { cwd: c.root });
-  if (cpp.length > 0) {
-    const clangFormat = await llvmTool(c.run, SCRIPT, 'clang-format');
-    await c.steps.step('format', [clangFormat, '--dry-run', '--Werror', ...cpp], {
-      cwd: c.root,
-    });
-  }
+  if (cpp.length > 0) await formatStep(c, cpp);
   if (rel.some(isTooling)) await scriptsStage(c);
   else if (rel.some((p) => p.startsWith('src/lol/'))) await depsStep(c);
   let linted = 0;
@@ -425,9 +447,7 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     await c.steps.markCcache();
     await holds.build('debug');
     await configure(c.steps, c.root, 'debug', cxx);
-    const reached = includers(cpp, await c.git.sources()).filter(
-      (f) => f !== 'src/boost_impl.cpp' && f.endsWith('.cpp'),
-    );
+    const reached = includers(cpp, await c.git.sources()).filter(isLinted);
     // Only what is graded: the module tests live in lol_tests; prompts/skills run every fast test;
     // an e2e test file builds the e2e binary; an entry point the change reaches (src/main.cpp)
     // links its executable.

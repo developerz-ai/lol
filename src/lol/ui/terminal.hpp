@@ -32,6 +32,8 @@ public:
 
     [[nodiscard]] std::optional<Size> size() const override { return terminal_size(fd_); }
 
+    [[nodiscard]] std::size_t taken() const override; // as the TerminalGuard counts it
+
 private:
     int fd_;
 };
@@ -66,7 +68,12 @@ private:
 // puts the terminal back as it was when the guard was made: termios, cursor, colours, bracketed
 // paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;
 // its destructor also waits for what is still coming in, a signal cannot.
-// Then the signal does what it would have done. One guard per process; a second one fails with
+// Then the signal does what it would have done.
+// After a stop from outside (`kill -STOP`, `kill -TSTP`) the shell has the terminal, in the shell's own
+// mode, until `fg`. The guard then puts lol's mode back and counts it (FdSink::taken), for the
+// Screen to draw anew. Woken without the terminal (`bg`) lol stops again: it would draw over the
+// shell's lines, and its keys would go to two programs.
+// One guard per process; a second one fails with
 // Code::busy. `fd` is the terminal's input, whose mode it keeps; the reset bytes go to `out` (`fd`
 // when -1): with `lol </dev/tty` stdin is read-only.
 class TerminalGuard {
@@ -83,6 +90,10 @@ public:
     // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
     // fatal signal pops it, or the tab keeps lol's last title.
     static void title_pushed(bool pushed) noexcept;
+
+    // The mode the terminal is in now is lol's: the one to go back to after a stop. A RawMode says
+    // so itself; this is for what else changes it, the line editor.
+    static void keep_mode() noexcept;
 
 private:
     TerminalGuard() noexcept = default;

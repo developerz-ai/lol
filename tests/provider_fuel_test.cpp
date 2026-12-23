@@ -69,8 +69,7 @@ TEST_CASE("retry_after: values the clock cannot hold are no hint", "[provider][f
     CHECK(retry_after(std::vector<lol::net::Header>{{"retry-after", "604800"}}, now) ==
           std::chrono::seconds{604800});
     CHECK_FALSE(parse_duration("99999999999999999999h").has_value());
-    CHECK_FALSE(
-        reading_from_openrouter_key(R"({"data":{"limit":1e308,"limit_remaining":1e308}})", now));
+    CHECK_FALSE(reading_from_openrouter_key(R"({"data":{"limit":1e308,"limit_remaining":1e308}})"));
     CHECK_FALSE(
         usage_limit_reset(Error{.status = 429, .body = R"({"resetAt":9223372036854775807})"}, now));
 }
@@ -123,29 +122,62 @@ TEST_CASE("rate-limit headers: the scarcest window wins", "[provider][fuel]") {
 }
 
 TEST_CASE("OpenRouter key readings", "[provider][fuel]") {
-    const auto now = at("2026-12-14T12:00:00Z"); // a Monday
-    CHECK_FALSE(reading_from_openrouter_key("nope", now).has_value());
-    CHECK_FALSE(
-        reading_from_openrouter_key(R"({"data":{"limit":null,"usage":3}})", now).has_value());
+    CHECK_FALSE(reading_from_openrouter_key("nope").has_value());
+    CHECK_FALSE(reading_from_openrouter_key(R"({"data":{"limit":null,"usage":3}})").has_value());
 
     const auto r = reading_from_openrouter_key(
-        R"({"data":{"label":"k","limit":100,"limit_remaining":41.7,"limit_reset":"monthly","usage":58.3}})",
-        now);
+        R"({"data":{"label":"k","limit":100,"limit_remaining":41.7,"limit_reset":"monthly","usage":58.3}})");
     REQUIRE(r.has_value());
-    CHECK(must(r).label == "OR $41 left");
+    CHECK(must(r).label == "$41.70 of $100 left");
     CHECK_THAT(must(must(r).left_fraction), Catch::Matchers::WithinAbs(0.417, 1e-9));
-    CHECK(must(r).reset_at == at("2027-01-01T00:00:00Z"));
-    CHECK_FALSE(must(r).exhausted);
+    CHECK(must(r).account);
 
-    const auto daily = reading_from_openrouter_key(
-        R"({"data":{"limit":5,"limit_remaining":0,"limit_reset":"daily"}})", now);
-    REQUIRE(daily.has_value());
-    CHECK(must(daily).exhausted);
-    CHECK(must(daily).reset_at == at("2026-12-15T00:00:00Z"));
+    // Spent: said, but no verdict. The 402 or 403 of a call is one, and a free model needs no
+    // money.
+    const auto spent = reading_from_openrouter_key(
+        R"({"data":{"limit":5,"limit_remaining":0,"limit_reset":"daily"}})");
+    CHECK(must(spent).label == "$0.00 of $5 left");
+    CHECK_FALSE(must(spent).exhausted);
 
-    const auto weekly = reading_from_openrouter_key(
-        R"({"data":{"limit":5,"limit_remaining":1,"limit_reset":"weekly"}})", now);
-    CHECK(must(weekly).reset_at == at("2026-12-21T00:00:00Z"));
+    // An admin's budget blocks before the key's own limit does.
+    const auto budget = reading_from_openrouter_key(
+        R"({"data":{"limit":500,"limit_remaining":406.5,"effective_budget":{"scope":"member",)"
+        R"("limit_usd":50,"remaining_usd":10.25,"resets_at":"2026-12-21T00:00:00.000Z"}}})");
+    CHECK(must(budget).label == "$10.25 of $50 left");
+}
+
+TEST_CASE("fuel gauge: a request window never hides what the account has left",
+          "[provider][fuel]") {
+    FuelGauge g;
+    g.update("router", FuelReading{.label = "82% left"});
+    g.update("router", FuelReading{.label = "pool 4/5 ready", .account = true});
+    g.update("router", FuelReading{.label = "17% left"});
+    CHECK(must(g.reading("router")).label == "pool 4/5 ready");
+    g.update("router", FuelReading{.label = "pool 3/5 ready", .account = true});
+    CHECK(must(g.reading("router")).label == "pool 3/5 ready");
+}
+
+TEST_CASE("usage limits: a free model's day and an admin's budget name when they start anew",
+          "[provider][fuel]") {
+    const auto now = at("2026-12-14T12:00:00Z");
+    // openrouter.ai/docs/api_reference/errors-and-debugging: no Retry-After, a Unix time in ms.
+    Error free{.kind = ErrorKind::http,
+               .status = 429,
+               .body =
+                   R"({"error":{"message":"Rate limit exceeded: free-models-per-day","code":429}})",
+               .headers = {{"x-ratelimit-limit", "50"},
+                           {"x-ratelimit-remaining", "0"},
+                           {"x-ratelimit-reset", "1797292800000"}}};
+    CHECK(usage_limit_reset(free, now) == at("2026-12-15T00:00:00Z"));
+
+    const Error budget{
+        .kind = ErrorKind::http,
+        .status = 403,
+        .body = R"({"error":{"code":403,"message":"Org member budget limit exceeded","metadata":)"
+                R"({"limit_source":"openrouter_guardrail_budget",)"
+                R"("resets_at":"2026-12-21T00:00:00.000Z"}}})"};
+    CHECK(usage_limit_reset(budget, now) == at("2026-12-21T00:00:00Z"));
+    CHECK(out_of_credit(budget)); // without a day it is money, and nothing waits for that
 }
 
 TEST_CASE("a gateway's providers: accounts ready, logins needed, the earliest cooldown",
@@ -346,24 +378,23 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {
     FakeTransport t;
-    const auto now = at("2026-12-14T12:00:00Z");
     const Endpoint openrouter{
         .name = "openrouter", .base_url = "https://openrouter.ai/api/v1", .key = "k"};
     const Endpoint router{.name = "mar", .base_url = "https://router.example.test", .key = "k"};
 
     t.push(response(401, "no"));
-    const auto refused = run(read_openrouter_key(t, openrouter, now));
+    const auto refused = run(read_account(t, openrouter));
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().status == 401);
 
     t.push(response(200, R"({"data":{"limit":10,"limit_remaining":5}})"));
-    const auto key = run(read_openrouter_key(t, openrouter, now));
+    const auto key = run(read_account(t, openrouter));
     REQUIRE(key.has_value());
-    CHECK(must(*key).label == "OR $5 left");
+    CHECK(must(*key).label == "$5.00 of $10 left");
     CHECK(t.requests.back().url == "https://openrouter.ai/api/v1/key");
 
     t.push(response(200, R"({"data":[{"id":"claude","accounts":1,"available":1}]})"));
-    const auto pool = run(read_router_providers(t, router));
+    const auto pool = run(read_account(t, router));
     REQUIRE(pool.has_value());
     CHECK(must(*pool).label == "pool 1/1 ready");
     CHECK(t.requests.back().url == "https://router.example.test/v1/providers");

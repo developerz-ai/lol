@@ -1,6 +1,12 @@
 # Start
 
-You need Linux (x86_64 or aarch64), `git`, and a model provider: a key for one, or a server that needs none. For pull requests, also [`gh`](https://cli.github.com), logged in.
+You need Linux (x86_64 or aarch64), `git`, and a model provider: a key for one, or a server that needs none. For pull requests, also [`gh`](https://cli.github.com), logged in. The install line needs `curl` and OpenSSL 3. A bare container image lacks some of these; as root:
+
+| Image | Run first |
+|---|---|
+| Debian, Ubuntu | `apt-get update && apt-get install -y curl openssl ca-certificates git` |
+| Alpine | `apk add curl openssl git` |
+| Fedora | `dnf install -y openssl git` |
 
 ## Install
 ```bash
@@ -31,11 +37,11 @@ $ lol init
   default model [glm-5.4] > 
   ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
-The key is not shown while you type. Three things can stand in for it: `$MY_KEY` (an environment variable), `!pass show my-key` (a command that prints it) and `-` (none, for a server that needs no key). Enter takes what the brackets show.
+The key is not shown while you type. Three things can stand in for it: `$MY_KEY` (an environment variable), `!pass show my-key` (a command that prints it) and `-` (none, for a server that needs no key). Enter takes what the brackets show. If the URL turns out to be wrong, or nothing answers there, `lol init` says so and asks for the URL again.
 
 Run `lol init` again to add, replace or delete a provider. The file it replaces stays as `config.toml.bak`.
 
-`lol -h` lists every command and flag; `init`, `models`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
+`lol -h` lists every command and flag, and a mistyped one gets the right one named; `init`, `models`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
 
 You need not pick a model now: lol starts on a strong one of your provider's and names it in its first line ([which model](models-and-cost.md#which-model)).
 

@@ -76,9 +76,7 @@ public:
         add_tools(body);
         add_reasoning(body);
         const auto session = detail::session_of(endpoint_, request_);
-        if (q_.prompt_cache_key && !session.empty()) {
-            body["prompt_cache_key"] = session;
-        }
+        detail::add_cache_words(body, endpoint_, request_, session);
         detail::add_routing(body, endpoint_);
         detail::add_data_policy(body, endpoint_, request_);
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
@@ -89,7 +87,8 @@ public:
 
 private:
     boost::json::array messages() {
-        const bool cache = request_.cache && q_.cache_marks && cached_by_mark(request_.model);
+        const bool cache = request_.cache && q_.cache_marks &&
+                           cached_by_mark(detail::true_name(endpoint_, request_));
         boost::json::array out{};
         if (!request_.system.empty() || !request_.system_tail.empty()) {
             const auto role = q_.developer_role ? "developer" : "system";
@@ -191,7 +190,8 @@ private:
         }
         if (!details.empty()) {
             msg["reasoning_details"] = std::move(details); // the text is in it
-        } else if (!reasoning.empty() && !detail::is_claude(request_.model)) {
+        } else if (!reasoning.empty() &&
+                   !detail::is_claude(detail::true_name(endpoint_, request_))) {
             // Claude reads none of its own thinking without the signature, which is in details.
             msg["reasoning_content"] = reasoning;
         } else if (q_.reasoning_on_every_turn && !thinking_off()) {

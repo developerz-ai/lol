@@ -27,6 +27,9 @@ struct PrReview {
     bool operator==(const PrReview&) const = default;
 };
 
+// Two spellings of one commit: one is a prefix of the other, of at least 7 hex digits.
+[[nodiscard]] bool same_commit(std::string_view a, std::string_view b);
+
 struct PrEntry {
     int number = 0;
     std::string base{};     // the branch it merges into
@@ -40,6 +43,7 @@ struct PrEntry {
     std::string merged_at{};
     std::vector<int> dependents{}; // PRs stacked on it
     std::vector<PrReview> reviews{};
+    std::string url{}; // as gh or GitHub said it
 
     bool operator==(const PrEntry&) const = default;
 };

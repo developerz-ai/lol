@@ -67,6 +67,51 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
     return out;
 }
 
+// Refuses a call without a `path` as the executor refuses one that misses a required argument.
+class MalformedWithoutPath final : public Toolbox {
+public:
+    explicit MalformedWithoutPath(FakeTools& tools) : tools_(tools) {}
+
+    [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+        return tools_.defs();
+    }
+
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& c) const override {
+        return tools_.parallel_safe(c);
+    }
+
+    asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                      const CallContext& ctx) override {
+        if (!c.args.contains("path")) {
+            co_return CallOutcome{lol::provider::ToolResult{c.id, "write needs path", true}, true};
+        }
+        co_return co_await tools_.call(c, ctx);
+    }
+
+private:
+    FakeTools& tools_;
+};
+
+// Says once that a new phase begins.
+class OneHandOver final : public HandOver {
+public:
+    explicit OneHandOver(int before) : left_(before) {}
+
+    asio::awaitable<std::optional<std::string>> due() override {
+        co_return left_-- == 0 ? std::optional<std::string>("The plan has landed.\n")
+                               : std::nullopt;
+    }
+
+    void done(std::int64_t /*before*/, std::expected<std::int64_t, Failure> after) override {
+        handed_over = after.has_value();
+    }
+
+    bool handed_over = false;
+
+private:
+    int left_; // requests before the one it is due at
+};
+
 } // namespace
 
 TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]") {
@@ -81,7 +126,7 @@ TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]"
         }(ex, rig);
     });
     CHECK(end.status == TurnEnd::Status::failed);
-    CHECK(end.text == "provider error: 503 http — upstream down");
+    CHECK(end.text == "provider error: 503 — upstream down");
 }
 
 TEST_CASE("loop: a 503 before output lets the next model of the list answer that call only",
@@ -851,6 +896,39 @@ TEST_CASE("loop: touching a subdir injects its instructions once", "[agent][loop
     REQUIRE(reqs.size() == 3);
     CHECK(last_text(reqs[1]).find("Use the pool, not a new client.") != std::string::npos);
     CHECK(last_text(reqs[2]).find("Use the pool") == std::string::npos);
+}
+
+TEST_CASE("loop: a subdir's instructions come again once a compaction took them away",
+          "[agent][loop][compact]") {
+    Rig rig;
+    fs::create_directories(rig.dir.path() / ".git");
+    rig.dir.write("src/net/AGENTS.md", "Use the pool, not a new client.");
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "src/net/client.cpp"}})}));
+    rig.provider.push(say("read"));
+    rig.provider.push(say("long"));
+    rig.provider.push(calls({call("r2", "read", {{"path", "src/net/pool.cpp"}})}));
+    rig.provider.push(say("read too"));
+    FakeProvider summary;
+    summary.push(say("It read the client."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.instructions =
+                imports::InstructionSet::discover(imports::find_roots(r.dir.path(), {}));
+            auto services = r.services();
+            services.compactor = &c;
+            Agent agent(ex2, std::move(spec), services);
+            (void)co_await agent.run("go");
+            // More than a compaction keeps word for word.
+            (void)co_await agent.run(std::string(100'000, 'x'));
+            CHECK(co_await agent.compact_now());
+            CHECK_FALSE(all_text(agent.history()).contains("Use the pool"));
+            (void)co_await agent.run("now the pool");
+        }(ex, rig, compactor);
+    });
+    CHECK(last_text(rig.provider.requests().back()).contains("Use the pool, not a new client."));
 }
 
 TEST_CASE("loop: a text reply cut at max_tokens is never a finished turn", "[agent][loop]") {
@@ -1872,6 +1950,37 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
     CHECK_FALSE(told[0]->content.contains("not JSON"));
 }
 
+TEST_CASE("loop: a call cut before its arguments began is no mistake of the model's",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("write", [&](const auto& c, const auto&) { return ok(c, "written"); });
+    // What the toolbox says to `write {}`: a schema mismatch, which counts as malformed.
+    MalformedWithoutPath tools{rig.tools};
+    for (int i = 0; i < 3; ++i) {
+        auto cut = calls({call(std::format("w{}", i), "write", {})}, "Now the file.");
+        cut.stop = lol::provider::StopReason::max_tokens;
+        rig.provider.push(std::move(cut));
+    }
+    rig.provider.push(say("done"));
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<Messages> {
+            const auto s = r.services();
+            Agent agent(
+                ex2,
+                r.spec(),
+                Services{s.model, t, s.observer, s.cwd, s.scratch_dir, nullptr, s.commands});
+            (void)co_await agent.run("write big.cpp");
+            co_return agent.history();
+        }(ex, rig, tools);
+    });
+    for (const auto& r : rig.provider.requests()) {
+        CHECK(r.model == "model-a");
+    }
+    const auto told = results_of(history[2]);
+    REQUIRE(told.size() == 1);
+    CHECK(told[0]->content.starts_with("your reply was cut at the output limit"));
+}
+
 TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the verdict is",
           "[agent][loop]") {
     Rig rig;
@@ -2171,6 +2280,69 @@ TEST_CASE("loop: a third look at the tree since their last mail waits for the ag
         run({"git status --short", "git diff", "edit a.cpp", "git diff", "make test"}, 1h);
         CHECK(unread.size() == 4);
     }
+}
+
+TEST_CASE("loop: a look at the tree is not held back when there is news already", "[agent][loop]") {
+    using namespace std::chrono_literals;
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    const auto inbox = std::make_shared<Mailbox>();
+    const auto worker = Mailbox::expect(inbox); // at work all the time
+    rig.provider.respond([&rig, asked = 0](const auto&) mutable {
+        if (++asked == 3) { // the build ends while the model writes its third look
+            rig.tools.news->push("task b1 exited 0");
+        }
+        return FakeProvider::Reply(
+            calls({call(std::format("b{}", asked), "bash", {{"command", "git status"}})}));
+    });
+    const auto began = std::chrono::steady_clock::now();
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.look_hold = 20s;
+            spec.max_turns = 3;
+            Agent agent(ex2, spec, r.services(std::move(box)));
+            (void)co_await agent.run("watch them");
+        }(ex, rig, inbox);
+    });
+    CHECK(std::chrono::steady_clock::now() - began < 10s);
+}
+
+TEST_CASE("loop: after a hand-over, reading again what the summary took is no loop",
+          "[agent][loop][compact]") {
+    // The hand-over tells the model to read the plan again. It had read it twice before.
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: the plan"); }, true);
+    FakeProvider summary;
+    summary.push(say("The plan is written."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    OneHandOver hand_over{2};
+    auto read = [n = 0]() mutable {
+        return calls({call(std::format("r{}", ++n), "read", {{"path", "overview.md"}})});
+    };
+    for (int i = 0; i < 3; ++i) {
+        rig.provider.push(read());
+    }
+    rig.provider.push(say("read"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, OneHandOver& h) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.compactor = &c;
+            services.hand_over = &h;
+            Agent agent(ex2, r.spec(), services);
+            Messages before; // enough of a conversation to be worth a hand-over
+            before.push_back(user_message("plan it"));
+            before.push_back(say(std::string(300'000, 'x')));
+            CHECK(agent.restore(std::move(before)));
+            auto end = co_await agent.run("go on");
+            CHECK(end.status == TurnEnd::Status::end_turn);
+        }(ex, rig, compactor, hand_over);
+    });
+    REQUIRE(hand_over.handed_over);
+    const auto told = last_text(rig.provider.requests().back());
+    CHECK(told.contains("1: the plan"));
+    CHECK_FALSE(told.contains("this exact call has run"));
 }
 
 TEST_CASE("loop: a call written as text is asked for once, and never delivered", "[agent][loop]") {

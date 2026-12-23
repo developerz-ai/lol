@@ -74,12 +74,14 @@ test('the [slow] cases are sliced apart and start first; every case is in one sl
   ]);
 });
 
-test('a shard runs the cases in declaration order, as ctest does', () => {
+test('a shard is a slice of one shuffled order, the same in every run', () => {
   expect(shardArgv('/b/lol_tests', { spec: '~[slow]', k: 2, n: 8 })).toEqual([
     '/b/lol_tests',
     '~[slow]',
     '--order',
-    'decl',
+    'rand',
+    '--rng-seed',
+    '1',
     '--shard-count',
     '8',
     '--shard-index',

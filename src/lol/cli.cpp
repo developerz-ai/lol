@@ -1,6 +1,7 @@
 #include "lol/cli.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/near.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace lol::cli {
 
@@ -47,15 +49,31 @@ bool is_help(std::string_view arg) {
     return arg == "-h" || arg == "--help";
 }
 
-// The flags that take a value, long form first: `--model=x` is `--model x`.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kValueFlags{{
-    {"--model", "-m"},
-    {"--worktree", "-w"},
-    {"--resume", "-r"},
-    {"--max-cost", ""},
-    {"--max-turns", ""},
-    {"--width", ""},
+struct Flag {
+    std::string_view name;
+    std::string_view brief{}; // the short form, if it has one
+    bool takes_value = false; // `--model=x` is `--model x`
+};
+
+constexpr std::array<Flag, 11> kFlags{{
+    {.name = "--print", .brief = "-p"},
+    {.name = "--continue", .brief = "-c"},
+    {.name = "--resume", .brief = "-r", .takes_value = true},
+    {.name = "--model", .brief = "-m", .takes_value = true},
+    {.name = "--worktree", .brief = "-w", .takes_value = true},
+    {.name = "--json"},
+    {.name = "--max-cost", .takes_value = true},
+    {.name = "--max-turns", .takes_value = true},
+    {.name = "--width", .takes_value = true},
+    {.name = "--version", .brief = "-v"},
+    {.name = "--help", .brief = "-h"},
 }};
+
+const Flag* flag_of(std::string_view arg) {
+    const auto* it = std::ranges::find_if(
+        kFlags, [arg](const Flag& f) { return f.name == arg || (!arg.empty() && f.brief == arg); });
+    return it == kFlags.end() ? nullptr : it;
+}
 
 // `--flag=value` → {"--flag", "value"}; anything else → {arg, nullopt}.
 std::pair<std::string_view, std::optional<std::string_view>> split_value(std::string_view arg) {
@@ -64,11 +82,6 @@ std::pair<std::string_view, std::optional<std::string_view>> split_value(std::st
         return {arg, std::nullopt};
     }
     return {arg.substr(0, eq), arg.substr(eq + 1)};
-}
-
-bool takes_value(std::string_view flag) {
-    return std::ranges::any_of(
-        kValueFlags, [flag](const auto& f) { return f.first == flag || f.second == flag; });
 }
 
 bool all_digits(std::string_view word) {
@@ -133,6 +146,64 @@ const Subcommand* subcommand(std::string_view name) {
     return it == kSubcommands.end() ? nullptr : it;
 }
 
+// What people type for a command, as other CLIs name it too, and the command.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kCommands{{
+    {"init", "lol init"},
+    {"models", "lol models"},
+    {"update", "lol update"},
+    {"bug", "lol bug"},
+    {"login", "lol init"},
+    {"upgrade", "lol update"},
+    {"help", "lol -h"},
+    {"version", "lol -v"},
+    {"resume", "lol -r"},
+    {"continue", "lol -c"},
+}};
+
+// What the nearest of `choices` ({name, what to say}) to `word` says: one typo off in a short word,
+// two in a longer one. Empty: nothing is near.
+std::string meant(std::string_view word,
+                  std::span<const std::pair<std::string_view, std::string_view>> choices) {
+    std::size_t limit = word.size() < 6 ? 1 : 2;
+    std::string_view best;
+    for (const auto& [name, says] : choices) {
+        const auto typos = tools::near_distance(word, name, limit);
+        if (typos && (best.empty() || *typos < limit)) {
+            limit = *typos;
+            best = says;
+        }
+    }
+    return std::string{best};
+}
+
+std::unexpected<ParseError> unknown_flag(std::string_view arg) {
+    std::string guess;
+    if (arg.starts_with("--")) {
+        std::vector<std::pair<std::string_view, std::string_view>> choices;
+        for (const auto& flag : kFlags) {
+            choices.emplace_back(flag.name.substr(2), flag.name);
+        }
+        for (const auto& command : kCommands) { // `lol --update`
+            if (subcommand(command.first) != nullptr) {
+                choices.push_back(command);
+            }
+        }
+        guess = meant(arg.substr(2), choices);
+    } else {
+        for (const char c : arg.substr(1)) { // `-pc`
+            const auto one = std::string{"-"} + c;
+            if (flag_of(one) == nullptr) {
+                guess.clear();
+                break;
+            }
+            guess += (guess.empty() ? "" : " ") + one;
+        }
+    }
+    return std::unexpected(ParseError{
+        guess.empty() ? std::format("unknown flag {} (lol -h)", arg)
+                      : std::format("unknown flag {}: did you mean {}? (lol -h)", arg, guess)});
+}
+
 std::unexpected<ParseError> usage_error(const Subcommand& sub, std::string_view what) {
     return std::unexpected(ParseError{std::format("{} {}\n{}", sub.name, what, sub.usage)});
 }
@@ -186,6 +257,17 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
             return parse_subcommand(*sub, args.subspan(1));
         }
     }
+    // Alone on the line, `modles` or `help` is a command that lol does not have, not a goal: sent
+    // to a model it would be a paid run. Any flag or second word makes it a prompt.
+    if (args.size() == 1 && !args.front().starts_with('-')) {
+        if (const auto command = meant(args.front(), kCommands); !command.empty()) {
+            return std::unexpected(
+                ParseError{std::format("no command {0}: did you mean {1}?\n"
+                                       "fix: {1}, or, when it is your prompt: lol -- {0}",
+                                       args.front(),
+                                       command)});
+        }
+    }
 
     Run run;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -193,8 +275,11 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
         const auto split = split_value(args[i]);
         const std::string_view arg = split.first;
         const std::optional<std::string_view> attached = split.second;
-        if (attached && !takes_value(arg)) {
-            return std::unexpected(ParseError{std::format("{} takes no value (lol -h)", arg)});
+        if (const auto* known = flag_of(arg);
+            attached && (known == nullptr || !known->takes_value)) {
+            return known == nullptr ? unknown_flag(arg)
+                                    : std::unexpected(ParseError{
+                                          std::format("{} takes no value (lol -h)", arg)});
         }
         // A value that is empty or another flag is a mistake, never the value: `lol -m $EMPTY
         // -p fix` would open the REPL on model "-p".
@@ -284,7 +369,7 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
                 append_word(run.prompt, args[i]);
             }
         } else if (arg.starts_with('-') && arg.size() > 1) {
-            return std::unexpected(ParseError{std::format("unknown flag {} (lol -h)", arg)});
+            return unknown_flag(arg);
         } else {
             append_word(run.prompt, arg);
         }
@@ -322,12 +407,20 @@ std::string_view help_text(std::string_view topic) {
     if (const auto* sub = subcommand(topic)) {
         return sub->help;
     }
-    return R"(lol — the coding agent CLI for busy devs
+    return R"(lol — one line in, merged pull requests out: a coding agent for the terminal
 
-  lol [prompt]            REPL in this dir (prompt sent first if given)
-  lol -p | --print "…"    headless: run to done, print the report, exit
+First time: set a provider key, ANTHROPIC_API_KEY, OPENAI_API_KEY,
+OPENROUTER_API_KEY or ZAI_API_KEY, or run `lol init` for any other provider.
+Commit your own work. Then, in your project:
+
+  lol "fix the flaky test"
+
+It runs commands, pushes and merges as you, and never asks for permission.
+
+  lol [prompt]            interactive, in this directory (prompt sent first)
+  lol -p | --print "…"    for scripts: run to done, print the report, exit
   lol -c | --continue     continue the last session here
-  lol -r | --resume [n]   resume a session kept here (the week's, then the latest 4)
+  lol -r | --resume [n]   pick a session kept here, or go on with the nth
   lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
   lol -m | --model <ref>  model: alias | profile/provider/model
   lol -w | --worktree <n> run in worktree .claude/worktrees/<n>
@@ -335,9 +428,9 @@ std::string_view help_text(std::string_view topic) {
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
   lol --width <n>         at most n subagents at once (default: by machine)
-  lol init                add providers (url + key), pick the default model
-  lol models [profile]    list models each provider serves
-  lol update [--pre]      self-update from GitHub Releases (--pre: include pre-releases)
+  lol init                add providers (URL + key), pick the default model
+  lol models [profile]    list the models each provider serves
+  lol update [--pre]      update lol (--pre: to a test version too)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
   lol -- <prompt…>        everything after -- is the prompt, including flags
   lol -v | --version      version
@@ -347,7 +440,8 @@ std::string_view help_text(std::string_view topic) {
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
   4 needs input: it stopped to ask; answer with the command it prints
 
-In the REPL: /planx  /feature  /init  /resume  /model
+Inside: /planx  /feature  /init  /resume  /model, and /help for the rest
+Guide: https://developerz-ai.github.io/lol/guide/
 )";
 }
 

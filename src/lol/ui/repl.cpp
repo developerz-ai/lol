@@ -1,5 +1,6 @@
 #include "lol/ui/repl.hpp"
 
+#include "lol/ui/terminal.hpp"
 #include "lol/ui/text.hpp"
 
 #include <isocline.h>
@@ -132,6 +133,16 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
     // The first line of pasted code keeps its indentation.
     const auto text = line.substr(0, line.find_last_not_of(" \t\r\n") + 1);
     return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{text}};
+}
+
+std::vector<std::string> asked_rows(std::string_view line, const Style& style) {
+    std::vector<std::string> out(1);
+    const auto shown = text::sanitize(line); // outlives the views lines() returns
+    for (const auto l : text::lines(shown)) {
+        out.push_back(style.paint(Tone::dim, out.size() == 1 ? "❯ " : "  ") +
+                      style.paint(Tone::bold, l));
+    }
+    return out;
 }
 
 bool can_edit(const char* term) noexcept {
@@ -311,7 +322,8 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
 }
 
 std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
-    if (input != typed_) { // it is called for every redraw
+    TerminalGuard::keep_mode(); // the editor's own, on for as long as it reads a line
+    if (input != typed_) {      // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
     }
@@ -429,6 +441,7 @@ std::expected<void, Error> Repl::run() {
             raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
         const std::string line = raw == nullptr ? "" : raw;
         ic_free(raw);
+        TerminalGuard::keep_mode();
         if (auto r = screen_.end_input(); !r) {
             return r;
         }
@@ -457,12 +470,7 @@ std::expected<void, Error> Repl::run() {
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }
-        std::vector<std::string> echo;
-        const auto shown = text::sanitize(line); // outlives the views lines() returns
-        for (const auto l : text::lines(shown)) {
-            echo.push_back(style.paint(Tone::dim, echo.empty() ? "❯ " : "  ") + std::string{l});
-        }
-        if (auto r = screen_.print(echo); !r) {
+        if (auto r = screen_.print(asked_rows(line, style)); !r) {
             return r;
         }
         handler_.submit(std::move(input));

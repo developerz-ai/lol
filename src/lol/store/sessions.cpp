@@ -514,8 +514,9 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
         return std::unexpected(txn.error());
     }
     auto id = guard([&]() -> Result<std::int64_t> {
-        auto bump = db.stmt("UPDATE sessions SET message_count = message_count + 1,"
-                            " updated_at = ? WHERE id = ? RETURNING message_count");
+        auto bump =
+            db.stmt("UPDATE sessions SET message_count = message_count + 1,"
+                    " updated_at = " LOL_USED_AT("?1") " WHERE id = ?2 RETURNING message_count");
         bump->bind(1, to_ms(now));
         bump->bind(2, session_id);
         if (!bump->executeStep()) {
@@ -574,7 +575,8 @@ Result<void> update(Db& db,
         }
         const std::int64_t session_id = q->getColumn(0).getInt64();
         q->reset();
-        auto touch = db.stmt("UPDATE sessions SET updated_at = ? WHERE id = ?");
+        auto touch =
+            db.stmt("UPDATE sessions SET updated_at = " LOL_USED_AT("?1") " WHERE id = ?2");
         touch->bind(1, to_ms(now));
         touch->bind(2, session_id);
         touch->exec();
@@ -701,11 +703,11 @@ Result<void> clear(Db& db, std::int64_t session_id) {
         stale->bind(1, session_id);
         stale->bind(2, batch + 1);
         stale->exec();
-        // In bytes, not characters: CJK text is three bytes a character.
-        auto cap =
-            db.stmt("DELETE FROM messages_archive WHERE id IN (SELECT id FROM (SELECT id,"
-                    " SUM(length(CAST(content_json AS BLOB))) OVER (ORDER BY id DESC) AS upto"
-                    " FROM messages_archive WHERE session_id = ?1) WHERE upto > ?2)");
+        // In bytes, not characters: CJK text is three bytes a character. octet_length() reads the
+        // row's header alone, not the megabytes behind it.
+        auto cap = db.stmt("DELETE FROM messages_archive WHERE id IN (SELECT id FROM (SELECT id,"
+                           " SUM(octet_length(content_json)) OVER (ORDER BY id DESC) AS upto"
+                           " FROM messages_archive WHERE session_id = ?1) WHERE upto > ?2)");
         cap->bind(1, session_id);
         cap->bind(2, kArchiveBytes);
         cap->exec();

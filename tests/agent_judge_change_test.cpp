@@ -84,6 +84,80 @@ TEST_CASE("evidence: the judge reads what the run changed, new tests by name", "
     CHECK(text.contains("  | +<h1>Notes</h1>\n"));
 }
 
+TEST_CASE("evidence: a call that does not look at the tree is never stale, nor news once more",
+          "[agent][judge]") {
+    CommandLog log;
+    const auto page = [&log] {
+        log.record({.agent = "main",
+                    .command = R"({"url":"https://example.com/spec"})",
+                    .epoch = log.epoch(),
+                    .of_tree = false,
+                    .tool = "web",
+                    .output = "a feed has a version"});
+    };
+    page();
+    log.record({"main", "make test", 0, log.epoch()});
+    const auto facts = log.facts();
+    log.note_change();
+    page();
+    CHECK(log.facts() == facts);
+    REQUIRE(log.prove("the version is right", 1) == CommandLog::Proved::first);
+
+    Evidence ev;
+    ev.commands = log.shown(kEvidenceCommands);
+    ev.proofs = log.proofs();
+    ev.epoch = log.epoch();
+    const auto text = ev.render();
+    CHECK(text.contains("make test → exit 0 (stale: files were edited after it ran)"));
+    CHECK(text.contains("- #1 [main] web {\"url\":\"https://example.com/spec\"} → ok\n"));
+    CHECK(text.contains(
+        "- item \"the version is right\": #1 [main] web {\"url\":\"https://example.com/spec\"} "
+        "→ ok\n"));
+}
+
+// Seen: "no call looked at CI after the push" of a run whose origin was a directory. It then
+// reported a green CI that nothing had shown.
+TEST_CASE("evidence: a remote that no forge serves is said, so nobody looks for its CI",
+          "[agent][judge]") {
+    Checkout repo;
+    CommandLog log;
+    log.record({"main", "git push origin main", 0});
+    const auto states = [&] {
+        return run_co(
+                   [](Checkout& c, CommandLog& l) -> asio::awaitable<Evidence> {
+                       EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                       co_return co_await ev.collect("done", l, "goal");
+                   },
+                   repo,
+                   log)
+            .pr_states;
+    };
+    CHECK(states() == "none: this repository has no remote, so there is no PR and no CI");
+    repo.sh("git remote add origin ../origin.git");
+    CHECK(states() == "none: origin is a repository by path, so there is no PR and no CI");
+}
+
+TEST_CASE("evidence: a forge that does not answer is unavailable, never no forge",
+          "[agent][judge]") {
+    const TempDir dir;
+    FakeShell shell;
+    shell.on("git diff", 0, "");
+    shell.on("git status", 0, "");
+    shell.on("command -v gh", 1, "error connecting to api.github.com\n");
+    shell.on("git remote -v", 0, "origin\thttps://github.com/acme/app.git (fetch)\n");
+    CommandLog log;
+    log.record({"main", "git push origin main", 0});
+    const auto ev = run_co(
+        [](FakeShell& sh, const TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "abc");
+            co_return co_await c.collect("done", l, "goal");
+        },
+        shell,
+        dir,
+        log);
+    CHECK(ev.pr_states == "unavailable: exit 1: error connecting to api.github.com");
+}
+
 TEST_CASE("evidence: the user's own uncommitted work is not shown as the run's change",
           "[agent][judge]") {
     Checkout repo;

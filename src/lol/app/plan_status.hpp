@@ -26,9 +26,12 @@ struct PlanStatusFacts {
 
 // The mechanical fields of `yml` brought up to `facts`; every other byte stays as it was.
 // - slices[]: `{ file: 02-x.md, status, percent }` from the todo items that name the file (or its
-//   stem). Never back: a done slice stays done, one with no item stays as it is.
-// - percent: the slices' mean; status: not_started → in_progress → complete as they move.
-// - prs[]: one flow map per ledger PR, matched by `number:`: state, ci, head; new ones appended.
+//   stem), whole and not as a part of another's. Never back: a done slice stays done, one with no
+//   item stays as it is.
+// - percent: the slices' mean, a done one 100; status: not_started → in_progress → complete as they
+//   move, and back to in_progress for a PR that is open.
+// - prs[]: one flow map per ledger PR, matched by `number:`: state (`merged` for good), ci, head;
+//   new ones appended.
 // - evidence[]: each proof command once, appended.
 // - last_updated: today.
 [[nodiscard]] std::string with_mechanics(std::string_view yml, const PlanStatusFacts& facts);

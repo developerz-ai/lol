@@ -46,6 +46,7 @@ struct Cell {
     std::vector<Piece> pieces;
     std::size_t cols = 0; // on one line
     std::size_t word = 0; // its longest word
+    std::size_t part = 0; // the longest part of one that nothing breaks
     MD_ALIGN align = MD_ALIGN_DEFAULT;
 };
 
@@ -153,6 +154,26 @@ private:
     std::size_t cols_ = 0;
 };
 
+constexpr std::string_view kBreaks = "/-"; // a word too long for its cell breaks after one
+
+// The columns of the longest stretch of `s` that a cell cannot break: not at a blank, after a `/`
+// or a `-`, or at a character of two columns.
+std::size_t longest_part(std::string_view s) {
+    std::size_t longest = 0;
+    std::size_t open = 0;
+    while (!s.empty()) {
+        const auto one = text::first_row(s, 1);
+        const auto cols = text::width(one);
+        open = one == " " || cols > 1 ? 0 : open + cols;
+        longest = std::max(longest, open);
+        if (kBreaks.contains(one)) {
+            open = 0;
+        }
+        s.remove_prefix(one.size());
+    }
+    return longest;
+}
+
 // Greedy word wrap over styled pieces; `\n` pieces are line breaks. A word wider than `cols` is cut
 // there when `cut` (a table's cell), else it has a line of its own, for the terminal to wrap: a URL
 // that lol cut in two cannot be clicked or copied. Text of several lines keeps the columns the
@@ -254,9 +275,12 @@ private:
                 }
                 auto n = first.size();
                 const bool goes_on = n < rest.size();
-                if (const auto at = first.find_last_of("/-");
-                    goes_on && at != std::string_view::npos && 2 * at >= n) {
-                    n = at + 1; // a path breaks between its parts
+                // A path breaks between its parts, when the next one then has room.
+                if (const auto at = first.find_last_of(kBreaks);
+                    goes_on && at != std::string_view::npos &&
+                    longest_part(rest.substr(at + 1, rest.find_first_of(kBreaks, at + 1) - at)) <=
+                        cols_) {
+                    n = at + 1;
                 }
                 line_.add(part.sgr, rest.substr(0, n));
                 rest.remove_prefix(n);
@@ -449,6 +473,7 @@ public:
                 }
                 for (const auto& p : cell.pieces) {
                     cell.cols += text::width(p.text);
+                    cell.part = std::max(cell.part, longest_part(p.text));
                 }
                 table_.back().push_back(std::move(cell));
             }
@@ -666,17 +691,21 @@ private:
 
     // How wide each column gets in `room` columns: what it needs when that fits. Else the narrow
     // ones keep what they need, a column of long words, of up to `longest`, keeps those whole, and
-    // the rest share. Empty: some column would have no readable width.
+    // the rest share. Empty: some column would have no readable width, or cut a word that is no
+    // longer than `kColumnWord` in the middle.
     [[nodiscard]] std::vector<std::size_t> column_widths(std::size_t cols,
                                                          std::size_t longest) const {
         std::vector<std::size_t> need;
         std::vector<std::size_t> least;
+        std::vector<std::size_t> parts;
         for (const auto& row : table_) {
             need.resize(std::max(need.size(), row.size()), 1);
             least.resize(need.size(), 1);
+            parts.resize(need.size(), 1);
             for (std::size_t c = 0; c < row.size(); ++c) {
                 need[c] = std::max(need[c], row[c].cols);
                 least[c] = std::max(least[c], std::min(row[c].word, longest));
+                parts[c] = std::max(parts[c], std::min(row[c].part, kColumnWord));
             }
         }
         std::vector<std::size_t> widths(need.size());
@@ -702,7 +731,7 @@ private:
                 left -= widths[c];
                 --open;
             }
-            if (widths[c] < std::min(need[c], kColumnMin)) {
+            if (widths[c] < std::max(std::min(need[c], kColumnMin), parts[c])) {
                 return {};
             }
         }

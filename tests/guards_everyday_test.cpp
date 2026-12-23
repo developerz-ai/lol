@@ -94,6 +94,11 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "git add -A && git reset -q notes.txt && git commit -m x && git push",
     "git add -A && git reset -q -- old.txt && git commit -m x && git push",
     "echo a > a.txt && git add a.txt && git commit -qm x && echo b >> a.txt",
+    "make fmt && git commit -am x && git push",
+    "git checkout -b x && npm test && git add -A && git commit -m x && git push -u origin x",
+    "rm -rf __pycache__ && git checkout -b x && git commit -am x && git push && gh pr create -t x "
+    "-b y",
+    "v=$(cat VERSION); git commit -am \"release $v\" && git tag \"v$v\" && git push --tags",
     "git rm old.ts && git commit -m 'chore: x' && git push",
     "git rm --cached .env && git commit -m 'chore: x' && git push",
     "git add -A && git rm -q --cached .env && git commit -m x",
@@ -176,7 +181,8 @@ constexpr auto kRefused = std::to_array<Refused>({
     Refused{.command = "while true; do curl -s localhost:3000 && break; sleep 2; done",
             .refused = "until:"},
     Refused{.command = "watch -n 5 make", .refused = "poll loop"},
-    Refused{.command = "make fmt && git commit -am x && git push", .refused = "2. git push"},
+    Refused{.command = "git commit -m \"fix `foo`\"", .refused = "'fix `foo`'"},
+    Refused{.command = "sh -c 'git commit -am x'", .refused = "Run that line itself"},
     Refused{.command = "f=calc.py; rm \"$f\"", .refused = "calc.py"},
     Refused{.command = "find . -name '*.py' | xargs rm -f", .refused = "calc.py"},
     Refused{.command = "find . -name '*.o' -o -name '*.txt' -delete", .refused = "notes.txt"},
@@ -207,7 +213,7 @@ TEST_CASE("guards: a hundred everyday commands, each as the table says", "[guard
     const auto refusal = [&](std::string_view command) {
         const auto v = inspect_command(command, where);
         const auto* r = std::get_if<Redirect>(&v);
-        return r != nullptr ? r->message : commit_plan(command, root).refusal;
+        return r != nullptr ? r->message : git_stops(command).refusal;
     };
     for (const auto command : kRuns) {
         CAPTURE(command);

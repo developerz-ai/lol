@@ -10,6 +10,7 @@ import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
 import { Steps } from './lib/log';
+import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
 
 const repo = join(import.meta.dir, '..');
 const logs = mkdtempSync(join(tmpdir(), 'lol-check-test-'));
@@ -19,10 +20,13 @@ afterAll(() => rmSync(logs, { recursive: true, force: true }));
 // no ninja and no vcpkg; and a run of this checkout may hold its build dirs' locks.
 const sandbox = mkdtempSync(join(tmpdir(), 'lol-check-root-'));
 const real = { PATH: process.env['PATH'], VCPKG_ROOT: process.env['VCPKG_ROOT'] };
+const tool = (name: ToolName): string => storedPath(name, { LOL_TOOLS: join(sandbox, 'tools') });
 beforeAll(() => {
   cpSync(join(repo, 'CMakePresets.json'), join(sandbox, 'CMakePresets.json'));
   for (const tool of ['vcpkg', 'cmake', 'ninja', 'python3'])
     writeFileSync(join(sandbox, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  mkdirSync(join(sandbox, 'tools'));
+  for (const name of Object.keys(PINNED_TOOLS)) writeFileSync(tool(name as ToolName), '');
   process.env['PATH'] = `${sandbox}:${real.PATH}`;
   process.env['VCPKG_ROOT'] = sandbox;
 });
@@ -36,7 +40,8 @@ afterAll(() => {
 function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
   const fake = fakeRunner(handler);
   // A held slot: the same commands on a box with `heavy` and on one without.
-  const quiet = { LOL_LOGS: logs, ULTIMATE_HEAVY_HOLD: '/x', ...env };
+  const tools = join(sandbox, 'tools');
+  const quiet = { LOL_LOGS: logs, ULTIMATE_HEAVY_HOLD: '/x', LOL_TOOLS: tools, ...env };
   const c: Ctx = {
     root,
     run: fake.run,
@@ -142,12 +147,26 @@ describe('scoped', () => {
     expect(await stepsFor(14)).toEqual([...before, 'bin/tidy --preset']);
   });
 
-  test('tooling runs the scripts stage, the dependency rule included', async () => {
-    const { c, calls } = ctx(everyStep);
-    expect(await scoped(c, ['scripts/check.ts'])).toBe(EXIT.scoped);
-    const ran = names(calls);
-    for (const step of ['bun install', 'bun x', 'bun test', 'bun scripts/deps.ts'])
-      expect(ran).toContain(step);
+  test('tooling, a workflow too, runs the scripts stage: the tests, the rule, the workflow linters', async () => {
+    for (const path of ['scripts/check.ts', '.github/workflows/pages.yml', 'ci/fuzz.sh']) {
+      const { c, calls } = ctx(everyStep);
+      expect({ path, code: await scoped(c, [path]) }).toEqual({ path, code: EXIT.scoped });
+      const ran = names(calls);
+      for (const step of ['bun install', 'bun x', 'bun test', 'bun scripts/deps.ts'])
+        expect(ran).toContain(step);
+      expect(ran).toContain(`${tool('actionlint')} bin/check`); // what the fake git lists
+      expect(ran).toContain(`${tool('zizmor')} --offline`);
+    }
+  });
+
+  test('without the workflow linters the scripts stage is refused before its tests run', async () => {
+    const env = { LOL_TOOLS: join(sandbox, 'none') };
+    const { c, calls } = ctx(everyStep, env); // whatever is on PATH reports no version
+    const err = (await scoped(c, ['scripts/check.ts']).catch((e) => e)) as ScriptExit;
+    expect(err.code).toBe(EXIT.refused);
+    expect(err.message).toContain('actionlint');
+    expect(err.message).toEndWith(': bin/setup');
+    expect(names(calls)).not.toContain('bun test');
   });
 });
 
