@@ -26,7 +26,7 @@ if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
 fi
 
 for file in "$sources"/*; do
-  [[ ${file##*/} == ubuntu.sources || ${file##*/} == lol-llvm-*.list ]] || sudo rm -f "$file"
+  [[ ${file##*/} == ubuntu.sources ]] || sudo rm -f "$file"
 done
 for package in "$@"; do # an LLVM that Ubuntu 24.04 does not have
   [[ $package =~ ^clang-tidy-([0-9]+)$ ]] && ((BASH_REMATCH[1] > 20)) &&

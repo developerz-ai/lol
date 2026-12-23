@@ -109,7 +109,7 @@ esac`,
       `${install} ninja-build clang-19`,
     ]);
     expect(r.debs).toEqual(['clang-19.deb']);
-    expect(r.sources).toEqual(['lol-llvm-22.list', 'ubuntu.sources']); // what lol takes nothing from is gone
+    expect(r.sources).toEqual(['ubuntu.sources']); // what these packages do not come from is gone
     expect(r.mirrors).toContain('azure');
   });
 
@@ -212,6 +212,7 @@ describe('ci/llvm-apt.sh', () => {
       ['off.list', `# ${line}`],
       ['theirs.list.save', line],
       ['off.sources', `Types: deb\nSuites: other\n\nEnabled: no\n${stanza}`],
+      ['off2.sources', `${stanza}enabled:  Off\n`],
     ] as const)
       expect({ name, code: (await add([pinned], { [name]: text })).code }).toEqual({
         name,

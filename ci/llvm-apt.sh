@@ -27,7 +27,8 @@ primaries() {
 # The entries of a source file that apt reads: not a comment's, nor a stanza's that is switched off.
 entries() {
   case $1 in
-    *.sources) awk -v RS= '!/(^|\n)Enabled: *(no|false)/ { print $0 "\n" }' "$1" ;;
+    *.sources) awk -v RS= -v off='(^|\n)enabled:[ \t]*(no|false|without|off|disable|0)[ \t]*(\n|$)' \
+      'tolower($0) !~ off { print $0 "\n" }' "$1" ;;
     *) cat "$1" ;;
   esac 2>/dev/null | grep -v '^ *#'
 }
