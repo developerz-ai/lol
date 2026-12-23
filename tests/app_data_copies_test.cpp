@@ -74,6 +74,7 @@ struct Rig {
         const auto dead = kept / std::format("20261223-100000-999999999-{}", days);
         fs::rename(copies.at(0).copy.parent_path().parent_path(), dead);
         copies[0].copy = dead / copies[0].path;
+        std::ofstream(dead / ".lol") << 999999999;
         fs::last_write_time(dead, fs::file_time_type::clock::now() - days * 24h);
         return copies;
     }
@@ -216,11 +217,11 @@ TEST_CASE("data copies: its days count from when its run was last at it", "[app]
     const auto copies = r.old_copy(8);
     const auto now = fs::file_time_type::clock::now();
     SECTION("the run ended, and its report names the copy") {
-        CHECK(settle(r.kept, copies, {"instance/app.sqlite"}, true).size() == 1);
     }
-    SECTION("the run goes on in another lol") {
+    SECTION("the run went on in another lol, and ended there") {
         keep_copies(r.kept, copies);
     }
+    CHECK(settle(r.kept, copies, {"instance/app.sqlite"}, true).size() == 1);
     prune_data_copies(r.kept, now);
     CHECK(fs::exists(copies[0].copy));
     prune_data_copies(r.kept, now + 8 * 24h);
@@ -229,7 +230,7 @@ TEST_CASE("data copies: its days count from when its run was last at it", "[app]
 
 TEST_CASE("data copies: all of them together have a cap, and the oldest go first", "[app]") {
     const Rig r;
-    const auto size = fs::file_size(r.file);
+    const auto size = fs::file_size(r.file) + 32; // and whose it is
     const auto now = fs::file_time_type::clock::now();
     const auto oldest = r.old_copy(3);
     const auto older = r.old_copy(2);
@@ -245,6 +246,33 @@ TEST_CASE("data copies: all of them together have a cap, and the oldest go first
     (void)settle(r.kept, under_way, {"instance/app.sqlite"}, true);
     prune_data_copies(r.kept, now, 0);
     CHECK(below(r.kept).empty()); // over, though this lol still runs
+}
+
+TEST_CASE("data copies: a run that goes on in another lol is under way there", "[app]") {
+    const Rig r;
+    const auto now = fs::file_time_type::clock::now();
+    const auto copies = r.old_copy(3);
+    keep_copies(r.kept, copies); // `lol -c`
+    prune_data_copies(r.kept, now, 0);
+    REQUIRE(fs::exists(copies[0].copy)); // the only one there is
+    CHECK(settle(r.kept, copies, {"instance/app.sqlite"}, false).size() == 1); // it stops again
+    prune_data_copies(r.kept, now, 0);
+    CHECK(fs::exists(copies[0].copy));
+    CHECK(settle(r.kept, copies, {"instance/app.sqlite"}, true).size() == 1);
+    prune_data_copies(r.kept, now, 0);
+    CHECK(below(r.kept).empty());
+}
+
+TEST_CASE("data copies: what is not copied needs no room", "[app]") {
+    const Rig r;
+    const auto old = r.old_copy(1);
+    const auto size = fs::file_size(r.file);
+    const auto copies = copy_data(r.kept,
+                                  r.root,
+                                  {"instance/app.sqlite"},
+                                  {.file = size - 1, .all = 10 * size, .kept = 2 * size});
+    CHECK(copies.at(0).copy.empty());
+    CHECK(fs::exists(old[0].copy)); // a report still names it
 }
 
 TEST_CASE("data copies: a new one makes room for itself first", "[app]") {

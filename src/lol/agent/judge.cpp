@@ -51,6 +51,10 @@ std::string one_line(std::string_view command) {
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 constexpr std::size_t kSentBackShown = 12; // gaps of earlier rounds, the newest
+constexpr int kRoundsForAnyGap = 2; // then only the user's words, or what was named before, count
+constexpr std::string_view kNoGapNamed =
+    "The judge found the goal not met but named no gap: re-check every done-when item against a "
+    "command run in this session.";
 
 // A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
 constexpr std::size_t kWordMax = 200;
@@ -473,9 +477,13 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
             const auto* call = o->if_contains("call");
             if (asked->is_null() || (asked->is_string() && trim(asked->get_string()).empty())) {
                 v.wishes.push_back(*n);
-            } else if (call != nullptr &&
-                       (call->is_null() ||
-                        call->try_to_number<std::uint64_t>() == std::uint64_t{0})) {
+                continue;
+            }
+            if (asked->is_string()) {
+                v.asked.push_back({.item = *n, .words = std::string(asked->get_string())});
+            }
+            if (call != nullptr &&
+                (call->is_null() || call->try_to_number<std::uint64_t>() == std::uint64_t{0})) {
                 v.unproved.push_back(*n);
             }
         }
@@ -504,64 +512,199 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         }
     }
     if (!v.met && v.gaps.empty()) {
-        v.gaps.emplace_back("The judge found the goal not met but named no gap: re-check every "
-                            "done-when item against a command run in this session.");
+        v.gaps.emplace_back(kNoGapNamed);
     }
     return v;
 }
 
 namespace {
 
-// The item of the list that a gap holds the run to, from 1: `item 2: …`, or its words in quotes
-// that the goal does not have. 0: none.
-std::size_t item_of(std::string_view gap,
-                    std::string_view goal, // folded, as the items
-                    const std::vector<std::string>& items) {
+// The first `size` bytes of a gap say what owes it: an item of the agent's list, by its number
+// (from 1; 0: none), or words in quotes, `users` when they are the user's.
+struct Opening {
+    std::size_t item = 0;
+    std::string_view users{};
+    std::size_t size = 0;
+};
+
+std::vector<std::string> words_in(std::string_view text) {
+    std::vector<std::string> out(1);
+    for (const char c : folded(text)) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) != 0 || c == '_' || u >= 0x80) {
+            out.back() += c;
+        } else if (!out.back().empty()) {
+            out.emplace_back();
+        }
+    }
+    if (out.back().empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Are the words of `said` in `text`, in their order, with a few others between two at most?
+bool holds_words(std::string_view text, std::string_view said) {
+    constexpr std::ptrdiff_t kBetween = 3;
+    const auto all = words_in(text);
+    const auto want = words_in(said);
+    if (want.empty()) {
+        return false;
+    }
+    for (auto from = std::ranges::find(all, want.front()); from != all.end();
+         from = std::find(from + 1, all.end(), want.front())) {
+        auto at = from;
+        const bool found = std::ranges::all_of(want | std::views::drop(1), [&](const auto& word) {
+            const auto end = at + std::min(kBetween + 2, all.end() - at);
+            const auto next = std::find(at + 1, end, word);
+            at = next == end ? at : next;
+            return next != end;
+        });
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `gap` folded, as `items` are.
+Opening
+opening_of(std::string_view gap, std::string_view goal, const std::vector<std::string>& items) {
     constexpr std::string_view kItem = "item ";
-    const auto text = folded(gap);
-    if (text.starts_with(kItem)) {
-        std::size_t n = 0;
-        (void)std::from_chars(text.data() + kItem.size(), text.data() + text.size(), n);
-        return n;
+    if (gap.starts_with(kItem)) {
+        Opening out{.size = kItem.size()};
+        const auto* const from = gap.data() + kItem.size();
+        const auto read = std::from_chars(from, gap.data() + gap.size(), out.item);
+        out.size += static_cast<std::size_t>(read.ptr - from);
+        return out;
     }
-    const auto close = text.starts_with('"') ? text.find('"', 1) : text.npos;
-    if (close == text.npos || close == 1) {
-        return 0;
+    const auto close = gap.starts_with('"') ? gap.find('"', 1) : gap.npos;
+    if (close == gap.npos || close == 1) {
+        return {};
     }
-    const auto quoted = std::string_view(text).substr(1, close - 1);
-    if (goal.contains(quoted)) {
-        return 0;
+    const auto quoted = gap.substr(1, close - 1);
+    if (holds_words(goal, quoted)) {
+        return {.users = quoted, .size = close + 1};
     }
     const auto of = std::ranges::find_if(
         items, [quoted](const std::string& item) { return item.contains(quoted); });
-    return of == items.end() ? 0 : static_cast<std::size_t>(of - items.begin()) + 1;
+    return {.item = of == items.end() ? 0 : static_cast<std::size_t>(of - items.begin()) + 1,
+            .size = close + 1};
+}
+
+// "in the browser" may tell of a fault; these ask for a look with one.
+bool wants_a_browser(std::string_view folded_text) {
+    constexpr std::array<std::string_view, 9> kLooks{"web look",
+                                                     "screenshot",
+                                                     "puppeteer",
+                                                     "playwright",
+                                                     "chrome",
+                                                     "chromium",
+                                                     "a browser",
+                                                     "real browser",
+                                                     "headless"};
+    return std::ranges::any_of(kLooks,
+                               [&](std::string_view word) { return folded_text.contains(word); });
+}
+
+// A file of the user's that this run changed is owed back, whatever words name it, and whenever.
+bool names_data(std::string_view gap, std::string_view data) {
+    return !data.empty() && std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
+        const auto word = trim_chars(std::string_view(part), "()[]{}<>\"'`,:;.");
+        return word.size() > 3 && word.find_first_of("./") != word.npos && data.contains(word);
+    });
 }
 
 } // namespace
 
-Verdict
-without_wishes(Verdict verdict, std::string_view goal, const std::vector<std::string>& done_when) {
-    if (verdict.wishes.empty() || verdict.gaps.empty()) {
+Verdict without_wishes(Verdict verdict,
+                       std::string_view goal,
+                       const std::vector<std::string>& done_when,
+                       const Evidence& evidence) {
+    if (verdict.met || verdict.gaps.empty()) {
         return verdict;
     }
     std::vector<std::string> items;
     for (const auto& item : done_when) {
         items.push_back(folded(item));
     }
-    const auto asked = folded(goal);
-    std::erase_if(verdict.gaps, [&](const std::string& gap) {
-        return std::ranges::contains(verdict.wishes, item_of(gap, asked, items));
-    });
+    // Under `asked` some judges copy the item itself. That is no word of the user's, where the same
+    // judge copied those beside another item; where it never did, it says nothing.
+    std::set<std::size_t> of_user;
+    for (const auto& [item, words] : verdict.asked) {
+        if (holds_words(goal, words)) {
+            of_user.insert(item);
+        }
+    }
+    for (const auto& [item, words] : verdict.asked) {
+        if (!of_user.empty() && !of_user.contains(item) && item <= items.size() &&
+            holds_words(items[item - 1], words)) {
+            verdict.wishes.push_back(item);
+        }
+    }
+    // What was sent back so far (`round 2: <gap>`), each by the item it named, or what owed it.
+    const auto owes = [](std::string_view gap) { return gap.substr(0, gap.find(": ")); };
+    std::set<std::size_t> items_before;
+    std::set<std::string, std::less<>> owed_before;
+    std::string_view last_round;
+    int rounds = 0;
+    for (const std::string_view sent : evidence.sent_back) {
+        const auto colon = sent.find(": ");
+        if (const auto round = sent.substr(0, colon); round != last_round) {
+            last_round = round;
+            ++rounds;
+        }
+        const auto gap = folded(sent.substr(colon == sent.npos ? 0 : colon + 2));
+        items_before.insert(opening_of(gap, goal, items).item);
+        owed_before.emplace(owes(gap));
+    }
+    const auto held_back = [&](const Opening& opening, std::string_view gap) {
+        return rounds >= kRoundsForAnyGap && !of_user.empty() && opening.users.empty() &&
+               !of_user.contains(opening.item) && !names_data(gap, evidence.data) &&
+               !owed_before.contains(owes(gap)) &&
+               (opening.item == 0 || !items_before.contains(opening.item));
+    };
+    std::set<std::size_t> let_go;
+    std::vector<std::string> owed;
+    for (auto& gap : verdict.gaps) {
+        const auto text = folded(gap);
+        const auto opening = opening_of(text, goal, items);
+        if (gap == kNoGapNamed ||
+            (!std::ranges::contains(verdict.wishes, opening.item) && !held_back(opening, text) &&
+             !(evidence.no_browser &&
+               wants_a_browser(std::string_view(text).substr(opening.size))))) {
+            owed.push_back(std::move(gap));
+            continue;
+        }
+        let_go.insert(opening.item);
+        for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
+            if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
+                let_go.insert(item);
+            }
+        }
+        verdict.dropped.push_back(std::move(gap));
+    }
+    verdict.gaps = std::move(owed);
     if (!verdict.gaps.empty()) {
         return verdict;
     }
-    // The judge named only wishes, and beside them says that something the user asked for has no
-    // proof: that is what is open.
+    // The judge named nothing that is owed, and beside it says that something the user asked for
+    // has no proof: that is what is open.
     for (const auto item : verdict.unproved) {
-        verdict.gaps.push_back(std::format("item {}: no call proves it", item));
+        if (!let_go.contains(item) && !held_back({.item = item}, {})) {
+            verdict.gaps.push_back(std::format("item {}: no call proves it", item));
+        }
     }
     verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
     return verdict;
+}
+
+std::string not_checked(const std::vector<std::string>& dropped) {
+    std::string out;
+    for (const auto& gap : dropped) {
+        out += std::format("\nNot checked: {}", first_line(gap, 300));
+    }
+    return out.empty() ? out : "\n" + out;
 }
 
 // ---- command log -----------------------------------------------------------------------------
@@ -659,6 +802,18 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
     std::scoped_lock lock(mu_);
     auto from = records_.size() > n ? records_.size() - n : 0;
     return {records_.begin() + static_cast<std::ptrdiff_t>(from), records_.end()};
+}
+
+bool CommandLog::no_browser() const {
+    std::scoped_lock lock(mu_);
+    for (const auto& record : records_ | std::views::reverse) {
+        if (record.tool == "web" && record.command.contains("\"look\"")) {
+            return record.exit_code != 0 &&
+                   (record.output.contains("npx playwright install") ||
+                    record.output.contains("no browser can run on this machine"));
+        }
+    }
+    return false;
 }
 
 std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
@@ -852,6 +1007,9 @@ std::string Evidence::render() const {
                "worked (lol compared them):\n" +
                data + "\n";
     }
+    if (!unpushed.empty()) {
+        out += "\n" + unpushed + "\n";
+    }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
                "with how it was, so none needs checking):\n";
@@ -932,6 +1090,7 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(loosened, h);
     h = fnv1a(hosts, h);
     h = fnv1a(data, h);
+    h = fnv1a(unpushed, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }
@@ -1365,6 +1524,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.left_out = log.size() - ev.commands.size();
     ev.facts = log.facts();
     ev.proofs = log.proofs();
+    ev.no_browser = log.no_browser();
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
@@ -1631,7 +1791,9 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
 }
 
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
-    constexpr std::size_t kMost = 6000;
+    // Each file has its own share: one cut away would read as one that git does not have.
+    const auto share = std::clamp(
+        24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
     std::string command = "git diff --no-color --no-ext-diff -U1 " + start_commit_ + " --";
     for (const auto& file : files) {
         command += " " + shell_quote(":(top,literal)" + file);
@@ -1641,9 +1803,15 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
         co_return std::format("(git does not show it: {})",
                               diff ? first_line(diff->output) : std::string_view(diff.error()));
     }
-    co_return diff->output.size() <= kMost
-        ? diff->output
-        : std::format("{}\n[cut]", utf8_prefix(diff->output, kMost));
+    std::string out;
+    for (std::string_view rest = diff->output; !rest.empty();) {
+        const auto next = rest.find("\ndiff --git ");
+        const auto part = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
+        out += part.size() <= share ? std::string(part)
+                                    : std::format("{}\n[cut]\n", utf8_prefix(part, share));
+        rest.remove_prefix(part.size());
+    }
+    co_return out;
 }
 
 boost::asio::awaitable<std::expected<Verdict, Failure>>
@@ -1678,8 +1846,9 @@ Judge::judge(std::string_view goal,
         co_return std::unexpected(std::move(reply.error()));
     }
     co_return parse_verdict(*reply)
-        .transform(
-            [&](Verdict verdict) { return without_wishes(std::move(verdict), goal, done_when); })
+        .transform([&](Verdict verdict) {
+            return without_wishes(std::move(verdict), goal, done_when, evidence);
+        })
         .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
 }
 

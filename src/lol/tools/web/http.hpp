@@ -9,7 +9,9 @@
 
 #include <chrono>
 #include <expected>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,9 @@ struct HttpRequest {
     std::chrono::milliseconds idle_timeout{30'000}; // no bytes for this long → error
     std::size_t max_body = 16UZ * 1024 * 1024;      // decoded, larger → error, never a silent cut
     bool follow_redirects = true;                   // false: a 3xx comes back as the response
+    // Asked after each piece, with the body so far: true, and what does not follow at once is not
+    // waited for. For an event stream that a server holds open after its answer.
+    std::function<bool(std::string_view)> enough{};
 };
 
 struct HttpResponse {

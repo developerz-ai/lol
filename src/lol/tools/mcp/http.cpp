@@ -16,6 +16,8 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <functional>
+#include <memory>
 #include <memory_resource>
 #include <optional>
 #include <string>
@@ -130,6 +132,24 @@ std::string header_of(const web::HttpResponse& r, std::string_view name) {
     return {};
 }
 
+// True of a body once one of its events answers request `id`: some servers hold the stream open
+// after it, and the call waited out its time. Each piece is read once; JSON has no event.
+std::function<bool(std::string_view)> answer_to(std::int64_t id) {
+    return [id, seen = 0UZ, events = std::make_shared<net::SseParser>()](
+               std::string_view body) mutable {
+        events->feed(body.substr(std::exchange(seen, body.size())));
+        for (auto event = events->next(); event && *event; event = events->next()) {
+            const auto v = parse_json((*event)->data);
+            const auto in = v ? classify(*v) : std::nullopt;
+            if (in ? in->kind == Incoming::Kind::response && id_of(in->id) == id
+                   : !v && id_of_deep((*event)->data) == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+}
+
 class HttpTransport final : public Transport {
 public:
     HttpTransport(web::Http& http, ServerConfig config)
@@ -148,7 +168,8 @@ public:
         bool cancelled = false;
         try {
             sent = co_await post(json::serialize(make_request(id, method, std::move(params))),
-                                 deadline);
+                                 deadline,
+                                 answer_to(id));
         } catch (const boost::system::system_error& e) {
             if (e.code() != asio::error::operation_aborted) {
                 throw;
@@ -332,13 +353,16 @@ private:
     // One POST, bounded by the absolute deadline (a server that trickles bytes cannot hold it past
     // the deadline: the idle timeout alone would let it).
     boost::asio::awaitable<std::expected<web::HttpResponse, RpcError>>
-    post(std::string body, Clock::time_point deadline) {
+    post(std::string body,
+         Clock::time_point deadline,
+         std::function<bool(std::string_view)> enough = {}) {
         web::HttpRequest req{.method = "POST",
                              .url = config_.url,
                              .headers = base_headers(),
                              .body = std::move(body)};
         req.idle_timeout =
             std::max(milliseconds(1), duration_cast<milliseconds>(deadline - Clock::now()));
+        req.enough = std::move(enough);
         const bool had_session = !session_.empty();
         asio::steady_timer timer(co_await asio::this_coro::executor, deadline);
         auto raced = co_await (http_.request(std::move(req)) ||

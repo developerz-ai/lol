@@ -3,7 +3,6 @@
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/app/check_list.hpp"
-#include "lol/app/repo_memory.hpp"
 #include "lol/app/shell_prs.hpp"
 #include "lol/app/so_far.hpp"
 #include "lol/app/stopwatch.hpp"
@@ -88,8 +87,6 @@ public:
     // How each stands to the files is as of the last look().
     [[nodiscard]] std::vector<CheckList::Check> checks() const;
 
-    // What its commands proved of the repository, for the next run in it (decision 024).
-    [[nodiscard]] RepoFacts learned() const;
     // The commands that got clearly faster or slower over its edits, a row each.
     [[nodiscard]] std::vector<std::string> timings() const;
 
@@ -202,7 +199,6 @@ private:
     std::uint64_t writers_ = 0;  // and those that may write
     std::unique_ptr<TreeReader> reader_;
     CheckList checks_;
-    RepoWatch watch_;
     Stopwatch stopwatch_;
     std::set<std::string> trees_;
     // The latest check (a test, a build, a gate) an agent ran and gave to no PR yet, by agent.

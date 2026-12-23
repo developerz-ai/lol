@@ -1912,6 +1912,8 @@ TEST_CASE("toolset: a local tool's args are repaired like every tool's: `subagen
 
 TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed",
           "[agent][loop]") {
+    const std::string raw = GENERATE(R"({"path":"big.cpp","content":"int main() {\n  return)", " ");
+    CAPTURE(raw);
     Rig rig;
     int writes = 0;
     rig.tools.add("write", [&](const auto& c, const auto&) {
@@ -1923,7 +1925,7 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
         lol::provider::ToolCall c;
         c.id = std::format("w{}", i);
         c.name = "write";
-        c.raw_args = R"({"path":"big.cpp","content":"int main() {\n  return)";
+        c.raw_args = raw; // blanks alone too: a tool that needs no arguments would run
         cut.parts.emplace_back(std::move(c));
         cut.stop = lol::provider::StopReason::max_tokens;
         rig.provider.push(std::move(cut));
@@ -1981,6 +1983,32 @@ TEST_CASE("loop: a call cut before its arguments began is no mistake of the mode
     const auto told = results_of(history[2]);
     REQUIRE(told.size() == 1);
     CHECK(told[0]->content.starts_with("your reply was cut inside this call"));
+}
+
+TEST_CASE("loop: a call cut before its arguments began never runs without them", "[agent][loop]") {
+    // Failure first: `deploy` requires no arguments, so it ran, on what it does by default.
+    Rig rig;
+    std::vector<std::string> ran;
+    rig.tools.add("deploy", [&](const auto& c, const auto&) {
+        ran.push_back(c.id);
+        return ok(c, "deployed");
+    });
+    auto cut = calls({call("whole", "deploy", {}), call("cut", "deploy", {})});
+    cut.stop = lol::provider::StopReason::max_tokens;
+    rig.provider.push(std::move(cut));
+    rig.provider.push(calls({call("again", "deploy", {})})); // not cut: it takes none
+    rig.provider.push(say("done"));
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<Messages> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("deploy it");
+            co_return agent.history();
+        }(ex, rig);
+    });
+    CHECK(ran == std::vector<std::string>{"whole", "again"}); // another part came after "whole"
+    const auto told = results_of(history[2]);
+    REQUIRE(told.size() == 2);
+    CHECK(told[1]->content.starts_with("your reply was cut inside this call"));
 }
 
 TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the verdict is",
@@ -3038,15 +3066,17 @@ TEST_CASE("loop: near a cap the agent is told once to land what is proven", "[ag
     const auto reqs = rig.provider.requests();
     REQUIRE(reqs.size() == 8);
     const auto notes = [](const auto& req) {
-        return all_text(req.messages).contains("Land what is proven now: commit");
+        return all_text(req.messages).contains("Commit what is proven (");
     };
     const auto first = std::ranges::find_if(reqs, notes);
     CHECK((first == reqs.end()
                ? std::nullopt
                : std::optional(static_cast<std::size_t>(first - reqs.begin()))) == told);
     const auto all = all_text(reqs.back().messages);
-    const auto at = all.find("Land what is proven now");
-    CHECK((at == all.npos || all.find("Land what is proven now", at + 1) == all.npos)); // once
+    const auto at = all.find("Commit what is proven (");
+    CHECK((at == all.npos || all.find("Commit what is proven (", at + 1) == all.npos)); // once
+    // Seen: half a conversion committed to main, "unverified" by the agent's own words.
+    CHECK((at == all.npos || all.find("the rest stays uncommitted", at) != all.npos));
 }
 
 TEST_CASE("loop: a reply that was whole when the Esc came is counted", "[agent][loop]") {

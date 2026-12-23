@@ -586,7 +586,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
       - if: always() && matrix.shard == 1
-        run: ccache --evict-older-than 1h
+        run: ccache --evict-older-than 3600s
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always() && matrix.shard == 1
         with:

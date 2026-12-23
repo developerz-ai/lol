@@ -151,11 +151,31 @@ TEST_CASE("run: a judge cut at its limit is asked again without thinking and wit
     }
     const auto asked = rig.judge_model.requests();
     REQUIRE(asked.size() == calls_to_judge);
-    CHECK(asked[0].max_tokens == 8'192);
+    CHECK(asked[0].max_tokens == 16'384);
     CHECK_FALSE(asked[0].reasoning_chosen);
-    CHECK(asked[1].max_tokens == 16'384);
+    CHECK(asked[1].max_tokens == 32'768);
     CHECK(asked[2].reasoning_chosen);
     CHECK(asked[2].reasoning == lol::provider::Reasoning::off);
+}
+
+TEST_CASE("run: the calls a gap names are no pull requests of the report", "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("Put back the rows of #25 and #26; #31 has it.\nChanged: a.cpp\n"
+                       "Verified: make test → 0\nDeferred: none"));
+    const std::string whole = "Done.\nChanged: a.cpp\nVerified: make test → 0\nDeferred: none";
+    rig.model.push(say(std::string(whole)));
+    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
+        if (++judged > 1) {
+            return FakeProvider::Reply(say(verdict(true)));
+        }
+        rig.ledger.upsert({.number = 31, .state = "open"});
+        return FakeProvider::Reply(
+            say(verdict(false, {"the user's data: the calls (#25, #26) wrote into it"})));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == whole + "\nAlso named earlier in the run: #31");
 }
 
 TEST_CASE("run: a round that only answers a gap adds to the report, never replaces it",
@@ -437,6 +457,18 @@ TEST_CASE("run: a report beside a last call outlives a stop for steps that ran n
         CHECK(result.status == RunResult::Status::met);
         CHECK(result.report == kReport);
     }
+}
+
+TEST_CASE("run: what the judge asked for and nobody owes is named under the report",
+          "[agent][run]") {
+    Rig rig;
+    rig.goal.set_done_when({"it opens on a phone"});
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(R"({"items": [{"item": 1, "asked": "", "call": 0}],
+        "gaps": ["item 1: open it on a phone"], "verdict": "not_met", "progress": true})"));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == std::format("{}\n\nNot checked: item 1: open it on a phone", kReport));
 }
 
 TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {

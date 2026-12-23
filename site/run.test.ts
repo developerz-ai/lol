@@ -51,7 +51,7 @@ describe("the recording on the landing page", () => {
       expect(text).toStartWith("❯ add discount codes to the checkout\n");
       expect(text).toMatch(/^done · /m);
       expect(text).toMatch(/^verified +make test/m);
-      expect(text).toMatch(/^PRs +#12 merged/m);
+      expect(text).toMatch(/^PRs\s+#12 merged/m); // under its name where the screen is narrow
       expect(text).not.toMatch(/✗|\/tmp\/|\/home\//);
     });
     test(`${name}: no row is wider than its terminal, and it plays in under 15 s`, () => {

@@ -57,20 +57,6 @@ Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file hol
 - **Used last is an order, not only a time**: a session used after its clock went back (two systems on one machine, a VM that slept) is stored as used 1 ms after the newest other one of its repo, so `lol -c`, the list and retention still take it for the newest. For its age retention takes no time that has not come yet, but the last message's own: one clock that was years ahead does not keep every later session of the repo.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
-## What lol remembers of a repository
-At the end of every run, one row (`kv`, `repo:<main checkout>`: a linked worktree has no row of its own, a submodule has) takes up what the run's tool results proved, and the next session there reads it in its environment block ([03](03-agent-loop.md) § Context assembly). Nothing a model wrote is in it ([decision 024](../decisions/024-repository-memory.md)).
-| Fact | Proof | Gone |
-|---|---|---|
-| a check that runs all of something, how it ended and its time: the 4 newest | its exit code, when the line shows it. Of several commands on one line each check counts when the line was green; when it was red nobody knows which one was. The time is of the last green run that had the line to itself, without a wait for a heavy slot | 30 days unseen; at once when it ends in 126 or 127 |
-| flaky, the 2 newest narrower checks too (one test, one filter: news to the next run only when it is flaky) | the same check ended both ways on the same files (the id of git's tree), one right after the other, with no command in between that may have changed something, and nobody else at work there | with its check, or after 20 greens in a row |
-| a slow command: the 4 newest | it is no check, had the line to itself and took 60 s or more. Not one whose time is up to another machine (`curl`, `ssh`, `gh`, …) | 14 days |
-| a missing program: the 8 newest | the shell did not find it, or `which` or `command -v` was asked for it, and it is not on `PATH` at that moment | when it is on `PATH` at the next start; 14 days |
-
-- **What is kept is a command, never its output**, and only one that says all by itself: up to 120 printable ASCII characters, without a variable, a URL, a path outside the repository, a word a password goes with (`pass`, `secret`, `--token x`, `KEY=x`) or 20 letters and digits in a row. A row is checked by the same rules when it is read.
-- **One line of 600 bytes at most**: what does not fit is left out, the flaky narrow checks first, then the slow commands, then the oldest suites.
-- **Two lols in one repository**: the row is read, added to and written by compare-and-swap, three tries. A damaged row counts as empty; one that a newer lol wrote is neither read nor written.
-- A run that is killed (`kill -9`) takes what it learned with it; what was known before stays.
-
 ## Auto maintenance (no command, no config)
 Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, then every 24 h while the process lives, on a thread of its own; never delays the prompt. What walks directories (scratch, scratchpads, worktrees) runs at `SCHED_BATCH`, nice 19 and the lowest I/O priority. What writes `lol.db` does not: a thread parked at nice 19 in the middle of a write holds the lock that the run's own saves wait for (measured on a loaded box: a median of 0.3 s, up to 1.9 s, at the day's first start). Each job stamps `kv.maintenance_at.<job>`: a run cut short (a quick `lol -p`) goes on next time with the jobs not done in 24 h. A stamp in the future counts as stale; an unreadable directory in scratch is skipped.
 | Job | Does |

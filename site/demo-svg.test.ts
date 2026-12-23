@@ -79,7 +79,9 @@ for (const { file, screen } of DEMOS) {
     });
     test("loads and runs nothing, as GitHub shows it: one XML picture", () => {
       expect(committed).not.toMatch(/<(?:script|image|foreignObject|a)\b|@import|@font-face|url\(|\son\w+=/);
-      expect(committed.replace('xmlns="http://www.w3.org/2000/svg"', "")).not.toContain("://");
+      // The report shows the pull request's address: as text, in no tag.
+      const tags = (committed.match(/<[^>]*>/g) ?? []).join("");
+      expect(tags.replace('xmlns="http://www.w3.org/2000/svg"', "")).not.toContain("://");
       let open = 0;
       for (const [, end, self] of committed.matchAll(/<(\/?)[a-z]\w*(?:\s[\w:-]+="[^"<]*")*(\/?)>/g)) open += end ? -1 : self ? 0 : 1;
       expect(open).toBe(0);

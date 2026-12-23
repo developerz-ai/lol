@@ -167,19 +167,20 @@ TEST_CASE("e2e: -p writes its pulses to stderr, and stdout stays the report", "[
     const Gate gate{"", "step"};
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("REPORT-TEXT")}}});
     model.judge({ScriptedModel::met()});
-    model.pulse("done PULSE-DONE\nnow b\nnext c\nETA ~10 min (±5)");
+    model.pulse("done nothing finished yet\nnow PULSE-NOW\nnext c\nETA ~10 min (±5)");
     Repl world{model};
     world.world().set("LOL_TEST_PULSE_S=1");
     const Gate here{world.root(), "step"};
     auto child = world.world().start(world.root(), {"-p", "go"}, /*pty=*/false);
     REQUIRE(child.has_value());
-    const bool pulsed = child->read_until(60s, [&] { return child->err().contains("PULSE-DONE"); });
+    const bool pulsed = child->read_until(60s, [&] { return child->err().contains("PULSE-NOW"); });
     here.open();
     const auto exit = child->wait(60s);
     INFO(child->err());
     CHECK(pulsed);
     CHECK(exit.transform([](const auto& e) { return e.code; }) == 0);
-    CHECK_FALSE(child->out().contains("PULSE-DONE"));
+    CHECK_FALSE(child->err().contains("nothing finished yet")); // no item ticked off: not known
+    CHECK_FALSE(child->out().contains("PULSE-NOW"));
     CHECK(child->out().contains("REPORT-TEXT"));
 }
 

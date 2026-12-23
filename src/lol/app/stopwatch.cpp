@@ -27,7 +27,7 @@ void Stopwatch::ended(const EndedCall& call) {
         }
         timed = timed_.insert(timed, {.command = lone->name});
     }
-    timed->cached = timed->cached || !call.checks.empty();
+    timed->cached = timed->cached || call.check;
     if (edits_ > 0 && timed->after.edits != edits_) {
         timed->after = {.edits = edits_};
     }

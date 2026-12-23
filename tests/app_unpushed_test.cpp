@@ -1,0 +1,124 @@
+// The commits a run did not push: real git, and a bare repository as its remote.
+#include "lol/app/unpushed.hpp"
+
+#include "support/process_state.hpp"
+#include "support/temp_dir.hpp"
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using lol::app::says_not_to_push;
+
+namespace {
+namespace asio = boost::asio;
+
+// `me`, a clone of the bare `origin` beside it, with one commit that is in both.
+class Repo {
+public:
+    Repo() {
+        std::filesystem::create_directories(dir_ / "me");
+        sh("git init -q --bare -b main ../origin && git init -q -b main && "
+           "git remote add origin ../origin && git commit -q --allow-empty -m base "
+           "--date='@1700000000 +0000' && git push -q origin main");
+        start_.commit = out("git rev-parse HEAD");
+        start_.at = std::chrono::system_clock::now();
+    }
+
+    void sh(const std::string& command) const { (void)out(command); }
+
+    [[nodiscard]] std::string out(const std::string& command) const {
+        const std::vector<std::string> argv{"sh", "-c", command};
+        const auto ran = lol::app::run_command(argv, dir_ / "me");
+        REQUIRE(ran.has_value());
+        INFO(command << ": " << ran->err);
+        REQUIRE(ran->exit == 0);
+        return ran->out.substr(0, ran->out.find('\n'));
+    }
+
+    // The run commits; its short name.
+    [[nodiscard]] std::string commit() const {
+        sh("git commit -q --allow-empty -m work");
+        return out("git rev-parse --short HEAD");
+    }
+
+    void landed(std::string head) { start_.landed.push_back(std::move(head)); }
+
+    [[nodiscard]] std::string line() {
+        io_.restart();
+        auto result = asio::co_spawn(
+            io_, lol::app::not_pushed(shell_, dir_ / "me", start_), asio::use_future);
+        io_.run();
+        return result.get();
+    }
+
+private:
+    lol::test::TempDir dir_;
+    lol::test::ScopedEnv env_{{{"GIT_CONFIG_GLOBAL", "/dev/null"},
+                               {"GIT_CONFIG_NOSYSTEM", "1"},
+                               {"GIT_AUTHOR_NAME", "me"},
+                               {"GIT_AUTHOR_EMAIL", "me@example.com"},
+                               {"GIT_COMMITTER_NAME", "me"},
+                               {"GIT_COMMITTER_EMAIL", "me@example.com"}}};
+    asio::io_context io_; // outlives the pool
+    asio::thread_pool blocking_{2};
+    lol::app::ProcessShell shell_{blocking_.get_executor()};
+    lol::app::RunStart start_{};
+};
+
+} // namespace
+
+TEST_CASE("unpushed: a commit of the run that no remote has is told until it is pushed", "[app]") {
+    Repo repo;
+    CHECK(repo.line().empty()); // it made none
+    const auto first = repo.commit();
+    CHECK(repo.line() == std::format("Committed, not pushed: {} (main, origin).", first));
+    repo.sh("git push -q origin main");
+    CHECK(repo.line().empty());
+    repo.sh("git switch -q -c feat/x");
+    const auto second = repo.commit();
+    const auto third = repo.commit();
+    CHECK(repo.line() ==
+          std::format("Committed, not pushed: {}, {} (feat/x, origin).", third, second));
+    repo.sh("git switch -q --detach");
+    CHECK(repo.line() == std::format("Committed, not pushed: {}, {} (origin).", third, second));
+}
+
+TEST_CASE("unpushed: without a remote there is nowhere to push to", "[app]") {
+    Repo repo;
+    repo.sh("git remote remove origin");
+    (void)repo.commit();
+    CHECK(repo.line().empty());
+}
+
+TEST_CASE("unpushed: a pull request that landed was pushed, though its branch is gone", "[app]") {
+    Repo repo;
+    repo.sh("git switch -q -c feat/x");
+    (void)repo.commit();
+    const auto head = repo.out("git rev-parse HEAD");
+    repo.sh("git push -q origin feat/x && git push -q origin :feat/x");
+    REQUIRE_FALSE(repo.line().empty());
+    repo.landed("0000000000000000000000000000000000000001"); // one that this checkout never had
+    repo.landed(head);
+    CHECK(repo.line().empty());
+}
+
+TEST_CASE("unpushed: the user's word that nothing is to be pushed is heard", "[app]") {
+    for (const std::string_view said : {"fix the fee, but don't push",
+                                        "Fix it. Do NOT push!",
+                                        "commit it, no push",
+                                        "commit without pushing anything"}) {
+        CAPTURE(said);
+        CHECK(says_not_to_push(said));
+    }
+    CHECK_FALSE(says_not_to_push("fix the push notifications and push it"));
+}

@@ -641,6 +641,12 @@ class SpendTest(unittest.TestCase):
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         opened.assert_not_called()
 
+    def test_the_limit_is_the_one_lol_asks_with(self):
+        # Smaller here than in lol, every first request would pass for one after a cut reply, and
+        # the suite would measure a judge that is told not to think.
+        header = (judge.ROOT / "src/lol/agent/judge.hpp").read_text()
+        self.assertIn(f"kJudgeReply = {judge.MAX_TOKENS};", header)
+
     def test_the_request_carries_the_limit_its_bound_assumed(self):
         sent = []
 

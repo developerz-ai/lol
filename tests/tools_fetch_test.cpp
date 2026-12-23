@@ -11,6 +11,7 @@
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_web_fakes.hpp"
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -28,6 +29,7 @@
 #include <chrono>
 #include <exception>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -56,7 +58,27 @@ std::shared_ptr<FetchState> no_browser() {
     return std::make_shared<FetchState>(tools::web::FetchLimits{.browser = {}});
 }
 
+// A `sudo` that asks for a password, first on PATH: the machine's own is never run.
+struct NoSudo {
+    test::TempDir dir;
+    std::string path =
+        dir.path().string() + ":" + std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe)
+    test::ScopedEnv env{{"PATH", path.c_str()}};
+
+    NoSudo() {
+        std::filesystem::permissions(test::put(dir, "sudo", "#!/bin/sh\nexit 1\n"),
+                                     std::filesystem::perms::owner_all);
+    }
+
+    // What the run says when it has no browser.
+    static std::string said() {
+        return tools::web::no_browser(
+            "no Chrome or Chromium", "install --with-deps chromium", ::geteuid() == 0);
+    }
+};
+
 struct Fixture {
+    NoSudo no_sudo;
     test::ToolHarness h;
     test::ScriptedHttp http;
     tools::Tool tool = tools::web::web_tool_on(no_browser());
@@ -380,9 +402,7 @@ TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
     f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
     const auto r = f.fetch(urls({"https://cf.example/"}));
     CHECK(r.is_error);
-    CHECK(r.content.find("blocked (no Chrome or Chromium: as root, npx playwright install ") !=
-          std::string::npos);
-    CHECK(r.content.find("browser MCP") != std::string::npos);
+    CHECK(r.content.contains("blocked (" + NoSudo::said() + ")"));
 }
 
 TEST_CASE("JSON is pretty-printed; raw returns the body", "[tools][web][fetch]") {
@@ -631,7 +651,7 @@ TEST_CASE("a page that builds itself with JavaScript says so, and the way out wi
     CHECK(r.content.ends_with(
         "(no text: the page builds itself with JavaScript, and headless Chrome could not read "
         "it: " +
-        tools::web::no_browser() + ")"));
+        NoSudo::said() + ")"));
 }
 
 TEST_CASE("a picture URL is shown as a picture and saved with its own extension",

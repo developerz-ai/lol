@@ -63,9 +63,9 @@ public:
 private:
     template <typename T>
     T wait(asio::awaitable<T> work) {
-        asio::io_context io;
-        auto result = asio::co_spawn(io, std::move(work), asio::use_future);
-        io.run();
+        io_.restart();
+        auto result = asio::co_spawn(io_, std::move(work), asio::use_future);
+        io_.run();
         return result.get();
     }
 
@@ -73,6 +73,7 @@ private:
     lol::test::ScopedEnv env_{{{"GIT_CONFIG_GLOBAL", "/dev/null"}, {"GIT_CONFIG_NOSYSTEM", "1"}}};
     lol::app::test::GitRunner git_{dir_.path()};
     fs::path repo_ = lol::app::test::make_repo(git_, dir_.path(), false);
+    asio::io_context io_; // outlives the pool: the last of offload() may end on a thread of that
     asio::thread_pool blocking_{2};
     lol::app::ProcessShell shell_{blocking_.get_executor()};
     std::optional<lol::guards::UserWork> had_;

@@ -71,9 +71,15 @@ std::optional<Heredoc> heredoc_at(std::string_view text, std::size_t& i) {
     return h;
 }
 
-// Index just past the body of `h` that starts at text[from] (a line equal to the delimiter ends
-// it; an unterminated body runs to the end, as in the shell).
-std::size_t skip_heredoc_body(std::string_view text, std::size_t from, const Heredoc& h) {
+struct HeredocEnd {
+    std::size_t past = 0; // just behind the body, its delimiter line included
+    bool found = false;   // false: no such line, the body runs to the end of the text
+};
+
+// Where the body of `h` that starts at text[from] ends: at a line equal to the delimiter, unless
+// the shell joins it to the line before (`\` at its end; not with a quoted delimiter).
+HeredocEnd heredoc_end(std::string_view text, std::size_t from, const Heredoc& h) {
+    bool joined = false;
     while (from < text.size()) {
         const auto nl = text.find('\n', from);
         auto line = text.substr(from, nl == std::string_view::npos ? text.npos : nl - from);
@@ -83,23 +89,13 @@ std::size_t skip_heredoc_body(std::string_view text, std::size_t from, const Her
             }
         }
         from = nl == std::string_view::npos ? text.size() : nl + 1;
-        if (line == h.delimiter) {
-            break;
+        if (line == h.delimiter && !joined) {
+            return {.past = from, .found = true};
         }
+        const auto kept = line.find_last_not_of('\\') + 1; // npos + 1 is 0
+        joined = !h.literal && (line.size() - kept) % 2 == 1;
     }
-    return from;
-}
-
-// Is the last line of a body that skip_heredoc_body found its delimiter? Else the text ended first.
-bool ends_heredoc(std::string_view body, const Heredoc& h) {
-    if (body.ends_with('\n')) {
-        body.remove_suffix(1);
-    }
-    auto last = body.substr(body.rfind('\n') + 1); // npos + 1 is 0
-    while (h.strip_tabs && last.starts_with('\t')) {
-        last.remove_prefix(1);
-    }
-    return last == h.delimiter;
+    return {.past = from};
 }
 
 // True where an unquoted or double-quoted `$(…)`, `${…}`, `$name` or backtick starts.
@@ -156,6 +152,23 @@ std::size_t quote_end(std::string_view text, std::size_t i, int depth) {
     return std::min(i, text.size());
 }
 
+// Does the word `keyword` stand at text[i], where a command starts?
+bool keyword_at(std::string_view text, std::size_t i, std::string_view keyword) {
+    const auto rest = text.substr(i);
+    if (!rest.starts_with(keyword) ||
+        (rest.size() > keyword.size() &&
+         !std::string_view(" \t\n;&|)").contains(rest[keyword.size()]))) {
+        return false;
+    }
+    const auto before = text.substr(0, text.substr(0, i).find_last_not_of(" \t") + 1);
+    if (before.empty() || std::string_view("(){;&|\n`").contains(before.back())) {
+        return true;
+    }
+    return before.size() < i &&
+           (before.ends_with(" then") || before.ends_with(" do") || before.ends_with(" else") ||
+            before.ends_with("\nthen") || before.ends_with("\ndo") || before.ends_with("\nelse"));
+}
+
 // Where the substitution_at text[i] ends, on its last character. nullopt: it has no end, which is a
 // syntax error (the shell runs nothing then), or is nested deeper than any line a person reads.
 std::optional<std::size_t> substitution_end(std::string_view text, std::size_t i, int depth) {
@@ -170,6 +183,7 @@ std::optional<std::size_t> substitution_end(std::string_view text, std::size_t i
         return end;
     }
     int open = 0;
+    std::vector<int> cases; // the brackets open around each `case`: `main)` in it closes none
     std::vector<Heredoc> pending;
     for (++i; i < text.size(); ++i) {
         const char c = text[i];
@@ -181,16 +195,25 @@ std::optional<std::size_t> substitution_end(std::string_view text, std::size_t i
             i = std::min(text.find('\n', i), text.size()) - 1;
         } else if (const auto sum = arithmetic_end(text, i)) {
             i = *sum;
+        } else if (text.substr(i).starts_with("<<<")) {
+            i += 2; // a here-string, whose second `<` would start a here-document
         } else if (auto h = heredoc_at(text, i)) {
             pending.push_back(std::move(*h));
+        } else if (keyword_at(text, i, "case")) {
+            cases.push_back(open);
+        } else if (!cases.empty() && keyword_at(text, i, "esac")) {
+            cases.pop_back();
         } else if (c == '\n') {
             for (const auto& opened : std::exchange(pending, {})) {
-                i = skip_heredoc_body(text, i + 1, opened) - 1;
+                i = heredoc_end(text, i + 1, opened).past - 1;
             }
         } else if (c == '(') {
             ++open;
-        } else if (c == ')' && --open == 0) {
-            return i;
+        } else if (c == ')' && (cases.empty() || cases.back() != open)) {
+            --open;
+            if (open == 0) {
+                return i;
+            }
         }
     }
     return std::nullopt;
@@ -210,6 +233,8 @@ public:
         unclosed_ = !at;
         return at;
     }
+
+    [[nodiscard]] bool unclosed() const { return unclosed_; }
 
 private:
     std::string_view text_;
@@ -256,7 +281,7 @@ std::optional<std::string> literal_substitution(std::string_view text, std::size
         return std::nullopt; // `<<'EOF' | sed …`: another command has its hands in it
     }
     const auto from = line_end + 1;
-    const auto past = skip_heredoc_body(text, from, *h);
+    const auto past = heredoc_end(text, from, *h).past;
     const auto close = skip(past, kBlank);
     if (close == text.size() || text[close] != ')') {
         return std::nullopt;
@@ -367,7 +392,8 @@ Parsed parse_commands(std::string_view text) {
                 quote = 0;
             } else if (c == '\\' && i + 1 < text.size()) {
                 word.push_back(text[++i]);
-            } else if (const auto said = literal_substitution(text, i)) {
+            } else if (const auto said = substitutions.unclosed() ? std::nullopt
+                                                                  : literal_substitution(text, i)) {
                 word += *said;
             } else if (const auto end = substitutions.end(i)) {
                 expanding = true;
@@ -448,10 +474,11 @@ Parsed parse_commands(std::string_view text) {
             end_command(Link::next);
             for (const auto& h : pending) {
                 const auto from = i + 1;
-                i = skip_heredoc_body(text, from, h) - 1;
+                const auto end = heredoc_end(text, from, h);
+                i = end.past - 1;
                 const auto body = text.substr(std::min(from, text.size()), i + 1 - from);
                 out.heredocs += body;
-                out.open = !ends_heredoc(body, h);
+                out.open = !end.found;
                 bool expands = false;
                 std::string runs;
                 Substitutions in_body(body);
@@ -461,9 +488,9 @@ Parsed parse_commands(std::string_view text) {
                         continue;
                     }
                     expands = expands || expansion_at(body, b);
-                    if (const auto end = in_body.end(b)) {
-                        runs += substituted(body, b, *end) + "\n";
-                        b = *end;
+                    if (const auto last = in_body.end(b)) {
+                        runs += substituted(body, b, *last) + "\n";
+                        b = *last;
                     }
                 }
                 // The first here-document of that delimiter still without a body is this one.

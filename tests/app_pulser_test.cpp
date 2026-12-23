@@ -93,6 +93,21 @@ TEST_CASE("app pulser: the pulse is written from the state, its ETA within the p
     CHECK(w->state.goal == "GOAL-TEXT");
 }
 
+TEST_CASE("app pulser: what is done is told once an item is ticked off, not before", "[app]") {
+    const auto done_with = [](ui::PulseSnapshot state) {
+        Rig r;
+        r.model.push(says("done nothing finished yet\nnow b\nnext c\nETA ?"));
+        REQUIRE(r.pulser.start("p/m", std::move(state), std::nullopt));
+        const auto w = r.result();
+        REQUIRE(w);
+        return w->pulse.done;
+    };
+    CHECK(done_with({}).empty()); // it may be committed and pushed, and nobody ticked it off
+    ui::PulseSnapshot ticked;
+    ticked.finished = {{"a", 10min}};
+    CHECK_FALSE(done_with(std::move(ticked)).empty());
+}
+
 TEST_CASE("app pulser: the pulse is a one-shot call under the session's key, agent pulse",
           "[app]") {
     Rig r;

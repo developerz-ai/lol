@@ -99,7 +99,8 @@ TEST_CASE("ui pulse: prompt variables are one line each, from state", "[ui]") {
     empty.goal = "two\nlines";
     const auto none = pulse_vars(empty);
     CHECK(none[0].second == "two lines");
-    CHECK(none[7].second == "nothing finished yet");
+    CHECK(none[3].second == "unknown"); // not `none`: the model would say so in the note
+    CHECK(none[7].second == "unknown");
 }
 
 TEST_CASE("ui pulse: every 10 minutes, never in the first 10, never twice with nothing new",
@@ -131,6 +132,11 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
     asked.prs.push_back({.number = 15, .state = "closed"});
     CHECK(test::joined(render_pulse(p, asked, totals, "21:40", 100, Style{}))
               .contains("PRs 1 merged / 3 opened · 2 open"));
+
+    auto silent = p;
+    silent.done.clear();
+    CHECK_FALSE(test::joined(render_pulse(silent, sample(), totals, "21:40", 100, Style{}))
+                    .contains("done"));
 
     PulseSnapshot none; // no PR opened: no count of them
     CHECK_FALSE(test::joined(render_pulse(p, none, totals, "21:40", 100, Style{})).contains("PR"));

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,4 +113,29 @@ TEST_CASE("user data: a large checkout is looked at from the top, and says that 
     CHECK(data_rows(all, root) == "z/app.db: deleted; no copy\n");
     CHECK(data_rows(some, root) ==
           "z/app.db: deleted; no copy\nnot looked at: what lies below the first 5000 entries\n");
+}
+
+TEST_CASE("user data: a database that was put back from its copy did not change", "[app]") {
+    const lol::test::TempDir dir;
+    const auto root = dir.path() / "repo";
+    const auto copy = dir.path() / "copy.db";
+    put_before(root / "a.db");
+    fs::copy_file(root / "a.db", copy);
+    const auto before = data_files(root);
+    const std::map<std::string, std::string> copies{{"a.db", copy.string()}};
+    put(root / "a.db", "a row nobody asked for");
+    CHECK(data_changed(before, root, copies) == Changes{{"a.db", "changed"}});
+    CHECK(data_rows(before, root, copies) ==
+          std::format("a.db: changed; as it was: {}\n", copy.string()));
+
+    fs::copy_file(copy, root / "a.db", fs::copy_options::overwrite_existing);
+    CHECK(data_changed(before, root) == Changes{{"a.db", "changed"}}); // nobody can tell
+    CHECK(data_changed(before, root, copies).empty());
+    CHECK(data_rows(before, root, copies).empty());
+
+    std::ofstream(root / "a.db-wal") << "x"; // what is in there comes on top of it
+    CHECK(data_changed(before, root, copies) == Changes{{"a.db", "changed"}});
+    fs::remove(root / "a.db-wal");
+    std::ofstream(root / "a.db", std::ios::in | std::ios::out | std::ios::binary) << "s"; // as long
+    CHECK(data_changed(before, root, copies) == Changes{{"a.db", "changed"}});
 }

@@ -1,14 +1,18 @@
 #include "lol/app/web_http.hpp"
+#include "lol/tools/mcp/http.hpp"
 #include "lol/tools/web/chrome.hpp"
 #include "lol/tools/web/fetch.hpp"
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
 
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -328,4 +332,51 @@ TEST_CASE("web http: a redirect not followed comes back without reading its body
     CHECK(res->status == 302);
     CHECK(res->header("location") == "/next");
     CHECK(res->body.empty());
+}
+
+TEST_CASE("web http: an MCP answer is taken from a stream the server holds open",
+          "[app][web][mcp]") {
+    // The answer comes in pieces, then nothing: the call waited out its whole time for the end.
+    const auto call = [](const FakeServer& server, int times) {
+        boost::asio::io_context ioc;
+        HttpsClient client;
+        NetWebHttp http(client);
+        lol::tools::mcp::ServerConfig config;
+        config.name = "remote";
+        config.url = server.url();
+        const auto transport = lol::tools::mcp::start_http(http, config);
+        std::string said;
+        for (int i = 0; i < times; ++i) {
+            const auto r = run(
+                ioc,
+                transport->request("tools/call", nullptr, std::chrono::steady_clock::now() + 5s));
+            said += r ? boost::json::serialize(*r) : lol::tools::mcp::describe(r.error());
+        }
+        return said;
+    };
+    const auto answer = [](const Received& r) {
+        const auto id = boost::json::parse(r.body).at("id").as_int64();
+        return std::format("event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{},"
+                           "\"result\":{{\"n\":1}}}}\r\n\r\n",
+                           id);
+    };
+    const FakeServer held([&answer](const Received& r) {
+        const auto body = answer(r);
+        return Script{Send{chunked_head(200, "text/event-stream")},
+                      Send{chunk(": ping\n\n")},
+                      Send{chunk(body.substr(0, 40))},
+                      Send{chunk(body.substr(40))},
+                      AwaitClose{}};
+    });
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(call(held, 1) == R"({"n":1})");
+    CHECK(std::chrono::steady_clock::now() - start < 4s);
+
+    // One that ends its stream after the answer keeps its connection.
+    const FakeServer ends([&answer](const Received& r) {
+        return Script{
+            Send{chunked_head(200, "text/event-stream")}, Send{chunk(answer(r))}, Send{chunk({})}};
+    });
+    CHECK(call(ends, 3) == R"({"n":1}{"n":1}{"n":1})");
+    CHECK(ends.connections() == 1);
 }

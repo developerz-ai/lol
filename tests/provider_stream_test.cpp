@@ -571,7 +571,8 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         std::string name;
         std::string head;
         std::function<std::string(int)> next;
-        std::size_t most; // events passed on, at the most
+        std::size_t most;       // events passed on, at the most
+        std::string left = ","; // how what is kept of a call's arguments ends
     };
 
     const std::vector<Case> cases{
@@ -579,6 +580,11 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
          .head = args(R"({"path":"README.md",)"),
          .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
          .most = 2100},
+        {.name = "blanks alone", // failure first: none was left, and the call ran without arguments
+         .head = args(" "),
+         .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
+         .most = 2100,
+         .left = " "},
         {.name = "blanks after a string that ends in a backslash",
          .head = args(R"({"path":"C:\\\\","content":"say \"hi\"",)"),
          .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
@@ -613,7 +619,8 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         CHECK(r->usage == Usage{}); // for the router to estimate
         REQUIRE_FALSE(r->parts.empty());
         if (const auto* call = std::get_if<ToolCall>(&r->parts.back())) {
-            CHECK(call->raw_args.ends_with(",")); // the blanks are not sent back on every request
+            CHECK(call->raw_args.ends_with(c.left)); // not all blanks, sent back on every request
+            CHECK(call->raw_args.size() < 100);
         }
         CHECK(sink.lines.size() < c.most);
         CHECK(sink.lines.back() == "stop:max_tokens");

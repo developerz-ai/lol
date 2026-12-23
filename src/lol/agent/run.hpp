@@ -97,6 +97,9 @@ struct Judging {
     // The data files in the checkout that changed since the run began, a row each
     // (Evidence::data). Asked before every verdict: one that git ignores is in no diff.
     std::function<boost::asio::awaitable<std::string>()> data{};
+    // The run's commits that no remote has (Evidence::unpushed). Asked before every verdict: what
+    // was only committed is in the diff all the same.
+    std::function<boost::asio::awaitable<std::string>()> unpushed{};
     // The run's checks, held against the files as they are now, whoever changed them
     // (Evidence::checks). Asked before each verdict.
     std::function<boost::asio::awaitable<std::vector<CheckFact>>()> checks{};
