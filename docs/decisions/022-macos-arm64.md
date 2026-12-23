@@ -19,6 +19,6 @@
 - *A kqueue on the parent in each child:* what execs has no code of lol's left to wait in.
 - *Telling Mac users to install OpenSSL 3 first:* the first command on the page would fail on every stock Mac.
 
-**Consequences.** CI has a `macos` job: the fast tests on every code change, all of them at night. The size budget is graded on the Mac's binary too, those of speed and memory on Linux only. `std::format_to` is not used: libc++ 22 can write past its buffer (`scripts/lib/libcxx.test.ts`). A test of something only Linux has is tagged `[linux]` and says on macOS why it is skipped. Supersedes [005](005-linux-first.md).
+**Consequences.** CI has a `macos` job: the fast tests on every code change, all of them at night. The size budget is graded on the Mac's binary too, those of speed and memory on Linux only. `std::format_to` is not used: libc++ 22 can write past its buffer (`scripts/lib/libcxx.test.ts`). A thread gets 512 KiB of stack from macOS, too little for a deep page: lol asks for 8 MiB, what it has on Linux (`src/lol/os/process_macos.cpp`). A test of something only Linux has is tagged `[linux]` and says on macOS why it is skipped. Supersedes [005](005-linux-first.md).
 
 2026-12-23
