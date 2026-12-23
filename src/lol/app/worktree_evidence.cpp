@@ -317,8 +317,8 @@ int Evidence::proves(const fs::path& rel) {
         return 2;
     }
     const auto dir = rel.parent_path();
-    return one_of(name, ".ninja_log", "invoked.timestamp") || dir.filename() == "fingerprint" ||
-                   dir.parent_path().filename() == ".fingerprint"
+    return one_of(name, ".ninja_log", "build.ninja", "invoked.timestamp") ||
+                   dir.filename() == "fingerprint" || dir.parent_path().filename() == ".fingerprint"
                ? 1
                : 0;
 }
@@ -353,8 +353,9 @@ bool Evidence::by_ninja(const fs::path& rel) {
 
 // `<start ms>\t<end ms>\t<mtime ns>\t<output>\t<command hash>`, one line for each time a command
 // made the output, the last one counts. The mtime is the disk's clock as the command started, or as
-// the output was written when the rule asks for that (restat): with the command's duration, the
-// latest it can have written. 0 = a Ninja before 1.11, which does not say. The log's own mtime
+// the output was written when the rule asks for that (restat). With the command's duration it is
+// the latest the command can have written; without it where a rule may say restat, as the program
+// could have written meanwhile. 0 = a Ninja before 1.11, which does not say. The log's own mtime
 // would not do: a build of something else moves it past what a program wrote to this output
 // meanwhile.
 const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
@@ -362,6 +363,9 @@ const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
     if (!fresh) {
         return it->second;
     }
+    const auto rules = read_file(tree_ / dir / "build.ninja");
+    const bool restat = !rules || rules->contains("restat") || rules->contains("include ") ||
+                        rules->contains("subninja ");
     std::ifstream log(tree_ / dir / ".ninja_log");
     for (std::string line; std::getline(log, line);) {
         std::array<std::string_view, 5> fields;
@@ -380,7 +384,9 @@ const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
         constexpr std::int64_t kNanosPerMilli = 1'000'000;
         it->second.insert_or_assign(
             fs::path{fields[3]}.lexically_normal().generic_string(),
-            *mtime > 0 ? *mtime + (std::max<std::int64_t>(*end - *start, 0) * kNanosPerMilli) : 0);
+            *mtime > 0 && !restat
+                ? *mtime + (std::max<std::int64_t>(*end - *start, 0) * kNanosPerMilli)
+                : *mtime);
     }
     return it->second;
 }

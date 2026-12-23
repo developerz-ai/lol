@@ -1126,6 +1126,20 @@ TEST_CASE("run: a model that never gives one whole answer: the run failed, with 
     CHECK(rig.model.requests().size() == (empty ? 4 : 6)); // asked again once
 }
 
+TEST_CASE("run: work without a last word is not lost to a provider error", "[agent][run]") {
+    // Seen in review: sixty good steps, then empty replies, and the run ended as "provider error"
+    // with the judge's open points dropped.
+    Rig rig;
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say("")); });
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"no test for b"}))); });
+    rig.shell.on("git diff --numstat", 0, std::string("3\t0\ta.cpp\0", 10));
+    const auto result = drive_rig(rig, "fix it");
+    INFO(result.report);
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(result.report.contains("no test for b"));
+}
+
 TEST_CASE("run: an unjudged run that lol had to stop has failed", "[agent][run]") {
     Rig rig;
     int n = 0;

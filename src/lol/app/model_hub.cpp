@@ -513,7 +513,7 @@ ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
     const auto failed = [&ref](provider::Error error) {
         return std::unexpected(error_of(ref, std::move(error)));
     };
-    const auto usable = co_await look_up(ref);
+    const auto usable = co_await look_up(ref, false);
     if (!usable) {
         co_return failed(usable.error());
     }
@@ -791,7 +791,7 @@ boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink) {
     // The reply's cost comes from the list; without it, the cost stays blank. One that cannot be
     // read is no reason to stop here: the chain may hold a model that answers.
-    const auto usable = co_await look_up(ref);
+    const auto usable = co_await look_up(ref, chain(ref.str()).size() == 1);
     if (usable && !*usable) {
         co_return std::unexpected(unpriced(ref));
     }
@@ -888,7 +888,8 @@ void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Ro
     }
 }
 
-asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const ModelRef& ref) {
+asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const ModelRef& ref,
+                                                                        bool alone) {
     if (!deps_.priced_only) {
         co_await list_once(ref);
         co_return true;
@@ -899,12 +900,15 @@ asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const Mo
     };
     if (!priced()) {
         // Not listed or priced yet: list the provider once, then look again.
-        const auto listed = co_await within(deps_.list_wait, models(ref.provider));
+        // Cut short only when somebody else can answer: a slow list beats no run at all.
+        const auto limit =
+            alone ? std::chrono::milliseconds{std::chrono::minutes{2}} : deps_.list_wait;
+        const auto listed = co_await within(limit, models(ref.provider));
         if (!listed) {
             co_return std::unexpected(provider::Error{
                 .kind = provider::ErrorKind::transport,
                 .message = std::format("no model list within {} s",
-                                       std::chrono::duration<double>(deps_.list_wait).count())});
+                                       std::chrono::duration<double>(limit).count())});
         }
         if (!*listed) {
             co_return std::unexpected(listed->error());

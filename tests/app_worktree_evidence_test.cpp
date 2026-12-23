@@ -263,6 +263,14 @@ TEST_CASE("app: an output is made again only as its own command left it, whateve
         },
         "build/app.db");
     t.stays(
+        "restat", // its log may name the write itself: then the command's time is no room for it
+        [](const fs::path& wt) {
+            cmake_tree(wt / "build", {"app.db"});
+            write_file(wt / "build/build.ninja", "rule seed\n  restat = 1\n");
+        },
+        [](const fs::path&) {},
+        "build/app.db");
+    t.stays(
         "unsaid", // a Ninja before 1.11 does not say when
         build,
         [](const fs::path& wt) {

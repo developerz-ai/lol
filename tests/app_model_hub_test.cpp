@@ -1631,6 +1631,19 @@ TEST_CASE("failover: under --max-cost a list that hangs is given up once, and th
     CHECK(r.net.dead_calls == 1);
 }
 
+TEST_CASE("failover: under --max-cost a slow list is waited for when no other model can answer",
+          "[app][provider][failover]") {
+    // Failure first: a first run on a slow line ended with "no model list within 5 s".
+    FailoverRig r;
+    r.priced_only = true;
+    r.list_wait = std::chrono::milliseconds{1};
+    r.router.slow = std::chrono::milliseconds{60};
+    auto hub = r.hub({});
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+}
+
 TEST_CASE("failover: a fallback nothing is known of is not asked for reasoning",
           "[app][provider][failover][reasoning]") {
     Rig r;

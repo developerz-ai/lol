@@ -111,6 +111,26 @@ std::size_t command_max(std::string_view tool) {
     return tool.starts_with("bash") ? kCommandMax : kArgsMax; // also one without an exit code
 }
 
+// Does a file tool's call name a .env file, by `path` or whatever a model calls it?
+bool of_env_file(std::string_view tool, const std::string& command) {
+    if (tool != "read" && tool != "write" && tool != "edit") {
+        return false;
+    }
+    boost::system::error_code ec;
+    const auto args = boost::json::parse(command, ec);
+    if (ec || !args.is_object()) {
+        return false;
+    }
+    const auto named = [](const boost::json::value& v) {
+        const std::string_view text = v.is_string() ? std::string_view(v.get_string()) : "";
+        return !text.contains('\n') && guards::env_file(text);
+    };
+    return std::ranges::any_of(args.get_object(), [&](const boost::json::key_value_pair& arg) {
+        const auto& v = arg.value();
+        return named(v) || (v.is_array() && std::ranges::any_of(v.get_array(), named));
+    });
+}
+
 // A recorded call on its row. The text of a long `write` or `edit` is left out whole: a piece of it
 // reads like a file that lacks the rest, and Evidence::change shows what it came to. So is that of
 // a .env file, however short: the judge may be another provider than the one that saw it.
@@ -120,9 +140,12 @@ std::string shown_call(std::string_view tool, const std::string& command) {
         const auto args = boost::json::parse(command, ec);
         const auto* path =
             ec || !args.is_object() ? nullptr : args.get_object().if_contains("path");
-        if (path != nullptr && path->is_string() &&
-            (command.size() > kArgsMax || guards::env_file(path->get_string()))) {
+        const bool secret = of_env_file(tool, command);
+        if (path != nullptr && path->is_string() && (command.size() > kArgsMax || secret)) {
             return middle_cut(one_line(path->get_string()), kArgsMax);
+        }
+        if (secret) { // under another name than `path`
+            return "(a .env file: left out, it may hold secrets)";
         }
     }
     return middle_cut(one_line(command), command_max(tool));
@@ -563,6 +586,9 @@ void CommandLog::record(CommandRecord record) {
                        (record.command.contains("gh ") ||
                         (record.command.contains("git") && record.command.contains("push")));
     // No more than the judge is ever shown: a `write` carries a whole file.
+    if (of_env_file(record.tool, record.command)) {
+        record.output = "[left out: a .env file may hold secrets]";
+    }
     record.command = shown_call(record.tool, record.command);
     std::scoped_lock lock(mu_);
     facts_.insert(fact);

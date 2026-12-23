@@ -213,6 +213,16 @@ TEST_CASE("evidence: a .env file never goes to the judge", "[agent][judge]") {
                 .command = R"({"path":"web/.env","content":"TOKEN=short-secret"})",
                 .tool = "write"});
     CHECK(log.last(1).at(0).command == "web/.env");
+    // By the name another harness gives the argument, and what a read of it printed.
+    log.record({.agent = "main",
+                .command = R"({"file_path":".env","content":"TOKEN=short-secret"})",
+                .tool = "write"});
+    CHECK_FALSE(log.last(1).at(0).command.contains("secret\""));
+    log.record({.agent = "main",
+                .command = R"({"path":".env"})",
+                .tool = "read",
+                .output = "1 TOKEN=short-secret"});
+    CHECK_FALSE(log.last(1).at(0).output.contains("short-secret"));
 }
 
 TEST_CASE("evidence: big new files do not push a small edit out", "[agent][judge]") {

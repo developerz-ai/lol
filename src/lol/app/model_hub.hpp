@@ -153,8 +153,10 @@ private:
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
     // What a call needs to know of `ref` first, asked of its provider when nobody has: its price
     // and limits, for a few seconds at most. Under --max-cost, whether the price is known now;
-    // that its list cannot be read is then an error. True without a cap.
-    boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref);
+    // that its list cannot be read is then an error, and with nobody else to ask (`alone`) it is
+    // waited for. True without a cap.
+    boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref,
+                                                                         bool alone);
     // A gateway's GET /v1/providers into the fuel gauge; a failure is logged, never fatal.
     boost::asio::awaitable<void> read_pool(const provider::Endpoint& endpoint);
 

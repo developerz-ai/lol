@@ -3,6 +3,8 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/forge/body_file.hpp"
 
+#include <boost/system/system_error.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <format>
@@ -181,15 +183,21 @@ asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, cons
     if (!ctx.services.checks) {
         co_return std::string();
     }
-    const auto checks = co_await ctx.services.checks();
+    const auto not_updated = [](std::string_view why) {
+        return std::format("\nthe checks in the PR's body were not updated: {}", why);
+    };
+    std::vector<CheckRecord> checks;
+    try {
+        checks = co_await ctx.services.checks();
+    } catch (const boost::system::system_error&) {
+        // An Esc: what GitHub did before this (a merge, the answers) is done, and is told.
+        co_return not_updated("stopped");
+    }
     const auto receipt =
         render_receipt(checks, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
     if (receipt.empty() || gh.state().receipt(pr) == receipt) {
         co_return std::string(); // nothing recorded, or nothing new
     }
-    const auto not_updated = [](std::string_view why) {
-        return std::format("\nthe checks in the PR's body were not updated: {}", why);
-    };
     auto v = co_await run_json(
         gh,
         pr_query("query($owner: String!, $name: String!, $number: Int!) { repository(owner: "

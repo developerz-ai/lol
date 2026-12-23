@@ -3239,6 +3239,21 @@ TEST_CASE("the receipt stays out of other people's PRs, and never fails the call
     CHECK(has(r.content, "the checks in the PR's body were not updated: "));
 }
 
+TEST_CASE("a stop while lol looks at the checks does not lose what GitHub did before it",
+          "[tools][forge]") {
+    // Failure first: an Esc just after a merge, and the merge was told as cancelled.
+    ReceiptHarness f;
+    f.gh.body = "the body";
+    f.h.services.checks = []() -> boost::asio::awaitable<std::vector<CheckRecord>> {
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+        co_return std::vector<CheckRecord>{};
+    };
+    const auto r = f.reply();
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "the checks in the PR's body were not updated: stopped"));
+}
+
 TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tools][forge]") {
     std::vector<CheckRecord> many;
     for (int i = 0; i < 11; ++i) {

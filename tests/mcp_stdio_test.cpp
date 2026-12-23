@@ -13,6 +13,8 @@
 #include <charconv>
 #include <csignal>
 #include <expected>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <sstream>
 
@@ -229,6 +231,27 @@ TEST_CASE("mcp stdio: shutdown leaves no process of the server's group, grandchi
     run(io, s.transport->close()); // ignores EOF → the ladder kills the group
     CHECK(lol::test::run_until(io, [pgid] { return gone(pgid); }, 5s));
     CHECK(lol::tools::zombie_children().empty());
+}
+
+TEST_CASE("mcp stdio: what a server left in a process group of its own ends with it",
+          "[tools][mcp][concurrency]") {
+    // Failure first: `timeout` leads a group of its own, the server's own group was empty, and
+    // the helper outlived the session.
+    const lol::test::TempDir dir;
+    const auto pid_file = dir / "pid";
+    boost::asio::io_context io;
+    ServerConfig c = fake_stdio("fake", {});
+    c.command = "/bin/sh";
+    c.args = {"-c",
+              "timeout 60 sh -c 'echo $$ > " + (dir / "new").string() + " && mv " +
+                  (dir / "new").string() + " " + pid_file.string() + " && sleep 60' & exit 0"};
+    auto s = start(io, c);
+    REQUIRE(lol::test::run_until(io, [&] { return std::filesystem::exists(pid_file); }, 10s));
+    pid_t helper = 0;
+    std::ifstream(pid_file) >> helper;
+    REQUIRE(helper > 0);
+    run(io, s.transport->close());
+    CHECK(lol::test::run_until(io, [helper] { return ::kill(helper, 0) != 0; }, 10s));
 }
 
 TEST_CASE("mcp stdio: dropping the last handle of an idle server kills it",

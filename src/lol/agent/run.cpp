@@ -742,8 +742,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 continue;
             }
         }
-        if (end.stopped && !report.kept()) {
-            // Not one whole answer came, so there is no work to prove. The ladder made the second
+        if (end.stopped && !report.kept() && !changed_something(evidence)) {
+            // Not one whole answer came and nothing was done. The ladder made the second
             // try: the same model on the same history would only cost the same once more.
             result.status = RunResult::Status::failed;
             result.cause = Failure::Cause::provider;
