@@ -6,7 +6,6 @@
 #include "support/fixture_repo.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
-#include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 #include <unistd.h>
@@ -26,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -469,7 +469,11 @@ TEST_CASE("hot reload: /mcp names a server file that broke since, and its server
     write(r.file(".mcp.json"), one);
     const auto session = open_session(r.repo.root());
     // Listed by a thread of the session's own, a moment after the start.
-    REQUIRE(within(20s, [&] { return session->mcp_status().size() == 1; }));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (session->mcp_status().empty() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(session->mcp_status().size() == 1);
     write(r.file(".mcp.json"), one.substr(0, one.size() - 1)); // saved half-way
     const auto lines = session->mcp_status();
     REQUIRE(lines.size() == 2);
