@@ -40,6 +40,8 @@ struct Seen {
     std::string opened_at{}; // empty: not by this login
     std::string merged_at{};
     bool merged_by_me = false;
+
+    bool operator==(const Seen&) const = default;
 };
 
 struct Answer {
@@ -134,6 +136,7 @@ void ShellPrs::begin(std::vector<OtherPr> others, std::vector<std::string> unkno
     others_ = std::move(others);
     before_ = std::move(unknown);
     open_.clear();
+    told_.clear();
 }
 
 bool ShellPrs::is_home(std::string_view repo) const {
@@ -159,6 +162,9 @@ ShellPrs::note(PrAct act, const std::string& elsewhere, Time from, Time to) {
     const bool told = act.sure && act.number > 0;
     if (home && told && !act.repo.empty()) {
         home_ = act.repo;
+    }
+    if (told) {
+        told_.push_back({.act = act, .dir = elsewhere});
     }
     const std::string state{act.did == Did::asked    ? kAsked
                             : act.did == Did::merged ? std::string_view{"merged"}
@@ -262,34 +268,67 @@ std::vector<agent::PrEntry> ShellPrs::answered(const Question& question, std::st
     if (asked_home) {
         std::ranges::for_each(told->named, learn);
     }
-    std::erase_if(open_, [&](const Open& o) {
+    const auto here = [&](const Open& o) {
         const auto which = asks_of(o.act, o.dir);
-        const bool here = (home && is_home(which.repo)) ||
-                          (which.repo == question.repo && which.dir == question.dir);
-        bool found = false;
+        return lowered(which.repo) == lowered(told->repo) ||
+               (which.repo == question.repo && which.dir == question.dir) ||
+               (home && which.repo.empty() && which.dir.empty());
+    };
+    // The PRs a line may have opened or merged: the one of its number, else what this login did
+    // while it ran, less what other lines are known for.
+    const auto fits = [&](const Open& o, bool opened) {
+        std::vector<Seen> found;
+        if (!here(o) || (o.act.did == Did::opened) != opened) {
+            return found;
+        }
         for (const auto& pr : o.act.number > 0 ? told->named : told->newest) {
-            const auto& at = o.act.did == Did::opened ? pr.opened_at
-                             : pr.merged_by_me        ? pr.merged_at
-                                                      : std::string{};
-            if (!here || (o.act.number > 0 ? pr.number != o.act.number
-                                           : at.empty() || at < o.from || at > o.to)) {
-                continue;
+            const auto& at = opened ? pr.opened_at : pr.merged_by_me ? pr.merged_at : std::string{};
+            const bool fit = o.act.number > 0
+                                 ? pr.number == o.act.number
+                                 : !at.empty() && at >= o.from && at <= o.to &&
+                                       std::ranges::none_of(told_, [&](const Open& known) {
+                                           return known.act.number == pr.number && here(known) &&
+                                                  (known.act.did == Did::opened) == opened;
+                                       });
+            if (fit && !std::ranges::contains(found, pr)) { // it is in both lists
+                found.push_back(pr);
             }
-            found = true;
-            // It was listed by the name the line gave its repo.
-            std::erase_if(others_, [&](const OtherPr& known) {
-                return known.number == pr.number && known.repo != told->repo &&
-                       (known.repo == o.dir || lowered(known.repo) == lowered(o.act.repo));
-            });
-            if (home) {
-                std::erase_if(others_, [&](const OtherPr& known) {
-                    return known.number == pr.number && is_home(known.repo);
-                });
-            }
-            learn(pr);
         }
         return found;
-    });
+    };
+    // PRs that fit as many lines as they are: theirs. Of more than that one is another lol's, with
+    // the same login, and nobody can tell which.
+    const auto settled = [&](const Open& o) {
+        const bool opened = o.act.did == Did::opened;
+        const auto prs = fits(o, opened);
+        const auto lines = std::ranges::count_if(
+            open_, [&](const Open& other) { return fits(other, opened) == prs; });
+        return !prs.empty() && std::cmp_greater_equal(lines, prs.size());
+    };
+    for (auto it = std::ranges::find_if(open_, settled); it != open_.end();
+         it = std::ranges::find_if(open_, settled)) {
+        const auto did = it->act.did;
+        const bool opened = did == Did::opened;
+        const auto prs = fits(*it, opened);
+        std::erase_if(open_, [&](const Open& o) {
+            if (fits(o, opened) != prs) {
+                return false;
+            }
+            // It was listed by the name the line gave its repo.
+            std::erase_if(others_, [&](const OtherPr& known) {
+                return std::ranges::contains(prs, known.number, &Seen::number) &&
+                       ((known.repo != told->repo &&
+                         (known.repo == o.dir || lowered(known.repo) == lowered(o.act.repo))) ||
+                        (home && is_home(known.repo)));
+            });
+            return true;
+        });
+        for (const auto& pr : prs) {
+            learn(pr);
+            told_.push_back(
+                {.act = {.did = did, .number = pr.number, .repo = told->repo}, .dir = {}});
+        }
+    }
     return out;
 }
 

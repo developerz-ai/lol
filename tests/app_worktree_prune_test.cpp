@@ -738,6 +738,86 @@ TEST_CASE("app: what a worktree run left is told: its place, its branch, what is
     CHECK_FALSE(work_left(p.dir.path(), p.git.runner()).has_value()); // no repo: nothing claimed
 }
 
+TEST_CASE("app: work that git takes for a patch that landed is not taken for landed",
+          "[app][worktree]") {
+    Pruning p;
+    const auto tree = p.worktree("tags");
+    const auto commit = [&](const std::string& text) {
+        write_file(tree / "loop.py", text);
+        p.git.git(tree, {"add", "-A"});
+        p.git.git(tree, {"commit", "-q", "-m", "work"});
+    };
+    const auto main_moves_on = [&] {
+        write_file(p.root / "other.txt", "of somebody else\n");
+        p.git.git(p.root, {"add", "-A"});
+        p.git.git(p.root, {"commit", "-q", "-m", "other"});
+    };
+    // By a rebase merge: its commits, made again on main.
+    const auto rebased = [&] {
+        main_moves_on();
+        p.git.git(p.root, {"cherry-pick", "main..lol/tags"});
+        p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
+    };
+    commit("for t in tags:\n    add(t)\n    done()\n");
+    // Failure first, each of them: nothing left, the worktree in the trash, and the next
+    // `lol -w tags` began without it.
+    SECTION("a line out of the loop, after a squash merge") {
+        p.squash(tree);
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        commit("for t in tags:\n    add(t)\ndone()\n");
+    }
+    SECTION("no newline at the end, after a squash merge") {
+        p.squash(tree);
+        commit("for t in tags:\n    add(t)\n    done()");
+    }
+    SECTION("the commit written again, after a rebase merge") {
+        rebased();
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        write_file(tree / "loop.py", "for t in tags:\n    add(t)\ndone()\n");
+        p.git.git(tree, {"commit", "-q", "-a", "--amend", "-m", "work"});
+    }
+    SECTION("in a merge commit only") {
+        main_moves_on();
+        p.git.git(tree, {"merge", "-q", "--no-commit", "--no-ff", "main"});
+        commit("for t in tags:\n    add(t)\n    done()\nresolved()\n");
+        p.git.git(p.root, {"cherry-pick", "--no-merges", "main..lol/tags"});
+        p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
+    }
+    const auto head = p.head(tree);
+    CHECK(work_left(tree, p.git.runner()).value_or("").contains("not in origin/main"));
+    CHECK(p.kept_why(p.prune(), tree) == "lol/tags is not merged into origin/main");
+    p.git.git(p.root, {"worktree", "remove", tree.string()});
+    const auto again = ensure_worktree(p.root, "tags", p.git.runner(), p.git.runner());
+    REQUIRE(again.has_value());
+    CHECK(p.head(again->path) == head);
+}
+
+TEST_CASE("app: a merged branch that is checked out elsewhere keeps its name", "[app][worktree]") {
+    Pruning p;
+    // The user works on it, in the main checkout or in a worktree of their own.
+    auto at = p.root;
+    SECTION("in the main checkout") {
+        p.git.git(p.root, {"checkout", "-q", "-b", "lol/tags"});
+    }
+    SECTION("in another worktree") {
+        at = p.root / ".claude/worktrees/mine";
+        p.git.git(p.root, {"worktree", "add", "-q", "-b", "lol/tags", at.string()});
+    }
+    write_file(at / "tags.txt", "tags\n");
+    p.git.git(at, {"add", "-A"});
+    p.git.git(at, {"commit", "-q", "-m", "tags"});
+    p.git.git(at, {"push", "-q", "origin", "HEAD:main"});
+
+    // Failure first: it was renamed to lol/trash/… under them, and their next commits went there.
+    const auto refused = ensure_worktree(p.root, "tags", p.git.runner(), p.git.runner());
+    REQUIRE_FALSE(refused.has_value());
+    INFO(refused.error().message);
+    CHECK(refused.error().message.contains(at.filename().string())); // git says where it is
+    CHECK(p.git.git(at, {"branch", "--show-current"}) == "lol/tags\n");
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*"}).empty());
+    CHECK_FALSE(std::filesystem::exists(p.root / ".claude/worktrees/tags"));
+}
+
 TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
           "[app][worktree][concurrency]") {
     Pruning p;

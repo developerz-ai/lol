@@ -37,13 +37,17 @@ std::string change_key(const config::Provider& p) {
                : edit(p);
 }
 
+// Empty for a provider of the environment whose url is fixed (OpenRouter, Z.ai).
 std::string change_url(const config::Provider& p) {
     if (!from_env(p)) {
         return edit(p);
     }
-    // The other providers of the environment have a fixed url.
+    const bool anthropic = p.key.starts_with("$ANTHROPIC_");
+    if (!anthropic && p.key != "$OPENAI_API_KEY") {
+        return {};
+    }
     return std::format("export {}=…, or unset it",
-                       p.key == "$OPENAI_API_KEY" ? "OPENAI_BASE_URL" : "ANTHROPIC_BASE_URL");
+                       anthropic ? "ANTHROPIC_BASE_URL" : "OPENAI_BASE_URL");
 }
 
 // A local server may have no key and plain http; anything else must be https.
@@ -105,8 +109,12 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
         out.change = change_key(provider);
     } else {
-        out.look = "its url must be that of an API, such as https://openrouter.ai/api/v1";
         out.change = change_url(provider);
+        out.look = out.change.empty()
+                       ? std::format("something else answers in its place, such as a network's "
+                                     "login page: curl -I {}",
+                                     provider.url)
+                       : "its url must be that of an API, such as https://openrouter.ai/api/v1";
     }
     return out;
 }

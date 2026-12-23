@@ -225,11 +225,14 @@ TEST_CASE("edit paths: a file that changed since it was read is edited as it is 
                             {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}});
     REQUIRE_FALSE(r.is_error);
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
-    const auto blind =
-        h.call(lol::tools::write_tool(), json::object{{"path", p.string()}, {"content", "baz\n"}});
+    const json::object whole{{"path", p.string()}, {"content", "baz\n"}};
+    const auto blind = h.call(lol::tools::write_tool(), whole);
     CHECK(blind.is_error);
-    CHECK(has(blind.content, "read it first"));
+    CHECK(has(blind.content, "never read all of it as it is now. Nothing was written"));
+    CHECK(has(blind.content, "\n1: baz bar")); // the read it needs comes with the refusal
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
+    CHECK_FALSE(h.call(lol::tools::write_tool(), whole).is_error);
+    CHECK(slurp(h.dir, "b.txt") == "baz\n");
 }
 
 TEST_CASE("edit paths: a lockfile among the files is left out and named", "[tools][edit]") {

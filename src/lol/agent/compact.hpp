@@ -52,7 +52,8 @@ inline constexpr std::int64_t kSummaryFloor = 1'000;
 // The shares below are of the compaction threshold, not of the window, so on a big window they
 // still come before the compaction they lead up to.
 // After a compaction the history should sit below this share of the threshold (in %): above it,
-// the next turns would compact again at once, so tool output is elided harder instead.
+// the next turns would compact again at once. So elision alone is enough only below it (each one
+// writes the cache anew), and past it after a summary, tool output is elided harder.
 inline constexpr std::int64_t kAfterCompactPercent = 60;
 // From this share of the threshold (in %), superseded and stale reads are elided early.
 inline constexpr std::int64_t kEarlyElidePercent = 50;
@@ -211,9 +212,9 @@ public:
     // model the summary sends the same system, tools and thinking, so the history before it is a
     // cache read; on another model nothing of it is cached, so no cache mark is sent.
     // `on_switch`: told when another model of the list stands in (failover_notice).
-    // `as_sent`: the history as the last request sent it, where `history` had results elided since.
-    // Still cached by the vendor, it is what the same model reads for the summary, ten times
-    // cheaper than the rewritten one, when it fits; empty: `history` itself.
+    // `as_sent`: the history before results were elided for this compaction, while the vendor has
+    // it cached: the same model reads it for the summary, ten times cheaper than the rewritten one,
+    // less the last exchange (no request has sent that) when `keep` holds it; empty: `history`.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(provider::Messages& history,
               const provider::Request& like,

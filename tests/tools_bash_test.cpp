@@ -188,6 +188,12 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
           "exit=0\ntwo\n[exit codes of the pipe: 3 0 0]");
     CHECK(output_of("./check.sh | tail -1; exit 4") ==
           "exit=4\ntwo\n[exit codes of the pipe: 3 0]");
+    // Written by a here-document and run on one line, the usual way to try a new test.
+    CHECK(output_of("cat > in.txt <<'EOF'\nx\nEOF\n./check.sh < in.txt | tail -1") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
+    CHECK(output_of("cat <<<$((1<<3)) > in.txt; ./check.sh | tail -1") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
+    CHECK(output_of("./check.sh | tail -1; cat <<EOF\nno end").ends_with("two\nno end"));
     CHECK(output_of("./check.sh | tail -1 # seen \\") == "exit=0\ntwo"); // never a broken line
     CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
     CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
@@ -275,6 +281,16 @@ TEST_CASE("a command printing the same line forever counts as silent", "[tools][
     auto r = h.call(bash_tool(), args);
     INFO(r.content);
     CHECK(r.content.find("silence") != std::string::npos);
+}
+
+TEST_CASE("the kill of a silent watch mode says how to run it once", "[tools][bash]") {
+    // The job sees the line lol builds around the command; the hint reads the command itself.
+    lol::test::ToolHarness h;
+    h.services.bash.default_silence = milliseconds(300);
+    const auto r = h.call(bash_tool(), cmd("sleep 600; : jest --watch"));
+    INFO(r.content);
+    CHECK(r.content.contains("[killed by lol: silence"));
+    CHECK(r.content.contains("without its --watch flag"));
 }
 
 TEST_CASE("only new output ends a silence: progress does, a spinner or a repeated line does not",
@@ -1062,6 +1078,9 @@ TEST_CASE("no commit with a key is made, and nothing behind it runs", "[tools][b
              keyed + "(git commit -qam x); echo still",
              keyed + "{ git commit -qam x; } || echo still; echo still",
              keyed + "y=$(git commit -qam x); echo still",
+             keyed + "y=\"$(git commit -qam x 2>&1)\"; echo still",
+             keyed + "if y=\"$(git commit -qam x 2>&1)\"; then echo still; fi; echo still",
+             keyed + "bash -euo pipefail -c 'git commit -qam x | cat; echo still'; echo still",
              keyed + "if ! git commit -qam x; then echo still; fi; echo still",
              keyed + "git commit -qam x & wait; echo still",
              keyed + "bash -c 'git commit -qam x; echo still'; echo still",
@@ -1142,6 +1161,28 @@ TEST_CASE("a stopped line's own shell behaves as if nobody watched it", "[tools]
     CHECK(c.run("cd / && git commit -m x").content.contains("not a git repository"));
 }
 
+TEST_CASE("what stops a line before git hides none of the user's variables", "[tools][bash]") {
+    // `export p=8080; timeout 60 ./serve.sh; timeout 60 git push`: serve.sh got p=/usr/bin/timeout.
+    Clone c;
+    const auto r =
+        c.run("export a=1 d=out p=8080; timeout 60 sh -c 'echo \"got $a $d $p\"'; readonly "
+              "a d p; echo c >> a.txt; timeout 60 git commit -qam c && echo \"$a $d $p\"");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content.contains("got 1 out 8080\n1 out 8080"));
+    CHECK(c.out("git log -1 --format=%s") == "c");
+}
+
+TEST_CASE("a key is found whatever git's configuration shows of a diff", "[tools][bash]") {
+    // With diff.relative git leaves out what lies outside the directory the line stands in.
+    Clone c;
+    const auto r = c.run("git config diff.relative true; mkdir sub; echo 'K=" + kKey +
+                         "' >> a.txt; git add a.txt; cd sub; git commit -qm x; echo still");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK_FALSE(r.content.contains("still"));
+}
+
 TEST_CASE("a push takes no key along, however its commit was made", "[tools][bash]") {
     Clone c;
     const auto by_script = [&c](const std::string& lines) {
@@ -1170,6 +1211,8 @@ TEST_CASE("a push takes no key along, however its commit was made", "[tools][bas
     CHECK(refused("git push -q origin keep"));
     CHECK(refused("git push -q origin +keep:other"));
     CHECK(refused("git push -q --all"));
+    CHECK(refused("echo keep | xargs git push -q origin"));
+    CHECK(refused("echo keep | xargs -I{} git push -q origin {}"));
     CHECK_FALSE(c.run("echo c >> a.txt && git commit -qam c && git push -q origin main").is_error);
     // What the refusal names takes it back, and the push goes.
     REQUIRE_FALSE(c.run("git switch -q keep").is_error);

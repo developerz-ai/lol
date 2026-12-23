@@ -35,8 +35,13 @@ struct Parsed {
         expands; // per word: the shell expands something in (or after) it
     std::vector<std::vector<Redir>> redirects; // per command
     std::vector<Link> links;                   // per command: what joins it to the next one
-    std::string heredocs;                      // every here-document body, one after the other
-    bool nested = false; // a subshell or a substitution: a `cd` in it ends with it
+    // Per command: the lines of every `"$(…)"` in its words, and of those in a here-document of its
+    // own that the shell expands. They run before it, in a subshell. An unquoted `$(…)` stands
+    // among the commands.
+    std::vector<std::string> inside;
+    std::string heredocs; // every here-document body, one after the other
+    bool open = false;    // the last here-document has no end: whatever follows would be its text
+    bool nested = false;  // a subshell or a substitution: a `cd` in it ends with it
 
     [[nodiscard]] bool pipes(std::size_t k) const { return links[k] == Link::pipe; }
 };

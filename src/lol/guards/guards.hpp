@@ -69,6 +69,10 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
+// Does `command` end inside a here-document without its last line? What is put behind it would be
+// text of that one, and no command.
+[[nodiscard]] bool ends_in_heredoc(std::string_view command);
+
 // Where a bash call runs `git commit` or `git push`. No key gets into git unseen, whatever stands
 // before them on the line (an edit, a build, a `git add` that may not run): the shell itself stops
 // there and asks lol, which reads what is staged, or what a push would send, and says go or not

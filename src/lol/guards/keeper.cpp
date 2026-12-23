@@ -14,6 +14,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -54,6 +55,33 @@ private:
     // What a variable may hold; nullopt: something only the shell knows.
     using Variables = std::map<std::string, std::optional<Words>, std::less<>>;
 
+    // A `"$(…)"` of the line that is being read: a subshell, which knows the line's variables.
+    Found check_inside(std::string_view command,
+                       const Parsed& parsed,
+                       const std::filesystem::path& cwd,
+                       int depth) {
+        const auto outer = variables_;
+        for (const auto& [name, values] : variables_of(parsed)) {
+            add(variables_, name, values);
+        }
+        auto refused = check_all(command, parsed, cwd, depth);
+        variables_ = outer;
+        return refused;
+    }
+
+    // One more value `name` may hold.
+    static void add(Variables& known, const std::string& name, const std::optional<Words>& values) {
+        const auto [at, fresh] = known.try_emplace(name, values);
+        if (fresh) {
+            return;
+        }
+        if (!at->second || !values) {
+            at->second.reset();
+        } else {
+            at->second->insert(at->second->end(), values->begin(), values->end());
+        }
+    }
+
     Found check_all(std::string_view command,
                     const Parsed& parsed,
                     const std::filesystem::path& cwd,
@@ -65,8 +93,15 @@ private:
                 dirs.insert(dirs.end(), stayed.begin(), stayed.end());
                 stayed.clear();
             }
+            const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
             for (const auto& dir : dirs) {
                 dir_ = std::filesystem::weakly_canonical(dir, ignored_);
+                if (const auto here = dir_; !inside.commands.empty()) {
+                    if (auto refused = check_inside(parsed.inside[at], inside, here, depth + 1)) {
+                        return refused;
+                    }
+                    dir_ = here;
+                }
                 if (auto refused = env_written_over(parsed.redirects[at])) {
                     return refused;
                 }
@@ -126,16 +161,8 @@ private:
     // The variables the line sets itself: `f=out.txt`, `for f in a b`. Set twice: any of them.
     static Variables variables_of(const Parsed& parsed) {
         Variables out;
-        const auto set = [&out](std::string name, std::optional<Words> values) {
-            const auto [at, fresh] = out.try_emplace(std::move(name), values);
-            if (fresh) {
-                return;
-            }
-            if (!at->second || !values) {
-                at->second.reset();
-            } else {
-                at->second->insert(at->second->end(), values->begin(), values->end());
-            }
+        const auto set = [&out](const std::string& name, const std::optional<Words>& values) {
+            add(out, name, values);
         };
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
             const auto& w = parsed.commands[at];
@@ -1163,9 +1190,20 @@ std::expected<std::string, std::string> keep_copies(const Allow& allow, const Wh
         std::string copied;
         for (const auto& file : *files) {
             const auto path = std::filesystem::path(file).relative_path();
+            // Under its own name git would take kept/ for a repository in this one. And the line
+            // that hides the scratch dir from git goes with a `.git`: say it there.
+            const bool repository = path == ".git";
+            const auto as = repository ? std::filesystem::path("repository.git") : path;
             std::error_code ec;
-            if (copy_aside(where.user_work->root / path, (kept / path).lexically_normal(), ec)) {
+            if (copy_aside(where.user_work->root / path, (kept / as).lexically_normal(), ec)) {
+                if (repository && !(std::ofstream(where.scratch / ".gitignore") << "*\n")) {
+                    return std::unexpected(std::format("not run: {} could not be written, and "
+                                                       "without it a new repository takes in the "
+                                                       "scratch dir.",
+                                                       (where.scratch / ".gitignore").string()));
+                }
                 copied += (copied.empty() ? "" : ", ") + file;
+                copied += repository ? " (as repository.git)" : "";
             } else if (ec) {
                 return std::unexpected(std::format(
                     "not run: the user's {} could not be copied to {} first ({}). Move it out of "

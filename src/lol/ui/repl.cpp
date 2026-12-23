@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -322,8 +323,7 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
 }
 
 std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
-    TerminalGuard::keep_mode(); // the editor's own, on for as long as it reads a line
-    if (input != typed_) {      // it is called for every redraw
+    if (input != typed_) { // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
     }
@@ -435,13 +435,17 @@ std::expected<void, Error> Repl::run() {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
+        std::optional<EditorMode> mode;
+        if (editing) {
+            mode.emplace();
+        }
         char* raw = ic_readline("");
+        mode.reset();
         // Without its editor isocline has no text for an empty line either.
         const bool closed =
             raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
         const std::string line = raw == nullptr ? "" : raw;
         ic_free(raw);
-        TerminalGuard::keep_mode();
         if (auto r = screen_.end_input(); !r) {
             return r;
         }

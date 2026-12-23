@@ -5,13 +5,16 @@
 
 #include "support/ui_fakes.hpp"
 #include "ui_pty.hpp"
+#include <poll.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -62,6 +65,7 @@ public:
     void key(ReplKey key) override {
         if (key != ReplKey::expand_tool) {
             ::kill(::getpid(), key == ReplKey::pulse ? SIGSTOP : SIGTSTP);
+            woken_ = true;
             return;
         }
         screen_.set_frame({"status", "agent"});
@@ -71,6 +75,8 @@ public:
 
     [[nodiscard]] bool busy() const override { return true; }
 
+    [[nodiscard]] bool woken() const { return woken_; }
+
     void say(const V& lines) {
         if (!screen_.print(lines)) {
             std::_Exit(6);
@@ -79,10 +85,22 @@ public:
 
 private:
     Screen& screen_;
+    std::atomic<bool> woken_{false};
+};
+
+struct Stop {
+    bool late = false; // its SIGCONT is only handled once the editor went on: another thread has it
+    int when = -1;     // stops when this can be read, whatever stands on the prompt
 };
 
 // lol's own loop around the prompt, without a session.
-int repl_child(const V& commands, bool asks_first) {
+int repl_child(const V& commands, bool asks_first, Stop how = {}) {
+    sigset_t wakes{};
+    ::sigemptyset(&wakes);
+    ::sigaddset(&wakes, SIGCONT);
+    if (how.late) {
+        ::pthread_sigmask(SIG_BLOCK, &wakes, nullptr); // for the threads to come, too
+    }
     auto guard = TerminalGuard::install(STDIN_FILENO);
     const auto quiet = RawMode::quiet(STDIN_FILENO);
     FdSink out{STDOUT_FILENO};
@@ -103,6 +121,15 @@ int repl_child(const V& commands, bool asks_first) {
     (*repl)->set_completions({.commands = commands});
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
+            if (how.late && handler.woken()) {
+                std::this_thread::sleep_for(100ms);
+                ::pthread_sigmask(SIG_UNBLOCK, &wakes, nullptr);
+                how.late = false;
+            }
+            if (pollfd p{.fd = how.when, .events = POLLIN, .revents = 0}; ::poll(&p, 1, 0) > 0) {
+                how.when = -1; // poll() skips it
+                ::kill(::getpid(), SIGSTOP);
+            }
             if (!screen.tick(std::chrono::steady_clock::now())) {
                 std::_Exit(8);
             }
@@ -114,7 +141,7 @@ int repl_child(const V& commands, bool asks_first) {
 
 // A shell with job control and lol as its one job. When that stops it takes the terminal, as a
 // shell does: its own group, its own mode, its own lines. Then it knows `fg`, `bg` and `clear`.
-int shell_child() {
+int shell_child(Stop how = {}) {
     termios mode{};
     if (::tcgetattr(STDIN_FILENO, &mode) != 0) {
         return 20;
@@ -125,7 +152,7 @@ int shell_child() {
         while (::tcgetpgrp(STDIN_FILENO) != ::getpgrp()) {
             std::this_thread::sleep_for(1ms);
         }
-        ::_exit(repl_child({}, false));
+        ::_exit(repl_child({}, false, how));
     }
     ::signal(SIGTTOU, SIG_IGN); // a shell may set the terminal from the background
     ::setpgid(job, job);
@@ -376,7 +403,9 @@ TEST_CASE("ui repl: a terminal that is gone ends the input, also with SIGHUP ign
 }
 
 TEST_CASE("ui repl: after a stop and `fg` it draws under the shell's lines", "[ui][pty]") {
-    Window window{20, 40, shell_child};
+    const bool late = GENERATE(false, true);
+    CAPTURE(late);
+    Window window{20, 40, [late] { return shell_child({.late = late}); }};
     REQUIRE(window.child().ok());
     REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
     window.type("print 1\r");
@@ -401,8 +430,28 @@ TEST_CASE("ui repl: after a stop and `fg` it draws under the shell's lines", "[u
     CHECK(window.child().wait_exit() == 0);
 }
 
+TEST_CASE("ui repl: a prompt nobody touched has its keys back after a stop", "[ui][pty]") {
+    std::array<int, 2> stop{-1, -1};
+    REQUIRE(::pipe(stop.data()) == 0);
+    {
+        Window window{20, 40, [&stop] { return shell_child({.when = stop[0]}); }};
+        REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+        REQUIRE(::write(stop[1], "x", 1) == 1);
+        const V stopped{rule(40), "❯", "[1]+  Stopped   lol" + rule(21)};
+        REQUIRE(window.shows(stopped + V{"$ atus"}));
+        window.type("fg\r");
+        const V shell = stopped + V{"$ fgus", "lol"};
+        REQUIRE(window.shows(shell + V{rule(40), "❯", rule(40), "status"}));
+        window.type("\x03"); // a key, no signal that ends it
+        CHECK(window.shows(
+            shell + V{"[interrupt]", "  Ctrl-C again to quit", rule(40), "❯", rule(40), "status"}));
+    }
+    ::close(stop[0]);
+    ::close(stop[1]);
+}
+
 TEST_CASE("ui repl: `bg` leaves the terminal to the shell until `fg`", "[ui][pty]") {
-    Window window{20, 40, shell_child};
+    Window window{20, 40, [] { return shell_child(); }};
     REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
     window.type("\x14"); // `kill -TSTP`, which the line editor catches first
     const V stopped{rule(40), "❯", "[1]+  Stopped   lol" + rule(21)};

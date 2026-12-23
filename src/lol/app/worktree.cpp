@@ -577,6 +577,7 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         }
         std::error_code real_ec;
         const auto real = fs::weakly_canonical(wt.path, real_ec);
+        bool in_use = false; // the branch, somewhere else
         for (const auto& other : *listed) {
             // Gone, yet git still has it (a drive not mounted, a checkout removed by hand): its
             // record holds what only git knows (the index, staged edits). lol never drops it; the
@@ -592,10 +593,14 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                                        shell_word(repo_root.string()),
                                        shell_word(wt.path.string()))});
             }
-            // In the trash, and lol was killed before it renamed the branch.
-            if (other.branch == wt.branch &&
-                other.path.parent_path() == real.parent_path() / worktrees::kTrash) {
+            if (other.branch != wt.branch) {
+                continue;
+            }
+            if (other.path.parent_path() == real.parent_path() / worktrees::kTrash) {
+                // lol was killed before it renamed the branch.
                 worktrees::free_name(repo_root, other.path, other.branch, run);
+            } else {
+                in_use = true;
             }
         }
         auto branch =
@@ -603,7 +608,8 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         if (!branch) {
             return std::unexpected(branch.error());
         }
-        if (branch->exit == 0 && merged_branch(repo_root, wt.branch, run)) {
+        // One that is checked out elsewhere is not lol's to rename: git refuses it below.
+        if (branch->exit == 0 && !in_use && merged_branch(repo_root, wt.branch, run)) {
             // As a pruned one's: lol deletes no branch, and a squash merge left its commits there.
             const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::system_clock::now().time_since_epoch())

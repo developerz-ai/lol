@@ -91,14 +91,26 @@ public:
     // fatal signal pops it, or the tab keeps lol's last title.
     static void title_pushed(bool pushed) noexcept;
 
-    // The mode the terminal is in now is lol's: the one to go back to after a stop. A RawMode says
-    // so itself; this is for what else changes it, the line editor.
-    static void keep_mode() noexcept;
-
 private:
     TerminalGuard() noexcept = default;
 
     bool owner_ = true;
+};
+
+// While alive the line editor has the terminal in a raw mode that it sets itself: the one to go
+// back to after a stop then, as a RawMode's is while that lives. It is worked out, never read from
+// the terminal, which can be in the shell's mode by the time lol looks.
+class EditorMode {
+public:
+    EditorMode() noexcept;
+    EditorMode(const EditorMode&) = delete;
+    EditorMode& operator=(const EditorMode&) = delete;
+    EditorMode(EditorMode&&) = delete;
+    EditorMode& operator=(EditorMode&&) = delete;
+    ~EditorMode();
+
+private:
+    termios before_{};
 };
 
 // While alive, each of `fds` that was O_NONBLOCK is blocking (an editor would spin on EAGAIN);

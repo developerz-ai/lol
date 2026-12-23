@@ -18,6 +18,7 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
@@ -239,6 +240,29 @@ TEST_CASE("wire: an error reply whose body never comes is not waited for", "[net
     CHECK(std::chrono::steady_clock::now() - start < 30s);
 }
 
+TEST_CASE("wire: an error reply whose body drips is not waited for to its end", "[net][client]") {
+    // Each byte comes well within any wait for the next one: only a limit on the whole ends it.
+    std::atomic<bool> left = false;
+    const RawServer server([&](tcp::socket& socket) {
+        read_head(socket);
+        write_text(socket, "HTTP/1.1 503 X\r\nContent-Length: 1000000\r\n\r\n");
+        for (int i = 0; i < 1'000 && !left; ++i) {
+            write_text(socket, "x");
+            std::this_thread::sleep_for(10ms);
+        }
+    });
+    HttpsClient client({.error_body_wait = 200ms});
+    std::string body;
+    const auto start = std::chrono::steady_clock::now();
+    const auto res = streamed(client, {.url = server.url(), .idle_timeout = 60s}, body);
+    const auto took = std::chrono::steady_clock::now() - start;
+    left = true;
+    REQUIRE(res.has_value());
+    CHECK(res->status == 503);
+    CHECK(res->body.starts_with("x")); // what came of the reason
+    CHECK(took < 5s);                  // the server drips for 10 s
+}
+
 TEST_CASE("wire: a stream packed without being asked is unpacked", "[net][client][sse]") {
     // A gateway that passes its upstream's `Content-Encoding: gzip` on to a client that never
     // asked for one.
@@ -288,9 +312,15 @@ TEST_CASE("wire: a stream packed without being asked is unpacked", "[net][client
 
 // ---- a network that goes away -----------------------------------------------------------
 
-TEST_CASE("wire: a connection the kernel gives up on is lost, not malformed HTTP",
+TEST_CASE("wire: a connection the kernel gives up on is a timeout, not malformed HTTP",
           "[net][client]") {
-    // ETIMEDOUT, as when a Wi-Fi goes: `protocol` would end a run that only has to ask again.
+    // ETIMEDOUT, as when a Wi-Fi goes: `protocol` would end a run that only has to ask again, and
+    // `closed` says that the server took nothing, which leaves the reply it may be billing for out
+    // of --max-cost. Whether it had the whole request, `sent` says: more than a connection's
+    // buffers hold (280 KiB) never left, 200 KiB did, and the peer takes 121 of them.
+    const auto [bytes, sent] = GENERATE(std::pair{std::size_t{32} << 20U, false},
+                                        std::pair{std::size_t{200} << 10U, true});
+    CAPTURE(bytes);
     std::promise<void> over;
     const RawServer server([&](tcp::socket& socket) {
         read_head(socket);
@@ -305,13 +335,14 @@ TEST_CASE("wire: a connection the kernel gives up on is lost, not malformed HTTP
     const auto res = streamed(client,
                               {.method = Method::post,
                                .url = server.url(),
-                               .body = std::string(std::size_t{32} << 20U, 'x'),
+                               .body = std::string(bytes, 'x'),
                                .idle_timeout = 30s},
                               body);
     over.set_value();
     REQUIRE_FALSE(res.has_value());
     INFO(res.error().message);
-    CHECK(res.error().code == Code::closed);
+    CHECK(res.error().code == Code::timeout);
+    CHECK(res.error().sent == sent);
 }
 
 TEST_CASE("wire: TLS broken in the middle of a reply is a TLS error, not malformed HTTP",

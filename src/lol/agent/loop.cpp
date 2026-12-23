@@ -561,8 +561,12 @@ std::optional<std::int64_t> Agent::threshold() const {
         spec_.compact, window(), reply_room(limits_, spec_.max_tokens), limits_.dear_from);
 }
 
+std::int64_t Agent::room() const {
+    return limits_.dear_from > 0 ? std::min(window(), limits_.dear_from) : window();
+}
+
 std::size_t Agent::step_budget() const {
-    return tools::step_cap_bytes(static_cast<std::size_t>(std::max<std::int64_t>(window(), 0)));
+    return tools::step_cap_bytes(static_cast<std::size_t>(std::max<std::int64_t>(room(), 0)));
 }
 
 asio::awaitable<Pins> Agent::gather_pins() {
@@ -624,7 +628,8 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
     auto after = context_tokens();
     bool summarised = false;
-    if (why != Why::due || (threshold && after >= *threshold)) {
+    // Elision that makes room for a few steps only would write the cache anew at each of them.
+    if (why != Why::due || (threshold && after * 100 >= *threshold * kAfterCompactPercent)) {
         if (services_.compactor != nullptr) {
             const auto pins = co_await gather_pins();
             auto shape = request_shape();
@@ -815,11 +820,23 @@ std::optional<std::string> Agent::cap_note() {
 asio::awaitable<std::optional<std::string>> Agent::proven_note() {
     // One open item may be the commit itself; more of them, or an agent at work: not finished.
     if (!services_.proven || proven_told_ || quiet_ < kQuietSteps || open_items_ > 1 ||
-        (services_.inbox && services_.inbox->expected() > 0)) {
+        cancelled_ || (services_.inbox && services_.inbox->expected() > 0)) {
         co_return std::nullopt;
     }
-    const bool proven = co_await services_.proven();
-    if (!proven) {
+    bool proven = false;
+    const auto sig = signal();
+    try { // bound to Esc like the stream: it asks git, which may hang
+        proven =
+            co_await asio::co_spawn(strand_,
+                                    services_.proven(),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+    } catch (const std::exception& e) {
+        if (!cancelled_) {
+            services_.observer.on_notice(
+                std::format("lol: not known whether the work is proven: {}", e.what()));
+        }
+    }
+    if (!proven || cancelled_) {
         co_return std::nullopt;
     }
     proven_told_ = true;
@@ -947,13 +964,15 @@ void Agent::record_call(const provider::ToolCall& call,
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {
     services_.observer.on_tool(spec_.name, call);
     CallOutcome outcome;
-    // Not the model's mistake: the output limit ended its arguments. No repair, no count.
+    // Not the model's mistake: the output limit ended its arguments, or lol did where they ran on
+    // in blanks (both come as max_tokens). No repair, no count.
     const auto cut = [&] {
         return error_result(
             call.id,
-            std::format("your reply was cut at the output limit ({} tokens) inside this call: "
-                        "nothing ran. Send it again in smaller pieces (write part of the file, "
-                        "then add the rest with edits).",
+            std::format("your reply was cut inside this call, at the output limit ({} tokens) or "
+                        "because it ran on in blanks: nothing ran. Send the call again; if it was "
+                        "long, in smaller pieces (write part of the file, then add the rest with "
+                        "edits).",
                         cut_at_));
     };
     if (cut_at_ > 0 && !call.raw_args.empty()) {
@@ -974,7 +993,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
         outcome = co_await services_.tools.call(call,
                                                 CallContext{.agent = spec_.name,
                                                             .cwd = services_.cwd,
-                                                            .window = window(),
+                                                            .window = room(),
                                                             .same_tool = same_tool});
         outcome.result.call_id = call.id;
         if (outcome.malformed && cut_at_ > 0 && call.args.empty()) { // cut before they began
@@ -1596,7 +1615,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     if (report.kept()) { // written, and then the turn did not come to its end: still delivered
         if (end.status == TurnEnd::Status::cancelled) {
             end.text = report.text();
-        } else if (end.status == TurnEnd::Status::failed) {
+        } else if (end.status == TurnEnd::Status::failed || end.stopped) {
             end.reported = report.text();
         }
     }

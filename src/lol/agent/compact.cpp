@@ -434,6 +434,17 @@ bool same_word(std::string_view a, std::string_view b) {
         a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
 }
 
+// Without the last reply and what came after it, where a tail from `tail` on keeps them.
+void leave_out_last_exchange(provider::Messages& history, std::size_t tail) {
+    auto at = history.size();
+    while (at > 0 && history[at - 1].role != provider::Role::assistant) {
+        --at;
+    }
+    if (at > 1 && tail < at) {
+        history.erase(history.begin() + static_cast<std::ptrdiff_t>(at - 1), history.end());
+    }
+}
+
 // A summary request that carries the agent's tools (for the cached prefix) still wants text.
 constexpr std::string_view kNoTools = "\n\nAnswer with the summary as text; do not call a tool.";
 constexpr std::string_view kSupersededHead = "[superseded: a later read of ";
@@ -621,8 +632,10 @@ std::string lasting_in(std::string_view text) {
         if (said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
             out += (out.empty() ? "" : "\n");
             out += block;
+            at = stop;
+        } else {
+            at += kOpen.size(); // it may be a file's own text that nothing closes
         }
-        at = stop;
     }
     return out;
 }
@@ -791,7 +804,14 @@ Compactor::summarise(provider::Messages& history,
             budget = std::max<std::int64_t>(limits.window * 9 / 10 - req.max_tokens, reserved + 1);
         }
     }
-    const auto room = budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
+    // As the last request sent it, which fit: neither cut nor split, or none of it is read from the
+    // cache. What came since is not in there yet, and it stays word for word: without it the
+    // summary is as cheap as can be, and below a price step like that request.
+    const bool cached = !as_sent.empty() && req.model == like.model;
+    if (cached) {
+        leave_out_last_exchange(as_sent, tail);
+    }
+    const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
         msgs = fit_input(std::move(msgs), room);
         if (!sees) {
@@ -827,9 +847,7 @@ Compactor::summarise(provider::Messages& history,
         bytes_to_tokens(part_header(kMost, kMost).size() + 2 +
                         (part_prompt(kMost, kMost).size() - prompt_.size()) + 2) +
         8; // the joins, and the per-message rounding of the header
-    const bool cached =
-        !as_sent.empty() && req.model == like.model && (room == 0 || bytes_tokens(as_sent) <= room);
-    auto parts = !cached && room > 0 && bytes_tokens(history) > room
+    auto parts = room > 0 && bytes_tokens(history) > room
                      ? split_parts(history, std::max<std::int64_t>(room - part_extra, 1))
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;

@@ -13,7 +13,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -65,6 +67,16 @@ struct Rig {
     fs::path file = root / "instance/app.sqlite";
 
     Rig() { make(file); }
+
+    // A copy of `file` from `days` ago, by a lol that is gone.
+    [[nodiscard]] std::vector<DataCopy> old_copy(int days) const {
+        auto copies = copy_data(kept, root, {"instance/app.sqlite"});
+        const auto dead = kept / std::format("20261223-100000-999999999-{}", days);
+        fs::rename(copies.at(0).copy.parent_path().parent_path(), dead);
+        copies[0].copy = dead / copies[0].path;
+        fs::last_write_time(dead, fs::file_time_type::clock::now() - days * 24h);
+        return copies;
+    }
 };
 
 } // namespace
@@ -141,6 +153,14 @@ TEST_CASE("data copies: one that nobody could copy is told with the reason", "[a
         CHECK(told[0].why_not.empty());
         CHECK(told[1].why_not.contains("in all"));
     }
+    SECTION("the run would be left without room on the disk") {
+        fs::create_directories(r.kept.parent_path());
+        const auto copies =
+            copy_data(r.kept, r.root, {"instance/app.sqlite"}, {.free = std::uintmax_t{1} << 60U});
+        const auto told = settle(r.kept, copies, {"instance/app.sqlite"}, true);
+        REQUIRE(told.size() == 1);
+        CHECK(told[0].why_not == "the disk is nearly full");
+    }
     SECTION("locked by a writer for longer than lol waits") {
         auto app = open(r.file);
         app.exec("BEGIN EXCLUSIVE");
@@ -188,7 +208,53 @@ TEST_CASE("data copies: a copy that is gone when its run ends is not told as one
     const auto told = settle(r.kept, copies, {"instance/app.sqlite"}, true);
     REQUIRE(told.size() == 1);
     CHECK(told[0].copy.empty());
-    CHECK(told[0].why_not == "deleted after 7 days");
+    CHECK(told[0].why_not == "deleted, as lol keeps them for 7 days, 2 GB at most");
+}
+
+TEST_CASE("data copies: its days count from when its run was last at it", "[app]") {
+    const Rig r;
+    const auto copies = r.old_copy(8);
+    const auto now = fs::file_time_type::clock::now();
+    SECTION("the run ended, and its report names the copy") {
+        CHECK(settle(r.kept, copies, {"instance/app.sqlite"}, true).size() == 1);
+    }
+    SECTION("the run goes on in another lol") {
+        keep_copies(r.kept, copies);
+    }
+    prune_data_copies(r.kept, now);
+    CHECK(fs::exists(copies[0].copy));
+    prune_data_copies(r.kept, now + 8 * 24h);
+    CHECK(below(r.kept).empty());
+}
+
+TEST_CASE("data copies: all of them together have a cap, and the oldest go first", "[app]") {
+    const Rig r;
+    const auto size = fs::file_size(r.file);
+    const auto now = fs::file_time_type::clock::now();
+    const auto oldest = r.old_copy(3);
+    const auto older = r.old_copy(2);
+    const auto under_way = copy_data(r.kept, r.root, {"instance/app.sqlite"});
+    prune_data_copies(r.kept, now, 3 * size);
+    CHECK(fs::exists(oldest[0].copy));
+    prune_data_copies(r.kept, now, 2 * size);
+    CHECK_FALSE(fs::exists(oldest[0].copy));
+    CHECK(fs::exists(older[0].copy));
+    prune_data_copies(r.kept, now, 0);
+    CHECK_FALSE(fs::exists(older[0].copy));
+    CHECK(fs::exists(under_way[0].copy)); // its run may need it yet
+    (void)settle(r.kept, under_way, {"instance/app.sqlite"}, true);
+    prune_data_copies(r.kept, now, 0);
+    CHECK(below(r.kept).empty()); // over, though this lol still runs
+}
+
+TEST_CASE("data copies: a new one makes room for itself first", "[app]") {
+    const Rig r;
+    const auto old = r.old_copy(1);
+    const auto size = fs::file_size(r.file);
+    const auto copies = copy_data(
+        r.kept, r.root, {"instance/app.sqlite"}, {.all = size, .kept = size, .wait = 50ms});
+    CHECK_FALSE(fs::exists(old[0].copy));
+    CHECK(posts(copies.at(0).copy) == 3);
 }
 
 TEST_CASE("data copies: a run that may go on keeps every copy", "[app]") {
@@ -221,10 +287,9 @@ TEST_CASE("data copies: an Esc while lol copies stops the run, and leaves no cop
     asio::io_context io;
     asio::thread_pool pool{1};
     asio::cancellation_signal esc;
-    auto copies = asio::co_spawn(
-        io,
-        copy_data_on(pool.get_executor(), r.kept, r.root, {"instance/app.sqlite", "small.db"}),
-        asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    auto copies = asio::co_spawn(io,
+                                 data_before(pool.get_executor(), r.kept, r.root),
+                                 asio::bind_cancellation_slot(esc.slot(), asio::use_future));
     io.run_for(50ms);
     esc.emit(asio::cancellation_type::terminal);
     io.run();

@@ -15,6 +15,7 @@
 #include <charconv>
 #include <csignal>
 #include <format>
+#include <fstream>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -32,7 +33,15 @@ std::string new_name() {
     return std::format("{:%Y%m%d-%H%M%S}-{}-{}", now, ::getpid(), ++made);
 }
 
-bool still_runs(std::string_view name) {
+constexpr std::string_view kOver = ".over"; // in the directory of a run that has ended
+
+bool still_runs(const fs::path& run) {
+    std::error_code none;
+    if (fs::exists(run / kOver, none)) {
+        return false;
+    }
+    const auto file = run.filename().string();
+    const std::string_view name{file};
     const auto stamp = name.find('-', name.find('-') + 1);
     if (stamp == std::string_view::npos) {
         return false;
@@ -41,6 +50,11 @@ bool still_runs(std::string_view name) {
     pid_t pid = 0;
     const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), pid);
     return error == std::errc{} && pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+}
+
+// The directory that a run has under `under`, by one of its copies.
+fs::path run_of(const fs::path& copy, const fs::path& under) {
+    return under / *copy.lexically_relative(under).begin();
 }
 
 // Deletes `file` and the directories above it that it leaves empty, up to `top`, which stays.
@@ -62,6 +76,18 @@ std::uintmax_t size_of(const fs::path& file) {
     return all;
 }
 
+std::uintmax_t size_below(const fs::path& dir) {
+    std::uintmax_t all = 0;
+    std::error_code error;
+    fs::recursive_directory_iterator it(dir, error);
+    for (const fs::recursive_directory_iterator end; !error && it != end; it.increment(error)) {
+        std::error_code of_entry;
+        const auto size = it->is_regular_file(of_entry) ? it->file_size(of_entry) : 0;
+        all += of_entry ? 0 : size;
+    }
+    return all;
+}
+
 } // namespace
 
 std::vector<DataCopy> copy_data(const fs::path& under,
@@ -69,8 +95,18 @@ std::vector<DataCopy> copy_data(const fs::path& under,
                                 const std::vector<std::string>& paths,
                                 const DataCaps& caps,
                                 const std::stop_token& stop) {
-    const auto dir = under / new_name();
     std::vector<DataCopy> out;
+    if (paths.empty()) {
+        return out;
+    }
+    prune_data_copies(
+        under, fs::file_time_type::clock::now(), caps.kept - std::min(caps.kept, caps.all));
+    const auto fits = [&](std::uintmax_t size) {
+        std::error_code error;
+        const auto disk = fs::space(under.parent_path(), error);
+        return error || (disk.available > size && disk.available - size >= caps.free);
+    };
+    const auto dir = under / new_name();
     std::uintmax_t all = 0;
     for (const auto& path : paths) {
         if (stop.stop_requested()) {
@@ -82,6 +118,8 @@ std::vector<DataCopy> copy_data(const fs::path& under,
             one.why_not = std::format("larger than {} MB", caps.file >> 20U);
         } else if (all + size > caps.all) {
             one.why_not = std::format("more than {} MB in all", caps.all >> 20U);
+        } else if (!fits(size)) {
+            one.why_not = "the disk is nearly full";
         } else if (const auto error = config::create_private_dir(one.copy.parent_path())) {
             one.why_not = error.message();
         } else if (const auto made = store::back_up(root / path, one.copy, caps.wait); !made) {
@@ -98,20 +136,33 @@ std::vector<DataCopy> copy_data(const fs::path& under,
     return out;
 }
 
-boost::asio::awaitable<std::vector<DataCopy>> copy_data_on(boost::asio::any_io_executor pool,
-                                                           fs::path under,
-                                                           fs::path root,
-                                                           std::vector<std::string> paths) {
+boost::asio::awaitable<DataBefore>
+data_before(boost::asio::any_io_executor pool, fs::path under, fs::path root) {
     std::stop_token asked;
-    auto copies = co_await tools::offload(pool, [&](const std::stop_token& stop) {
+    auto found = co_await tools::offload(pool, [&](const std::stop_token& stop) {
         asked = stop;
-        return copy_data(under, root, paths, {}, stop);
+        DataBefore before{.files = data_files(root), .copies = {}};
+        std::vector<std::string> paths;
+        for (const auto& file : before.files.files) {
+            paths.push_back(file.path);
+        }
+        before.copies = copy_data(under, root, paths, {}, stop);
+        return before;
     });
     if (asked.stop_requested()) { // offload has used the stop up: whoever asked would go on
-        (void)settle(under, copies, {}, true);
+        (void)settle(under, found.copies, {}, true);
         throw boost::system::system_error(boost::asio::error::operation_aborted);
     }
-    co_return copies;
+    co_return found;
+}
+
+void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            std::error_code gone; // settle() tells it
+            fs::last_write_time(run_of(one.copy, under), fs::file_time_type::clock::now(), gone);
+        }
+    }
 }
 
 std::vector<DataCopy> settle(const fs::path& under,
@@ -130,9 +181,17 @@ std::vector<DataCopy> settle(const fs::path& under,
         std::error_code error;
         if (!one.copy.empty() && !fs::exists(one.copy, error)) { // the run lay stopped for long
             out.back().copy.clear();
-            out.back().why_not = std::format("deleted after {} days", kDataKept.count());
+            out.back().why_not =
+                std::format("deleted, as lol keeps them for {} days, {} GB at most",
+                            kDataKept.count(),
+                            DataCaps{}.kept >> 30U);
         }
     }
+    const auto kept = std::ranges::find_if(out, [](const auto& one) { return !one.copy.empty(); });
+    if (over && kept != out.end()) {
+        std::ofstream(run_of(kept->copy, under) / kOver).flush(); // without it: gone a bit later
+    }
+    keep_copies(under, out);
     return out;
 }
 
@@ -157,14 +216,34 @@ std::string copies_text(const std::vector<DataCopy>& told) {
            without;
 }
 
-void prune_data_copies(const fs::path& under, fs::file_time_type now) {
+void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintmax_t most) {
+    struct Run {
+        fs::file_time_type at;
+        fs::path dir;
+        std::uintmax_t size = 0;
+    };
+
+    std::vector<Run> ended;
+    std::uintmax_t all = 0;
     std::error_code error;
-    for (const auto& run : fs::directory_iterator(under, error)) {
-        std::error_code of_entry; // one that is gone meanwhile was another lol's to prune
-        const auto at = fs::last_write_time(run.path(), of_entry);
-        if (!of_entry && now - at > kDataKept && !still_runs(run.path().filename().string())) {
-            fs::remove_all(run.path(), of_entry);
+    fs::directory_iterator it(under, error);
+    for (const fs::directory_iterator end; !error && it != end; it.increment(error)) {
+        std::error_code gone; // another lol's to prune
+        const auto at = fs::last_write_time(it->path(), gone);
+        const auto size = size_below(it->path());
+        all += size;
+        if (!gone && !still_runs(it->path())) {
+            ended.push_back({.at = at, .dir = it->path(), .size = size});
         }
+    }
+    std::ranges::sort(ended, {}, &Run::at);
+    for (const auto& run : ended) {
+        if (now - run.at <= kDataKept && all <= most) {
+            break;
+        }
+        std::error_code gone;
+        fs::remove_all(run.dir, gone);
+        all -= run.size;
     }
 }
 

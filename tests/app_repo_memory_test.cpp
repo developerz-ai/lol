@@ -431,14 +431,25 @@ TEST_CASE("repo memory: a linked worktree has the row of its main checkout", "[a
         std::filesystem::create_directories(file.parent_path());
         std::ofstream(file) << text;
     };
+    const auto linked = [&](const std::filesystem::path& at, std::string_view gitdir) {
+        put(at / ".git", std::format("gitdir: {}\n", gitdir));
+        put(at / gitdir / "commondir", "../..\n"); // git's own mark of a linked worktree
+    };
     std::filesystem::create_directories(main / ".git");
-    put(main / ".claude/worktrees/tags/.git",
-        std::format("gitdir: {}/.git/worktrees/tags\n", main.string()));
-    put(dir.path() / "shop-fix/.git", "gitdir: ../shop/.git/worktrees/shop-fix\n");
-    put(main / "lib/.git", "gitdir: ../.git/modules/lib\n"); // a submodule is a repository
-
+    linked(main / ".claude/worktrees/tags", (main / ".git/worktrees/tags").string());
+    linked(dir.path() / "shop-fix", "../shop/.git/worktrees/shop-fix");
     CHECK(facts_key(main) == "repo:" + main.string());
     CHECK(facts_key(main / ".claude/worktrees/tags") == facts_key(main));
     CHECK(facts_key(dir.path() / "shop-fix") == facts_key(main));
-    CHECK(facts_key(main / "lib") == "repo:" + (main / "lib").string());
+
+    // A submodule is a repository of its own, wherever its git directory lies.
+    const auto fix = dir.path() / "shop-fix";
+    const auto one = dir.path() / "worktrees/one"; // a clone in a folder of that name
+    put(main / "lib/.git", "gitdir: ../.git/modules/lib\n");
+    put(main / "worktrees/lib/.git", "gitdir: ../../.git/modules/worktrees/lib\n");
+    put(fix / "lib/.git", "gitdir: ../../shop/.git/worktrees/shop-fix/modules/lib\n");
+    put(one / "lib/.git", "gitdir: ../.git/modules/lib\n");
+    for (const auto& lib : {main / "lib", main / "worktrees/lib", fix / "lib", one / "lib"}) {
+        CHECK(facts_key(lib) == "repo:" + lib.string());
+    }
 }

@@ -332,9 +332,9 @@ std::string wrap(std::string_view command, bool pipe_codes, std::string_view pre
         R"([ ${#__lol_p[@]} -gt 1 ] && echo "[exit codes of the pipe: ${__lol_p[*]}]"; )";
     // The command runs in an `eval`, and once that has ended bash has forgotten the pipe: a last
     // line reads its codes and exits with the command's own. A here-document without its end, or a
-    // last backslash, would take that line for the command's.
+    // last backslash, would take that line for its own.
     constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
-    const bool last = pipe_codes && !command.contains("<<") && !command.ends_with('\\');
+    const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
     return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}\n{}{}",
                        pipe_codes ? kCodes : std::string_view(),
                        prelude,
@@ -689,6 +689,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
                            .nice = heavy ? 10 : 5,
                            .report_cwd = true,
                            .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit}},
+        .command = std::string(command),
         .log = ctx.scratch_dir / "bash" /
                safe_stem(ctx.session_id.empty() ? "run" : ctx.session_id) /
                std::format("{}.log", safe_stem(id)),

@@ -34,6 +34,7 @@ namespace lol::tools {
 
 struct JobSpec {
     SpawnSpec spawn{};
+    std::string command{};       // as the model wrote it: argv holds lol's own line around it
     std::filesystem::path log{}; // the full-output file (written on overflow, or always)
     bool log_always = false;     // background: the model can read it while it runs
     // An explicit silence_ms: an `until` match keeps it (else a ready, quiet server is fine).

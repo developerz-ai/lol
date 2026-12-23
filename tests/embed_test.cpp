@@ -77,12 +77,16 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/system.md", "Assumed:");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
+    // The scripted models of tests/e2e, bench/ and site/record.ts know the judge's request by it.
+    CHECK(lol::embedded::get("prompts/judge.md")
+              .value_or("")
+              .starts_with("You are the judge of an autonomous engineering run"));
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
     contains("prompts/judge.md", "The files listed as uncommitted before the request");
     contains("prompts/judge.md", "an untidy tree, the form of the final message");
     contains("prompts/judge.md", "so one nobody asked for costs a round");
     contains("prompts/judge.md", "the final message is the deliverable");
-    contains("prompts/judge.md", "Work reported as done that no tool call did is `not_met`.");
+    contains("prompts/judge.md", "or that no call shows (unless the list says more were made");
     contains("prompts/judge.md", "What can only be closed by breaking what the goal rules out");
     contains("prompts/judge.md", "An item is met only when a tool result from this run proves it");
     contains("prompts/system.md", "Changes you didn't make belong to the user");
@@ -373,7 +377,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // A finished run was sent back to prove that it had not touched three files of the user's.
     contains("prompts/judge.md",
              "A gap is something owed that is missing, or an item the goal needs");
-    contains("prompts/judge.md", "Proof that something did not happen");
+    contains("prompts/judge.md", "proof that something did not happen");
     contains("prompts/judge.md", "not even as \"verify that…\"");
     contains("prompts/judge.md", "lol compared them itself");
     // Yet a limit that was broken stays a gap.
@@ -413,7 +417,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "A passing test is such a call when it goes in where they do");
     contains("prompts/judge.md", "another call that shows the same will do");
     contains("prompts/judge.md", "A command the user named must run");
-    contains("prompts/judge.md", "Another form of a proof that exists");
+    contains("prompts/judge.md", "another form of a proof that exists");
     contains("prompts/system.md", "what must be true for the user");
     // "Reachable from a phone", an item the agent wrote itself, was held for three rounds: the
     // dashboard then answered its owner's own browser with 403, and the verdict was met.

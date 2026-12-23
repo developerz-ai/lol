@@ -8,15 +8,19 @@
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 namespace {
@@ -68,6 +72,37 @@ int posts(const fs::path& file) {
     return db.execAndGet("SELECT count(*) FROM posts").getInt();
 }
 
+// Databases that another program writes to: lol waits a second for each, so a stop comes in the
+// middle of the copies.
+std::vector<SQLite::Database> locked(const Rig& r) {
+    std::vector<SQLite::Database> out;
+    for (int i = 0; i < 8; ++i) {
+        auto& db = out.emplace_back((r.repo.root() / std::format("instance/{}.db", i)).string(),
+                                    SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        db.exec("CREATE TABLE t(v); BEGIN EXCLUSIVE");
+    }
+    return out;
+}
+
+// `lol -p` stopped while it copies; how long it took to end.
+std::chrono::milliseconds stop_in_the_copies(const Rig& r) {
+    auto child = r.world.start(r.repo.root(), {"-p", "make a file"}, /*pty=*/false);
+    REQUIRE(child.has_value());
+    REQUIRE(child->read_until(60s, [&r] {
+        std::error_code none_yet;
+        const fs::directory_iterator runs(r.copies(), none_yet);
+        return !none_yet && runs != fs::directory_iterator{};
+    }));
+    const auto at = std::chrono::steady_clock::now();
+    child->signal(SIGTERM);
+    REQUIRE(child->wait(60s).has_value());
+    INFO(child->out());
+    INFO(child->err());
+    CHECK(child->out().starts_with("stopped by SIGTERM"));
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 at);
+}
+
 // The path that the report gives for the copy.
 fs::path copy_in(std::string_view report) {
     const auto at = report.find(kBefore);
@@ -106,4 +141,36 @@ TEST_CASE("e2e: a run that leaves the database alone leaves no copy of it", "[e2
     CHECK_FALSE(done.out.contains("Database files"));
     CHECK(posts(r.file()) == 3);
     CHECK((!fs::exists(r.copies()) || fs::is_empty(r.copies())));
+}
+
+TEST_CASE("e2e: a commit after a run was stopped in the middle of its copies is not the run's",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{bash("echo x > made.txt")}, {Say{kDone}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(model);
+    std::ofstream(r.repo.root() / "test_fee.py") << "def test_fee():\n    assert fee(1) == 1\n";
+    REQUIRE(r.repo.git({"add", "-A"}));
+    REQUIRE(r.repo.git({"commit", "-qm", "a test"}));
+    {
+        const auto busy = locked(r);
+        (void)stop_in_the_copies(r);
+    }
+    REQUIRE(r.repo.git({"rm", "-q", "test_fee.py"}));
+    REQUIRE(r.repo.git({"commit", "-qm", "the user takes a test out"}));
+    const auto done = r.run({"-p", "-c"});
+    INFO(show(done));
+    CHECK(done.exit.code == 0);
+    CHECK_FALSE(done.out.contains("Gate loosened"));
+}
+
+TEST_CASE("e2e: a stop ends the copies that are made before the first turn, too", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{kDone}}});
+    const auto r = rig(model);
+    // With a server that may write, lol copies before it asks the model.
+    std::ofstream(r.repo.root() / ".mcp.json")
+        << std::format(R"({{"mcpServers":{{"fake":{{"command":"{}"}}}}}})", LOL_E2E_FAKE_MCP);
+    const auto busy = locked(r);
+    CHECK(stop_in_the_copies(r) < 4s); // of the eight that the copies take
 }

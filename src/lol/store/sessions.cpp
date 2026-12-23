@@ -47,12 +47,21 @@ namespace {
 #define LOL_SESSIONS_OF_SCOPE                                                                      \
     "sessions INDEXED BY sessions_by_scope WHERE scope = ?1 AND parent_id IS NULL"
 
+// When a session was last used, for its age at ?5 (ms). updated_at is an order first (LOL_USED_AT):
+// after one time from a clock that was years ahead, all that follow in the repo stand behind it,
+// and none would ever grow old. A time that has not come yet is no age, the last message's own is.
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define LOL_LAST_USE                                                                               \
+    "CASE WHEN updated_at > ?5 THEN COALESCE((SELECT m.created_at FROM messages m"                 \
+    " WHERE m.session_id = sessions.id ORDER BY m.seq DESC LIMIT 1), updated_at)"                  \
+    " ELSE updated_at END"
+
 // The used top-level sessions of scope ?1, ranked: `newest` (the one used last), `open` (a run that
 // is not done) and `kept` (such a run, judged, used since ?3 in ms; an unbound ?3 keeps none).
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSIONS_RANKED                                                                        \
-    "SELECT id, updated_at, newest, open, open AND judged AND updated_at >= ?3 AS kept FROM"       \
-    " (SELECT id, updated_at,"                                                                     \
+    "SELECT id, updated_at, last_use, newest, open, open AND judged AND last_use >= ?3 AS kept"    \
+    " FROM (SELECT id, updated_at, " LOL_LAST_USE " AS last_use,"                                  \
     " ROW_NUMBER() OVER (ORDER BY updated_at DESC, id DESC) = 1 AS newest,"                        \
     " CASE WHEN status != 'done' AND json_valid(run_json)"                                         \
     " THEN json_extract(run_json, '$.run.goal') IS NOT NULL ELSE 0 END AS open,"                   \
@@ -149,15 +158,16 @@ struct Victim {
 std::vector<Victim> victims_of(Db& db, std::string_view scope, TimePoint now, int keep) {
     // An unfinished judged run used in the last 14 days is out of the count: the cap is on the
     // rest.
-    auto q = db.stmt("SELECT id, updated_at, 1 FROM (SELECT id, updated_at FROM"
+    auto q = db.stmt("SELECT id, updated_at, 1 FROM (SELECT id, updated_at, last_use FROM"
                      " (" LOL_SESSIONS_RANKED ") WHERE NOT kept" LOL_SESSIONS_ORDER
-                     " LIMIT -1 OFFSET ?2) WHERE updated_at < ?4"
+                     " LIMIT -1 OFFSET ?2) WHERE last_use < ?4"
                      " UNION ALL SELECT id, updated_at, 0 FROM " LOL_SESSIONS_OF_SCOPE
                      " AND NOT " LOL_SESSION_USED);
     q->bind(1, std::string(scope));
     q->bind(2, keep);
     q->bind(3, to_ms(now - kUnfinishedKept));
     q->bind(4, to_ms(now - kRecentKept));
+    q->bind(5, to_ms(now));
     std::vector<Victim> out;
     while (q->executeStep()) {
         out.push_back({.id = q->getColumn(0).getInt64(),
@@ -842,6 +852,7 @@ Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id) {
 #undef LOL_MESSAGES
 #undef LOL_SESSION_COLUMNS
 #undef LOL_SESSIONS_KEPT_FIRST
+#undef LOL_LAST_USE
 #undef LOL_SESSIONS_OF_SCOPE
 #undef LOL_SESSIONS_ORDER
 #undef LOL_SESSIONS_RANKED

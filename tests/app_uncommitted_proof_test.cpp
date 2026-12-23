@@ -37,9 +37,9 @@ public:
         had_ = wait(lol::agent::record_user_work(shell_, repo_));
     }
 
-    void edits() {
-        write_file(repo_ / "a.cpp", "int a;\n");
-        rig.trees->put("a.cpp", "int a;\n");
+    void edits(const std::string& text = "int a;\n") {
+        write_file(repo_ / "a.cpp", text);
+        rig.trees->put("a.cpp", text);
     }
 
     void runs(std::string_view command, int exit) {
@@ -48,11 +48,16 @@ public:
                 std::format("exit={} (3 s)\nok", exit));
     }
 
-    void commits() { git_.git(repo_, {"add", "a.cpp"}), git_.git(repo_, {"commit", "-qm", "a"}); }
+    void commits() {
+        git_.git(repo_, {"add", "a.cpp"});
+        git_.git(repo_, {"commit", "-qm", "a"});
+    }
 
     [[nodiscard]] bool proven() {
-        return wait(lol::app::proven_uncommitted(
-            rig.facts, shell_, blocking_.get_executor(), git ? repo_ : fs::path{}, had_));
+        if (!proof_) {
+            proof_.emplace(rig.facts, shell_, blocking_.get_executor(), git ? repo_ : fs::path{});
+        }
+        return wait(proof_->holds(had_));
     }
 
 private:
@@ -71,6 +76,7 @@ private:
     asio::thread_pool blocking_{2};
     lol::app::ProcessShell shell_{blocking_.get_executor()};
     std::optional<lol::guards::UserWork> had_;
+    std::optional<lol::app::UncommittedProof> proof_;
 };
 
 } // namespace
@@ -86,6 +92,15 @@ TEST_CASE("proven and uncommitted: never while something speaks against it", "[a
     SECTION("a red check stands beside the green one") {
         run.runs("make test", 0);
         run.runs("make lint", 1);
+    }
+    SECTION("a red check of older files, that nobody ran again") {
+        run.runs("make lint", 2);
+        run.edits("int b;\n");
+        run.runs("make test", 0);
+    }
+    SECTION("the result of another gate is hidden") {
+        run.runs("make lint | tail -5", 0);
+        run.runs("make test", 0);
     }
     SECTION("one test out of the suite is no proof") {
         run.runs("pytest tests/test_a.py::test_one", 0);
@@ -115,10 +130,38 @@ TEST_CASE("proven and uncommitted: a green suite on files that no commit holds",
     run.runs("make test", 0);
     SECTION("alone") {
     }
-    SECTION("beside a program that is not there, and a red check of older files") {
+    SECTION("beside a program that is not there") {
         run.runs("python -m pytest", 127);
     }
+    SECTION("that was red before the last edit") {
+        run.edits("int b;\n");
+        run.runs("make test", 2);
+        run.edits("int c;\n");
+        run.runs("make test", 0);
+    }
+    CHECK(run.proven());
+}
+
+TEST_CASE("proven and uncommitted: the files are read once for the same results", "[app]") {
+    // Failure first: with one red lint left standing, every step hashed the tree and asked git.
+    Run run;
+    run.edits();
+    run.runs("make test", 0);
+    run.runs("make lint", 1);
+    CHECK_FALSE(run.proven());
+    const auto reads = run.rig.trees->reads;
+    for (int i = 0; i < 5; ++i) {
+        CHECK_FALSE(run.proven());
+    }
+    CHECK(run.rig.trees->reads == reads);
+
+    run.runs("make lint", 0); // another result: asked again
     CHECK(run.proven());
     run.commits();
+    run.runs("make test", 0);
     CHECK_FALSE(run.proven());
+    run.edits("int b;\n");
+    run.runs("make test", 0); // the same words as before, about other files
+    run.runs("make lint", 0);
+    CHECK(run.proven());
 }

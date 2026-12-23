@@ -405,9 +405,13 @@ TEST_CASE("guards: the repository itself goes only with a copy kept", "[guards]"
     const auto where = t.where();
     const auto note = keep_copies({.keep = {}, .unasked = {".git"}}, where);
     REQUIRE(note);
-    CHECK(note->contains("kept a copy of .git in "));
+    CHECK(note->contains("kept a copy of .git (as repository.git) in "));
     std::filesystem::remove_all(root / ".git");
-    CHECK(std::filesystem::exists(where.scratch / "kept/.git/objects/ab/cdef"));
+    // `git init && git add -A` behind it takes in neither the copy, which under its own name would
+    // be a repository in this one, nor lol's logs: what hid them went with .git/info/exclude.
+    CHECK(std::filesystem::exists(where.scratch / "kept/repository.git/objects/ab/cdef"));
+    CHECK_FALSE(std::filesystem::exists(where.scratch / "kept/.git"));
+    CHECK(lol::test::slurp(t.dir, "tmp/lol/.gitignore") == "*\n");
     CHECK(keep_copies({.keep = {}, .unasked = {".git"}}, where).value().empty()); // gone already
 }
 

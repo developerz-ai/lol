@@ -389,22 +389,25 @@ std::string render(const RepoFacts& facts, std::size_t most) {
 
 std::string facts_key(const fs::path& root) {
     constexpr std::string_view kLink = "gitdir: ";
-    constexpr std::size_t kLongest = std::size_t{16} * 1024;
-    std::string at = root.string();
+    const auto line_in = [](const fs::path& file) {
+        constexpr std::size_t kLongest = std::size_t{16} * 1024;
+        const auto text = tools::read_file(file, kLongest);
+        return text ? text->substr(0, text->find('\n')) : std::string{};
+    };
+    auto at = root;
     std::error_code ec;
-    // `.git` is a file in a linked worktree: `gitdir: <main>/.git/worktrees/<name>`.
+    // `.git` is a file in a linked worktree and in a submodule; only the git directory of the first
+    // says where the one it shares is.
     if (fs::is_regular_file(root / ".git", ec)) {
-        if (const auto text = tools::read_file(root / ".git", kLongest);
-            text && text->starts_with(kLink)) {
-            const auto dir = text->substr(kLink.size(), text->find('\n') - kLink.size());
-            const auto full = (root / dir).lexically_normal().string();
-            if (const auto linked = full.rfind("/worktrees/"); linked != full.npos) {
-                at = full.substr(0, linked);
-                at.resize(at.size() - (at.ends_with("/.git") ? 5 : 0));
+        if (const auto link = line_in(root / ".git"); link.starts_with(kLink)) {
+            const auto own = root / link.substr(kLink.size());
+            if (const auto common = line_in(own / "commondir"); !common.empty()) {
+                at = (own / common / "").lexically_normal().parent_path();
+                at = at.filename() == ".git" ? at.parent_path() : at;
             }
         }
     }
-    return "repo:" + at;
+    return "repo:" + at.string();
 }
 
 bool on_path(std::string_view program) {

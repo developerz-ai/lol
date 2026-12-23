@@ -1946,7 +1946,8 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
     }
     const auto told = results_of(history[2]);
     REQUIRE(told.size() == 1);
-    CHECK(told[0]->content.starts_with("your reply was cut at the output limit"));
+    CHECK(told[0]->content.starts_with("your reply was cut inside this call"));
+    CHECK(told[0]->content.contains("or because it ran on in blanks")); // a short call, whole again
     CHECK(told[0]->content.contains("nothing ran"));
     CHECK_FALSE(told[0]->content.contains("not JSON"));
 }
@@ -1979,7 +1980,7 @@ TEST_CASE("loop: a call cut before its arguments began is no mistake of the mode
     }
     const auto told = results_of(history[2]);
     REQUIRE(told.size() == 1);
-    CHECK(told[0]->content.starts_with("your reply was cut at the output limit"));
+    CHECK(told[0]->content.starts_with("your reply was cut inside this call"));
 }
 
 TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the verdict is",
@@ -2851,6 +2852,16 @@ asio::awaitable<bool> yes_or_no(bool answer) {
     co_return answer;
 }
 
+// A git that hangs, and an Esc right after it was asked.
+asio::awaitable<bool> hangs(Agent*& asking, bool& to_its_end) {
+    const auto strand = co_await asio::this_coro::executor;
+    asio::post(strand, [&asking] { asking->cancel(); });
+    asio::steady_timer git(strand, std::chrono::seconds(2));
+    co_await git.async_wait(asio::use_awaitable);
+    to_its_end = true;
+    co_return false;
+}
+
 } // namespace
 
 TEST_CASE("loop: proven and not committed is said once, and never of a part", "[agent][loop]") {
@@ -2945,6 +2956,30 @@ TEST_CASE("loop: proven and not committed is said once, and never of a part", "[
         }
     }
     CHECK(found == told);
+}
+
+TEST_CASE("loop: an Esc ends the question whether the work is proven", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    rig.provider.respond([n = 0](const auto&) mutable {
+        ++n;
+        return FakeProvider::Reply(
+            calls({call(std::format("b{}", n), "bash", {{"command", std::format("look {}", n)}})}));
+    });
+    bool to_its_end = false;
+    const auto status = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, bool& whole) -> asio::awaitable<TurnEnd::Status> {
+            Agent* asking = nullptr;
+            auto services = r.services();
+            services.proven = [&asking, &whole] { return hangs(asking, whole); };
+            Agent agent(ex2, r.spec(), services);
+            asking = &agent;
+            const auto end = co_await agent.run("go");
+            co_return end.status;
+        }(ex, rig, to_its_end);
+    });
+    CHECK(status == TurnEnd::Status::cancelled);
+    CHECK_FALSE(to_its_end);
 }
 
 TEST_CASE("loop: near a cap the agent is told once to land what is proven", "[agent][loop]") {

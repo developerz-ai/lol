@@ -351,6 +351,25 @@ TEST_CASE("elision: the rules of a directory outlive the result they came with",
     CHECK(times(all_text(h), rules) == 1);
 }
 
+TEST_CASE("elision: a tag in a file's own text hides nothing that lasts", "[agent][compact]") {
+    // `grep -n kOpen compact.cpp`: a tag that nothing closes, before what lol put behind it.
+    const std::string grep = "613: kOpen = \"<lol-reminder>\";\n" + page('a') + "\n";
+    const std::string typed = "<lol-reminder>\u2709 from user: keep the old flag</lol-reminder>";
+    const std::string rules =
+        std::format("<lol-reminder>{}Use the pool.</lol-reminder>", kPathRules);
+    const std::string told = "<lol-reminder>12 of 20 steps are gone</lol-reminder>";
+    for (const auto& lasts : {typed, rules}) {
+        Messages h{user_message("go"),
+                   calls({read("r0", "compact.cpp")}),
+                   results({{"r0", grep + lasts + "\n" + told}}),
+                   say("ok")};
+        CHECK(elide_old_tool_output(h, 1) > 0);
+        CHECK(times(all_text(h), page('a')) == 0);
+        CHECK(times(all_text(h), lasts) == 1);
+        CHECK(times(all_text(h), told) == 0);
+    }
+}
+
 TEST_CASE("repeat: a summary that takes the result away puts it where the line was",
           "[agent][compact]") {
     auto h = pointed(12);

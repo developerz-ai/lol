@@ -70,6 +70,9 @@ void Assembler::close_call(Call& call) {
     if (!ec && parsed.is_object()) {
         tool.args = std::move(parsed.get_object());
     } else {
+        // Blanks at the end say nothing, and a model that ran on in them left kilobytes, which
+        // every later request would carry.
+        raw.erase(raw.find_last_not_of(" \t\r\n") + 1);
         tool.raw_args = std::move(raw);
     }
 }

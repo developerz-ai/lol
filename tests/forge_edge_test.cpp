@@ -298,6 +298,105 @@ TEST_CASE("a review bot's check alone is no CI: a fresh head waits for its own",
     }
 }
 
+TEST_CASE("between two jobs of a workflow run the head is not green", "[tools][forge]") {
+    // `check` needs `build`: GitHub lists it a second after build is over, and until then all there
+    // is has passed.
+    const auto with = [](std::string_view status, json::value run) {
+        auto v = json::parse(gh_fixture("status_green.json"));
+        auto build = app_check("github-actions", "COMPLETED", "SUCCESS");
+        build["name"] = "build";
+        build["checkSuite"] = json::object{{"app", {{"slug", "github-actions"}}},
+                                           {"workflowRun", {{"databaseId", 71}}}};
+        checks_of(v) = json::array{build};
+        pr_of(v)
+            .at("commits")
+            .at("nodes")
+            .as_array()
+            .back()
+            .at("commit")
+            .as_object()["checkSuites"] =
+            json::object{{"nodes",
+                          json::array{json::object{{"status", status},
+                                                   {"conclusion", nullptr},
+                                                   {"updatedAt", "2026-12-14T10:02:00Z"},
+                                                   {"workflowRun", std::move(run)}}}}};
+        return json::serialize(v);
+    };
+    const json::value ci{{"databaseId", 71}, {"workflow", {{"name", "ci"}}}};
+    Pr f;
+    f.gh.on_json({"api", "graphql", "number=12"}, with("IN_PROGRESS", ci));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto s = f.read({});
+    CAPTURE(s);
+    CHECK(has(s, "verdict: pending — workflow ci is not over"));
+    CHECK(f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}}).is_error);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(f.gh.count("checkSuites(first: 100) { nodes { status conclusion") > 0); // it is asked for
+    f.clock("2026-12-14T12:30:00Z");
+    CHECK(has(f.read({}), "verdict: stalled — workflow ci is not over"));
+
+    // Over; waiting for an approval, which its waiting job tells; and the suite every app gets with
+    // every push, QUEUED for ever.
+    for (const auto& [status, run] : {std::pair{"COMPLETED", ci},
+                                      std::pair{"WAITING", ci},
+                                      std::pair{"QUEUED", json::value(nullptr)}}) {
+        CAPTURE(status);
+        Pr g;
+        g.gh.on_json({"api", "graphql", "number=12"}, with(status, run));
+        CHECK(has(g.read({}), "verdict: green"));
+    }
+}
+
+TEST_CASE("another app's check that beats the workflows is no CI", "[tools][forge]") {
+    // A DCO or CLA app answers a push in a second; the workflows register after it.
+    const auto with = [](bool workflows, std::string_view opened) {
+        auto v = json::parse(gh_fixture("status_green.json"));
+        checks_of(v) = json::array{app_check("dco", "COMPLETED", "SUCCESS")};
+        pr_of(v)["createdAt"] = opened;
+        pr_of(v)["repository"] = json::object{
+            {"workflows",
+             workflows ? json::value(json::object{{"__typename", "Tree"}}) : json::value(nullptr)}};
+        return json::serialize(v);
+    };
+    constexpr std::string_view kNow = "2026-12-14T10:04:00Z";
+    Pr f;
+    f.gh.on_json({"api", "graphql", "number=12"}, with(true, kNow));
+    f.gh.on({"pr merge 12"}, {.exit_code = 0, .out = "", .err = {}});
+    const auto s = f.read({});
+    CAPTURE(s);
+    CHECK(has(s, "verdict: pending — waiting for checks to register (no workflow yet, only "));
+    CHECK(f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}}).is_error);
+    CHECK(f.gh.count("pr merge") == 0);
+    CHECK(f.gh.count("HEAD:.github/workflows") > 0); // it is asked for
+    f.clock("2026-12-14T10:25:00Z");                 // none came for 15 min: a path filter
+    CHECK(has(f.read({}), "verdict: green"));
+
+    // Where there is no workflow, nothing is waited for.
+    Pr none;
+    none.gh.on_json({"api", "graphql", "number=12"}, with(false, kNow));
+    CHECK(has(none.read({}), "verdict: green"));
+    // An old head that this lol sees for the first time: its checks say how long it has been there.
+    Pr old;
+    old.clock("2026-12-14T14:00:00Z");
+    old.gh.on_json({"api", "graphql", "number=12"}, with(true, "2026-12-14T09:00:00Z"));
+    CHECK(has(old.read({}), "verdict: green"));
+}
+
+TEST_CASE("skipped jobs did not pass", "[tools][forge]") {
+    // GitHub merges past them, so they hold nothing back; but "all 3 checks passed" was no truth.
+    auto v = json::parse(gh_fixture("status_green.json"));
+    auto& checks = checks_of(v); // two jobs and the status of another CI
+    checks.at(0).as_object()["conclusion"] = "SKIPPED";
+    checks.at(1).as_object()["conclusion"] = "SKIPPED";
+    Pr some;
+    some.gh.on_json({"api", "graphql", "number=12"}, json::serialize(v));
+    CHECK(has(some.read({}), "verdict: green — 1 checks passed, 2 skipped; mergeable"));
+    checks.resize(2);
+    Pr none;
+    none.gh.on_json({"api", "graphql", "number=12"}, json::serialize(v));
+    CHECK(has(none.read({}), "verdict: green — 2 skipped, none ran; mergeable"));
+}
+
 TEST_CASE("pr wait does not wait for ever for a mergeability that never comes",
           "[tools][forge][concurrency]") {
     auto v = json::parse(gh_fixture("status_green.json"));

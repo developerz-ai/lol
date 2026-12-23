@@ -290,6 +290,8 @@ private:
     // has counted this history, an estimate at the density it counted the last one with.
     [[nodiscard]] std::int64_t context_tokens() const;
     [[nodiscard]] std::int64_t window() const;
+    // What a step's output is a share of: the window, or less where a longer prompt costs more.
+    [[nodiscard]] std::int64_t room() const;
     // Where it compacts, for the model the next request goes to; nullopt = /autocompact off.
     [[nodiscard]] std::optional<std::int64_t> threshold() const;
     // The tools as every request of this run offers them (a run changes nothing of them, nor of the

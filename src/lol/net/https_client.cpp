@@ -145,9 +145,19 @@ bool is_closed(const boost::system::error_code& ec) {
            ec == asio::error::broken_pipe || ec == ssl::error::stream_truncated;
 }
 
+// The kernel gave up on a peer that went silent (kGoneAfterMs), and names the last it heard of it.
+bool is_gone(const boost::system::error_code& ec) {
+    return ec == asio::error::timed_out || ec == asio::error::host_unreachable ||
+           ec == asio::error::network_unreachable;
+}
+
 Error to_error(const boost::system::error_code& ec, std::string_view what, Code fallback) {
     if (ec == beast::error::timeout) {
         return make_error(Code::timeout, std::format("{}: timed out", what));
+    }
+    // A timeout like lol's own, not a close: the server may have worked on what was sent.
+    if (is_gone(ec)) {
+        return make_error(Code::timeout, std::format("{}: {}", what, ec.message()));
     }
     if (ec == asio::error::operation_aborted) {
         return make_error(Code::cancelled, std::format("{}: cancelled", what));
@@ -1244,10 +1254,9 @@ struct Stream::Impl {
         return *error;
     }
 
-    // An error's body is not waited for as a reply is.
+    // An error's body is not waited for as a reply is: one that comes a byte at a time has an end.
     void hurry() {
-        idle_timeout = std::min(idle_timeout, client->options.error_body_wait);
-        first_byte_timeout = idle_timeout;
+        end_by = Clock::now() + std::min(idle_timeout, client->options.error_body_wait);
     }
 
     // After the last piece the reader wanted: takes in the end of the body, so that the destructor

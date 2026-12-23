@@ -14,7 +14,8 @@ namespace lol::tools::forge {
 struct ThreadComment {
     std::string author;
     std::string body;
-    bool ours = false; // written by the gh login lol acts as
+    bool ours = false;     // written by the gh login lol acts as
+    bool outsider = false; // of a person with no part in the repository: anybody, on a public one
 };
 
 struct ReviewThread {
@@ -36,6 +37,7 @@ struct Said {
     std::string author;
     std::string what; // "review, CHANGES_REQUESTED, of 1a2b3c4" or "comment"
     std::string body;
+    bool outsider = false; // ThreadComment::outsider
 };
 
 // The PR's conversation (the comments under the PR, not in threads), read to its last page: they
@@ -51,6 +53,7 @@ struct ConversationComment {
     bool bot = false;
     bool ours = false;
     bool insider = false;  // an owner, member or collaborator of the repository
+    bool outsider = false; // ThreadComment::outsider
     bool hidden = false;   // minimized on GitHub: dealt with
     bool answered = false; // see mark_answered
 };

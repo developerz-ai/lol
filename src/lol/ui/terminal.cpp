@@ -153,6 +153,19 @@ void restore_at_exit() {
     restore_terminal(/*cut_off=*/true); // the guard's destructor did not run
 }
 
+// What a RawMode turns off, and the line editor (isocline's tty_init_raw) as well.
+constexpr tcflag_t kRawInput = BRKINT | ICRNL | INPCK | ISTRIP | IXON;
+constexpr tcflag_t kRawLocal = ECHO | ICANON | IEXTEN | ISIG;
+
+termios without(termios mode, tcflag_t input, tcflag_t local) noexcept {
+    mode.c_iflag &= ~input;
+    mode.c_lflag &= ~local;
+    mode.c_cflag |= CS8;
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    return mode;
+}
+
 void note_mode(const termios& mode) noexcept {
     const auto next = (g_restore.now.load() + 1) % static_cast<int>(g_restore.modes.size());
     g_restore.modes.at(static_cast<std::size_t>(next)) = mode;
@@ -232,7 +245,7 @@ std::optional<Size> terminal_size(int fd) noexcept {
 }
 
 std::expected<RawMode, Error> RawMode::enter(int fd) {
-    return change(fd, BRKINT | ICRNL | INPCK | ISTRIP | IXON, ECHO | ICANON | IEXTEN | ISIG);
+    return change(fd, kRawInput, kRawLocal);
 }
 
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
@@ -260,12 +273,7 @@ std::expected<RawMode, Error> RawMode::change(int fd, tcflag_t input, tcflag_t l
         return std::unexpected(
             Error{.code = Code::not_tty, .message = "raw mode needs a terminal", .fix = ""});
     }
-    termios raw = saved;
-    raw.c_iflag &= ~input;
-    raw.c_lflag &= ~local;
-    raw.c_cflag |= CS8;
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
+    const auto raw = without(saved, input, local);
     if (::tcsetattr(fd, TCSANOW, &raw) != 0) {
         return std::unexpected(io_error("could not enter raw mode"));
     }
@@ -369,11 +377,14 @@ void TerminalGuard::title_pushed(bool pushed) noexcept {
     g_restore.title_pushed.store(pushed);
 }
 
-void TerminalGuard::keep_mode() noexcept {
-    termios mode{};
-    if (g_restore.armed.load() && ::tcgetattr(g_restore.fd, &mode) == 0) {
-        note_mode(mode);
-    }
+EditorMode::EditorMode() noexcept {
+    const auto now = g_restore.now.load();
+    before_ = now >= 0 ? g_restore.modes.at(static_cast<std::size_t>(now)) : g_restore.saved;
+    note_mode(without(before_, kRawInput, kRawLocal));
+}
+
+EditorMode::~EditorMode() {
+    note_mode(before_);
 }
 
 namespace {

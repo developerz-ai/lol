@@ -82,9 +82,9 @@ list_worktrees(const std::filesystem::path& dir, const RunCommand& run);
 [[nodiscard]] std::optional<std::string>
 base_ref(const std::filesystem::path& root, const std::string& named, const RunCommand& run);
 
-// Is what `commit` brings on `base`: in its history, or as the same patch there, all of it in one
-// commit (a squash merge, how lol lands its PRs) or commit by commit (a rebase merge)? As of the
-// last fetch.
+// Is what `commit` brings on `base`: in its history, or as the same patch there to the last blank,
+// all of it in one commit (a squash merge, how lol lands its PRs) or commit by commit (a rebase
+// merge of a branch without merges)? As of the last fetch.
 [[nodiscard]] std::expected<bool, Error> landed(const RunCommand& run,
                                                 const std::filesystem::path& dir,
                                                 const std::string& commit,
