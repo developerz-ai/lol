@@ -249,6 +249,9 @@ public:
 
     // What is left at the main model's provider ("82% left"); empty without a reading. Any thread.
     [[nodiscard]] std::string fuel() const;
+    // What its account itself says is left ("router · pool 4/5 ready", "openrouter · $41.70 of $50
+    // left"); empty where it says nothing. Any thread.
+    [[nodiscard]] std::string account() const;
 
     // The compact role's model. Any thread.
     [[nodiscard]] std::string compact_model() const { return staff_board_->model_for("compact"); }

@@ -621,7 +621,9 @@ TEST_CASE("walk: every kept file is prepared once, whatever the directory's size
                                 [&](const WalkEntry& e) {
                                     const auto made =
                                         std::static_pointer_cast<std::string>(e.prepared);
-                                    right += made && *made == e.rel ? 1 : 0;
+                                    if (made && *made == e.rel) {
+                                        ++right;
+                                    }
                                     return true;
                                 });
         CHECK(stats.files == 301);

@@ -177,6 +177,7 @@ struct Evidence {
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
     std::string loosened{};               // rows of what the change did to the checks that grade it
     std::string hosts{};                  // `New hosts in the code: …`, or empty
+    std::string data{};                   // rows: data files that changed, ignored ones too
     std::string change{};                 // change_shown(): what it did to the files themselves
     std::vector<CheckFact> checks{};      // of the checks it ran
     std::string size{};   // files, lines, test share, and the rest by directory past the top

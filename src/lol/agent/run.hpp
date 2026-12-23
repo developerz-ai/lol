@@ -94,6 +94,9 @@ struct Judging {
     std::function<boost::asio::awaitable<std::string>()> loosened{};
     // The hosts it put into the code so far (Evidence::hosts), asked for beside that.
     std::function<boost::asio::awaitable<std::string>()> hosts{};
+    // The data files in the checkout that changed since the run began, a row each
+    // (Evidence::data). Asked before every verdict: one that git ignores is in no diff.
+    std::function<boost::asio::awaitable<std::string>()> data{};
     // The run's checks, held against the files as they are now, whoever changed them
     // (Evidence::checks). Asked before each verdict.
     std::function<boost::asio::awaitable<std::vector<CheckFact>>()> checks{};

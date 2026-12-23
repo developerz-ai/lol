@@ -102,7 +102,7 @@ std::optional<std::string> pretty_json(std::string_view body) {
         if (c == '"') {
             auto end = i + 1;
             while (body[end] != '"') {
-                end += body[end] == '\\' ? 2 : 1;
+                end += body[end] == '\\' ? 2UZ : 1UZ;
             }
             const auto quoted = body.substr(i, end - i + 1);
             out += quoted.contains('\\') ? json::serialize(json::parse(quoted)) : quoted;
@@ -173,7 +173,7 @@ public:
     // Whether the line is part of a code block.
     bool take(std::string_view line) {
         // In a list or a quote it starts after the mark, which the lines below it do not have.
-        const auto marks = std::string_view(" >-0123456789.").substr(0, open_ > 0 ? 2 : 14);
+        const auto marks = std::string_view(" >-0123456789.").substr(0, open_ > 0 ? 2UZ : 14UZ);
         line.remove_prefix(std::min(line.find_first_not_of(marks), line.size()));
         const auto ticks = std::min(line.find_first_not_of('`'), line.size());
         if (open_ == 0 && ticks >= 3 && !line.substr(ticks).contains('`')) {
@@ -317,7 +317,7 @@ public:
             tried_ = true;
             auto exe = find_ ? find_() : std::filesystem::path();
             if (exe.empty()) {
-                browser_ = std::unexpected(std::string(kNoBrowser));
+                browser_ = std::unexpected(no_browser());
             } else {
                 browser_ = co_await Browser::launch({.exe = std::move(exe),
                                                      .profile_dir = profile_,
@@ -601,10 +601,12 @@ asio::awaitable<Item> fetch_one(Request req, std::string url, std::size_t index)
                 via = "headless Chrome: the page builds itself with JavaScript";
                 note.clear();
             } else {
-                const auto failed = std::format("headless Chrome could not read it: {}; see it "
-                                                "with web {{urls: [\"{}\"], look: \"desktop\"}}",
-                                                r ? std::string("it rendered no text") : r.error(),
-                                                f.url);
+                // A look is the same browser: worth a call only where this one got the page.
+                const auto failed =
+                    r ? std::format("headless Chrome shows no text in it either; see it with web "
+                                    "{{urls: [\"{}\"], look: \"desktop\"}}",
+                                    f.url)
+                      : std::format("headless Chrome could not read it: {}", r.error());
                 status = r && r->status >= 400 ? r->status : status;
                 if (visible == 0) {
                     content = std::format(

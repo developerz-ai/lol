@@ -249,9 +249,7 @@ describe('lockBuild', () => {
     expect(got).toBe(false);
     first[Symbol.dispose]();
     (await second)[Symbol.dispose]();
-    expect(said).toEqual([
-      `  waiting for bin/test (pid ${process.pid}) to leave build/debug (LOL_SEAT=<name> builds apart)\n`,
-    ]);
+    expect(said).toEqual([`  waiting for bin/test (pid ${process.pid}) to leave build/debug\n`]);
   });
 
   test('another preset, or another seat, does not wait', async () => {

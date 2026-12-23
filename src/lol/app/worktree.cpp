@@ -514,6 +514,10 @@ struct Prepared {
     std::optional<SetupCommand> setup;
     // Just made, with .gitmodules: its submodules are checked out before the setup.
     bool submodules = false;
+    // The lock of its git dir, held until it is ready to work in: whoever made it has it from the
+    // start, whoever opens it meanwhile waits (`shared` = there is something to wait for).
+    tools::UniqueFd making{};
+    bool shared = false;
 };
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
@@ -623,7 +627,6 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         return std::unexpected(copied.error());
     }
     wt.copied_env = std::move(*copied);
-    creating = {};
     // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
     // next `lol -w` for the name must not reuse it without its deps.
     auto found = rev_parse_path(run, wt.path, "--git-dir");
@@ -637,11 +640,14 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    Prepared out{.wt = std::move(wt),
-                 .marker = *git_dir / kSetupDone,
-                 .setup = std::nullopt,
-                 .submodules = false};
-    out.submodules = out.wt.created && fs::exists(out.wt.path / ".gitmodules");
+    Prepared out{.wt = std::move(wt), .marker = *git_dir / kSetupDone, .setup = std::nullopt};
+    const bool has_submodules = fs::exists(out.wt.path / ".gitmodules");
+    out.submodules = out.wt.created && has_submodules;
+    if (out.wt.created) {
+        out.making = lock_dir(*git_dir); // nobody else can have it yet
+    }
+    out.shared = has_submodules && !out.wt.created;
+    creating = {};
     if (fs::exists(out.marker)) {
         return out;
     }
@@ -656,6 +662,7 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
     out.setup = setup_command(*text);
     if (out.setup) {
         out.wt.setup = out.setup->line;
+        out.shared = !out.wt.created;
     }
     return out;
 }
@@ -678,6 +685,9 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
+    if (prepared->shared) { // another name never waits: each has a git dir of its own
+        prepared->making = lock_dir(prepared->marker.parent_path());
+    }
     if (prepared->submodules) {
         auto r = setup_run(submodule_argv(prepared->wt.path), prepared->wt.path);
         if (!r || r->exit != 0) {
@@ -691,8 +701,6 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
         return std::move(prepared->wt);
     }
     const SetupCommand setup = *wanted;
-    // This worktree's own git dir is locked: another name never waits.
-    const auto setting_up = lock_dir(prepared->marker.parent_path());
     if (fs::exists(prepared->marker)) { // set up while this start waited
         return std::move(prepared->wt);
     }
@@ -832,6 +840,19 @@ GitWorktrees::open(std::string name) {
         co_return std::unexpected(std::move(opened.error()));
     }
     auto& p = opened->prepared;
+    if (p.shared) {
+        // A `lol -w` or another worker of the same name makes it ready: polled, so no thread waits.
+        // Before a heavy slot, as there: with one slot, each would else have what the other waits
+        // for.
+        p.making = tools::UniqueFd(
+            ::open(p.marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        asio::steady_timer pause(co_await asio::this_coro::executor);
+        while (p.making.get() >= 0 && ::flock(p.making.get(), LOCK_EX | LOCK_NB) != 0 &&
+               (errno == EWOULDBLOCK || errno == EINTR)) {
+            pause.expires_after(std::chrono::milliseconds{200});
+            co_await pause.async_wait(asio::use_awaitable);
+        }
+    }
     if (p.submodules) {
         tools::SpawnSpec spec;
         const auto argv = submodule_argv(p.wt.path);
@@ -848,27 +869,18 @@ GitWorktrees::open(std::string name) {
     }
     if (p.setup) {
         const SetupCommand setup = *p.setup;
-        // The project's setup (an install, a build) is heavy work: it waits for a heavy slot like
-        // a build does, and runs as a child of the io thread, not on a blocked pool thread.
-        std::unique_ptr<tools::HeavyLease> slot;
-        if (heavy_ != nullptr) {
-            auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
-            if (!got) {
-                co_return std::unexpected(std::move(got.error()));
+        if (!fs::exists(p.marker)) { // else set up while this one waited
+            // The project's setup (an install, a build) is heavy work: it waits for a heavy slot
+            // like a build does, and runs as a child of the io thread, not on a blocked pool
+            // thread.
+            std::unique_ptr<tools::HeavyLease> slot;
+            if (heavy_ != nullptr) {
+                auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
+                if (!got) {
+                    co_return std::unexpected(std::move(got.error()));
+                }
+                slot = std::move(*got);
             }
-            slot = std::move(*got);
-        }
-        // Serialised with a `lol -w` of the same name, which holds the git dir's lock while it
-        // sets up: polled, so no thread waits on it.
-        tools::UniqueFd guard(
-            ::open(p.marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        asio::steady_timer pause(co_await asio::this_coro::executor);
-        while (guard.get() >= 0 && ::flock(guard.get(), LOCK_EX | LOCK_NB) != 0 &&
-               (errno == EWOULDBLOCK || errno == EINTR)) {
-            pause.expires_after(std::chrono::milliseconds{200});
-            co_await pause.async_wait(asio::use_awaitable);
-        }
-        if (!fs::exists(p.marker)) {
             tools::SpawnSpec spec;
             spec.argv = {setup.shell, "-c", setup.line};
             spec.cwd = p.wt.path;

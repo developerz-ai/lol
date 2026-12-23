@@ -128,6 +128,32 @@ TEST_CASE("silence: a command that only waits is killed at the window", "[tools]
     CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output, and idle"));
 }
 
+TEST_CASE("silence: a watch mode's kill names the way out", "[tools][bash]") {
+    // Its result printed, it waits for an edit: two minutes gone, and the agent guessed why. Said
+    // by the command, by a script a runner echoes, or by the program itself.
+    const auto [script, watches] = GENERATE(table<std::string, bool>({
+        {"sleep 600; : jest --watch", true},
+        {"sleep 600; : jest --watchAll=true a.test.js", true},
+        {"echo '> app@1.0.0 test'; echo '> react-scripts test'; sleep 600; true", true},
+        {"echo '12:00:00 - Found 0 errors. Watching for file changes.'; sleep 600; true", true},
+        {"sleep 600; : jest --watchAll=false", false},
+        {"sleep 600; : jest --watchman", false},
+        {"sleep 600; : ./watch-logs.sh", false},
+    }));
+    CAPTURE(script);
+    Silent s(script);
+    for (int i = 0; i < 5 && s.job->result().kill_reason.empty(); ++i) { // the start is work
+        s.half_a_window();
+    }
+    s.to_the_end();
+    const auto& reason = s.job->result().kill_reason;
+    CAPTURE(reason);
+    CHECK(reason.starts_with("silence 0.1 s without new output"));
+    // Both ways: CI=1 ends no `jest --watch`, it only keeps react-scripts from adding the flag.
+    CHECK(reason.contains("without its --watch flag") == watches);
+    CHECK(reason.contains("`CI=1 <command>`") == watches);
+}
+
 TEST_CASE("silence: a flood of one repeated line is no work", "[tools][bash]") {
     Silent s("yes $(printf %01000d 0)"); // long lines: a debug build reads short ones slowly
     for (int i = 0; i < 5 && s.job->result().kill_reason.empty(); ++i) {

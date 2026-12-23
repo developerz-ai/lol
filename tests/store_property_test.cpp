@@ -38,6 +38,7 @@ using namespace lol::store;
 using lol::store::test::Child;
 using lol::store::test::FakeClock;
 using lol::store::test::paths_of;
+using lol::store::test::read_file;
 using lol::store::test::set_mtime;
 using lol::store::test::TempDir;
 using lol::store::test::write_file;
@@ -83,6 +84,46 @@ TEST_CASE("sessions: the one used last comes first though the clock went back", 
     const auto other = sessions::create(db, {.cwd = "/other"}, clock.at())->id;
     REQUIRE(messages::append(db, other, {.role = "user", .content_json = "{}"}, clock.at()));
     CHECK(sessions::get(db, other).value().updated_at == clock.at());
+}
+
+// ---- a damaged page --------------------------------------------------------------------------
+
+TEST_CASE("messages: a damaged page costs the messages on it, not the session", "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    constexpr int kMessages = 12;
+    constexpr int kHurt = 5;
+    // Each fills most of a page: a page holds one.
+    const auto text = [](int i) {
+        return std::format(R"("m{:02} {}")", i, std::string(3'000, 'x'));
+    };
+    std::int64_t id = 0;
+    {
+        auto db = Db::open(path).value();
+        const FakeClock clock;
+        id = sessions::create(db, {.cwd = "/r"}, clock.at())->id;
+        for (int i = 0; i < kMessages; ++i) {
+            REQUIRE(
+                messages::append(db, id, {.role = "user", .content_json = text(i)}, clock.at()));
+        }
+    } // the last one out writes the WAL back
+    auto bytes = read_file(path);
+    constexpr std::size_t kPage = 4096;
+    const auto at = bytes.find(std::format(R"("m{:02} )", kHurt));
+    REQUIRE(at != std::string::npos);
+    bytes.replace(at / kPage * kPage, kPage, std::string(kPage, '\xFF'));
+    write_file(path, bytes);
+
+    auto db = Db::open(path).value();
+    const auto listed = messages::list(db, id);
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == kMessages);
+    for (int i = 0; i < kMessages; ++i) {
+        const auto& message = listed->at(static_cast<std::size_t>(i));
+        INFO("message " << i);
+        CHECK(message.seq == i + 1);
+        CHECK(message.content_json == (i == kHurt ? std::string{} : text(i)));
+    }
 }
 
 // ---- a slot that cannot be given back ------------------------------------------------------
@@ -318,16 +359,33 @@ public:
     void live(int steps) {
         for (int step = 0; step < steps; ++step) {
             clock_.advance(std::chrono::milliseconds{1 + (rng_() % 1000)});
+            // At times the disk has no room for one page more.
+            full_ = rng_() % 8 == 0;
+            const auto pages = db_.raw().execAndGet("PRAGMA page_count").getInt64();
+            REQUIRE(db_.exec(
+                std::format("PRAGMA max_page_count = {}", full_ ? pages : std::int64_t{1} << 30)));
             act();
             if (step % 16 == 0 || step + 1 == steps) {
                 INFO("step " << step);
                 check();
             }
         }
+        CHECK(refused_ > 0);
         CHECK(db_.raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
     }
 
 private:
+    // Whether it was done. What a full disk refused must have changed nothing: check() sees it.
+    template <typename T>
+    bool done(const Result<T>& result) {
+        if (!result) {
+            INFO(result.error().message);
+            REQUIRE((full_ && result.error().code == Code::full));
+            ++refused_;
+        }
+        return result.has_value();
+    }
+
     std::int64_t pick(std::size_t n) { return static_cast<std::int64_t>(rng_() % n); }
 
     void act() {
@@ -353,8 +411,15 @@ private:
             break;
         case 5:
             if (rng_() % 4 == 0) {
-                REQUIRE(sessions::remove(db_, id));
-                forget(id);
+                if (done(sessions::remove(db_, id))) {
+                    forget(id);
+                }
+            } else if (!full_) { // one that stops half way says nothing of those already gone
+                const auto gone = sessions::prune(db_, at->second.scope, clock_.at());
+                REQUIRE(gone.has_value());
+                for (const auto old : *gone) {
+                    forget(old);
+                }
             }
             break;
         case 6:
@@ -372,14 +437,13 @@ private:
 
     void open(std::optional<std::int64_t> lead) {
         const std::string scope = lead ? lives_.at(*lead).scope : std::format("/r{}", pick(2));
-        const auto made =
-            sessions::create(db_, {.parent_id = lead, .cwd = scope}, clock_.at()).value();
-        for (const auto gone : made.pruned) {
-            forget(gone);
+        const auto made = sessions::create(db_, {.parent_id = lead, .cwd = scope}, clock_.at());
+        if (!done(made)) {
+            return;
         }
-        lives_[made.id] =
+        lives_[made->id] =
             Life{.scope = scope, .lead = lead, .history = {}, .archive = {}, .own = {}, .cost = {}};
-        say(made.id); // used at once: an unused one is not this test's matter
+        say(made->id); // used at once: an unused one is not this test's matter
     }
 
     void forget(std::int64_t id) {
@@ -387,14 +451,20 @@ private:
         std::erase_if(last_used_, [&](const auto& l) { return l.second == id; });
     }
 
+    // A session is used once it has a message; a bill alone does not make it one.
     void used(const Life& life, std::int64_t id) {
+        if (lives_.at(life.lead.value_or(id)).history.empty()) {
+            return;
+        }
         last_used_[life.scope] = life.lead.value_or(id);
     }
 
     void say(std::int64_t id) {
         auto& life = lives_.at(id);
         const auto text = std::format(R"("m{}")", ++said_);
-        REQUIRE(messages::append(db_, id, {.role = "user", .content_json = text}, clock_.at()));
+        if (!done(messages::append(db_, id, {.role = "user", .content_json = text}, clock_.at()))) {
+            return;
+        }
         life.history.push_back(text);
         if (!life.lead) {
             used(life, id);
@@ -404,6 +474,9 @@ private:
     // The history becomes a summary, at times a pinned message, and the tail it kept.
     void compact(std::int64_t id) {
         auto& life = lives_.at(id);
+        if (life.history.empty()) {
+            return;
+        }
         const auto keep = static_cast<std::size_t>(pick(life.history.size() + 1));
         const auto kept = life.history.size() - keep;
         std::vector<std::string> next{std::format(R"("summary {}")", ++said_)};
@@ -415,11 +488,18 @@ private:
                     life.history.begin() + static_cast<std::ptrdiff_t>(kept),
                     life.history.end());
         auto txn = Txn::begin(db_).value();
-        REQUIRE(messages::clear(db_, id));
-        for (const auto& text : next) {
-            REQUIRE(messages::append(db_, id, {.role = "user", .content_json = text}, clock_.at()));
+        if (!done(messages::clear(db_, id))) {
+            return;
         }
-        REQUIRE(txn.commit());
+        for (const auto& text : next) {
+            if (!done(messages::append(
+                    db_, id, {.role = "user", .content_json = text}, clock_.at()))) {
+                return;
+            }
+        }
+        if (!done(txn.commit())) {
+            return;
+        }
         for (std::size_t i = 0; i < life.history.size(); ++i) {
             if (i < life.kept_from || i >= life.kept_from + life.kept) {
                 life.archive.push_back(life.history[i]);
@@ -443,15 +523,17 @@ private:
         const auto cost =
             rng_() % 3 == 0 ? std::nullopt : std::optional(static_cast<double>(pick(4096)) / 1024);
         const bool worker = !life.lead && rng_() % 4 == 0;
-        REQUIRE(usage::record(db_,
-                              {.session_id = id,
-                               .profile = std::get<0>(key),
-                               .provider = std::get<1>(key),
-                               .model = std::get<2>(key),
-                               .tokens = tokens,
-                               .cost_usd = cost,
-                               .subagent = worker},
-                              clock_.at()));
+        if (!done(usage::record(db_,
+                                {.session_id = id,
+                                 .profile = std::get<0>(key),
+                                 .provider = std::get<1>(key),
+                                 .model = std::get<2>(key),
+                                 .tokens = tokens,
+                                 .cost_usd = cost,
+                                 .subagent = worker},
+                                clock_.at()))) {
+            return;
+        }
         total_[key].add(tokens, cost);
         const auto all = tokens.in + tokens.out + tokens.cached;
         const auto pay = [&](Life& who) {
@@ -490,7 +572,8 @@ private:
               std::ssize(lives_));
         // Nothing paid is ever forgotten, whatever retention took.
         std::map<Key, Bill> totals;
-        for (const auto& t : usage::totals(db_, TimePoint{}).value()) {
+        const auto stored = usage::totals(db_, TimePoint{}).value();
+        for (const auto& t : stored) {
             totals[{t.profile, t.provider, t.model}] = {.tokens = t.tokens, .cost = t.cost_usd};
         }
         CHECK((totals == total_));
@@ -520,6 +603,8 @@ private:
     std::map<Key, Bill> total_;
     std::map<std::string, std::int64_t> last_used_;
     int said_ = 0;
+    bool full_ = false;
+    int refused_ = 0;
 };
 
 } // namespace

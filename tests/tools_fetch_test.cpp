@@ -380,7 +380,7 @@ TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
     f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
     const auto r = f.fetch(urls({"https://cf.example/"}));
     CHECK(r.is_error);
-    CHECK(r.content.find("blocked (no Chrome or Chromium: npx playwright install chromium") !=
+    CHECK(r.content.find("blocked (no Chrome or Chromium: as root, npx playwright install ") !=
           std::string::npos);
     CHECK(r.content.find("browser MCP") != std::string::npos);
 }
@@ -620,7 +620,7 @@ TEST_CASE("a page served from the cache says how old it is", "[tools][web][fetch
     CHECK(again.content.starts_with("## https://a.example/\nstatus: 200\ncached: 0 min ago\n"));
 }
 
-TEST_CASE("a page that builds itself with JavaScript says so and names the next call",
+TEST_CASE("a page that builds itself with JavaScript says so, and the way out without a browser",
           "[tools][web][fetch]") {
     Fixture f;
     f.http.on("https://a.example/",
@@ -630,8 +630,8 @@ TEST_CASE("a page that builds itself with JavaScript says so and names the next 
     const auto r = f.fetch(urls({"https://a.example/"}));
     CHECK(r.content.ends_with(
         "(no text: the page builds itself with JavaScript, and headless Chrome could not read "
-        "it: no Chrome or Chromium: npx playwright install chromium, or a browser MCP; see it "
-        "with web {urls: [\"https://a.example/\"], look: \"desktop\"})"));
+        "it: " +
+        tools::web::no_browser() + ")"));
 }
 
 TEST_CASE("a picture URL is shown as a picture and saved with its own extension",
@@ -804,6 +804,8 @@ TEST_CASE("a page Chrome finds missing is no success, also when it shows nothing
     INFO(r.content);
     CHECK(r.is_error);
     CHECK(r.content.starts_with("## https://app.example/\nstatus: 404\n"));
+    CHECK(r.content.ends_with(
+        "see it with web {urls: [\"https://app.example/\"], look: \"desktop\"})"));
 }
 
 TEST_CASE("a page and the same page raw are saved apart", "[tools][web][fetch]") {

@@ -254,8 +254,6 @@ private:
     // where its results stand, and of which calls said nothing new, no longer holds. `summarised`:
     // a summary stands for its older messages.
     void rewritten(std::int64_t before, bool summarised);
-    // Results that carried a directory's rules may be gone: the next touch of it shows them again.
-    void show_rules_again();
     boost::asio::awaitable<Pins> gather_pins();
     // Before each request: what changed on disk, what background work said, and the context note,
     // on the message the request ends with.

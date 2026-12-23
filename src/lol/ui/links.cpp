@@ -23,8 +23,9 @@ bool digits(std::string_view s) {
 int version(std::string_view s) {
     int major = 0;
     int minor = 0;
-    const auto* const end = s.data() + s.size();
-    const auto r = std::from_chars(s.data(), end, major);
+    const auto* const first = s.data();
+    const auto* const end = first + s.size();
+    const auto r = std::from_chars(first, end, major);
     if (r.ec == std::errc{} && r.ptr != end && *r.ptr == '.') {
         std::from_chars(r.ptr + 1, end, minor);
     }

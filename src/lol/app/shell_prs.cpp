@@ -207,11 +207,11 @@ bool can_ask(const PrAct& act, const ShellPrs::Question& question) {
 
 std::vector<ShellPrs::Question> ShellPrs::questions(std::span<const agent::PrEntry> own) const {
     std::vector<Question> out;
-    const auto about = [&out](Question which) -> Question& {
+    const auto about = [&out](const Question& which) -> Question& {
         const auto it = std::ranges::find_if(out, [&which](const Question& q) {
             return lowered(q.repo) == lowered(which.repo) && q.dir == which.dir;
         });
-        return it != out.end() ? *it : out.emplace_back(std::move(which));
+        return it != out.end() ? *it : out.emplace_back(which);
     };
     // The checkout's own repo first: by its name the others are told apart from it.
     const bool other_named = home_.empty() && std::ranges::any_of(open_, [](const Open& o) {
@@ -230,7 +230,10 @@ std::vector<ShellPrs::Question> ShellPrs::questions(std::span<const agent::PrEnt
         if (!can_ask(o.act, which)) {
             continue;
         }
-        auto& question = about(is_home(which.repo) ? Question{} : std::move(which));
+        if (is_home(which.repo)) {
+            which = {};
+        }
+        auto& question = about(which);
         if (o.act.number > 0) {
             question.numbers.push_back(o.act.number);
         }

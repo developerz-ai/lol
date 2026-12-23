@@ -3,13 +3,13 @@
 // going past a failing file, and which files a preset builds.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { refuse, ScriptExit, shutdown, usage } from './exit';
 import { heavyWrap } from './heavy';
 import { holderOf, type Lock, tryLock } from './lock';
 import type { Steps } from './log';
-import type { CompileEntry } from './tidy-cache';
+import { type CompileEntry, real } from './tidy-cache';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -111,7 +111,7 @@ export async function lockBuild(
       throw refuse(
         `${script}: ${name} is in use by ${who}, which still waits for a heavy slot, and this run already holds one: run it without \`heavy\` (it queues itself), or with LOL_SEAT=<name> for a build dir of its own`,
       );
-    if (!said) steps.say(`waiting for ${who} to leave ${name} (LOL_SEAT=<name> builds apart)`);
+    if (!said) steps.say(`waiting for ${who} to leave ${name}`);
     said = true;
     if (signal.aborted) throw new ScriptExit(130, '');
     await Bun.sleep(wait.pollMs ?? LOCK_POLL_MS);
@@ -169,15 +169,6 @@ export function dependencySet(root: string): string {
  */
 export const provenCxx = (root: string, preset: string): string | undefined =>
   existsSync(join(buildDir(root, preset), DEPS_RECORD)) ? cachedCompiler(root, preset) : undefined;
-
-/** `path` without links; as it is when it is not there. */
-export const real = (path: string): string => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-};
 
 /**
  * Past these a step is stuck (a stalled download), not slow. A cold configure builds every

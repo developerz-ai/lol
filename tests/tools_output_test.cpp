@@ -1,5 +1,6 @@
 #include "lol/config/scrub.hpp"
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/builtin.hpp"
 #include "lol/tools/output.hpp"
 
 #include "support/process_state.hpp"

@@ -55,7 +55,7 @@ stopped: --max-turns 2 reached
 
 changed   test_calc.py (+4 −1, 1 file)
 so far · 1s · $0.04 · 14.5k tok
-lol: stopped at a budget cap (--max-turns / --max-cost)
+lol: stopped at a budget cap (--max-turns)
 next: lol -p --resume=id:12 --max-turns 2
 $ echo $?
 3

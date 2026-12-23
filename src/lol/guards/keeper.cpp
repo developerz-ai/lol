@@ -388,8 +388,31 @@ private:
         }
         const auto paths = spelled_out(word);
         return !paths ? unseen(what) : first_of(*paths, [&](const std::string& p) {
-            return target(what, p, Glob::shell);
+            auto refused = no_copy_anywhere(what, p);
+            return refused ? refused : target(what, p, Glob::shell);
         });
+    }
+
+    // What git has no copy of though it is no uncommitted work, the repository itself and an
+    // `.env`: the command runs, and a copy is kept.
+    Found no_copy_anywhere(std::string_view what, const std::string& word) {
+        for (const auto& found : globbed(word, dir_)) {
+            const auto path = (dir_ / found).lexically_normal();
+            const auto git = work_.root / ".git";
+            if (under(git, path) && std::filesystem::is_directory(git, ignored_)) {
+                if (under(where_.scratch, path)) { // the copy would go with it
+                    return Redirect{std::format(
+                        "refused: {} would delete the checkout as a whole: its .git holds every "
+                        "commit, branch and stash that was never pushed. Delete what is in it by "
+                        "name; lol keeps a copy of a .git that goes.",
+                        what)};
+                }
+                unasked_.emplace_back(".git");
+            } else if (is_env_file(path) && under(path, work_.root) && !lols_own(path)) {
+                unasked_.push_back(path.lexically_relative(work_.root).string());
+            }
+        }
+        return std::nullopt;
     }
 
     // The paths a word stands for: its variables, `~` and braces, and of the files a glob finds
@@ -1018,11 +1041,16 @@ private:
     }
 
 public:
-    [[nodiscard]] std::vector<std::string> kept() && {
-        std::ranges::sort(keep_);
-        const auto [first, last] = std::ranges::unique(keep_);
-        keep_.erase(first, last);
-        return std::move(keep_);
+    [[nodiscard]] Allow allow() && {
+        const auto once = [](std::vector<std::string>& files) {
+            std::ranges::sort(files);
+            const auto [first, last] = std::ranges::unique(files);
+            files.erase(first, last);
+        };
+        once(keep_);
+        std::erase_if(unasked_, [this](const auto& f) { return std::ranges::contains(keep_, f); });
+        once(unasked_);
+        return {.keep = std::move(keep_), .unasked = std::move(unasked_)};
     }
 
 private:
@@ -1034,8 +1062,9 @@ private:
     // Directories asked about by hides(): is there a link on the way?
     mutable std::map<std::string, bool, std::less<>> through_;
     std::error_code ignored_;
-    std::vector<std::string> keep_; // losses as asked: copied to kept/ before the command runs
-    Variables variables_;           // of the line being read
+    std::vector<std::string> keep_;    // losses as asked: copied to kept/ before the command runs
+    std::vector<std::string> unasked_; // Allow::unasked
+    Variables variables_;              // of the line being read
 };
 
 } // namespace
@@ -1048,23 +1077,18 @@ Verdict keeps_user_work(std::string_view command,
     if (auto refused = keeper.check(command, parsed, where.cwd, 0)) {
         return *refused;
     }
-    return Allow{.keep = std::move(keeper).kept()};
+    return std::move(keeper).allow();
 }
 
-std::expected<std::string, std::string> keep_copies(const Allow& allow, const Where& where) {
-    if (allow.keep.empty() || where.user_work == nullptr) {
-        return std::string();
-    }
-    if (where.scratch.empty()) {
-        return std::unexpected(std::string(
-            "not run: the user's files this command loses must be copied to the scratch dir "
-            "first, and there is none here. Move them out of the way by name instead."));
-    }
+namespace {
+
+// Copies what is at `from` to `to`; into a name that is taken, `to` with the first free `.N`.
+// False: there is nothing.
+bool copy_aside(const std::filesystem::path& from, std::filesystem::path to, std::error_code& ec) {
     namespace fs = std::filesystem;
-    const auto kept = where.scratch / kKeptDir;
     // Is anything at `p`? An entry that cannot be looked up (a directory not searchable) is an
     // error, never a free name: asked again and again, it would loop for ever.
-    const auto there = [](const fs::path& p, std::error_code& ec) {
+    const auto there = [&ec](const fs::path& p) {
         const auto type = fs::symlink_status(p, ec).type();
         if (type == fs::file_type::not_found) {
             ec.clear();
@@ -1072,46 +1096,77 @@ std::expected<std::string, std::string> keep_copies(const Allow& allow, const Wh
         }
         return !ec;
     };
-    std::string copied;
-    for (const auto& file : allow.keep) {
-        const auto from = where.user_work->root / fs::path(file).relative_path();
-        std::error_code ec;
-        if (!there(from, ec) && !ec) {
-            continue; // gone already: nothing to keep
-        }
-        auto to = (kept / fs::path(file).relative_path()).lexically_normal();
-        if (to.filename().empty()) {
-            to = to.parent_path(); // `data/`, a directory of the user's
-        }
-        // An earlier copy stays: the newer one takes the first free `.N`.
-        const auto base = to;
-        for (int n = 1; !ec && there(to, ec); ++n) {
-            to = base;
-            to += std::format(".{}", n);
-        }
-        if (!ec) {
-            fs::create_directories(to.parent_path(), ec);
-        }
-        if (!ec) {
-            fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
-        }
-        if (ec) {
-            return std::unexpected(std::format(
-                "not run: the user's {} could not be copied to {} first ({}). Move it out of the "
-                "way by name instead.",
-                file,
-                kept.string(),
-                ec.message()));
-        }
-        copied += (copied.empty() ? "" : ", ") + file;
+    if (!there(from)) {
+        return false;
     }
-    if (copied.empty()) {
+    if (to.filename().empty()) {
+        to = to.parent_path(); // `data/`, a directory of the user's
+    }
+    const auto base = to;
+    for (int n = 1; !ec && there(to); ++n) {
+        to = base;
+        to += std::format(".{}", n);
+    }
+    if (!ec) {
+        fs::create_directories(to.parent_path(), ec);
+    }
+    if (ec) {
+        return false;
+    }
+    constexpr auto kWhole = fs::copy_options::recursive | fs::copy_options::copy_symlinks;
+    if (from.filename() == ".git") {
+        // It may be gigabytes. Git writes a file anew and renames it, so a second name of the old
+        // one is a copy.
+        fs::copy(from, to, kWhole | fs::copy_options::create_hard_links, ec);
+        if (!ec) {
+            return true;
+        }
+        ec.clear(); // another file system
+    }
+    fs::copy(from, to, kWhole | fs::copy_options::skip_existing, ec);
+    return !ec;
+}
+
+} // namespace
+
+std::expected<std::string, std::string> keep_copies(const Allow& allow, const Where& where) {
+    if ((allow.keep.empty() && allow.unasked.empty()) || where.user_work == nullptr) {
         return std::string();
     }
-    return std::format("kept a copy of the user's {} in {}/ first, as their words asked for this "
-                       "loss; say so in the report",
-                       copied,
-                       kept.string());
+    if (where.scratch.empty()) {
+        return std::unexpected(std::string(
+            "not run: the user's files this command loses must be copied to the scratch dir "
+            "first, and there is none here. Move them out of the way by name instead."));
+    }
+    const auto kept = where.scratch / kKeptDir;
+    std::string note;
+    for (const auto* files : {&allow.keep, &allow.unasked}) {
+        std::string copied;
+        for (const auto& file : *files) {
+            const auto path = std::filesystem::path(file).relative_path();
+            std::error_code ec;
+            if (copy_aside(where.user_work->root / path, (kept / path).lexically_normal(), ec)) {
+                copied += (copied.empty() ? "" : ", ") + file;
+            } else if (ec) {
+                return std::unexpected(std::format(
+                    "not run: the user's {} could not be copied to {} first ({}). Move it out of "
+                    "the way by name instead.",
+                    file,
+                    kept.string(),
+                    ec.message()));
+            }
+        }
+        if (!copied.empty()) {
+            note += std::format("{}kept a copy of {}{} in {}/ first, {}; say so in the report",
+                                note.empty() ? "" : "; ",
+                                files == &allow.keep ? "the user's " : "",
+                                copied,
+                                kept.string(),
+                                files == &allow.keep ? "as their words asked for this loss"
+                                                     : "as git has none");
+        }
+    }
+    return note;
 }
 
 } // namespace lol::guards

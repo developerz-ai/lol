@@ -6,7 +6,7 @@ name: cache-prune
 # entry but the newest of its lineage on its ref. A lineage is the key without its trailing hash or
 # commit (and a red build's -partial-<run>-<attempt>): ccache-<leg>-<deps>-<owner>, vcpkg-<cc>,
 # vcpkg-musl-<target>, vcpkg-clone, ... Restore keys pick the newest entry of a lineage anyway.
-# Not apt-<set>-<hash>: two runner images are out side by side for days, each with its own.
+# Not apt-<hash>: two runner images are out side by side for days, each with its own.
 # GitHub names a tag's cache ref refs/heads/refs/tags/<tag>.
 # On workflow_run: GitHub runs it from the default branch's definition, so a PR cannot change what
 # runs with the cache-write token. It never checks out or runs any code. Not on pull_request_target

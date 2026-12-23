@@ -136,15 +136,18 @@ GitStop::~GitStop() {
 
 std::string GitStop::prelude(const guards::GitStops& stops) const {
     // `__lol_was` runs the words as the line meant them: a function of the user's that had the name
-    // before, else the program. Not through `builtin`: it forgets that a condition mutes `set -e`.
+    // before, else the program, by its path: `command git`, in Bash 3.2, forgets that a condition
+    // mutes `set -e`, and so does `builtin` in any.
     //
     // `__lol_run` asks. FIFOs are opened to read and write, so that no open waits for the other
     // side; a lol that is gone took the directory along, or the wait ends by itself. USR1 ends the
     // line's own shell also from a pipe, a subshell or `bash -c`; its EXIT trap still runs.
     constexpr std::string_view kFunctions =
         R"(__lol_sh=$$; trap 'exit 1' USR1; )"
-        R"(__lol_was() {{ if declare -F "__lol_was_$1" >/dev/null; then "__lol_was_$@"; )"
-        R"(else command "$@"; fi; }}; )"
+        R"(__lol_was() {{ if declare -F "__lol_was_$1" >/dev/null; then "__lol_was_$@"; return; fi; )"
+        R"(local p; p=$(type -P "$1") || p=; )"
+        R"(if [ -z "$p" ] || declare -F "$p" >/dev/null; then command "$@"; )"
+        R"(else shift; "$p" "$@"; fi; }}; )"
         R"(__lol_run() {{ local a= d=; )"
         R"(for a; do case $a in commit|push) break;; esac; a=; done; )"
         R"(if [ -n "$a" ]; then a=; )"
@@ -215,7 +218,12 @@ void GitStop::serve(Job& job) {
         }(shared_from_this()),
         // Whatever ended it, a shell that asks gets no answer, which is a stop.
         asio::bind_cancellation_slot(stop_.slot(), [](const std::exception_ptr&) {}));
-    job.on_settled([self = shared_from_this()](const Job&) { self->close(); });
+    // The coroutine holds this object until close(); a background job lives as long as the session.
+    job.on_settled([stop = weak_from_this()](const Job&) {
+        if (const auto self = stop.lock()) {
+            self->close();
+        }
+    });
 }
 
 void GitStop::close() {
@@ -242,8 +250,8 @@ asio::awaitable<void> GitStop::listen() {
             strand_,
             answer(at),
             asio::cancel_after(spec_.longest, asio::as_tuple(asio::use_awaitable)));
-        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
-            asio::cancellation_type::none) {
+        const auto state = co_await asio::this_coro::cancellation_state;
+        if (state.cancelled() != asio::cancellation_type::none) {
             co_return; // nobody waits for it any more
         }
         if (failed) {
@@ -271,6 +279,7 @@ void GitStop::asking(bool now) {
 
 asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     const Answer go{.word = "go", .why = {}};
+    const Answer input{.word = "input", .why = {}};
     const auto stop = [](std::string why) { return Answer{.word = "stop", .why = std::move(why)}; };
     std::ifstream file(at / kAskFile, std::ios::binary);
     const std::string text(std::istreambuf_iterator<char>(file), {});
@@ -297,7 +306,9 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
         co_return go; // `git log commit`
     }
     // Outside a repository git says so itself, and does nothing.
-    auto inside = co_await ask_git(git_with(ask, {"rev-parse", "--git-dir"}), cwd, env, 4096);
+    // (each argv named first: GCC 16 crashes on a braced list inside a co_await's call)
+    auto where = git_with(ask, {"rev-parse", "--git-dir"});
+    auto inside = co_await ask_git(std::move(where), cwd, env, 4096);
     if (!inside) {
         co_return stop(
             std::format("stopped before git ran: lol could not ask git what it takes, to "
@@ -316,7 +327,7 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
     if (ask.reads_input) {
         std::error_code ec;
         if (!std::filesystem::exists(at / kInputFile, ec)) {
-            co_return Answer{.word = "input", .why = {}};
+            co_return input;
         }
         files.push_back(at / kInputFile);
     }
@@ -418,7 +429,8 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
         std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
         return argv;
     };
-    const auto list = co_await ask_git(log({"--format=%H"}), cwd, env, kMostRead);
+    auto ids = log({"--format=%H"});
+    const auto list = co_await ask_git(std::move(ids), cwd, env, kMostRead);
     if (!list) {
         co_return cannot(list.error());
     }
@@ -429,7 +441,8 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
     if (commits.empty()) {
         co_return std::string();
     }
-    const auto said = co_await ask_git(log({"--format=%B"}), cwd, env, kMostRead);
+    auto messages = log({"--format=%B"});
+    const auto said = co_await ask_git(std::move(messages), cwd, env, kMostRead);
     if (!said || said->exit_code != 0 || said->truncated || list->truncated) {
         co_return cannot(!said                  ? said.error()
                          : said->exit_code != 0 ? said->err
@@ -456,8 +469,8 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
         show.push_back(commit);
         const auto found = co_await scan(git_with(ask, std::move(show)), cwd, env);
         if (found && !found->empty()) {
-            const auto parent = co_await ask_git(
-                git_with(ask, {"rev-parse", "-q", "--verify", commit + "^"}), cwd, env, 4096);
+            auto before = git_with(ask, {"rev-parse", "-q", "--verify", commit + "^"});
+            const auto parent = co_await ask_git(std::move(before), cwd, env, 4096);
             const auto back = parent && parent->exit_code == 0
                                   ? std::format("`git reset --soft {}~1`", commit.substr(0, 12))
                                   : std::string("`git update-ref -d HEAD`");

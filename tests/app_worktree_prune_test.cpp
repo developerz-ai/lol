@@ -4,16 +4,23 @@
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/worktree_fixture.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -834,6 +841,40 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     pool.join();
 }
 
+TEST_CASE("app: a worker that waits for another lol's setup of its worktree holds no heavy slot",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    write_file(p.root / "CLAUDE.md", "## Commands\n```\ntrue   # setup\n```\n");
+    p.git.git(p.root, {"add", "-A"});
+    p.git.git(p.root, {"commit", "-q", "-m", "setup"});
+    // `lol -w x` has made it, and holds its git dir while it waits for a slot to set it up.
+    const RunCommand no_slot_yet = [](std::span<const std::string>, const std::filesystem::path&) {
+        return std::expected<CommandResult, std::string>{std::unexpected("no slot yet")};
+    };
+    REQUIRE_FALSE(ensure_worktree(p.root, "x", p.git.runner(), no_slot_yet).has_value());
+    lol::tools::UniqueFd setting_up(
+        ::open((p.root / ".git/worktrees/x").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    REQUIRE(::flock(setting_up.get(), LOCK_EX) == 0);
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{2};
+    CountingGate gate;
+    GitWorktrees trees{p.root, p.git.runner(), pool.get_executor(), &gate};
+    auto opening = boost::asio::co_spawn(io, trees.open("x"), boost::asio::use_future);
+    const auto opened = [&opening] {
+        return opening.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    };
+    REQUIRE_FALSE(lol::test::run_until(io, opened, std::chrono::seconds{1}));
+    // Failure first: it had one, the only one of a small machine, and each waited for the other.
+    CHECK(gate.labels.empty());
+
+    setting_up = {}; // set up, or given up: whose turn it is now does it
+    REQUIRE(lol::test::run_until(io, opened));
+    CHECK(opening.get().has_value());
+    CHECK(gate.labels.size() == 1);
+    pool.join();
+}
+
 TEST_CASE("app: a worktree opened from inside another is the main checkout's, never nested",
           "[app][worktree]") {
     Pruning p;
@@ -965,6 +1006,40 @@ TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's file
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(slurp(wt->path / "sub/s.txt") == "from the submodule\n");
+}
+
+TEST_CASE("app: a worktree opened while another lol checks its submodules out is handed over whole",
+          "[app][worktree][concurrency]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+
+    std::promise<void> under_way;
+    GitRunner first_git{dir.path()};
+    const RunCommand slow = [&](std::span<const std::string> argv,
+                                const std::filesystem::path& cwd) {
+        under_way.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        return first_git.runner()(argv, cwd);
+    };
+    auto first = std::async(std::launch::async, [&] {
+        return ensure_worktree(root, "wt", first_git.runner(), slow).has_value();
+    });
+    under_way.get_future().wait();
+    // Failure first: it was given out at once, sub/ empty.
+    const auto second = ensure_worktree(root, "wt", git.runner(), git.runner());
+    REQUIRE(second.has_value());
+    CHECK(slurp(second->path / "sub/s.txt") == "from the submodule\n");
+    CHECK(first.get());
 }
 
 TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with the reason",

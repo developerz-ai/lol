@@ -197,10 +197,10 @@ ErrorKind kind_of(net::Code code) {
 
 namespace {
 
-// How a vendor says that a balance or a plan is spent when it does not answer 402, from its own
-// docs and live replies. With the status it comes with: a 4xx may quote the request's words.
 constexpr std::string_view kEnforcedCap = "enforced_spend_limit_reached";
 
+// How a vendor says that a balance or a plan is spent when it does not answer 402, from its own
+// docs and live replies. With the status it comes with: a 4xx may quote the request's words.
 struct Spent {
     int status = 0;
     std::string_view said{};

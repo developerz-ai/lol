@@ -152,6 +152,7 @@ struct ChildPlan {
             }
         }
     }
+    proc::limit_open_files(); // after the closing above, which goes by lol's own limit
     ::execve(plan.exe, plan.argv, plan.envp);
     fail();
     ::_exit(127); // not reached: fail() exits, but the compiler cannot see through the lambda

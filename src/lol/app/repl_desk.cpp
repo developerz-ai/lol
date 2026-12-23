@@ -951,9 +951,8 @@ void ReplDesk::usage() {
                             t.model));
         }
     }
-    if (const auto left = session_.fuel(); !left.empty()) {
-        lines.push_back(std::format(
-            " account  {} · {}", session_.models().provider_of(session_.model()), left));
+    if (const auto account = session_.account(); !account.empty()) {
+        lines.push_back(" account  " + account);
     }
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);

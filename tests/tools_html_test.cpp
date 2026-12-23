@@ -532,6 +532,16 @@ TEST_CASE("an <a> that is never closed does not swallow the page", "[tools][web]
     CHECK(md("<p><a href=/1>one<a href=/2>two</a></p>") == "[one](/1)[two](/2)");
 }
 
+TEST_CASE("a space at the end of marked text is still a space", "[tools][web][html]") {
+    CHECK(md("<p><b>Note: </b>read<a href=/x> this </a>now, <code>x </code>and<i> y</i></p>") ==
+          "**Note:** read [this](/x) now, `x` and *y*");
+}
+
+TEST_CASE("a power is not a digit more", "[tools][web][html]") {
+    CHECK(md("<p>10<sup>6</sup> of 2<sup>-32</sup>, the 21<sup>st</sup> H<sub>2</sub>O</p>") ==
+          "10^6 of 2^-32, the 21st H2O");
+}
+
 TEST_CASE("a heading in a link is the link's text", "[tools][web][html]") {
     CHECK(md("<h2><a href=/x>Post</a></h2>") == "## [Post](/x)");
     CHECK(md("<a href=/x><h3>Post</h3><p>what it says</p></a>") == "[Post what it says](/x)");
@@ -596,6 +606,7 @@ TEST_CASE("a URL as pages write it resolves as in a browser", "[tools][web][html
     CHECK(at("\n  /a\n/b ") == "https://a.example/a/b");
     CHECK(at("https://[::1]:80/x[1]") == "https://[::1]:80/x%5B1%5D");
     CHECK(at("//b.example/y") == "https://b.example/y");
+    CHECK(at("../../../up") == "https://a.example/up"); // nothing is above the root
     CHECK(md("<p><a href=\"my file.pdf\">f</a></p>") == "[f](/d/my%20file.pdf)");
     CHECK(md("<p><a href=\" javascript:void(0)\">open</a></p>") == "open");
 }
@@ -645,6 +656,7 @@ std::vector<Shape> hostile_shapes() {
          "\n+a",
          "</td></tr></table>"},
         {"spaces before a link", "<a href=\"", " ", "/x\">y</a>"},
+        {"steps up in a link", "<a href=\"", "../", "x\">y</a>"},
         {"unclosed comments", "", "<!-- a --", ""},
         {"unclosed tags", "", "<a href=\"x", ""},
         {"unclosed scripts", "", "<script>a", ""},

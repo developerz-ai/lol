@@ -99,8 +99,10 @@ private:
 // puts in ~/.cache/ms-playwright); empty when there is none.
 [[nodiscard]] std::filesystem::path find_browser();
 
-inline constexpr std::string_view kNoBrowser =
-    "no Chrome or Chromium: npx playwright install chromium, or a browser MCP";
+// Why there is no browser that runs, and the way out in one line, so an agent decides in one turn.
+// Playwright's download alone is no way: it needs system libraries, which need root.
+[[nodiscard]] std::string no_browser(std::string_view why = "no Chrome or Chromium",
+                                     std::string_view fix = "install --with-deps chromium");
 
 // The DevTools accessibility tree (Accessibility.getFullAXTree's `nodes`) as an outline: one line
 // per node that has a role worth naming, at most `max` bytes.

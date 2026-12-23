@@ -1,8 +1,10 @@
-// Fuzz target (findings/tests.md QA9): the SSE parser, and the same events however the stream is
-// split. Built with -fsanitize=fuzzer under LOL_FUZZ (Clang); otherwise linked with
-// replay_main.cpp, which runs the corpus in corpus/sse/ once.
+// Fuzz target (findings/tests.md QA9): the SSE parser gives the events the specification says, and
+// the same ones however the stream is split. Built with -fsanitize=fuzzer under LOL_FUZZ (Clang);
+// otherwise linked with replay_main.cpp, which runs the corpus in corpus/sse/ once.
 
 #include "lol/net/sse.hpp"
+
+#include "support/sse_spec.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +58,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // NOLINTNEXTLINE(*-reinterpret-cast): libFuzzer hands bytes
     const std::string_view bytes(reinterpret_cast<const char*>(data), size);
     const auto whole = events(bytes, {});
+    if (whole.empty() || whole.back() != "!too_large") { // the size limit is not the spec's
+        std::vector<std::string> want;
+        for (const auto& e : lol::test::by_the_book(std::string{bytes})) {
+            want.push_back(e.event + "\x1f" + e.data + "\x1f" + e.id);
+        }
+        if (whole != want) {
+            std::abort();
+        }
+    }
     // Cut points from the bytes themselves: deterministic per input, anywhere in it.
     std::vector<std::size_t> cuts;
     for (std::size_t i = 0; i < bytes.size() && cuts.size() < 16;

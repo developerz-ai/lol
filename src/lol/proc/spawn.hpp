@@ -1,6 +1,7 @@
 #pragma once
 
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 
 #include <expected>
@@ -33,6 +34,15 @@ public:
 private:
     sigset_t before_{};
 };
+
+// The soft limit on open files of every program started from now on, here or by tools::Child; 0:
+// lol's own. lol raises its own for itself, and a program that walks all its descriptors pays for
+// each: it gets the limit lol was started with.
+void set_open_files(rlim_t soft) noexcept;
+
+// In a forked child, right before its exec: closing what lol had open may need lol's own limit.
+// Async-signal-safe. Best effort: with a limit the kernel refuses the program still runs.
+void limit_open_files() noexcept;
 
 // Who is told of a program's process group, so that it ends with lol. `started` is called before
 // the program runs, `ended` before its leader is reaped: after that the id may be another group's.

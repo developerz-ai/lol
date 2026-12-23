@@ -2334,7 +2334,8 @@ TEST_CASE("loop: after a hand-over, reading again what the summary took is no lo
             Messages before; // enough of a conversation to be worth a hand-over
             before.push_back(user_message("plan it"));
             before.push_back(say(std::string(300'000, 'x')));
-            CHECK(agent.restore(std::move(before)));
+            const bool restored = agent.restore(std::move(before)).has_value();
+            CHECK(restored);
             auto end = co_await agent.run("go on");
             CHECK(end.status == TurnEnd::Status::end_turn);
         }(ex, rig, compactor, hand_over);

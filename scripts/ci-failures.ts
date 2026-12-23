@@ -26,7 +26,7 @@ later one:
     the cause, deduped, at most 40 lines: compiler and clang-tidy errors (file:line: message),
     Catch2 FAILED blocks (assertion and expansion), ctest's failed list, sanitizer reports (the
     report line, three frames, SUMMARY), bin/setup missing: lines, GitHub's error annotations;
-    when none of these is found, the log's last 15 lines
+    else what the stage itself printed as its errors; else the log's last 15 lines
     rerun: gh run rerun <run> --job <job>
 It says what failed, never whether a re-run would pass: that is your call. Logs are read per
 invocation, streamed and dropped (only the lines above are kept); nothing is cached.

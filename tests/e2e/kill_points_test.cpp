@@ -150,8 +150,7 @@ TEST_CASE("e2e: lol killed while any of its commands runs goes on with that comm
         auto lol = world.start(repo->root(), {"-p", "FIRST-LINE run the three steps"}, false);
         REQUIRE(lol.has_value());
         const auto ended = lol->wait(30s);
-        REQUIRE(ended.has_value());
-        REQUIRE(ended->signal == SIGKILL);
+        REQUIRE((ended.has_value() && ended->signal == SIGKILL));
 
         check_goes_on(world, *repo, model, at);
     }

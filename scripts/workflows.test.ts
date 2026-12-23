@@ -51,7 +51,7 @@ describe('ci/apt-tools.sh (CI11)', () => {
 
   const strict = '-o APT::Update::Error-Mode=any update';
   const get =
-    'apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
+    'apt-get -qq -o Dpkg::Options::=--force-unsafe-io -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
   const install = `${get} install -y --no-install-recommends --fix-broken`;
 
   /** `cached`: packages GitHub's cache restored; `broken`: they do not install. The offline install
@@ -88,6 +88,7 @@ esac`,
         APT_SOURCES_DIR: sources,
         APT_ARCHIVES: archives,
         APT_MIRRORS: join(dir, 'mirrors'),
+        MAN_DB_TRIGGER: join(dir, 'man-db'),
         LOL_APT_DEBS: debs,
       },
     });

@@ -166,7 +166,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                     .path = std::string(e.rel), .mtime_ns = e.mtime_ns, .root = &job.options.root});
                 return true;
             });
-            unreadable += stats.unreadable_dirs;
+            unreadable += stats.unreadable;
             for (auto& p : stats.pruned) {
                 pruned.push_back(job.shown.empty() ? std::move(p)
                                                    : std::format("{}/{}", job.shown, p));

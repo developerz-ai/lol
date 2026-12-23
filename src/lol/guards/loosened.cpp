@@ -978,33 +978,37 @@ private:
 
     std::vector<Loosening> out_;
     std::vector<FloorMove> moves_;
-    bool ended_ = false; // finish() was called: the next piece starts a new diff
-    std::string file_;   // the file being read, and what it had so far
-    bool added_ = false;
-    bool in_tests_ = false;    // it is a test file
-    bool in_snapshot_ = false; // it is a snapshot, and these are its lines
-    std::multiset<std::string> snapped_{};
-    std::vector<Gone> unsnapped_{};
-    bool hash_ = false; // its comments start with `#`
-    Check check_{};
+
+    // The file being read, and what it had so far.
+    std::string file_;
     Conflict conflict_{};
-    int conflicts_ = 0;       // removed `<<<<<<<` not closed yet
-    bool has_floors_ = false; // a number there can be a coverage floor
-    Floors floors_;           // coverage floors it lost
+    Check check_{};
+    Floors floors_; // coverage floors it lost
     Floors floors_come_;
     std::vector<Off> off_; // what turned a check off and is gone
     std::vector<Off> off_come_;
+    std::vector<Gone> gone_;                                   // assertions it lost
+    std::vector<Expectation> come_;                            // the ones it gained
+    std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name
+    std::multiset<std::string, std::less<>> tests_come_;
+    std::vector<Gone> unsnapped_; // of a snapshot: the lines it lost
+    std::multiset<std::string> snapped_;
+
     std::vector<std::size_t> decorators_; // of the last lines, in off_ or off_come_
     std::uint64_t decorators_place_ = 0;
     std::uint64_t place_ = 0; // where the block of changed lines being read starts
     std::uint64_t last_line_ = 0;
     std::string within_;           // the test that block is in, if it holds the test's first line
     std::size_t within_depth_ = 0; // how far that line is indented
+
+    int conflicts_ = 0;  // removed `<<<<<<<` not closed yet
+    bool ended_ = false; // finish() was called: the next piece starts a new diff
+    bool added_ = false;
+    bool in_tests_ = false; // it is a test file
+    bool in_snapshot_ = false;
+    bool hash_ = false;       // its comments start with `#`
+    bool has_floors_ = false; // a number there can be a coverage floor
     char last_kind_ = ' ';
-    std::vector<Gone> gone_;                                   // assertions it lost
-    std::vector<Expectation> come_;                            // the ones it gained
-    std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name
-    std::multiset<std::string, std::less<>> tests_come_;
     char announced_ = ' '; // the kind of the line above, when that says a test follows
 };
 

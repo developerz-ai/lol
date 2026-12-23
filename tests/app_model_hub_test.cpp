@@ -529,6 +529,12 @@ TEST_CASE("hub: a name that says no vendor is learned from the reply, once", "[a
     again.messages = request.messages;
     next.step(again);
     CHECK(next.net.calls[0].body.contains(R"("reasoning_content":"look first")"));
+
+    // The alias is moved to a model that wants no reasoning back: known from its first reply on.
+    next.net.says = {{"x-router-served-model", "gpt-6.2-sol"}};
+    next.step(again);
+    next.step(again);
+    CHECK_FALSE(next.net.calls[2].body.contains("reasoning_content"));
 }
 
 TEST_CASE("hub: an answer cached by a version that probed wrongly is not used", "[app][provider]") {

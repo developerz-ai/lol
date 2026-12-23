@@ -39,7 +39,9 @@ namespace {
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
-struct Killed {};
+struct Killed {
+    std::string call;
+};
 
 class Walk {
 public:
@@ -125,8 +127,7 @@ private:
         auto left = pick(3) == 0 ? std::optional{pick(25)} : std::nullopt;
         return [this, left](std::span<const std::string> argv, const fs::path& cwd) mutable {
             if (left && (*left)-- == 0) {
-                said("  killed before git " + argv.back());
-                throw Killed{};
+                throw Killed{argv.back()};
             }
             return p_.git.runner()(argv, cwd);
         };
@@ -145,7 +146,8 @@ private:
             }
             REQUIRE(p_.git.git(wt->path, {"branch", "--show-current"}) == "lol/" + name + "\n");
             REQUIRE(p_.git.git(wt->path, {"ls-files", "--deleted"}).empty());
-        } catch (const Killed&) { // the next one goes on
+        } catch (const Killed& killed) { // the next one goes on
+            said("  killed before git " + killed.call);
         }
     }
 
@@ -197,6 +199,8 @@ private:
     void stray(const fs::path& tree) {
         const auto branch = p_.git.git(tree, {"branch", "--show-current"});
         if (branch.empty()) {
+            said("back on its branch, " + tree.filename().string());
+            p_.git.git(tree, {"checkout", "-q", "lol/" + tree.filename().string()});
             return;
         }
         said("stray commit in " + tree.filename().string());
@@ -247,7 +251,8 @@ private:
             for (const auto& path : report->emptied) {
                 said("  emptied " + path.filename().string());
             }
-        } catch (const Killed&) { // the next one goes on
+        } catch (const Killed& killed) { // the next one goes on
+            said("  killed before git " + killed.call);
         }
     }
 

@@ -42,10 +42,10 @@ namespace {
 #define LOL_SESSION_USED "(message_count > 0 OR run_json != '')"
 
 // The used top-level sessions of scope ?1, ranked: `newest` (the one used last), `open` (a run that
-// is not done) and `kept` (such a run, judged, used since ?4 in ms; an unbound ?4 keeps none).
+// is not done) and `kept` (such a run, judged, used since ?3 in ms; an unbound ?3 keeps none).
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define LOL_SESSIONS_RANKED                                                                        \
-    "SELECT id, updated_at, newest, open, open AND judged AND updated_at >= ?4 AS kept FROM"       \
+    "SELECT id, updated_at, newest, open, open AND judged AND updated_at >= ?3 AS kept FROM"       \
     " (SELECT id, updated_at,"                                                                     \
     " ROW_NUMBER() OVER (ORDER BY updated_at DESC, id DESC) = 1 AS newest,"                        \
     " CASE WHEN status != 'done' AND json_valid(run_json)"                                         \
@@ -133,53 +133,62 @@ Result<std::vector<std::int64_t>> remove_in_txn(Db& db, std::int64_t id) {
     return ids;
 }
 
-// `claims` keeps every candidate's lock until the caller commits. `fresh`: a session that stays
-// though it is not used yet; 0 = none. An unfinished judged run used since `now` - 14 days is out
-// of the count: the cap is on the rest.
-Result<std::vector<std::int64_t>> prune_in_txn(Db& db,
-                                               std::string_view scope,
-                                               TimePoint now,
-                                               std::int64_t fresh,
-                                               int keep,
-                                               const fs::path& locks_dir,
-                                               std::vector<SessionLock>& claims) {
-    auto victims = guard([&] {
-        auto q = db.stmt("SELECT id FROM (SELECT id, updated_at FROM (" LOL_SESSIONS_RANKED
-                         ") WHERE NOT kept" LOL_SESSIONS_ORDER " LIMIT -1 OFFSET ?2)"
-                         " WHERE updated_at < ?5"
-                         " UNION ALL SELECT id FROM sessions"
-                         " WHERE scope = ?1 AND parent_id IS NULL AND id != ?3"
-                         " AND NOT " LOL_SESSION_USED);
-        q->bind(1, std::string(scope));
-        q->bind(2, keep);
-        q->bind(3, fresh);
-        q->bind(4, to_ms(now - kUnfinishedKept));
-        q->bind(5, to_ms(now - kRecentKept));
-        std::vector<std::int64_t> ids;
-        while (q->executeStep()) {
-            ids.push_back(q->getColumn(0).getInt64());
-        }
-        return ids;
+// A session retention lets go of, as it was when it was listed.
+struct Victim {
+    std::int64_t id = 0;
+    std::int64_t updated_at = 0;
+    bool used = false;
+};
+
+std::vector<Victim> victims_of(Db& db, std::string_view scope, TimePoint now, int keep) {
+    // An unfinished judged run used in the last 14 days is out of the count: the cap is on the
+    // rest.
+    auto q = db.stmt("SELECT id, updated_at, 1 FROM (SELECT id, updated_at FROM"
+                     " (" LOL_SESSIONS_RANKED ") WHERE NOT kept" LOL_SESSIONS_ORDER
+                     " LIMIT -1 OFFSET ?2) WHERE updated_at < ?4"
+                     " UNION ALL SELECT id, updated_at, 0 FROM sessions"
+                     " WHERE scope = ?1 AND parent_id IS NULL AND NOT " LOL_SESSION_USED);
+    q->bind(1, std::string(scope));
+    q->bind(2, keep);
+    q->bind(3, to_ms(now - kUnfinishedKept));
+    q->bind(4, to_ms(now - kRecentKept));
+    std::vector<Victim> out;
+    while (q->executeStep()) {
+        out.push_back({.id = q->getColumn(0).getInt64(),
+                       .updated_at = q->getColumn(1).getInt64(),
+                       .used = q->getColumn(2).getInt() != 0});
+    }
+    return out;
+}
+
+// Deletes `victim`, in a transaction of its own; nothing when somebody used it since it was listed.
+Result<std::vector<std::int64_t>> remove_unchanged(Db& db, const Victim& victim) {
+    auto txn = Txn::begin(db);
+    if (!txn) {
+        return std::unexpected(txn.error());
+    }
+    const auto same = guard([&] {
+        auto q = db.stmt("SELECT 1 FROM sessions WHERE id = ? AND updated_at = ?"
+                         " AND " LOL_SESSION_USED " = ?");
+        q->bind(1, victim.id);
+        q->bind(2, victim.updated_at);
+        q->bind(3, victim.used ? 1 : 0);
+        return q->executeStep();
     });
-    if (!victims) {
-        return victims;
+    if (!same) {
+        return std::unexpected(same.error());
     }
-    std::vector<std::int64_t> pruned;
-    for (const std::int64_t id : *victims) {
-        if (!locks_dir.empty()) {
-            auto claim = SessionLock::acquire(locks_dir, id);
-            if (!claim) {
-                continue; // open in another window (or a doubt): deleting it would lose its work
-            }
-            claims.push_back(std::move(*claim));
-        }
-        auto removed = remove_in_txn(db, id);
-        if (!removed) {
-            return removed;
-        }
-        pruned.insert(pruned.end(), removed->begin(), removed->end());
+    if (!*same) {
+        return std::vector<std::int64_t>{};
     }
-    return pruned;
+    auto removed = remove_in_txn(db, victim.id);
+    if (!removed) {
+        return removed;
+    }
+    if (auto committed = txn->commit(); !committed) {
+        return std::unexpected(committed.error());
+    }
+    return removed;
 }
 
 // Locks the session just inserted as `id`, the highest there is. Its lock can be taken although no
@@ -228,7 +237,6 @@ namespace lol::store::sessions {
 
 Result<Created>
 create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_dir) {
-    std::vector<SessionLock> claims; // released after the commit (or the rollback)
     auto txn = Txn::begin(db);
     if (!txn) {
         return std::unexpected(txn.error());
@@ -258,21 +266,13 @@ create(Db& db, const NewSession& session, TimePoint now, const fs::path& locks_d
     if (!id) {
         return std::unexpected(id.error());
     }
-    Created created{.id = *id, .pruned = {}, .lock = {}};
-    if (!session.parent_id) {
-        if (!locks_dir.empty()) {
-            auto lock = lock_new(db, locks_dir, *id);
-            if (!lock) {
-                return std::unexpected(lock.error());
-            }
-            created.id = *id;
-            created.lock.emplace(std::move(*lock));
+    Created created{.id = *id, .lock = {}};
+    if (!session.parent_id && !locks_dir.empty()) {
+        auto lock = lock_new(db, locks_dir, created.id);
+        if (!lock) {
+            return std::unexpected(lock.error());
         }
-        auto pruned = prune_in_txn(db, scope, now, *id, kSessionsKept, locks_dir, claims);
-        if (!pruned) {
-            return std::unexpected(pruned.error());
-        }
-        created.pruned = std::move(*pruned);
+        created.lock.emplace(std::move(*lock));
     }
     if (auto committed = txn->commit(); !committed) {
         return std::unexpected(committed.error());
@@ -448,17 +448,25 @@ set_model(Db& db, std::int64_t id, std::string_view model, std::string_view mode
 
 Result<std::vector<std::int64_t>>
 prune(Db& db, std::string_view scope, TimePoint now, int keep, const fs::path& locks_dir) {
-    std::vector<SessionLock> claims; // released after the commit (or the rollback)
-    auto txn = Txn::begin(db);
-    if (!txn) {
-        return std::unexpected(txn.error());
+    const auto victims = guard([&] { return victims_of(db, scope, now, keep); });
+    if (!victims) {
+        return std::unexpected(victims.error());
     }
-    auto pruned = prune_in_txn(db, scope, now, 0, keep, locks_dir, claims);
-    if (!pruned) {
-        return pruned;
-    }
-    if (auto committed = txn->commit(); !committed) {
-        return std::unexpected(committed.error());
+    std::vector<std::int64_t> pruned;
+    for (const Victim& victim : *victims) {
+        std::optional<SessionLock> claim; // let go of after the commit
+        if (!locks_dir.empty()) {
+            auto taken = SessionLock::acquire(locks_dir, victim.id);
+            if (!taken) {
+                continue; // open in another window (or a doubt): deleting it would lose its work
+            }
+            claim.emplace(std::move(*taken));
+        }
+        const auto removed = remove_unchanged(db, victim);
+        if (!removed) {
+            return removed;
+        }
+        pruned.insert(pruned.end(), removed->begin(), removed->end());
     }
     return pruned;
 }
@@ -747,16 +755,58 @@ std::vector<StoredMessage> read_messages(SQLite::Statement& q) {
     return out;
 }
 
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define LOL_MESSAGES                                                                               \
+    "SELECT id, seq, role, content_json, model, tokens_in, tokens_out, tokens_cached, complete,"   \
+    " created_at FROM messages"
+
+// One damaged page ends the reading of them all with an error. Asked for one at a time, by the ids
+// the index has, only what lies on that page is lost: such a message comes back empty.
+Result<std::vector<StoredMessage>> list_around_damage(Db& db, std::int64_t session_id) {
+    auto listed = guard([&] {
+        auto q = db.stmt("SELECT id, seq FROM messages WHERE session_id = ? ORDER BY seq");
+        q->bind(1, session_id);
+        std::vector<StoredMessage> out;
+        while (q->executeStep()) {
+            out.push_back(StoredMessage{.id = q->getColumn(0).getInt64(),
+                                        .seq = q->getColumn(1).getInt64(),
+                                        .role = {},
+                                        .content_json = {},
+                                        .model = {},
+                                        .tokens = {},
+                                        .created_at = {}});
+        }
+        return out;
+    });
+    if (!listed) {
+        return listed;
+    }
+    for (auto& message : *listed) {
+        auto row = guard([&] {
+            auto q = db.stmt(LOL_MESSAGES " WHERE id = ?");
+            q->bind(1, message.id);
+            return read_messages(*q);
+        });
+        if (row && !row->empty()) {
+            message = std::move(row->front());
+        } else if (!row && row.error().code != Code::corrupt) {
+            return row;
+        }
+    }
+    return listed;
+}
+
 } // namespace
 
 Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id) {
     auto listed = guard([&] {
-        auto q = db.stmt("SELECT id, seq, role, content_json, model, tokens_in, tokens_out,"
-                         " tokens_cached, complete, created_at FROM messages"
-                         " WHERE session_id = ? ORDER BY seq");
+        auto q = db.stmt(LOL_MESSAGES " WHERE session_id = ? ORDER BY seq");
         q->bind(1, session_id);
         return read_messages(*q);
     });
+    if (!listed && listed.error().code == Code::corrupt) {
+        listed = list_around_damage(db, session_id);
+    }
     if (!listed) {
         return listed;
     }
@@ -783,6 +833,7 @@ Result<std::vector<StoredMessage>> archived(Db& db, std::int64_t session_id) {
 
 } // namespace lol::store::messages
 
+#undef LOL_MESSAGES
 #undef LOL_SESSION_COLUMNS
 #undef LOL_SESSIONS_KEPT_FIRST
 #undef LOL_SESSIONS_ORDER

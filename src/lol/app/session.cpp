@@ -1062,6 +1062,13 @@ std::string Session::fuel() const {
     return reading ? reading->label : std::string{};
 }
 
+std::string Session::account() const {
+    const auto provider = models_->provider_of(model());
+    const auto reading = gauge_.reading(provider);
+    return reading && reading->account ? std::format("{} · {}", provider, reading->label)
+                                       : std::string{};
+}
+
 void Session::on_wake(std::function<void()> waker) {
     {
         const std::scoped_lock lock(agent_mutex_);

@@ -173,16 +173,34 @@ TEST_CASE("staffed model: what is not the pick's fault is not held against it", 
     cut.output_started = true;
     auto esc = fake_error(0, "");
     esc.kind = provider::ErrorKind::cancelled;
-    for (const auto& error : {fake_error(402, "pay"),
-                              fake_error(401, "key"),
-                              fake_error(400, "maximum context length is 1000 tokens"),
-                              cut,
-                              esc}) {
+    for (const auto& error : {fake_error(400, "maximum context length is 1000 tokens"), cut, esc}) {
         rig.hub.push(FakeProvider::Reply(std::unexpected(error)));
         CHECK_FALSE(rig.ask("r/cheap", "worker:a").has_value());
     }
     CHECK_FALSE(rig.staff.barred("r/cheap"));
     CHECK(rig.notices.empty());
+}
+
+TEST_CASE("staffed model: main answers for a pick whose account pays no more, until it does",
+          "[app][staff]") {
+    // Failure first: the worker's run ended, and an unattended one with it, though main could go
+    // on: at another provider, or for less than the dearer pick asks for.
+    Rig rig;
+    for (auto error : {fake_error(402, "can only afford 1200 tokens"), fake_error(401, "key")}) {
+        error.provider = "r";
+        error.model = "cheap";
+        rig.hub.push(FakeProvider::Reply(std::unexpected(error)));
+        CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    }
+    CHECK(rig.ask("r/cheap", "worker:a").has_value()); // topped up
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/cheap", "r/main", "r/cheap"});
+    CHECK_FALSE(rig.staff.barred("r/cheap"));
+    REQUIRE(rig.notices.size() == 1); // once, not at every call
+    CHECK(rig.notices[0].contains("r/cheap"));
+    CHECK(rig.notices[0].contains("r/main answers"));
+    // Main's own account: nobody stands in.
+    rig.hub.push(FakeProvider::Reply(std::unexpected(fake_error(402, "pay"))));
+    CHECK_FALSE(rig.ask("r/main", "main").has_value());
 }
 
 TEST_CASE("staffed model: a model the user named fails as it always did", "[app][staff]") {
@@ -242,7 +260,7 @@ TEST_CASE("staffed model: a reply that was cut off is billed, and counts toward 
     // Failure first: a planner whose replies were all cut spent without end, none of them counted.
     for (int i = 0; i < 2; ++i) {
         rig.hub.push(FakeProvider::Reply(std::unexpected(cut)));
-        (void)rig.ask("r/smart", "plan");
+        CHECK_FALSE(rig.ask("r/smart", "plan").has_value());
     }
     CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
     CHECK(rig.model.acting("r/smart", "plan") == "r/main");

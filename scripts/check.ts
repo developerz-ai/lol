@@ -96,9 +96,9 @@ The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writa
 and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
 the run ends, red or green.
 
-Several agents in one checkout: LOL_SEAT=<name> builds in build/<preset>@<name> and logs under
-tmp/lol/check@<name>/, so no two of them share a build dir. Without it, a second run in the same
-build dir waits for the first.
+Several agents in one checkout share the build dir: a second run waits for the first, then compiles
+only what changed since. LOL_SEAT=<name> builds apart, in build/<preset>@<name>, and logs under
+tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flags).
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/, scripts/, ci/ or a workflow changed, and for C++: the debug build; the touched files read

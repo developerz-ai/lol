@@ -191,15 +191,18 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
     CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
 }
 
-TEST_CASE("bash: a pkill -f that ended its own shell is said to have", "[tools][bash]") {
-    // `pkill -f "notes.web --port 876"; …` ended with exit 143 after 29 ms, and the run went
-    // looking for the reason in its server.
+TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][bash]") {
+    // `pkill -f "notes.web --port 876"; …` ended its own shell with exit 143, four times in 19
+    // runs.
     lol::test::ToolHarness h;
-    const auto r =
-        h.call(bash_tool(), cmd(std::format("pkill -f 'lol-test-{} --port'; echo on", ::getpid())));
-    CHECK(r.is_error);
-    CHECK(r.content.contains("`pkill -f` matches the command line it stands in"));
-    CHECK_FALSE(r.content.contains("\non"));
+    const auto pattern = std::format("lol-test-{} --port", ::getpid());
+    const auto r = h.call(bash_tool(),
+                          cmd(std::format("pkill -f '{0}'; pgrep -f '{0}' || echo none; env | "
+                                          "grep -c LOL_RUN; nocommand",
+                                          pattern)));
+    INFO(r.content);
+    CHECK(r.content.starts_with("exit=127\nnone\n0\n"));
+    CHECK(r.content.contains("line 2: nocommand: command not found")); // as `bash -c` counts
 }
 
 TEST_CASE("cd persists across calls", "[tools][bash]") {
@@ -1036,7 +1039,9 @@ TEST_CASE("the line that ends a piece of work runs whole: branch, tests, commit,
         CHECK_FALSE(r.is_error);
         CHECK(c.out("git log -1 --format=%s HEAD") == "c");
         CHECK(c.out("git log --oneline HEAD --not --remotes").empty()); // all of it is out
-        CHECK(std::filesystem::is_empty(c.h.pad.path()));               // nothing is left behind
+        CHECK(lol::test::run_until(                                     // nothing is left behind
+            c.h.io,
+            [&c] { return std::filesystem::is_empty(c.h.pad.path()); }));
     }
 }
 
@@ -1117,9 +1122,12 @@ TEST_CASE("a stopped line's own shell behaves as if nobody watched it", "[tools]
     CHECK(c.out("printf '1\\n2\\n' | while read -r n; do echo $n >> a.txt; git commit -qam \"$n\"; "
                 "done; git log -2 --format=%s") == "2\n1");
     // The user's own function of that name goes on being called.
-    REQUIRE(::setenv("BASH_FUNC_git%%", "() { echo mine $1; command git \"$@\"; }", 1) == 0);
-    const auto own = c.out("echo d >> a.txt; git commit -qam d; git log -1 --format=%s");
-    REQUIRE(::unsetenv("BASH_FUNC_git%%") == 0);
+    std::string own;
+    {
+        const lol::test::ScopedEnv mine{
+            {"BASH_FUNC_git%%", "() { echo mine $1; command git \"$@\"; }"}};
+        own = c.out("echo d >> a.txt; git commit -qam d; git log -1 --format=%s");
+    }
     CHECK(own == "mine commit\nmine log\nd");
     // A message with what only looks like a program's words, and one without a repository.
     CHECK_FALSE(c.run("git log --grep commit; git branch push; git branch -D push").is_error);
@@ -1174,21 +1182,19 @@ TEST_CASE("a push is not held for what came from the remote, or from before lol"
     const std::string old = "cd '" + c.h.cwd.string() + "' && echo 'K=" + kKey +
                             "' > old.txt && git add old.txt && "
                             "GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' git commit -qm old && ";
+    const auto by_hand = [](const std::string& line) {
+        INFO(line);
+        REQUIRE(std::system(line.c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    };
     // Theirs, pulled in and merged.
-    // NOLINTNEXTLINE(concurrency-mt-unsafe)
-    REQUIRE(std::system(
-                (old + "git push -q origin HEAD:theirs && git reset -q --hard HEAD~1").c_str()) ==
-            0);
+    by_hand(old + "git push -q origin HEAD:theirs && git reset -q --hard HEAD~1");
     const auto merged = c.run("echo c >> a.txt && git commit -qam c && git merge -q --no-edit "
                               "origin/theirs && git push -q");
     INFO(merged.content);
     CHECK_FALSE(merged.is_error);
     // The user's own, committed before this lol was there.
-    REQUIRE(std::system((old + "true").c_str()) != 0); // NOLINT(concurrency-mt-unsafe): the same
-    REQUIRE(std::system(("cd '" + c.h.cwd.string() +
-                         "' && echo '#' >> old.txt && "
-                         "GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' git commit -qam older")
-                            .c_str()) == 0); // NOLINT(concurrency-mt-unsafe)
+    by_hand("cd '" + c.h.cwd.string() + "' && echo 'L=" + kKey +
+            "' >> old.txt && GIT_COMMITTER_DATE='2026-01-02T03:04:05Z' git commit -qam older");
     CHECK_FALSE(c.run("git push -q").is_error);
 }
 

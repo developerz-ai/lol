@@ -1412,6 +1412,42 @@ private:
     std::atomic<bool> asked_{false};
 };
 
+asio::awaitable<CallOutcome> owner_of_src(std::shared_ptr<Hive> hive) {
+    co_return co_await task(hive, {{"prompt", "x"}, {"files_owned", boost::json::array{"src/**"}}});
+}
+
+// To worker:1, which rests, while another agent has the only slot: a follow-up, then a word more.
+// What main was told of that word, and what mail came in the end.
+asio::awaitable<std::vector<std::string>> word_to_one_in_line(std::shared_ptr<Hive> hive,
+                                                              Rig& rig) {
+    const auto box = rig.post.join("main");
+    std::vector<std::string> out;
+    (void)co_await task(hive, {{"prompt", "job"}});
+    (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    const auto nap = [&timer] {
+        timer.expires_after(2ms);
+        return timer.async_wait(asio::use_awaitable);
+    };
+    while (rig.arrived.load() == 0) {
+        co_await nap();
+    }
+    // The only slot is taken: this one stands in line.
+    (void)co_await task(hive, {{"id", "worker:1"}, {"prompt", "more"}, {"background", true}}, "f");
+    const auto word = co_await task(hive, {{"id", "worker:1"}, {"prompt", "use b"}}, "w");
+    out.push_back(word.result.content);
+    rig.release = true;
+    while (box->expected() > 0) {
+        co_await nap();
+    }
+    std::string mail;
+    for (const auto& m : box->drain()) {
+        mail += m.text + "\n";
+    }
+    out.push_back(mail);
+    co_return out;
+}
+
 } // namespace
 
 TEST_CASE("hive: a follow-up to one whose work is being looked over is told so", "[agent][hive]") {
@@ -1422,10 +1458,9 @@ TEST_CASE("hive: a follow-up to one whose work is being looked over is told so",
         git.answered = true;
         return FakeProvider::Reply(say("Status: done"));
     });
-    (void)with_hive(rig, [&git](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+    (void)with_hive(rig, [&git](std::shared_ptr<Hive> hive) {
         git.main_of = hive;
-        co_return co_await task(hive,
-                                {{"prompt", "x"}, {"files_owned", boost::json::array{"src/**"}}});
+        return owner_of_src(std::move(hive));
     });
     INFO(git.said.content);
     CHECK(git.said.is_error);
@@ -1443,36 +1478,9 @@ TEST_CASE("hive: a word to one whose follow-up waits for a slot is read when it 
                    ? calls({call("h", "hold", {})})
                    : say("Status: done, told: " + last_text(req));
     });
-    const auto said = with_hive(
-        rig, [&rig](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
-            const auto box = rig.post.join("main");
-            std::vector<std::string> out;
-            (void)co_await task(hive, {{"prompt", "job"}});
-            (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
-            asio::steady_timer timer(co_await asio::this_coro::executor);
-            const auto nap = [&timer] {
-                timer.expires_after(2ms);
-                return timer.async_wait(asio::use_awaitable);
-            };
-            while (rig.arrived.load() == 0) {
-                co_await nap();
-            }
-            // The only slot is taken: this one stands in line.
-            (void)co_await task(
-                hive, {{"id", "worker:1"}, {"prompt", "more"}, {"background", true}}, "f");
-            const auto word = co_await task(hive, {{"id", "worker:1"}, {"prompt", "use b"}}, "w");
-            out.push_back(word.result.content);
-            rig.release = true;
-            while (box->expected() > 0) {
-                co_await nap();
-            }
-            std::string mail;
-            for (const auto& m : box->drain()) {
-                mail += m.text + "\n";
-            }
-            out.push_back(mail);
-            co_return out;
-        });
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return word_to_one_in_line(std::move(hive), rig);
+    });
     // Failure first: "no agent named worker:1; live: main, worker:2".
     CHECK(said.at(0).starts_with("delivered at worker:1's next tool boundary"));
     INFO(said.at(1));

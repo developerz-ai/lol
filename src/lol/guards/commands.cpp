@@ -27,6 +27,37 @@ namespace lol::guards {
 
 namespace {
 
+// `git worktree remove --force` of one that lol did not make: git keeps it without `--force` when
+// something in it is not committed.
+std::optional<Redirect> check_worktree_removal(const GitCall& g, const Where& where) {
+    if (g.sub != "worktree" || g.args.empty() || g.args.front() != "remove" ||
+        std::ranges::none_of(g.args, [](const std::string& a) {
+            return a == "-f" || a == "--force" || a == "-ff";
+        })) {
+        return std::nullopt;
+    }
+    for (const auto& arg : g.args | std::views::drop(1)) {
+        if (arg.starts_with('-')) {
+            continue;
+        }
+        const auto path = (g.dir / home_path(arg)).lexically_normal();
+        const auto named = [&path](const std::string& words) {
+            return names(words, path.filename().string());
+        };
+        if (path.string().contains("/.claude/worktrees/") ||
+            (!where.scratch.empty() && under(path, where.scratch)) ||
+            (where.user_work != nullptr && std::ranges::any_of(where.user_work->asked, named))) {
+            continue;
+        }
+        return Redirect{std::format(
+            "refused: {} is no worktree of lol's, and with --force git deletes it with whatever is "
+            "not committed in it. Run it without --force; if git then refuses, somebody's work is "
+            "in there: leave it, and say so in the report.",
+            path.string())};
+    }
+    return std::nullopt;
+}
+
 std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
     if (g.sub != "worktree" || g.args.empty() || g.args.front() != "add" ||
         where.repo_root.empty()) {
@@ -81,17 +112,20 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
         suggestion)};
 }
 
-std::optional<Redirect> check_stash(const GitCall& g) {
+std::optional<Redirect> check_stash(const GitCall& g, const Where& where) {
     // Reading the stack takes nothing from it, and `create` makes a commit beside it.
     if (g.sub != "stash" ||
         (!g.args.empty() &&
          (g.args.front() == "list" || g.args.front() == "show" || g.args.front() == "create"))) {
         return std::nullopt;
     }
-    return Redirect{
+    return Redirect{std::format(
         "refused: git stash is one global stack shared by every agent in this checkout; another "
-        "agent's pop would take your changes. Commit them on a branch (or use a worktree under "
-        ".claude/worktrees/ for a second branch) instead."};
+        "agent's pop would take your changes. To run something on the code as it was: `mkdir -p "
+        "{0} && git archive HEAD | tar -x -C {0}`, and run it there. To put your changes aside: "
+        "commit them on a branch (or use a worktree under .claude/worktrees/ for a second "
+        "branch).",
+        shell_word((where.scratch / "base").string()))};
 }
 
 std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
@@ -132,7 +166,11 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     }
     // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
     const auto here = checkout_of(g.dir);
-    const auto current = read_head_branch(here.empty() ? where.repo_root : here);
+    const auto& root = here.empty() ? where.repo_root : here;
+    const auto current = read_head_branch(root);
+    const auto shared = [known = origin_default_branch(root)](std::string_view branch) {
+        return branch == "main" || branch == "master" || (!known.empty() && branch == known);
+    };
     auto target_of = [&current](std::string_view spec) {
         const auto colon = spec.find(':');
         std::string_view t = colon == std::string_view::npos ? spec : spec.substr(colon + 1);
@@ -143,7 +181,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     };
     for (std::size_t i = 1; i < positional.size(); ++i) {
         const std::string_view spec = positional[i];
-        if ((deleting || spec.starts_with(':')) && default_branch(target_of(spec))) {
+        if ((deleting || spec.starts_with(':')) && shared(target_of(spec))) {
             return Redirect{std::format(
                 "refused: this push deletes {} on the remote, the shared default branch. Delete "
                 "a feature branch by name; the default branch stays.",
@@ -172,7 +210,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         }
     }
     for (const auto& t : forced_targets) {
-        if (default_branch(t)) {
+        if (shared(t)) {
             return Redirect{std::format(
                 "refused: force-push to {} rewrites the shared default branch. Push your work to a "
                 "feature branch and open a PR; if history must change, revert with a new commit.",
@@ -199,13 +237,14 @@ std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
     for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
         const auto& w = parsed.commands[at];
         const auto i = command_index(w);
-        if (i < w.size() && basename(w[i]) == "watch") {
+        const std::span before(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < w.size() && basename(w[i]) == "watch" &&
+            !std::ranges::contains(before, "timeout")) {
             return Redirect{std::string(kAdvice)};
         }
         // Only the word in command position counts (behind do/then/!/env…): `echo for sleep done`
         // is an echo, not a loop.
         const auto word = i < w.size() ? basename(w[i]) : std::string_view();
-        const std::span before(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i));
         if (std::ranges::contains(before, "while") || std::ranges::contains(before, "until")) {
             // `while sleep 5; do …`: the condition itself is the sleep
             loops.push_back(word == "sleep"  ? Loop::sleeps
@@ -488,9 +527,13 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
         }
         const auto inner =
             depth < 3 && i < w.size() ? parse_commands(inner_line(parsed, at, i)) : Parsed{};
+        // `timeout 60 bash -c 'until …; do sleep 1; done'` has an end.
+        const bool bounded = std::ranges::contains(std::span(w).first(i), "timeout");
         for (const auto& where : wheres) {
             if (!inner.commands.empty()) {
-                if (auto v = inspect_one(inner, where, depth + 1); !allowed(v)) {
+                auto there = where;
+                there.background = there.background || bounded;
+                if (auto v = inspect_one(inner, there, depth + 1); !allowed(v)) {
                     return v;
                 }
             }
@@ -498,7 +541,10 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             if (!g) {
                 continue;
             }
-            for (auto r : {check_worktree(*g, where), check_stash(*g), check_push(*g, where)}) {
+            for (auto r : {check_worktree(*g, where),
+                           check_worktree_removal(*g, where),
+                           check_stash(*g, where),
+                           check_push(*g, where)}) {
                 if (r) {
                     return *r;
                 }

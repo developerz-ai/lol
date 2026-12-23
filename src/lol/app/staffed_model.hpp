@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -53,14 +54,16 @@ private:
     [[nodiscard]] bool over_limit(std::string_view agent) const; // under mutex_
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
+    void say_stands_in(const std::string& ref, const provider::Error& why);
 
     Deps deps_;
     const StaffLimits limits_;
     mutable std::mutex mutex_;
     double plan_spent_ = 0;
     double above_spent_ = 0;
-    bool told_ = false;     // the notice that a limit is reached
-    bool planning_ = false; // the one that says who plans
+    bool told_ = false;             // the notice that a limit is reached
+    bool planning_ = false;         // the one that says who plans
+    std::set<std::string> refused_; // whose account was refused in this run, each told once
 };
 
 } // namespace lol::app

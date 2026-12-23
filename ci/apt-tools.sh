@@ -10,11 +10,9 @@
 # Each step gets 3 tries, 10 s and 30 s apart, and a limit: what a slow mirror has sent by then is
 # kept, and the next try asks another one.
 set -euo pipefail
-key=
-if [[ ${1:-} == --key ]]; then key=1; shift; fi
 (($#)) || { echo "usage: ci/apt-tools.sh [--key] <package>..." >&2; exit 64; }
 here=$(dirname "$0")
-if [[ -n $key ]]; then
+if [[ $1 == --key ]]; then
   how=$(echo "$* ${ImageOS:-} ${ImageVersion:-}" | cat - "$here/apt-tools.sh" "$here/llvm-apt.sh" | sha256sum)
   echo "apt-${how%% *}"
   exit 0
@@ -23,13 +21,16 @@ sources=${APT_SOURCES_DIR:-/etc/apt/sources.list.d}
 mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt} # GitHub's image: Azure's first, then Ubuntu's
 archives=${APT_ARCHIVES:-/var/cache/apt/archives}
 debs=${LOL_APT_DEBS:-}
+# A runner lives for one job: no sync to disk after each file, no index of manual pages nobody reads.
+fast=(-o Dpkg::Options::=--force-unsafe-io)
+sudo rm -f "${MAN_DB_TRIGGER:-/var/lib/man-db/auto-update}"
 
 if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
   # Not dpkg: apt puts them in order, and changes nothing when one is missing. With no package lists
   # it has these files alone to choose from, so it asks no mirror. By name too: what the files lack
   # and the image has not fails here.
   none=$(mktemp -d)
-  sudo apt-get -qq install -y --no-install-recommends -o Dir::State::Lists="$none" "$debs"/*.deb \
+  sudo apt-get -qq "${fast[@]}" install -y --no-install-recommends -o Dir::State::Lists="$none" "$debs"/*.deb \
     "$@" >/dev/null && exit 0
   echo "apt-tools: the cached packages do not install here, asking the mirrors" >&2
   rm -f "$debs"/*.deb
@@ -55,7 +56,7 @@ try() {
   echo "apt-tools: $what failed 3 times" >&2
   return 1
 }
-get=(apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
+get=(apt-get -qq "${fast[@]}" -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 install=(install -y --no-install-recommends --fix-broken)
 # An index that did not come is only a warning to apt.
 try 90 "apt-get update" "${get[@]}" -o APT::Update::Error-Mode=any update

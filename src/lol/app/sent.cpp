@@ -22,9 +22,9 @@ std::string text_of(const json::object& o, std::string_view key) {
 std::optional<std::uint64_t> hash_of(const json::object& o, std::string_view key) {
     const auto text = text_of(o, key);
     std::uint64_t value = 0;
-    const auto* const end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
-    return ec == std::errc{} && ptr == end ? std::optional{value} : std::nullopt;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return ec == std::errc{} && end == text.data() + text.size() ? std::optional{value}
+                                                                 : std::nullopt;
 }
 
 constexpr std::string_view kTree = "- tree";

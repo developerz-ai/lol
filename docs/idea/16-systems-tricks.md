@@ -85,7 +85,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **A program outside the tools (`git`, `gh`, `!cmd`, a key command) waits before its exec until the process guard knows its group** | lol killed between the fork and the note to the guard leaves nothing running; until the exec `PR_SET_PDEATHSIG` covers the child, after it the guard covers the whole group and asks with TERM first |
 | **Background tasks tracked in a table; all killed on session exit** (RAII owner per task) | the "leaked dev server ate the RAM" incident class |
 | **Reap through a `pidfd`** (`pidfd_open`, waited on by Asio) | no zombies, no blocking waits, no process-wide SIGCHLD handler |
-| **Raise `RLIMIT_NOFILE` to the hard limit at startup** | many MCP servers + subagents + pooled sockets won't hit 1024 |
+| **Raise `RLIMIT_NOFILE` to the hard limit at startup; every program lol starts gets the soft limit lol was started with, set right before its exec** | many MCP servers + subagents + pooled sockets won't hit 1024; a program that walks all its descriptors took 3.9 s over a million of them, 0.3 s over the user's 65,536 |
 
 ## SQLite
 | Trick | Why |
@@ -121,7 +121,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Bash output | fixed **head buffer + ring buffer** for the tail, overflow to the log file | bounded RAM for unbounded output; tail is where errors are |
 | Fuzzy model / command / file picker | **fzf-style scoring** (Smith–Waterman-like, bonuses for word starts, `/` and `-` boundaries, consecutive runs); top-k with a bounded heap | "kimi k3" finds `moonshotai/kimi-k3` first; k ≪ n keeps it O(n log k) |
 | Model ref resolution | exact **hash map** (aliases, full refs) → **suffix trie** on `/`-segments for shortest-unique-suffix → fuzzy | deterministic first, fuzzy only when needed |
-| Grep fallback / glob | **gitignore matcher compiled per dir** (rules → anchored/unanchored globs, negations ordered), cached in a dir-keyed map; a work-stealing walk on the blocking pool, the caller listing too, files handed back in sorted order; `build`, `target`, `dist`, `coverage`, `vendor`, `third_party` and `*.min.js` entered only when git tracks them, with a pruned-dirs note | ignores `node_modules`/`build` without stat-ing them; a 100k-file tree in ~0.6 s against 1.7 s single-threaded (measured 2026-12-18, a loaded 8-core box) |
+| Grep fallback / glob | **gitignore matcher compiled per dir** (rules → anchored/unanchored globs, negations ordered), inherited down the walk; each directory read whole (`getdents64`, one buffer per worker) before a name is judged, so no ignore file is asked for that is not there; a work-stealing walk on the blocking pool, the caller listing too, files handed back in sorted order, a worker woken only when one sleeps; `build`, `target`, `dist`, `coverage`, `vendor`, `third_party` and `*.min.js` entered only when git tracks them, with a pruned-dirs note | ignores `node_modules`/`build` without stat-ing them; a 100k-file tree in ~0.6 s against 1.7 s single-threaded (measured 2026-12-18, a loaded 8-core box) |
 | Context assembly | instruction files keyed by dir in a **map, loaded lazily**; skills index = sorted vector of (name, description) | O(1) lookup when a tool touches a new dir; no upfront walk |
 | Session history | `std::vector<Message>` (append-only) + per-turn **token estimate prefix sums** | compaction decisions in O(log n) (binary search the cut point), no re-counting |
 | Token estimate | bytes / 3.6 (code) or / 4 (prose), **calibrated per model** with an EWMA of the ratio from real `usage` | accurate enough to compact on time without calling a tokenizer |
@@ -134,7 +134,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | Message queue (REPL) | a line typed during a run is posted to the agent strand and queued there | Enter never blocks on a busy agent |
 | Usage totals | per-agent counters (atomics), rolled up on repaint | status line math is O(agents), not O(rows) |
 | Status/panel repaint | **line diff** against the previous frame | only changed rows are rewritten |
-| Retention | per-repo sessions ordered by `updated_at` (index): every one used in the last 7 days kept, delete beyond 4 past that ([decision 020](../decisions/020-session-retention.md)) | O(log n) per new session |
+| Retention | per-repo sessions ordered by `updated_at` (index): every one used in the last 7 days kept, delete beyond 4 past that ([decision 020](../decisions/020-session-retention.md)), once a day | a start deletes nothing; one short transaction per session, so a save never waits for the job |
 
 Logic rules that go with them:
 - Pure functions for everything decidable without I/O (parsing, matching, resolution, scoring, rendering, ETA, verdict parsing): table-driven tests, fuzzed where input is external (SSE, tool args, config).

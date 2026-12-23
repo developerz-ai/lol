@@ -605,7 +605,6 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         std::pmr::monotonic_buffer_resource arena(&pool_);
         if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
             before = context_tokens();
-            show_rules_again();
         }
     }
     const auto growth = before - settled_;
@@ -680,7 +679,8 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     if (summarised) {
         settled_ = after;
         settling_ = true;
-        unsent_.clear(); // the summary's pins hold them: read, whatever an Esc does now
+        unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
+        spec_.instructions = rules_; // a directory's went with it: its next touch shows them again
         if (!spec_.next_tail.empty()) {
             spec_.system_tail = std::exchange(spec_.next_tail, {});
             take_tools(); // another prefix; the summary left no thinking that was bound to the old
@@ -689,12 +689,7 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
     brought_.clear();
     seen_results_.clear();
-    show_rules_again();
     services_.observer.on_compact(spec_.name, before, after);
-}
-
-void Agent::show_rules_again() {
-    spec_.instructions = rules_;
 }
 
 // Bound to Esc like the stream, and checked again: compaction may be what Esc hit.

@@ -15,14 +15,7 @@ import {
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
-import {
-  buildName,
-  build as buildTargets,
-  compileEntries,
-  configure,
-  real,
-  useSeat,
-} from './lib/cmake';
+import { buildName, build as buildTargets, compileEntries, configure, useSeat } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, shutdown, usage } from './lib/exit';
 import { Git } from './lib/git';
@@ -43,6 +36,7 @@ import {
   forClang,
   KEEP_MS,
   type KeyInputs,
+  real,
   rerooted,
   splitHeaders,
   TICK_MS,
@@ -52,6 +46,7 @@ import {
   Uncacheable,
   unrooted,
 } from './lib/tidy-cache';
+import { filter, judge, type Verdict } from './lib/tidy-judge';
 import { configureLine, jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const HELP = `Usage: bin/tidy [--preset <name>] (--all | file...) | bin/tidy --self-test | bin/tidy -h
@@ -87,71 +82,13 @@ other: findings`;
 const SCRIPT = 'bin/tidy';
 const say = (text: string): void => void process.stderr.write(`${SCRIPT}: ${text}\n`);
 
-// ---- the filter -----------------------------------------------------------------------------
-
-const FINDING = /^(\/[^:]+):[0-9]+:[0-9]+: (?:warning|error): /;
-const TALLY =
-  /^[0-9]+ (?:warnings?|errors?)(?: and [0-9]+ errors?)? generated|^Suppressed |^Use -header-filter/;
-
 /**
- * Two verified analyzer false positives inside third-party headers are still reported when their
- * path passes through our code (such a note overrides HeaderFilterRegex), and the header can be
- * neither fixed nor NOLINTed from here, so exactly these are dropped with their notes:
- *   boost/asio/   core.CallAndMessage, core.NullDereference: the analyzer does not model C++20
- *                 coroutine promises, so every co_await sees an "uninitialized" frame pointer
- *   catch2/       optin.core.EnumCastOutOfRange: REQUIRE_FALSE ORs ResultDisposition flags
- * Any other finding, in any file, stays.
+ * sha256 of what decides clean or red from clang-tidy's output, as this process loaded it. Those two
+ * files and not this one: an edit here once sent all 536 files through clang-tidy again (#152).
  */
-export function filter(
-  log: string,
-  root: string,
-): { log: string; errors: number; dropped: number } {
-  const kept: string[] = [];
-  let errors = 0;
-  let dropped = 0;
-  let drop = false;
-  for (const line of log.split('\n')) {
-    const path = FINDING.exec(line)?.[1];
-    if (path !== undefined) {
-      const ours = path.startsWith(`${root}/src/`) || path.startsWith(`${root}/tests/`);
-      const asio =
-        path.includes('/include/boost/asio/') &&
-        /\[clang-analyzer-core\.(CallAndMessage|NullDereference)[\],]/.test(line);
-      const catch2 =
-        path.includes('/include/catch2/') &&
-        /\[clang-analyzer-optin\.core\.EnumCastOutOfRange[\],]/.test(line);
-      drop = !ours && (asio || catch2);
-      if (drop) dropped += 1;
-      else if (line.includes(': error: ')) errors += 1;
-    } else if (TALLY.test(line)) drop = false;
-    else if (line.startsWith('Error while processing ')) {
-      drop = false;
-      errors += 1;
-    }
-    if (!drop) kept.push(line);
-  }
-  return { log: kept.join('\n'), errors, dropped };
-}
-
-export interface Verdict {
-  readonly clean: boolean;
-  readonly log: string;
-  readonly dropped: number;
-}
-
-/**
- * Clean only when clang-tidy ran to completion (exit 1 = findings) and every error it reported was
- * a dropped third-party finding. A crash, a signal or one kept error is red.
- */
-export function judge(code: number, output: string, root: string): Verdict {
-  if (code === 0) return { clean: true, log: output, dropped: 0 };
-  const { log, errors, dropped } = filter(output, root);
-  return { clean: code === 1 && errors === 0 && dropped > 0, log, dropped };
-}
-
-/** sha256 of what decides clean or red from clang-tidy's output, as this process loaded it. */
-const JUDGE = [import.meta.path, join(import.meta.dir, 'lib/tidy-cache.ts')]
-  .reduce((hash, path) => hash.update(readFileSync(path)), new Bun.CryptoHasher('sha256'))
+const JUDGE = ['tidy-judge.ts', 'tidy-cache.ts']
+  .map((name) => readFileSync(join(import.meta.dir, 'lib', name)))
+  .reduce((hash, text) => hash.update(text), new Bun.CryptoHasher('sha256'))
   .digest('hex');
 
 // ---- the run --------------------------------------------------------------------------------

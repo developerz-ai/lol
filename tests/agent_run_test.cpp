@@ -47,6 +47,7 @@ struct Rig {
     std::function<std::vector<std::string>()> running{};
     std::function<asio::awaitable<std::string>()> loosened{};
     std::function<asio::awaitable<std::string>()> hosts{};
+    std::function<asio::awaitable<std::string>()> data{};
     std::vector<std::string> models_after{};
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
@@ -99,6 +100,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.running = r.running;
             judging.loosened = r.loosened;
             judging.hosts = r.hosts;
+            judging.data = r.data;
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
             r.history_after = agent.history();
@@ -868,6 +870,13 @@ TEST_CASE("run: a question is sent back once, without a rung, and its answer sta
         rig.shell.on("git diff --numstat", 0, std::string("1\t0\ta.cpp\0", 10));
         (void)drive_rig(rig, "how does lol decide a run is done?");
         CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
+    }
+    SECTION("only a data file, which git ignores: work too, and the judge is told") {
+        std::string rows = "rows-of-app.db";
+        rig.data = [&rows] { return said(rows); };
+        (void)drive_rig(rig, "how does lol decide a run is done?");
+        CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
+        CHECK(last_text(rig.judge_model.requests()[0]).contains(rows));
     }
 }
 

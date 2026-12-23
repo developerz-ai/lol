@@ -129,8 +129,14 @@ std::string read_head_branch(const std::filesystem::path& repo_root) {
     return b;
 }
 
-bool default_branch(std::string_view b) {
-    return b == "main" || b == "master";
+std::string origin_default_branch(const std::filesystem::path& root) {
+    const auto git = root.empty() ? std::filesystem::path() : git_dir(root);
+    if (git.empty()) {
+        return {};
+    }
+    constexpr std::string_view kRef = "ref: refs/remotes/origin/";
+    const auto head = first_line(common_dir(git) / "refs" / "remotes" / "origin" / "HEAD");
+    return head.starts_with(kRef) ? head.substr(kRef.size()) : std::string();
 }
 
 std::filesystem::path checkout_of(std::filesystem::path dir) {

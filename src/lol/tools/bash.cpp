@@ -540,13 +540,9 @@ bool in_repo(const std::filesystem::path& dir, const std::filesystem::path& repo
            search::within(dir.lexically_normal(), std::filesystem::weakly_canonical(repo_root, ec));
 }
 
-ToolResult finished(const Job& job, std::string_view command, Ctx& ctx) {
+ToolResult finished(const Job& job, Ctx& ctx) {
     const auto& r = job.result();
     auto text = render_job(job);
-    if (r.term_signal != 0 && !r.killed_by_lol && command.contains("pkill -f")) {
-        text += "\n[`pkill -f` matches the command line it stands in, and ended this very command: "
-                "stop a task by its group (kill -TERM -<pgid>), or break the pattern (`[n]ame`)]";
-    }
     if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
         if (in_repo(*r.cwd, ctx.repo_root)) {
             ctx.cwd = *r.cwd;
@@ -593,19 +589,19 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
                               .background = background || static_cast<bool>(until),
                               .known = known};
     const auto verdict = guards::inspect_command(command, where);
-    if (const auto* r = std::get_if<guards::Redirect>(&verdict)) {
-        co_return fail(r->message);
-    }
-    auto stops = guards::git_stops(command, known);
-    if (!stops.refusal.empty()) {
-        co_return fail(std::move(stops.refusal));
+    const auto stops = guards::git_stops(command, known);
+    const auto* const redirect = std::get_if<guards::Redirect>(&verdict);
+    if (const auto& why = redirect != nullptr ? redirect->message : stops.refusal; !why.empty()) {
+        // Said last, too: after a refusal in the middle of a line an agent went to look which of
+        // its steps had run.
+        co_return fail(why + "\nNothing of this call ran.");
     }
     auto env = child_environment({.strip = svc.secret_env,
                                   .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
                                           std::format("LOL_TOOL_CALL_ID={}", ctx.call_id)}});
-    // A loss of the user's files their own words asked for: a copy first, named in the result.
+    // A loss of the user's files that may happen: a copy first, named in the result.
     std::string kept;
-    if (const auto* a = std::get_if<guards::Allow>(&verdict); a != nullptr && !a->keep.empty()) {
+    if (const auto* a = std::get_if<guards::Allow>(&verdict)) {
         auto copied = guards::keep_copies(*a, where);
         if (!copied) {
             co_return fail(std::move(copied.error()));
@@ -643,8 +639,9 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
 
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
-    std::vector<std::string> argv{
-        "bash", "-c", wrap(command, heavy, stop ? stop->prelude(stops) : "")};
+    // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
+    env.push_back("__LOL_RUN=" + wrap(command, heavy, stop ? stop->prelude(stops) : ""));
+    std::vector<std::string> argv{"bash", "-c", R"(eval "unset __LOL_RUN; $__LOL_RUN")"};
     std::unique_ptr<HeavyLease> lease;
     std::chrono::steady_clock::duration waited_in_queue{};
     if (weight == Weight::heavy && svc.bash.external_heavy) {
@@ -732,7 +729,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         // The fast-fail window only: a match in it is reported by the reminder below.
         const auto start = co_await (*job)->wait_for(svc.bash.fast_fail_window);
         if (start.settled) { // died at once: bad flag, port in use
-            co_return with_kept(ended(finished(**job, command, ctx)));
+            co_return with_kept(ended(finished(**job, ctx)));
         }
         if (auto adopted = svc.tasks.adopt(id, *job, description, ctx.agent.reminders); !adopted) {
             co_return fail(adopted.error());
@@ -757,7 +754,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     std::string serving; // the addresses a quiet command listens on: a server
     const auto waited = co_await wait_unless_server(*job, svc, weight == Weight::light, serving);
     if (waited.settled) {
-        auto r = finished(**job, command, ctx);
+        auto r = finished(**job, ctx);
         if (waits_for_line && !waited.matched) {
             r.content += "\n[until never matched]";
         }
@@ -815,6 +812,11 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
 } // namespace
 
 Tool bash_tool() {
+    // Git's clock may tick a moment behind this one.
+    const auto started = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count() -
+                         1;
     return Tool{
         .name = "bash",
         .description =
@@ -837,10 +839,7 @@ Tool bash_tool() {
             },
             "required": ["command"]
 })json"),
-        .run = [started = std::chrono::duration_cast<std::chrono::seconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count()](const Args& args,
-                                        Ctx& ctx) { return run_bash(args, ctx, started); },
+        .run = [started](const Args& args, Ctx& ctx) { return run_bash(args, ctx, started); },
     };
 }
 

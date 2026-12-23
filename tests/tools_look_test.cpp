@@ -13,6 +13,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -165,6 +166,29 @@ TEST_CASE("look: a browser that exits at once says what it printed", "[tools][we
     check_nothing_left(traces, profile);
 }
 
+TEST_CASE("look: a browser whose system libraries are missing says which, and the way out",
+          "[tools][web][look]") {
+    // As the loader prints it: Playwright's download on a machine without them.
+    const auto line = GENERATE(as<std::string>(),
+                               "chrome: error while loading shared libraries: libglib-2.0.so.0: "
+                               "cannot open shared object file: No such file or directory",
+                               "Error loading shared library libglib-2.0.so.0: No such file or "
+                               "directory (needed by chrome)");
+    lol::test::TempDir bin;
+    const auto exe = test::put(bin, "chromium", "#!/bin/sh\necho '" + line + "' >&2\nexit 127\n");
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
+    CHECK(r.is_error);
+    CHECK(r.content == "## http://127.0.0.1:1/\nerror: chrome cannot start: " + line +
+                           ": as root, npx playwright install-deps chromium; without root, use a "
+                           "browser MCP tool if you have one, else go on without a browser and say "
+                           "so in your report");
+}
+
 TEST_CASE("look: a page that never loads stops at the limit and kills the browser",
           "[tools][web][look]") {
     lol::test::TempDir dir;
@@ -200,11 +224,12 @@ TEST_CASE("look: a page that stands still in an alert() is let go on", "[tools][
     Traces traces;
     boost::asio::io_context ioc;
     const auto profile = dir.path() / "profile";
-    (void)lol::test::net::run(
+    const auto got = lol::test::net::run(
         ioc,
         look_once({.exe = exe, .profile_dir = profile, .hooks = traces.hooks(), .page_limit = 2s},
                   "http://127.0.0.1:1/",
                   tools::web::kDesktop));
+    CHECK_FALSE(got.has_value()); // this fake loads nothing: the answer is what is asked for
     const auto calls = devtools.calls();
     const auto answer = std::ranges::find_if(
         calls, [](const auto& c) { return c.at("method") == "Page.handleJavaScriptDialog"; });
@@ -265,8 +290,9 @@ TEST_CASE("web look: no browser on the machine says how to get one", "[tools][we
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content == "web: no Chrome or Chromium: npx playwright install chromium, or a browser "
-                       "MCP");
+    CHECK(r.content == "web: no Chrome or Chromium: as root, npx playwright install --with-deps "
+                       "chromium; without root, use a browser MCP tool if you have one, else go on "
+                       "without a browser and say so in your report");
     // true is taken as "desktop": the shape a model may send
     const auto alias =
         h.call(tools::web_tool(),

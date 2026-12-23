@@ -520,8 +520,9 @@ jobs:
 
   # The nightly fuzz run: every libFuzzer target in tests/fuzz/ for 5 minutes, on a Clang ASan+UBSan
   # build (ci/fuzz.sh). A target fills a core, so four machines take a quarter of them each: on one
-  # they took 20 minutes, after a build of 15 that no cache helped. Not a PR gate: every build replays each seed corpus once
-  # (ctest label fuzz). A crash's input is kept as an artifact; its verdict reaches `nightly`.
+  # they took 20 minutes, after a build of 15 that no cache helped. Not a PR gate: every build replays
+  # each seed corpus once (ctest label fuzz). A crash's input is kept as an artifact; its verdict
+  # reaches `nightly`.
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

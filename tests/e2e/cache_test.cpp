@@ -4,6 +4,7 @@
 // and a summary's own request. Read from the bodies the real binary sends.
 #include "lol/store/db.hpp"
 
+#include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
@@ -18,6 +19,8 @@
 #include <cstddef>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,9 +156,15 @@ struct World {
     std::unique_ptr<FixtureRepo> repo;
     std::unique_ptr<LolWorld> world;
 
-    void start() {
+    using Between = std::function<HttpResponse(const Responder&, const HttpRequest&)>;
+
+    // `between`: answers a request itself, or hands it to the script.
+    void start(Between between = [](const Responder& answer, const HttpRequest& r) {
+        return answer(r);
+    }) {
         model.judge({ScriptedModel::met()}).reasons();
-        auto fake = FakeProvider::start(model.responder());
+        auto fake = FakeProvider::start([answer = model.responder(), between = std::move(between)](
+                                            const HttpRequest& r) { return between(answer, r); });
         REQUIRE(fake.has_value());
         provider = std::move(*fake);
         auto made = FixtureRepo::create("calc", {.with_origin = false});
@@ -224,7 +233,7 @@ TEST_CASE("e2e: a history that is not stored as it was sent is sent as new", "[e
     // The key a command printed is masked in lol.db: the thinking after it was signed behind the
     // key, and the vendor refuses it behind the mask.
     World w;
-    w.model.main({{bash("a1", "printenv ANTHROPIC_API_KEY")},
+    w.model.main({{bash("a1", "echo e2e-not-a-real-key")},
                   {Think{"after the key"}, bash("a2", "true")},
                   {done("one")},
                   {done("two")}});
@@ -302,19 +311,35 @@ TEST_CASE("e2e: agents of one role share their prompt and tools", "[e2e][cache]"
 }
 
 TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "[e2e][cache]") {
+    // Failure first: old tool output was cut from the history before the summary was asked for, so
+    // the summary paid the full price for a context that was cached a moment before.
+    constexpr int kFiles = 20;
     World w;
     std::vector<ScriptedModel::Turn> turns;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < kFiles; ++i) {
         turns.push_back(
             {Think{std::format("t{}", i)},
              Call{std::format("r{}", i), "read", std::format(R"({{"path":"big{}.txt"}})", i)}});
     }
     turns.push_back({done("read")});
     w.model.main(turns).context(100'000).counts_input();
-    w.start();
-    for (int i = 0; i < 9; ++i) {
-        std::ofstream(w.repo->root() / std::format("big{}.txt", i))
-            << std::string(40'000, static_cast<char>('a' + i)).insert(20'000, 1, '\n');
+    bool summed_up = false; // main is done then: its turns are counted by the history it has left
+    w.start([&summed_up](const Responder& answer, const HttpRequest& r) {
+        if (summed_up && r.body.contains("\"tools\"") && !r.body.contains(kSummary)) {
+            const std::vector<Block> last{done("read")};
+            return HttpResponse{.status = 200,
+                                .content_type = "text/event-stream",
+                                .body = anthropic_sse(last, "claude-opus-5-5"),
+                                .event_gap = {}};
+        }
+        summed_up = summed_up || r.body.contains(kSummary);
+        return answer(r);
+    });
+    for (int i = 0; i < kFiles; ++i) {
+        std::ofstream out(w.repo->root() / std::format("big{}.txt", i));
+        for (int line = 0; line < 400; ++line) {
+            out << std::format("line {} of file {}: some words to read\n", line, i);
+        }
     }
     w.run({"-p", "read them all"});
     const auto all = all_of(w.provider->requests());
@@ -322,9 +347,11 @@ TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "
         std::ranges::find_if(all, [](const Asked& a) { return a.raw.contains(kSummary); });
     REQUIRE(summary != all.end());
     REQUIRE(summary != all.begin());
-    check_repeats(*std::prev(summary), *summary);
+    const auto before = std::prev(summary);
+    check_repeats(*before, *summary);
     const auto after = std::ranges::find_if(
         std::next(summary), all.end(), [](const Asked& a) { return a.main(); });
     REQUIRE(after != all.end());
-    CHECK(after->stable == std::prev(summary)->stable);
+    CHECK(after->stable == before->stable);
+    CHECK(after->messages.size() < before->messages.size());
 }

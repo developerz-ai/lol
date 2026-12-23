@@ -93,7 +93,7 @@ std::string clean(std::string_view text) {
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (text[i] == '<') {
             const auto tag = text.substr(i + 1, 64); // a mark is short
-            const auto name = tag.substr(tag.starts_with('/') ? 1 : 0);
+            const auto name = tag.substr(tag.starts_with('/') ? 1UZ : 0UZ);
             const auto end = tag.find('>');
             if (end != std::string_view::npos &&
                 std::ranges::contains(kMarks, name.substr(0, name.find_first_of(" />")))) {

@@ -150,15 +150,17 @@ constexpr std::string_view kOneReport =
 // ladder's rungs are about work.
 constexpr int kAnswerRounds = 1;
 
-// Did this request change a file? Not its PRs: they are the session's, so a question after a run
-// that opened one has some.
+// Did this request change a file, a data file that git ignores included? Not its PRs: they are the
+// session's, so a question after a run that opened one has some.
 bool changed_something(const Evidence& evidence) {
-    return !evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: ");
+    return !evidence.data.empty() ||
+           (!evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: "));
 }
 
 // The change and the run's PRs: what a report tells of.
 std::uint64_t what_stands(const Evidence& evidence) {
-    return fnv1a(std::to_string(evidence.diff_hash), fnv1a(evidence.diff_stat + evidence.ledger));
+    return fnv1a(std::to_string(evidence.diff_hash),
+                 fnv1a(evidence.diff_stat + evidence.ledger + evidence.data));
 }
 
 // Are these the gaps of the round before? A judge words one gap anew each time.
@@ -549,6 +551,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 co_return cancelled();
             }
             collected->hosts = std::move(line).value_or(""); // the callback logs why
+        }
+        if (judging->data) {
+            auto rows = co_await on_behalf(agent, judging->data());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->data = std::move(rows).value_or(""); // the same
         }
         if (judging->checks) {
             auto checks = co_await on_behalf(agent, judging->checks());

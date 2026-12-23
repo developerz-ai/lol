@@ -709,27 +709,17 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
             // The files are read and searched side by side. The first past max is only known in
             // their order: each keeps what the whole call may show, and take() cuts.
             .prepare = [&](const WalkEntry& e) -> std::shared_ptr<void> {
-                static const auto nothing = std::make_shared<Searched>();
-                auto found = search_file(e.path(), *matcher, q.context, max);
-                const bool empty = found.what == Searched::What::binary ||
-                                   (found.what == Searched::What::done && found.lines.empty());
-                return empty ? nothing : std::make_shared<Searched>(std::move(found));
+                return std::make_shared<Searched>(search_file(e.path(), *matcher, q.context, max));
             },
             .pool = q.pool,
             .stop = q.stop};
         options.enter = gate;
         const auto stats = walk(options, [&](const WalkEntry& e) {
             const auto found = std::static_pointer_cast<Searched>(e.prepared);
-            if (!found) { // out of memory while it was read
-                ++unreadable;
-                return true;
-            }
-            if (found->what == Searched::What::done && found->matches == 0) {
-                return true;
-            }
-            return take(e.path(), std::move(*found));
+            // Without an answer it could not be read: the walk has counted it.
+            return !found || take(e.path(), std::move(*found));
         });
-        unreadable += stats.unreadable_dirs;
+        unreadable += stats.unreadable;
         if (const auto note = pruned_note(stats.pruned); !note.empty() && !out.more) {
             out.notes.push_back(note);
         }

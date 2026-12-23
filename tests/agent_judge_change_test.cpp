@@ -115,6 +115,19 @@ TEST_CASE("evidence: a call that does not look at the tree is never stale, nor n
         "→ ok\n"));
 }
 
+// Seen: "rows untouched" in a report, after the run had added and deleted rows in the user's own
+// database. git ignores it, so no diff shows that.
+TEST_CASE("evidence: a data file that changed is shown to the judge, and is a new fact",
+          "[agent][judge]") {
+    Evidence ev;
+    const auto before = ev.fingerprint();
+    CHECK_FALSE(ev.render().contains("Data files"));
+    ev.data = "data/todo.db";
+    CHECK(ev.render().contains("\nData files in the checkout, also ones git ignores, that changed "
+                               "while the run worked (lol compared them):\ndata/todo.db\n"));
+    CHECK(ev.fingerprint() != before);
+}
+
 // Seen: "no call looked at CI after the push" of a run whose origin was a directory. It then
 // reported a green CI that nothing had shown.
 TEST_CASE("evidence: a remote that no forge serves is said, so nobody looks for its CI",

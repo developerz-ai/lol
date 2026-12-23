@@ -8,6 +8,7 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <csignal>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 using namespace lol::e2e;
@@ -458,4 +460,40 @@ TEST_CASE("e2e: without a login a merge nobody can follow is said to be unknown"
     INFO(show(*done));
     CHECK(done->err.starts_with(
         "unknown   whether a PR was merged: true || gh pr merge \"$PR\" --squash\nlol: done · "));
+}
+
+TEST_CASE("e2e: a run that --max-cost cut short says so in its report", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10'000); // $1.62 a call
+    const auto r = rig(std::move(model));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-cost", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    CHECK(cut->exit.code == 3);
+    CHECK(cut->out.starts_with("stopped: --max-cost reached\n\n"));
+    CHECK(cut->err.contains("lol: stopped at a budget cap (--max-cost)\n"));
+}
+
+TEST_CASE("e2e: a database the run wrote to is named, also one git ignores", "[e2e]") {
+    const auto [command, told] = GENERATE(std::tuple{"printf x >> instance/app.sqlite", true},
+                                          std::tuple{"cat instance/app.sqlite > /dev/null", false},
+                                          std::tuple{"cp instance/app.sqlite new.sqlite", false});
+    CAPTURE(command);
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", std::format(R"({{"command":"{}"}})", command)}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    std::ofstream(r.repo.root() / ".git/info/exclude") << "*.sqlite\n";
+    std::filesystem::create_directories(r.repo.root() / "instance");
+    std::ofstream(r.repo.root() / "instance/app.sqlite") << std::string{"SQLite format 3\0", 16};
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(done->out.contains("Database files changed during this run: instance/app.sqlite.") ==
+          told);
+    CHECK(done->out.contains("Database files") == told);
 }

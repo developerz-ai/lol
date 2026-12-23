@@ -757,6 +757,66 @@ TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 7 days, w
     CHECK(sessions::get(f.db, id).error().code == Code::not_found);
 }
 
+TEST_CASE("maintenance: retention cut short keeps what it did, and the next start goes on",
+          "[store]") {
+    // `lol -p` ends while the job runs: with one transaction for all of it, every start would begin
+    // again and none would end it.
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 7; ++i) {
+        ids.push_back(f.session_in(repo));
+        f.clock.advance(std::chrono::seconds(1));
+    }
+    f.clock.advance(std::chrono::days(8));
+
+    struct Cut {
+        std::stop_source stop;
+        int deletes = 0;
+    } cut;
+
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void*, void* sql) -> int {
+            auto& at = *static_cast<Cut*>(context);
+            if (std::string_view{static_cast<const char*>(sql)}.starts_with(
+                    "DELETE FROM sessions") &&
+                ++at.deletes == 2) {
+                at.stop.request_stop(); // lol exits as the second one goes
+            }
+            return 0;
+        },
+        &cut);
+    REQUIRE(f.maintenance.claim().value());
+    const auto report = f.maintenance.run(cut.stop.get_token());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    REQUIRE(report.size() == 1);
+    REQUIRE(report[0].error.has_value());
+    CHECK(report[0].error->code == Code::interrupted);
+    CHECK(sessions::latest(f.db, repo.string()).value().size() == 6);
+    REQUIRE(f.maintenance.unclaim().value());
+
+    Maintenance next{f.db, f.paths, f.clock.now()};
+    REQUIRE(next.claim().value());
+    CHECK(next.run().front().summary == "pruned 2 sessions, dropped 0 of deleted dirs");
+    const auto left = sessions::latest(f.db, repo.string()).value();
+    REQUIRE(left.size() == 4);
+    CHECK(left.back().id == ids[3]);
+}
+
+TEST_CASE("maintenance: the empty session a killed lol left goes, an open one's stays", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const NewSession empty{.cwd = repo.string(), .repo_root = repo.string()};
+    const auto open =
+        sessions::create(f.db, empty, f.clock.at(), f.paths.locks()).value(); // holds its lock
+    const auto killed = sessions::create(f.db, empty, f.clock.at()).value().id;
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, killed).error().code == Code::not_found);
+    CHECK(sessions::get(f.db, open.id));
+}
+
 TEST_CASE("maintenance: a repo whose whole mount is missing keeps its sessions", "[store]") {
     Fixture f;
     const fs::path mount = f.dir.path() / "mnt" / "disk";

@@ -17,14 +17,16 @@ bool is_planner(std::string_view agent) {
     return agent == "plan" || agent.starts_with("plan:");
 }
 
+// Its key, or what is left on its account: the next call may find it in order again.
+bool account_refused(const provider::Error& error) {
+    return !error.output_started && (error.status == 401 || provider::out_of_credit(error));
+}
+
 // The model, or its place at the provider, and not the request, the account or the user's Esc.
 // What is retryable was retried before it got here.
 bool pick_to_blame(const provider::Error& error, const provider::Request& request) {
     if (error.output_started || error.kind == provider::ErrorKind::cancelled ||
         error.kind == provider::ErrorKind::store) {
-        return false;
-    }
-    if (error.status == 401 || error.status == 402) {
         return false;
     }
     if (error.status == 413 || provider::is_context_overflow(error)) {
@@ -111,6 +113,18 @@ void StaffedModel::say_who_plans(std::string_view ref) {
                              deps_.staff.current().line()));
 }
 
+void StaffedModel::say_stands_in(const std::string& ref, const provider::Error& why) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!refused_.insert(ref).second) {
+            return;
+        }
+    }
+    deps_.notice(std::format("{}: {} answers until that is in order",
+                             provider::describe(why),
+                             deps_.staff.running().main));
+}
+
 void StaffedModel::give_up(std::string_view ref, std::string_view why) {
     if (!deps_.staff.picked(ref) || !deps_.staff.bar(std::string{ref})) {
         return;
@@ -132,9 +146,14 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         say_who_plans(sent.model);
     }
     auto reply = co_await deps_.model.stream(sent, sink);
-    if (!reply && deps_.staff.picked(sent.model) && pick_to_blame(reply.error(), sent)) {
-        // Down for now (a 5xx, a 429, no connection): main answers this call, the pick stays.
-        if (!provider::is_retryable(reply.error())) {
+    const bool refused = !reply && account_refused(reply.error());
+    if (!reply && deps_.staff.picked(sent.model) &&
+        (refused || pick_to_blame(reply.error(), sent))) {
+        // Down for now (a 5xx, a 429, no connection), or not paid for: main answers this call, the
+        // pick stays.
+        if (refused) {
+            say_stands_in(sent.model, reply.error());
+        } else if (!provider::is_retryable(reply.error())) {
             give_up(sent.model,
                     reply.error().status != 0
                         ? std::format("HTTP {}", reply.error().status)
@@ -161,6 +180,7 @@ void StaffedModel::begin_run() {
     above_spent_ = 0;
     told_ = false;
     planning_ = false;
+    refused_.clear();
 }
 
 double StaffedModel::spent_above() const {

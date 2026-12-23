@@ -98,6 +98,16 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "git checkout -b x && npm test && git add -A && git commit -m x && git push -u origin x",
     "rm -rf __pycache__ && git checkout -b x && git commit -am x && git push && gh pr create -t x "
     "-b y",
+    // refused in four of 18 real runs, for the harmless steps in front
+    "rm -f tmp/lol/smoke.db; git add src && git commit -m 'x' -- src && git push -u origin x | "
+    "tail -2",
+    "cd sub && git fetch origin 2>&1 | tail -1; git status -sb | head -1; git rev-list --count "
+    "origin/main...main 2>/dev/null; git add a && git commit -q -m 'x' -- a && git push",
+    "sed -i 's/1/2/' ci.yml && git checkout -b x && git add a && git commit -qm 'x' -- a && git "
+    "push "
+    "-qu origin x 2>&1 | tail -3; git log --oneline -1; cargo test -q | grep -c ok; rm -rf "
+    "tmp/lol/a",
+    "(pgrep -fa 'php -S' || echo none) && git add a && git commit -qm 'x' -- a && git push -q; ls",
     "v=$(cat VERSION); git commit -am \"release $v\" && git tag \"v$v\" && git push --tags",
     "git rm old.ts && git commit -m 'chore: x' && git push",
     "git rm --cached .env && git commit -m 'chore: x' && git push",
@@ -139,6 +149,8 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "curl -sS --retry 20 --retry-delay 1 --retry-connrefused localhost:3000/health",
     "for i in 1 2 3; do curl -sf localhost:3000 && break; sleep 1; done",
     "sleep 2 && curl -s localhost:3000",
+    "timeout 60 bash -c 'until curl -sf localhost:3000; do sleep 1; done'",
+    "timeout 30 watch -n 1 make",
     "timeout 60 npm run e2e",
     "gh pr view 12 --json state",
     "gh pr checks 12",
@@ -181,6 +193,17 @@ constexpr auto kRefused = std::to_array<Refused>({
     Refused{.command = "while true; do curl -s localhost:3000 && break; sleep 2; done",
             .refused = "until:"},
     Refused{.command = "watch -n 5 make", .refused = "poll loop"},
+    // Through the wrappers a line may have around them.
+    Refused{.command = "timeout 60 git push --force origin main", .refused = "force-push"},
+    Refused{.command = "env A=1 git push -f origin main", .refused = "force-push"},
+    Refused{.command = "if git stash; then make; fi", .refused = "stash"},
+    Refused{.command = "bash -lc 'make && git stash'", .refused = "stash"},
+    Refused{.command = "eval 'git stash'", .refused = "stash"},
+    Refused{.command = "bash <<'EOF'\ngit stash\nEOF", .refused = "stash"},
+    Refused{.command = "bash <<'EOF'\nrm calc.py\nEOF", .refused = "calc.py"},
+    Refused{.command = "sudo -n bash -c 'rm -f calc.py'", .refused = "calc.py"},
+    Refused{.command = "bash -c 'while ! nc -z localhost 1; do sleep 1; done'",
+            .refused = "until:"},
     Refused{.command = "git commit -m \"fix `foo`\"", .refused = "'fix `foo`'"},
     Refused{.command = "sh -c 'git commit -am x'", .refused = "Run that line itself"},
     Refused{.command = "f=calc.py; rm \"$f\"", .refused = "calc.py"},

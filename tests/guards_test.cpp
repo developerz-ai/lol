@@ -123,6 +123,15 @@ TEST_CASE("guards: every git stash form is refused", "[guards]") {
     CHECK(message(v).find("stash") != std::string::npos);
 }
 
+TEST_CASE("guards: the stash refusal names a way to run the code as it was", "[guards]") {
+    // Seen twice: stashed for one test run on the old code, then popped.
+    auto where = repo_where();
+    where.scratch = "/r/tmp/lol";
+    CHECK(message(inspect_command("git stash -q && npm test; git stash pop -q", where))
+              .contains("`mkdir -p /r/tmp/lol/base && git archive HEAD | tar -x -C "
+                        "/r/tmp/lol/base`"));
+}
+
 TEST_CASE("guards: words that only mention stash are fine", "[guards]") {
     const auto cmd = GENERATE(std::string("echo 'git stash'"),
                               std::string("grep -r stash src"),
@@ -164,6 +173,42 @@ TEST_CASE("guards: a forced push of every branch is refused from any branch", "[
     REQUIRE_FALSE(allowed(v));
     CHECK(message(v).find("force-push to main") != std::string::npos);
     CHECK(allowed(inspect_command("git push --all origin", repo.where())));
+}
+
+TEST_CASE("guards: the default branch is the one the remote names, whatever it is called",
+          "[guards]") {
+    const Repo repo("trunk");
+    CHECK(allowed(inspect_command("git push --force", repo.where()))); // nobody says so yet
+    put(repo.dir, ".git/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/trunk\n");
+    for (const auto* line : {"git push --force",
+                             "git push -f origin x:trunk",
+                             "git push origin --delete trunk",
+                             "git push -f origin main"}) {
+        CAPTURE(line);
+        CHECK_FALSE(allowed(inspect_command(line, repo.where())));
+    }
+    CHECK(allowed(inspect_command("git push -f origin feat/x", repo.where())));
+}
+
+TEST_CASE("guards: a worktree of somebody else's is not removed by force", "[guards]") {
+    UserWork work{.root = "/r", .files = {}, .incomplete = {}};
+    const Where where{.repo_root = "/r", .cwd = "/r", .scratch = "/r/tmp/lol", .user_work = &work};
+    for (const auto* line : {"git worktree remove --force ../r-hotfix",
+                             "git worktree remove -f /srv/r-hotfix",
+                             "cd /srv && git -C /r worktree remove ../r-hotfix --force"}) {
+        CAPTURE(line);
+        CHECK(message(inspect_command(line, where)).contains("Run it without --force"));
+    }
+    for (const auto* line : {"git worktree remove ../r-hotfix", // git looks itself
+                             "git worktree remove --force .claude/worktrees/x",
+                             "git worktree remove --force ../../.claude/worktrees/y",
+                             "git worktree remove --force tmp/lol/x",
+                             "git worktree prune"}) {
+        CAPTURE(line);
+        CHECK(allowed(inspect_command(line, where)));
+    }
+    work.asked = {"remove the r-hotfix worktree"};
+    CHECK(allowed(inspect_command("git worktree remove --force ../r-hotfix", where)));
 }
 
 TEST_CASE("guards: a mirror push is forceful without -f", "[guards]") {
@@ -1720,8 +1765,7 @@ TEST_CASE("guards: a commit message that is literal, or read at the stop, runs",
              R"x(git commit -m "fix: \`foo\` reads \${HOME}")x",
              "git commit -m 'fix: x' -- \"$FILE\"",
              "git commit -F - <<'EOF'\nfix: `x` and $(y)\nEOF\n",
-             "git commit -m \"$(cat <<'EOF'\nfeat: x\n\nUses `foo`, \"quotes\" and "
-             "$(bar)\nEOF\n)\"",
+             "git commit -m \"$(cat <<'EOF'\nfeat: x\n\nUses `foo`, \"b\", $(bar)\nEOF\n)\"",
              "git commit -m \"$(cat <<EOF\nfeat: plain words\nEOF\n)\"",
              "git commit -m \"$(cat <<-'EOF'\nfeat: tabs\nEOF\n)\"",
              // The line itself says what stands in it.

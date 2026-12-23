@@ -30,6 +30,7 @@
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/error.hpp>
 #include <boost/beast/http/parser.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -287,6 +288,21 @@ namespace {
 // cancelled coroutine throws.
 bool is_cancelled(const asio::cancellation_state& state) {
     return state.cancelled() != asio::cancellation_type::none;
+}
+
+// `step`, with the exception of a cancelled one as its error: when the cancel comes together with
+// the end of a connect or a handshake, that one succeeds and the next co_await throws.
+template <class T>
+asio::awaitable<std::expected<T, Error>>
+or_cancelled(asio::awaitable<std::expected<T, Error>> step) {
+    try {
+        co_return co_await std::move(step);
+    } catch (const boost::system::system_error& e) {
+        if (e.code() != asio::error::operation_aborted) {
+            throw;
+        }
+    }
+    co_return std::unexpected(make_error(Code::cancelled, "request cancelled"));
 }
 
 // Sends `head`, then `body`; no error once all of it was handed to the socket, a cancellation that
@@ -1531,7 +1547,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
     // Every error from the first redirect on: a server had the whole request and answered it.
     const auto failed = [](Error why) { return std::unexpected(after_sending(std::move(why))); };
     for (unsigned redirects = 0;; ++redirects) {
-        auto stream = co_await impl_->open_once(impl_, *url, request);
+        auto stream = co_await or_cancelled(impl_->open_once(impl_, *url, request));
         if (!stream) {
             if (redirects > 0) {
                 co_return failed(std::move(stream.error()));
@@ -1610,7 +1626,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
         impl_->release(std::move(idle));
         co_return std::expected<void, Error>{};
     }
-    auto conn = co_await impl_->connect(*url, *proxy, std::move(key), owner);
+    auto conn = co_await or_cancelled(impl_->connect(*url, *proxy, std::move(key), owner));
     if (!conn) {
         co_return std::unexpected(std::move(conn.error()));
     }

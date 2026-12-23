@@ -412,7 +412,6 @@ std::string edits_as_the_model(std::uint64_t seed) {
     boost::json::array edits;
     bool refused = false;
     std::string why;
-    const auto whole = m.text(0, m.chars.size());
     for (auto left = 1 + d.below(3); left > 0; --left) {
         const auto from = d.below(m.chars.size());
         const auto n = 1 + d.below(std::min<std::size_t>(12, m.chars.size() - from));

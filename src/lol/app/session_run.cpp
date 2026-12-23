@@ -809,7 +809,9 @@ Outcome Session::run(Work work) {
     if (sent_.warm(model, stable, agent::wall_clock_ns())) {
         if (const auto& known = sent_.told.empty() ? sent_.tail : sent_.told;
             known != spec.system_tail) {
-            main_tools_.toolbox->reminders("main")->push(environment_news(known, spec.system_tail));
+            if (auto news = environment_news(known, spec.system_tail); !news.empty()) {
+                main_tools_.toolbox->reminders("main")->push(std::move(news));
+            }
             sent_.told = spec.system_tail;
         }
         if (sent_.tail != spec.system_tail) {

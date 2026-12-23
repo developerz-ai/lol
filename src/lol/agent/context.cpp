@@ -1,6 +1,7 @@
 #include "lol/agent/context.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/process.hpp"
 
 #include <sys/utsname.h>
 
@@ -202,6 +203,23 @@ std::string remote_line(const Remote& remote, std::optional<bool> prs) {
     return where + ": no GitHub that gh knows, so no PRs from here";
 }
 
+// Named, so that the agent knows before it tries something out: git shows no change in an ignored
+// file, and brings none back.
+std::string data_line(const std::vector<std::string>& files) {
+    constexpr std::size_t kNamed = 5;
+    std::string out;
+    for (const auto& file : files | std::views::take(kNamed)) {
+        out += out.empty() ? "" : ", ";
+        for (const char c : file) {
+            out += c == '\n' ? std::string("\\n") : std::string(1, c);
+        }
+    }
+    if (files.size() > kNamed) {
+        out += std::format(" and {} more", files.size() - kNamed);
+    }
+    return std::format("- data files (the user's: try things on a copy): {}\n", out);
+}
+
 // Today where the user is: "tomorrow" in a goal means their tomorrow. localtime_r reads TZ and
 // /etc/localtime, and needs no tz database in a static build.
 std::string local_date() {
@@ -214,6 +232,16 @@ std::string local_date() {
                            std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
     }
     return out.data();
+}
+
+// What python goes by, where it has only one of its two names: a turn went to the other one.
+std::string python_name() {
+    const bool python3 = !tools::find_program("python3").empty();
+    const bool python = !tools::find_program("python").empty();
+    if (python3 == python) {
+        return {};
+    }
+    return python3 ? " (python3, no python)" : " (python, no python3)";
 }
 
 std::string os_name() {
@@ -256,7 +284,7 @@ std::string Environment::render() const {
                                        "keep goes in the repo or the scratch dir)\n",
                                        scratchpad);
     return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n{}- git: {}\n"
-                       "{}- tree (2 levels):\n{}",
+                       "{}{}- tree (2 levels):\n{}",
                        cwd,
                        pad,
                        os,
@@ -267,6 +295,7 @@ std::string Environment::render() const {
                        git,
                        remote ? std::format("- remote: {}\n", remote_line(*remote, prs))
                               : std::string{},
+                       data_files.empty() ? std::string{} : data_line(data_files),
                        tree);
 }
 
@@ -335,7 +364,7 @@ boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, fs::path cwd, std::string model, std::string staff) {
     Environment env;
     env.cwd = cwd.string();
-    env.os = os_name();
+    env.os = os_name() + python_name();
     env.date = local_date();
     env.model = std::move(model);
     env.staff = std::move(staff);

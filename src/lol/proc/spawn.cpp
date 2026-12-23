@@ -9,12 +9,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 
 namespace lol::proc {
 
 namespace {
+
+std::atomic<rlim_t> open_files{0};
+static_assert(std::atomic<rlim_t>::is_always_lock_free); // a forked child reads it
 
 // Both ends CLOEXEC, closed on scope exit.
 class Pipe {
@@ -131,6 +135,7 @@ void close_all_but(std::array<int, 4> keep) noexcept {
         (plan.cwd == nullptr || ::chdir(plan.cwd) == 0) &&
         // From here on it is the watcher's, which may ask with TERM before it kills.
         ::prctl(PR_SET_PDEATHSIG, 0) == 0) {
+        limit_open_files();
         ::execve(plan.exe, plan.argv, plan.envp);
     }
     const int why = errno;
@@ -150,6 +155,19 @@ std::vector<char*> pointers(std::vector<std::string>& words) {
 }
 
 } // namespace
+
+void set_open_files(rlim_t soft) noexcept {
+    open_files = soft;
+}
+
+void limit_open_files() noexcept {
+    const rlim_t soft = open_files;
+    rlimit limit{};
+    if (soft != 0 && ::getrlimit(RLIMIT_NOFILE, &limit) == 0 && soft < limit.rlim_cur) {
+        limit.rlim_cur = soft;
+        (void)::setrlimit(RLIMIT_NOFILE, &limit);
+    }
+}
 
 std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
     const Pipe go;

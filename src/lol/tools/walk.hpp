@@ -149,7 +149,8 @@ struct WalkOptions {
     std::function<Enter(std::string_view rel_dir)> enter{};
     std::function<bool(std::string_view rel)> keep{};
     // Run on a worker for each kept file, side by side: what can be done before the file's turn
-    // comes (reading it). Its answer is on_file's WalkEntry::prepared.
+    // comes (reading it). Its answer is on_file's WalkEntry::prepared; when it throws, that stays
+    // null and the file counts among WalkStats::unreadable.
     std::function<std::shared_ptr<void>(const WalkEntry&)> prepare{};
     bool mtime = false;     // fill WalkEntry::mtime_ns (one fstatat per kept file, on a worker)
     std::uint64_t over = 0; // only files of more bytes than this (0: every file; one fstatat too)
@@ -166,7 +167,7 @@ struct WalkOptions {
 
 struct WalkStats {
     std::size_t files = 0;
-    std::size_t unreadable_dirs = 0;   // reported to the model, never silently dropped
+    std::size_t unreadable = 0; // directories, and files `prepare` threw on: said, never dropped
     std::vector<std::string> pruned{}; // prunable dirs left out because git tracks nothing there
     // What an ignore file hides: files `keep` takes in the directories walked, and directories
     // `enter` names (with a `/`; "" is the root).

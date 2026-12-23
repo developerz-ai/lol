@@ -206,7 +206,7 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/plan.md", "Your report, one line per item, no prose");
 }
 
-// One rule per case, the same for the agent and for the judge that holds it to it (08 § Rules).
+// One rule per case, the same for the agent and for the judge that holds it to it.
 TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     const auto contains = [](std::string_view path, std::string_view needle) {
         const auto text = lol::embedded::get(path);
@@ -225,6 +225,9 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     contains("prompts/judge.md", "what the user sees fail, the whole suite or command, ran many");
     // An address nobody here reaches, a browser that is not there: neither is hunted for.
     contains("prompts/judge.md", "What this machine lacks");
+    // Rows added to and deleted from the user's own database to test, then "rows untouched".
+    contains("prompts/system.md", "A data file in the repository is the user's data");
+    contains("prompts/judge.md", "\"Data files … that changed\": the user's data");
     // "Root cause: not a bug": a model fills every line of the shape it is shown.
     const auto system = lol::embedded::get("prompts/system.md").value_or("");
     CHECK_FALSE(system.contains("\n  Root cause:"));

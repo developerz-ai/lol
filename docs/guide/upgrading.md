@@ -22,8 +22,10 @@ Your config, your sessions and your repos' `.claude/` are kept.
 - **lol is a GitHub Action**: with `uses: developerz-ai/lol@v1`, an issue that gets the label `lol` becomes a pull request, and so does any task you give it. It replaces the 40-line job that [lol in CI](ci.md) had, which still works.
 - **A mistyped command is not a task any more.** `lol` with the one word `modles` or `help` started a run on it; now it exits 2 and names the command. After `-p` or `--`, or with a second word, it is a prompt as before.
 - **Errors at the start name the cause**: the variable of a refused key, the proxy, a URL that is no API, the model you likely meant.
-- **The closing report says what it does not know.** A check whose line threw its result away (`make test || true`), a merge by a number only the shell knew, a pull request in another repo: they were missing, now they are named, or stand under `unknown`. A red check has a line of its own, `failed`; `verified` holds only what is green on the files as they are. `lol -p` prints these lines on stderr when it is done, and `--json` has them in `done.measured`.
+- **The closing report says what it does not know.** A check whose line threw its result away (`make test || true`), a merge by a number only the shell knew, a pull request in another repo: they were missing, now they are named, or stand under `unknown`. A red check has a line of its own, `failed`; `verified` holds only what is green on the files as they are. `lol -p` prints these lines on stderr when it is done, and `--json` has them in `done.measured`. It also names a database file that changed during the run, and which of your two caps stopped it.
 - **`lol init`** takes a provider's name as well as its number, and asks for the URL again when that is what is wrong.
+- **Worktrees of squashed and rebased pull requests are cleaned up, too.** Until now lol took only a branch whose own commits are on the default branch for merged, so one stayed behind for every pull request that was squashed, which is how lol merges. On the first day after the update many can move to `.claude/worktrees/.trash/` at once. The rules are the same: one with work or a file that is found nowhere else stays, and no branch is deleted ([Several lols at once](sessions.md#several-lols-at-once)).
+- **A checkout that was cut short** (Ctrl-C during `lol -w` in a big repository) is made anew the next time. Before, the next run worked in it with half of the files missing.
 
 ## From 1.2 to 1.3
 Your config, your sessions and your repos' `.claude/` are kept.
@@ -78,7 +80,7 @@ New parameters on the tools it had, no new tools ([decision 009](../decisions/00
 
 | Tool | New in 1.1 | Use |
 |---|---|---|
-| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install chromium` |
+| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install --with-deps chromium`, as root |
 | `bash` | `until` | start a server or watcher and go on once it prints the line that says it is ready; it keeps running ([decision 019](../decisions/019-until-on-bash.md)) |
 | `task` | role `advisor` | rarely: a hard question or a second opinion, to a strong model with no tools; text in, advice out |
 | `skill` | `planx`, `feature`, `init` | load lol's own workflow by name, as "use planx" does |

@@ -407,14 +407,11 @@ asio::awaitable<void> HiveWalk::go() {
         step();
         co_await give_way(pick(12));
     }
-    const auto idle = [&]() -> asio::awaitable<void> {
-        // A foreground call goes on once there is word for main; what hangs is stopped by `hung`.
-        while (open_ > 0 || main_box_->expected() > 0) {
-            co_await give_way();
-        }
-        read_mail();
-    };
-    co_await idle();
+    // A foreground call goes on once there is word for main; what hangs is stopped by `hung`.
+    while (open_ > 0 || main_box_->expected() > 0) {
+        co_await give_way();
+    }
+    read_mail();
     must(started_ == mailed_,
          std::format("{} runs went to the background, {} reports came", started_, mailed_));
     must(hive_->running() == 0, "an agent still runs");
@@ -481,8 +478,8 @@ std::string hive_walk(std::uint64_t seed, int threads) {
 }
 
 void hive_walks(std::uint64_t first, std::uint64_t count, int threads) {
-    if (const char* only = std::getenv("LOL_WALK_SEED"); // NOLINT(concurrency-mt-unsafe)
-        only != nullptr) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing else runs yet
+    if (const char* only = std::getenv("LOL_WALK_SEED"); only != nullptr) {
         first = std::strtoull(only, nullptr, 10);
         count = 1;
     }

@@ -130,6 +130,34 @@ test('a long diagnostic is read, keyed and shown by its start only', () => {
   expect(lines[0]?.length).toBeLessThanOrEqual(240);
 });
 
+test('a compiler that crashes on our code is a cause, with its line', () => {
+  const c = new Causes();
+  const crash =
+    'src/lol/tools/git_stop.cpp:460:32: internal compiler error: in gimple_add_tmp_var, at gimplify.cc:834';
+  c.push(`../../${crash}`);
+  expect(c.lines()).toEqual([crash]);
+});
+
+test("a red stage no extractor knows: the lines bin/check's own digest printed above its verdict", () => {
+  const c = new Causes();
+  const digest = [
+    '  check-public-tree: scanned 9 tracked files',
+    '  tests/a_test.cpp: secret token',
+    '  check-public-tree: RED, DO NOT PUSH: 1 finding(s)',
+  ];
+  c.push('  an indented line of an earlier step');
+  c.push('##[endgroup]');
+  for (const line of digest) c.push(`2026-12-23T12:06:42.1234567Z ${line}`);
+  c.push('bin/check: public tree is red after 0s · log tmp/x.log');
+  c.push('##[error]Process completed with exit code 1.');
+  expect(c.lines()).toEqual([
+    'check-public-tree: scanned 9 tracked files',
+    '  tests/a_test.cpp: secret token',
+    '  check-public-tree: RED, DO NOT PUSH: 1 finding(s)',
+    'Process completed with exit code 1.',
+  ]);
+});
+
 test("the log's last lines are kept, at most 15, for a job no extractor recognised", () => {
   const c = new Causes();
   for (let i = 0; i < 40; i += 1) c.push(`npm ERR! line ${i}`);

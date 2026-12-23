@@ -377,7 +377,13 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
                            w->said.size() > kMaxSaid ? w->said.size() - kMaxSaid : 0),
                        kMaxSaid);
         }
-        hang_up(*w, std::format("chrome: exited before it opened a page: {}", said));
+        said.erase(said.find_last_not_of(' ') + 1); // the end of its last line
+        // glibc's loader: "error while loading shared libraries: x"; musl's: "Error loading shared
+        // library x".
+        hang_up(*w,
+                said.contains("loading shared librar")
+                    ? no_browser("chrome cannot start: " + said, "install-deps chromium")
+                    : std::format("chrome: exited before it opened a page: {}", said));
         co_return;
     }
 }
@@ -786,6 +792,13 @@ asio::awaitable<void> Browser::close() {
     }
 }
 
+std::string no_browser(std::string_view why, std::string_view fix) {
+    return std::format("{}: as root, npx playwright {}; without root, use a browser MCP tool if "
+                       "you have one, else go on without a browser and say so in your report",
+                       why,
+                       fix);
+}
+
 std::filesystem::path find_browser() {
     for (const auto* name :
          {"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"}) {
@@ -935,7 +948,7 @@ void list(std::string& out, std::string_view what, const std::vector<std::string
 asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ctx) {
     auto exe = find_browser();
     if (exe.empty()) {
-        co_return fail(std::format("web: {}", kNoBrowser));
+        co_return fail(std::format("web: {}", no_browser()));
     }
     const auto dir = ctx.scratch_dir / "web";
     const auto id = std::format("{:016x}", hash_bytes(std::format("{}\n{}", url, ctx.call_id)));

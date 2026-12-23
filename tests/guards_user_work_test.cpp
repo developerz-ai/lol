@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <variant>
@@ -51,12 +53,15 @@ struct Tree {
         cwd = work.root;
     }
 
+    [[nodiscard]] Where where() const {
+        return {.repo_root = work.root,
+                .cwd = cwd,
+                .scratch = work.root / "tmp" / "lol",
+                .user_work = &work};
+    }
+
     [[nodiscard]] std::string refusal(std::string_view command) const {
-        const auto v = inspect_command(command,
-                                       {.repo_root = work.root,
-                                        .cwd = cwd,
-                                        .scratch = work.root / "tmp" / "lol",
-                                        .user_work = &work});
+        const auto v = inspect_command(command, where());
         const auto* r = std::get_if<Redirect>(&v);
         return r == nullptr ? std::string{} : r->message;
     }
@@ -359,6 +364,82 @@ TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards
     CHECK(t.refusal("git clean -fx -- ':(glob)build/**'").contains(".env"));
     CHECK(t.refusal("git clean -fx -- build/app/.env.example").empty());
     CHECK(t.refusal("git clean -fd build").empty());
+}
+
+TEST_CASE("guards: the repository itself goes only with a copy kept", "[guards]") {
+    Tree t;
+    t.work.files.clear(); // nothing uncommitted: every commit may still be in here alone
+    put(t.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    put(t.dir, ".git/objects/ab/cdef", "x");
+    const auto root = t.work.root;
+    const auto unasked = [&t](const std::string& cmd) {
+        const auto v = inspect_command(cmd, t.where());
+        REQUIRE(allowed(v));
+        return std::get<lol::guards::Allow>(v).unasked;
+    };
+    for (const auto* cmd : {"rm -rf .git",
+                            "rm -rf .git && git init",
+                            "cd src && rm -rf ../.git/",
+                            "rm -rf .g*",
+                            "d=.git; rm -r \"$d\"",
+                            "bash -c 'rm -rf .git'"}) {
+        CAPTURE(cmd);
+        CHECK(unasked(cmd) == std::vector<std::string>{".git"});
+    }
+    for (const auto* cmd : {"rm -f .git/index.lock",
+                            "rm -rf .git/rebase-merge",
+                            "rm -rf * .gitignore",
+                            "rm -rf .claude/worktrees/x",
+                            "cd .claude/worktrees/x && rm .git",
+                            "rm -rf /tmp/clone/.git"}) {
+        CAPTURE(cmd);
+        CHECK(unasked(cmd).empty());
+    }
+    // The copy would go with it.
+    for (const auto& cmd :
+         {"rm -rf " + root.string(), "cd / && rm -rf " + root.parent_path().string()}) {
+        CAPTURE(cmd);
+        CHECK(t.refusal(cmd).contains("would delete the checkout as a whole"));
+    }
+
+    const auto where = t.where();
+    const auto note = keep_copies({.keep = {}, .unasked = {".git"}}, where);
+    REQUIRE(note);
+    CHECK(note->contains("kept a copy of .git in "));
+    std::filesystem::remove_all(root / ".git");
+    CHECK(std::filesystem::exists(where.scratch / "kept/.git/objects/ab/cdef"));
+    CHECK(keep_copies({.keep = {}, .unasked = {".git"}}, where).value().empty()); // gone already
+}
+
+TEST_CASE("guards: an .env goes only with a copy kept", "[guards]") {
+    Tree t;
+    t.work.files.clear();
+    put(t.dir, ".env", "KEY=1");
+    put(t.dir, "app/.env.local", "KEY=1");
+    put(t.dir, ".env.example", "KEY=");
+    put(t.dir, "tmp/lol/app/.env", "KEY=1");
+    const auto unasked = [&t](const std::string& cmd) {
+        const auto v = inspect_command(cmd, t.where());
+        REQUIRE(allowed(v));
+        return std::get<lol::guards::Allow>(v).unasked;
+    };
+    using Files = std::vector<std::string>;
+    CHECK(unasked("rm .env") == Files{".env"});
+    CHECK(unasked("rm -f .env*") == Files{".env"});
+    CHECK(unasked("cp .env.example x && echo KEY= > .env") == Files{".env"});
+    CHECK(unasked("cd app && rm -f .env.local") == Files{"app/.env.local"});
+    CHECK(unasked("rm -f app/.e* .env") == Files{".env", "app/.env.local"});
+    for (const auto* cmd :
+         {"rm .env.example", "rm tmp/lol/app/.env", "echo KEY=2 >> .env", "cat .env"}) {
+        CAPTURE(cmd);
+        CHECK(unasked(cmd).empty());
+    }
+
+    const auto where = t.where();
+    REQUIRE(keep_copies({.keep = {}, .unasked = {".env"}}, where));
+    put(t.dir, ".env", ""); // written over in place: the copy is no second name of it
+    std::ifstream kept(where.scratch / "kept/.env");
+    CHECK(std::string(std::istreambuf_iterator<char>(kept), {}) == "KEY=1");
 }
 
 TEST_CASE("guards: a file the user deleted is their work too, and maybe staged", "[guards]") {

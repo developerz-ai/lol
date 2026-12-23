@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lol::tools::mcp;
 using lol::test::FakeHttp;
@@ -284,6 +285,28 @@ TEST_CASE("mcp http: handshake over JSON and SSE bodies echoes the session id", 
     CHECK(lol::test::header_value(http.requests[0].headers, "Mcp-Session-Id").empty());
     CHECK(lol::test::header_value(http.requests[1].headers, "Mcp-Session-Id") == "sess-1");
     CHECK(lol::test::header_value(http.requests[2].headers, "Mcp-Session-Id") == "sess-1");
+}
+
+TEST_CASE("mcp http: an event stream is read with a byte order mark and any line end",
+          "[tools][mcp]") {
+    // The first event was lost, and with it the answer to initialize.
+    const std::vector<std::string> both{"{\"a\":\n1}", "two"};
+    for (const std::string_view end : {"\n", "\r\n", "\r"}) {
+        for (const std::string_view mark : {"", "\xEF\xBB\xBF"}) {
+            std::string body(mark);
+            for (const std::string_view line :
+                 {"data: {\"a\":", "data: 1}", "", ": comment", "", "data: two", ""}) {
+                body.append(line).append(end);
+            }
+            CAPTURE(body);
+            CHECK(sse_data(body) == both);
+        }
+    }
+    // As large as a body may be: nothing is dropped for its size.
+    const std::string large(17UZ * 1024 * 1024, 'x');
+    const auto whole = sse_data("data: " + large + "\n\n");
+    REQUIRE(whole.size() == 1);
+    CHECK(whole.front().size() == large.size());
 }
 
 TEST_CASE("mcp http: an expired session re-initializes once and retries the list", "[tools][mcp]") {

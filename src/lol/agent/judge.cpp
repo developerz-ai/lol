@@ -847,6 +847,11 @@ std::string Evidence::render() const {
     if (!hosts.empty()) {
         out += "\n" + hosts + "\n";
     }
+    if (!data.empty()) {
+        out += "\nData files in the checkout, also ones git ignores, that changed while the run "
+               "worked (lol compared them):\n" +
+               data + "\n";
+    }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
                "with how it was, so none needs checking):\n";
@@ -926,6 +931,7 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(ledger, h);
     h = fnv1a(loosened, h);
     h = fnv1a(hosts, h);
+    h = fnv1a(data, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }

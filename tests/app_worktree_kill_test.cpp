@@ -129,11 +129,14 @@ TEST_CASE("app: killed at any step of making a worktree, the next open has it wh
     for (std::size_t at = 0, steps = 1; steps > at; ++at) { // until it is over before that step
         const auto name = std::format("x{}", at);
         steps = 0;
+        bool killed = false;
         try {
             const auto run = killed_at(p.git, at, steps);
             REQUIRE(ensure_worktree(p.root, name, run, run).has_value());
-        } catch (const Killed&) { // the next lol
+        } catch (const Killed&) {
+            killed = true;
         }
+        CHECK(killed == (steps > at));
         const auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
         INFO("killed before step " << at);
         INFO((wt ? std::string{} : wt.error().message));
@@ -153,10 +156,14 @@ TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost 
         const auto head = p.head(done);
         p.land(done);
         steps = 0;
+        bool killed = false;
         try {
-            (void)prune_worktrees(p.root, {.base = "origin/main"}, killed_at(p.git, at, steps));
-        } catch (const Killed&) { // the next lol
+            const auto run = killed_at(p.git, at, steps);
+            CHECK(prune_worktrees(p.root, {.base = "origin/main"}, run).has_value());
+        } catch (const Killed&) {
+            killed = true;
         }
+        CHECK(killed == (steps > at));
         INFO("killed before step " << at);
         CHECK(p.git.git(p.root, {"branch", "--contains", head}).contains("lol/"));
         // Failure first: moved and not renamed yet, the name was dead until the next day's prune

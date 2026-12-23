@@ -6,6 +6,7 @@
 
 #include "support/compress.hpp"
 #include "support/net_fakes.hpp"
+#include "support/sse_spec.hpp"
 #include "support/temp_dir.hpp"
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -50,6 +51,7 @@ using lol::net::HttpsClient;
 using lol::net::Method;
 using lol::net::Next;
 using lol::net::Response;
+using lol::test::by_the_book;
 using lol::test::TempDir;
 using lol::test::net::AwaitClose;
 using lol::test::net::chunk;
@@ -456,10 +458,38 @@ TEST_CASE("wire: a connection and an address age while the machine sleeps",
 
 namespace {
 
+using Ask = std::function<asio::awaitable<Result>(HttpsClient&)>;
+
+// `begun`: a cancel before it is between Asio and whoever starts the request.
+asio::awaitable<Result> asked(const Ask* ask, HttpsClient* client, bool* begun) {
+    *begun = true;
+    co_return co_await (*ask)(*client);
+}
+
+asio::awaitable<Result> warmed(HttpsClient* client, std::string url) {
+    auto done = co_await client->warm(std::move(url));
+    if (!done) {
+        co_return std::unexpected(std::move(done.error()));
+    }
+    co_return Response{.status = 200};
+}
+
+// What an exception says, "" for none.
+std::string said(const std::exception_ptr& thrown) {
+    try {
+        if (thrown) {
+            std::rethrow_exception(thrown);
+        }
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return {};
+}
+
 // Starts `ask` once per step it takes and cancels it there: between any two handlers of the
-// io_context. Each time it ends at once, with a value or Code::cancelled, and `client` still works.
-void cancel_everywhere(const std::function<HttpsClient()>& make,
-                       const std::function<asio::awaitable<Result>(HttpsClient&)>& ask) {
+// io_context, from the first one it waits for. Each time it ends at once, with a value or
+// Code::cancelled, and `client` still works.
+void cancel_everywhere(const std::function<HttpsClient()>& make, const Ask& ask) {
     constexpr int kMostSteps = 500;
     for (int steps = 0; steps < kMostSteps; ++steps) {
         INFO("cancelled after " << steps << " steps");
@@ -468,42 +498,34 @@ void cancel_everywhere(const std::function<HttpsClient()>& make,
         asio::cancellation_signal cancel;
         std::optional<Result> result;
         std::exception_ptr thrown;
-        const auto over = [&] { return result.has_value() || thrown != nullptr; };
+        bool begun = false;
+        bool over = false;
         asio::co_spawn(
             ioc,
-            ask(client),
+            asked(&ask, &client, &begun),
             asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, Result r) {
+                over = true;
                 thrown = std::move(e);
-                if (!thrown) {
-                    result.emplace(std::move(r));
-                }
+                result.emplace(std::move(r));
             }));
-        for (int ran = 0; ran < steps && !over(); ++ran) {
+        while (!begun) {
             REQUIRE(ioc.run_one_for(20s) == 1U);
         }
-        const bool finished = over();
+        for (int ran = 0; ran < steps && !over; ++ran) {
+            REQUIRE(ioc.run_one_for(20s) == 1U);
+        }
+        const bool finished = over;
         if (!finished) {
             cancel.emit(asio::cancellation_type::terminal);
             const auto end = std::chrono::steady_clock::now() + 20s;
-            while (!over() && std::chrono::steady_clock::now() < end) {
+            while (!over && std::chrono::steady_clock::now() < end) {
                 ioc.run_one_for(1s);
             }
         }
-        std::string what;
-        try {
-            if (thrown) {
-                std::rethrow_exception(thrown);
-            }
-        } catch (const std::exception& e) {
-            what = e.what();
-        }
-        CHECK(what.empty());
-        if (what.empty()) {
-            REQUIRE(result.has_value());
-            const auto& ended = *result;
-            if (!ended.has_value()) {
-                CHECK(ended.error().code == Code::cancelled);
-            }
+        CHECK(said(thrown).empty());
+        REQUIRE(result.has_value());
+        if (!thrown && !result->has_value()) {
+            CHECK(result->error().code == Code::cancelled);
         }
         const auto again = run(ioc, ask(client));
         REQUIRE(again.has_value());
@@ -561,13 +583,7 @@ TEST_CASE("wire: an Esc at any step of a request is Code::cancelled, never an ex
     SECTION("a pre-warm") {
         const FakeServer server(plain, &ca);
         cancel_everywhere([&] { return HttpsClient({.ca_file = ca_file}); },
-                          [&](HttpsClient& client) -> asio::awaitable<Result> {
-                              auto warmed = co_await client.warm(server.url());
-                              if (!warmed) {
-                                  co_return std::unexpected(std::move(warmed.error()));
-                              }
-                              co_return Response{.status = 200};
-                          });
+                          [&](HttpsClient& client) { return warmed(&client, server.url()); });
     }
 }
 
@@ -752,75 +768,10 @@ TEST_CASE("wire: a reply cut at every byte is the same reply", "[net][client][sl
 
 namespace {
 
-struct Event {
-    std::string event;
-    std::string data;
-    std::string id;
-
-    friend bool operator==(const Event&, const Event&) = default;
-
-    friend std::ostream& operator<<(std::ostream& out, const Event& e) {
-        return out << e.event << "|" << e.data << "|" << e.id;
-    }
-};
-
-// WHATWG HTML § 9.2.6 word for word, over the whole text at once: nothing shared with SseParser.
-// One difference is lol's own (SseParser::finish): the end of the stream ends the last line and
-// the last event.
-std::vector<Event> by_the_book(std::string text) {
-    if (text.starts_with("\xEF\xBB\xBF")) {
-        text.erase(0, 3);
-    }
-    std::string lines;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '\r') {
-            lines.push_back('\n');
-            i += i + 1 < text.size() && text[i + 1] == '\n' ? 1U : 0U;
-        } else {
-            lines.push_back(text[i]);
-        }
-    }
-    lines += "\n\n";
-    std::vector<Event> out;
-    std::string data;
-    std::string type;
-    std::string id;
-    for (std::size_t at = 0; at < lines.size();) {
-        const auto end = lines.find('\n', at);
-        const std::string line = lines.substr(at, end - at);
-        at = end + 1;
-        if (line.empty()) {
-            if (!data.empty()) {
-                data.pop_back(); // the last line's '\n'
-                out.push_back({.event = type.empty() ? "message" : type, .data = data, .id = id});
-            }
-            data.clear();
-            type.clear();
-            continue;
-        }
-        const auto colon = line.find(':');
-        if (colon == 0) {
-            continue;
-        }
-        const std::string field = line.substr(0, colon);
-        std::string value = colon == std::string::npos ? "" : line.substr(colon + 1);
-        if (value.starts_with(' ')) {
-            value.erase(0, 1);
-        }
-        if (field == "event") {
-            type = value;
-        } else if (field == "data") {
-            data += value + "\n";
-        } else if (field == "id" && !value.contains('\0')) {
-            id = value;
-        }
-    }
-    return out;
-}
-
-std::vector<Event> parsed(std::string_view text, std::mt19937& rng, std::size_t most) {
+std::vector<lol::test::SseSpecEvent>
+parsed(std::string_view text, std::mt19937& rng, std::size_t most) {
     lol::net::SseParser parser;
-    std::vector<Event> out;
+    std::vector<lol::test::SseSpecEvent> out;
     const auto take = [&](auto pull) {
         for (;;) {
             const auto next = pull();

@@ -27,6 +27,9 @@ struct Allow {
     // Files of the user's that the command loses, as the user's own words asked: the bash tool
     // copies them to <scratch>/kept/ (keep_copies) before it runs. Relative to UserWork::root.
     std::vector<std::string> keep{};
+    // What it loses that nobody asked for and git has no copy of, though it is no uncommitted work:
+    // an `.env`, the repository itself. Copied as well.
+    std::vector<std::string> unasked{};
 };
 
 struct Redirect {
@@ -56,8 +59,8 @@ inline constexpr std::string_view kKeptDir = "kept";
 // loops (`while …; do sleep N; done`, `watch`), and what would lose the user's uncommitted work.
 [[nodiscard]] Verdict inspect_command(std::string_view command, const Where& where);
 
-// Copies Allow::keep into <scratch>/kept/ (a name already there gets a `.1`, `.2` … suffix), so a
-// loss the user asked for can still be undone by hand. The line to tell the model, or why not.
+// Copies what `allow` names into <scratch>/kept/ (a name already there gets a `.1`, `.2` … suffix),
+// so the loss can still be undone by hand. The line to tell the model, or why not.
 [[nodiscard]] std::expected<std::string, std::string> keep_copies(const Allow& allow,
                                                                   const Where& where);
 

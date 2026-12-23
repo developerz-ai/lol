@@ -217,18 +217,18 @@ bool pays_to_cache(std::string_view model) {
     if (at == std::string_view::npos) {
         return false;
     }
-    const auto version = model.substr(at + kFamily.size());
-    int major = 0;
-    int minor = 0;
-    const auto* const end = version.data() + version.size();
-    const auto first = std::from_chars(version.data(), end, major);
-    if (first.ec != std::errc{}) {
-        return false; // "gpt-oss-120b"
-    }
-    if (first.ptr != end && *first.ptr == '.') {
-        std::from_chars(first.ptr + 1, end, minor);
-    }
-    return std::pair{major, minor} >= std::pair{5, 6};
+    auto version = model.substr(at + kFamily.size());
+    const auto number = [&version] { // at its start, and past it; none: 0
+        int n = 0;
+        const auto [end, ec] = std::from_chars(version.data(), version.data() + version.size(), n);
+        version.remove_prefix(static_cast<std::size_t>(end - version.data()));
+        return ec == std::errc{} ? n : 0;
+    };
+    const auto generation = number(); // "gpt-oss-120b" has none
+    const bool more = version.starts_with('.');
+    version.remove_prefix(more ? 1 : 0);
+    const auto release = more ? number() : 0;
+    return std::pair{generation, release} >= std::pair{5, 6};
 }
 
 ThinkingForm thinking_form_for(std::string_view model) {

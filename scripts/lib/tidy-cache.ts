@@ -370,7 +370,7 @@ function digest(
 export interface KeyInputs {
   /** clang-tidy itself and the LLVM libraries it loads. */
   readonly tool: readonly string[];
-  /** sha256 of the scripts that judge its output (bin/tidy's filter, this file). */
+  /** sha256 of the scripts that judge its output (tidy-judge.ts, this file). */
   readonly judge: string;
   /** clang-tidy's own command line. */
   readonly argv: readonly string[];
@@ -512,7 +512,8 @@ export function splitHeaders(stderr: string): { headers: string[]; rest: string 
   return { headers, rest };
 }
 
-const real = (path: string): string => {
+/** `path` without links; as it is when nothing is there. */
+export const real = (path: string): string => {
   try {
     return realpathSync.native(path);
   } catch {

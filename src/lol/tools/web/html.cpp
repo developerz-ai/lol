@@ -351,7 +351,7 @@ private:
             const auto after = html_.substr(at + 2, 2);
             // The opening `--` may be the closing one only in `<!-->`.
             if (after.starts_with('>') || (after == "!>" && at >= pos_ + 4)) {
-                pos_ = at + (after.starts_with('>') ? 3 : 4);
+                pos_ = at + (after.starts_with('>') ? 3UZ : 4UZ);
                 return;
             }
         }
@@ -466,10 +466,13 @@ private:
             stack_.pop_back();
         }
         if (tag == "a") { // links do not nest: one left open ends here, within its own block
-            for (auto i = stack_.size(); i-- > 1 && !in(stack_[i]->tag, kBlock);) {
-                if (stack_[i]->tag == "a") {
+            for (auto i = stack_.size() - 1; i > 0; --i) {
+                const auto& around = stack_[i]->tag;
+                if (around == "a") {
                     stack_.resize(i);
-                    return;
+                }
+                if (around == "a" || in(around, kBlock)) {
+                    break;
                 }
             }
         }
@@ -1094,6 +1097,15 @@ private:
                                                           : std::format("![{}]({})", alt, src);
     }
 
+    // `marked` with a space where `inner`, what it was made of, has one at its ends: the marks
+    // stand around the words alone (`<b>Note: </b>text`).
+    static std::string spaced(std::string_view inner, std::string_view marked) {
+        return std::format("{}{}{}",
+                           is_space(inner.front()) ? " " : "",
+                           marked,
+                           is_space(inner.back()) ? " " : "");
+    }
+
     std::string inline_text(const Node& n) {
         if (n.is_text()) {
             const auto text = without_zero_width(n.text);
@@ -1122,10 +1134,14 @@ private:
         if (n.tag == "code" || n.tag == "pre" || n.tag == "kbd" || n.tag == "samp" ||
             n.tag == "tt") {
             // A delimiter longer than any backtick run inside, padded when the code touches one.
-            const auto code = collapse(code_text(n));
+            const auto raw = code_text(n);
+            const auto code = collapse(raw);
+            if (code.empty()) {
+                return raw.empty() ? raw : " ";
+            }
             const std::string ticks(backtick_run(code) + 1, '`');
             const auto pad = code.starts_with('`') || code.ends_with('`') ? " " : "";
-            return code.empty() ? code : std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks);
+            return spaced(raw, std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks));
         }
         links_open_ += is_link(n) ? 1 : 0;
         std::string inner;
@@ -1139,17 +1155,20 @@ private:
             if (trimmed.empty() || (in(trimmed, kAnchorMarks) && raw.starts_with('#'))) {
                 return {};
             }
-            auto shown = link(trimmed, raw);
-            return shown == trimmed ? inner : shown;
+            const auto shown = link(trimmed, raw);
+            return shown == trimmed ? inner : spaced(inner, shown);
         }
         if (trimmed.empty()) {
             return inner;
         }
         if (n.tag == "strong" || n.tag == "b") {
-            return std::format("**{}**", trimmed);
+            return spaced(inner, std::format("**{}**", trimmed));
+        }
+        if (n.tag == "sup" && trimmed.find_first_not_of("0123456789+-n") == std::string::npos) {
+            return "^" + inner; // 10^6 is not 106, nor a footnote's mark part of its word
         }
         if (n.tag == "em" || n.tag == "i") {
-            return std::format("*{}*", trimmed);
+            return spaced(inner, std::format("*{}*", trimmed));
         }
         return inner;
     }
@@ -1582,7 +1601,7 @@ std::string decode_entities(std::string_view text) {
         const bool numeric = text.substr(i).starts_with('#');
         const bool hex =
             numeric && i + 1 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X');
-        const auto start = i + (hex ? 2 : numeric ? 1 : 0);
+        const auto start = i + (hex ? 2UZ : numeric ? 1UZ : 0UZ);
         if (numeric) {
             unsigned code = 0;
             const auto* first = text.data() + start;
@@ -1611,7 +1630,7 @@ std::string decode_entities(std::string_view text) {
             append_reference(out, e->code);
             i = start + name.size();
         }
-        i += i < text.size() && text[i] == ';' ? 1 : 0;
+        i += i < text.size() && text[i] == ';' ? 1UZ : 0UZ;
     }
     return out;
 }
@@ -1680,6 +1699,13 @@ std::optional<std::string> resolve_url(std::string_view base, std::string_view r
     if (auto ok = boost::urls::resolve(*b, *r, dest); !ok) {
         return std::nullopt;
     }
+    // Nothing is above the root (RFC 3986 § 5.2.4), where Boost keeps the `..`.
+    const std::string resolved(dest.encoded_path());
+    std::string_view path = resolved;
+    while (path.starts_with("/../")) {
+        path.remove_prefix(3);
+    }
+    dest.set_encoded_path(path == "/.." ? "/" : path);
     return std::string(dest.buffer());
 }
 

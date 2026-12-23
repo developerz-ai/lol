@@ -27,7 +27,7 @@ key = "$ROUTER_KEY"
 ```
  account  router · pool 3/5 ready, 1 needs login
 ```
-In a big run the status line shows it too. lol reads it in the background, at most every 5 minutes, so no request waits for it.
+In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
 
 **When an account can't go on:**
 

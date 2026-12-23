@@ -10,17 +10,24 @@
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): kill(2)
 #include <sqlite3.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
+#include <SQLiteCpp/Statement.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <array>
+#include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <map>
+#include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -226,6 +233,83 @@ TEST_CASE("upgrade: a lol killed in the middle of the migration loses nothing",
     CHECK(count(*db, "messages") == 7);
     CHECK(kv::get(*db, "default_model").value() == "work/claude-x");
     CHECK(db->raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+}
+
+TEST_CASE("upgrade: many lols upgrade one lol.db at once, some killed, beside an older one at work",
+          "[store][upgrade][concurrency]") {
+    const auto release = GENERATE(as<std::string>{}, "v0.1.0", "v0.1.3", "v1.0.0", "v1.1.0");
+    constexpr unsigned kSeed = 20261223;
+    INFO(release << ", seed " << kSeed);
+    std::mt19937 rng(kSeed);
+    constexpr int kRounds = 3;
+    constexpr int kLols = 6;
+    for (int round = 0; round < kRounds; ++round) {
+        const TempDir dir;
+        const auto path = restore(dir, release);
+        // The older lol: it opened lol.db before, keeps its prepared statements, and goes on
+        // reading and saving with the columns it knows. Its exit code is how often it saved.
+        std::array<int, 2> stop{};
+        REQUIRE(::pipe(stop.data()) == 0);
+        Child older([&] {
+            ::close(stop[1]);
+            ::fcntl(stop[0], F_SETFL, O_NONBLOCK);
+            try {
+                SQLite::Database db(path.string(), SQLite::OPEN_READWRITE, 10'000);
+                SQLite::Statement get(db, "SELECT value FROM kv WHERE key = 'default_model'");
+                SQLite::Statement say(db,
+                                      "INSERT INTO messages (session_id, seq, role, content_json,"
+                                      " created_at) VALUES (1, ?, 'user', '\"older\"', 0)");
+                int saved = 0;
+                char ended = 0;
+                while (saved < 100 && ::read(stop[0], &ended, 1) < 0) {
+                    if (!get.executeStep() || get.getColumn(0).getString() != "work/claude-x") {
+                        return 201;
+                    }
+                    get.reset();
+                    say.bind(1, 1000 + saved);
+                    say.exec();
+                    say.reset();
+                    ++saved;
+                    ::usleep(1000);
+                }
+                return saved;
+            } catch (const std::exception&) {
+                return 200;
+            }
+        });
+        ::close(stop[0]);
+        std::vector<std::unique_ptr<Child>> lols;
+        for (int i = 0; i < kLols; ++i) {
+            lols.push_back(std::make_unique<Child>([&path, i] {
+                auto db = Db::open(path);
+                return db && kv::set(*db, std::format("lol:{}", i), "here") ? 0 : 1;
+            }));
+        }
+        ::usleep(static_cast<useconds_t>(rng() % 20'000));
+        lols[0]->kill(SIGKILL);
+        ::usleep(static_cast<useconds_t>(rng() % 5'000));
+        lols[1]->kill(SIGKILL);
+        for (int i = 2; i < kLols; ++i) {
+            CHECK(lols[static_cast<std::size_t>(i)]->wait() == 0);
+        }
+        lols.clear();
+        ::close(stop[1]);
+        const int saved = older.wait();
+        CHECK(saved <= 100);
+
+        auto db = Db::open(path);
+        REQUIRE(db.has_value());
+        const TempDir fresh_dir;
+        auto fresh = Db::open(fresh_dir.path() / "lol.db").value();
+        CHECK(schema_of(*db) == schema_of(fresh));
+        CHECK(count(*db, "messages") == 7 + saved);
+        CHECK(count(*db, "sessions") == 3);
+        CHECK(kv::get(*db, "default_model").value() == "work/claude-x");
+        for (int i = 2; i < kLols; ++i) {
+            CHECK(kv::get(*db, std::format("lol:{}", i)).value() == "here");
+        }
+        CHECK(db->raw().execAndGet("PRAGMA integrity_check").getString() == "ok");
+    }
 }
 
 TEST_CASE("upgrade: a disk without room for the faster kv keeps the one it has",

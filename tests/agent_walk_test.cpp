@@ -464,10 +464,10 @@ private:
             return {.result = ok(c, "ok: 1 edits")};
         }
         if (c.name == "bash") {
+            const std::string command(c.args.at("command").as_string());
             std::string text = std::format("exit={} ({} ms)\n", pick(2), pick(50));
             for (int i = 0; i < 30; ++i) {
-                text +=
-                    std::format("{} ran on tree {}\n", c.args.at("command").as_string(), edits_);
+                text += std::format("{} ran on tree {}\n", command, edits_);
             }
             return {.result = ok(c, std::move(text))};
         }
@@ -800,8 +800,8 @@ std::string walk(std::uint64_t seed) {
 }
 
 void walks(std::uint64_t first, std::uint64_t count) {
-    if (const char* only = std::getenv("LOL_WALK_SEED");
-        only != nullptr) { // NOLINT(concurrency-mt-unsafe)
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing else runs yet
+    if (const char* only = std::getenv("LOL_WALK_SEED"); only != nullptr) {
         first = std::strtoull(only, nullptr, 10);
         count = 1;
     }

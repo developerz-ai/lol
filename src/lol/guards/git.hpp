@@ -27,7 +27,8 @@ struct GitCall {
 // The branch HEAD of the checkout at `root` is on; empty when detached or unreadable.
 [[nodiscard]] std::string read_head_branch(const std::filesystem::path& root);
 
-[[nodiscard]] bool default_branch(std::string_view b);
+// The remote's default branch as the clone at `root` knows it (`origin/HEAD`); empty: it does not.
+[[nodiscard]] std::string origin_default_branch(const std::filesystem::path& root);
 
 // The checkout `dir` is in: the nearest directory up from it that holds `.git`.
 [[nodiscard]] std::filesystem::path checkout_of(std::filesystem::path dir);

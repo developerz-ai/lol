@@ -380,8 +380,8 @@ public:
         }
     }
 
-    // each(name, d_type) for every entry but `.` and `..`, until it returns false. The name ends in
-    // a NUL.
+    // each(name, d_type) for every entry but `.` and `..`, until it returns false. The name is a C
+    // string: a system call may take it.
     template <class Each>
     void each(Each&& each) const {
         for (std::size_t at = 0; at < used_;) {
@@ -389,9 +389,10 @@ public:
             unsigned short size = 0;
             std::memcpy(&size, record + offsetof(struct dirent, d_reclen), sizeof size);
             at += size;
-            const std::string_view name(record + offsetof(struct dirent, d_name));
+            const char* const entry = record + offsetof(struct dirent, d_name);
+            const std::string_view name(entry);
             const auto type = static_cast<unsigned char>(record[offsetof(struct dirent, d_type)]);
-            if (name != "." && name != ".." && !each(name, type)) {
+            if (name != "." && name != ".." && !each(entry, type)) {
                 return;
             }
         }
@@ -409,12 +410,12 @@ private:
 };
 
 // Whether an entry is a directory or a regular file; a link, a socket and the like are neither.
-unsigned char type_of(int dir, std::string_view name, unsigned char listed) {
+unsigned char type_of(int dir, const char* name, unsigned char listed) {
     if (listed != DT_UNKNOWN) {
         return listed;
     }
     struct stat st{};
-    if (::fstatat(dir, name.data(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (::fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return DT_UNKNOWN;
     }
     return S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
@@ -422,16 +423,15 @@ unsigned char type_of(int dir, std::string_view name, unsigned char listed) {
 
 // The files a directory hides others with: git's, and `.ignore`, which every search tool since ag
 // reads and which wins over it.
-constexpr std::array<std::string_view, 2> kIgnoreFiles{".gitignore", ".ignore"};
+constexpr std::array<const char*, 2> kIgnoreFiles{".gitignore", ".ignore"};
 
 // `outer` with the rules of the directory just listed. `strip`: how much of a walk-relative path
 // leads to it.
 Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t strip) {
     std::array<bool, kIgnoreFiles.size()> there{};
-    listing.each([&there](std::string_view name, unsigned char) {
-        const auto at = std::ranges::find(kIgnoreFiles, name);
-        if (at != kIgnoreFiles.end()) {
-            there.at(static_cast<std::size_t>(at - kIgnoreFiles.begin())) = true;
+    listing.each([&there](const char* name, unsigned char) {
+        for (std::size_t i = 0; i < there.size(); ++i) {
+            there.at(i) = there.at(i) || std::string_view(kIgnoreFiles.at(i)) == name;
         }
         return true;
     });
@@ -439,7 +439,7 @@ Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t
         if (!there.at(i)) {
             continue;
         }
-        auto rules = rules_from(UniqueFd(::openat(dir, kIgnoreFiles.at(i).data(), kIgnoreOpen)));
+        auto rules = rules_from(UniqueFd(::openat(dir, kIgnoreFiles.at(i), kIgnoreOpen)));
         if (!rules.empty()) {
             outer = std::make_shared<const ScopeChain>(
                 ScopeChain{.scope = Scope{.rules = std::move(rules), .lead = {}, .strip = strip},
@@ -579,7 +579,7 @@ public:
         (void)emit(root_, rel, stats);
         halt();
         stats.peak_ahead = peak_ahead_.load();
-        stats.unreadable_dirs = unreadable_.load();
+        stats.unreadable = unreadable_.load();
         stats.pruned = std::move(pruned_);
         std::ranges::sort(stats.pruned);
         stats.ignored = std::move(ignored_);
@@ -629,7 +629,8 @@ private:
         bool hidden = false;
         bool shown = false;
         std::string buf;
-        listing.each([&](std::string_view name, unsigned char type) {
+        listing.each([&](const char* entry, unsigned char type) {
+            const std::string_view name(entry);
             if (name.starts_with('.')) {
                 return true;
             }
@@ -919,11 +920,12 @@ private:
             rel += '/';
         }
         const auto rel_base = rel.size();
-        listing.each([&](std::string_view name, unsigned char listed) {
+        listing.each([&](const char* entry, unsigned char listed) {
+            const std::string_view name(entry);
             if (name == ".git") {
                 return true;
             }
-            const auto type = type_of(dir.get(), name, listed);
+            const auto type = type_of(dir.get(), entry, listed);
             if (type != DT_DIR && type != DT_REG) {
                 return true; // symlinks are never followed: loops and escapes out of the tree
             }
@@ -964,8 +966,7 @@ private:
                 }
                 if (opt_.mtime || opt_.over > 0) {
                     struct stat st{};
-                    const bool known =
-                        ::fstatat(dir.get(), name.data(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+                    const bool known = ::fstatat(dir.get(), entry, &st, AT_SYMLINK_NOFOLLOW) == 0;
                     if (opt_.over > 0 &&
                         (!known || static_cast<std::uint64_t>(st.st_size) <= opt_.over)) {
                         return true;
@@ -1034,25 +1035,22 @@ private:
         prepare(node, rel, 0, std::min(kPiece, node.items.size()));
     }
 
-    void prepare(Node& node, const std::string& dir, std::size_t from, std::size_t to) noexcept {
-        try {
-            std::string rel = dir;
-            if (!rel.empty()) {
-                rel += '/';
+    void prepare(Node& node, const std::string& dir, std::size_t from, std::size_t to) {
+        std::string rel;
+        for (auto i = from; i < to && !stopping(); ++i) {
+            auto& item = node.items[i];
+            if (item.dir) {
+                continue;
             }
-            const auto base = rel.size();
-            for (auto i = from; i < to && !stopping(); ++i) {
-                auto& item = node.items[i];
-                if (item.dir) {
-                    continue;
-                }
-                rel.resize(base);
+            try {
+                rel.assign(dir);
+                rel += dir.empty() ? "" : "/";
                 rel += node.name(item);
                 item.prepared = opt_.prepare(
                     WalkEntry{.root = opt_.root, .rel = rel, .mtime_ns = item.mtime_ns});
+            } catch (...) { // out of memory for this one: the walk goes on without its answer
+                unreadable_.fetch_add(1);
             }
-        } catch (...) {
-            // Out of memory: what was not prepared reaches on_file as such.
         }
     }
 

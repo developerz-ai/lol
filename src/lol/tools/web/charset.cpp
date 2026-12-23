@@ -99,7 +99,7 @@ std::string_view iconv_name(std::string_view label) {
 class Iconv {
 public:
     explicit Iconv(std::string_view from)
-        : unit_(from.starts_with("utf-16") ? 2 : 1)
+        : unit_(from.starts_with("utf-16") ? 2UZ : 1UZ)
         , cd_(::iconv_open("UTF-8", std::string(from).c_str())) {}
 
     Iconv(const Iconv&) = delete;

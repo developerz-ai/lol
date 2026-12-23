@@ -25,7 +25,7 @@ const MAX_HITS = 60;
 const TAIL = 15;
 
 const DIAGNOSTIC =
-  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
+  /: (fatal |internal compiler )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
 /** An entry of ctest's closing list; a ctest newer than 3.28 appends the case's labels. */
 const CTEST_FAILED =
   /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)( [^()]*)?$/;

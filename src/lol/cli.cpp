@@ -88,6 +88,11 @@ bool all_digits(std::string_view word) {
     return !word.empty() && std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; });
 }
 
+bool is_word(std::string_view text) {
+    return std::ranges::all_of(
+        text, [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
+}
+
 // Text from argv is the user's: bytes that are not UTF-8 (a Latin-1 terminal) become U+FFFD here,
 // so no request and no stored message ever carries them; `notice` says so once.
 std::string valid_text(std::string_view text, std::string& notice) {
@@ -258,8 +263,9 @@ std::expected<Command, ParseError> parse(std::span<const std::string_view> args)
         }
     }
     // Alone on the line, `modles` or `help` is a command that lol does not have, not a goal: sent
-    // to a model it would be a paid run. Any flag or second word makes it a prompt.
-    if (args.size() == 1 && !args.front().starts_with('-')) {
+    // to a model it would be a paid run. Any flag or second word makes it a prompt, and `/init` is
+    // the REPL's.
+    if (args.size() == 1 && is_word(args.front())) {
         if (const auto command = meant(args.front(), kCommands); !command.empty()) {
             return std::unexpected(
                 ParseError{std::format("no command {0}: did you mean {1}?\n"

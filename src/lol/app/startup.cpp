@@ -4,6 +4,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
+#include "lol/proc/spawn.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
@@ -42,6 +43,7 @@ void harden_process() {
     std::signal(SIGPIPE, SIG_IGN);
     rlimit limit{};
     if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        proc::set_open_files(limit.rlim_cur); // the programs it starts keep the user's
         limit.rlim_cur = limit.rlim_max;
         // Best effort by design: the soft limit stays as it was when the kernel refuses.
         (void)::setrlimit(RLIMIT_NOFILE, &limit);

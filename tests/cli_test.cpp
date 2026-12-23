@@ -73,7 +73,18 @@ TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
         CHECK(run_of({"-p", word}).prompt == word); // a script's prompt is never guessed at
         CHECK(run_of({word, "the", "parser"}).prompt == std::string{word} + " the parser");
     }
-    for (const auto* prompt : {"fix the tests", "test", "refactor", "hello", "models are slow"}) {
+    // A command of the REPL and a `!` line are what they say, however near.
+    for (const auto* prompt : {"/init",
+                               "/resume",
+                               "/bug",
+                               "!init",
+                               "init.",
+                               "@model",
+                               "test",
+                               "refactor",
+                               "hello",
+                               "fix the tests",
+                               "models are slow"}) {
         CHECK(run_of({prompt}).prompt == prompt);
     }
 }
