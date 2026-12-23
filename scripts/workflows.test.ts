@@ -464,6 +464,13 @@ test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it
   expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
 });
 
+// Ubuntu 24.04's ccache takes days and seconds only: "1h" ended a fuzz job red that had found nothing.
+test('every age given to ccache is in days or seconds', () => {
+  const ages = [...ci.matchAll(/--evict-older-than ("[^\n]*"|\S+)/g)].map((m) => m[1]);
+  expect(ages.length).toBeGreaterThan(1);
+  for (const age of ages) expect(age).toMatch(/\d[ds]$|\)s"$/);
+});
+
 describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
   const script = join(root, 'ci', 'release-preflight.sh');
   const repo = join(scratch, 'preflight');

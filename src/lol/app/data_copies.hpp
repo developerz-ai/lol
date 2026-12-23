@@ -54,7 +54,7 @@ struct DataBefore {
                                                              std::filesystem::path under,
                                                              std::filesystem::path root);
 
-// kDataKept counts from now: their run goes on, or its report names them.
+// This lol works on their run, and kDataKept counts from now.
 void keep_copies(const std::filesystem::path& under, const std::vector<DataCopy>& copies);
 
 // The copies of the files in `changed`, or why there is none. `over`: the run will not go on, so

@@ -203,19 +203,18 @@ Weight weigh_one(const Words& w) {
                 "wc"})) {
         return Weight::light;
     }
-    if (one_of(prog,
-               {"pytest",
-                "py.test",
-                "jest",
-                "vitest",
-                "mocha",
-                "rspec",
-                "phpunit",
-                "ava",
-                "karma",
-                "playwright",
-                "cypress",
-                "ctest"})) {
+    const auto sub = operand(w, p + 1);
+    if (one_of(prog, {"playwright", "cypress", "vitest"})) {
+        const bool runs = one_of(sub, {"test", "run"});
+        if (!runs && prog != "vitest") {
+            return Weight::light; // `playwright install` fetches a browser
+        }
+        const auto named = std::ranges::find(w, sub) - w.begin();
+        return test_run(w, runs ? static_cast<std::size_t>(named) + 1 : p + 1);
+    }
+    if (one_of(
+            prog,
+            {"pytest", "py.test", "jest", "mocha", "rspec", "phpunit", "ava", "karma", "ctest"})) {
         return test_run(w, p + 1);
     }
     if (one_of(prog,
@@ -239,7 +238,6 @@ Weight weigh_one(const Words& w) {
     if (prog == "cmake") {
         return std::ranges::find(w, "--build") != w.end() ? Weight::heavy : Weight::light;
     }
-    const auto sub = operand(w, p + 1);
     if (one_of(prog, {"cargo", "go", "dotnet", "swift", "mix", "zig", "deno", "flutter"})) {
         if (sub == "test") {
             return test_run(w, static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin()) + 1);

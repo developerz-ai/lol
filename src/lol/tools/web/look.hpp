@@ -99,10 +99,17 @@ private:
 // puts in ~/.cache/ms-playwright); empty when there is none.
 [[nodiscard]] std::filesystem::path find_browser();
 
+// Can this run install what a browser needs: it is root, `sudo` works without a password, or, on
+// macOS, neither is needed?
+[[nodiscard]] boost::asio::awaitable<bool> has_root(SpawnHooks hooks,
+                                                    std::vector<std::string> secret_env);
+
 // Why there is no browser that runs, and the way out in one line, so an agent decides in one turn.
-// Playwright's download alone is no way: it needs system libraries, which need root.
+// Playwright's download alone is no way: it needs system libraries, which need root. Without it
+// (`rooted`) no install is named: an agent put a browser together by hand, for 60 turns.
 [[nodiscard]] std::string no_browser(std::string_view why = "no Chrome or Chromium",
-                                     std::string_view fix = "install --with-deps chromium");
+                                     std::string_view fix = "install --with-deps chromium",
+                                     bool rooted = true);
 
 // The DevTools accessibility tree (Accessibility.getFullAXTree's `nodes`) as an outline: one line
 // per node that has a role worth naming, at most `max` bytes.

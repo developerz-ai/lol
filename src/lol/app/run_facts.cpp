@@ -278,7 +278,6 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
     checks_ = {};
-    watch_ = RepoWatch{};
     stopwatch_ = {};
     trees_.clear();
 }
@@ -358,11 +357,6 @@ PlanProgress RunFacts::plan() const {
 std::optional<fs::path> RunFacts::landed_plan() const {
     const std::scoped_lock lock(mutex_);
     return plan_.landed ? std::optional{fs::path{plan_.dir}} : std::nullopt;
-}
-
-RepoFacts RunFacts::learned() const {
-    const std::scoped_lock lock(mutex_);
-    return watch_.seen();
 }
 
 std::vector<std::string> RunFacts::timings() const {
@@ -681,7 +675,6 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
     const auto line = text_arg(pending.call, "command");
     EndedCall ended{.line = line,
                     .result = result.content,
-                    .since = pending.since,
                     .beside = pending.beside,
                     .shown = [&](const std::string& dir) {
                         return from_root(after_cd(pending.home, dir), root_);
@@ -701,12 +694,11 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
                 ran.looks.push_back(look->second);
             }
         }
-        ended.checks.emplace_back(check, ran);
+        ended.check = true;
         if (checks_.ran(check, std::move(ran)) && check.exit) {
             gates_.insert_or_assign(pending.agent, checks_.checks().back().command);
         }
     }
-    watch_.ended(ended);
     stopwatch_.ended(ended);
 }
 

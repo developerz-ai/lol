@@ -45,6 +45,10 @@ namespace {
 namespace asio = boost::asio;
 namespace json = boost::json;
 
+// A system library is missing. glibc's loader: "error while loading shared libraries: x"; musl's:
+// "Error loading shared library x".
+constexpr std::string_view kNoLibrary = "loading shared librar";
+constexpr std::string_view kCannotStart = "chrome cannot start";
 constexpr std::size_t kMaxListed = 20;                  // console errors, failed requests
 constexpr std::size_t kMaxLine = 300;                   // each of them
 constexpr std::size_t kMaxName = 120;                   // a name in the outline
@@ -379,12 +383,11 @@ asio::awaitable<void> read_loop(std::shared_ptr<Wire> w) {
                        kMaxSaid);
         }
         said.erase(said.find_last_not_of(' ') + 1); // the end of its last line
-        // glibc's loader: "error while loading shared libraries: x"; musl's: "Error loading shared
-        // library x".
         hang_up(*w,
-                said.contains("loading shared librar")
-                    ? no_browser("chrome cannot start: " + said, "install-deps chromium")
-                    : std::format("chrome: exited before it opened a page: {}", said));
+                std::format("{}: {}",
+                            said.contains(kNoLibrary) ? kCannotStart
+                                                      : "chrome: exited before it opened a page",
+                            said));
         co_return;
     }
 }
@@ -752,6 +755,10 @@ asio::awaitable<std::expected<std::unique_ptr<Browser>, std::string>> Browser::l
         co_return std::unexpected(too_slow("about:blank", s.page_limit));
     }
     if (auto& r = std::get<0>(up); !r) {
+        if (r.error().starts_with(kCannotStart)) {
+            const bool rooted = co_await has_root(s.hooks, s.secret_env);
+            co_return std::unexpected(no_browser(r.error(), "install-deps chromium", rooted));
+        }
         co_return std::unexpected(r.error());
     }
     co_return std::unique_ptr<Browser>(new Browser(std::move(impl)));
@@ -793,7 +800,25 @@ asio::awaitable<void> Browser::close() {
     }
 }
 
-std::string no_browser(std::string_view why, std::string_view fix) {
+asio::awaitable<bool> has_root(SpawnHooks hooks, std::vector<std::string> secret_env) {
+    constexpr std::chrono::milliseconds kPatience{5'000}; // sudo may ask a server for its rules
+    if (!os::kBrowserNeedsRoot || ::geteuid() == 0) {
+        co_return true;
+    }
+    SpawnSpec spec{.argv = {"sudo", "-n", "true"},
+                   .cwd = "/",
+                   .env = child_environment({.strip = std::move(secret_env), .set = {}}),
+                   .hooks = std::move(hooks)};
+    const auto ran = co_await run_command(std::move(spec), 256, kPatience);
+    co_return ran && ran->exit_code == 0;
+}
+
+std::string no_browser(std::string_view why, std::string_view fix, bool rooted) {
+    if (!rooted) { // "no browser can run on this machine": the judge's filter looks for these words
+        return std::format("{}: no browser can run on this machine, so do not try to get one: go "
+                           "on without, and say in your report that nobody has seen the pages",
+                           why);
+    }
     return std::format(
         "{}: {}npx playwright {}; {}use a browser MCP tool if you have one, else go on "
         "without a browser and say so in your report",
@@ -957,7 +982,11 @@ void list(std::string& out, std::string_view what, const std::vector<std::string
 asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ctx) {
     auto exe = find_browser();
     if (exe.empty()) {
-        co_return fail(std::format("web: {}", no_browser()));
+        SpawnHooks hooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
+        const bool rooted = co_await has_root(std::move(hooks), ctx.services.secret_env);
+        co_return fail(std::format(
+            "web: {}",
+            no_browser("no Chrome or Chromium", "install --with-deps chromium", rooted)));
     }
     const auto dir = ctx.scratch_dir / "web";
     const auto id = std::format("{:016x}", hash_bytes(std::format("{}\n{}", url, ctx.call_id)));

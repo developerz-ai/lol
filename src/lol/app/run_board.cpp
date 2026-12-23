@@ -399,10 +399,12 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
         // The judge saw the goal met: an item nobody ticked off is no work that is left.
         const bool all_met = run_.met && std::ranges::any_of(run_.todo, open);
         if (!all_met) {
-            r.plan.push_back(std::format("{} of {} done", done, of) +
-                             (todo_is_old_locked() ? std::format(" {} ago, not updated since",
-                                                                 ui::show::duration(age))
-                                                   : ""));
+            const auto counted = static_cast<std::size_t>(of);
+            r.plan.push_back(
+                ui::done_of(static_cast<std::size_t>(done), counted, run_.todo.size() - counted) +
+                (todo_is_old_locked()
+                     ? std::format(" {} ago, not updated since", ui::show::duration(age))
+                     : ""));
         }
         // Cut nothing: every item that was dropped, then every one still open.
         for (const auto& t : run_.todo) {

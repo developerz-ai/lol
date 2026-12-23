@@ -6,6 +6,7 @@
 #include <sys/file.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <format>
@@ -115,25 +116,29 @@ is_ancestor(const RunCommand& run, const fs::path& dir, std::string_view a, std:
 
 namespace {
 
-// The patch of a commit as git writes it, less where in its files it stands.
+// The patch of a commit as git writes it, less where in its files it stands: its hash, taken in a
+// pipe, since a lockfile alone may be more than lol reads of a command. Where a step fails, the
+// commit's own id goes into it, so that no other has the same.
 std::expected<std::string, Error>
 patch_of(const RunCommand& run, const fs::path& dir, std::string_view commit) {
-    const auto diff = git_ok(
-        run,
-        dir,
-        {"diff-tree", "-p", "--root", "--no-commit-id", "--no-ext-diff", "--no-textconv", commit});
-    return diff.transform([](const std::string& text) {
-        std::string out;
-        out.reserve(text.size());
-        for (const auto part : std::views::split(text, '\n')) {
-            const std::string_view line{part};
-            if (!line.starts_with("index ")) {
-                out += line.starts_with("@@ ") ? "@@" : line;
-                out += '\n';
-            }
-        }
-        return out;
-    });
+    const std::array<std::string, 5> argv{
+        "sh",
+        "-c",
+        "{ git diff-tree -p --root --no-commit-id --no-ext-diff --no-textconv \"$1\" || "
+        "echo \"$1\"; } | "
+        "{ LC_ALL=C sed -e 's/^@@ .*/@@/' -e '/^index /d' || echo \"$1\"; } | "
+        "git hash-object --stdin",
+        "sh",
+        std::string{commit}};
+    auto r = run(argv, dir);
+    if (!r || r->exit != 0) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot read the patch of {}: {}",
+                                                            commit,
+                                                            r ? trim(tail(r->err)) : r.error()),
+                                     .fix = {}});
+    }
+    return std::move(r->out);
 }
 
 // Is each commit of `tip` that `base` lacks there as the same patch? Git's marks only find the

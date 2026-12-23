@@ -658,9 +658,6 @@ private:
     // main and its agents are offered pr and pr_write; once the first request went out, for good.
     std::atomic<bool> forge_{false};
     std::optional<bool> forge_before_; // the answer at the last start here; nullopt: never asked
-    // What earlier runs proved of the repository (07 § What lol remembers of a repository). Read
-    // once, so that the prompt stays the same.
-    std::string known_here_;
 
     prompt::Library library_;
     agent::imports::Roots roots_;

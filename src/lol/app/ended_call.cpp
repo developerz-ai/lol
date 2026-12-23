@@ -1,6 +1,8 @@
 #include "lol/app/ended_call.hpp"
 
+#include "lol/agent/judge.hpp"
 #include "lol/app/command_line.hpp"
+#include "lol/app/tool_facts.hpp"
 
 #include <algorithm>
 #include <array>
@@ -109,7 +111,6 @@ std::optional<LoneCommand> lone_command(const EndedCall& call) {
     const auto place = dirs_of(commands)[*found];
     const auto dir = call.shown ? call.shown(place) : place;
     LoneCommand out{.name = without_runners(text, words),
-                    .program = program_of(words).front(),
                     .exit = LineExits(commands, *code, printed_by(call.result)).of(*found)};
     if (!dir.empty()) {
         out.name = std::format("cd {} && {}", dir, out.name);

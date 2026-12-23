@@ -1,26 +1,19 @@
 #pragma once
 
-#include "lol/app/check_list.hpp"
-#include "lol/app/tool_facts.hpp"
-
 #include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 namespace lol::app {
 
-// A shell call as RunFacts saw it end, for those who measure (Stopwatch, RepoWatch). Views into the
-// call and its result.
+// A shell call as RunFacts saw it end, for the Stopwatch. Views into the call and its result.
 struct EndedCall {
     std::string_view line;
     std::string_view result; // `exit=0 (65012 ms)`, then what it printed
-    std::chrono::system_clock::time_point since{};
-    bool beside = false; // somebody else was at work in its checkout
-    std::vector<std::pair<CheckFact, CheckList::Ran>> checks{};
+    bool beside = false;     // somebody else was at work in its checkout
+    bool check = false;      // a test or a build ran on it
     // Names a directory of the line from the repository's root, as in check_facts().
     std::function<std::string(const std::string&)> shown{};
 };
@@ -36,7 +29,6 @@ struct EndedCall {
 // `cd app && make deps`. The time of the line is its time.
 struct LoneCommand {
     std::string name;
-    std::string program;       // `make`
     std::optional<int> exit{}; // unset: the line hides it
 };
 

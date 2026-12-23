@@ -184,7 +184,6 @@ agent::Environment Session::environment_for(const agent::Staff& staff, std::stri
     env.staff = std::move(brief);
     env.scratchpad = scratchpad().string();
     env.prs = forge_;
-    env.known = known_here_;
     for (const auto& file : data_files(repo_root_.empty() ? cwd_ : repo_root_).files) {
         env.data_files.push_back(file.path);
     }

@@ -284,7 +284,7 @@ std::string Environment::render() const {
                                        "keep goes in the repo or the scratch dir)\n",
                                        scratchpad);
     return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n{}- git: {}\n"
-                       "{}{}{}- tree (2 levels):\n{}",
+                       "{}{}- tree (2 levels):\n{}",
                        cwd,
                        pad,
                        os,
@@ -295,7 +295,6 @@ std::string Environment::render() const {
                        git,
                        remote ? std::format("- remote: {}\n", remote_line(*remote, prs))
                               : std::string{},
-                       known,
                        data_files.empty() ? std::string{} : data_line(data_files),
                        tree);
 }

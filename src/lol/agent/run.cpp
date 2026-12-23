@@ -559,6 +559,13 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             collected->data = std::move(rows).value_or(""); // the same
         }
+        if (judging->unpushed) {
+            auto line = co_await on_behalf(agent, judging->unpushed());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->unpushed = std::move(line).value_or(""); // the same
+        }
         if (judging->checks) {
             auto checks = co_await on_behalf(agent, judging->checks());
             if (agent.cancelled()) {
@@ -612,14 +619,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                     co_return cancelled();
                 }
                 if (whole) {
-                    report.rewrite(std::move(*whole));
+                    report.rewrite(std::move(*whole), sent_back);
                 } else {
                     observer.on_notice(std::format("lol: no closing report ({}); the reports of "
                                                    "the run stand as they came",
                                                    whole.error()));
                 }
             }
-            result.report = with_all_sections(report.text());
+            result.report = with_all_sections(report.text()) + not_checked(verdict.dropped);
             result.status = RunResult::Status::met;
             co_return result;
         }

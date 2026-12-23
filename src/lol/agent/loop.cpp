@@ -812,10 +812,11 @@ std::optional<std::string> Agent::cap_note() {
         return std::nullopt;
     }
     cap_noted_ = true;
-    return std::format("<lol-reminder>{}; there the run stops where it stands. Land what is proven "
-                       "now: commit it (where the request wants a commit), then report, and name "
-                       "what is open. Start nothing new.</lol-reminder>",
-                       spent);
+    return std::format(
+        "<lol-reminder>{}; there the run stops where it stands. Commit what is proven "
+        "(if you may commit); the rest stays uncommitted or on its own branch. "
+        "Report which. Start nothing new.</lol-reminder>",
+        spent);
 }
 
 asio::awaitable<std::optional<std::string>> Agent::proven_note() {
@@ -976,7 +977,14 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
                         "edits).",
                         cut_at_));
     };
-    if (cut_at_ > 0 && !call.raw_args.empty()) {
+    // Inside its arguments, or before they began: then it is the reply's last part, and a tool that
+    // requires none would run without those it was meant to have.
+    const auto was_cut = [&] {
+        const auto* last = std::get_if<provider::ToolCall>(&history_.back().parts.back());
+        return cut_at_ > 0 && (!call.raw_args.empty() ||
+                               (last != nullptr && last->id == call.id && last->args.empty()));
+    };
+    if (was_cut()) {
         outcome.result = cut();
         dead_call(outcome.result.content);
     } else if (auto refused = guard(call)) {
@@ -997,11 +1005,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
                                                             .window = room(),
                                                             .same_tool = same_tool});
         outcome.result.call_id = call.id;
-        if (outcome.malformed && cut_at_ > 0 && call.args.empty()) { // cut before they began
-            outcome.result = cut();
-            outcome.malformed = false;
-            dead_call(outcome.result.content);
-        } else if (outcome.malformed) {
+        if (outcome.malformed) {
             dead_call(outcome.result.content);
         }
         if (services_.commands != nullptr) {

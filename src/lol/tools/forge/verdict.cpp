@@ -218,6 +218,10 @@ bool is_reviewers_own(const PrFacts& f, const Check& c) {
     return c.run_id == 0 && !c.app.empty() && std::ranges::contains(f.bots_here, c.app);
 }
 
+// By then the runs of a push are registered: of 143 heads in four repositories 142 had their first
+// within 70 s of another app's check, half of them within 5 s.
+constexpr auto kWorkflowsDue = std::chrono::minutes(3);
+
 // The checks themselves tell that this head is no fresh push, also to a lol that sees it for the
 // first time: the oldest came long ago, and the PR was open by then.
 bool long_there(const PrFacts& f, TimePoint now) {
@@ -649,14 +653,16 @@ Decision decide(const PrFacts& f, TimePoint now) {
                           "wait for green on its head"};
     }
     // What another app posts (a review bot, a DCO or CLA check) is there before any workflow is,
-    // and says nothing about CI: alone it counts only once no workflow came, a review bot's when it
+    // and says nothing about CI: alone it counts only once a workflow would have come (it may be
+    // the CI of another service), a review bot's only when nothing did for 15 min and when it
     // passed.
     const bool settled = (head_since && now - *head_since > kNoChecksStall) || long_there(f, now);
     const bool any_passed = std::ranges::any_of(
         f.checks, [](const Check& c) { return c.state == CheckState::success; });
     const bool only_bots =
         std::ranges::all_of(f.checks, [&f](const Check& c) { return is_reviewers_own(f, c); });
-    const bool too_early = !settled && f.has_workflows && !f.workflow_seen;
+    const bool too_early = f.has_workflows && !f.workflow_seen && !settled &&
+                           !(head_since && now - *head_since > kWorkflowsDue);
     if (too_early || (only_bots && !(settled && any_passed))) {
         std::vector<const Check*> there;
         for (const auto& c : f.checks) {
@@ -716,9 +722,12 @@ Decision decide(const PrFacts& f, TimePoint now) {
     } else if (f.merge_state == "BLOCKED") {
         rule = "a branch rule (BLOCKED)";
     }
-    const auto skipped = static_cast<std::size_t>(std::ranges::count_if(
-        f.checks, [](const Check& c) { return c.state == CheckState::skipped; }));
-    const auto good = f.checks.size() - waiting.size() - skipped;
+    // Counted by what each is: a review bot's own check that still runs has not passed.
+    const auto count = [&f](CheckState state) {
+        return static_cast<std::size_t>(std::ranges::count(f.checks, state, &Check::state));
+    };
+    const auto good = count(CheckState::success);
+    const auto skipped = count(CheckState::skipped);
     auto reason =
         good == 0
             ? std::format("{} skipped, none ran; mergeable. Say so in the report", skipped)

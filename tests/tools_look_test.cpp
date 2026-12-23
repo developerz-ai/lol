@@ -7,6 +7,7 @@
 #include "support/net_fakes.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -87,6 +88,26 @@ void check_nothing_left(const Traces& traces, const std::filesystem::path& profi
     CHECK(tools::group_members(traces.group.load()).empty());
     CHECK(tools::zombie_children().empty());
     CHECK_FALSE(std::filesystem::exists(profile));
+}
+
+} // namespace
+
+namespace {
+
+constexpr const char* kNoneHere =
+    ": no browser can run on this machine, so do not try to get one: go on without, and say in "
+    "your report that nobody has seen the pages";
+
+// A `sudo` in `dir` that works without a password, or asks for one. Can the run install a browser
+// then?
+bool sudo_there(const lol::test::TempDir& dir, bool works) {
+    const auto exe =
+        test::put(dir,
+                  "sudo",
+                  works ? "#!/bin/sh\n[ \"$*\" = '-n true' ]\n"
+                        : "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n");
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    return works || ::geteuid() == 0 || !lol::os::kBrowserNeedsRoot;
 }
 
 } // namespace
@@ -206,15 +227,16 @@ TEST_CASE("look: a browser whose system libraries are missing says which, and th
     lol::test::TempDir bin;
     const auto exe = test::put(bin, "chromium", "#!/bin/sh\necho '" + line + "' >&2\nexit 127\n");
     std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    const bool rooted = sudo_there(bin, GENERATE(true, false));
     const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
     test::ToolHarness h;
     const auto r = h.call(
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content ==
-          "## http://127.0.0.1:1/\nerror: " +
-              tools::web::no_browser("chrome cannot start: " + line, "install-deps chromium"));
+    CHECK(r.content == "## http://127.0.0.1:1/\nerror: " +
+                           tools::web::no_browser(
+                               "chrome cannot start: " + line, "install-deps chromium", rooted));
 }
 
 TEST_CASE("look: a page that never loads stops at the limit and kills the browser",
@@ -320,21 +342,28 @@ TEST_CASE("look: the way to a browser names who can take it", "[tools][web][look
              : "no Chrome or Chromium: npx playwright install --with-deps chromium; or use a "
                "browser MCP tool if you have one, else go on without a browser and say so in your "
                "report"));
+    CHECK(tools::web::no_browser("chrome cannot start", "install-deps chromium", false) ==
+          std::string("chrome cannot start") + kNoneHere);
 }
 
-TEST_CASE("web look: no browser on the machine says how to get one", "[tools][web][look]") {
+TEST_CASE("web look: no browser on the machine says how to get one, if anybody can",
+          "[tools][web][look]") {
     if (std::ranges::any_of(lol::os::kBrowsers,
                             [](std::string_view app) { return std::filesystem::exists(app); })) {
         SKIP("a browser is in /Applications, which no PATH hides");
     }
     lol::test::TempDir empty;
+    // Without root an agent put one together by hand, library by library: 60 turns.
+    const bool rooted = sudo_there(empty, GENERATE(true, false));
     const lol::test::ScopedEnv env{{"PATH", empty.path().c_str()}, {"HOME", empty.path().c_str()}};
     test::ToolHarness h;
     const auto r = h.call(
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content == "web: " + tools::web::no_browser());
+    CHECK(r.content == "web: " + tools::web::no_browser("no Chrome or Chromium",
+                                                        "install --with-deps chromium",
+                                                        rooted));
     // true is taken as "desktop": the shape a model may send
     const auto alias =
         h.call(tools::web_tool(),

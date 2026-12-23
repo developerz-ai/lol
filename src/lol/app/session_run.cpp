@@ -7,9 +7,9 @@
 #include "lol/app/plan_status.hpp"
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
-#include "lol/app/repo_memory.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/uncommitted_proof.hpp"
+#include "lol/app/unpushed.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
@@ -147,16 +147,21 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     co_return r && r->exit_code == 0;
 }
 
+// Where the copy of a database lies, by its path.
+std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
+    std::map<std::string, std::string> out;
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            out.emplace(one.path, one.copy.string());
+        }
+    }
+    return out;
+}
+
 // data_rows() of the databases as they were `before` the run; empty when nobody looked.
 asio::awaitable<std::string>
 data_rows_since(std::optional<DataFiles> before, std::vector<DataCopy> copies, fs::path root) {
-    std::map<std::string, std::string> copied;
-    for (const auto& one : copies) {
-        if (!one.copy.empty()) {
-            copied.emplace(one.path, one.copy.string());
-        }
-    }
-    co_return before ? data_rows(*before, root, copied) : std::string{};
+    co_return before ? data_rows(*before, root, by_path(copies)) : std::string{};
 }
 
 // "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
@@ -195,6 +200,10 @@ std::string in_columns(std::string_view line) {
         column += piece.size();
     }
     return out;
+}
+
+asio::awaitable<std::string> nothing() {
+    co_return std::string{};
 }
 
 // The commits a run that stops to ask leaves, for a line under its question: they stand on what
@@ -974,8 +983,22 @@ Outcome Session::run(Work work) {
                                                                  : std::nullopt;
     }
     if (work.wake || others_may_write()) {
+        // Begun on the strand that an Esc is told on: one that came before is seen, a later one
+        // finds the slot filled.
         auto recorded = asio::co_spawn(
-            recording, tools.ensure(), asio::bind_cancellation_slot(esc->slot(), asio::use_future));
+            recording,
+            [](RecordGate& record,
+               const agent::Agent& main,
+               std::shared_ptr<asio::cancellation_signal> stop) -> asio::awaitable<void> {
+                if (!main.cancelled()) {
+                    const auto here = co_await asio::this_coro::executor;
+                    co_await asio::co_spawn(
+                        here,
+                        record.ensure(),
+                        asio::bind_cancellation_slot(stop->slot(), asio::use_awaitable));
+                }
+            }(tools, agent, esc),
+            asio::use_future);
         try {
             recorded.get();
         } catch (const boost::system::system_error&) { // each wait has its own code for an Esc
@@ -1009,11 +1032,22 @@ Outcome Session::run(Work work) {
     const std::function<asio::awaitable<std::string>()> hosts = [this, &before, run_start] {
         return new_hosts(*shell_, cwd_, run_start(), before.hosts);
     };
+    // The commits it made and did not push, unless the user wants them to stay here.
+    const std::function<asio::awaitable<std::string>()> unpushed =
+        [this, &goal, &agent, run_start] {
+            auto pins = goal.pins();
+            pins.user_lines = agent.user_lines();
+            return repo_root_.empty() || says_not_to_push(pins.goal_with_user_lines())
+                       ? nothing()
+                       : not_pushed(*shell_, cwd_, run_start());
+        };
     // The databases that are not as they were: git ignores most, so no diff shows them.
     const auto data_now = [this, &work] {
-        return work.run.so_far.data
-                   ? data_changed(*work.run.so_far.data, repo_root_.empty() ? cwd_ : repo_root_)
-                   : std::vector<DataChange>{};
+        const auto& run = work.run.so_far;
+        return run.data ? data_changed(*run.data,
+                                       repo_root_.empty() ? cwd_ : repo_root_,
+                                       by_path(run.copies))
+                        : std::vector<DataChange>{};
     };
     const std::function<asio::awaitable<std::string>()> data = [this, &work] {
         const auto& run = work.run.so_far;
@@ -1030,7 +1064,8 @@ Outcome Session::run(Work work) {
                               const agent::EvidenceCollector::Start& from,
                               std::function<asio::awaitable<std::string>()> loose,
                               std::function<asio::awaitable<std::string>()> named_hosts,
-                              std::function<asio::awaitable<std::string>()> changed_data)
+                              std::function<asio::awaitable<std::string>()> changed_data,
+                              std::function<asio::awaitable<std::string>()> kept_commits)
                                -> asio::awaitable<agent::RunResult> {
         if (!with_judge) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
@@ -1048,6 +1083,7 @@ Outcome Session::run(Work work) {
             .loosened = std::move(loose),
             .hosts = std::move(named_hosts),
             .data = std::move(changed_data),
+            .unpushed = std::move(kept_commits),
             .checks =
                 [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
             // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
@@ -1072,7 +1108,8 @@ Outcome Session::run(Work work) {
                                started,
                                loosened,
                                hosts,
-                               data));
+                               data,
+                               unpushed));
 
     bool closing = false;
     {
@@ -1228,12 +1265,6 @@ Outcome Session::run(Work work) {
     // An Esc on news paused the run beside it, and so do questions asked on news: that is what
     // its status says from now on.
     save_end(aside && !out.paused && !needs_input ? std::string{} : status);
-    if (!repo_root_.empty()) { // before git is asked again: a kill there must not lose it
-        const std::scoped_lock lock(db_mutex_);
-        if (auto ok = remember(*db_, facts_key(repo_root_), facts_->learned()); !ok) {
-            log::warn("repository memory: {}", ok.error().message);
-        }
-    }
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && !closing) {
@@ -1248,6 +1279,9 @@ Outcome Session::run(Work work) {
         if (!repo_root_.empty() && (!out.report.empty() || cut_short)) {
             lines.push_back(block_on(changes_left(
                 run_shell(), cwd_, work.run.user_work.value(), needs_input, changed_data)));
+        }
+        if (!needs_input) { // else commits_left() has told them
+            lines.push_back(block_on(unpushed()));
         }
         std::vector<std::string> changed_paths;
         for (const auto& change : changed_data) {

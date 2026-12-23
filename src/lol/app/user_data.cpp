@@ -60,6 +60,32 @@ DataFile seen(const fs::path& root, const std::string& path) {
     return out;
 }
 
+// Byte for byte, and nothing waits in a `-wal` to go into `file`.
+bool same(const fs::path& file, const fs::path& copy) {
+    std::error_code error;
+    if (const auto wal = fs::file_size(file.string() + "-wal", error); !error && wal > 0) {
+        return false;
+    }
+    const auto size = fs::file_size(file, error);
+    if (error || size != fs::file_size(copy, error) || error) {
+        return false;
+    }
+    std::ifstream one(file, std::ios::binary);
+    std::ifstream other(copy, std::ios::binary);
+    std::vector<char> a(std::size_t{64} * 1024);
+    std::vector<char> b(a.size());
+    for (std::uintmax_t left = size; left > 0;) {
+        const auto part = static_cast<std::size_t>(std::min<std::uintmax_t>(left, a.size()));
+        if (!one.read(a.data(), static_cast<std::streamsize>(part)) ||
+            !other.read(b.data(), static_cast<std::streamsize>(part)) ||
+            !std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(part), b.begin())) {
+            return false;
+        }
+        left -= part;
+    }
+    return true;
+}
+
 } // namespace
 
 DataFiles data_files(const fs::path& root, std::size_t most) {
@@ -92,11 +118,14 @@ DataFiles data_files(const fs::path& root, std::size_t most) {
     return out;
 }
 
-std::vector<DataChange> data_changed(const DataFiles& before, const fs::path& root) {
+std::vector<DataChange> data_changed(const DataFiles& before,
+                                     const fs::path& root,
+                                     const std::map<std::string, std::string>& copies) {
     std::vector<DataChange> out;
     for (const auto& file : before.files) {
         const auto now = seen(root, file.path);
-        if (now != file) {
+        const auto copy = copies.find(file.path);
+        if (now != file && (copy == copies.end() || !same(root / file.path, copy->second))) {
             out.push_back({.path = file.path,
                            .how = now.inode == 0            ? "deleted"
                                   : now.inode != file.inode ? "replaced"
@@ -110,7 +139,7 @@ std::string data_rows(const DataFiles& before,
                       const fs::path& root,
                       const std::map<std::string, std::string>& copies) {
     std::string out;
-    for (const auto& [path, how] : data_changed(before, root)) {
+    for (const auto& [path, how] : data_changed(before, root, copies)) {
         const auto copy = copies.find(path);
         out += copy == copies.end()
                    ? std::format("{}: {}; no copy\n", path, how)

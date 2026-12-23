@@ -514,8 +514,21 @@ TEST_CASE("app board: the checklist by PR follows the todo tool's rule, needs an
     r.todo(R"([{"text":"schema","status":"done","pr":"db"},)"
            R"({"text":"page","status":"done","pr":"ui","needs":["db"]}])");
     const auto report = r.board.report("done", {});
-    CHECK(report.plan == std::vector<std::string>{"2 of 2 done", "✗ csv: no reason given"});
+    CHECK(report.plan == std::vector<std::string>{"2 done, 1 dropped", "✗ csv: no reason given"});
     CHECK(r.board.view({}, std::nullopt).total == 2); // what was dropped does not count
+}
+
+TEST_CASE("app board: what was given up is counted beside what is done", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"dropped","why":"the cap"},)"
+           R"({"text":"c","status":"dropped","why":"the cap"},{"text":"d","status":"pending"}])");
+    CHECK(r.board.report("stopped", {}).plan.at(0) == "1 of 2 done, 2 dropped");
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"dropped","why":"the cap"},)"
+           R"({"text":"c","status":"dropped","why":"the cap"},{"text":"d","status":"dropped"}])");
+    CHECK(r.board.report("stopped", {}).plan ==
+          std::vector<std::string>{
+              "1 done, 3 dropped", "✗ b: the cap", "✗ c: the cap", "✗ d: no reason given"});
 }
 
 TEST_CASE("app board: a list nobody kept up is not taken for how far the run is", "[app]") {

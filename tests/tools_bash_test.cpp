@@ -187,6 +187,10 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
     CHECK(output_of("cat <<<$((1<<3)) > in.txt; ./check.sh | tail -1") ==
           "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("./check.sh | tail -1; cat <<EOF\nno end").ends_with("two\nno end"));
+    // The shell joins the last two lines, so this one has no end either.
+    CHECK(output_of("./check.sh | tail -1; cat <<EOF\nno \\\nEOF").ends_with("two\nno EOF"));
+    CHECK(output_of("cat <<'EOF' > in.txt\nx \\\nEOF\n./check.sh | tail -1") ==
+          "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("./check.sh | tail -1 # seen \\") == "exit=0\ntwo"); // never a broken line
     CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
     CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
@@ -1489,7 +1493,11 @@ TEST_CASE("heavy: words in arguments never make a command heavy", "[tools][bash]
                               "find . -name '*test*'",
                               "cmake -S . -B build",
                               "cargo fmt",
-                              "npm install"}) {
+                              "npm install",
+                              "npx playwright install --with-deps chromium",
+                              "python -m playwright install-deps",
+                              "npx playwright --version",
+                              "npx cypress verify"}) {
         INFO(light);
         CHECK(weigh(light, {}) == Weight::light);
     }
@@ -1512,6 +1520,13 @@ TEST_CASE("heavy: the program after launchers and read-only commands decides", "
              {.command = "go test ./pkg/auth -run TestLogin", .want = Weight::small},
              {.command = "cargo test parser::tests::empty", .want = Weight::small},
              {.command = "npx jest src/a.test.ts", .want = Weight::small},
+             // the word that says "run the tests" is no file to test
+             {.command = "npx playwright test", .want = Weight::heavy},
+             {.command = "npx playwright test e2e/login.spec.ts", .want = Weight::small},
+             {.command = "npx cypress run", .want = Weight::heavy},
+             {.command = "npx vitest run", .want = Weight::heavy},
+             {.command = "npx vitest run src/a.test.ts", .want = Weight::small},
+             {.command = "npx vitest src/a.test.ts", .want = Weight::small},
              {.command = "npm run typecheck", .want = Weight::heavy},
              {.command = "bun run dev", .want = Weight::light},
              {.command = "ctest --test-dir build -R walk", .want = Weight::small},

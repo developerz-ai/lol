@@ -80,7 +80,7 @@ New parameters on the tools it had, no new tools ([decision 009](../decisions/00
 
 | Tool | New in 1.1 | Use |
 |---|---|---|
-| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install --with-deps chromium`, as root |
+| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install --with-deps chromium`, as root. A run that has neither root nor a `sudo` without a password goes on without, and its report says nobody has seen the pages |
 | `bash` | `until` | start a server or watcher and go on once it prints the line that says it is ready; it keeps running ([decision 019](../decisions/019-until-on-bash.md)) |
 | `task` | role `advisor` | rarely: a hard question or a second opinion, to a strong model with no tools; text in, advice out |
 | `skill` | `planx`, `feature`, `init` | load lol's own workflow by name, as "use planx" does |

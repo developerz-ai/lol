@@ -27,4 +27,3 @@ One record per one-way door. Format: context · decision · consequences · date
 | [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |
 | [022](022-macos-arm64.md) | macOS on Apple silicon is a released platform: macOS 15 or newer, LLVM's libc++ linked in, one platform seam (`src/lol/os/`), the release signed for `ssh-keygen` too |
 | [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |
-| [024](024-repository-memory.md) | What lol remembers of a repository is measured (checks, times, missing programs), never written by a model, and expires |

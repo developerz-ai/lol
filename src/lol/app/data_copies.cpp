@@ -26,30 +26,25 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// `20261223-100000-<pid>-<n>`: no two runs share one, and it says whose it is.
+// `20261223-100000-<pid>-<n>`: no two runs share one.
 std::string new_name() {
     static std::atomic<int> made{0};
     const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     return std::format("{:%Y%m%d-%H%M%S}-{}-{}", now, ::getpid(), ++made);
 }
 
-constexpr std::string_view kOver = ".over"; // in the directory of a run that has ended
+// In the directory of a run: the lol that works on it, which need not be the one that made the
+// copies. A run that is over has none.
+constexpr std::string_view kOwner = ".lol";
+
+void own(const fs::path& run) {
+    std::ofstream(run / kOwner) << ::getpid();
+}
 
 bool still_runs(const fs::path& run) {
-    std::error_code none;
-    if (fs::exists(run / kOver, none)) {
-        return false;
-    }
-    const auto file = run.filename().string();
-    const std::string_view name{file};
-    const auto stamp = name.find('-', name.find('-') + 1);
-    if (stamp == std::string_view::npos) {
-        return false;
-    }
-    const auto rest = name.substr(stamp + 1);
     pid_t pid = 0;
-    const auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), pid);
-    return error == std::errc{} && pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+    std::ifstream(run / kOwner) >> pid;
+    return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
 }
 
 // The directory that a run has under `under`, by one of its copies.
@@ -99,39 +94,47 @@ std::vector<DataCopy> copy_data(const fs::path& under,
     if (paths.empty()) {
         return out;
     }
+    std::uintmax_t all = 0;
+    for (const auto& path : paths) {
+        DataCopy one{.path = path, .copy = {}};
+        const auto size = size_of(root / path);
+        if (size > caps.file) {
+            one.why_not = std::format("larger than {} MB", caps.file >> 20U);
+        } else if (all + size > caps.all) {
+            one.why_not = std::format("more than {} MB in all", caps.all >> 20U);
+        } else {
+            all += size;
+        }
+        out.push_back(std::move(one));
+    }
     prune_data_copies(
-        under, fs::file_time_type::clock::now(), caps.kept - std::min(caps.kept, caps.all));
+        under, fs::file_time_type::clock::now(), caps.kept - std::min(caps.kept, all));
     const auto fits = [&](std::uintmax_t size) {
         std::error_code error;
         const auto disk = fs::space(under.parent_path(), error);
         return error || (disk.available > size && disk.available - size >= caps.free);
     };
     const auto dir = under / new_name();
-    std::uintmax_t all = 0;
-    for (const auto& path : paths) {
+    for (auto& one : out) {
         if (stop.stop_requested()) {
-            break;
-        }
-        DataCopy one{.path = path, .copy = dir / path};
-        const auto size = size_of(root / path);
-        if (size > caps.file) {
-            one.why_not = std::format("larger than {} MB", caps.file >> 20U);
-        } else if (all + size > caps.all) {
-            one.why_not = std::format("more than {} MB in all", caps.all >> 20U);
-        } else if (!fits(size)) {
-            one.why_not = "the disk is nearly full";
-        } else if (const auto error = config::create_private_dir(one.copy.parent_path())) {
-            one.why_not = error.message();
-        } else if (const auto made = store::back_up(root / path, one.copy, caps.wait); !made) {
-            one.why_not = made.error().message;
-            drop(one.copy, under);
-        } else {
-            all += size;
+            break; // whoever asked for that throws them all away
         }
         if (!one.why_not.empty()) {
-            one.copy.clear();
+            continue;
         }
-        out.push_back(std::move(one));
+        const auto from = root / one.path;
+        const auto to = dir / one.path;
+        if (!fits(size_of(from))) {
+            one.why_not = "the disk is nearly full";
+        } else if (const auto error = config::create_private_dir(to.parent_path())) {
+            one.why_not = error.message();
+        } else if (const auto made = store::back_up(from, to, caps.wait); !made) {
+            one.why_not = made.error().message;
+            drop(to, under);
+        } else {
+            one.copy = to;
+            own(dir);
+        }
     }
     return out;
 }
@@ -159,8 +162,10 @@ data_before(boost::asio::any_io_executor pool, fs::path under, fs::path root) {
 void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
     for (const auto& one : copies) {
         if (!one.copy.empty()) {
+            const auto run = run_of(one.copy, under);
+            own(run);
             std::error_code gone; // settle() tells it
-            fs::last_write_time(run_of(one.copy, under), fs::file_time_type::clock::now(), gone);
+            fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
         }
     }
 }
@@ -169,8 +174,13 @@ std::vector<DataCopy> settle(const fs::path& under,
                              const std::vector<DataCopy>& copies,
                              const std::vector<std::string>& changed,
                              bool over) {
+    keep_copies(under, copies);
     std::vector<DataCopy> out;
     for (const auto& one : copies) {
+        std::error_code error;
+        if (over && !one.copy.empty()) {
+            fs::remove(run_of(one.copy, under) / kOwner, error);
+        }
         if (std::ranges::find(changed, one.path) == changed.end()) {
             if (over && !one.copy.empty()) {
                 drop(one.copy, under);
@@ -178,7 +188,6 @@ std::vector<DataCopy> settle(const fs::path& under,
             continue;
         }
         out.push_back(one);
-        std::error_code error;
         if (!one.copy.empty() && !fs::exists(one.copy, error)) { // the run lay stopped for long
             out.back().copy.clear();
             out.back().why_not =
@@ -187,11 +196,6 @@ std::vector<DataCopy> settle(const fs::path& under,
                             DataCaps{}.kept >> 30U);
         }
     }
-    const auto kept = std::ranges::find_if(out, [](const auto& one) { return !one.copy.empty(); });
-    if (over && kept != out.end()) {
-        std::ofstream(run_of(kept->copy, under) / kOver).flush(); // without it: gone a bit later
-    }
-    keep_copies(under, out);
     return out;
 }
 

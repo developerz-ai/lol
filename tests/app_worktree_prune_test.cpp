@@ -770,6 +770,15 @@ TEST_CASE("app: work that git takes for a patch that landed is not taken for lan
         p.squash(tree);
         commit("for t in tags:\n    add(t)\n    done()");
     }
+    SECTION("an image, after a squash merge") { // which no patch shows
+        const std::string image{"\x89PNG\0one", 8};
+        write_file(tree / "logo.png", image);
+        commit("logo\n");
+        p.squash(tree);
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        write_file(tree / "logo.png", image + "two");
+        p.git.git(tree, {"commit", "-q", "-a", "-m", "work"});
+    }
     SECTION("the commit written again, after a rebase merge") {
         rebased();
         REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
@@ -790,6 +799,44 @@ TEST_CASE("app: work that git takes for a patch that landed is not taken for lan
     const auto again = ensure_worktree(p.root, "tags", p.git.runner(), p.git.runner());
     REQUIRE(again.has_value());
     CHECK(p.head(again->path) == head);
+}
+
+TEST_CASE("app: a pull request larger than lol reads of a command has landed all the same",
+          "[app][worktree]") {
+    Pruning p;
+    const auto tree = p.worktree("big");
+    std::string lockfile;
+    for (int i = 0; i < 4'000; ++i) {
+        lockfile += std::format("package-{}: 1.0.{}\n", i, i);
+    }
+    write_file(tree / "lock.yaml", lockfile);
+    p.git.git(tree, {"add", "-A"});
+    p.git.git(tree, {"commit", "-q", "-m", "big"});
+    p.squash(tree);
+    // As run_command() cuts what it reads, at 16 KiB.
+    const RunCommand run = [&p](std::span<const std::string> argv,
+                                const std::filesystem::path& cwd) {
+        constexpr std::size_t kCap = 16UZ * 1024;
+        auto r = p.git.runner()(argv, cwd);
+        if (r && r->out.size() > kCap) {
+            r->out.resize(kCap);
+            r->truncated = true;
+        }
+        return r;
+    };
+    SECTION("nothing is left of it, and its name starts fresh") {
+        // Failure first: "2 commits not in origin/main", and new work went on top of the old.
+        CHECK_FALSE(work_left(tree, run).has_value());
+        p.git.git(p.root, {"worktree", "remove", tree.string()});
+        const auto fresh = ensure_worktree(p.root, "big", run, run);
+        REQUIRE(fresh.has_value());
+        CHECK(p.head(fresh->path) == p.head(p.root));
+    }
+    SECTION("and a blank at its very end has not") {
+        write_file(tree / "lock.yaml", lockfile + " ");
+        p.git.git(tree, {"commit", "-q", "-a", "-m", "blank"});
+        CHECK(work_left(tree, run).value_or("").contains("not in origin/main"));
+    }
 }
 
 TEST_CASE("app: a merged branch that is checked out elsewhere keeps its name", "[app][worktree]") {

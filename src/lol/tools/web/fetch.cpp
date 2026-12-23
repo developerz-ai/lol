@@ -317,7 +317,9 @@ public:
             tried_ = true;
             auto exe = find_ ? find_() : std::filesystem::path();
             if (exe.empty()) {
-                browser_ = std::unexpected(no_browser());
+                const bool rooted = co_await has_root(hooks_, secret_env_);
+                browser_ = std::unexpected(
+                    no_browser("no Chrome or Chromium", "install --with-deps chromium", rooted));
             } else {
                 browser_ = co_await Browser::launch({.exe = std::move(exe),
                                                      .profile_dir = profile_,

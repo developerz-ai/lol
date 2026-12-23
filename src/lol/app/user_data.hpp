@@ -43,9 +43,12 @@ struct DataChange {
     friend bool operator==(const DataChange&, const DataChange&) = default;
 };
 
-// The files of `before` that are not as they were. One that is new is the run's own.
-[[nodiscard]] std::vector<DataChange> data_changed(const DataFiles& before,
-                                                   const std::filesystem::path& root);
+// The files of `before` that are not as they were. One that is new is the run's own, and one that
+// is its copy again byte for byte (`copies`: by path) was put back.
+[[nodiscard]] std::vector<DataChange>
+data_changed(const DataFiles& before,
+             const std::filesystem::path& root,
+             const std::map<std::string, std::string>& copies = {});
 
 // For the judge a row each, `data/todo.db: changed; as it was: <copy>` (`copies`: by path) or
 // `…; no copy`, and one more when `before` is not all there is. Empty when none changed, also then:

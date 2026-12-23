@@ -1,4 +1,5 @@
 #include "lol/app/stopwatch.hpp"
+#include "lol/app/tool_facts.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -33,9 +34,7 @@ private:
         call.args["command"] = line;
         EndedCall ended{.line = line, .result = result, .beside = beside};
         ended.shown = [](const std::string& dir) { return dir == "/repo" ? "" : dir; };
-        for (auto& check : check_facts(call, {.call_id = "1", .content = result})) {
-            ended.checks.emplace_back(std::move(check), CheckList::Ran{});
-        }
+        ended.check = !check_facts(call, {.call_id = "1", .content = result}).empty();
         watch.ended(ended);
     }
 };

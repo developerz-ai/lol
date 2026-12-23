@@ -327,6 +327,21 @@ TEST_CASE("guards: a line stops at its commits and pushes, by the word that runs
                  .programs = {"git"}},
              Row{.command = "echo \"$(cat <<'EOF'\nit's )\nEOF\n)\"; git push",
                  .programs = {"git"}},
+             // Neither a here-string nor the `)` of a `case` ends one early.
+             Row{.command = "n=\"$(jq -r .x <<< \"$j\" |\n head -1)\"; out=\"$(git push 2>&1)\"",
+                 .programs = {"git"}},
+             Row{.command = "out=\"$(while read -r f; do\n git add \"$f\"\ndone <<< \"$files\"\n"
+                            "git commit -m wip)\"",
+                 .programs = {"git"}},
+             Row{.command = "msg=\"$(case \"$b\" in main) echo no;; *) git push;; esac)\"",
+                 .programs = {"git"}},
+             Row{.command =
+                     "msg=\"$(if a; then case $b in\n (x) b=$(c) ;;\n y|z) (d) ;;\nesac; fi\n"
+                     "git push)\"",
+                 .programs = {"git"}},
+             Row{.command = "a=\"$(echo just in case)\"; b=\"$(git push)\"", .programs = {"git"}},
+             Row{.command = "a=\"$(grep -c case; ls esac)\"; b=\"$(git push)\"",
+                 .programs = {"git"}},
              Row{.command = "echo \"\\$(git push)\"; echo '$(git push)'"},
              Row{.command = "echo \"$(git status) $((1 << 3))\""},
              Row{.command = "cat > a.sh <<'EOF'\nout=\"$(git push)\"\nEOF"},
@@ -357,6 +372,7 @@ TEST_CASE("guards: substitutions without an end are read in one pass", "[guards]
     const auto started = std::chrono::steady_clock::now();
     for (const auto& line : {many("\"$(", 40), // each level read twice: 2^40 steps
                              many("\"$(", 20'000),
+                             "echo \"" + many("$(cat <<X\n", 50'000),
                              "echo \"" + many("$((", 100'000),
                              "echo \"" + many("$(it's ", 50'000),
                              "cat <<EOF\n" + many("$(it's `", 50'000) + "\nEOF",

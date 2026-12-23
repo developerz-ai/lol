@@ -89,7 +89,7 @@ ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "z-ai/glm-5.1"
 MAX_BODY = 16 << 20  # a request lol sends is far smaller
 CASE_TIMEOUT = 150  # seconds for one case: a background case sleeps, a judge call may be slow
-MAX_TOKENS = 8192  # the judge's own limit (src/lol/agent/judge.cpp); enforced on the request
+MAX_TOKENS = 16384  # kJudgeReply (src/lol/agent/judge.hpp): what lol gives the first reply
 CHEAP = 1e-6  # USD per prompt token: lol has a judge below it think high, one above it medium
 MODELS = "https://openrouter.ai/api/v1/models"
 

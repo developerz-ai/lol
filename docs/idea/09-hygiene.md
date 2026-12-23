@@ -59,7 +59,7 @@ Git gives back whatever a run breaks, but not a database it ignores, and no guar
 - **When:** once a run, not at its start, so the model's first words wait for nothing. An Esc ends the copying. A run that goes on after a stop keeps its first copies: they are the state before its first change (of one that an older lol began, before this one's).
 - **How:** SQLite's backup API, which gives one consistent file while your app has the database open, its `-wal` included. It waits one second for a writer. A database in WAL mode that nobody has open is copied as files, since SQLite would put a `-shm` beside it; when its size or time changed meanwhile, lol copies again. The database itself is only read.
 - **Where:** `~/.lol/data/<date>-<pid>-<n>/<path>`, 0700, never in the repository.
-- **How long:** a database that is as it was when the run is done loses its copy and nothing is said. The copy of one that changed stays 7 days after its run last worked, as does that of a run that never went on. All of them together take 2 GB at most: the oldest of ended runs go first.
+- **How long:** a database that is as it was when the run is done loses its copy and nothing is said. The copy of one that changed stays 7 days after its run last worked, as does that of a run that never went on. All of them together take 2 GB at most: when a new copy needs the room, the oldest go first, never those of a run that a living lol works on.
 - **Not copied:** a file above 100 MB, what goes beyond 500 MB in all, what would leave less than 1 GB free on the disk, one that a program holds locked. The report says so when such a file changed.
 - The judge gets the path beside `changed`, `replaced` or `deleted`, and can send the run back to restore what nobody asked it to change.
 

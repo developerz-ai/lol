@@ -368,7 +368,9 @@ TEST_CASE("another app's check that beats the workflows is no CI", "[tools][forg
     CHECK(f.h.call(forge::pr_write_tool(), {{"action", "merge"}, {"pr", 12}}).is_error);
     CHECK(f.gh.count("pr merge") == 0);
     CHECK(f.gh.count("HEAD:.github/workflows") > 0); // it is asked for
-    f.clock("2026-12-14T10:25:00Z");                 // none came for 15 min: a path filter
+    f.clock("2026-12-14T10:07:00Z");
+    CHECK(has(f.read({}), "verdict: pending"));
+    f.clock("2026-12-14T10:09:00Z"); // none came: a path filter, or CI is another service's
     CHECK(has(f.read({}), "verdict: green"));
 
     // Where there is no workflow, nothing is waited for.
@@ -395,6 +397,20 @@ TEST_CASE("skipped jobs did not pass", "[tools][forge]") {
     Pr none;
     none.gh.on_json({"api", "graphql", "number=12"}, json::serialize(v));
     CHECK(has(none.read({}), "verdict: green — 2 skipped, none ran; mergeable"));
+}
+
+TEST_CASE("a review bot's check that still runs has not passed", "[tools][forge]") {
+    auto v = json::parse(gh_fixture("status_green.json"));
+    checks_of(v).push_back(app_check("revue", "IN_PROGRESS", ""));
+    auto earlier = review("revue", "Two findings.");
+    earlier.at("author").at("__typename") = "Bot";
+    pr_of(v)["latestReviews"] = json::object{{"nodes", json::array{earlier}}};
+    Pr f;
+    f.gh.on_json({"api", "graphql", "number=12"}, json::serialize(v));
+    const auto s = f.read({});
+    CAPTURE(s);
+    CHECK(has(s, "verdict: green — 3 checks passed; mergeable")); // not waited for, nor counted
+    CHECK(has(s, "… revue"));
 }
 
 TEST_CASE("pr wait does not wait for ever for a mergeability that never comes",

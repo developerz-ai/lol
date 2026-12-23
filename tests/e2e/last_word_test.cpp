@@ -506,6 +506,37 @@ TEST_CASE("e2e: in a folder without git nothing is said to be not committed", "[
     CHECK_FALSE(done->out.contains("not committed"));
 }
 
+TEST_CASE("e2e: a commit that was not pushed is told, to the judge as well", "[e2e]") {
+    const auto [prompt, then, told] =
+        GENERATE(std::tuple{"add a file", "true", true},
+                 std::tuple{"add a file", "git push -q origin HEAD", false},
+                 std::tuple{"add a file, but do not push", "true", false});
+    CAPTURE(prompt, then);
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0",
+               "bash",
+               std::format(R"({{"command":"echo x > a.txt; git add a.txt; git commit -qm a; {}"}})",
+                           then)}},
+         {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = true});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto done = world.run(repo->root(), {"-p", prompt});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(done->out.contains("\nCommitted, not pushed: ") == told);
+    CHECK(done->out.contains(", origin).") == told);
+    const auto asked = (*provider)->requests();
+    CHECK(std::ranges::any_of(asked, [](const HttpRequest& q) {
+              return q.body.contains("Committed, not pushed: ");
+          }) == told);
+}
+
 TEST_CASE("e2e: a run that --max-cost cut short says so in its report", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
