@@ -97,7 +97,8 @@ TEST_CASE("app pulser: what is done is told once an item is ticked off, not befo
     const auto done_with = [](ui::PulseSnapshot state) {
         Rig r;
         r.model.push(says("done nothing finished yet\nnow b\nnext c\nETA ?"));
-        REQUIRE(r.pulser.start("p/m", std::move(state), std::nullopt));
+        const bool started = r.pulser.start("p/m", std::move(state), std::nullopt);
+        REQUIRE(started);
         const auto w = r.result();
         REQUIRE(w);
         return w->pulse.done;
@@ -105,7 +106,8 @@ TEST_CASE("app pulser: what is done is told once an item is ticked off, not befo
     CHECK(done_with({}).empty()); // it may be committed and pushed, and nobody ticked it off
     ui::PulseSnapshot ticked;
     ticked.finished = {{"a", 10min}};
-    CHECK_FALSE(done_with(std::move(ticked)).empty());
+    const auto told = done_with(std::move(ticked));
+    CHECK_FALSE(told.empty());
 }
 
 TEST_CASE("app pulser: the pulse is a one-shot call under the session's key, agent pulse",
