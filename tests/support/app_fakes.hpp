@@ -225,6 +225,13 @@ public:
         facts->read_with(std::move(files));
     }
 
+    // `facts` asks this rig for the time.
+    FactsRig(const FactsRig&) = delete;
+    FactsRig& operator=(const FactsRig&) = delete;
+    FactsRig(FactsRig&&) = delete;
+    FactsRig& operator=(FactsRig&&) = delete;
+    ~FactsRig() = default;
+
     provider::ToolCall start(std::string_view agent,
                              std::string name,
                              boost::json::object args,

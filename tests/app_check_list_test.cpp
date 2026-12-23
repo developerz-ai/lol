@@ -147,30 +147,30 @@ TEST_CASE("app checks: a change while it ran is not its own when somebody else w
         r.FactsRig::end("worker:1", edit, "wrote 1 lines");
     }
     SECTION("a command of another agent, at work before it and after") {
-        r = {};
-        const auto gen = r.FactsRig::start("worker:1", "bash", {{"command", "./gen.sh"}});
-        const auto check = r.start("bash", {{"command", "make build"}});
-        r.trees->put("src/a.cpp", "x");
-        r.now += 90s;
-        r.end(check);
-        r.FactsRig::end("worker:1", gen);
-        CHECK(r.checks() ==
+        Rig both;
+        const auto gen = both.FactsRig::start("worker:1", "bash", {{"command", "./gen.sh"}});
+        const auto check = both.start("bash", {{"command", "make build"}});
+        both.trees->put("src/a.cpp", "x");
+        both.now += 90s;
+        both.end(check);
+        both.FactsRig::end("worker:1", gen);
+        CHECK(both.checks() ==
               Names{"make build, not known whether it still holds: src/a.cpp changed meanwhile"});
         return;
     }
     SECTION("one left in the background") {
-        r = {};
-        r.end(r.start("bash", {{"command", "./watch.sh"}, {"background", true}}),
-              "task bg_1 started (pgid 7); a reminder arrives when it exits");
-        const auto check = r.start("bash", {{"command", "make build"}});
-        r.trees->put("src/a.cpp", "x");
-        r.now += 90s;
-        r.end(check);
-        CHECK(r.checks() ==
+        Rig alone;
+        alone.end(alone.start("bash", {{"command", "./watch.sh"}, {"background", true}}),
+                  "task bg_1 started (pgid 7); a reminder arrives when it exits");
+        const auto check = alone.start("bash", {{"command", "make build"}});
+        alone.trees->put("src/a.cpp", "x");
+        alone.now += 90s;
+        alone.end(check);
+        CHECK(alone.checks() ==
               Names{"make build, not known whether it still holds: src/a.cpp changed meanwhile"});
-        r.facts->task_ended("bg_1", "exit=0 (9 ms)", {}); // from then on it is alone
-        r.bash("make build", {"src/b.cpp"});
-        CHECK(r.checks() == Names{"make build"});
+        alone.facts->task_ended("bg_1", "exit=0 (9 ms)", {}); // from then on it is alone
+        alone.bash("make build", {"src/b.cpp"});
+        CHECK(alone.checks() == Names{"make build"});
         return;
     }
     r.end(running);
