@@ -658,9 +658,13 @@ describe('memory budgets on a PR (CI14)', () => {
 });
 
 describe('caches (CI16)', () => {
-  const filter = prune.split('jq -r --argjson open "$open" \'')[1]?.split("' <<<")[0] ?? '';
+  const filter = prune.split('--argjson branches "$branches" \'')[1]?.split("' <<<")[0] ?? '';
 
-  async function pruned(caches: readonly object[], open: readonly number[]): Promise<number[]> {
+  async function pruned(
+    caches: readonly object[],
+    open: readonly number[],
+    branches: readonly string[] = ['main'],
+  ): Promise<number[]> {
     const file = join(scratch, `caches-${caches.length}.json`);
     writeFileSync(file, JSON.stringify(caches));
     const r = await run([
@@ -669,6 +673,9 @@ describe('caches (CI16)', () => {
       '--argjson',
       'open',
       JSON.stringify(open.map((number) => ({ number }))),
+      '--argjson',
+      'branches',
+      JSON.stringify(branches.map((name) => ({ name }))),
       filter,
       file,
     ]);
@@ -729,6 +736,20 @@ describe('caches (CI16)', () => {
       { id: 5, key: key('tidy-1-pr6', 'c', '2'), ref: 'refs/pull/6/merge', createdAt: at(2) },
     ];
     expect(await pruned(caches, [6])).toEqual([1, 4]);
+  });
+
+  test("a deleted branch's caches are pruned, a live one's and main's stay", async () => {
+    const key = `ccache-gcc-14-${hash('c')}-x-${sha('a')}`;
+    const caches = [
+      { id: 1, key, ref: 'refs/heads/feat/gone', createdAt: at(1) },
+      { id: 2, key: `apt-${hash('b')}`, ref: 'refs/heads/feat/gone', createdAt: at(1) },
+      { id: 3, key, ref: 'refs/heads/feat/live', createdAt: at(1) },
+      { id: 4, key, ref: main, createdAt: at(1) },
+      { id: 5, key, ref: 'refs/pull/6/merge', createdAt: at(1) },
+    ];
+    expect(await pruned(caches, [6], ['main', 'feat/live'])).toEqual([1, 2]);
+    // main's never go, also when the list of branches came back empty.
+    expect(await pruned(caches, [6], [])).toEqual([1, 2, 3]);
   });
 
   test('a tag run saves no cache nothing else can restore', () => {
