@@ -36,6 +36,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -866,6 +867,17 @@ void never_compacts(const LolWorld& world) {
     REQUIRE(lol::store::kv::set(*db, "autocompact", "off").has_value());
 }
 
+// The daily maintenance is done for today: it asks git for the worktrees, too.
+void maintained_today(const LolWorld& world) {
+    std::filesystem::create_directories(world.home() / ".lol");
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    REQUIRE(lol::store::kv::set(*db, "maintenance_at", std::to_string(now)).has_value());
+}
+
 } // namespace
 
 TEST_CASE("e2e: lol -p that keeps failing gives up after 3 resumes with exit 1", "[e2e]") {
@@ -1090,6 +1102,7 @@ TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was don
               "Next: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
+    maintained_today(r.world);
     const HeldGit git{r.world, "worktree list"};
     std::vector<std::string> args{"-p", "open a worktree"};
     if (json) {
