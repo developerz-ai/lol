@@ -99,7 +99,8 @@ std::optional<LoneCommand> lone_command(const EndedCall& call) {
     if (!found || !code) {
         return std::nullopt;
     }
-    const auto text = without_redirects(one_line(commands[*found].text));
+    const auto line = one_line(commands[*found].text); // what `text` looks into
+    const auto text = without_redirects(line);
     const auto words = words_of(text);
     const auto place = dirs_of(commands)[*found];
     const auto dir = call.shown ? call.shown(place) : place;

@@ -13,7 +13,7 @@ How lol stays small and fast. Each trick: what Â· why. Budgets they serve: [12 Â
 | **mmap for `read` above 1 MiB** (`MAP_PRIVATE`), scanned in 4 MiB windows given back with `MADV_DONTNEED`; a truncation fault becomes an error; a line index per file stamp makes a page O(page); `munmap` via RAII | no `std::string` copy of big files; RSS stays flat on a 200 MB file |
 | **`reserve` from known sizes** (Content-Length, file size, tool count) | avoids realloc-copy chains on big payloads |
 | **SSO-friendly small types; `std::string_view` in signatures; `std::span` for buffers** | no accidental copies across module boundaries |
-| **No static constructors doing work, no `<iostream>`** (`std::print` only) | startup < 5 ms; iostream init and locale cost ms |
+| **No static constructors doing work, no `<iostream>`** (`std::print` only) | startup < 3 ms; iostream init and locale cost ms |
 | **Lazy everything**: OpenSSL, SQLite, catalog, MCP, skills index built on first use | `lol -v` and `lol -h` touch none of it |
 | **The first digests are plain SHA-256** (`net/digest`: `sha256_of`, `hmac_sha256`), not EVP; the session's secret comes from `getrandom(2)`, not `RAND_bytes` | a process's first EVP digest names every algorithm OpenSSL has and reads `openssl.cnf`: 5.2 M instructions the first request waited for, https or not; its first random bytes build a generator: 2.3 M on the main thread |
 | **The judge starts `gh` only when the run opened a PR or pushed** | the bench's six-subagent run counts every program lol starts: `gh` alone held about 40 of its 56 MB; 24.5 MB without it (CI, 2026-12-21). lol's own process went from 16.8 to 14.1 MB in that run, and from 99 to 78 MB with a 1 MB prompt per subagent |

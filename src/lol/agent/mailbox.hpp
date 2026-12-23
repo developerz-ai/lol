@@ -25,7 +25,8 @@ struct Mail {
 // loop, at its tool boundaries).
 class Mailbox {
 public:
-    void post(Mail mail);
+    // False: its owner has left and looks no more (PostOffice::leave), so nothing was put in.
+    bool post(Mail mail);
     [[nodiscard]] std::vector<Mail> drain();
     // When its owner last looked, which it does at every tool boundary; the epoch: never yet.
     [[nodiscard]] std::chrono::steady_clock::time_point looked_at() const;
@@ -46,10 +47,14 @@ public:
     [[nodiscard]] std::size_t expected() const;
 
 private:
+    friend class PostOffice;
+
+    void set_open(bool open);
     void wake();
 
     mutable std::mutex mu_;
     std::deque<Mail> queue_;
+    bool open_ = true;
     std::size_t expected_ = 0;
     std::chrono::steady_clock::time_point looked_at_{};
     std::function<void()> waker_;
@@ -66,6 +71,7 @@ public:
     std::shared_ptr<Mailbox> join(std::string name);
     // Re-registers an existing box (an agent back for a follow-up keeps its inbox).
     void attach(std::string name, std::shared_ptr<Mailbox> box);
+    // Its box takes nothing from here on: what was "delivered" is there for one last drain().
     void leave(std::string_view name);
     // The box of a live participant, else null.
     [[nodiscard]] std::shared_ptr<Mailbox> box(std::string_view name) const;

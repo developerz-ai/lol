@@ -8,7 +8,6 @@
 #include "lol/tools/git_stop.hpp"
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/listening.hpp"
-#include "lol/tools/never_pushing.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
@@ -600,9 +599,6 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     auto env = child_environment({.strip = svc.secret_env,
                                   .set = {std::format("LOL_SESSION_ID={}", ctx.session_id),
                                           std::format("LOL_TOOL_CALL_ID={}", ctx.call_id)}});
-    if (!ctx.agent.pushes) {
-        env = never_pushing(std::move(env));
-    }
     // A loss of the user's files that may happen: a copy first, named in the result.
     std::string kept;
     if (const auto* a = std::get_if<guards::Allow>(&verdict)) {
@@ -632,8 +628,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
                                    .hooks = {.on_spawn = svc.on_spawn, .on_exit = svc.on_exit},
                                    .scrubber = svc.scrubber,
                                    .since = started,
-                                   .longest = svc.bash.git_stop,
-                                   .pushes = ctx.agent.pushes});
+                                   .longest = svc.bash.git_stop});
         if (!made) {
             co_return fail(std::format("not run: lol could not make what stops the call before git "
                                        "commits or pushes, to check for secrets ({}).",

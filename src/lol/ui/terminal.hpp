@@ -69,8 +69,8 @@ private:
 // paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;
 // its destructor also waits for what is still coming in, a signal cannot.
 // Then the signal does what it would have done.
-// After a stop from outside (`kill -STOP`, `kill -TSTP`) the shell has the terminal, in the shell's own
-// mode, until `fg`. The guard then puts lol's mode back and counts it (FdSink::taken), for the
+// After a stop from outside (`kill -STOP`, `kill -TSTP`) the shell has the terminal, in the shell's
+// own mode, until `fg`. The guard then puts lol's mode back and counts it (FdSink::taken), for the
 // Screen to draw anew. Woken without the terminal (`bg`) lol stops again: it would draw over the
 // shell's lines, and its keys would go to two programs.
 // One guard per process; a second one fails with

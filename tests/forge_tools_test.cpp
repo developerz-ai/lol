@@ -2338,7 +2338,7 @@ TEST_CASE("from the third round on only what breaks normal use is fixed", "[tool
     const auto threads = [&c](boost::json::array reviews) {
         auto v = boost::json::parse(c.json());
         auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
-        pr["said"] = boost::json::object{{"nodes", std::move(reviews)}};
+        pr["reviews"] = boost::json::object{{"nodes", std::move(reviews)}};
         pr["reviewThreads"] = boost::json::object{
             {"nodes", boost::json::array{boost::json::object{{"isResolved", false}}}}};
         return Seen(boost::json::serialize(v)).status();

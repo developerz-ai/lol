@@ -57,7 +57,7 @@ Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file hol
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
 
 ## What lol remembers of a repository
-At the end of every run, one row (`kv`, `repo:<main checkout>`: a linked worktree has no row of its own) takes up what the run's tool results proved, and the next session there reads it in its environment block ([03](03-agent-loop.md) § Context assembly). Nothing a model wrote is in it ([decision 025](../decisions/025-repository-memory.md)).
+At the end of every run, one row (`kv`, `repo:<main checkout>`: a linked worktree has no row of its own) takes up what the run's tool results proved, and the next session there reads it in its environment block ([03](03-agent-loop.md) § Context assembly). Nothing a model wrote is in it ([decision 024](../decisions/024-repository-memory.md)).
 | Fact | Proof | Gone |
 |---|---|---|
 | a check, how it ended and its time: the 8 newest whole suites and gates, the 2 newest narrower ones | its exit code, when the line shows it. The time is of the last green run that had the line to itself, without a wait for a heavy slot | 30 days unseen; at once when it ends in 126 or 127 |

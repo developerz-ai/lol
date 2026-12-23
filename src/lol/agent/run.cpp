@@ -491,6 +491,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::asked; // never judged: the answers come first
             co_return result;
         }
+        if (!end.reported.empty()) {
+            report.add(std::move(end.reported));
+        }
         // What lol had to stop is the ladder's in a judged run; in any other nobody takes over.
         if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
             if (!strong_try.empty() && end.cause != Failure::Cause::other) {
@@ -502,9 +505,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
-            if (!report.kept()) { // written in this very turn, with more to do after it
-                report = report_before_stop(agent.history(), goal.pins().goal);
-            }
             if (report.kept()) {
                 result.report += "\n\nReported before that:\n" + report.text();
             }

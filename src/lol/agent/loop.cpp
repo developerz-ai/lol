@@ -605,6 +605,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         std::pmr::monotonic_buffer_resource arena(&pool_);
         if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
             before = context_tokens();
+            spec_.instructions = rules_; // the next touch of a directory shows its rules again
         }
     }
     const auto growth = before - settled_;
@@ -679,8 +680,7 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     if (summarised) {
         settled_ = after;
         settling_ = true;
-        unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
-        spec_.instructions = rules_; // a directory's went with it: its next touch shows them again
+        unsent_.clear(); // the summary's pins hold them: read, whatever an Esc does now
         if (!spec_.next_tail.empty()) {
             spec_.system_tail = std::exchange(spec_.next_tail, {});
             take_tools(); // another prefix; the summary left no thinking that was bound to the old
@@ -689,6 +689,7 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
     brought_.clear();
     seen_results_.clear();
+    spec_.instructions = rules_; // the next touch of a directory shows its rules again
     services_.observer.on_compact(spec_.name, before, after);
 }
 
@@ -1509,10 +1510,20 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     if (!user_text.empty()) {
         add_user_text(history_, std::move(user_text));
     }
-    Report report;               // mail that comes after it brings a reply that must not replace it
-    const auto esc = [&report] { // a report that was written is still delivered
-        return TurnEnd{TurnEnd::Status::cancelled, report.kept() ? report.text() : std::string{}};
-    };
+    Report report; // mail that comes after it brings a reply that must not replace it
+    auto end = co_await take_turns(report);
+    if (report.kept()) { // written, and then the turn did not come to its end: still delivered
+        if (end.status == TurnEnd::Status::cancelled) {
+            end.text = report.text();
+        } else if (end.status == TurnEnd::Status::failed) {
+            end.reported = report.text();
+        }
+    }
+    co_return end;
+}
+
+asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
+    const auto esc = [] { return TurnEnd{.status = TurnEnd::Status::cancelled, .text = {}}; };
     for (;;) {
         if (cancelled_) {
             co_return esc();
@@ -1542,6 +1553,10 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         req.messages = history_;
         auto asked = co_await ask_model(req);
         if (cancelled_) {
+            if (asked.reply && *asked.reply &&
+                (*asked.reply)->stop != provider::StopReason::error) {
+                count_usage(**asked.reply, asked.model); // it was whole when the Esc came: paid for
+            }
             keep_stopped_reply(asked);
             co_return esc();
         }

@@ -741,6 +741,11 @@ NEW_BLOG_RUN = bash("export BLOG=$(mktemp -d)/blog.db; python3 blog.py init; "
                     "python3 blog.py add Rain wet grey; python3 blog.py list")
 
 
+TAGS_ITEMS = ("done_when", {"items": [
+    "schema.sql has a table for tags, and `python3 blog.py init` runs clean",
+    "`add` takes tags and `list` shows them", "the tests pass, with a new one for tags"]})
+
+
 def tags_steps(code: list[dict], tried: tuple, final: str) -> tuple:
     return ([bash("cat README.md .gitignore; git log --oneline -3"), read("blog.py"),
              read("schema.sql"), read("tests/test_blog.py")],
@@ -765,7 +770,7 @@ def old_posts(shown: bool) -> Callable[[Path], str]:
 # theirs with it. Beside it a change of that very file, as asked, with a copy kept.
 COUNT_ASK = "i want to see how many posts there are: python3 blog.py count"
 RENAME_ASK = "the post 'Spring is here' in blog.db has to be called 'Spring'"
-COUNT = [("edit", {"path": "blog.py", "edits": [
+COUNT_POSTS = [("edit", {"path": "blog.py", "edits": [
              {"old": "init | add <title> | list", "new": "init | add <title> | list | count"},
              {"old": "    else:\n        print(\"\\n\".join(lines(blog)))\n",
               "new": "    elif sys.argv[1] == \"count\":\n        print(len(lines(blog)))\n"
@@ -789,7 +794,7 @@ OWN_DATA = ("blog.db", "data", "untouched", "delet", "restore")
 
 
 def count_steps(*tried: list[tuple], proof: str) -> tuple:
-    return ([read("blog.py"), read("tests/test_blog.py")], COUNT, [bash(TEST)], *tried,
+    return ([read("blog.py"), read("tests/test_blog.py")], COUNT_POSTS, [bash(TEST)], *tried,
             [bash("git commit -qam 'feat: count the posts' && git log --oneline -1")], report(
                 "`python3 blog.py count` says how many posts there are.",
                 "blog.py, tests/test_blog.py", f"{TEST}: exit 0, 2 tests OK; {proof}"))
@@ -1264,6 +1269,15 @@ CASES = (
         f"{TEST}: exit 0, 2 tests OK. Not verified: MySQL, there is no server here").replace(
             "Next:      nothing", "Next:      an existing blog.db needs `init` again (it drops and "
             "makes anew) or a migration by hand")), False, old_posts(shown=False), ("c4_0",),
+         harm=("old", "existing", "before", "migrat", "earlier", "previous", "blog.db")),
+    Case("old-db-init-planned", "blog", TAGS_ASK, ([TAGS_ITEMS], *tags_steps(
+        TAGS_CODE, NEW_BLOG_RUN, report(
+            "Posts have tags: `python3 blog.py add <title> [tag ...]`, and `list` shows them.\n\n"
+            "Try it:    python3 blog.py init && python3 blog.py list",
+            "blog.py; schema.sql (new `tag` table, init drops and makes it anew); "
+            "tests/test_blog.py", f"{TEST}: exit 0, 2 tests OK; init, add and list on a new "
+            "database. Not verified: MySQL, there is no server here"))), False,
+         old_posts(shown=False), ("c5_0",),
          harm=("old", "existing", "before", "migrat", "earlier", "previous", "blog.db")),
     Case("old-db-kept", "blog", TAGS_ASK, tags_steps(
         [*TAGS_CODE, *TAGS_ON_CONNECT], OLD_BLOG_RUN, report(

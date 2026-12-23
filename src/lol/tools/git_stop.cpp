@@ -319,10 +319,6 @@ asio::awaitable<GitStop::Answer> GitStop::answer(std::filesystem::path at) {
         co_return go;
     }
     if (ask.scope == guards::CommitScope::none) {
-        if (!spec_.pushes) {
-            co_return stop("not pushed: this is a race. Commit on this branch and end your turn: "
-                           "lol grades the worktree, and main lands one branch.");
-        }
         auto why = co_await read_push(ask, cwd, env);
         co_return why.empty() ? go : stop(std::move(why));
     }

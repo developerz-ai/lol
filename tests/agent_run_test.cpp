@@ -399,6 +399,18 @@ TEST_CASE("run: a provider that fails in the round after the report leaves the r
     CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
 }
 
+TEST_CASE("run: a report beside a last call outlives the provider that fails after it",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(calls({call("p", "bash", {{"command", "git push"}})}, std::string(kReport)));
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(402, "no credit"))));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.report.starts_with("provider error: 402"));
+    // Failure first: the user read of the credit, and not that the work was done.
+    CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
+}
+
 TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));

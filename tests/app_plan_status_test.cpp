@@ -466,7 +466,7 @@ private:
     void check() {
         INFO(yml_);
         REQUIRE(with_mechanics(yml_, facts_) == yml_); // learned once
-        REQUIRE(yml_.ends_with(kProse));
+        REQUIRE(yml_.contains("\n" + std::string{kProse}));
         std::size_t done = 0;
         for (std::size_t i = 0; i < kSlices; ++i) {
             const bool is = facts_.todo[i].status == TodoStatus::done;

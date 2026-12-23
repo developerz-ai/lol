@@ -19,6 +19,10 @@ export interface TidyInputs {
   readonly sources: ReadonlyMap<string, string>;
 }
 
+/** CI's nightly or a run by hand (`gh workflow run ci.yml`): the [nightly] test cases run too. */
+export const isNightly = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  ['schedule', 'workflow_dispatch'].includes(env['GITHUB_EVENT_NAME'] ?? '');
+
 /**
  * How much clang-tidy checks: LOL_TIDY=all|changed wins; CI's nightly (schedule) run checks
  * everything; a push to main checks what its merge changed against HEAD^1, which saves the merge's

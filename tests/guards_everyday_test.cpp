@@ -98,6 +98,9 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "git checkout -b x && npm test && git add -A && git commit -m x && git push -u origin x",
     "rm -rf __pycache__ && git checkout -b x && git commit -am x && git push && gh pr create -t x "
     "-b y",
+    // a function's own `$1` is what the line gives it
+    "c() { git commit -qm \"$1\"; }; git add a && c 'fix: x' && git push",
+    "post() { gh api repos/a/b/pulls/1/comments/$1/replies -f body=\"$2\"; }; post 7 'Fixed.'",
     // refused in four of 18 real runs, for the harmless steps in front
     "rm -f tmp/lol/smoke.db; git add src && git commit -m 'x' -- src && git push -u origin x | "
     "tail -2",

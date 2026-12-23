@@ -36,8 +36,9 @@ export interface CtestSplit {
   readonly others: number[];
 }
 
-/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest. */
-export function splitCtest(json: string): CtestSplit {
+/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest; without `nightly`
+ * the [nightly] cases are left out. */
+export function splitCtest(json: string, nightly = false): CtestSplit {
   const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
   let binary: string | undefined;
   let unitCases = 0;
@@ -48,9 +49,11 @@ export function splitCtest(json: string): CtestSplit {
     const exe = t.command?.[0];
     if (exe !== undefined && exe.split('/').at(-1) === UNIT_BINARY) {
       binary = exe;
+      const value = t.properties?.find((p) => p.name === 'LABELS')?.value;
+      const labels: unknown[] = Array.isArray(value) ? value : [];
+      if (!nightly && labels.includes('nightly')) return;
       unitCases += 1;
-      const labels = t.properties?.find((p) => p.name === 'LABELS')?.value;
-      if (Array.isArray(labels) && labels.includes('slow')) slowCases += 1;
+      if (labels.includes('slow')) slowCases += 1;
     } else if (!e2e.test(t.name ?? '')) {
       others.push(i + 1);
     }
@@ -65,11 +68,13 @@ export interface Shard {
   readonly n: number;
 }
 
-/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each. */
-export function shardsOf(n: number, cases: number, slow: number): Shard[] {
+/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each.
+ * `cases` counts what splitCtest does, so without `nightly` no [nightly] one. */
+export function shardsOf(n: number, cases: number, slow: number, nightly = false): Shard[] {
+  const but = nightly ? '' : '~[nightly]';
   const slices = (spec: string, count: number): Shard[] =>
     Array.from({ length: Math.min(n, count) }, (_, k) => ({ spec, k, n: Math.min(n, count) }));
-  return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
+  return [...slices(`[slow]${but}`, slow), ...slices(`~[slow]${but}`, cases - slow)];
 }
 
 /** A case (or a section of one) that takes longer is named in the report, of a green shard too. */

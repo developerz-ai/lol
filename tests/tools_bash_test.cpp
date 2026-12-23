@@ -1000,7 +1000,8 @@ struct Clone {
     // What a command printed, without the first line: that holds the time it took.
     std::string out(const std::string& line) {
         const auto r = run(line);
-        return r.content.substr(std::min(r.content.find('\n') + 1, r.content.size()));
+        const auto head = r.content.find('\n');
+        return head == std::string::npos ? std::string() : r.content.substr(head + 1);
     }
 };
 

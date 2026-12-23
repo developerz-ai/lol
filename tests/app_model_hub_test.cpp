@@ -476,8 +476,8 @@ TEST_CASE("hub: what an alias stands for decides its quirks", "[app][provider]")
     GatewayRig r;
     auto request = first_step(std::string{"mar/"} + c.model);
     r.step(request);
-    request.messages.edit(1).parts.insert(request.messages.edit(1).parts.begin(),
-                                          provider::Thinking{.text = "look first"});
+    auto& parts = request.messages.edit(1).parts; // each edit() is a new copy of the message
+    parts.insert(parts.begin(), provider::Thinking{.text = "look first"});
     r.step(request);
     CHECK(r.net.calls[1].body.contains(R"("reasoning_content":"look first")"));
 }
@@ -510,9 +510,9 @@ TEST_CASE("hub: the prompt size a price jumps at, where it is worth a compaction
 TEST_CASE("hub: a name that says no vendor is learned from the reply, once", "[app][provider]") {
     GatewayRig r;
     auto request = first_step("mar/house-model");
-    r.step(request); // nothing is known: the generic set
-    request.messages.edit(1).parts.insert(request.messages.edit(1).parts.begin(),
-                                          provider::Thinking{.text = "look first"});
+    r.step(request);                              // nothing is known: the generic set
+    auto& parts = request.messages.edit(1).parts; // each edit() is a new copy of the message
+    parts.insert(parts.begin(), provider::Thinking{.text = "look first"});
     r.step(request);
     CHECK_FALSE(r.net.calls[1].body.contains("reasoning_content"));
 

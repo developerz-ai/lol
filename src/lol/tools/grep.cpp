@@ -355,13 +355,6 @@ std::optional<std::string> rg_regex_error(std::string_view err) {
     return std::string(line.substr(0, line.find('\n')));
 }
 
-std::string first_line(std::string text) {
-    while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) {
-        text.pop_back();
-    }
-    return text.substr(0, text.find('\n'));
-}
-
 } // namespace
 
 GlobFilter::GlobFilter(std::string_view glob) {
@@ -915,6 +908,18 @@ bool reachable(const std::filesystem::path& root, const search::GrepQuery& q) {
            !search::root_ignored(search::WalkOptions{.root = root, .ignore_base = q.cwd});
 }
 
+// The first thing rg says went wrong, empty when nothing did. A line of an ignore file that it
+// cannot parse (`foo/[a-`) is nothing: git skips it without a word, and rg ends with 2 for it.
+std::string_view rg_error(std::string_view err) {
+    for (const auto line : std::views::split(err, '\n')) {
+        const std::string_view said(line);
+        if (!said.empty() && !said.contains(": error parsing glob '")) {
+            return said;
+        }
+    }
+    return {};
+}
+
 // One run of rg, streamed into findings, at most `max` matches of them; `keep` judges each path it
 // reports. `cut` hears of a result that is not whole.
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
@@ -954,11 +959,14 @@ rg_findings(const std::vector<std::string>& argv,
         if (auto reason = search::rg_regex_error(run->err)) {
             co_return std::unexpected(search::bad_regex(q.pattern, *reason));
         }
-        if (findings.files.empty()) {
-            co_return std::unexpected(std::format("rg failed: {}", search::first_line(run->err)));
+        const auto error =
+            run->err.empty() ? std::string_view("it gave no reason") : rg_error(run->err);
+        if (findings.files.empty() && !error.empty()) {
+            co_return std::unexpected(std::format("rg failed: {}", error));
         }
-        findings.notes.push_back(
-            std::format("rg reported errors: {}", search::first_line(run->err)));
+        if (!error.empty()) {
+            findings.notes.push_back(std::format("rg reported errors: {}", error));
+        }
     }
     co_return findings;
 }
@@ -997,10 +1005,10 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
         argv.emplace_back("--no-ignore");
     } else if (q.rules == search::Rules::own || search::enclosing_repo(q.root).empty()) {
         // Outside a repository rg goes by every .gitignore up to `/`; the walk by those from the
-        // cwd on.
+        // cwd on. The cwd's own is named: the paths rg is given may lie below it (a glob's too).
         argv.emplace_back("--no-ignore-parent");
         std::error_code ec;
-        if (q.rules == search::Rules::all && q.root != q.cwd && search::within(q.root, q.cwd) &&
+        if (q.rules == search::Rules::all && search::within(q.root, q.cwd) &&
             std::filesystem::exists(q.cwd / ".gitignore", ec)) {
             argv.emplace_back("--ignore-file");
             argv.emplace_back(".gitignore");
@@ -1480,12 +1488,12 @@ asio::awaitable<ToolResult> run_grep(const Args& args, Ctx& ctx) {
     if (!found) {
         co_return fail(found.error());
     }
-    if (found->files.empty() && !q.glob.empty() && !q.glob.starts_with('!') &&
-        std::filesystem::is_directory(q.root, ec)) {
+    if (found->files.empty() && q.rules == search::Rules::all && !q.glob.empty() &&
+        !q.glob.starts_with('!')) {
         for (const auto& p : search::GlobFilter(q.glob).narrowing().prefixes) {
             // "no matches" alone reads as "it was searched"
-            if (!p.empty() && std::filesystem::exists(q.root / p, ec) &&
-                !reachable(q.root / p, q)) {
+            if (!p.empty() && std::filesystem::is_directory(q.root / p, ec) &&
+                search::rules_for(q.root / p, q.cwd) != search::Rules::all) {
                 found->notes.push_back(
                     std::format("{} is not searched, .gitignore hides it: name it as the path",
                                 search::display_path(q.root / p, q.cwd)));

@@ -175,8 +175,8 @@ std::string told_of(const RepoFact& fact) {
             said += fact.greens > 0 ? std::format(", green {} in a row since", fact.greens) : "";
         }
     } else {
-        said = in_seconds(fact.took) +
-               (fact.exit.value_or(0) == 0 ? "" : std::format(", exit {}", *fact.exit));
+        const int exit = fact.exit.value_or(0);
+        said = in_seconds(fact.took) + (exit == 0 ? "" : std::format(", exit {}", exit));
     }
     return std::format("`{}` {} ({})", fact.name, said, day(fact.last));
 }

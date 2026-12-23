@@ -54,6 +54,18 @@ describe('splitCtest', () => {
       others: [4, 5],
     });
   });
+  test('a [nightly] case is counted in the nightly run alone', () => {
+    const labels = (...value: string[]) => [{ name: 'LABELS', value }];
+    const json = JSON.stringify({
+      tests: [
+        { name: 'a', command: ['/b/lol_tests', 'a'], properties: labels('net', 'slow') },
+        { name: 'b', command: ['/b/lol_tests', 'b'], properties: labels('net', 'nightly', 'slow') },
+        { name: 'c', command: ['/b/lol_tests', 'c'] },
+      ],
+    });
+    expect(splitCtest(json)).toMatchObject({ unitCases: 2, slowCases: 1, others: [] });
+    expect(splitCtest(json, true)).toMatchObject({ unitCases: 3, slowCases: 2, others: [] });
+  });
   test('no unit case at all is reported as such', () => {
     expect(splitCtest('{"tests":[]}').binary).toBeUndefined();
   });
@@ -62,13 +74,13 @@ describe('splitCtest', () => {
 test('the [slow] cases are sliced apart and start first; every case is in one slice', () => {
   const shards = shardsOf(3, 10, 2);
   expect(shards.map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
-    '[slow] 0/2',
-    '[slow] 1/2',
-    '~[slow] 0/3',
-    '~[slow] 1/3',
-    '~[slow] 2/3',
+    '[slow]~[nightly] 0/2',
+    '[slow]~[nightly] 1/2',
+    '~[slow]~[nightly] 0/3',
+    '~[slow]~[nightly] 1/3',
+    '~[slow]~[nightly] 2/3',
   ]);
-  expect(shardsOf(4, 2, 0).map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
+  expect(shardsOf(4, 2, 0, true).map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
     '~[slow] 0/2',
     '~[slow] 1/2',
   ]);

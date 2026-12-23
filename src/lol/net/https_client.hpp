@@ -209,9 +209,10 @@ public:
     [[nodiscard]] ClientStats stats() const;
 
 private:
-    // `unpack`: undo the body's Content-Encoding, on the caller's behalf.
+    // `unpack`: undo the body's Content-Encoding, on the caller's behalf. Code::too_large past
+    // `most` bytes of body on the wire.
     boost::asio::awaitable<std::expected<Response, Error>>
-    exchange(Request request, bool unpack, OnChunk on_chunk);
+    exchange(Request request, bool unpack, std::size_t most, OnChunk on_chunk);
 
     std::shared_ptr<detail::ClientCore> impl_;
 };

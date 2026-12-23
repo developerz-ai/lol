@@ -772,23 +772,23 @@ TEST_CASE("maintenance: retention cut short keeps what it did, and the next star
 
     struct Cut {
         std::stop_source stop;
-        int deletes = 0;
+        int begun = 0;
     } cut;
+
+    REQUIRE(f.maintenance.claim().value());
 
     sqlite3_trace_v2(
         f.db.raw().getHandle(),
         SQLITE_TRACE_STMT,
         [](unsigned, void* context, void*, void* sql) -> int {
             auto& at = *static_cast<Cut*>(context);
-            if (std::string_view{static_cast<const char*>(sql)}.starts_with(
-                    "DELETE FROM sessions") &&
-                ++at.deletes == 2) {
-                at.stop.request_stop(); // lol exits as the second one goes
+            if (std::string_view{static_cast<const char*>(sql)} == "BEGIN IMMEDIATE" &&
+                ++at.begun == 2) {
+                at.stop.request_stop(); // lol exits as the second one's turn begins
             }
             return 0;
         },
         &cut);
-    REQUIRE(f.maintenance.claim().value());
     const auto report = f.maintenance.run(cut.stop.get_token());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
     REQUIRE(report.size() == 1);

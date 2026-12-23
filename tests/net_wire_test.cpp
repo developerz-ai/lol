@@ -868,8 +868,9 @@ TEST_CASE("wire: any event stream parses as the specification says", "[net][sse]
     check_streams(20261223, 2'000);
 }
 
-TEST_CASE("wire: a great many event streams parse as the specification says", "[net][sse][slow]") {
+TEST_CASE("wire: a great many event streams parse as the specification says",
+          "[net][sse][slow][nightly]") {
     for (unsigned seed = 1; seed <= 8; ++seed) {
-        check_streams(seed, 40'000);
+        check_streams(seed, 12'000);
     }
 }

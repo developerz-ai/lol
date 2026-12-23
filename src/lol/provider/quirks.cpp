@@ -442,9 +442,12 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (refused("developer")) {
         quirks.developer_role = false;
     }
-    if (refused("prompt_cache_key") || refused("prompt_cache_options")) {
+    if (refused("prompt_cache_options")) {
+        quirks.cache_options = false; // the key of its older models is another parameter
+    }
+    if (refused("prompt_cache_key")) {
         quirks.prompt_cache_key = false;
-        quirks.cache_options = false;
+        quirks.cache_options = false; // which sends one too
     }
     if (refused("reasoning_details")) {
         quirks.reasoning_details = false;

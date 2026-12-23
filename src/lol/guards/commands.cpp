@@ -27,37 +27,6 @@ namespace lol::guards {
 
 namespace {
 
-// `git worktree remove --force` of one that lol did not make: git keeps it without `--force` when
-// something in it is not committed.
-std::optional<Redirect> check_worktree_removal(const GitCall& g, const Where& where) {
-    if (g.sub != "worktree" || g.args.empty() || g.args.front() != "remove" ||
-        std::ranges::none_of(g.args, [](const std::string& a) {
-            return a == "-f" || a == "--force" || a == "-ff";
-        })) {
-        return std::nullopt;
-    }
-    for (const auto& arg : g.args | std::views::drop(1)) {
-        if (arg.starts_with('-')) {
-            continue;
-        }
-        const auto path = (g.dir / home_path(arg)).lexically_normal();
-        const auto named = [&path](const std::string& words) {
-            return names(words, path.filename().string());
-        };
-        if (path.string().contains("/.claude/worktrees/") ||
-            (!where.scratch.empty() && under(path, where.scratch)) ||
-            (where.user_work != nullptr && std::ranges::any_of(where.user_work->asked, named))) {
-            continue;
-        }
-        return Redirect{std::format(
-            "refused: {} is no worktree of lol's, and with --force git deletes it with whatever is "
-            "not committed in it. Run it without --force; if git then refuses, somebody's work is "
-            "in there: leave it, and say so in the report.",
-            path.string())};
-    }
-    return std::nullopt;
-}
-
 std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
     if (g.sub != "worktree" || g.args.empty() || g.args.front() != "add" ||
         where.repo_root.empty()) {
@@ -541,10 +510,8 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             if (!g) {
                 continue;
             }
-            for (auto r : {check_worktree(*g, where),
-                           check_worktree_removal(*g, where),
-                           check_stash(*g, where),
-                           check_push(*g, where)}) {
+            for (auto r :
+                 {check_worktree(*g, where), check_stash(*g, where), check_push(*g, where)}) {
                 if (r) {
                     return *r;
                 }

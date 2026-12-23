@@ -42,6 +42,9 @@ void add(SoFar& run, SoFar more) {
     std::ranges::copy_if(more.unknown, std::back_inserter(run.unknown), [&run](const auto& row) {
         return !std::ranges::contains(run.unknown, row);
     });
+    if (!run.data) { // else its own is the older one
+        run.data = std::move(more.data);
+    }
     run.worked += more.worked;
     run.estimated = run.estimated || more.estimated;
 }

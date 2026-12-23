@@ -25,7 +25,6 @@
 #include <exception>
 #include <filesystem>
 #include <format>
-#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -62,13 +61,15 @@ int count(Db& db, std::string_view table) {
     return db.raw().execAndGet(std::format("SELECT COUNT(*) FROM {}", table)).getInt();
 }
 
-// Every table's and index's SQL: a DB migrated up to HEAD must look like a fresh one.
-std::map<std::string, std::string> schema_of(Db& db) {
-    std::map<std::string, std::string> out;
+// Every table's and index's SQL: a DB migrated up to HEAD must look like a fresh one. Without
+// SQLite's own, which come with the first PRAGMA optimize.
+std::vector<std::string> schema_of(Db& db) {
+    std::vector<std::string> out;
     SQLite::Statement q(db.raw(),
-                        "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name");
+                        "SELECT name || ': ' || sql FROM sqlite_master WHERE sql IS NOT NULL"
+                        " AND name NOT LIKE 'sqlite_%' ORDER BY name");
     while (q.executeStep()) {
-        out.emplace(q.getColumn(0).getString(), q.getColumn(1).getString());
+        out.push_back(q.getColumn(0).getString());
     }
     return out;
 }

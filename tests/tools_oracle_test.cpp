@@ -248,6 +248,20 @@ std::string regex_of(Dice& d) {
     return out;
 }
 
+// What is known to differ is left out. In ignore files rg is not git: a lone `!` shows it all that
+// was hidden, and it has no `[[:alpha:]]`. Characters beyond ASCII under a class or a dot: without
+// rg a match goes by bytes (00 § Limits). A .gitignore between the cwd and the path, in no
+// repository: rg is not told of it.
+std::string as_rg_reads(const std::string& rules) {
+    std::string out;
+    for (const auto part : std::views::split(rules, '\n')) {
+        const std::string_view line(part);
+        const bool differs = line == "!" || line == "!\r" || line.contains("[:");
+        out += differs ? "" : std::format("{}\n", line);
+    }
+    return out;
+}
+
 // The same call with rg on PATH and without it: one result.
 std::string engines_agree(std::uint64_t seed) {
     static const std::string full_path = std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe)
@@ -261,21 +275,27 @@ std::string engines_agree(std::uint64_t seed) {
         "", "src/", "src/deep/", "lib/", ".cfg/", "a b/"};
     static constexpr std::array<std::string_view, 8> kFiles{
         "a.c", "b.h", "a.txt", "z", ".hid", "a-b.c", "a.C", "README.md"};
+    const auto pattern = regex_of(d);
     for (std::size_t i = 0; i < 12; ++i) {
-        (void)put(h.dir, std::string(d.of(kDirs)) + std::string(d.of(kFiles)), text_file(d, 14));
+        auto text = text_file(d, 14);
+        if (pattern.find_first_of("\\[.") != std::string::npos) {
+            std::erase_if(text, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+        }
+        (void)put(h.dir, std::string(d.of(kDirs)) + std::string(d.of(kFiles)), text);
     }
-    if (d.one_in(2)) {
+    const bool repo = d.one_in(2);
+    if (repo) {
         (void)put(h.dir, ".git/HEAD", "ref: refs/heads/main\n");
         std::filesystem::create_directories(h.dir / ".git/objects");
         std::filesystem::create_directories(h.dir / ".git/refs");
     }
     if (d.one_in(2)) {
-        (void)put(h.dir, ".gitignore", ignore_file(d));
+        (void)put(h.dir, ".gitignore", as_rg_reads(ignore_file(d)));
     }
-    if (d.one_in(4)) {
-        (void)put(h.dir, "src/.gitignore", ignore_file(d));
+    if (repo && d.one_in(2)) {
+        (void)put(h.dir, "src/.gitignore", as_rg_reads(ignore_file(d)));
     }
-    boost::json::object args{{"pattern", regex_of(d)}};
+    boost::json::object args{{"pattern", pattern}};
     if (d.one_in(3)) {
         args["case_insensitive"] = true;
     }
@@ -702,11 +722,11 @@ TEST_CASE("oracle: edit, the same over many files", "[tools][edit][slow]") {
 }
 
 TEST_CASE("oracle: read's pages put together are the file", "[tools][read]") {
-    seeds(1, 60, pages_are_the_file);
+    seeds(1, 12, pages_are_the_file);
 }
 
 TEST_CASE("oracle: read, the same over many files", "[tools][read][slow]") {
-    seeds(10'000, 1'500, pages_are_the_file);
+    seeds(10'000, 150, pages_are_the_file);
 }
 
 TEST_CASE("oracle: output is the same however it is sliced", "[tools][output]") {

@@ -1,9 +1,10 @@
 {
-  "startup_ms": 4.414,
-  "startup_rss_mb": 3.180,
-  "binary_mb": 16.279,
-  "idle_rss_mb": 14.273,
-  "stream_rss_mb": 56.223,
-  "first_token_ms": 31.925,
-  "first_token_repo_ms": 49.243
+  "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
+  "startup_ms": 1.008,
+  "startup_rss_mb": 3.059,
+  "binary_mb": 16.702,
+  "idle_rss_mb": 12.547,
+  "stream_rss_mb": 21.543,
+  "first_token_ms": 9.799,
+  "first_token_repo_ms": 15.945
 }

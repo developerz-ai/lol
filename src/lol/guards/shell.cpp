@@ -100,7 +100,7 @@ bool expansion_at(std::string_view text, std::size_t i) {
     }
     const char next = text[i + 1];
     return next == '(' || next == '{' || next == '_' ||
-           std::isalnum(static_cast<unsigned char>(next)) != 0;
+           std::isalpha(static_cast<unsigned char>(next)) != 0;
 }
 
 // The text of `$(cat <<'EOF' … EOF)` at text[i], the usual way to give an argument of many lines:

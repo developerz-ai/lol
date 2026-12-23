@@ -18,7 +18,7 @@
 #include <vector>
 
 // What lol's own runs proved of a repository, for the next one in it (07 § What lol remembers of a
-// repository, decision 025). Only from what a tool reported, never from what a model wrote; each
+// repository, decision 024). Only from what a tool reported, never from what a model wrote; each
 // fact is replaced by a newer one and goes when nobody saw it for a while.
 namespace lol::app {
 

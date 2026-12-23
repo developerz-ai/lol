@@ -661,6 +661,9 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     // A run that was cut short may have made no report: what lol measured stands in for it.
     const bool cut_short = outcome.paused || outcome.exit == Exit::budget;
     if (cut_short) {
+        if (outcome.report.empty() && (*session)->over_budget()) {
+            outcome.report = "stopped: --max-cost reached";
+        }
         outcome.report += (outcome.report.empty() ? "" : "\n\n") +
                           measured(board,
                                    outcome.paused ? stopped_by(StopSignals::heard()) : "so far",
@@ -730,7 +733,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         tell_stderr(std::format("lol: {}, after the run was done\n", stopped_by(sig)));
     }
     if (outcome.exit == Exit::budget) {
-        tell_stderr("lol: stopped at a budget cap (--max-turns / --max-cost)\n");
+        tell_stderr(std::format("lol: stopped at a budget cap ({})\n",
+                                (*session)->over_budget() ? "--max-cost" : "--max-turns"));
     }
     say_next(next, asks);
     signal_end(run, **session, outcome);

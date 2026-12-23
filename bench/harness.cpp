@@ -1749,7 +1749,9 @@ int run(std::span<char*> args) {
             return 2;
         }
     }
-    std::string json = std::format("{{\n  \"machine\": \"{}\"", machine());
+    const auto on = machine();
+    std::println(stderr, "lol-bench: on {}", on);
+    std::string json = std::format("{{\n  \"machine\": \"{}\"", on);
     bool failed = false;
     for (const auto& m : kMetrics) {
         if (!o.only.empty() && std::ranges::find(o.only, m.name) == o.only.end()) {

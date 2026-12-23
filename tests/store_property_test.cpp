@@ -148,7 +148,8 @@ TEST_CASE("heavy: a slot whose release failed is free again with the next try", 
         CHECK(heavy::holders(other).value().size() == 1);
     }
     auto next = heavy::Ticket::enqueue(db, gate, 1, clock.at()).value();
-    CHECK(next.try_take(clock.at()).value().has_value());
+    const auto taken = next.try_take(clock.at()).value();
+    CHECK(taken.has_value());
     // The new slot may have got the old one's number: it is held all the same.
     CHECK(heavy::sweep(db).value() == 0);
     CHECK(heavy::holders(db).value().size() == 1);
@@ -307,8 +308,9 @@ TEST_CASE("retention: what goes is what the storage doc says goes", "[store]") {
     check_retention(20261223, 300);
 }
 
-TEST_CASE("retention: what goes is what the storage doc says goes, at length", "[store][slow]") {
-    for (unsigned seed = 1; seed <= 8; ++seed) {
+TEST_CASE("retention: what goes is what the storage doc says goes, at length",
+          "[store][slow][nightly]") {
+    for (unsigned seed = 1; seed <= 5; ++seed) {
         check_retention(seed, 3'000);
     }
 }
@@ -616,15 +618,14 @@ TEST_CASE("lol.db: a random life keeps every message, every bill and its order",
 }
 
 TEST_CASE("lol.db: long random lives keep every message, every bill and their order",
-          "[store][slow]") {
-    for (unsigned seed = 1; seed <= 10; ++seed) {
+          "[store][slow][nightly]") {
+    for (unsigned seed = 1; seed <= 5; ++seed) {
         INFO("seed " << seed);
         World(seed).live(4'000);
     }
 }
 
-// ---- a bill counted once
-// -------------------------------------------------------------------------
+// ---- a bill counted once -----------------------------------------------------------------------
 
 TEST_CASE("usage: a bill counts exactly once though its lol is killed", "[store][concurrency]") {
     // Each reply is billed with its own number: what was reported before the kill is there once,

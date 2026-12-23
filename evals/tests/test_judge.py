@@ -4,6 +4,7 @@ No lol and no network here; the dry run through the real binary is the ctest eva
 Run: python3 -m unittest discover -s evals/tests
 """
 
+import ast
 import contextlib
 import http.server
 import importlib.util
@@ -69,6 +70,14 @@ class CasesTest(unittest.TestCase):
             with self.subTest(c.name):
                 self.assertIsInstance(c.steps[-1], str)
                 self.assertIn("Verified:", c.steps[-1])
+
+    def test_no_name_is_given_twice(self):
+        # A second COUNT took the place of the subagent cases' ask: lol was started with a list.
+        tree = ast.parse((judge.HERE / "judge.py").read_text())
+        names = [t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
+                 if isinstance(t, ast.Name)] + [n.name for n in tree.body if hasattr(n, "name")]
+        self.assertEqual([n for n in set(names) if names.count(n) > 1], [])
+        self.assertTrue(all(isinstance(c.ask, str) for c in judge.CASES))
 
     def test_only_known_tools_are_called(self):
         for c in judge.CASES:

@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, TSAN_LABELS } from './check';
+import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom } from './check';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
@@ -179,6 +179,11 @@ describe('full', () => {
         command: ['/b/lol_tests', 'net: b'],
         properties: [{ name: 'LABELS', value: ['net', 'slow'] }],
       },
+      {
+        name: 'net: every seed',
+        command: ['/b/lol_tests', 'net: every seed'],
+        properties: [{ name: 'LABELS', value: ['net', 'nightly', 'slow'] }],
+      },
       { name: 'canary', command: ['/b/canary'] },
       { name: 'e2e/one', command: ['/b/lol_e2e_tests', 'one'] },
     ],
@@ -207,7 +212,7 @@ describe('full', () => {
     expect(lines).toEqual([
       'cmake --preset asan --log-level=WARNING',
       'cmake --build --preset asan -- -k 0',
-      'ctest --preset asan -j 1 -E ^e2e/ --no-tests=error',
+      'ctest --preset asan -j 1 -E ^e2e/ -LE ^nightly$ --no-tests=error',
       'ctest --preset asan -j 1 -R ^e2e/ -E _NOT_BUILT$ --no-tests=error',
     ]);
   });
@@ -221,7 +226,23 @@ describe('full', () => {
   test('with shards: the unit cases go to the shard runner, the rest to ctest, no e2e case', async () => {
     const { lines } = await stepsOf(['asan'], { LOL_TEST_SHARDS: '12' });
     expect(lines[2]).toMatch(/scripts\/shard-run.ts 12 \/b\/lol_tests 2 1$/);
-    expect(lines[3]).toBe('ctest --preset asan -j 1 -I 0,0,0,3');
+    expect(lines[3]).toBe('ctest --preset asan -j 1 -I 0,0,0,4');
+  });
+
+  test("CI's nightly and a run by hand add the [nightly] cases, with shards and without", async () => {
+    for (const GITHUB_EVENT_NAME of ['schedule', 'workflow_dispatch']) {
+      const all = await stepsOf(['asan'], { GITHUB_EVENT_NAME });
+      expect(all.lines[2]).toBe('ctest --preset asan -j 1 -E ^e2e/ --no-tests=error');
+      const shards = await stepsOf(['asan'], { GITHUB_EVENT_NAME, LOL_TEST_SHARDS: '12' });
+      expect(shards.lines[2]).toMatch(/shard-run.ts 12 \/b\/lol_tests 3 2 --nightly$/);
+    }
+  });
+
+  test('tsan takes the [concurrency] and e2e labels, but the long soak and what is nightly', async () => {
+    const pr = await stepsOf(['tsan']);
+    expect(pr.lines.at(-1)).toContain(' -L concurrency|e2e -LE ^(soak|nightly)$ ');
+    const nightly = await stepsOf(['tsan'], { GITHUB_EVENT_NAME: 'schedule' });
+    expect(nightly.lines.at(-1)).toContain(' -L concurrency|e2e -LE ^soak$ ');
   });
 
   test("the tests' TMPDIR is there while they run and gone after, red or green", async () => {
@@ -274,10 +295,6 @@ describe('full', () => {
     expect(err.code).toBe(EXIT.usage);
     expect(calls).toEqual([]);
   });
-});
-
-test('the tsan stage selects the [concurrency] and e2e labels, without the long soak', () => {
-  expect(TSAN_LABELS.join(' ')).toBe('-L concurrency|e2e -LE ^soak$');
 });
 
 test('a Clang build says in the summary that the GCC-only warnings are graded elsewhere', async () => {

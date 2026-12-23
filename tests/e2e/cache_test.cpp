@@ -313,13 +313,16 @@ TEST_CASE("e2e: agents of one role share their prompt and tools", "[e2e][cache]"
 TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "[e2e][cache]") {
     // Failure first: old tool output was cut from the history before the summary was asked for, so
     // the summary paid the full price for a context that was cached a moment before.
-    constexpr int kFiles = 20;
+    // Two files a turn, over the threshold before any of them is old enough to be cut out.
+    constexpr int kTurns = 12;
     World w;
     std::vector<ScriptedModel::Turn> turns;
-    for (int i = 0; i < kFiles; ++i) {
-        turns.push_back(
-            {Think{std::format("t{}", i)},
-             Call{std::format("r{}", i), "read", std::format(R"({{"path":"big{}.txt"}})", i)}});
+    for (int i = 0; i < kTurns; ++i) {
+        const auto read = [&](int file) {
+            return Call{
+                std::format("r{}", file), "read", std::format(R"({{"path":"big{}.txt"}})", file)};
+        };
+        turns.push_back({Think{std::format("t{}", i)}, read(2 * i), read(2 * i + 1)});
     }
     turns.push_back({done("read")});
     w.model.main(turns).context(100'000).counts_input();
@@ -335,10 +338,13 @@ TEST_CASE("e2e: a compaction's summary reads the conversation from the cache", "
         summed_up = summed_up || r.body.contains(kSummary);
         return answer(r);
     });
-    for (int i = 0; i < kFiles; ++i) {
+    for (int i = 0; i < 2 * kTurns; ++i) {
         std::ofstream out(w.repo->root() / std::format("big{}.txt", i));
-        for (int line = 0; line < 400; ++line) {
-            out << std::format("line {} of file {}: some words to read\n", line, i);
+        for (int line = 0; line < 145; ++line) {
+            out << std::format("line {} of file {}: some words to read here, some words to read "
+                               "here, some words to read\n",
+                               line,
+                               i);
         }
     }
     w.run({"-p", "read them all"});

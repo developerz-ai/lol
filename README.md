@@ -52,10 +52,10 @@ By `bench/run.sh` on the v1.3.0 release binary, on a GitHub runner, 2026-12-23 (
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 1.0 ms | 5 ms |
+| `lol -v`, from start to exit | 1.0 ms | 3 ms |
 | memory, waiting for you | 12.5 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 21.5 MiB | 80 MiB |
-| the one file to install | 16.7 MiB | 18 MiB |
+| memory, six agents streaming, with the programs lol starts | 21.5 MiB | 40 MiB |
+| the one file to install | 16.7 MiB | 17 MiB |
 | first token, from a local test server | 9.8 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A release's own bench run (release.yml's `bench` job, on the binary that ships) becomes
 # bench/baseline.json and its entry of bench/history.json. Run it once a release is out, and commit
-# both files with the README's table (site/build.test.ts holds them equal) in one PR.
+# both files with the README's numbers, version, date and run (site/build.test.ts holds them equal
+# to the history's newest entry) in one PR.
 #
 #   bench/from-release.sh <tag> [--into <dir>]     # e.g. v1.4.0; <dir>: bench
 #

@@ -20,8 +20,8 @@
 | site | an animated terminal for the README made from the recorded run; the landing page; a page of measurements | `site/`, `docs/assets/` |
 | first hour | a new user on four distros: install, key, first task, every error on the way | `src/lol/cli.*`, `src/lol/app/startup*`, `docs/guide/{start,trouble}.md` |
 | loop, tools, flow, wire | logic bugs and slow algorithms, each found by a failing test: the agent loop; the tools; worktrees, plans and sessions; the network and the store | `src/lol/agent/`, `src/lol/tools/`, `src/lol/app/{worktree,session}*`, `src/lol/net/`, `src/lol/store/` |
-| race | "race 3 models on this": several models build one item side by side, a command lol runs grades them (decision 024) | `src/lol/agent/race.*`, `skills/race/` |
-| memory | the tenth run in a repository starts with what the first nine measured (decision 025) | `src/lol/app/repo_memory.*` |
+| lean | the same work for fewer tokens and turns: what real runs paid for and did not need, measured before and after | where the waste is, by agreement with each seat |
+| memory | the tenth run in a repository starts with what the first nine measured (decision 024) | `src/lol/app/repo_memory.*` |
 | dogfood | v1.3.0 and this branch on real asks, on cheap models | `findings/dogfood.md` |
 
 Then, on the combined tree: a review against the spec, a hunt for memory errors and races, a security read of the action and the workflows, and the budgets.
@@ -29,9 +29,10 @@ Then, on the combined tree: a review against the spec, a hunt for memory errors 
 ## Decisions
 - **One big PR** for the disjoint rows; the macOS branch is merged into it before review, so one CI round and one review serve both.
 - **macOS ships only if its tests pass on a real macOS runner.** If they do not, it stays on its branch and v1.4 ships without it, and says so.
+- **No race between models** (designed, begun, taken out): three attempts at one item are the opposite of cheap. The owner's measure for every row: done, good, fast, efficient, cheap.
 - **No new command or flag.** The action is a wrapper around `lol -p`.
 - **One way to install.** `install.sh` serves macOS too; no Homebrew formula: `lol update` and a package manager would fight over one file.
-- **Paid runs:** judge at most $3, provider at most $2, dogfood at most $5, race at most $2, memory at most $1, all on cheap models.
+- **Paid runs:** judge at most $3, provider at most $2, dogfood at most $5, lean at most $2, memory at most $1, all on cheap models.
 
 ## Done when
 - Every row is closed or its limit restated with a number.

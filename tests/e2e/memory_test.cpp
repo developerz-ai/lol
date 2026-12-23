@@ -1,4 +1,4 @@
-// What one lol proved of a repository, the next one there is told (decision 025): read from the
+// What one lol proved of a repository, the next one there is told (decision 024): read from the
 // bodies the real binary sends and from its lol.db.
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"

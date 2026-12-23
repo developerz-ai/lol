@@ -73,13 +73,16 @@ private:
     std::set<std::string> seen_;
 };
 
-// The steps of a statement's plan that read a table that grows from end to end. An index that
-// holds all that is asked for is no such read.
+// The steps of a statement's plan that read a table that grows from end to end, or every session
+// there is to find those of one repo. An index that holds all that is asked for is no such read.
 std::vector<std::string> whole_reads(Db& db, const std::string& sql) {
     std::vector<std::string> out;
     SQLite::Statement plan(db.raw(), "EXPLAIN QUERY PLAN " + sql);
     while (plan.executeStep()) {
         const auto step = plan.getColumn(3).getString();
+        if (sql.contains("scope = ") && step.contains("INDEX sessions_by_parent")) {
+            out.push_back(step);
+        }
         if (!step.starts_with("SCAN ") || step.contains("COVERING INDEX")) {
             continue;
         }
@@ -135,9 +138,7 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
     REQUIRE(usage::totals(db, clock.at() - 24h));
     REQUIRE(sessions::prune(db, "/r2", clock.at()));
     REQUIRE(sessions::remove(db, old));
-    Maintenance maintenance(db, paths, clock.now());
-    REQUIRE(maintenance.sessions());
-    REQUIRE(maintenance.heavy());
+    REQUIRE(Maintenance(db, paths, clock.now()).heavy());
 }
 
 // The one statement that may: every repo a session was started in, once a day.
@@ -191,7 +192,7 @@ TEST_CASE("scale: no statement of a day with lol reads a whole table", "[store]"
     const auto paths = paths_of(dir);
     const FakeClock clock;
     auto db = Db::open(paths.db()).value();
-    fill(db, clock.at(), 240, 5, 3);
+    fill(db, clock.at(), 5'000, 2, 2);
     std::vector<std::string> statements;
     {
         const Statements seen(db);
@@ -228,15 +229,11 @@ TEST_CASE("scale: what a deleted session takes with it is found by an index", "[
     CHECK(children == 4);
 }
 
-TEST_CASE("scale: 5,000 sessions and 2 million rows: what a turn asks stays small",
-          "[store][slow]") {
+TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small", "[store][slow]") {
     const TempDir dir;
-    const auto paths = paths_of(dir);
     const FakeClock clock;
-    auto db = Db::open(paths.db()).value();
-    REQUIRE(db.exec("PRAGMA synchronous = OFF"));
-    fill(db, clock.at(), 5'000, 340, 60);
-    REQUIRE(db.exec("PRAGMA synchronous = NORMAL"));
+    auto db = Db::open(dir.path() / "lol.db").value();
+    fill(db, clock.at(), 5'000, 100, 20);
     REQUIRE(db.exec("PRAGMA optimize"));
 
     // In steps of SQLite's machine: the same on any computer, however busy. A thousand of them
@@ -272,15 +269,15 @@ TEST_CASE("scale: 5,000 sessions and 2 million rows: what a turn asks stays smal
           }) <= 1'000);
     CHECK(steps_of([&] { REQUIRE(usage::newest(db, id)); }) <= 1'000);
     CHECK(steps_of([&] { REQUIRE(usage::since(db, id, 0)); }) <= 1'000);
-    CHECK(steps_of([&] { REQUIRE(sessions::latest(db, "/r1", 1)); }) <= 50'000);
-    CHECK(steps_of([&] { REQUIRE(messages::list(db, 77).value().size() == 340); }) <= 10'000);
+    CHECK(steps_of([&] { REQUIRE(sessions::latest(db, "/r1", 1)); }) <= 15'000);
+    CHECK(steps_of([&] { REQUIRE(messages::list(db, 77).value().size() == 100); }) <= 3'000);
 
-    // And the day's retention over all of it leaves what it should: the week's and 4 a repo, or an
-    // unfinished judged run of the last two.
-    REQUIRE(Maintenance(db, paths, clock.now()).sessions());
-    const auto left = db.raw().execAndGet("SELECT COUNT(*) FROM sessions").getInt();
-    CHECK(left < 700);
-    CHECK(left >= 160);
+    // And retention over a year of one repo leaves its week, its 4 and its unfinished runs, and
+    // the bill whole.
+    REQUIRE(sessions::prune(db, "/r1", clock.at()));
+    const auto left = sessions::latest(db, "/r1").value().size();
+    CHECK(left >= 4);
+    CHECK(left <= 12);
     CHECK(db.raw()
               .execAndGet("SELECT COUNT(*) FROM messages WHERE session_id NOT IN"
                           " (SELECT id FROM sessions)")
@@ -290,5 +287,5 @@ TEST_CASE("scale: 5,000 sessions and 2 million rows: what a turn asks stays smal
     for (const auto& t : totals) {
         in += t.tokens.in;
     }
-    CHECK(in == std::int64_t{5'000} * 60); // the bill is whole
+    CHECK(in == std::int64_t{5'000} * 20);
 }

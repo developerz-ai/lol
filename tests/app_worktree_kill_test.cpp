@@ -134,7 +134,8 @@ TEST_CASE("app: killed at any step of making a worktree, the next open has it wh
         bool killed = false;
         try {
             const auto run = killed_at(p.git, at, steps);
-            REQUIRE(ensure_worktree(p.root, name, run, run).has_value());
+            const bool opened = ensure_worktree(p.root, name, run, run).has_value();
+            REQUIRE(opened); // apart: Catch2 takes what is thrown in it for a failure
         } catch (const Killed&) {
             killed = true;
         }
@@ -161,7 +162,8 @@ TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost 
         bool killed = false;
         try {
             const auto run = killed_at(p.git, at, steps);
-            CHECK(prune_worktrees(p.root, {.base = "origin/main"}, run).has_value());
+            const bool pruned = prune_worktrees(p.root, {.base = "origin/main"}, run).has_value();
+            CHECK(pruned);
         } catch (const Killed&) {
             killed = true;
         }
@@ -175,6 +177,31 @@ TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost 
         REQUIRE(wt.has_value());
         CHECK(p.git.git(wt->path, {"status", "--porcelain"}).empty());
         CHECK(slurp(wt->path / (name + ".txt")) == name + "\n"); // landed: it is on main as well
+        p.git.git(p.root, {"worktree", "remove", "--force", wt->path.string()});
+    }
+}
+
+TEST_CASE("app: another lol's prune at any step of opening a merged worktree takes nothing away",
+          "[app][worktree]") {
+    Pruning p;
+    for (std::size_t at = 0, steps = 1; steps > at; ++at) {
+        const auto name = std::format("done{}", at);
+        const auto done = p.worktree(name);
+        p.land(done);
+        steps = 0;
+        const RunCommand run = [&](std::span<const std::string> argv, const fs::path& cwd) {
+            if (steps++ == at) {
+                CHECK(prune_worktrees(p.root, {.base = "origin/main"}, p.git.runner()).has_value());
+            }
+            return p.git.runner()(argv, cwd);
+        };
+        // Failure first: gone while it was looked at, the open failed ("cannot run git").
+        const auto wt = ensure_worktree(p.root, name, run, run);
+        INFO("pruned before step " << at);
+        INFO((wt ? std::string{} : wt.error().message));
+        REQUIRE(wt.has_value());
+        CHECK(p.git.git(wt->path, {"branch", "--show-current"}) == "lol/" + name + "\n");
+        CHECK(slurp(wt->path / (name + ".txt")) == name + "\n");
         p.git.git(p.root, {"worktree", "remove", "--force", wt->path.string()});
     }
 }
@@ -286,7 +313,8 @@ TEST_CASE("app: an .env the disk had no room for is not left half copied", "[app
     // Failure first: 16 KiB of it were there, taken for the worktree's own from then on.
     const auto wt = ensure_worktree(p.root, "x", p.git.runner(), p.git.runner());
     REQUIRE(wt.has_value());
-    CHECK(slurp(wt->path / ".env") == whole);
+    const bool all_of_it = slurp(wt->path / ".env") == whole;
+    CHECK(all_of_it);
 }
 
 TEST_CASE("app: a base is never merged into the middle of a rebase or a bisect",

@@ -273,6 +273,7 @@ TEST_CASE("repeat: elision leaves a result that a line it keeps points at", "[ag
     }
     (void)elide_old_tool_output(old);
     CHECK(times(all_text(old), page('a')) == 0);
+    CHECK_FALSE(all_text(old).contains("still there")); // failure first: the line's stub said so
 
     auto early = pointed(1); // the line is no later read that supersedes the first
     early.push_back(calls({read("x9", "x1.cpp")}));

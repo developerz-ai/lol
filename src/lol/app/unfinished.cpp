@@ -194,6 +194,16 @@ json::object json_of(const SoFar& so_far) {
                    {"estimated", so_far.estimated},
                    {"older", so_far.older},
                    {"killed", so_far.killed}};
+    if (so_far.data) {
+        json::array data;
+        for (const auto& f : so_far.data->files) {
+            data.push_back(json::object{{"path", escaped(f.path)},
+                                        {"size", static_cast<std::int64_t>(f.size)},
+                                        {"inode", static_cast<std::int64_t>(f.inode)},
+                                        {"written", f.written}});
+        }
+        o["data"] = json::object{{"files", std::move(data)}, {"whole", so_far.data->whole}};
+    }
     if (so_far.usage_after) {
         o["usage_after"] = *so_far.usage_after;
     }
@@ -218,8 +228,8 @@ SoFar so_far_at(const json::object& run) {
               .estimated = flag_at(*o, "estimated"),
               .older = flag_at(*o, "older"),
               .killed = flag_at(*o, "killed")};
-    const auto each = [o](std::string_view key, const auto& take) {
-        if (const auto* list = o->if_contains(key); list != nullptr && list->is_array()) {
+    const auto each_in = [](const json::object& in, std::string_view key, const auto& take) {
+        if (const auto* list = in.if_contains(key); list != nullptr && list->is_array()) {
             for (const auto& entry : list->get_array()) {
                 if (const auto* item = entry.if_object()) {
                     take(*item);
@@ -227,6 +237,7 @@ SoFar so_far_at(const json::object& run) {
             }
         }
     };
+    const auto each = [&](std::string_view key, const auto& take) { each_in(*o, key, take); };
     const auto small = [](const json::object& item, std::string_view key) {
         return static_cast<int>(number_at(item, key).value_or(0));
     };
@@ -246,6 +257,18 @@ SoFar so_far_at(const json::object& run) {
                                  .state = text_at(pr, "state"),
                                  .url = text_at(pr, "url")});
     });
+    if (const auto* data = o->if_contains("data"); data != nullptr && data->is_object()) {
+        out.data = DataFiles{.whole = flag_at(data->get_object(), "whole")};
+        each_in(data->get_object(), "files", [&out](const json::object& f) {
+            const auto count = [&f](std::string_view key) {
+                return static_cast<std::uint64_t>(number_at(f, key).value_or(0));
+            };
+            out.data->files.push_back({.path = unescaped(text_at(f, "path")),
+                                       .size = count("size"),
+                                       .inode = count("inode"),
+                                       .written = number_at(f, "written").value_or(0)});
+        });
+    }
     return out;
 }
 

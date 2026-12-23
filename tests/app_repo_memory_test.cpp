@@ -2,6 +2,7 @@
 #include "lol/store/kv.hpp"
 
 #include "support/temp_dir.hpp"
+#include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -20,6 +21,7 @@ using namespace lol;
 using namespace lol::app;
 using namespace std::chrono_literals;
 using Kind = RepoFact::Kind;
+using lol::test::must;
 
 namespace {
 
@@ -130,7 +132,7 @@ TEST_CASE("repo memory: no key and no path of another project is kept", "[app]")
     }
     // Nor out of a row that somebody else wrote.
     const auto row = to_json({suite(command)});
-    CHECK(parse_facts(row).value().empty());
+    CHECK(must(parse_facts(row)).empty());
 }
 
 TEST_CASE("repo memory: a command that is long is not kept, an everyday one is", "[app]") {
@@ -324,15 +326,13 @@ TEST_CASE("repo memory: the row comes back as it was written, a damaged one as n
                                            R"({"v":1,"facts":[3,{},{"kind":"suite"}]})",
                                            R"({"v":1,"facts":[{"kind":"other","name":"x"}]})"}) {
         CAPTURE(damaged);
-        const auto facts = parse_facts(damaged);
-        REQUIRE(facts);
-        CHECK(facts->empty());
+        CHECK(must(parse_facts(damaged)).empty());
     }
     CHECK_FALSE(parse_facts(R"({"v":2,"facts":[]})"));
 
-    auto odd = parse_facts(R"({"v":1,"facts":[{"kind":"suite","name":"make test","exit":-7,"ms":-1,
-        "last":-9223372036854775808,"greens":9223372036854775807,"both_ways":1e300}]})")
-                   .value();
+    auto odd = must(parse_facts(
+        R"({"v":1,"facts":[{"kind":"suite","name":"make test","exit":-7,"ms":-1,
+        "last":-9223372036854775808,"greens":9223372036854775807,"both_ways":1e300}]})"));
     note(odd, suite("make test"));
     CHECK(render(odd).contains("`make test` green, 65 s (2026-12-21)"));
     expire(odd, kDay);
@@ -358,7 +358,7 @@ TEST_CASE("repo memory: two lols in one repository keep each other's facts", "[a
         const std::jthread a([&] { many(*one, "make a"); });
         const std::jthread b([&] { many(*two, "make b"); });
     }
-    const auto known = parse_facts(store::kv::get(*one, "repo:/r").value().value()).value();
+    const auto known = must(parse_facts(must(store::kv::get(*one, "repo:/r").value())));
     REQUIRE(known.size() == 2);
     CHECK(known[0].greens == kEach);
     CHECK(known[1].greens == kEach);

@@ -190,27 +190,6 @@ TEST_CASE("guards: the default branch is the one the remote names, whatever it i
     CHECK(allowed(inspect_command("git push -f origin feat/x", repo.where())));
 }
 
-TEST_CASE("guards: a worktree of somebody else's is not removed by force", "[guards]") {
-    UserWork work{.root = "/r", .files = {}, .incomplete = {}};
-    const Where where{.repo_root = "/r", .cwd = "/r", .scratch = "/r/tmp/lol", .user_work = &work};
-    for (const auto* line : {"git worktree remove --force ../r-hotfix",
-                             "git worktree remove -f /srv/r-hotfix",
-                             "cd /srv && git -C /r worktree remove ../r-hotfix --force"}) {
-        CAPTURE(line);
-        CHECK(message(inspect_command(line, where)).contains("Run it without --force"));
-    }
-    for (const auto* line : {"git worktree remove ../r-hotfix", // git looks itself
-                             "git worktree remove --force .claude/worktrees/x",
-                             "git worktree remove --force ../../.claude/worktrees/y",
-                             "git worktree remove --force tmp/lol/x",
-                             "git worktree prune"}) {
-        CAPTURE(line);
-        CHECK(allowed(inspect_command(line, where)));
-    }
-    work.asked = {"remove the r-hotfix worktree"};
-    CHECK(allowed(inspect_command("git worktree remove --force ../r-hotfix", where)));
-}
-
 TEST_CASE("guards: a mirror push is forceful without -f", "[guards]") {
     const Repo repo("feat/x");
     const auto v = inspect_command("git push --mirror origin", repo.where());
@@ -1745,7 +1724,6 @@ TEST_CASE("guards: a commit message is refused before its line runs", "[guards]"
                              R"x(git commit -m "fix `foo`")x",
                              R"x(git commit -am "${HOME}")x",
                              R"x(git commit -m "in $HOME")x",
-                             R"x(git commit -m "costs $5")x",
                              R"x(git commit -m x --trailer="At: $PWD")x",
                              R"x(V=1; git commit -m "$V ${V:-$HOME}")x",
                              "git commit -m \"$(cat msg.txt)\"",

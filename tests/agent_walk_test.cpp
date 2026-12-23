@@ -502,10 +502,20 @@ private:
         if (const auto refusal = strict_refusal(req)) {
             must(false, "a vendor refuses the request: " + refusal->body);
         }
+        const auto text = all_text(req.messages);
         if (summary) {
+            // What it reads the summary stands for, and where it writes none, lol says that the
+            // messages are gone. A directory's rules come with its next touch.
+            for (const auto* told : {&mails_, &news_}) {
+                for (const auto& one : *told) {
+                    if (text.contains(one)) {
+                        sent_.insert(one);
+                    }
+                }
+            }
+            touched_.clear();
             return;
         }
-        const auto text = all_text(req.messages);
         for (const auto& line : lines_) {
             must(times_in(text, "from user: " + line) <= 1, line + " is in the request twice");
         }

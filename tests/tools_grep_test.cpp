@@ -815,6 +815,26 @@ TEST_CASE("grep and glob: a glob from the cwd under a path, a directory, a list"
     CHECK(glob(".", "src/api/") == "src/api/a.ts");
 }
 
+TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does",
+          "[tools][grep]") {
+    // rg ends with 2 for it: "no matches" was the error "rg failed", every match had a note.
+    ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    (void)put(h.dir, ".gitignore", "foo/[a-\n*.log\n");
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "src/a.log", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        for (const auto* path : {"src", "."}) {
+            const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}});
+            CHECK(r.content == "src/a.ts\n1:needle");
+            const auto none = h.call(grep_tool(), {{"pattern", "nothing"}, {"path", path}});
+            CHECK_FALSE(none.is_error);
+            CHECK(none.content == "no matches");
+        }
+    });
+}
+
 TEST_CASE("grep: a directory named as the path is searched, whatever hides it, by either engine",
           "[tools][grep]") {
     // `grep Error in log/` of a Rails app (`/log/*` is ignored) said "no matches".

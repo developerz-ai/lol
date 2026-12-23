@@ -88,7 +88,7 @@ public:
     // How each stands to the files is as of the last look().
     [[nodiscard]] std::vector<CheckList::Check> checks() const;
 
-    // What its commands proved of the repository, for the next run in it (decision 025).
+    // What its commands proved of the repository, for the next run in it (decision 024).
     [[nodiscard]] RepoFacts learned() const;
     // The commands that got clearly faster or slower over its edits, a row each.
     [[nodiscard]] std::vector<std::string> timings() const;

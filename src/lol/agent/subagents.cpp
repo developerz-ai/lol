@@ -1604,6 +1604,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         body = std::format("failed: internal error: {}", internal_error);
     } else if (finished->status == TurnEnd::Status::failed) {
         body = "failed: " + finished->text;
+        if (!finished->reported.empty()) {
+            body += "\n\nReported before that:\n" + finished->reported;
+        }
     } else {
         body = finished->text.empty() ? "(the agent ended without a report)" : finished->text;
     }

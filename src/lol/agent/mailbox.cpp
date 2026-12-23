@@ -7,12 +7,21 @@
 
 namespace lol::agent {
 
-void Mailbox::post(Mail mail) {
+bool Mailbox::post(Mail mail) {
     {
         std::scoped_lock lock(mu_);
+        if (!open_) {
+            return false;
+        }
         queue_.push_back(std::move(mail));
     }
     wake();
+    return true;
+}
+
+void Mailbox::set_open(bool open) {
+    std::scoped_lock lock(mu_);
+    open_ = open;
 }
 
 void Mailbox::wake() {
@@ -116,12 +125,14 @@ std::shared_ptr<Mailbox> PostOffice::join(std::string name) {
 
 void PostOffice::attach(std::string name, std::shared_ptr<Mailbox> box) {
     std::scoped_lock lock(mu_);
+    box->set_open(true);
     boxes_[std::move(name)] = std::move(box);
 }
 
 void PostOffice::leave(std::string_view name) {
     std::scoped_lock lock(mu_);
     if (auto it = boxes_.find(name); it != boxes_.end()) {
+        it->second->set_open(false);
         boxes_.erase(it);
     }
 }
@@ -166,11 +177,12 @@ PostOffice::send(std::string_view from, std::string_view to, std::string_view te
                 std::format("no agent named {}; live: {}", to, live.empty() ? "none" : live));
         }
     }
+    std::erase_if(targets, [&](const auto& target) { // one that left since is told of no more
+        return !target.second->post(Mail{std::string(from), std::string(text)});
+    });
     if (targets.empty()) {
-        return std::unexpected("no other agent is live: nothing sent");
-    }
-    for (const auto& [name, box] : targets) {
-        box->post(Mail{std::string(from), std::string(text)});
+        return std::unexpected(to == "all" ? std::string("no other agent is live: nothing sent")
+                                           : std::format("{} has just ended: nothing sent", to));
     }
     observer_.on_mail(from, to, text);
     if (to == "all") {

@@ -34,6 +34,11 @@ TEST_CASE("so far: what a run did is stored and read back whole", "[app]") {
                    {.command = "make lint", .exit = -1, .hidden_by = "make lint; ls"}},
         .other_prs = {{.repo = "o/r", .number = 3, .state = "merged", .url = "https://x"}},
         .unknown = {"whether #7 was merged: gh pr merge 7 | cat"},
+        .data = lol::app::DataFiles{.files = {{.path = "data/\xff.db",
+                                               .size = 8192,
+                                               .inode = 77,
+                                               .written = 1'766'480'000'123'456'789}},
+                                    .whole = false},
         .worked = 61'500ms,
         .usage_after = 41,
         .subs_before = 7,
@@ -95,6 +100,18 @@ TEST_CASE("so far: what news brought is added to the run it is of", "[app]") {
                        .unknown = {"x", "y"},
                        .worked = 7s,
                        .estimated = true});
+}
+
+TEST_CASE("so far: what stood there before a run stays what it was before its first part",
+          "[app]") {
+    const lol::app::DataFiles first{.files = {{.path = "a.db", .size = 1}}};
+    const lol::app::DataFiles later{.files = {{.path = "a.db", .size = 0}}};
+    SoFar run{.data = first};
+    add(run, {.data = later});
+    CHECK(run.data == first);
+    SoFar none;
+    add(none, {.data = later});
+    CHECK(none.data == later);
 }
 
 TEST_CASE("so far: tokens written to the cache are in the stored count", "[app]") {

@@ -539,10 +539,12 @@ TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ah
 }
 
 TEST_CASE("IgnoreRules: `**` counts right after the literal part, as in git", "[tools][walk]") {
-    // git compares the part before the first wildcard as it is and gives wildmatch the rest.
+    // git compares the part before the first wildcard as it is and gives wildmatch the rest: the
+    // answers here are `git check-ignore`'s.
     const auto rules = IgnoreRules::parse("/foo**/bar\n");
     CHECK(rules.match("foo/bar", true) == std::optional(true));
-    CHECK(rules.match("foobar", true) == std::nullopt);
+    CHECK(rules.match("foobar", true) == std::optional(true)); // `**/` is no directory too
+    CHECK(rules.match("fooxbar", true) == std::nullopt);
     CHECK(rules.match("foo/a/b/bar", true) == std::optional(true)); // was not
     CHECK(rules.match("food/x/bar", true) == std::optional(true));  // was not
 }

@@ -7,6 +7,7 @@
 #include "lol/app/plan_status.hpp"
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/repo_memory.hpp"
 #include "lol/app/session.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
@@ -215,9 +216,13 @@ asio::awaitable<std::string> commits_left(agent::Shell& shell,
 
 // The files a run changed and did not commit, for a line under its report. Not what the user `had`
 // uncommitted and the run left as it was. Empty: none. When git does not say, only a run that
-// `asks` tells that: under every report outside a repository it would be noise.
-asio::awaitable<std::string>
-changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had, bool asks) {
+// `asks` tells that: under every report outside a repository it would be noise. What `data` names
+// has a line of its own.
+asio::awaitable<std::string> changes_left(agent::Shell& shell,
+                                          fs::path cwd,
+                                          guards::UserWork had,
+                                          bool asks,
+                                          std::vector<DataChange> data) {
     constexpr std::string_view kFact = "Changed, not committed";
     const auto now = co_await agent::record_user_work(shell, std::move(cwd));
     if (const auto& why = had.incomplete.empty() ? now.incomplete : had.incomplete; !why.empty()) {
@@ -229,11 +234,23 @@ changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had, bool asks)
         const auto* before = had.find(file.path);
         const bool as_it_was =
             before != nullptr && (!before->hash || !file.hash || before->hash == file.hash);
-        if (!as_it_was && !own.holds(now.root / file.path)) {
+        if (!as_it_was && !own.holds(now.root / file.path) &&
+            std::ranges::find(data, file.path, &DataChange::path) == data.end()) {
             files.push_back(file.path);
         }
     }
     co_return files.empty() ? std::string{} : named(kFact, files);
+}
+
+// The databases that are not as they were before the run, for a line under its report.
+std::string data_left(const std::vector<DataChange>& data) {
+    std::vector<std::string> files;
+    files.reserve(data.size());
+    for (const auto& [path, how] : data) {
+        files.push_back(how == "changed" ? path : std::format("{} ({})", path, how));
+    }
+    return files.empty() ? std::string{}
+                         : named("Database files changed since this run began", files);
 }
 
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
@@ -485,6 +502,9 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     }
     run.stop_commit.clear();
     before = std::move(found);
+    if (!run.so_far.data) { // a run that goes on keeps what stood there before its first change
+        run.so_far.data = data_files(repo_root_.empty() ? cwd_ : repo_root_);
+    }
     share_user_work(*run.user_work);
     co_return agent::EvidenceCollector::Start{.commit = run.start_commit,
                                               .user_work = *run.user_work};
@@ -905,6 +925,9 @@ Outcome Session::run(Work work) {
 
     if (work.wake) {
         const std::scoped_lock lock(agent_mutex_);
+        if (before_run) {
+            work.run.so_far.data = before_run->so_far.data;
+        }
         work.run.user_work = before_run && before_run->user_work ? before_run->user_work
                              : user_work_                        ? std::optional(*user_work_)
                                                                  : std::nullopt;
@@ -937,6 +960,18 @@ Outcome Session::run(Work work) {
     const std::function<asio::awaitable<std::string>()> hosts = [this, &before, run_start] {
         return new_hosts(*shell_, cwd_, run_start(), before.hosts);
     };
+    // The databases that are not as they were: git ignores most, so no diff shows them.
+    const auto data_now = [this, &work] {
+        return work.run.so_far.data
+                   ? data_changed(*work.run.so_far.data, repo_root_.empty() ? cwd_ : repo_root_)
+                   : std::vector<DataChange>{};
+    };
+    const std::function<asio::awaitable<std::string>()> data =
+        [this, &work]() -> asio::awaitable<std::string> {
+        const auto& before_it = work.run.so_far.data;
+        co_return before_it ? data_rows(*before_it, repo_root_.empty() ? cwd_ : repo_root_)
+                            : std::string{};
+    };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
@@ -947,7 +982,8 @@ Outcome Session::run(Work work) {
                               RecordGate& record,
                               const agent::EvidenceCollector::Start& from,
                               std::function<asio::awaitable<std::string>()> loose,
-                              std::function<asio::awaitable<std::string>()> named_hosts)
+                              std::function<asio::awaitable<std::string>()> named_hosts,
+                              std::function<asio::awaitable<std::string>()> changed_data)
                                -> asio::awaitable<agent::RunResult> {
         if (!with_judge) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
@@ -964,6 +1000,7 @@ Outcome Session::run(Work work) {
             .running = [&s] { return s.background_work(); },
             .loosened = std::move(loose),
             .hosts = std::move(named_hosts),
+            .data = std::move(changed_data),
             .checks =
                 [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
             // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
@@ -987,7 +1024,8 @@ Outcome Session::run(Work work) {
                                tools,
                                started,
                                loosened,
-                               hosts));
+                               hosts,
+                               data));
 
     bool closing = false;
     {
@@ -1143,6 +1181,12 @@ Outcome Session::run(Work work) {
     // An Esc on news paused the run beside it, and so do questions asked on news: that is what
     // its status says from now on.
     save_end(aside && !out.paused && !needs_input ? std::string{} : status);
+    if (!repo_root_.empty()) { // before git is asked again: a kill there must not lose it
+        const std::scoped_lock lock(db_mutex_);
+        if (auto ok = remember(*db_, facts_key(repo_root_), facts_->learned()); !ok) {
+            log::warn("repository memory: {}", ok.error().message);
+        }
+    }
 
     // Last: a lol that dies while git answers must not leave a finished run to be done again.
     if (recorded && !closing) {
@@ -1151,10 +1195,12 @@ Outcome Session::run(Work work) {
             const auto start = run_start(); // of the run, also when it stopped since
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
+        const auto changed_data = data_now();
         if (!out.report.empty()) { // cut short: headless's own account names them
-            lines.push_back(
-                block_on(changes_left(run_shell(), cwd_, work.run.user_work.value(), needs_input)));
+            lines.push_back(block_on(changes_left(
+                run_shell(), cwd_, work.run.user_work.value(), needs_input, changed_data)));
         }
+        lines.push_back(data_left(changed_data));
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;
         for (const auto& line : lines) {

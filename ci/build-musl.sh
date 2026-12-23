@@ -80,6 +80,13 @@ if ! readelf -lW "$bin" | grep -q GNU_EH_FRAME || ! echo "$start" | grep -q '<fr
     echo "build-musl: $bin registers .eh_frame at start, or has no PT_GNU_EH_FRAME" >&2
     exit 1
 fi
+# A thread's stack is 8 MiB, as with glibc, where every test runs (CMakeLists.txt): musl's 128 KiB
+# ended lol at a page of 165 nested <div>.
+readelf -lW "$bin" | grep -Eq 'GNU_STACK.* 0x800000 ' || {
+    readelf -lW "$bin" | grep GNU_STACK >&2
+    echo "build-musl: $bin gives its threads another stack size than 8 MiB" >&2
+    exit 1
+}
 # The symbols, kept beside (release.yml keeps them as a workflow artifact): a crash report's
 # addresses map back to functions through the build id, while the shipped binary stays stripped.
 objcopy --only-keep-debug "$bin" "$bin.debug"

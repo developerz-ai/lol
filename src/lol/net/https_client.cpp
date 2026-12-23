@@ -41,6 +41,7 @@
 #include <deque>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <ranges>
@@ -1503,6 +1504,10 @@ std::expected<Coding, Error> body_coding(std::span<const Header> headers, bool o
     return coding_of(codings);
 }
 
+Error over(std::size_t limit) {
+    return make_error(Code::too_large, std::format("response body over {} bytes", limit));
+}
+
 Error after_sending(Error why) {
     why.sent = true;
     return why;
@@ -1650,18 +1655,18 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
     }
     const std::size_t limit = impl_->options.max_body;
     std::string body;
-    bool over = false;
-    auto response = co_await exchange(std::move(request), unpack, [&](std::span<const char> piece) {
-        over = piece.size() > limit - body.size();
-        if (over) {
+    bool full = false; // more came than fits, unpacked
+    const auto collect = [&](std::span<const char> piece) {
+        full = piece.size() > limit - body.size();
+        if (full) {
             return Next::stop;
         }
         body.append(piece.data(), piece.size());
         return Next::more;
-    });
-    if (over) {
-        co_return std::unexpected(after_sending(
-            make_error(Code::too_large, std::format("response body over {} bytes", limit))));
+    };
+    auto response = co_await exchange(std::move(request), unpack, limit, collect);
+    if (full) {
+        co_return std::unexpected(after_sending(over(limit)));
     }
     if (response && !body.empty()) {
         response->body = std::move(body);
@@ -1673,11 +1678,12 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::stream(Request requ
                                                                     OnChunk on_chunk) {
     // Nobody asks for a packed stream: a gateway may still pass its upstream's on as it came.
     const bool unpack = !find_header(request.headers, "accept-encoding");
-    return exchange(std::move(request), unpack, std::move(on_chunk));
+    constexpr auto kUnbounded = std::numeric_limits<std::size_t>::max();
+    return exchange(std::move(request), unpack, kUnbounded, std::move(on_chunk));
 }
 
 asio::awaitable<std::expected<Response, Error>>
-HttpsClient::exchange(Request request, bool unpack, OnChunk on_chunk) {
+HttpsClient::exchange(Request request, bool unpack, std::size_t most, OnChunk on_chunk) {
     auto stream = co_await open(std::move(request));
     if (!stream) {
         co_return std::unexpected(std::move(stream.error()));
@@ -1707,6 +1713,7 @@ HttpsClient::exchange(Request request, bool unpack, OnChunk on_chunk) {
         });
     }
     std::string plain;
+    std::size_t wire = 0;
     for (bool ended = false; !ended;) {
         const auto chunk = co_await stream->read();
         if (!chunk) {
@@ -1717,6 +1724,10 @@ HttpsClient::exchange(Request request, bool unpack, OnChunk on_chunk) {
         }
         ended = chunk->empty();
         std::span<const char> piece = *chunk;
+        wire += piece.size();
+        if (success && wire > most) {
+            co_return std::unexpected(after_sending(over(most)));
+        }
         if (decoder) {
             plain.clear();
             const auto limit = impl_->options.max_body;

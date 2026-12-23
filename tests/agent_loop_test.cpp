@@ -2844,6 +2844,27 @@ public:
 
 } // namespace
 
+TEST_CASE("loop: a reply that was whole when the Esc came is counted", "[agent][loop]") {
+    Rig rig;
+    std::function<void()> esc;
+    rig.provider.respond([&esc](const auto&) {
+        esc();
+        auto reply = say("The work is done.");
+        reply.usage.out = 70;
+        return FakeProvider::Reply(reply);
+    });
+    const auto out = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::function<void()>& stop) -> asio::awaitable<std::int64_t> {
+            Agent agent(ex2, r.spec(), r.services());
+            stop = [&agent] { agent.cancel(); };
+            const auto end = co_await agent.run("go");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return agent.usage().out;
+        }(ex, rig, esc);
+    });
+    CHECK(out == 70); // failure first: 0, of a reply the vendor bills
+}
+
 TEST_CASE("loop: what the user read of a stopped reply is in the history of the next run",
           "[agent][loop]") {
     Rig rig;

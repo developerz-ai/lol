@@ -37,6 +37,7 @@ import {
   e2eScope,
   FAST,
   isLinted,
+  isNightly,
   parseShard,
   shardOf,
   targetsFor,
@@ -90,7 +91,8 @@ changed or was deleted.
 
 Test shards: LOL_TEST_SHARDS=<n> runs the asan stage's unit tests as Catch2 shards of lol_tests side
 by side, the [slow] cases first (n shards) and the others after (n more), and the rest (canaries,
-corpora) through ctest; unset, every case is its own ctest process.
+corpora) through ctest; unset, every case is its own ctest process. A [nightly] case, the long form
+of a random walk, runs in CI's nightly and in a run by hand only (here: bin/test -L nightly).
 
 The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writable, runs programs
 and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
@@ -124,7 +126,15 @@ const SCRIPT = 'bin/check';
  * [concurrency] and the end-to-end suite, but the [soak] case: one long run of steps the suite's
  * other cases take too (the short four-worker soak stays).
  */
-export const TSAN_LABELS = ['-L', 'concurrency|e2e', '-LE', '^soak$'] as const;
+const tsanLabels = (nightly: boolean): string[] => [
+  '-L',
+  'concurrency|e2e',
+  '-LE',
+  nightly ? '^soak$' : '^(soak|nightly)$',
+];
+
+/** ctest's words for "not the [nightly] cases". */
+const NOT_NIGHTLY = ['-LE', '^nightly$'] as const;
 
 export function stagesFrom(only: string | undefined, skip: string | undefined): Stage[] {
   const parse = (text: string | undefined): Stage[] => {
@@ -249,6 +259,8 @@ const ctestJobs = (c: Ctx): string[] => ['-j', String(jobs(c.env, availableParal
  * (scripts/lib/shards.ts). */
 async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise<void> {
   const n = shardCount(c.env['LOL_TEST_SHARDS']);
+  const nightly = isNightly(c.env);
+  const which = nightly ? [] : NOT_NIGHTLY;
   if (n === undefined) {
     await ctestStep(
       c.steps,
@@ -256,7 +268,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
       c.root,
       'asan',
       'asan tests',
-      ['ctest', '--preset', 'asan', ...ctestJobs(c), '-E', E2E_CASES, '--no-tests=error'],
+      ['ctest', '--preset', 'asan', ...ctestJobs(c), '-E', E2E_CASES, ...which, '--no-tests=error'],
       { cwd: c.root, env, heavy: true },
     );
     return;
@@ -265,7 +277,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
     throw usage(`${SCRIPT}: bad LOL_TEST_SHARDS=${c.env['LOL_TEST_SHARDS']} (want a count)`);
   const shown = await c.run(['ctest', '--preset', 'asan', '--show-only=json-v1'], { cwd: c.root });
   if (shown.code !== 0) throw red(`${SCRIPT}: ctest --show-only failed: ${shown.stderr.trim()}`);
-  const split = splitCtest(shown.stdout);
+  const split = splitCtest(shown.stdout, nightly);
   if (split.binary === undefined) throw red(`${SCRIPT}: ctest lists no ${UNIT_BINARY} case`);
   await c.steps.step(
     'asan unit tests',
@@ -276,6 +288,7 @@ async function asanTests(c: Ctx, env: Readonly<Record<string, string>>): Promise
       split.binary,
       String(split.unitCases),
       String(split.slowCases),
+      ...(nightly ? ['--nightly'] : []),
     ],
     // No per-case ctest timeout here: a hung case ends the step instead.
     {
@@ -397,7 +410,14 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       c.root,
       'tsan',
       'tsan tests',
-      ['ctest', '--preset', 'tsan', ...ctestJobs(c), ...TSAN_LABELS, '--no-tests=error'],
+      [
+        'ctest',
+        '--preset',
+        'tsan',
+        ...ctestJobs(c),
+        ...tsanLabels(isNightly(c.env)),
+        '--no-tests=error',
+      ],
       { cwd: c.root, env: await holds.testEnv(), heavy: true },
     );
   }
@@ -507,8 +527,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     if (embedded) {
       await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(FAST), heavyHere);
     } else if (modules.length > 0) {
-      await needTestedLabels(c.run, c.root, 'debug', modules, SCRIPT);
-      const select = ['-L', `^(${modules.join('|')})$`];
+      await needTestedLabels(c.run, c.root, 'debug', modules, SCRIPT, NOT_NIGHTLY);
+      const select = ['-L', `^(${modules.join('|')})$`, ...NOT_NIGHTLY];
       await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(select), heavyHere);
     }
     const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT);

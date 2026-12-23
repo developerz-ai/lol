@@ -184,6 +184,10 @@ agent::Environment Session::environment_for(const agent::Staff& staff, std::stri
     env.staff = std::move(brief);
     env.scratchpad = scratchpad().string();
     env.prs = forge_;
+    env.known = known_here_;
+    for (const auto& file : data_files(repo_root_.empty() ? cwd_ : repo_root_).files) {
+        env.data_files.push_back(file.path);
+    }
     if (launch_.run.headless) {
         env.user = "away (`lol -p`): no answer will come, and `ask` ends the run; take what you "
                    "would recommend, ask only for what you cannot do without them";

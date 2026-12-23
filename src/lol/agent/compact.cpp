@@ -398,8 +398,11 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
                 auto* r = std::get_if<provider::ToolResult>(&part);
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
-                auto stub = with_user_lines(
-                    std::format("{}{} {}]", kElidedHead, tool, first_line(r->content)), r->content);
+                // A line that says "still there" goes no later than what it points at.
+                const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
+                                                            : first_line(r->content);
+                auto stub =
+                    with_user_lines(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
                 if (i < reading && stub.size() < r->content.size()) {
                     saved += r->content.size() - stub.size();
                 }

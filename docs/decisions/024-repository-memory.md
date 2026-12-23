@@ -1,4 +1,4 @@
-# 025 — What lol remembers of a repository is measured, and expires
+# 024 — What lol remembers of a repository is measured, and expires
 
 **Context.** In 17 real runs, 14 % of the time went into finding out what the machine and the repository have: which gate, how long it takes, which linter is not installed. The next run in the same place found it out again.
 

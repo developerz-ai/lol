@@ -135,6 +135,8 @@ struct TurnEnd {
     // Not the model's word: lol ended the turn, and `text` says why. Another try may get further,
     // so a judged run goes on with it (the ladder); in any other it is a failure.
     bool stopped = false;
+    // A failed turn: what it had reported by then, with more to do after it. Empty: nothing.
+    std::string reported{};
 };
 
 // One agent: a model and its tools, looping until the model ends its turn. Runs on its own
@@ -288,6 +290,8 @@ private:
     boost::asio::awaitable<bool> take_news(Since since,
                                            std::chrono::steady_clock::time_point until);
     boost::asio::awaitable<TurnEnd> run_on_strand(std::string user_text);
+    // Model and tools in turn until the turn ends; what it reports on the way goes into `report`.
+    boost::asio::awaitable<TurnEnd> take_turns(Report& report);
     boost::asio::awaitable<std::expected<std::string, std::string>>
     close_on_strand(std::string ask);
     // One request, to the agent's model, else to the next of its list.

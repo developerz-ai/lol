@@ -130,7 +130,7 @@ TEST_CASE("ui panel: a race shows how each entrant stands, until it is over", "[
     // Over: the places, for as long as any finished row.
     rows[0].race = RaceStand{.is = Is::out, .text = "out of time"};
     rows[0].state = AgentState::failed;
-    rows[1].race->place = 1;
+    rows[1].race = RaceStand{.is = Is::green, .text = "0.21 s", .place = 1};
     rows[1].finished_at = kNow;
     rows[2].race = RaceStand{.is = Is::green, .text = "1.90 s", .place = 2};
     rows[2].state = AgentState::done;
