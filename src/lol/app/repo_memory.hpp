@@ -25,7 +25,7 @@ namespace lol::app {
 struct RepoFact {
     enum class Kind : std::uint8_t {
         suite,   // a check that runs all of something
-        test,    // a narrower one
+        test,    // a narrower one, only when it is flaky
         slow,    // no check, and it took a minute or more
         missing, // a program somebody asked for that is not on PATH
     };

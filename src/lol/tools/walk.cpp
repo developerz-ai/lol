@@ -100,7 +100,7 @@ bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
             }
             j += 2;
         }
-        if (c >= lo && c <= hi) {
+        if (c == lo || (c > lo && c <= hi)) { // of a range the wrong way round git takes `lo`
             found = true;
         }
         ++j;
@@ -1331,11 +1331,13 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
         if (line.front() == '/') {
             line.remove_prefix(1);
         }
-        // As git does it: the part before the first wildcard is compared as it is, and the rest is
-        // a pattern of its own. So `**` counts as "any directories" right after that part too
-        // (`foo**/bar`). Most lines are a name or `*.ext`, and never get to wildmatch.
+        // The part before the first wildcard is compared as it is, and most lines (a name, `*.ext`)
+        // never get to wildmatch. It gets the rest with the character before it: `**` stands for
+        // directories only after a '/', and `foo**/bar` is `foo*/bar` (git before 2.52 left that
+        // character out, and took it for any depth).
         const auto meta = std::min(line.find_first_of(kIgnoreMeta), line.size());
         r.fixed = std::string(line.substr(0, meta));
+        const auto rest = line.substr(meta == 0 ? 0 : meta - 1);
         line.remove_prefix(meta);
         const auto tail = line.substr(std::min(line.find_first_not_of('*'), line.size()));
         if (line.empty()) {
@@ -1345,7 +1347,7 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
             r.shape = tail.empty() ? Shape::prefix : Shape::suffix;
             r.fixed += tail;
         } else {
-            r.pattern = std::string(line);
+            r.pattern = std::string(rest);
         }
         out.rules_.push_back(std::move(r));
     }
@@ -1367,7 +1369,7 @@ bool IgnoreRules::hit(const Rule& rule, std::string_view rel) {
     if (!subject.starts_with(rule.fixed)) {
         return false;
     }
-    subject.remove_prefix(rule.fixed.size());
+    subject.remove_prefix(rule.fixed.empty() ? 0 : rule.fixed.size() - 1);
     return wildmatch(rule.pattern, subject);
 }
 

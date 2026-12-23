@@ -60,10 +60,12 @@ TEST_CASE("wildmatch refuses what git refuses", "[tools][walk]") {
         {.pattern = "*.log", .path = "a/b.log", .match = false}, // `*` never crosses '/'
         {.pattern = "a?c", .path = "a/c", .match = false},
         {.pattern = "[!a]x", .path = "ax", .match = false},
+        {.pattern = "[z-a]", .path = "m", .match = false},
         {.pattern = "a/**/b", .path = "a/xb", .match = false},
         {.pattern = "[abc", .path = "b", .match = false}, // unterminated class is a literal '['
         {.pattern = "*.log", .path = "b.log", .match = true},
         {.pattern = "a/**/b", .path = "a/b", .match = true},
+        {.pattern = "[z-a]", .path = "z", .match = true}, // the range is empty, its start is not
         {.pattern = "a/**/b", .path = "a/x/y/b", .match = true},
         {.pattern = "**/foo", .path = "foo", .match = true},
         {.pattern = "**/foo", .path = "x/y/foo", .match = true},
@@ -539,15 +541,16 @@ TEST_CASE("walk: a slow callback does not let the helpers list the whole tree ah
     CHECK(WalkOptions{}.ahead == kWalkAhead);
 }
 
-TEST_CASE("IgnoreRules: `**` counts right after the literal part, as in git", "[tools][walk]") {
-    // git compares the part before the first wildcard as it is and gives wildmatch the rest: the
-    // answers here are `git check-ignore`'s.
+TEST_CASE("IgnoreRules: `**` after a name is one star, as git documents it", "[tools][walk]") {
+    // git 2.52 on; before it `foo**/bar` reached any depth.
     const auto rules = IgnoreRules::parse("/foo**/bar\n");
     CHECK(rules.match("foo/bar", true) == std::optional(true));
-    CHECK(rules.match("foobar", true) == std::optional(true)); // `**/` is no directory too
-    CHECK(rules.match("fooxbar", true) == std::nullopt);
-    CHECK(rules.match("foo/a/b/bar", true) == std::optional(true)); // was not
-    CHECK(rules.match("food/x/bar", true) == std::optional(true));  // was not
+    CHECK(rules.match("food/bar", true) == std::optional(true));
+    CHECK(rules.match("foobar", true) == std::nullopt);
+    CHECK(rules.match("foo/a/bar", true) == std::nullopt);
+    const auto below = IgnoreRules::parse("/foo/**/bar\n");
+    CHECK(below.match("foo/bar", true) == std::optional(true));
+    CHECK(below.match("foo/a/b/bar", true) == std::optional(true));
 }
 
 TEST_CASE("IgnoreRules: the spaces git drops from the end of a line", "[tools][walk]") {

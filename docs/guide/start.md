@@ -68,16 +68,16 @@ Assumed:   0, not an error: total([]) is 0 as well
 Deferred:  none
 Next:      nothing
 ✓ judge: met
-done · 26s · 104k tok · $0.12 · 1 PR merged
+verified  make test
 changed   test_calc.py, calc.py (+7 −2, 2 files)
-verified  make test (exit 0)
-PRs       #7 merged
+PRs       #7 merged https://github.com/me/shop/pull/7
+done · 1 PR merged · 26s · $0.12 · 104k tok
 ```
 The `✗` is not a problem: lol wrote the failing test first, then the fix.
 
 - The text in the middle is the agent's own report. Read `Assumed:` and `Deferred:`: where it guessed, and what it left out.
 - `judge: met` means that a separate check compared the result with your task. If it finds something missing, lol goes on by itself.
-- The last lines, from `done` on, are measured by lol, not written by the model.
+- The last lines, from `verified` to `done`, are measured by lol, not written by the model.
 
 A task can be longer than one line. Paste a log or a spec: it stays text until you press Enter, and a long one shows as `[pasted #1: 40 lines]` and is sent whole.
 

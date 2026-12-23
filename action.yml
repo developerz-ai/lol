@@ -55,7 +55,7 @@ runs:
       shell: bash
       run: exec bash "$GITHUB_ACTION_PATH/ci/action.sh" run # exec: the runner signals this process alone
       env:
-        ACTION_REF: ${{ github.action_ref }}
+        ACTION_REF: ${{ github.action_ref }} # the variable GITHUB_ACTION_REF is empty in these steps
         DIR: ${{ steps.start.outputs.dir }}
         GH_TOKEN: ${{ env.GH_TOKEN || github.token }}
         MAX_COST: ${{ inputs.max-cost }}

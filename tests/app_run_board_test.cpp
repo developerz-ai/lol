@@ -385,6 +385,22 @@ TEST_CASE("app board: a red gate that nobody ran again is told, a red test is no
                                                       "make part6"});
 }
 
+TEST_CASE("app board: a check whose program is not there has not failed", "[app]") {
+    using Rows = std::vector<std::string>;
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash("python -m pytest -q", "exit=127 (3 ms)");
+    auto report = r.board.report("done", {});
+    CHECK(report.failed.empty());
+    CHECK(report.unknown ==
+          Rows{"python -m pytest -q did not run (exit 127)"}); // it is all there is
+    r.bash("python3 -m pytest -q", "exit=0 (3 ms)");
+    report = r.board.report("done", {});
+    CHECK(report.verified == Rows{"python3 -m pytest -q"});
+    CHECK(report.failed.empty());
+    CHECK(report.unknown.empty());
+}
+
 TEST_CASE("app board: only a green run of all of it answers for a suite", "[app]") {
     using Rows = std::vector<std::string>;
     const auto [first, again, answered] =
@@ -500,6 +516,30 @@ TEST_CASE("app board: the checklist by PR follows the todo tool's rule, needs an
     const auto report = r.board.report("done", {});
     CHECK(report.plan == std::vector<std::string>{"2 of 2 done", "✗ csv: no reason given"});
     CHECK(r.board.view({}, std::nullopt).total == 2); // what was dropped does not count
+}
+
+TEST_CASE("app board: a list nobody kept up is not taken for how far the run is", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"code","status":"in_progress"},{"text":"docs","status":"pending"}])");
+    const auto work = [&r](int calls) {
+        for (int i = 0; i < calls; ++i) {
+            r.bash("ls", "exit=0 (3 ms)");
+        }
+    };
+    work(29); // much work in little time
+    CHECK(r.board.view({}, std::nullopt).total == 2);
+    r.now += 25min; // it waited for its workers
+    CHECK(r.board.view({}, std::nullopt).total == 2);
+    CHECK(r.board.pulse_state().todo.size() == 2);
+    work(1);
+    CHECK(r.board.view({}, std::nullopt).total == 0);
+    CHECK(r.board.pulse_state().todo.empty());
+    CHECK(r.board.report("stopped", {}).plan ==
+          std::vector<std::string>{"0 of 2 done 25m ago, not updated since", "○ code", "○ docs"});
+    r.todo(R"([{"text":"code","status":"done"},{"text":"docs","status":"pending"}])");
+    CHECK(r.board.view({}, std::nullopt).done == 1);
+    CHECK(r.board.report("stopped", {}).plan == std::vector<std::string>{"1 of 2 done", "○ docs"});
 }
 
 TEST_CASE("app board: a list that is done whole is no news in the report", "[app]") {

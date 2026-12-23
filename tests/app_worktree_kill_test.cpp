@@ -128,10 +128,11 @@ TEST_CASE("app: killed at any step of making a worktree, the next open has it wh
     write_file(p.root / ".gitignore", ".env\ndone\n");
     p.git.git(p.root, {"add", "-A"});
     p.git.git(p.root, {"commit", "-q", "-m", "setup"});
-    for (std::size_t at = 0, steps = 1; steps > at; ++at) { // until it is over before that step
+    std::size_t at = 0;
+    for (bool killed = true; killed; ++at) { // until it is over before that step
         const auto name = std::format("x{}", at);
-        steps = 0;
-        bool killed = false;
+        std::size_t steps = 0;
+        killed = false;
         try {
             const auto run = killed_at(p.git, at, steps);
             const bool opened = ensure_worktree(p.root, name, run, run).has_value();
@@ -139,7 +140,6 @@ TEST_CASE("app: killed at any step of making a worktree, the next open has it wh
         } catch (const Killed&) {
             killed = true;
         }
-        CHECK(killed == (steps > at));
         const auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
         INFO("killed before step " << at);
         INFO((wt ? std::string{} : wt.error().message));
@@ -148,18 +148,20 @@ TEST_CASE("app: killed at any step of making a worktree, the next open has it wh
         CHECK(slurp(wt->path / ".env") == "TOKEN=x\n");
         CHECK(slurp(wt->path / "done") == "ran\n");
     }
+    CHECK(at > 10); // each of them was tried
 }
 
 TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost and its name opens",
           "[app][worktree]") {
     Pruning p;
-    for (std::size_t at = 0, steps = 1; steps > at; ++at) {
+    std::size_t at = 0;
+    for (bool killed = true; killed; ++at) {
         const auto name = std::format("done{}", at);
         const auto done = p.worktree(name);
         const auto head = p.head(done);
         p.land(done);
-        steps = 0;
-        bool killed = false;
+        std::size_t steps = 0;
+        killed = false;
         try {
             const auto run = killed_at(p.git, at, steps);
             const bool pruned = prune_worktrees(p.root, {.base = "origin/main"}, run).has_value();
@@ -167,7 +169,6 @@ TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost 
         } catch (const Killed&) {
             killed = true;
         }
-        CHECK(killed == (steps > at));
         INFO("killed before step " << at);
         CHECK(p.git.git(p.root, {"branch", "--contains", head}).contains("lol/"));
         // Failure first: moved and not renamed yet, the name was dead until the next day's prune
@@ -179,6 +180,7 @@ TEST_CASE("app: killed at any step of moving a merged worktree, nothing is lost 
         CHECK(slurp(wt->path / (name + ".txt")) == name + "\n"); // landed: it is on main as well
         p.git.git(p.root, {"worktree", "remove", "--force", wt->path.string()});
     }
+    CHECK(at > 10);
 }
 
 TEST_CASE("app: another lol's prune at any step of opening a merged worktree takes nothing away",

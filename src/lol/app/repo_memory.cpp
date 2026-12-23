@@ -3,6 +3,7 @@
 #include "lol/app/command_line.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/heavy.hpp"
 #include "lol/tools/process.hpp"
 
 #include <boost/json/parse.hpp>
@@ -37,7 +38,7 @@ struct KindRule {
     std::chrono::days unseen;
 };
 
-constexpr std::array<KindRule, 4> kKinds{{{Kind::suite, "suite", 8, std::chrono::days{30}},
+constexpr std::array<KindRule, 4> kKinds{{{Kind::suite, "suite", 4, std::chrono::days{30}},
                                           {Kind::test, "test", 2, std::chrono::days{30}},
                                           {Kind::slow, "slow", 4, std::chrono::days{14}},
                                           {Kind::missing, "missing", 8, std::chrono::days{14}}}};
@@ -156,6 +157,21 @@ std::string_view not_found(std::string_view row) {
     return is_program(rest) ? rest : std::string_view{};
 }
 
+// The commands of a check's name, each with the `cd` it runs behind.
+std::vector<std::string> commands_in(std::string_view name) {
+    std::vector<std::string> out;
+    std::string where;
+    for (const auto& command : commands_of(name)) {
+        auto text = one_line(command.text);
+        if (text.starts_with("cd ")) {
+            where = text == "cd ." ? "" : text + " && ";
+        } else {
+            out.push_back(where + text);
+        }
+    }
+    return out;
+}
+
 std::string day(std::chrono::sys_seconds at) {
     return std::format("{:%F}", std::chrono::floor<std::chrono::days>(at));
 }
@@ -171,14 +187,14 @@ std::string told_of(const RepoFact& fact) {
         }
         if (fact.both_ways != std::chrono::sys_seconds{}) {
             said +=
-                std::format("; flaky: ended both ways on the same files {}", day(fact.both_ways));
-            said += fact.greens > 0 ? std::format(", green {} in a row since", fact.greens) : "";
+                std::format(", flaky: ended both ways on the same files {}", day(fact.both_ways));
+            said += fact.greens > 0 ? std::format(" and green {} in a row since", fact.greens) : "";
         }
     } else {
         const int exit = fact.exit.value_or(0);
         said = in_seconds(fact.took) + (exit == 0 ? "" : std::format(", exit {}", exit));
     }
-    return std::format("`{}` {} ({})", fact.name, said, day(fact.last));
+    return std::format("`{}` {}", fact.name, said);
 }
 
 // From 0 to `most`, whatever a damaged row says.
@@ -274,6 +290,10 @@ void note(RepoFacts& known, const RepoFact& seen) {
     const auto old = std::ranges::find_if(known, [&seen](const RepoFact& f) {
         return f.name == seen.name && (f.kind == Kind::missing) == (seen.kind == Kind::missing);
     });
+    if (seen.kind == Kind::test && old == known.end() &&
+        seen.both_ways == std::chrono::sys_seconds{}) {
+        return; // one test out of a suite, of a run that is over, is nobody's news
+    }
     auto now = seen;
     if (old != known.end()) {
         if (is_check(old->kind) && seen.kind == Kind::slow) {
@@ -298,6 +318,17 @@ void note(RepoFacts& known, const RepoFact& seen) {
 void expire(RepoFacts& known, std::chrono::sys_seconds now) {
     std::erase_if(known,
                   [now](const RepoFact& f) { return now - f.last > rule_of(f.kind).unseen; });
+    // `go test ./... -run X` is a part of `go test ./...`.
+    std::vector<std::string> suites;
+    for (const auto& f : known) {
+        if (f.kind == Kind::suite) {
+            suites.push_back(f.name + " ");
+        }
+    }
+    std::erase_if(known, [&suites](const RepoFact& f) {
+        return f.kind == Kind::suite &&
+               std::ranges::any_of(suites, [&f](const auto& s) { return f.name.starts_with(s); });
+    });
     for (const auto& rule : kKinds) {
         const auto many =
             static_cast<std::size_t>(std::ranges::count(known, rule.kind, &RepoFact::kind));
@@ -323,8 +354,8 @@ bool may_keep(std::string_view command) {
 }
 
 std::string render(const RepoFacts& facts, std::size_t most) {
-    constexpr std::string_view kHead = "- known here (lol measured it in earlier runs; it says "
-                                       "nothing of the files as they are now): ";
+    constexpr std::string_view kHead =
+        "- known here (measured in earlier runs, not on the files as they are now): ";
     constexpr std::string_view kNext = " · ";
     std::string missing;
     for (const auto& f : facts | std::views::reverse) {
@@ -443,18 +474,35 @@ void RepoWatch::check(const EndedCall& call, const CheckFact& check, const Check
         name = name[end] == '/' ? "cd " + name.substr(end + 1)
                                 : name.substr(std::min(name.size(), end + kAnd.size()));
     }
-    if (!check.exit || (*check.exit >= kNoVerdict && *check.exit < kNotFound - 1) ||
-        *check.exit > kNotFound || !may_keep(name)) {
+    const int exit = check.exit.value_or(kNoVerdict); // hidden: as good as none
+    if (exit >= kNoVerdict && exit != kNotFound && exit != kNotFound - 1) {
         return;
     }
-    const bool green = *check.exit == 0;
-    const bool alone = call.checks.size() == 1 && check.first && check.last;
+    const bool green = exit == 0;
     RepoFact fact{.kind = check.suite ? Kind::suite : Kind::test,
                   .name = name,
-                  .exit = check.exit,
-                  .took = green && alone ? time_of(call.result).value_or(0ms) : 0ms,
+                  .exit = exit,
                   .last = std::chrono::floor<std::chrono::seconds>(call.since),
                   .greens = green ? 1 : 0};
+    if (const auto parts = commands_in(name); parts.size() > 1) {
+        // Of `go vet ./... && go test ./...` each check passed; which one failed nobody knows.
+        for (const auto& part : green ? parts : std::vector<std::string>{}) {
+            const auto weight = tools::weigh(part, {});
+            fact.kind = weight == tools::Weight::heavy ? Kind::suite : Kind::test;
+            fact.name = part;
+            if (weight != tools::Weight::light && may_keep(part)) {
+                add(fact);
+            }
+        }
+        return;
+    }
+    if (!may_keep(name)) {
+        return;
+    }
+    const bool alone = call.checks.size() == 1 && check.first && check.last;
+    if (green && alone) {
+        fact.took = time_of(call.result).value_or(0ms);
+    }
     // Flaky is only what ran twice on the same files with no command in between that may have
     // changed something else: a package that was installed makes a red check green, too.
     const auto* const look = ran.looks.size() == 1 ? &ran.looks.front() : nullptr;

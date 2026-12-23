@@ -2,6 +2,7 @@
 
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/review_text.hpp"
+#include "lol/tools/result.hpp"
 
 #include <algorithm>
 #include <array>
@@ -180,7 +181,7 @@ bool only_reply(const json::value& review) {
     return !comments.empty() && !str_at(comments.front(), {"replyTo", "id"}).empty();
 }
 
-// The reviews in `list` (latestReviews or reviews) of a PR by bots.
+// The reviews in `list` (latestReviews or said) of a PR by bots.
 std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list) {
     std::vector<BotReview> out;
     for (const auto& r : nodes_of(pr, list)) {
@@ -419,10 +420,6 @@ Check check_from_json(const json::value& node) {
     }
     c.started = parse_time(str_at(node, {"startedAt"}));
     c.completed = parse_time(str_at(node, {"completedAt"}));
-    if (const auto* steps = at(node, {"steps", "totalCount"});
-        steps != nullptr && steps->is_int64()) {
-        c.steps = static_cast<int>(steps->as_int64());
-    }
     if (const auto* notes = at(node, {"annotations", "nodes"});
         notes != nullptr && notes->is_array()) {
         for (const auto& a : notes->as_array()) {
@@ -433,6 +430,11 @@ Check check_from_json(const json::value& node) {
     }
     c.job_id = int_at(node, {"databaseId"});
     c.run_id = int_at(node, {"checkSuite", "workflowRun", "databaseId"});
+    // GitHub counts no steps for a check another app posted: that is not a job that never ran.
+    if (const auto* steps = at(node, {"steps", "totalCount"});
+        c.run_id != 0 && steps != nullptr && steps->is_int64()) {
+        c.steps = static_cast<int>(steps->as_int64());
+    }
     c.workflow = str_at(node, {"checkSuite", "workflowRun", "workflow", "name"});
     c.workflow_id = int_at(node, {"checkSuite", "workflowRun", "workflow", "databaseId"});
     c.event = str_at(node, {"checkSuite", "workflowRun", "event"});
@@ -525,7 +527,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
             if (names_billing(a)) {
                 return {.verdict = Verdict::billing,
                         .reason = std::format(
-                            "{} names a billing/account lock: {}", c.name, a.substr(0, 160))};
+                            "{} names a billing/account lock: {}", c.name, utf8_prefix(a, 160))};
             }
         }
     }
@@ -605,24 +607,40 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::pending,
                 .reason = std::format("{} running: {}", running.size(), join_names(running))};
     }
-    if (f.checks.empty()) {
-        if (f.no_ci) {
-            return {.verdict = Verdict::no_ci,
-                    .reason = "no CI here, so no verdict: the PR stays open; add a workflow and "
-                              "wait for green on its head"};
-        }
-        if (head_since && now - *head_since > kNoChecksStall) {
+    if (f.checks.empty() && f.no_ci) {
+        return {.verdict = Verdict::no_ci,
+                .reason = "no CI here, so no verdict: the PR stays open; add a workflow and "
+                          "wait for green on its head"};
+    }
+    // A review bot's own check is there before any workflow is, and says nothing about CI: alone it
+    // counts only once nothing else came, and when it passed.
+    const bool settled = head_since && now - *head_since > kNoChecksStall;
+    const bool any_passed = std::ranges::any_of(
+        f.checks, [](const Check& c) { return c.state == CheckState::success; });
+    if (std::ranges::all_of(f.checks, [&f](const Check& c) { return is_reviewers_own(f, c); }) &&
+        !(settled && any_passed)) {
+        const auto alone =
+            f.checks.empty() ? std::string()
+                             : std::format(" (but {}, a review bot's own)", f.checks.front().name);
+        if (settled) {
             return {.verdict = Verdict::stalled,
                     .reason = std::format(
-                        "no checks registered for 15 min: no workflow runs for this change (a path "
-                        "or branch filter, or Actions is off). Start one that has "
+                        "no checks registered for 15 min{}: no workflow runs for this change (a "
+                        "path or branch filter, or Actions is off). Start one that has "
                         "workflow_dispatch, `gh workflow run <file> --ref {}`, or report that the "
                         "PR has no verdict",
+                        alone,
                         f.head_ref.empty() ? "<branch>" : f.head_ref)};
         }
-        return {.verdict = Verdict::pending, .reason = "waiting for checks to register"};
+        return {.verdict = Verdict::pending,
+                .reason = std::format("waiting for checks to register{}", alone)};
     }
     if (f.mergeable == "UNKNOWN" || f.merge_state == "UNKNOWN") {
+        if (f.unknown_since && now - *f.unknown_since > kPendingStall) {
+            return {.verdict = Verdict::stalled,
+                    .reason = "GitHub has been computing mergeability for more than 2 h: a push "
+                              "makes it start again, or report it"};
+        }
         return {.verdict = Verdict::pending, .reason = "GitHub is still computing mergeability"};
     }
     if (f.draft || f.merge_state == "DRAFT") {
@@ -799,7 +817,7 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
     const auto no_reviews = read_words(pr, f);
     // A review counts as soon as it is there, even before the bot's check registers on the head.
     std::set<std::string> rounds;
-    for (const std::string_view list : {"latestReviews", "reviews"}) {
+    for (const std::string_view list : {"latestReviews", "said"}) {
         for (const auto& r : bot_reviews(pr, list)) {
             if (no_reviews.contains({r.login, r.oid})) {
                 continue;

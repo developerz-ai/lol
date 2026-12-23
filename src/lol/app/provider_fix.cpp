@@ -89,6 +89,10 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
         out.key = true;
         out.look = "add credit where the key comes from";
         out.change = "lol init (another provider)";
+    } else if (error.message.starts_with("header '")) { // net refused to send it
+        out.key = true;
+        out.look = "the key holds a line break: copy it again, as one line";
+        out.change = change_key(provider);
     } else if (error.status == 401 || error.status == 403) {
         out.key = true;
         out.change = change_key(provider);

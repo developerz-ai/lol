@@ -40,7 +40,8 @@ struct Handshake {
     std::vector<std::string> dropped; // tools that failed validation, with why
 };
 
-// Validates each listed tool on its own; a bad one is dropped (and named), the rest kept.
+// Validates each listed tool on its own; a bad one is dropped (and named), the rest kept. A null
+// inputSchema is none given.
 [[nodiscard]] std::vector<ToolDef> parse_tools(const boost::json::array& tools,
                                                std::vector<std::string>& dropped);
 // Stable key order, so a cached catalog and a live one serialise byte-identically.
@@ -49,6 +50,7 @@ struct Handshake {
 deserialize_tools(std::string_view json_text);
 
 // A tools/call result → text (+ at most one image); isError → is_error. Base64 is kept as given.
+// Structured content comes after the text, unless the text says the same.
 // With `more`, every image after the first goes there instead of a line saying it was omitted.
 [[nodiscard]] ToolResult convert_result(const boost::json::value& result,
                                         std::vector<Image>* more = nullptr);
@@ -59,7 +61,8 @@ public:
 
     [[nodiscard]] boost::asio::awaitable<std::expected<Handshake, RpcError>>
     handshake(Clock::time_point deadline);
-    // Every page; a repeated cursor is a pagination cycle. A 404 session expiry re-initializes
+    // Every page; a repeated cursor is a pagination cycle. A server without the method (one of
+    // prompts or resources only) has no tools. A 404 session expiry re-initializes
     // once and retries the list (a list is read-only; a call never is retried).
     [[nodiscard]] boost::asio::awaitable<std::expected<Handshake, RpcError>>
     list_tools(Clock::time_point deadline);

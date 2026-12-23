@@ -204,21 +204,16 @@ TEST_CASE("ui markdown: a table too wide for the row wraps its cells in their co
 }
 
 TEST_CASE("ui markdown: a table cuts no name in the middle, it turns into records", "[ui]") {
-    const std::string table = "| Part | What | Where |\n|---|---|---|\n"
-                              "| Resolver | asks the system | `src/lol/net/resolve.cpp` |\n";
-    // Between its parts it breaks, where the next one has room.
-    CHECK(render_markdown(table, 40, Style{}) == V{"Part     │ What       │ Where",
-                                                   "─────────┼────────────┼───────────────",
-                                                   "Resolver │ asks the   │ src/lol/net/",
-                                                   "         │ system     │ resolve.cpp"});
-    CHECK(render_markdown(table, 34, Style{}) ==
-          V{"Resolver", "  What: asks the system", "  Where: src/lol/net/resolve.cpp"});
-    // Characters of two columns break anywhere, so they never do that.
-    const auto wide = render_markdown(
-        "| a | b |\n|---|---|\n| 每秒处理的数量比以前多三倍 | 每秒处理的数量比以前多三倍 |\n",
-        30,
-        Style{});
-    CHECK(wide.front().contains("│"));
+    const std::string table = "| Part | Where |\n|---|---|\n"
+                              "| Stream | `src/lol/provider/openai_chat_stream.cpp` |\n";
+    // Between its parts a path breaks, as the next one has room.
+    CHECK(render_markdown(table, 43, Style{}) == V{"Part   │ Where",
+                                                   "───────┼───────────────────────────────────",
+                                                   "Stream │ src/lol/provider/",
+                                                   "       │ openai_chat_stream.cpp"});
+    // Here that part has none.
+    CHECK(render_markdown(table, 28, Style{}) ==
+          V{"Stream", "  Where:", "  src/lol/provider/openai_chat_stream.cpp"});
 }
 
 TEST_CASE("ui markdown: a word cut over many rows of a cell is whole, and costs its length",

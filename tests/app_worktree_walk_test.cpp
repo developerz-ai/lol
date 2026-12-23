@@ -354,7 +354,8 @@ TEST_CASE("app: worktrees walked at random lose no commit and no only copy", "[a
     }
 }
 
-TEST_CASE("app: worktrees walked at random for a minute lose nothing", "[app][worktree][slow]") {
+TEST_CASE("app: worktrees walked at random for a minute lose nothing",
+          "[app][worktree][slow][nightly]") {
     const auto until = std::chrono::steady_clock::now() + 1min;
     std::uint32_t seed = 1000;
     while (std::chrono::steady_clock::now() < until) {

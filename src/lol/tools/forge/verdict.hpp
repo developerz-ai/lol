@@ -46,7 +46,7 @@ struct Check {
     std::string conclusion; // GitHub's word (SUCCESS, FAILURE, TIMED_OUT, …), for display
     std::optional<TimePoint> started;
     std::optional<TimePoint> completed;
-    int steps = -1; // recorded steps of a job; -1 = unknown (a status context)
+    int steps = -1; // recorded steps of a job; -1 = no job (another app's check, a status context)
     std::vector<std::string> annotations;
     std::int64_t run_id = 0;      // workflow run (for `gh run rerun`)
     std::int64_t job_id = 0;      // check run databaseId = Actions job id (for its log)
@@ -89,8 +89,9 @@ struct PrFacts {
     std::optional<TimePoint> opened;
     std::optional<TimePoint> head_committed;
     std::optional<TimePoint>
-        head_seen;             // when lol first saw this head; the stall clocks run from it
-    std::string checks_cursor; // where the next page of contexts starts
+        head_seen; // when lol first saw this head; the stall clocks run from it
+    std::optional<TimePoint> unknown_since; // GitHub has not known mergeability since then
+    std::string checks_cursor;              // where the next page of contexts starts
     std::vector<Check> checks;
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not

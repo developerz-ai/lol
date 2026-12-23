@@ -65,15 +65,15 @@ private:
 // The same tool with the same arguments, whatever their order.
 [[nodiscard]] bool same_call(const provider::ToolCall& a, const provider::ToolCall& b);
 
-// A result that a line in the messages from `from` on points at: the message it is in, and how
-// many bytes the line stands for.
+// A result that a line in the messages from `from` up to `to` points at: the message it is in, and
+// how many bytes the line stands for.
 struct Repeated {
     std::size_t at = 0;
     std::size_t bytes = 0;
 };
 
-[[nodiscard]] std::vector<Repeated> repeated_in(const provider::Messages& history,
-                                                std::size_t from);
+[[nodiscard]] std::vector<Repeated>
+repeated_in(const provider::Messages& history, std::size_t from, std::size_t to);
 
 // Before the messages in front of `tail` go: each line from `tail` on that points at one of them
 // gets the result itself back, the last step's always, older ones while `room` bytes last. What

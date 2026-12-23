@@ -24,17 +24,6 @@ enum class AgentState : std::uint8_t {
 // `{}` keeps GCC's -Wmissing-field-initializers quiet for designated initializers that
 // leave fields out; clang-tidy calls it redundant.
 // NOLINTBEGIN(readability-redundant-member-init)
-// How an entrant of a race stands: several models on one item, each graded by a command.
-struct RaceStand {
-    enum class Is : std::uint8_t { racing, grading, green, red, out }; // out: no result
-
-    Is is = Is::racing;
-    std::string text{}; // green: `0.21 s`; red: `exit 1`; out: why
-    // racing, once another one is green: when its time is up.
-    std::optional<std::chrono::steady_clock::time_point> until{};
-    std::size_t place = 0; // from 1, once the race is over
-};
-
 struct AgentRow {
     std::string name{};
     AgentState state = AgentState::working;
@@ -48,10 +37,6 @@ struct AgentRow {
     std::string model{};
     std::uint64_t context_window = 0; // the model's, in tokens; 0 = unknown, no brackets
     double out_tps = 0; // output tokens/s of its last reply over that reply's stream; 0 = unknown
-
-    // In a race this stands in the place of the action. `finished_at` is then the last time it
-    // changed, so the row stays long enough to be read.
-    std::optional<RaceStand> race{};
 
     // The full table (Ctrl-T) only.
     std::uint64_t tokens_in = 0;

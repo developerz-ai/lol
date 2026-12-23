@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/http.hpp"
 
+#include "lol/net/sse.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/web/http.hpp"
 
@@ -8,12 +9,14 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/json/parse.hpp>
+#include <boost/json/error.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <format>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -173,28 +176,31 @@ public:
         // Responses may come as a JSON object, a batch array, or SSE events; notifications ride
         // along.
         std::vector<json::value> messages;
+        bool too_deep = false;
         if (iequals(header_of(*resp, "content-type").substr(0, 17), "text/event-stream")) {
             for (const auto& data : sse_data(resp->body)) {
-                boost::system::error_code ec;
-                auto v = json::parse(data, ec);
-                if (!ec) {
-                    messages.push_back(std::move(v));
+                if (auto v = parse_json(data)) {
+                    messages.push_back(std::move(*v));
+                } else {
+                    too_deep = too_deep || v.error() == json::error::too_deep;
                 }
             }
         } else {
-            boost::system::error_code ec;
-            auto v = json::parse(resp->body, ec);
-            if (ec) {
+            auto v = parse_json(resp->body);
+            if (!v) {
                 co_return std::unexpected(RpcError{
                     .kind = RpcError::Kind::transport,
-                    .message = std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
+                    .message =
+                        v.error() == json::error::too_deep
+                            ? std::format("{}: {}", label_, kTooDeep)
+                            : std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
             }
-            if (v.is_array()) {
-                for (auto& m : v.get_array()) {
+            if (v->is_array()) {
+                for (auto& m : v->get_array()) {
                     messages.push_back(std::move(m));
                 }
             } else {
-                messages.push_back(std::move(v));
+                messages.push_back(std::move(*v));
             }
         }
         std::optional<std::expected<json::value, RpcError>> answer;
@@ -216,6 +222,10 @@ public:
                     answer = std::move(in->result);
                 }
             }
+        }
+        if (!answer && too_deep) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::transport,
+                                               .message = std::format("{}: {}", label_, kTooDeep)});
         }
         if (!answer) {
             co_return std::unexpected(
@@ -360,7 +370,7 @@ private:
         }
         if (resp->status >= 400) {
             // Another agent may have logged in to it with OAuth, which lol does not do.
-            last_error_ =
+            auto why =
                 resp->status == 401
                     ? std::format("{}: HTTP 401: it wants a login (fix: give it a token, headers: "
                                   "{{\"Authorization\": \"Bearer ${{TOKEN}}\"}} in .mcp.json)",
@@ -369,8 +379,14 @@ private:
                                   label_,
                                   resp->status,
                                   resp->body.size());
+            // Too many requests, or a gateway whose server is busy: the session, and what the
+            // server holds for it, is still there.
+            constexpr std::array kBusy{429, 502, 503, 504};
+            if (!std::ranges::contains(kBusy, resp->status)) {
+                last_error_ = why;
+            }
             co_return std::unexpected(
-                RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
+                RpcError{.kind = RpcError::Kind::transport, .message = std::move(why)});
         }
         co_return std::move(*resp);
     }
@@ -392,40 +408,16 @@ private:
 } // namespace
 
 std::vector<std::string> sse_data(std::string_view body) {
+    // No event is larger than the body, so none is refused for its size.
+    net::SseParser parser(std::pmr::get_default_resource(), body.size() + 1);
     std::vector<std::string> out;
-    std::string data;
-    bool has_data = false;
-    auto flush = [&] {
-        if (has_data) {
-            out.push_back(std::move(data));
-        }
-        data.clear();
-        has_data = false;
-    };
-    while (!body.empty()) {
-        const auto nl = body.find('\n');
-        auto line = body.substr(0, nl);
-        body = nl == std::string_view::npos ? std::string_view{} : body.substr(nl + 1);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        if (line.empty()) {
-            flush();
-            continue;
-        }
-        if (line.starts_with("data:")) {
-            auto v = line.substr(5);
-            if (!v.empty() && v.front() == ' ') {
-                v.remove_prefix(1);
-            }
-            if (has_data) {
-                data.push_back('\n');
-            }
-            data.append(v);
-            has_data = true;
-        }
+    parser.feed(body);
+    for (auto event = parser.next(); event && *event; event = parser.next()) {
+        out.emplace_back((*event)->data);
     }
-    flush();
+    if (const auto last = parser.finish(); last && *last) { // without its closing blank line
+        out.emplace_back((*last)->data);
+    }
     return out;
 }
 

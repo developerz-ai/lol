@@ -210,7 +210,8 @@ TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
             auto services = r.services();
             services.inbox = std::move(box);
             Agent agent(ex2, spec, services);
-            CHECK(co_await agent.news(Agent::Since::run));
+            const bool came = co_await agent.news(Agent::Since::run);
+            CHECK(came);
             agent.cancel();
             (void)co_await agent.run({});
             co_return last_text(agent.history());

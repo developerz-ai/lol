@@ -39,6 +39,8 @@ TEST_CASE("so far: what a run did is stored and read back whole", "[app]") {
                                                .inode = 77,
                                                .written = 1'766'480'000'123'456'789}},
                                     .whole = false},
+        .copies = {{.path = "data/\xff.db", .copy = "/h/.lol/data/x/data/\xff.db"},
+                   {.path = "big.db", .copy = {}, .why_not = "larger than 100 MB"}},
         .worked = 61'500ms,
         .usage_after = 41,
         .subs_before = 7,

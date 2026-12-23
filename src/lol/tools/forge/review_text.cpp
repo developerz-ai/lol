@@ -70,12 +70,39 @@ constexpr std::array<std::string_view, 32> kRefusals{"unable to review",
                                                      "usage limit reached",
                                                      "out of credits"};
 
+// The length of the code at `at`, which is a backtick: up to the next run of as many backticks, for
+// one or two of them in the same paragraph. Just the backticks when nothing closes them.
+std::size_t code_length(std::string_view body, std::size_t at) {
+    const auto run = [body](std::size_t from) {
+        return std::min(body.find_first_not_of('`', from), body.size()) - from;
+    };
+    const auto ticks = run(at);
+    const auto end = ticks > 2 ? body.size()
+                               : std::min({body.find("\n\n", at),
+                                           body.find("\n\r\n", at), // as typed in a browser
+                                           body.size()});
+    for (auto next = body.find('`', at + ticks); next < end; next = body.find('`', next)) {
+        const auto n = run(next);
+        next += n;
+        if (n == ticks) {
+            return next - at;
+        }
+    }
+    return ticks;
+}
+
 } // namespace
 
 std::string visible_text(std::string_view body) {
     std::string out;
     out.reserve(body.size());
     for (std::size_t i = 0; i < body.size();) {
+        if (body[i] == '`') { // code: a tag in it is what the reviewer talks about
+            const auto length = code_length(body, i);
+            out += body.substr(i, length);
+            i += length;
+            continue;
+        }
         if (body.substr(i).starts_with("<!--")) {
             const auto end = body.find("-->", i + 4);
             i = end == std::string_view::npos ? body.size() : end + 3;

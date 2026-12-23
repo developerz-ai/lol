@@ -58,26 +58,26 @@ TEST_CASE("e2e: a run stopped twice reports all of it, and the next one only its
     const auto first = ran(repl, {"-p", "--max-turns", "1", "make two files"});
     INFO(show(first));
     REQUIRE(first.exit.code == 3);
-    CHECK(first.out.contains(" · 162 tok · $1.62"));
+    CHECK(first.out.contains(" · $1.62 · 162 tok"));
     CHECK(first.out.contains("one.txt (+1 −0, 1 file)"));
 
     const auto second = ran(repl, {"-p", "-c", "--max-turns", "1", "go on"});
     INFO(show(second));
     REQUIRE(second.exit.code == 3);
-    CHECK(second.out.contains(" · 324 tok · $3.24"));
+    CHECK(second.out.contains(" · $3.24 · 324 tok"));
     CHECK(second.out.contains("one.txt, two.txt (+2 −0, 2 files)"));
     CHECK_FALSE(second.err.contains("unknown"));
 
     const auto done = ran(repl, {"-p", "-c", "go on"});
     INFO(show(done));
     REQUIRE(done.exit.code == 0);
-    CHECK(done.err.ends_with(" · 648 tok · $6.48\n")); // three replies and the judge
+    CHECK(done.err.ends_with(" · $6.48 · 648 tok\n")); // three replies and the judge
 
     // It is over: a line in the same session is a run of its own.
     const auto next = ran(repl, {"-p", "-c", "say hello"});
     INFO(show(next));
     REQUIRE(next.exit.code == 0);
-    CHECK(next.err.ends_with(" · 324 tok · $3.24\n"));
+    CHECK(next.err.ends_with(" · $3.24 · 324 tok\n"));
 }
 
 TEST_CASE("e2e: /goal in the session of an open run counts from zero", "[e2e]") {
@@ -87,7 +87,7 @@ TEST_CASE("e2e: /goal in the session of an open run counts from zero", "[e2e]") 
     const auto other = ran(repl, {"-p", "-c", "--max-turns", "1", "/goal make another"});
     INFO(show(other));
     REQUIRE(other.exit.code == 3);
-    CHECK(other.out.contains(" · 162 tok · $1.62"));
+    CHECK(other.out.contains(" · $1.62 · 162 tok"));
     CHECK(other.out.contains("two.txt (+1 −0, 1 file)"));
     CHECK_FALSE(other.out.contains("one.txt"));
 }
@@ -113,7 +113,7 @@ TEST_CASE("e2e: a run that outlives a kill -9 reports what was billed and change
     INFO(repl.since());
     // Two replies before the kill, four after it (one of them the judge's). `~`: one in flight
     // when it was killed would be missing.
-    CHECK(repl.shows("972 tok · ~$9.72"));
+    CHECK(repl.shows("~$9.72 · 972 tok"));
     CHECK(repl.shows("one.txt, two.txt (+2 −0, 2 files)"));
     CHECK(repl.shows("before lol was killed"));
     CHECK(repl.quit());
@@ -132,12 +132,12 @@ TEST_CASE("e2e: a run an older lol began says what is unknown, not zero", "[e2e]
     }
     const auto again = ran(repl, {"-p", "-c", "--max-turns", "1", "go on"});
     INFO(show(again));
-    CHECK(again.out.contains(" · 162 tok · $1.62"));
+    CHECK(again.out.contains(" · $1.62 · 162 tok"));
     CHECK(again.out.contains("under an older lol"));
     // Still so after another stop, which adds up what this lol did.
     const auto third = ran(repl, {"-p", "-c", "--max-turns", "1", "go on"});
     INFO(show(third));
-    CHECK(third.out.contains(" · 324 tok · $3.24"));
+    CHECK(third.out.contains(" · $3.24 · 324 tok"));
     CHECK(third.out.contains("two.txt, three.txt (+2 −0, 2 files)"));
     CHECK(third.out.contains("under an older lol"));
 }
@@ -188,7 +188,7 @@ TEST_CASE("e2e: news between two halves of a run costs its report neither of the
     REQUIRE(repl.done());
     INFO(repl.since());
     CHECK(repl.shows("one.txt, two.txt (+2 −0, 2 files)"));
-    CHECK(repl.shows("1.1k tok (subs 324) · $11.34")); // main 4, worker 2, judge 1
+    CHECK(repl.shows("$11.34 · 1.1k tok (subs 324)")); // main 4, worker 2, judge 1
     CHECK_FALSE(repl.since().contains("lol was killed"));
     CHECK(repl.quit());
 }
@@ -225,7 +225,7 @@ TEST_CASE("e2e: what a line typed into a run on news did is in the open run's re
     repl.type("go on"); // with the run that is still open
     REQUIRE(repl.done());
     CHECK(repl.shows("one.txt, two.txt (+2 −0, 2 files)"));
-    CHECK(repl.shows("1.3k tok (subs 324) · $12.96")); // main 5, worker 2, judge 1
+    CHECK(repl.shows("$12.96 · 1.3k tok (subs 324)")); // main 5, worker 2, judge 1
     CHECK(repl.quit());
 }
 
@@ -240,7 +240,7 @@ TEST_CASE("e2e: what lol counts as spent and what lol.db sums up are the same", 
     const auto done = ran(repl, {"-p", "make a file"});
     INFO(show(done));
     REQUIRE(done.exit.code == 0);
-    CHECK(done.err.contains(" · 810 tok (subs 324) · $8.10\n")); // main 2, worker 2, judge 1
+    CHECK(done.err.contains(" · $8.10 · 810 tok (subs 324)\n")); // main 2, worker 2, judge 1
     auto db = open_db(repl);
     SQLite::Statement sum(db.raw(),
                           "SELECT SUM(tokens_in + tokens_out + tokens_cached), SUM(cost_usd), "

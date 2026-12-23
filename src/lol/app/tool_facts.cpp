@@ -426,16 +426,16 @@ bool writes_nothing(std::string_view command) {
 
 } // namespace
 
-std::string_view without_redirects(std::string_view command) {
+std::string without_redirects(std::string_view command) {
     for (;;) {
         command = command.substr(0, command.find_last_not_of(' ') + 1);
         const auto gap = command.rfind(' ');
         if (gap == command.npos) {
-            return command;
+            return std::string{command};
         }
         const auto last = command.substr(gap + 1);
         if (last.find_first_of("'\"") != last.npos) {
-            return command;
+            return std::string{command};
         }
         const auto redirects = [](std::string_view word) {
             const auto arrow = word.find('>');
@@ -448,7 +448,7 @@ std::string_view without_redirects(std::string_view command) {
         const auto rest = command.substr(0, command.find_last_not_of(' ', gap) + 1);
         const auto before = rest.substr(rest.rfind(' ') + 1);
         if (!redirects(before) || !before.ends_with('>')) { // `> file`
-            return command;
+            return std::string{command};
         }
         command = rest.substr(0, rest.size() - before.size());
     }
@@ -539,7 +539,7 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
                 continue;
             }
             const bool moved = places.empty() || places.back().dir != where;
-            const auto name = heavy ? std::string{without_redirects(text)} : text;
+            const auto name = heavy ? without_redirects(text) : text;
             const auto there = moved ? in(where, name) : name;
             add(all.name, moved && !places.empty() && there == name ? "cd . && " + name : there);
             if (moved) {

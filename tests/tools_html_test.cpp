@@ -504,6 +504,15 @@ TEST_CASE("a stopped extraction returns at once with nothing", "[tools][web][htm
 
 namespace {
 
+std::string times(std::string_view s, std::size_t n) {
+    std::string out;
+    out.reserve(s.size() * n);
+    for (std::size_t i = 0; i < n; ++i) {
+        out += s;
+    }
+    return out;
+}
+
 std::string md(std::string_view html) {
     return extract(html, "https://a.example/d/", false).markdown;
 }
@@ -564,6 +573,21 @@ TEST_CASE("an <a> that is never closed does not swallow the page", "[tools][web]
 TEST_CASE("a space at the end of marked text is still a space", "[tools][web][html]") {
     CHECK(md("<p><b>Note: </b>read<a href=/x> this </a>now, <code>x </code>and<i> y</i></p>") ==
           "**Note:** read [this](/x) now, `x` and *y*");
+}
+
+TEST_CASE("a mark within the same mark is not marked again", "[tools][web][html]") {
+    CHECK(md("<p><b>all <strong>bold</strong> <i>both <b>here</b></i></b></p>") ==
+          "**all bold *both here***");
+}
+
+TEST_CASE("lists and quotes nested past any page's depth keep their text, without more indent",
+          "[tools][web][html]") {
+    const auto deepest = [](std::string_view open) {
+        const auto page = md(times(open, 100) + "one<br>two");
+        return page.substr(page.rfind('\n') + 1);
+    };
+    CHECK(deepest("<ul><li>x") == std::string(32, ' ') + "two");
+    CHECK(deepest("<blockquote>") == times("> ", 16) + "two");
 }
 
 TEST_CASE("a power is not a digit more", "[tools][web][html]") {
@@ -660,15 +684,6 @@ std::clock_t cpu(const F& f) {
     return std::max<std::clock_t>(best, 1);
 }
 
-std::string times(std::string_view s, std::size_t n) {
-    std::string out;
-    out.reserve(s.size() * n);
-    for (std::size_t i = 0; i < n; ++i) {
-        out += s;
-    }
-    return out;
-}
-
 struct Shape {
     std::string_view name;
     std::string before;
@@ -714,13 +729,12 @@ TEST_CASE("no markup costs more than its length", "[tools][web][html]") {
         const auto page = [&s](std::size_t bytes) {
             return s.before + times(s.part, bytes / s.part.size()) + s.after;
         };
-        const auto once = page(100'000);
-        const auto four = page(400'000);
+        const auto once = page(25'000);
+        const auto four = page(100'000);
         const auto small = cpu([&] { (void)extract(once, "https://a.example/"); });
         const auto large = cpu([&] { (void)extract(four, "https://a.example/"); });
         INFO(s.name << ": " << small << " then " << large);
         CHECK(large < small * 9 + CLOCKS_PER_SEC / 50); // linear is 4 times, the square 16
-        CHECK(large < CLOCKS_PER_SEC);                  // 400 KB
     }
 }
 

@@ -2014,7 +2014,7 @@ def headless(lol: str, case: Case, work: Path, env: dict) -> tuple[dict | None, 
 
 # The lines lol prints for the judge's verdict once it has taken it (ScreenObserver::on_judge, the
 # REPL's side of the `judge` event of --json). A wait is no verdict yet.
-VERDICT = re.compile("(✓ judge: met)|✗ judge: not met".encode())
+VERDICT = re.compile(r"(✓(?:\x1b\[[0-9;]*m)* judge: met)|✗(?:\x1b\[[0-9;]*m)* judge: not met".encode())
 
 
 class Terminal:
@@ -2142,9 +2142,17 @@ def run_all(lol: str, cases: list[Case], judge, k: int, jobs: int,
                 slot = f"{case.name}-{i}"
                 provider.cases[slot] = case
                 work.append((case, slot))
+
+        def timed(job: tuple[Case, str]) -> Result:
+            started = time.monotonic()
+            result = run_case(lol, *job, provider, template, scratch, stop, check_work)
+            # As it ends, not in the summary: a suite that its caller stops still names the slow one.
+            print(f"{job[1]}: {result.verdict or 'no verdict'}, {time.monotonic() - started:.0f} s",
+                  file=sys.stderr, flush=True)
+            return result
+
         with ThreadPoolExecutor(jobs) as pool:
-            return list(pool.map(lambda job: run_case(lol, job[0], job[1], provider, template,
-                                                      scratch, stop, check_work), work))
+            return list(pool.map(timed, work))
     finally:
         provider.close()
         shutil.rmtree(scratch, ignore_errors=True)

@@ -392,7 +392,9 @@ TEST_CASE("ui repl: after a stop and `fg` it draws under the shell's lines", "[u
     CHECK(window.shows(shell + V{rule(40), "❯ typed", rule(40), "status"}));
     window.type("X"); // the keys are lol's again, one by one, and the terminal echoes none
     CHECK(window.shows(shell + V{rule(40), "❯ typedX", rule(40), "status"}));
-    window.type("\x1bprint 2\r");
+    window.type("\x1b"); // alone, or it is Alt-P
+    REQUIRE(window.shows(shell + V{rule(40), "❯", rule(40), "status"}));
+    window.type("print 2\r");
     CHECK(window.shows(shell +
                        V{"", "❯ print 2", "line 1", "line 2", rule(40), "❯", rule(40), "status"}));
     window.type("\x04"); // and it ends as ever

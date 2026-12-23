@@ -344,14 +344,13 @@ Quirks Provider::quirks_for(std::string_view model, std::string_view stands_for)
 
 void Provider::note_served(const Request& request, std::span<const net::Header> headers) {
     const auto served = net::find_header(headers, "x-router-served-model");
-    if (!served || !request.stands_for.empty() || says_vendor(request.model) ||
-        !says_vendor(*served)) {
-        return; // the name or the list says it, or nobody does
+    if (!served || !request.stands_for.empty() || says_vendor(request.model)) {
+        return; // the name or the list says it
     }
     const std::scoped_lock lock(mutex_);
     auto& learned = learned_for(request.model, {});
-    if (learned.stands_for == *served) {
-        return;
+    if (learned.stands_for == *served || (learned.stands_for.empty() && !says_vendor(*served))) {
+        return; // known, or nobody says it
     }
     if (!learned.stands_for.empty()) { // the alias was moved: what the old model taught goes
         learned = Learned{.quirks = endpoint_.quirks};

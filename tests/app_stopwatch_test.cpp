@@ -136,10 +136,10 @@ TEST_CASE("stopwatch: a command that got clearly faster or slower over the edits
     w.ran("cd /repo && python3 report.py > /tmp/after.txt && cmp /tmp/before.txt /tmp/after.txt",
           200ms);
     w.ran("python3 list.py", 15s);
-    w.ran("make test 2>&1", 5s);
+    w.ran("make test 2>&1", 15s); // four times faster, seen once
     CHECK(w.watch.rows() == Rows{"python3 report.py 34 s → 0.2 s", "python3 list.py 1.2 s → 15 s"});
-    w.ran("make test", 6s);
-    CHECK(w.watch.rows().back() == "make test 61 s → 6.0 s");
+    w.ran("make test", 16s);
+    CHECK(w.watch.rows().back() == "make test 61 s → 16 s");
 
     w.watch.edited(); // the code is not what was timed any more
     CHECK(w.watch.rows().front() == "python3 report.py 34 s → 0.2 s, before the last change");

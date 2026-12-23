@@ -106,10 +106,15 @@ std::vector<DataChange> data_changed(const DataFiles& before, const fs::path& ro
     return out;
 }
 
-std::string data_rows(const DataFiles& before, const fs::path& root) {
+std::string data_rows(const DataFiles& before,
+                      const fs::path& root,
+                      const std::map<std::string, std::string>& copies) {
     std::string out;
     for (const auto& [path, how] : data_changed(before, root)) {
-        out += std::format("{}: {}; no copy\n", path, how);
+        const auto copy = copies.find(path);
+        out += copy == copies.end()
+                   ? std::format("{}: {}; no copy\n", path, how)
+                   : std::format("{}: {}; as it was: {}\n", path, how, copy->second);
     }
     if (!out.empty() && !before.whole) {
         out += std::format("not looked at: what lies below the first {} entries\n", kDataEntries);

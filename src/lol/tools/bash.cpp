@@ -327,12 +327,19 @@ std::string wrap(std::string_view command, bool pipe_codes, std::string_view pre
     // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
     // so `cd sub; exit 0` reports it too; bash keeps the command's own exit status.
     constexpr std::string_view kCodes =
-        R"(__lol=("${PIPESTATUS[@]}"); [ ${#__lol[@]} -gt 1 ] && IFS=" " && )"
-        R"(echo "[exit codes of the pipe: ${__lol[*]}]"; )";
-    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}\n{}",
+        R"(__lol_p=("${PIPESTATUS[@]}"); IFS=" "; )"
+        R"([ -n "${__lol+x}" ] && __lol_p=("${__lol[@]:1}"); )"
+        R"([ ${#__lol_p[@]} -gt 1 ] && echo "[exit codes of the pipe: ${__lol_p[*]}]"; )";
+    // The command runs in an `eval`, and once that has ended bash has forgotten the pipe: a last
+    // line reads its codes and exits with the command's own. A here-document without its end, or a
+    // last backslash, would take that line for the command's.
+    constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
+    const bool last = pipe_codes && !command.contains("<<") && !command.ends_with('\\');
+    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}\n{}{}",
                        pipe_codes ? kCodes : std::string_view(),
                        prelude,
-                       command);
+                       command,
+                       last ? kLast : std::string_view());
 }
 
 std::string first_word(std::string_view out) {

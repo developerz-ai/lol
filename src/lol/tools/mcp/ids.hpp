@@ -20,8 +20,9 @@ struct ServerRef {
     std::string label; // the config name as written
 };
 
-// Exact id, then the slug of `input`, then the label (case-insensitive), then a unique subset of
-// tokens. Ambiguous or unknown → an error naming the candidates.
+// Exact id, then the label (as written, then in any case: another server may have its slug), then
+// the slug of `input`, then a unique subset of tokens. Ambiguous or unknown → an error naming the
+// candidates.
 [[nodiscard]] std::expected<std::string, std::string>
 resolve_server(std::string_view input, std::span<const ServerRef> servers);
 

@@ -44,6 +44,7 @@ void add(SoFar& run, SoFar more) {
     });
     if (!run.data) { // else its own is the older one
         run.data = std::move(more.data);
+        run.copies = std::move(more.copies);
     }
     run.worked += more.worked;
     run.estimated = run.estimated || more.estimated;

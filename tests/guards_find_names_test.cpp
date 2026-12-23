@@ -101,6 +101,7 @@ TEST_CASE("find names: a start that is a link is entered with -H, -L or a last s
     CHECK(takes({"link/", "-name", "*.py"}, top, file));
     CHECK(takes({"-H", "link", "-path", "link/*.py"}, top, file));
     CHECK(takes({"-L", ".", "-path", "./link/*.py"}, top, file));
+    CHECK(takes({"-L", ".", "-name", "."}, top, file)); // found by bin/fuzz-guards, seed 8003
     CHECK_FALSE(takes({"-L", ".", "-name", "*.o"}, top, file));
     // `rm -rf ./link` takes the link, not what is in the directory.
     CHECK_FALSE(takes({"-L", ".", "-name", "link"}, top, file));

@@ -65,6 +65,12 @@ private:
                 dirs.insert(dirs.end(), stayed.begin(), stayed.end());
                 stayed.clear();
             }
+            for (const auto& dir : dirs) {
+                dir_ = std::filesystem::weakly_canonical(dir, ignored_);
+                if (auto refused = env_written_over(parsed.redirects[at])) {
+                    return refused;
+                }
+            }
             const auto& line = parsed.commands[at];
             const auto i = command_index(line);
             if (i >= line.size()) {
@@ -679,14 +685,27 @@ private:
         return false;
     }
 
-    // A redirection that truncates its file.
+    static bool truncates(const Redir& r) { // `>>` adds, `>&2` is a descriptor
+        return (r.op == ">" || r.op == ">|" || r.op == "&>") && !r.target.empty();
+    }
+
+    // `echo KEY= > .env`: the file is written as the run means to, but of an `.env` nothing else
+    // has what was in it.
+    Found env_written_over(const std::vector<Redir>& redirects) {
+        for (const auto& r : redirects | std::views::filter(truncates)) {
+            for (const auto& path : spelled_out(r.target).value_or(Words{})) {
+                if (auto refused = no_copy_anywhere(">", path)) {
+                    return refused;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     Found written_over(std::string_view command,
                        std::string_view what,
                        const std::vector<Redir>& redirects) {
-        for (const auto& r : redirects) {
-            if ((r.op != ">" && r.op != ">|" && r.op != "&>") || r.target.empty()) {
-                continue; // `>>` adds, `>&2` is a descriptor
-            }
+        for (const auto& r : redirects | std::views::filter(truncates)) {
             if (auto refused = shell_target(command, what, r.target)) {
                 return refused;
             }

@@ -38,7 +38,7 @@ Now read an issue and give it the label `lol`. You get one of two things:
 - **A pull request that closes it.** lol leaves it open: you review it, start its checks with **Approve workflows to run**, and merge.
 - **A comment that says what lol needs**, and the label is gone. Answer in a comment and put the label back: lol starts again, with your answer. The same happens when it stops for another reason, such as the cost limit.
 
-What lol reads is the issue as it was at the moment you labelled it, and the comments of people with write access. The words of anybody else are left out ([Who can start it](#who-can-start-it)).
+What lol gets is the issue as it was at the moment you labelled it, and the comments of people with write access. What anybody else wrote under it is left out ([Who can start it](#who-can-start-it)).
 
 `concurrency` keeps it to one run per issue. `timeout-minutes` is the bound on its time: a provider that goes down makes lol wait until it is back.
 
@@ -121,17 +121,17 @@ The step ends with lol's own exit code, so the job is red unless lol is done:
 | 3 | `max-cost` reached | the report says how far it got; raise it and run again |
 | 4 | lol has a question only you can answer (a key, a service, a choice the repo can't make) | on an issue: answer there and put the label back. Else: write the answer into the task |
 
-Each of them but 0 is an error annotation on the job's page. A runner starts empty each time, so there is no session to continue: the next run starts over, and goes on with a branch or a pull request that the last one left.
+Each of them but 0 is an error annotation on the job's page. A runner starts empty each time, so there is no session to continue: the next run starts over, and goes on with a branch or a pull request that the last one left in your repository.
 
 ## Who can start it
 **lol has no sandbox and no permission prompts.** Whoever writes its task has the token and the key of the job in their hands, and an issue is written by strangers. So:
-- **Only someone with write access starts it.** The action asks GitHub about the person behind the event, whatever the trigger, and starts nothing for anybody else. A label alone would not do: the triage role can set one, and an issue form can put it on a stranger's own issue.
+- **Only someone with write access starts it.** The action asks GitHub about the person behind the event and starts nothing for anybody else. It does not ask where the event itself takes write access (a push, a schedule, `workflow_dispatch`), nor about an app you installed that opens a pull request from a branch of your repository, like Dependabot. A label alone would not do: the triage role can set one, and an issue form can put it on a stranger's own issue.
 - **The label approves a text.** lol gets the title and the body out of the event itself, so an edit after the label changes nothing. Each new label approves the text of that moment: look for "edited" before you put it back. This holds as long as you leave `task` out; `${{ github.event.issue.body }}` in the task of a comment's workflow is what the issue says by then.
-- **Read what you label**, links and hidden HTML comments (`<!-- -->`, in the issue's source) too. lol is told to work from that text and not to read the issue again. Nothing forces a model to obey.
+- **Read what you label**, links and hidden HTML comments (`<!-- -->`, in the issue's source) too. lol is told to work from that text, not to read the issue again, and to leave alone a fork's pull request that says it closes the issue. Nothing forces a model to obey.
 - **Give the token only what the task needs**, and the job no other secrets.
 - **In a public repository everybody reads along**: the job's log, its page with the report, and lol's comments.
 
-**Never on `pull_request_target`, nor for a pull request from a fork.** The first runs with your secrets on what a stranger wrote; that is how such workflows leak keys. The action refuses both. For your own branches use `pull_request`.
+**Never on `pull_request_target`, nor for a pull request from a fork.** The first runs with your secrets on what a stranger wrote; that is how such workflows leak keys. The action refuses both, and a comment on a fork's pull request too, also yours: its author can push other code right after it. For your own branches use `pull_request`.
 
 `@v1` follows lol's releases, and each run checks the signature of the binary it installs. To decide yourself when it changes, name a release's commit instead; that pins the binary too:
 ```bash

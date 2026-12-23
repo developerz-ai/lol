@@ -11,6 +11,7 @@
 #include "lol/provider/catalog.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/todo_list.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <boost/asio/as_tuple.hpp>
@@ -606,7 +607,6 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         std::pmr::monotonic_buffer_resource arena(&pool_);
         if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
             before = context_tokens();
-            spec_.instructions = rules_; // the next touch of a directory shows its rules again
         }
     }
     const auto growth = before - settled_;
@@ -681,7 +681,8 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     if (summarised) {
         settled_ = after;
         settling_ = true;
-        unsent_.clear(); // the summary's pins hold them: read, whatever an Esc does now
+        unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
+        spec_.instructions = rules_; // the next touch of a directory shows its rules again
         if (!spec_.next_tail.empty()) {
             spec_.system_tail = std::exchange(spec_.next_tail, {});
             take_tools(); // another prefix; the summary left no thinking that was bound to the old
@@ -690,7 +691,6 @@ void Agent::rewritten(std::int64_t before, bool summarised) {
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
     brought_.clear();
     seen_results_.clear();
-    spec_.instructions = rules_; // the next touch of a directory shows its rules again
     services_.observer.on_compact(spec_.name, before, after);
 }
 
@@ -726,6 +726,12 @@ asio::awaitable<void> Agent::begin_step() {
         }
     }
     if (auto note = context_note()) {
+        notes.push_back(std::move(*note));
+    }
+    if (auto note = cap_note()) {
+        notes.push_back(std::move(*note));
+    }
+    if (auto note = co_await proven_note()) {
         notes.push_back(std::move(*note));
     }
     if (!notes.empty()) {
@@ -773,6 +779,78 @@ std::optional<std::string> Agent::context_note() {
         point,
         threshold ? "A compaction comes soon and keeps the goal, the plan and the todo list."
                   : "/autocompact is off: when it is full, the run stops.");
+}
+
+std::optional<std::string> Agent::cap_note() {
+    if (spec_.role != "main" || cap_noted_) {
+        return std::nullopt;
+    }
+    std::string spent;
+    if (const auto cap = services_.cap ? services_.cap() : std::nullopt) {
+        const auto before = std::exchange(cap_left_, cap->left);
+        step_cost_ = std::max(before.value_or(cap->left) - cap->left, step_cost_ / 2);
+        if (before && cap->left <= std::max(cap->of * kCapReserve, kClosingSteps * step_cost_)) {
+            spent = std::format("${:.2f} of the ${:.2f} that --max-cost allows is spent",
+                                cap->of - cap->left,
+                                cap->of);
+        }
+    }
+    const auto left = spec_.max_turns - turns_ + 1; // with the one that begins
+    if (spec_.max_turns > 0 && turns_ > 1 &&
+        left <= std::max(static_cast<int>(spec_.max_turns * kCapReserve), kClosingSteps)) {
+        spent = std::format("{} of the {} steps that --max-turns allows {} left",
+                            left,
+                            spec_.max_turns,
+                            left == 1 ? "is" : "are");
+    }
+    if (spent.empty()) {
+        return std::nullopt;
+    }
+    cap_noted_ = true;
+    return std::format("<lol-reminder>{}; there the run stops where it stands. Land what is proven "
+                       "now: commit it (where the request wants a commit), then report, and name "
+                       "what is open. Start nothing new.</lol-reminder>",
+                       spent);
+}
+
+asio::awaitable<std::optional<std::string>> Agent::proven_note() {
+    // One open item may be the commit itself; more of them, or an agent at work: not finished.
+    if (!services_.proven || proven_told_ || quiet_ < kQuietSteps || open_items_ > 1 ||
+        (services_.inbox && services_.inbox->expected() > 0)) {
+        co_return std::nullopt;
+    }
+    const bool proven = co_await services_.proven();
+    if (!proven) {
+        co_return std::nullopt;
+    }
+    proven_told_ = true;
+    co_return "<lol-reminder>Your checks pass on the files as they are, and no commit holds the "
+              "work yet. If every part of the ask is done, commit now (unless the user wants no "
+              "commit), and look further only at what the ask names. If a part is still open, go "
+              "on with that part: what is proven needs no second proof.</lol-reminder>";
+}
+
+void Agent::note_work(std::string_view tool, const provider::ToolCall& call) {
+    if (is_edit_tool(tool)) {
+        quiet_ = 0;
+        edited_ = true;
+        proven_told_ = false;
+        return;
+    }
+    const auto* items = tool == "todo" && edited_ ? call.args.if_contains("items") : nullptr;
+    if (items == nullptr || !items->is_array()) {
+        return;
+    }
+    open_items_ = 0;
+    for (const auto& item : items->get_array()) {
+        if (const auto* o = item.if_object()) {
+            const auto status = tools::todo_item_of(*o).status;
+            open_items_ +=
+                status == tools::TodoStatus::pending || status == tools::TodoStatus::in_progress
+                    ? 1
+                    : 0;
+        }
+    }
 }
 
 asio::awaitable<void> Agent::hand_over() {
@@ -1164,10 +1242,13 @@ void Agent::after_call(const provider::ToolCall& call,
         if (!path.empty()) {
             const auto abs = services_.tools.cwd(spec_.name, services_.cwd) / path;
             for (auto& block : spec_.instructions->on_touch(abs)) {
-                reminders.push_back(std::format(
-                    "<lol-reminder>Instructions for this path:\n{}</lol-reminder>", block));
+                reminders.push_back(
+                    std::format("<lol-reminder>{}{}</lol-reminder>", kPathRules, block));
             }
         }
+    }
+    if (!outcome.result.is_error) {
+        note_work(ran_as(call, outcome), call);
     }
     malformed_streak_ = outcome.malformed ? malformed_streak_ + 1 : 0;
     // Latched: a valid call later in the same reply does not undo a crossing.
@@ -1699,6 +1780,7 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
         // Asked with nobody to answer: the step's results go into the history, then the run stops.
         const bool stops = std::ranges::any_of(outcomes, &CallOutcome::ends_run);
 
+        ++quiet_; // an edit among the calls starts it over
         std::vector<std::string> reminders;
         std::vector<Body> bodies(flat.size());
         {

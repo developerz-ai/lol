@@ -125,9 +125,12 @@ struct Pins {
     [[nodiscard]] std::string goal_with_user_lines() const;
 };
 
-// Each line the user typed in `text`, as render_mail wrote it onto a tool result, joined by
-// newlines; empty when there is none. Elision keeps them: they are part of the goal.
-[[nodiscard]] std::string user_lines_in(std::string_view text);
+// What of a tool result outlives it, joined by newlines; empty when nothing does. The lines the
+// user typed, as render_mail wrote them onto it, are part of the goal; the rules of a directory
+// hold as long as the work there.
+[[nodiscard]] std::string lasting_in(std::string_view text);
+// How the rules of the directory a call touched begin, in a reminder behind its result.
+inline constexpr std::string_view kPathRules = "Instructions for this path:\n";
 
 // What a compaction pins beyond the goal, asked again at every one: a long run's plan, the work
 // done and its PRs change between compactions, and a stale pin misleads more than none.

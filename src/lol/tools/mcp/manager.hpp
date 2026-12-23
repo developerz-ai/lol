@@ -110,6 +110,7 @@ public:
         std::string id;
         std::string state;          // "ready", "still connecting: …", "not connected", "down: …"
         std::vector<ToolDef> tools; // the live list, or the cached one while still connecting
+        std::vector<std::string> dropped{}; // tools the server lists that cannot be offered, why
     };
 
     // The tools of `ids` (all servers when empty), dialling each that is not connected; every dial

@@ -490,7 +490,7 @@ TEST_CASE("app facts: what hides the end of a check is told with it", "[app]") {
              {"if make test; then echo ok; fi", "if make test; then echo ok"},
              {"make build; make test || true; ls", "make build; make test"},
              {"make test ARGS='a very long list of arguments that goes on and on and on' || true",
-              "make test ARGS='a very long list of arguments that goes on an… || true"}}) {
+              "make test ARGS='a very long list of arguments that goes on a… || true"}}) {
         CAPTURE(line);
         const auto facts = check_facts(shell(line), result("exit=0 (3 ms)"));
         REQUIRE_FALSE(facts.empty());

@@ -1,19 +1,28 @@
 // write (contracts § 3): create or replace a whole file, atomically (temp → fsync → rename,
 // keeping mode, through symlinks; a hard-linked file is refused). Refuses omission placeholders,
-// pasted read prefixes, overwriting a file this agent never read or that changed since, .git/ and
-// lockfiles. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
+// pasted read prefixes, .git/ and lockfiles. A file this agent has not read as it is now is
+// replaced only when git has its very bytes at HEAD; else the refusal carries its text, and the
+// next try goes through. A scratch-looking file at the repo root goes to tmp/lol/ (hygiene guard).
 
 #include "lol/guards/guards.hpp"
+#include "lol/guards/shell.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/walk.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <format>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace lol::tools {
 
@@ -22,11 +31,76 @@ namespace {
 // How much of an existing file says its BOM, line endings and whether it carries read prefixes.
 constexpr std::size_t kConventionBytes = 64UZ * 1024;
 
+// A larger file is never looked up at HEAD: it is read before it is replaced.
+constexpr std::size_t kMostAtHead = 16UZ * 1024 * 1024;
+constexpr std::chrono::milliseconds kGitDeadline{30'000};
+
 // What a write left, for the strand to record.
 struct WriteDone {
-    Written written;
+    Written written{};
+    std::size_t lines = 0;
+    std::string
+        unread{}; // nothing was written, since the agent has not read the file as it is: why
+};
+
+struct AtHead {
+    std::uint64_t hash = 0;
     std::size_t lines = 0;
 };
+
+// The bytes `git checkout HEAD -- <path>` would write. Compared with the file, they say more than
+// `git status`, which goes by the index: a changed file can be marked as unchanged there, and a
+// filter can drop what it holds. nullopt: HEAD has no such file, or git cannot say.
+boost::asio::awaitable<std::optional<AtHead>> at_head(std::filesystem::path path, const Ctx& ctx) {
+    if (search::enclosing_repo(path.parent_path()).empty()) {
+        co_return std::nullopt;
+    }
+    // A file kept in LFS stays its pointer: nothing is downloaded for this.
+    auto env = child_environment({.strip = ctx.services.secret_env,
+                                  .set = {"GIT_LFS_SKIP_SMUDGE=1", "GIT_OPTIONAL_LOCKS=0"}});
+    std::vector<std::string> argv{
+        "git", "cat-file", "--filters", "HEAD:./" + path.filename().string()};
+    SpawnSpec spec{.argv = std::move(argv),
+                   .cwd = path.parent_path(),
+                   .env = std::move(env),
+                   .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit}};
+    const auto run = co_await run_command(std::move(spec), kMostAtHead, kGitDeadline);
+    if (!run || run->exit_code != 0 || run->truncated) {
+        co_return std::nullopt;
+    }
+    co_return AtHead{.hash = hash_bytes(run->out), .lines = edit::count_lines(run->out)};
+}
+
+// The command that brings back what `path` had at HEAD, for a shell in `cwd`.
+std::string brings_back(const std::filesystem::path& path, const std::filesystem::path& cwd) {
+    if (search::enclosing_repo(cwd) == search::enclosing_repo(path.parent_path())) {
+        return std::format("git checkout HEAD -- {}",
+                           guards::shell_word(search::display_path(path, cwd)));
+    }
+    return std::format("git -C {} checkout HEAD -- {}",
+                       guards::shell_word(path.parent_path().string()),
+                       guards::shell_word(path.filename().string()));
+}
+
+// The refusal of a write over what the agent has not read. The text comes with it and counts as
+// read, as if it had asked: the next try is then the write, not a read.
+boost::asio::awaitable<ToolResult>
+unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
+    const Args args{{"path", path.string()}};
+    auto page = co_await read_tool().run(args, ctx);
+    if (page.is_error || page.image || page.forget_on_spill.empty()) { // no text of it was shown
+        co_return fail(std::format(
+            "{}; read it first (a blind write would discard its content), or use edit", why));
+    }
+    page.is_error = true;
+    page.content =
+        std::format("{}. Nothing was written, since that would discard what you have not "
+                    "seen. Its text is below and counts as read: write again, or use "
+                    "edit.\n{}",
+                    why,
+                    page.content);
+    co_return page;
+}
 
 // The write under the path's lock, judged on `seen` (the strand's snapshot): for the blocking
 // pool, it touches no AgentState.
@@ -36,6 +110,7 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
                                                    const std::filesystem::path& parent,
                                                    std::string content,
                                                    const std::optional<FileState::Seen>& seen,
+                                                   const std::optional<AtHead>& at_head,
                                                    const std::stop_token& stop) {
     const auto guard = locks.lock(path);
     // A call cancelled while it waited for the lock (Esc during a codemod) writes nothing.
@@ -51,25 +126,23 @@ std::expected<WriteDone, std::string> write_locked(PathLocks& locks,
             return std::unexpected(
                 std::format("{} exists and is not a regular file", path.string()));
         }
-        if (!seen) {
-            return std::unexpected(std::format("{} exists and you have not read it; read it first "
-                                               "(a blind write would discard its content), or use "
-                                               "edit",
-                                               path.string()));
-        }
         auto now = digest_file(path);
         if (!now) {
             return std::unexpected(now.error());
         }
-        if (auto current = fresh(path, *seen, now->hash); !current) {
-            return std::unexpected(current.error());
-        }
-        if (!seen->whole) {
-            return std::unexpected(
-                std::format("{}: you have edited it, but never read all of it as "
-                            "it is now; read it first (a blind write would "
-                            "discard what you have not seen), or use edit",
-                            path.string()));
+        if (!seen) {
+            if (!at_head || at_head->hash != now->hash) {
+                return WriteDone{
+                    .unread = std::format("{} exists and you have not read it", path.string())};
+            }
+        } else if (auto current = fresh(path, *seen, now->hash); !current) {
+            auto why = std::move(current.error());
+            why.resize(std::min(why.size(), why.rfind("; read it again")));
+            return WriteDone{.unread = std::move(why)};
+        } else if (!seen->whole) {
+            return WriteDone{.unread = std::format("{}: you have edited it, but never read all of "
+                                                   "it as it is now",
+                                                   path.string())};
         }
         // Its conventions and its own read prefixes are judged on its head: a big file is never
         // loaded for that.
@@ -149,6 +222,13 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
             line));
     }
 
+    const auto seen = ctx.agent.files.seen_as(path);
+    std::optional<AtHead> committed;
+    std::error_code ec;
+    if (!seen && std::filesystem::is_regular_file(*target, ec)) {
+        committed = co_await at_head(*target, ctx);
+    }
+
     // The locked part runs on the blocking pool: a path lock may be held there for minutes (a
     // codemod), and the agent's strand must never wait on it.
     auto work = [&locks = ctx.services.locks,
@@ -156,14 +236,25 @@ boost::asio::awaitable<ToolResult> run_write(const Args& args, Ctx& ctx) {
                  path,
                  parent = target->parent_path(),
                  content = std::move(content),
-                 seen = ctx.agent.files.seen_as(path)](const std::stop_token& stop) mutable {
-        return write_locked(locks, scratch, path, parent, std::move(content), seen, stop);
+                 seen,
+                 committed](const std::stop_token& stop) mutable {
+        return write_locked(
+            locks, scratch, path, parent, std::move(content), seen, committed, stop);
     };
     auto done = co_await offload(ctx.services.blocking, std::move(work));
     if (!done) {
         co_return fail(done.error());
     }
+    if (!done->unread.empty()) {
+        co_return co_await unread(std::move(done->unread), path, ctx);
+    }
     record_write(ctx.agent, path, done->written);
+    if (committed) {
+        note += std::format("\n[you had not read it: {} lines are gone, just as git has them; `{}` "
+                            "brings them back]",
+                            committed->lines,
+                            brings_back(*target, ctx.cwd));
+    }
     if (r) {
         ctx.agent.redirected.insert(asked); // the note above has said so by now, and only now
     }

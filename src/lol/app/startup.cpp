@@ -1,6 +1,7 @@
 #include "lol/app/startup.hpp"
 
 #include "lol/app/command.hpp"
+#include "lol/app/data_copies.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
@@ -206,6 +207,10 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
         }
         if (!stop.stop_requested()) {
             quietly([&] { errors += prune_merged_worktrees(*db, paths, stop); }); // reads lol.db
+            quietly([&] {
+                prune_data_copies(data_copies_dir(paths.lol_dir()),
+                                  std::filesystem::file_time_type::clock::now());
+            });
         }
         if (stop.stop_requested()) {
             // Cut short (a `-p` run that ended first): the next start runs the day's jobs, not

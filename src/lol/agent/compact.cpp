@@ -13,6 +13,7 @@
 #include <charconv>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory_resource>
 #include <ranges>
@@ -351,11 +352,11 @@ bool points_at(const std::vector<Repeated>& lines, std::size_t at, std::string_v
         lines, [&](const auto& line) { return line.at == at && line.bytes <= content.size(); });
 }
 
-// A stub for an elided result, with the user's lines it carried: they are part of the goal.
-std::string with_user_lines(std::string stub, std::string_view was) {
-    if (auto said = user_lines_in(was); !said.empty()) {
+// A stub for an elided result, with what lasts of it.
+std::string stub_for(std::string stub, std::string_view was) {
+    if (auto lasts = lasting_in(was); !lasts.empty()) {
         stub += '\n';
-        stub += said;
+        stub += lasts;
     }
     return stub;
 }
@@ -380,7 +381,15 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
     auto first = history.size(); // the first message rewritten
     const auto reading = last_reading(history);
     std::size_t saved = 0; // bytes taken out before the reading
-    const auto held = repeated_in(history, cutoff);
+    auto held = repeated_in(history, cutoff, history.size());
+    for (auto i = cutoff; i-- > 0;) { // what stays for a line holds what its own lines point at
+        if (std::ranges::any_of(history[i].parts, [&](const auto& part) {
+                const auto* r = std::get_if<provider::ToolResult>(&part);
+                return r != nullptr && points_at(held, i, r->content);
+            })) {
+            std::ranges::move(repeated_in(history, i, i + 1), std::back_inserter(held));
+        }
+    }
     for (std::size_t i = 0; i < cutoff; ++i) {
         const auto goes = [&](const provider::Part& part) {
             const auto* r = std::get_if<provider::ToolResult>(&part);
@@ -401,8 +410,7 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
                 // A line that says "still there" goes no later than what it points at.
                 const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
                                                             : first_line(r->content);
-                auto stub =
-                    with_user_lines(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
+                auto stub = stub_for(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
                 if (i < reading && stub.size() < r->content.size()) {
                     saved += r->content.size() - stub.size();
                 }
@@ -499,7 +507,7 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
     const auto content_of = [](const provider::Message& m, const Read& read) -> const std::string& {
         return std::get<provider::ToolResult>(m.parts[read.part]).content;
     };
-    const auto held = repeated_in(history, 0);
+    const auto held = repeated_in(history, 0, history.size());
     // Measured first, formatted only when the batch is worth it.
     std::size_t saved = 0;
     std::pmr::vector<std::pair<std::size_t, bool>> changes(&arena); // read no., dropped (vs stub)
@@ -541,9 +549,9 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
         }
         auto& content = std::get<provider::ToolResult>(message->parts[reads[k].part]).content;
         auto stub =
-            with_user_lines(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
-                                    : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),
-                            content);
+            stub_for(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
+                             : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),
+                     content);
         if (reads[k].at < reading && stub.size() < content.size()) {
             counted += content.size() - stub.size();
         }
@@ -600,15 +608,20 @@ std::string Pins::goal_with_user_lines() const {
     return std::format("{}\n\n{}", goal, user_lines_block(user_lines));
 }
 
-std::string user_lines_in(std::string_view text) {
-    constexpr std::string_view kOpen = "<lol-reminder>\u2709 from user: ";
+std::string lasting_in(std::string_view text) {
+    constexpr std::string_view kOpen = "<lol-reminder>";
     constexpr std::string_view kClose = "</lol-reminder>";
+    constexpr std::string_view kFromUser = "\u2709 from user: ";
     std::string out;
     for (auto at = text.find(kOpen); at != std::string_view::npos; at = text.find(kOpen, at)) {
         const auto end = text.find(kClose, at);
         const auto stop = end == std::string_view::npos ? text.size() : end + kClose.size();
-        out += (out.empty() ? "" : "\n");
-        out += text.substr(at, stop - at);
+        const auto block = text.substr(at, stop - at);
+        const auto said = block.substr(kOpen.size());
+        if (said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
+            out += (out.empty() ? "" : "\n");
+            out += block;
+        }
         at = stop;
     }
     return out;

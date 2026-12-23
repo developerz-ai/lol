@@ -202,7 +202,15 @@ json::object json_of(const SoFar& so_far) {
                                         {"inode", static_cast<std::int64_t>(f.inode)},
                                         {"written", f.written}});
         }
-        o["data"] = json::object{{"files", std::move(data)}, {"whole", so_far.data->whole}};
+        json::array copies;
+        for (const auto& c : so_far.copies) {
+            copies.push_back(json::object{{"path", escaped(c.path)},
+                                          {"copy", escaped(c.copy.string())},
+                                          {"why_not", c.why_not}});
+        }
+        o["data"] = json::object{{"files", std::move(data)},
+                                 {"whole", so_far.data->whole},
+                                 {"copies", std::move(copies)}};
     }
     if (so_far.usage_after) {
         o["usage_after"] = *so_far.usage_after;
@@ -267,6 +275,11 @@ SoFar so_far_at(const json::object& run) {
                                        .size = count("size"),
                                        .inode = count("inode"),
                                        .written = number_at(f, "written").value_or(0)});
+        });
+        each_in(data->get_object(), "copies", [&out](const json::object& c) {
+            out.copies.push_back({.path = unescaped(text_at(c, "path")),
+                                  .copy = unescaped(text_at(c, "copy")),
+                                  .why_not = text_at(c, "why_not")});
         });
     }
     return out;

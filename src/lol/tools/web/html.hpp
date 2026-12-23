@@ -29,9 +29,10 @@ struct Node {
         bool holds_main = false;  // an ancestor of the page's main content: never chrome by markup
         bool holds_block = false; // a block below it: a container, whatever its tag is
         bool holds_code = false;  // a table or a code block below it: as a table, it is layout
-        bool sample = false;   // a <code> of several lines on its own: a code block without <pre>
-        std::size_t text = 0;  // visible text bytes, whitespace collapsed, chrome left out
-        std::size_t links = 0; // the part of `text` inside links
+        bool sample = false;    // a <code> of several lines on its own: a code block without <pre>
+        std::size_t text = 0;   // visible text bytes, whitespace collapsed, chrome left out
+        std::size_t links = 0;  // the part of `text` inside links
+        std::size_t commas = 0; // in `text`
     } facts{};
 
     [[nodiscard]] bool is_text() const noexcept { return tag.empty(); }

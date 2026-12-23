@@ -27,17 +27,30 @@ namespace {
 constexpr std::size_t kHunkLines = 15;
 constexpr int kMaxPages = 50; // 5000 threads: past this a server is minting cursors forever
 
-constexpr std::string_view kQuery =
-    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { repository(owner: "
-    "$owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: "
-    "$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line "
-    "originalLine comments(first: 50) { totalCount nodes { author { __typename login } "
-    "viewerDidAuthor body diffHunk } } last: comments(last: 1) { nodes { viewerDidAuthor } } } } "
-    "reviews(last: 50) { nodes { author { __typename login } viewerDidAuthor state body "
-    "commit { oid } } } comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id url "
-    "isMinimized authorAssociation author { __typename login } viewerDidAuthor createdAt updatedAt "
-    "body } } "
-    "} } }";
+std::string threads_query() {
+    return std::format(
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
+        "repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ "
+        "reviewThreads(first: 100, after: $cursor) {{ pageInfo {{ hasNextPage endCursor }} nodes "
+        "{{ id isResolved isOutdated path line originalLine comments(first: 50) {{ totalCount "
+        "nodes {{ author {{ __typename login }} viewerDidAuthor body diffHunk }} }} last: "
+        "comments(last: 1) {{ nodes {{ author {{ login }} viewerDidAuthor body }} }} }} }} "
+        "reviews(last: 100) {{ pageInfo {{ hasPreviousPage startCursor }} nodes {{ {} }} }} "
+        "comments(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id url isMinimized "
+        "authorAssociation author {{ __typename login }} viewerDidAuthor createdAt updatedAt body "
+        "}} }} }} }} }}",
+        kReviewFields);
+}
+
+// The reviews before the newest 100.
+std::string older_reviews_query() {
+    return std::format(
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {{ "
+        "repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ reviews(last: "
+        "100, before: $cursor) {{ pageInfo {{ hasPreviousPage startCursor }} nodes {{ {} }} }} }} "
+        "}} }}",
+        kReviewFields);
+}
 
 // The rest of the conversation, past its first 100 comments.
 constexpr std::string_view kCommentsQuery =
@@ -107,6 +120,46 @@ std::string last_lines(std::string_view text, std::size_t n) {
 
 } // namespace
 
+asio::awaitable<std::expected<json::array, std::string>> all_reviews(
+    GhRunner& gh, std::int64_t pr, const json::value* newest, const std::filesystem::path& cwd) {
+    std::vector<json::array> pages; // newest first
+    std::set<std::string> cursors;
+    json::value page = newest == nullptr ? json::value() : *newest;
+    while (true) {
+        if (const auto* nodes = at(page, {"nodes"}); nodes != nullptr && nodes->is_array()) {
+            pages.push_back(nodes->as_array());
+        }
+        const auto* more = at(page, {"pageInfo", "hasPreviousPage"});
+        if (more == nullptr || !more->is_bool() || !more->as_bool()) {
+            break;
+        }
+        const auto cursor = str_at(page, {"pageInfo", "startCursor"});
+        if (cursor.empty() || cursors.size() == kMaxPages || !cursors.insert(cursor).second) {
+            co_return std::unexpected(
+                std::format("PR #{}: the reviews did not page to their start; stopped", pr));
+        }
+        auto argv = pr_query(older_reviews_query(), pr);
+        argv.insert(argv.end(), {"-f", "cursor=" + cursor});
+        auto v = co_await run_json(gh, std::move(argv), cwd);
+        if (!v) {
+            co_return std::unexpected(v.error());
+        }
+        if (auto whole = refuse_partial(*v); !whole) {
+            co_return std::unexpected(whole.error());
+        }
+        const auto* older = at(*v, {"data", "repository", "pullRequest", "reviews"});
+        if (older == nullptr || !older->is_object()) {
+            co_return std::unexpected(std::format("PR #{}: no reviews in the response", pr));
+        }
+        page = json::value(*older);
+    }
+    json::array all;
+    for (const auto& nodes : pages | std::views::reverse) {
+        all.insert(all.end(), nodes.begin(), nodes.end());
+    }
+    co_return all;
+}
+
 asio::awaitable<std::expected<std::vector<ReviewThread>, std::string>>
 fetch_threads(GhRunner& gh,
               std::int64_t pr,
@@ -123,16 +176,13 @@ fetch_threads(GhRunner& gh,
             co_return std::unexpected(std::format(
                 "PR #{}: more than {} pages of review threads; stopped", pr, kMaxPages));
         }
-        auto argv = pr_query(kQuery, pr);
+        auto argv = pr_query(threads_query(), pr);
         if (!cursor.empty()) {
             argv.insert(argv.end(), {"-f", "cursor=" + cursor});
         }
         auto v = co_await run_json(gh, std::move(argv), cwd);
         if (!v) {
             co_return std::unexpected(v.error());
-        }
-        if (said != nullptr && page == 0) {
-            *said = parse_said(*v);
         }
         if (conversation != nullptr && page == 0) {
             auto first = parse_comment_page(*v);
@@ -151,6 +201,14 @@ fetch_threads(GhRunner& gh,
         auto parsed = parse_thread_page(*v);
         if (!parsed) {
             co_return std::unexpected(std::format("PR #{}: {}", pr, parsed.error()));
+        }
+        if (said != nullptr && page == 0) {
+            const auto* newest = at(*v, {"data", "repository", "pullRequest", "reviews"});
+            const auto reviews = co_await all_reviews(gh, pr, newest, cwd);
+            if (!reviews) {
+                co_return std::unexpected(reviews.error());
+            }
+            *said = parse_said(*reviews);
         }
         for (auto& t : parsed->threads) {
             if (ids.insert(t.id).second) {
@@ -308,8 +366,15 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
         // without it, only a list read whole tells.
         if (const auto* last = at(n, {"last", "nodes"});
             last != nullptr && last->is_array() && !last->as_array().empty()) {
-            const auto* own = at(last->as_array().back(), {"viewerDidAuthor"});
+            const auto& c = last->as_array().back();
+            const auto* own = at(c, {"viewerDidAuthor"});
             t.last_ours = own != nullptr && own->is_bool() && own->as_bool();
+            if (t.comments_total > t.comments.size()) {
+                auto author = str_at(c, {"author", "login"});
+                t.newest = {.author = author.empty() ? "ghost" : std::move(author),
+                            .body = str_at(c, {"body"}),
+                            .ours = t.last_ours};
+            }
         } else {
             t.last_ours = !t.comments.empty() && t.comments.back().ours &&
                           t.comments_total == t.comments.size();
@@ -319,34 +384,25 @@ std::expected<ThreadPage, std::string> parse_thread_page(const json::value& resp
     return page;
 }
 
-std::vector<Said> parse_said(const json::value& response) {
+std::vector<Said> parse_said(const json::array& reviews) {
     std::vector<Said> out;
-    const auto read = [&](std::string_view list) {
-        const auto* nodes = at(response, {"data", "repository", "pullRequest", list, "nodes"});
-        if (nodes == nullptr || !nodes->is_array()) {
-            return;
+    for (const auto& n : reviews) {
+        const auto* own = at(n, {"viewerDidAuthor"});
+        const bool bot = str_at(n, {"author", "__typename"}) == "Bot";
+        auto body = visible_text(str_at(n, {"body"}));
+        if (body.empty() || (!bot && own != nullptr && own->is_bool() && own->as_bool())) {
+            continue;
         }
-        for (const auto& n : nodes->as_array()) {
-            const auto* own = at(n, {"viewerDidAuthor"});
-            const bool bot = str_at(n, {"author", "__typename"}) == "Bot";
-            auto body = visible_text(str_at(n, {"body"}));
-            if (body.empty() || (!bot && own != nullptr && own->is_bool() && own->as_bool())) {
-                continue;
-            }
-            auto author = str_at(n, {"author", "login"});
-            if (bot && list == "reviews") { // its latest review replaces the ones before
-                std::erase_if(out, [&author](const Said& s) { return s.author == author; });
-            }
-            out.push_back({.author = author.empty() ? "ghost" : std::move(author),
-                           .what = list == "comments"
-                                       ? "comment"
-                                       : std::format("review, {}, of {}",
-                                                     str_at(n, {"state"}),
-                                                     str_at(n, {"commit", "oid"}).substr(0, 7)),
-                           .body = std::move(body)});
+        auto author = str_at(n, {"author", "login"});
+        if (bot) { // its latest review replaces the ones before
+            std::erase_if(out, [&author](const Said& s) { return s.author == author; });
         }
-    };
-    read("reviews"); // the conversation's comments have a section of their own
+        out.push_back({.author = author.empty() ? "ghost" : std::move(author),
+                       .what = std::format("review, {}, of {}",
+                                           str_at(n, {"state"}),
+                                           str_at(n, {"commit", "oid"}).substr(0, 7)),
+                       .body = std::move(body)});
+    }
     return out;
 }
 
@@ -569,9 +625,10 @@ void render_thread(const ReviewThread& t, std::string& out) {
         out += std::format("  - {}: {}\n", c.author, c.body);
     }
     if (t.comments_total > t.comments.size()) {
-        out += std::format("  ({} later comment(s) not shown: only the first {} are read)\n",
-                           t.comments_total - t.comments.size(),
-                           t.comments.size());
+        if (const auto between = t.comments_total - t.comments.size() - 1; between > 0) {
+            out += std::format("  (… {} comment(s) between not shown)\n", between);
+        }
+        out += std::format("  - {}: {}\n", t.newest.author, t.newest.body);
     }
 }
 

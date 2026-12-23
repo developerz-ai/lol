@@ -5,14 +5,10 @@
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <format>
 #include <iterator>
-#include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -30,7 +26,6 @@ constexpr std::size_t kActionRoomy = 24; // what is left beyond this, a long nam
 constexpr std::size_t kActionMax = 60;   // a wide terminal keeps time and tokens near the action
 constexpr std::size_t kSpeedMax = 8;     // `9.9k t/s`, `120k t/s`
 constexpr double kSlowTps = 20;          // a reply slower than this reads yellow
-constexpr std::chrono::seconds kLastLap{30}; // the clock of a race stands out from here on
 
 std::string glyph(AgentState state, const Style& style) {
     switch (state) {
@@ -127,81 +122,6 @@ std::size_t column(std::span<const AgentRow* const> rows, TextOf text_of, std::s
     return std::min(cols, cap);
 }
 
-// `1st`, `2nd`, …
-std::string ordinal(std::size_t n) {
-    static constexpr std::array<std::string_view, 3> kEnds{"st", "nd", "rd"};
-    return std::to_string(n) + std::string{n >= 1 && n <= kEnds.size() ? kEnds.at(n - 1) : "th"};
-}
-
-// What a row says its agent does. `lead` is the start of it that has a tone of its own.
-struct Action {
-    std::string lead{};
-    std::string rest{};
-    std::optional<Tone> tone{};
-
-    [[nodiscard]] std::string cell(std::size_t cols, const Style& s) const {
-        const auto shown = text::fit(text::truncate_path(lead + rest, cols), cols);
-        return tone && shown.starts_with(lead) ? s.paint(*tone, lead) + shown.substr(lead.size())
-                                               : shown;
-    }
-};
-
-// `1:42 left · edit a.py`, `grading`, `green 0.21 s`, `1st · green 0.21 s`.
-Action action_of(const AgentRow& row, std::chrono::steady_clock::time_point now) {
-    using Is = RaceStand::Is;
-    const auto does = one_line(row.action);
-    if (!row.race) {
-        return {.rest = does};
-    }
-    const auto& race = *row.race;
-    const auto result = [&](std::string_view word, std::optional<Tone> tone) {
-        const auto text = one_line(race.text);
-        return Action{.lead = (race.place > 0 ? ordinal(race.place) + " · " : "") +
-                              std::string{word} + (text.empty() ? "" : " " + text),
-                      .tone = tone};
-    };
-    switch (race.is) {
-    case Is::racing: {
-        if (!race.until) {
-            return {.rest = does};
-        }
-        const auto left = std::max(std::chrono::ceil<std::chrono::seconds>(*race.until - now),
-                                   std::chrono::seconds{0});
-        return {.lead = std::format("{}:{:02} left", left.count() / 60, left.count() % 60),
-                .rest = does.empty() ? "" : " · " + does,
-                .tone = left <= kLastLap ? std::optional{Tone::bold} : std::nullopt};
-    }
-    case Is::grading:
-        return {.rest = "grading"};
-    case Is::green:
-        return result("green", Tone::green);
-    case Is::red:
-        return result("red", Tone::red);
-    case Is::out:
-        return result("out:", std::nullopt);
-    }
-    return {};
-}
-
-// The glyph's state: in a race it is how the entrant stands, not whether its agent has ended.
-AgentState state_of(const AgentRow& row) {
-    if (!row.race) {
-        return row.state;
-    }
-    switch (row.race->is) {
-    case RaceStand::Is::racing:
-        return row.state;
-    case RaceStand::Is::grading:
-        return AgentState::waiting;
-    case RaceStand::Is::green:
-        return AgentState::done;
-    case RaceStand::Is::red:
-    case RaceStand::Is::out:
-        return AgentState::failed;
-    }
-    return row.state;
-}
-
 // The columns every shown row shares.
 struct Columns {
     std::size_t name = 0;
@@ -233,13 +153,7 @@ std::size_t name_cap(const Columns& cols, std::size_t usual, std::size_t width) 
 
 // ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. When the row is short the
 // action goes first, then the speed, then the time and tokens, then the model: the name stays.
-std::string row_line(const AgentRow& row,
-                     std::chrono::steady_clock::time_point now,
-                     const Columns& cols,
-                     std::size_t width,
-                     const Style& s) {
-    const auto doing = action_of(row, now);
-    const auto state = state_of(row);
+std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width, const Style& s) {
     const auto times = s.paint(Tone::dim,
                                " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) +
                                    " " + text::fit_right(show::tokens(row.tokens), kTokenCols));
@@ -253,21 +167,15 @@ std::string row_line(const AgentRow& row,
     const auto model = cols.model == 0 ? std::string{} : "   " + model_cell(row, cols.model, s);
     const std::size_t model_room = cols.model == 0 ? 0 : 3 + cols.model;
     const std::size_t named = 3 + cols.name + model_room;
-    std::string line =
-        " " + glyph(state, s) + " " + s.agent(row.name, text::fit(one_line(row.name), cols.name));
+    std::string line = " " + glyph(row.state, s) + " " +
+                       s.agent(row.name, text::fit(one_line(row.name), cols.name));
     const std::size_t fixed = fixed_cols(cols) + cols.name;
     if (fixed + kActionMin <= width) {
         const auto room = std::min(width - fixed, kActionMax);
-        const auto action = doing.cell(room, s);
+        const auto action = text::fit(text::truncate_path(one_line(row.action), room), room);
         line += model;
-        line +=
-            "   " + (state == AgentState::done && !row.race ? s.paint(Tone::dim, action) : action);
+        line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
         return line + times + rate;
-    }
-    // Of a race the standing is what one looks for: it has the room of the time and the tokens.
-    if (row.race && !(doing.lead + doing.rest).empty() && named + times_w <= width) {
-        return line + model + text::repeat(" ", width - named - times_w + 1) +
-               doing.cell(times_w - 1, s);
     }
     for (const auto right_w : {times_w + rate_w, times_w}) {
         if (named + right_w <= width) {
@@ -279,7 +187,7 @@ std::string row_line(const AgentRow& row,
     if (named <= width) {
         return line + model;
     }
-    line = " " + glyph(state, s) + " " +
+    line = " " + glyph(row.state, s) + " " +
            s.agent(row.name, text::truncate(one_line(row.name), width > 3 ? width - 3 : 0));
     return text::width(line) > width ? text::truncate(text::strip_ansi(line), width) : line;
 }
@@ -298,14 +206,9 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
                                std::chrono::steady_clock::time_point now,
                                std::size_t width,
                                const Style& style) {
-    // A clock is only fun beside the one that is already green: nobody goes while a race is on.
-    const bool race_on = std::ranges::any_of(rows, [](const AgentRow& r) {
-        return r.race &&
-               (r.race->is == RaceStand::Is::racing || r.race->is == RaceStand::Is::grading);
-    });
     std::vector<const AgentRow*> live;
     for (const auto& r : rows) {
-        if ((race_on && r.race) || !folded(r, now)) {
+        if (!folded(r, now)) {
             live.push_back(&r);
         }
     }
@@ -323,7 +226,7 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {
-        out.push_back(row_line(*live[i], now, cols, width, style));
+        out.push_back(row_line(*live[i], cols, width, style));
     }
     if (live.size() > shown) {
         out.push_back(style.paint(

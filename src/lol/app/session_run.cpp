@@ -9,6 +9,7 @@
 #include "lol/app/redact.hpp"
 #include "lol/app/repo_memory.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/uncommitted_proof.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <format>
 #include <functional>
+#include <map>
 #include <ranges>
 #include <span>
 #include <string>
@@ -139,6 +141,18 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     co_return r && r->exit_code == 0;
 }
 
+// data_rows() of the databases as they were `before` the run; empty when nobody looked.
+asio::awaitable<std::string>
+data_rows_since(std::optional<DataFiles> before, std::vector<DataCopy> copies, fs::path root) {
+    std::map<std::string, std::string> copied;
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            copied.emplace(one.path, one.copy.string());
+        }
+    }
+    co_return before ? data_rows(*before, root, copied) : std::string{};
+}
+
 // "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
 std::string named(std::string_view fact, std::span<const std::string> names) {
     constexpr std::size_t kColumns = 80;
@@ -224,22 +238,14 @@ asio::awaitable<std::string> changes_left(agent::Shell& shell,
                                           bool asks,
                                           std::vector<DataChange> data) {
     constexpr std::string_view kFact = "Changed, not committed";
-    const auto now = co_await agent::record_user_work(shell, std::move(cwd));
-    if (const auto& why = had.incomplete.empty() ? now.incomplete : had.incomplete; !why.empty()) {
-        co_return asks ? std::format("{}: unknown ({}).", kFact, why) : std::string{};
+    auto files = co_await uncommitted_since(shell, std::move(cwd), std::move(had));
+    if (!files) {
+        co_return asks ? std::format("{}: unknown ({}).", kFact, files.error()) : std::string{};
     }
-    const agent::OwnOutput own; // `lol -p … > out.txt`
-    std::vector<std::string> files;
-    for (const auto& file : now.files) {
-        const auto* before = had.find(file.path);
-        const bool as_it_was =
-            before != nullptr && (!before->hash || !file.hash || before->hash == file.hash);
-        if (!as_it_was && !own.holds(now.root / file.path) &&
-            std::ranges::find(data, file.path, &DataChange::path) == data.end()) {
-            files.push_back(file.path);
-        }
-    }
-    co_return files.empty() ? std::string{} : named(kFact, files);
+    std::erase_if(*files, [&data](const std::string& file) {
+        return std::ranges::contains(data, file, &DataChange::path);
+    });
+    co_return files->empty() ? std::string{} : named(kFact, *files);
 }
 
 // The databases that are not as they were before the run, for a line under its report.
@@ -503,7 +509,17 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     run.stop_commit.clear();
     before = std::move(found);
     if (!run.so_far.data) { // a run that goes on keeps what stood there before its first change
-        run.so_far.data = data_files(repo_root_.empty() ? cwd_ : repo_root_);
+        const auto root = repo_root_.empty() ? cwd_ : repo_root_;
+        auto data = data_files(root);
+        std::vector<std::string> paths;
+        for (const auto& file : data.files) {
+            paths.push_back(file.path);
+        }
+        if (!paths.empty()) { // of all, also those git tracks: it has no uncommitted row of them
+            run.so_far.copies = co_await copy_data_on(
+                blocking_.get_executor(), data_copies_dir(paths_.lol_dir()), root, paths);
+        }
+        run.so_far.data = std::move(data);
     }
     share_user_work(*run.user_work);
     co_return agent::EvidenceCollector::Start{.commit = run.start_commit,
@@ -861,7 +877,23 @@ Outcome Session::run(Work work) {
                                                return pins;
                                            },
                                        .hand_over = &hand_over,
-                                       .progress = &progress});
+                                       .progress = &progress,
+                                       .cap = [this]() -> std::optional<agent::Services::Cap> {
+                                           const auto left = ledger_->left_usd();
+                                           return left.transform([this](double usd) {
+                                               return agent::Services::Cap{
+                                                   .of = launch_.run.max_cost_usd.value_or(0),
+                                                   .left = usd};
+                                           });
+                                       },
+                                       .proven =
+                                           [this, &work] {
+                                               return proven_uncommitted(facts_,
+                                                                         run_shell(),
+                                                                         blocking_.get_executor(),
+                                                                         repo_root_,
+                                                                         work.run.user_work);
+                                           }});
     agent.on_cancel([this] { hive_->cancel_all(); });
     working = &agent;
     if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
@@ -927,6 +959,7 @@ Outcome Session::run(Work work) {
         const std::scoped_lock lock(agent_mutex_);
         if (before_run) {
             work.run.so_far.data = before_run->so_far.data;
+            work.run.so_far.copies = before_run->so_far.copies;
         }
         work.run.user_work = before_run && before_run->user_work ? before_run->user_work
                              : user_work_                        ? std::optional(*user_work_)
@@ -966,11 +999,9 @@ Outcome Session::run(Work work) {
                    ? data_changed(*work.run.so_far.data, repo_root_.empty() ? cwd_ : repo_root_)
                    : std::vector<DataChange>{};
     };
-    const std::function<asio::awaitable<std::string>()> data =
-        [this, &work]() -> asio::awaitable<std::string> {
-        const auto& before_it = work.run.so_far.data;
-        co_return before_it ? data_rows(*before_it, repo_root_.empty() ? cwd_ : repo_root_)
-                            : std::string{};
+    const std::function<asio::awaitable<std::string>()> data = [this, &work] {
+        const auto& run = work.run.so_far;
+        return data_rows_since(run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
     };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
@@ -1196,11 +1227,21 @@ Outcome Session::run(Work work) {
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
         const auto changed_data = data_now();
-        if (!out.report.empty()) { // cut short: headless's own account names them
+        const bool cut_short = out.paused || out.exit == Exit::budget;
+        // Without git there is nothing to commit to; `changed` names the files.
+        if (!repo_root_.empty() && (!out.report.empty() || cut_short)) {
             lines.push_back(block_on(changes_left(
                 run_shell(), cwd_, work.run.user_work.value(), needs_input, changed_data)));
         }
-        lines.push_back(data_left(changed_data));
+        std::vector<std::string> changed_paths;
+        for (const auto& change : changed_data) {
+            changed_paths.push_back(change.path);
+        }
+        lines.push_back(data_left(changed_data) +
+                        copies_text(settle(data_copies_dir(paths_.lol_dir()),
+                                           work.run.so_far.copies,
+                                           changed_paths,
+                                           !unfinished())));
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;
         for (const auto& line : lines) {
@@ -1208,13 +1249,22 @@ Outcome Session::run(Work work) {
                 below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
-        if (const auto rows = block_on(
-                loosened_rows(*shell_, cwd_, run_start(), before.loosened, kLoosenedShown));
+        if (const auto rows =
+                block_on(loosened_rows(*shell_,
+                                       cwd_,
+                                       run_start(),
+                                       before.loosened,
+                                       cut_short ? kLoosenedWhenCut : kLoosenedShown));
             !rows.empty()) {
             below += "\n\nGate loosened by this run:\n" + rows;
         }
         if (!below.empty()) {
-            out.report += out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
+            if (cut_short) {
+                out.below = below.substr(below.find_first_not_of('\n'));
+            } else {
+                out.report +=
+                    out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
+            }
             fanout_.on_text("main", below);
             fanout_.finish_text("main");
         }

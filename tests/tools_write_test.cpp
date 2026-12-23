@@ -34,19 +34,119 @@ lol::tools::ToolResult write(ToolHarness& h, std::string_view path, std::string_
     return h.call(lol::tools::write_tool(), {{"path", path}, {"content", content}});
 }
 
+void git(ToolHarness& h, const std::string& args) {
+    const auto r = h.call(lol::tools::bash_tool(), {{"command", "git " + args}});
+    INFO(args << ": " << r.content);
+    REQUIRE(r.content.starts_with("exit=0"));
+}
+
+void commit_all(ToolHarness& h) {
+    git(h, "init -q");
+    git(h, "add -A");
+    git(h, "-c user.name=t -c user.email=t@example.com commit -qm base");
+}
+
 void read_it(ToolHarness& h, std::string_view path) {
     REQUIRE_FALSE(h.call(lol::tools::read_tool(), {{"path", path}}).is_error);
 }
 
 } // namespace
 
-TEST_CASE("write: refuses to overwrite a file it never read", "[tools][write]") {
+TEST_CASE("write: refuses to overwrite a file it never read, and shows it", "[tools][write]") {
+    // The refusal cost a read and then the whole file again: now the next call is the write.
     ToolHarness h;
     put(h.dir, "a.txt", "precious\n");
     const auto r = write(h, "a.txt", "clobber\n");
     CHECK(r.is_error);
-    CHECK(has(r.content, "read it first"));
+    CHECK(has(r.content, "a.txt exists and you have not read it. Nothing was written"));
+    CHECK(has(r.content, "\n1: precious"));
     CHECK(slurp(h.dir, "a.txt") == "precious\n");
+    const auto again = write(h, "a.txt", "meant\n");
+    CHECK_FALSE(again.is_error);
+    CHECK_FALSE(has(again.content, "git"));
+    CHECK(slurp(h.dir, "a.txt") == "meant\n");
+}
+
+TEST_CASE("write: a refusal that cannot show the file does not count as a read", "[tools][write]") {
+    ToolHarness h;
+    const std::string binary("\0\1\2\3\0\0", 6);
+    put(h.dir, "a.bin", binary);
+    for (int i = 0; i < 2; ++i) {
+        const auto r = write(h, "a.bin", "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "read it first"));
+    }
+    CHECK(slurp(h.dir, "a.bin") == binary);
+}
+
+TEST_CASE("write: over an unread file git does not hold as it is, it refuses", "[tools][write]") {
+    // Untracked, ignored, staged only, changed, changed and staged, and changed where the index was
+    // told not to look (`git status` is silent there): each would lose the user's bytes.
+    ToolHarness h;
+    put(h.dir, "changed.txt", "v1\n");
+    put(h.dir, "staged.txt", "v1\n");
+    put(h.dir, "assumed.txt", "v1\n");
+    put(h.dir, ".gitignore", "ignored.txt\n");
+    commit_all(h);
+    for (const auto* name :
+         {"untracked.txt", "ignored.txt", "new.txt", "changed.txt", "staged.txt", "assumed.txt"}) {
+        put(h.dir, name, "the user's\n");
+    }
+    git(h, "add new.txt staged.txt && git update-index --assume-unchanged assumed.txt");
+    for (const auto* name :
+         {"untracked.txt", "ignored.txt", "new.txt", "changed.txt", "staged.txt", "assumed.txt"}) {
+        CAPTURE(name);
+        const auto r = write(h, name, "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "1: the user's"));
+        CHECK(slurp(h.dir, name) == "the user's\n");
+    }
+}
+
+TEST_CASE("write: another agent's file stays refused, whatever git holds", "[tools][write]") {
+    ToolHarness h;
+    put(h.dir, "theirs.txt", "v1\n");
+    commit_all(h);
+    auto ctx = h.ctx();
+    ctx.may_write = [](const std::filesystem::path&) -> std::expected<void, std::string> {
+        return std::unexpected(std::string("owned by worker-2"));
+    };
+    const auto r = lol::test::run(
+        h.io,
+        lol::tools::write_tool().run({{"path", "theirs.txt"}, {"content", "clobbered\n"}}, ctx));
+    CHECK(r.is_error);
+    CHECK(has(r.content, "owned by worker-2"));
+    CHECK(slurp(h.dir, "theirs.txt") == "v1\n");
+}
+
+TEST_CASE("write: an unread file that git holds as it is, is replaced and said", "[tools][write]") {
+    // 14 writes in 25 runs were refused for a file that `cat` had shown; nothing could be lost.
+    ToolHarness h;
+    put(h.dir, ".gitattributes", "*.bat text eol=crlf\n");
+    put(h.dir, "src/it's.txt", "one\ntwo\n");
+    put(h.dir, "run.bat", "echo\r\n"); // git holds it with LF
+    put(h.dir, "real.txt", "old\n");
+    std::filesystem::create_symlink("real.txt", h.dir / "link.txt");
+    commit_all(h);
+    put(h.dir, "src/it's.txt", "one\ntwo\n"); // the same bytes, a stamp the index does not know
+
+    const auto r = write(h, "src/it's.txt", "new\n");
+    REQUIRE_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "src/it's.txt") == "new\n");
+    CHECK(has(r.content, "you had not read it: 2 lines are gone, just as git has them"));
+    const auto from = r.content.find("`git checkout HEAD -- ");
+    REQUIRE(from != std::string::npos);
+    git(h, r.content.substr(from + 5, r.content.find('`', from + 1) - from - 5)); // as it says
+    CHECK(slurp(h.dir, "src/it's.txt") == "one\ntwo\n");
+
+    REQUIRE_FALSE(write(h, "run.bat", "echo 2\n").is_error);
+    CHECK(slurp(h.dir, "run.bat") == "echo 2\r\n");
+    REQUIRE_FALSE(write(h, "link.txt", "new\n").is_error);
+    CHECK(slurp(h.dir, "real.txt") == "new\n");
+
+    // Its own write is no news, and neither is a new file.
+    CHECK_FALSE(has(write(h, "run.bat", "echo 3\n").content, "not read"));
+    CHECK_FALSE(has(write(h, "src/new.txt", "x\n").content, "not read"));
 }
 
 TEST_CASE("write: refuses a stale overwrite", "[tools][write]") {
@@ -56,7 +156,8 @@ TEST_CASE("write: refuses a stale overwrite", "[tools][write]") {
     put(h.dir, "a.txt", "v2 from the user\n");
     const auto r = write(h, "a.txt", "v3\n");
     CHECK(r.is_error);
-    CHECK(has(r.content, "read it again"));
+    CHECK(has(r.content, "changed on disk since you read it"));
+    CHECK(has(r.content, "\n1: v2 from the user"));
     CHECK(slurp(h.dir, "a.txt") == "v2 from the user\n");
 }
 

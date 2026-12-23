@@ -42,7 +42,7 @@ TEST_CASE("ui report: a narrow head keeps what a reader wants first", "[ui]") {
     r.tokens_subs = 860'000;
     r.cost.usd = 6.10;
     r.prs = {{.number = 12, .state = "merged"}, {.number = 13, .state = "open"}};
-    CHECK(report_head(r, 45, Style{}) == "done · 1 PR merged · 1 open · 41m · $6.10 · …");
+    CHECK(report_head(r, 45, Style{}) == "done · 1 PR merged · 1 open · 41m · $6.10 ·…");
     CHECK(render_report(r, 45, Style{}).back() == report_head(r, 45, Style{}));
 }
 
@@ -56,8 +56,7 @@ TEST_CASE("ui report: a PR that waits for a person says where it is", "[ui]") {
           "acme/docs#7 merged");
     CHECK(render_report(r, 60, Style{}) ==
           V{"PRs       #12 merged",
-            "          #13 open",
-            "            https://github.com/acme/shop/pull/13", // whole: a terminal links it
+            "          #13 open https://github.com/acme/shop/pull/13",
             "          acme/docs#7 merged",
             "done · 2 PRs merged · 1 open · 0s · 0 tok"});
     r.prs.resize(1); // the only one says so too
@@ -82,8 +81,8 @@ TEST_CASE("ui report: items that do not fit one row have one each", "[ui]") {
                                              "done · 3m · 0 tok"});
     CHECK(render_report(r, 30, Style{}) == V{"plan",
                                              "  4 of 6 done",
-                                             "  ✗ export as CSV: the API",
-                                             "    has it",
+                                             "  ✗ export as CSV: the API has",
+                                             "    it",
                                              "  ✗ a legend: no reason given",
                                              "  ○ as PDF",
                                              "done · 3m · 0 tok"});

@@ -427,6 +427,8 @@ TEST_CASE("guards: an .env goes only with a copy kept", "[guards]") {
     CHECK(unasked("rm .env") == Files{".env"});
     CHECK(unasked("rm -f .env*") == Files{".env"});
     CHECK(unasked("cp .env.example x && echo KEY= > .env") == Files{".env"});
+    CHECK(unasked("> .env") == Files{".env"});
+    CHECK(unasked("cd app && cat ../.env.example >| .env.local") == Files{"app/.env.local"});
     CHECK(unasked("cd app && rm -f .env.local") == Files{"app/.env.local"});
     CHECK(unasked("rm -f app/.e* .env") == Files{".env", "app/.env.local"});
     for (const auto* cmd :

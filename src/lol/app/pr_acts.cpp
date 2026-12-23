@@ -149,6 +149,9 @@ std::optional<bool> worked(const LineExits& exits, std::size_t i) {
     return exit && exits.list_of(i).second == i + 1 ? std::optional{false} : std::nullopt;
 }
 
+constexpr std::array<std::string_view, 7> kPassOn{
+    "tee", "cat", "head", "tail", "grep", "sed", "tr"};
+
 // Whether what `gh pr create` prints, the PR's URL, went somewhere else than to the output.
 bool captured(std::span<const Command> commands, std::size_t i) {
     const auto text = commands[i].text;
@@ -196,10 +199,13 @@ std::vector<PrAct> gh_acts(std::string_view line, std::string_view result) {
         const bool creates_one =
             starts(args, {"pr", "create"}) || creates_in_quotes(commands[i].text);
         auto act = creates_one ? std::optional{PrAct{}} : merge_in(args);
+        // `| tee url.txt`, `| tail -1`: what it prints is what came down the pipe.
+        const bool passes_on = i > 0 && commands[i - 1].then == Then::pipe && !words.empty() &&
+                               std::ranges::contains(kPassOn, std::string_view{words.front()});
         only_creates_tell = only_creates_tell &&
-                            (act || starts(args, {"pr", "checks"}) || starts(words, {"cd"}) ||
-                             starts(words, {"git", "add"}) || starts(words, {"git", "commit"}) ||
-                             starts(words, {"git", "push"}));
+                            (act || passes_on || starts(args, {"pr", "checks"}) ||
+                             starts(words, {"cd"}) || starts(words, {"git", "add"}) ||
+                             starts(words, {"git", "commit"}) || starts(words, {"git", "push"}));
         if (!act) {
             continue;
         }

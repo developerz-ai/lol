@@ -806,14 +806,16 @@ bool private_host(std::string_view host) {
 }
 
 std::string full_url(std::string_view typed) {
-    auto url = encode_url(typed);
+    typed.remove_prefix(std::min(typed.find_first_not_of(" \t\r\n\f"), typed.size()));
     // A scheme is letters: `example.com/?next=https://b.example` has none yet.
-    const auto scheme = url.find("://");
-    if (scheme == std::string::npos || url.find_first_of("/?#.") < scheme) {
-        const auto host = std::string_view(url).substr(0, url.find_first_of("/:?#"));
-        url.insert(0, private_host(host) ? "http://" : "https://");
+    const auto scheme = typed.find("://");
+    if (scheme != std::string_view::npos && typed.find_first_of("/?#.") > scheme) {
+        return encode_url(typed);
     }
-    return url;
+    // An IPv6 address stands in brackets, and holds colons of its own.
+    const auto host =
+        typed.substr(0, typed.starts_with('[') ? typed.find(']') + 1 : typed.find_first_of("/:?#"));
+    return encode_url(std::format("{}{}", private_host(host) ? "http://" : "https://", typed));
 }
 
 std::shared_ptr<Semaphore> FetchState::host_slots(const std::string& host) {

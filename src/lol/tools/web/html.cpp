@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <format>
 #include <functional>
-#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +22,9 @@ constexpr std::size_t kMaxDepth = 256;
 // A table wider than this is cut (and says so): one huge row must not make every short row pay
 // for it.
 constexpr std::size_t kMaxTableColumns = 64;
+// Lists and quotes nested deeper than this are not indented further: every line would hold, and
+// every level copy, one mark more.
+constexpr int kMaxIndents = 16;
 // A longer link is a prefilled form, a longer picture URL a proxy's: neither is read or followed.
 constexpr std::size_t kMaxLink = 300;
 constexpr std::size_t kMaxPictureUrl = 200;
@@ -850,6 +852,7 @@ void measure(Node& n, bool inside_chrome) {
     if (n.is_text()) {
         n.facts.pruned = inside_chrome;
         n.facts.text = collapsed_size(n.text);
+        n.facts.commas = static_cast<std::size_t>(std::ranges::count(n.text, ','));
         return;
     }
     n.facts.chrome = n.parent != nullptr && chrome_by_markup(n);
@@ -868,6 +871,7 @@ void measure(Node& n, bool inside_chrome) {
         n.facts.holds_code =
             n.facts.holds_code || f.holds_code || c->tag == "table" || c->tag == "pre" || f.sample;
         text += c->facts.text;
+        n.facts.commas += c->facts.commas;
         links += is_link(*c) ? c->facts.text : c->facts.links;
     }
     n.facts.text = n.facts.chrome ? 0 : text;
@@ -892,12 +896,12 @@ const Node* densest(const Node& root) {
             if (p->parent == nullptr || pruned(*p)) {
                 continue;
             }
-            const auto text = collapse(kept_text(*p, boilerplate));
-            if (text.size() < 25) {
+            const auto size = content_length(*p); // measured: nested items are not read per level
+            if (size < 25) {
                 continue;
             }
-            const double s = 1.0 + static_cast<double>(std::ranges::count(text, ',')) +
-                             std::min(3.0, static_cast<double>(text.size()) / 100.0);
+            const double s = 1.0 + static_cast<double>(p->facts.commas) +
+                             std::min(3.0, static_cast<double>(size) / 100.0);
             add(p->parent, s);
             if (p->parent->parent != nullptr) {
                 add(p->parent->parent, s / 2);
@@ -1143,14 +1147,36 @@ private:
             const auto pad = code.starts_with('`') || code.ends_with('`') ? " " : "";
             return spaced(raw, std::format("{}{}{}{}{}", ticks, pad, code, pad, ticks));
         }
-        links_open_ += is_link(n) ? 1 : 0;
+        // Marks do not nest: bold within bold is bold, a link within a link its text. So a text is
+        // looked at once per kind of mark, not once per level.
+        const bool bold = n.tag == "strong" || n.tag == "b";
+        const bool italic = n.tag == "em" || n.tag == "i";
+        int* const open = is_link(n) ? &links_open_
+                          : bold     ? &bold_open_
+                          : italic   ? &italic_open_
+                                     : nullptr;
+        if (open != nullptr) {
+            ++*open;
+        }
         std::string inner;
         for (const auto& c : n.children) {
             inner += inline_text(*c);
         }
-        links_open_ -= is_link(n) ? 1 : 0;
+        if (open != nullptr) {
+            --*open;
+        }
+        constexpr std::size_t kPower = 16; // a longer <sup> is no number
+        if (n.tag == "sup" && inner.size() < kPower) {
+            const auto power = trim(inner);
+            const bool number = !power.empty() &&
+                                power.find_first_not_of("0123456789+-n") == std::string_view::npos;
+            return (number ? "^" : "") + inner; // 10^6 is not 106
+        }
+        if (open == nullptr || *open > 0) {
+            return inner;
+        }
         const auto trimmed = collapse(inner);
-        if (n.tag == "a") {
+        if (is_link(n)) {
             const auto raw = n.attr("href");
             if (trimmed.empty() || (in(trimmed, kAnchorMarks) && raw.starts_with('#'))) {
                 return {};
@@ -1161,16 +1187,18 @@ private:
         if (trimmed.empty()) {
             return inner;
         }
-        if (n.tag == "strong" || n.tag == "b") {
-            return spaced(inner, std::format("**{}**", trimmed));
+        return spaced(inner, std::format("{0}{1}{0}", bold ? "**" : "*", trimmed));
+    }
+
+    // `text` with `indent` before each of its lines but the first.
+    static void append_indented(std::string& out, std::string_view text, std::string_view indent) {
+        for (auto nl = text.find('\n'); !indent.empty() && nl != std::string_view::npos;
+             nl = text.find('\n')) {
+            out += text.substr(0, nl + 1);
+            out += indent;
+            text.remove_prefix(nl + 1);
         }
-        if (n.tag == "sup" && trimmed.find_first_not_of("0123456789+-n") == std::string::npos) {
-            return "^" + inner; // 10^6 is not 106, nor a footnote's mark part of its word
-        }
-        if (n.tag == "em" || n.tag == "i") {
-            return spaced(inner, std::format("*{}*", trimmed));
-        }
-        return inner;
+        out += text;
     }
 
     struct List {
@@ -1196,7 +1224,7 @@ private:
                 }
                 list.next = c->has_attr("value") ? number(*c, "value", 0) : list.next;
                 marker = list.ordered ? std::format("{}. ", list.next++) : "- ";
-                list.width = marker.size();
+                list.width = indents_ > kMaxIndents ? 0 : marker.size();
             } else if (c->tag != "ul" && c->tag != "ol" &&
                        std::ranges::any_of(c->children,
                                            [](const auto& k) { return k->tag == "li"; })) {
@@ -1209,18 +1237,17 @@ private:
                 }
                 marker.assign(list.width, ' ');
             }
-            for (const auto line : std::views::split(body, '\n')) {
-                list.out += list.out.empty() ? "" : "\n";
-                list.out += marker;
-                list.out += std::string_view(line);
-                marker.assign(list.width, ' ');
-            }
+            list.out += list.out.empty() ? "" : "\n";
+            list.out += marker;
+            append_indented(list.out, body, std::string(list.width, ' '));
         }
     }
 
     std::string list(const Node& n) {
         List all{.ordered = n.tag == "ol", .next = number(n, "start", 1)};
+        ++indents_;
         items(n, all);
+        --indents_;
         return std::move(all.out);
     }
 
@@ -1460,23 +1487,21 @@ private:
                                : std::format("{}{}\n{}\n{}", fence, code_language(n), raw, fence);
         }
         if (t == "blockquote") {
+            ++indents_;
             const auto inner = blocks(n);
-            std::string out;
-            std::size_t i = 0;
-            while (i <= inner.size()) {
-                const auto nl = inner.find('\n', i);
-                const auto line = std::string_view(inner).substr(
-                    i, nl == std::string::npos ? std::string::npos : nl - i);
-                if (!out.empty()) {
-                    out += '\n';
-                }
-                out += line.empty() ? std::string(">") : "> " + std::string(line);
-                if (nl == std::string::npos) {
-                    break;
-                }
-                i = nl + 1;
+            const bool deep = --indents_ >= kMaxIndents;
+            if (inner.empty() || deep) {
+                return inner;
             }
-            return inner.empty() ? std::string() : out;
+            std::string out;
+            for (std::size_t at = 0; at <= inner.size();) {
+                const auto end = std::min(inner.find('\n', at), inner.size());
+                out += out.empty() ? "" : "\n";
+                out += end == at ? ">" : "> ";
+                out.append(inner, at, end - at);
+                at = end + 1;
+            }
+            return out;
         }
         if (t == "table") {
             std::string caption;
@@ -1504,6 +1529,9 @@ private:
     std::string origin_; // scheme://host[:port] of the page
     std::unordered_set<std::string> linked_;
     int links_open_ = 0; // links around what is being written
+    int bold_open_ = 0;
+    int italic_open_ = 0;
+    int indents_ = 0; // lists and quotes around it
 };
 
 // At most one blank line between blocks, but never inside a fenced code block: a sample's blank
