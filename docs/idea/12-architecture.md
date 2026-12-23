@@ -176,6 +176,8 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 | `bench` | 126 s | 62 s | selftest 38, eval harness 24; then the kernel bench |
 | `lint` | 85 s | 34 s | scripts tests 17, format 14 |
 
+Since #148 (one sample each, 2026-12-23): every leg with warm caches, 291 s in all (run 51213369233; the longest: `tidy-8` 270 s, `gcc-14-e2e` 261, `clang-19` 249, `gcc-14` 247). The same PR's first run, from `main`'s objects of before a 47,000-line merge, took 1,695 s (run 51203267962): what `warm.yml` is for. It took 17 minutes for `clang-19` after #148, beside everything else.
+
 - `release.yml` on tags: a `preflight` job grades the tag first (`ci/release-preflight.sh`: version, annotated, on main, green, main's own release build of that commit done and not red, never published); static musl in Alpine on native x86_64 + arm64 runners (a PR builds x86_64 only; ccache kept per arch, a PR's own on top of main's); the bench budgets on the x86_64 binary before signing; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)). On PRs and main a `budgets` job grades the memory and size budgets of the musl binary (timings reported only).
 - Every workflow pins each action to a full commit sha, its release in a comment (`@<sha> # v7.0.1`). A tag can be moved to other code, and `release.yml` signs with what these actions run. `scripts/ci-parity.test.ts` refuses an unpinned `uses:`. Updating one is a new sha and comment, by hand.
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.
