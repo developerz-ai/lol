@@ -169,6 +169,9 @@ if(LOL_FULLY_STATIC)
   endif()
   # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
   target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
+  # musl gives a thread 128 KiB of stack, too little for a page of deeply nested HTML; it takes this
+  # size (8 MiB at most, glibc's default) as the default of every thread. Mapped, not touched: no RSS.
+  target_link_options(lol PRIVATE -Wl,-z,stack-size=8388608)
   # Alpine's crtbeginS.o registers .eh_frame with the unwinder at start: a walk over all of it before
   # main(), and a sort of it at the first throw, 16 M instructions. The unwinder needs neither, it
   # finds the linker's sorted table (PT_GNU_EH_FRAME) by itself. The calls are weak: wrapped and with

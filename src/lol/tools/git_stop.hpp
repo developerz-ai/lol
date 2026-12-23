@@ -48,6 +48,7 @@ public:
         // user's own, and maybe years of it.
         std::int64_t since = 0;
         std::chrono::milliseconds longest{600'000}; // that one answer may take
+        bool pushes = true; // false: an entrant of a race, whose commits stay here
     };
 
     [[nodiscard]] static std::expected<std::shared_ptr<GitStop>, std::string>

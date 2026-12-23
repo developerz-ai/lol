@@ -792,8 +792,7 @@ TEST_CASE("maintenance: retention cut short keeps what it did, and the next star
     const auto report = f.maintenance.run(cut.stop.get_token());
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
     REQUIRE(report.size() == 1);
-    REQUIRE(report[0].error.has_value());
-    CHECK(report[0].error->code == Code::interrupted);
+    CHECK(report[0].error.transform([](const Error& e) { return e.code; }) == Code::interrupted);
     CHECK(sessions::latest(f.db, repo.string()).value().size() == 6);
     REQUIRE(f.maintenance.unclaim().value());
 

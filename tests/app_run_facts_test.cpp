@@ -8,6 +8,7 @@
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -465,4 +466,82 @@ TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[a
     CHECK(pr.state == "open");
     CHECK(pr.gate_cmd == "bin/check");
     CHECK(pr.gate_exit == 1);
+}
+
+TEST_CASE("run facts: what its commands proved of the repository, until the next run",
+          "[app][memory]") {
+    using Kind = app::RepoFact::Kind;
+    app::test::FactsRig r;
+    r.facts->begin({});
+    const auto bash = [&r](const std::string& command, std::string said) {
+        r.end("main", r.start("main", "bash", {{"command", command}}), std::move(said));
+    };
+    bash("cd /repo && make test", "exit=0 (65012 ms)");
+    bash("make lint || true", "exit=0 (3 ms)"); // nobody knows how it ended
+    bash("cd /other && make test", "exit=0 (3 ms)");
+    bash("lol-no-such-tool x",
+         "exit=127 (3 ms)\nbash: line 2: lol-no-such-tool: command not found");
+    bash("make e2e", "task bg_1 started (pgid 7); a reminder arrives when it exits");
+    CHECK(r.facts->learned().size() == 2);
+    r.facts->task_ended("bg_1", "exit=2 (120000 ms)", {});
+
+    const auto learned = r.facts->learned();
+    REQUIRE(learned.size() == 3);
+    CHECK(learned[0].name == "make test");
+    CHECK(learned[0].kind == Kind::suite);
+    CHECK(learned[0].took == std::chrono::milliseconds{65012});
+    CHECK(learned[0].last > std::chrono::sys_days{std::chrono::January / 1 / 2026});
+    CHECK(learned[1].name == "lol-no-such-tool");
+    CHECK(learned[1].kind == Kind::missing);
+    CHECK(learned[2].name == "make e2e");
+    CHECK(learned[2].exit == 2);
+
+    r.facts->begin({});
+    CHECK(r.facts->learned().empty());
+}
+
+TEST_CASE("run facts: a check that went both ways on the same files is flaky", "[app][memory]") {
+    app::test::FactsRig r;
+    r.facts->begin({});
+    const auto test = [&r](std::string said) {
+        r.end("main",
+              r.start("main", "bash", {{"command", "pytest -q tests/test_race.py"}}),
+              std::move(said));
+    };
+    const auto flaky = [&r] {
+        return r.facts->learned().back().both_ways != std::chrono::sys_seconds{};
+    };
+    test("exit=1 (3 ms)");
+    r.end("main", r.start("main", "edit", {{"path", "/repo/a.py"}}), "edited");
+    test("exit=0 (3 ms)");
+    CHECK_FALSE(flaky()); // the edit did it
+    r.end("main", r.start("main", "bash", {{"command", "pip install x"}}));
+    test("exit=1 (3 ms)");
+    CHECK_FALSE(flaky()); // so may the install have
+    r.end("main", r.start("main", "read", {{"path", "/repo/a.py"}}), "text");
+    test("exit=0 (3 ms)");
+    CHECK(flaky());
+}
+
+TEST_CASE("run facts: a command timed before and after an edit, not over a scratch file",
+          "[app][memory]") {
+    app::test::FactsRig r;
+    r.facts->begin({});
+    const auto report = [&r](std::string said) {
+        r.end("main",
+              r.start("main", "bash", {{"command", "python3 report.py > /tmp/out"}}),
+              std::move(said));
+    };
+    report("exit=0 (34012 ms)");
+    r.end("main", r.start("main", "write", {{"path", "/tmp/lol-1/scratchpad/7/x.py"}}), "wrote");
+    report("exit=0 (200 ms)"); // the first run left its caches warm
+    CHECK(r.facts->timings().empty());
+
+    r.facts->begin({});
+    report("exit=0 (34012 ms)");
+    r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited", true);
+    report("exit=0 (33012 ms)");
+    r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited /repo/report.py");
+    report("exit=0 (200 ms)");
+    CHECK(r.facts->timings() == std::vector<std::string>{"python3 report.py 33 s → 0.2 s"});
 }

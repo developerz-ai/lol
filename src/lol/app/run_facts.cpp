@@ -278,6 +278,8 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
     checks_ = {};
+    watch_ = RepoWatch{};
+    stopwatch_ = {};
     trees_.clear();
 }
 
@@ -356,6 +358,16 @@ PlanProgress RunFacts::plan() const {
 std::optional<fs::path> RunFacts::landed_plan() const {
     const std::scoped_lock lock(mutex_);
     return plan_.landed ? std::optional{fs::path{plan_.dir}} : std::nullopt;
+}
+
+RepoFacts RunFacts::learned() const {
+    const std::scoped_lock lock(mutex_);
+    return watch_.seen();
+}
+
+std::vector<std::string> RunFacts::timings() const {
+    const std::scoped_lock lock(mutex_);
+    return stopwatch_.rows();
 }
 
 std::size_t RunFacts::commands() const {
@@ -663,13 +675,23 @@ look_at_prs(std::shared_ptr<RunFacts> facts, agent::Shell& shell, fs::path home)
 }
 
 void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolResult& result) {
-    const auto shown = [&](const std::string& dir) {
-        return from_root(after_cd(pending.home, dir), root_);
-    };
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
-        pending.over.value_or(clock_()) - pending.at);
-    for (const auto& check : check_facts(pending.call, result, shown, pending.scripts)) {
-        CheckList::Ran ran{.line = text_arg(pending.call, "command"),
+    if (pending.call.name != "bash") {
+        return;
+    }
+    const auto line = text_arg(pending.call, "command");
+    EndedCall ended{.line = line,
+                    .result = result.content,
+                    .since = pending.since,
+                    .beside = pending.beside,
+                    .shown = [&](const std::string& dir) {
+                        return from_root(after_cd(pending.home, dir), root_);
+                    }};
+    // Its own time: the clock around it runs on while it waits for a heavy slot.
+    const auto took = time_of(result.content)
+                          .value_or(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              pending.over.value_or(clock_()) - pending.at));
+    for (const auto& check : check_facts(pending.call, result, ended.shown, pending.scripts)) {
+        CheckList::Ran ran{.line = line,
                            .started = pending.started,
                            .took = took,
                            .beside = pending.beside,
@@ -679,10 +701,13 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
                 ran.looks.push_back(look->second);
             }
         }
+        ended.checks.emplace_back(check, ran);
         if (checks_.ran(check, std::move(ran)) && check.exit) {
             gates_.insert_or_assign(pending.agent, checks_.checks().back().command);
         }
     }
+    watch_.ended(ended);
+    stopwatch_.ended(ended);
 }
 
 // Where `agent` works: its worktree, or the checkout.
@@ -716,6 +741,7 @@ void RunFacts::note_result_locked(std::string_view agent,
         if (!is_scratch(edit->path)) {
             add_files(files_,
                       {{.path = edit->path, .added = edit->added, .removed = edit->removed}});
+            stopwatch_.edited();
         }
     }
 }

@@ -390,6 +390,17 @@ struct Names {
     }
 };
 
+bool has_ipv6() {
+    asio::io_context ioc;
+    boost::system::error_code ec;
+    tcp::acceptor probe(ioc);
+    probe.open(tcp::v6(), ec);
+    if (!ec) {
+        probe.bind(tcp::endpoint(asio::ip::make_address("::1"), 0), ec);
+    }
+    return !ec;
+}
+
 RawServer::Talk says(std::string body) {
     return [body = std::move(body)](tcp::socket& socket) {
         read_head(socket);
@@ -421,13 +432,14 @@ TEST_CASE("wire: an address that refused is asked for again", "[net][client][dns
 
 TEST_CASE("wire: the address that answered is dialled first the next time", "[net][client][dns]") {
     // With a dead IPv6 every new connection paid the 250 ms its first try is given.
+    const std::string dead = has_ipv6() ? "::1" : "127.0.0.2";
     const RawServer second(says("second"));
     Names names;
-    names.addresses = {"127.0.0.2", "127.0.0.1"};
+    names.addresses = {dead, "127.0.0.1"};
     HttpsClient client({.resolver = names.resolver()});
     const auto url = std::format("http://api.test:{}/", second.port());
     CHECK(fetched(client, {.url = url}).value().body == "second"); // the first one refused
-    const RawServer first(says("first"), "127.0.0.2", second.port());
+    const RawServer first(says("first"), dead, second.port());
     CHECK(fetched(client, {.url = url}).value().body == "second");
     CHECK(names.asked == 1);
 }

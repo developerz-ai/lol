@@ -3,11 +3,13 @@
 
 #include "support/app_fakes.hpp"
 #include "support/worktree_fixture.hpp"
+#include <sys/resource.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -235,6 +237,56 @@ TEST_CASE("app: an .env that is a link to nowhere, or to itself, does not stop a
     fs::create_symlink("/nowhere/.env", wt->path / ".env");
     CHECK(ensure_worktree(p.root, "x", p.git.runner(), p.git.runner()).has_value());
     CHECK(fs::is_symlink(wt->path / ".env"));
+}
+
+TEST_CASE("app: an .env the disk had no room for is not left half copied", "[app][worktree]") {
+    Pruning p;
+    const std::string whole = "TOKEN=" + std::string(64UZ * 1024, 'x') + "\n";
+    write_file(p.root / ".env", whole);
+
+    // No file of this process grows past 16 KiB from the moment the copy is due.
+    struct Full {
+        rlimit was{};
+        sighandler_t handler = SIG_DFL;
+
+        Full() {
+            REQUIRE(::getrlimit(RLIMIT_FSIZE, &was) == 0);
+            handler = ::signal(SIGXFSZ, SIG_IGN); // else the kernel ends the process
+        }
+
+        Full(const Full&) = delete;
+        Full& operator=(const Full&) = delete;
+        Full(Full&&) = delete;
+        Full& operator=(Full&&) = delete;
+
+        void fill() const {
+            const rlimit small{.rlim_cur = 16UL * 1024, .rlim_max = was.rlim_max};
+            REQUIRE(::setrlimit(RLIMIT_FSIZE, &small) == 0);
+        }
+
+        ~Full() {
+            (void)::setrlimit(RLIMIT_FSIZE, &was);
+            (void)::signal(SIGXFSZ, handler);
+        }
+    };
+
+    {
+        const Full disk;
+        const RunCommand run = [&](std::span<const std::string> argv, const fs::path& cwd) {
+            auto r = p.git.runner()(argv, cwd);
+            if (std::ranges::contains(argv, "check-ignore")) {
+                disk.fill();
+            }
+            return r;
+        };
+        const auto failed = ensure_worktree(p.root, "x", run, run);
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error().message.contains("cannot copy .env"));
+    }
+    // Failure first: 16 KiB of it were there, taken for the worktree's own from then on.
+    const auto wt = ensure_worktree(p.root, "x", p.git.runner(), p.git.runner());
+    REQUIRE(wt.has_value());
+    CHECK(slurp(wt->path / ".env") == whole);
 }
 
 TEST_CASE("app: a base is never merged into the middle of a rebase or a bisect",

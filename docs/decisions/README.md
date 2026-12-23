@@ -26,3 +26,5 @@ One record per one-way door. Format: context · decision · consequences · date
 | [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |
 | [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |
 | [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |
+| [024](024-race.md) | A race: `task {worktree, model: "a, b, c", check}` gives one item to several models, each in its worktree; a command lol runs decides, main merges one. Entrants never push |
+| [025](025-repository-memory.md) | What lol remembers of a repository is measured (checks, times, missing programs), never written by a model, and expires |

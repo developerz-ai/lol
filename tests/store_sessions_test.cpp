@@ -312,6 +312,7 @@ TEST_CASE("retention: a session used since it was listed stays", "[store]") {
         Db db;
         std::int64_t resumed = 0;
         TimePoint now;
+        bool said = false;
     } other{
         .db = Db::open(f.dir.path() / "lol.db").value(), .resumed = ids[0], .now = f.clock.at()};
 
@@ -323,16 +324,18 @@ TEST_CASE("retention: a session used since it was listed stays", "[store]") {
             auto& meddler = *static_cast<Meddler*>(context);
             if (std::string_view{static_cast<const char*>(sql)} == "BEGIN IMMEDIATE" &&
                 meddler.resumed != 0) {
-                (void)messages::append(meddler.db,
-                                       std::exchange(meddler.resumed, 0),
-                                       {.role = "user", .content_json = "{}"},
-                                       meddler.now);
+                const auto id = messages::append(meddler.db,
+                                                 std::exchange(meddler.resumed, 0),
+                                                 {.role = "user", .content_json = "{}"},
+                                                 meddler.now);
+                meddler.said = id.has_value();
             }
             return 0;
         },
         &other);
     const auto pruned = sessions::prune(f.db, "/r", f.clock.at()).value();
     sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    CHECK(other.said);
     CHECK(pruned == std::vector<std::int64_t>{ids[2], ids[1]});
     CHECK(messages::list(f.db, ids[0]).value().size() == 2);
 }

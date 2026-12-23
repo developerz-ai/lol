@@ -424,7 +424,8 @@ bool writes_nothing(std::string_view command) {
            (program.empty() || std::ranges::contains(kSilent, program.front()));
 }
 
-// `make test 2>&1` → `make test`: where the output went is no part of the check's name.
+} // namespace
+
 std::string_view without_redirects(std::string_view command) {
     for (;;) {
         command = command.substr(0, command.find_last_not_of(' ') + 1);
@@ -452,8 +453,6 @@ std::string_view without_redirects(std::string_view command) {
         command = rest.substr(0, rest.size() - before.size());
     }
 }
-
-} // namespace
 
 std::vector<CheckFact> check_facts(const provider::ToolCall& call,
                                    const provider::ToolResult& result,

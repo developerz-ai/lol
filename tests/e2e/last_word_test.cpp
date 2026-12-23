@@ -476,24 +476,54 @@ TEST_CASE("e2e: a run that --max-cost cut short says so in its report", "[e2e]")
     CHECK(cut->err.contains("lol: stopped at a budget cap (--max-cost)\n"));
 }
 
-TEST_CASE("e2e: a database the run wrote to is named, also one git ignores", "[e2e]") {
-    const auto [command, told] = GENERATE(std::tuple{"printf x >> instance/app.sqlite", true},
-                                          std::tuple{"cat instance/app.sqlite > /dev/null", false},
-                                          std::tuple{"cp instance/app.sqlite new.sqlite", false});
+namespace {
+
+// A checkout with a database that git ignores and that has data in it.
+Rig with_data(ScriptedModel model) {
+    auto r = rig(std::move(model));
+    std::ofstream(r.repo.root() / ".git/info/exclude") << "*.sqlite\n";
+    std::filesystem::create_directories(r.repo.root() / "instance");
+    std::ofstream(r.repo.root() / "instance/app.sqlite") << std::string{"SQLite format 3\0", 16};
+    return r;
+}
+
+constexpr std::string_view kData = "Database files changed since this run began: ";
+
+} // namespace
+
+TEST_CASE("e2e: a database that the run changed is named, also one git ignores", "[e2e]") {
+    const auto [command, told] =
+        GENERATE(std::tuple{"printf x >> instance/app.sqlite", "instance/app.sqlite."},
+                 std::tuple{"rm instance/app.sqlite", "instance/app.sqlite (deleted)."},
+                 std::tuple{"cat instance/app.sqlite > /dev/null", ""},
+                 std::tuple{"cp instance/app.sqlite new.sqlite", ""});
     CAPTURE(command);
     ScriptedModel model{kModel};
     model.main({{Call{"t0", "bash", std::format(R"({{"command":"{}"}})", command)}},
                 {Say{report("BUILT")}}});
     model.judge({ScriptedModel::met()});
-    const auto r = rig(std::move(model));
-    std::ofstream(r.repo.root() / ".git/info/exclude") << "*.sqlite\n";
-    std::filesystem::create_directories(r.repo.root() / "instance");
-    std::ofstream(r.repo.root() / "instance/app.sqlite") << std::string{"SQLite format 3\0", 16};
+    const auto r = with_data(std::move(model));
     const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
     REQUIRE(done.has_value());
     INFO(show(*done));
     CHECK(done->exit.code == 0);
-    CHECK(done->out.contains("Database files changed during this run: instance/app.sqlite.") ==
-          told);
-    CHECK(done->out.contains("Database files") == told);
+    const std::string_view row{told};
+    CHECK(done->out.contains(std::string{kData} + told) == !row.empty());
+    CHECK(done->out.contains(kData) == !row.empty());
+}
+
+TEST_CASE("e2e: a database deleted before a run stopped is named when it goes on", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0", "bash", R"({"command":"rm instance/app.sqlite"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = with_data(std::move(model));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    REQUIRE(cut->exit.code == 3);
+    const auto done = r.world.run(r.repo.root(), {"-p", "-c"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->out.contains(std::string{kData} + "instance/app.sqlite (deleted)."));
 }

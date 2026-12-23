@@ -176,6 +176,9 @@ struct AgentState {
     std::uint64_t turn = 0;
     // Where bash left the shell (`cd` persists); empty until a command has moved it.
     std::filesystem::path cwd{};
+    // False for an entrant of a race: what its commands commit stays on this machine
+    // (never_pushing).
+    bool pushes = true;
 
     // Per-turn counters of this agent (the MCP gateway's loop guards), cleared when turn moves on.
     struct TurnCounts {

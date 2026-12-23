@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // What lol's own runs proved of a repository, for the next one in it (07 § What lol remembers of a
@@ -47,43 +48,52 @@ using RepoFacts = std::vector<RepoFact>;
 // Whether a program is on PATH now.
 using OnPath = std::function<bool(std::string_view program)>;
 
+[[nodiscard]] inline std::chrono::sys_seconds this_second() {
+    return std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+}
+
 // nullopt: a newer lol wrote it, which is not to be read or written over. A damaged one is empty.
 [[nodiscard]] std::optional<RepoFacts> parse_facts(std::string_view json);
 [[nodiscard]] std::string to_json(const RepoFacts& facts);
 
 // `seen` on top of what is known.
 void note(RepoFacts& known, const RepoFact& seen);
-// Without what is too old, too much, or no longer missing.
-void expire(RepoFacts& known, std::chrono::sys_seconds now, const OnPath& on_path);
+// Without what is too old or too much.
+void expire(RepoFacts& known, std::chrono::sys_seconds now);
 
 // Whether lol.db may keep a command, and a later request carry it: one short line that holds no
 // key and names nothing outside the repository.
 [[nodiscard]] bool may_keep(std::string_view command);
 
-// For the environment block, a line each; empty when nothing is known. What does not fit in `most`
-// bytes is left out: the narrow tests first, then the slow commands, then the oldest suites.
+// For the environment block, one line of `most` bytes at most; empty when nothing is known. What
+// does not fit is left out: the narrow tests first, then the slow commands, then the oldest suites.
 [[nodiscard]] std::string render(const RepoFacts& facts, std::size_t most = 600);
 
 // The row of the repository at `root`; a linked worktree has the one of its main checkout.
 [[nodiscard]] std::string facts_key(const std::filesystem::path& root);
 
-// What is known there, as render() has it. One look at lol.db.
-[[nodiscard]] store::Result<std::string>
-recall(store::Db& db, std::string_view key, std::chrono::sys_seconds now, const OnPath& on_path);
+[[nodiscard]] bool on_path(std::string_view program);
+
+// What is known there, as render() has it, without the programs that are on PATH by now. One look
+// at lol.db.
+[[nodiscard]] store::Result<std::string> recall(store::Db& db,
+                                                std::string_view key,
+                                                std::chrono::sys_seconds now = this_second(),
+                                                const OnPath& on_path = app::on_path);
 // Adds `seen` to the row as it is by now: another lol may have added its own meanwhile.
 [[nodiscard]] store::Result<void> remember(store::Db& db,
                                            std::string_view key,
                                            std::span<const RepoFact> seen,
-                                           std::chrono::sys_seconds now,
-                                           const OnPath& on_path);
+                                           std::chrono::sys_seconds now = this_second());
 
 // Collects the facts one run proves, from its shell calls as they end. Not thread-safe.
 class RepoWatch {
 public:
+    explicit RepoWatch(OnPath on_path = app::on_path) : on_path_(std::move(on_path)) {}
+
     void ended(const EndedCall& call);
 
-    // In the order they were seen, the last few hundred. Of a missing program nobody has looked at
-    // PATH yet: remember() does.
+    // In the order they were seen, the last few hundred.
     [[nodiscard]] const RepoFacts& seen() const { return seen_; }
 
 private:
@@ -97,6 +107,7 @@ private:
     void check(const EndedCall& call, const CheckFact& check, const CheckList::Ran& ran);
     void add(RepoFact fact);
 
+    OnPath on_path_;
     RepoFacts seen_;
     std::map<std::string, End, std::less<>> ends_; // by command: the last one on files lol read
 };

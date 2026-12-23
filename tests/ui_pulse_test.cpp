@@ -60,9 +60,19 @@ TEST_CASE("ui pulse: parses the four lines in any order and case, fences ignored
     CHECK_FALSE(r->eta.has_value());
 }
 
+TEST_CASE("ui pulse: a model that knows no ETA says `?`", "[ui]") {
+    const auto p =
+        parse_pulse("done nothing\nnow tests\nnext docs\nETA ? · PRs 0 merged / 1 opened\n");
+    REQUIRE(p);
+    CHECK_FALSE(p->eta);
+    CHECK(p->next == "docs");
+}
+
 TEST_CASE("ui pulse: the model's ETA is clamped to half..double the pace ETA", "[ui]") {
     auto p = *parse_pulse(kReply);
-    CHECK(clamp_eta(p, std::nullopt).eta == 45min);
+    // Nothing finished yet: a number would be a guess, and so would its range.
+    CHECK_FALSE(clamp_eta(p, std::nullopt).eta);
+    CHECK_FALSE(clamp_eta(p, std::nullopt).range);
     CHECK(clamp_eta(p, 60min).eta == 45min);
     CHECK(clamp_eta(p, 10min).eta == 20min);
     CHECK(clamp_eta(p, 200min).eta == 100min);

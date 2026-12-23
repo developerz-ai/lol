@@ -4,6 +4,7 @@
 #include "lol/app/tool_facts.hpp"
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +21,8 @@ struct EndedCall {
     std::chrono::system_clock::time_point since{};
     bool beside = false; // somebody else was at work in its checkout
     std::vector<std::pair<CheckFact, CheckList::Ran>> checks{};
+    // Names a directory of the line from the repository's root, as in check_facts().
+    std::function<std::string(const std::string&)> shown{};
 };
 
 // How long the command itself ran, without its wait for a heavy slot; nullopt: the result does not

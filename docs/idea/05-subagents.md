@@ -42,6 +42,16 @@ A role file's `model:` (`.claude/agents/*.md`) is matched as `/model` matches on
 - When a PR merges, its base is merged (never rebased) into every worktree stacked on it, on its last head or an earlier one ([06](06-worktrees-and-queues.md) § Stacked branches), and that worker, else main, is told to push. Not while a worker is at work in that worktree, whichever one it is: it is told to merge at a clean point of its own.
 - Once its own PR has landed a worker's worktree is let go, so pruning may take it while the run goes on; a follow-up opens it again.
 
+## Races
+`task {worktree: "parser", model: "kimi k3, glm 5.4, deepseek 4", check: "pytest -q tests/test_csv.py", prompt}`: several models named, so they race ([decision 024](../decisions/024-race.md)). Two to four workers do the same item, each alone in a worktree of its own from the commit main stands on, whatever main commits meanwhile. What main has not committed they do not see; the answer to the call says how many files that is. When to do it and how to take the best: `skill race`.
+- **lol grades, nobody's word counts.** When an entrant's agent has ended lol runs `check` in its worktree, behind the heavy queue, for 30 min at most, with no provider key. Exit 0 is green.
+- **The clock.** From the first green that proves something (it changed files, and took no line out of a file the check names) the others have as long again as it took, at least 2 min. Then they are stopped and graded as they are.
+- **One mail, always.** It comes when the last one is graded: a row for each, best first (green, its check's time, its diff, what it left uncommitted; red with the last line of the output; no result with the reason), then what each says of its work, 600 bytes at most. An entrant whose worktree, model or check failed is a row like the others. Several greens whose check takes less than 20 s are timed three times more, in turns, and the median counts: the first time was beside agents still at work. One that is red then is red.
+- **Entrants commit, and that is all.** No `pr_write`, no `mcp`; whatever they run cannot push, and `gh` has no login there. Main merges one of them.
+- An entrant runs on its own model alone; one that is down has no result. Of all of them only the model that is ahead counts as having done the work, for the choice of the judge ([04](04-commands.md) § Auto staff).
+- The cap on live worktrees does not hold for a race when no other is live. An Esc, or `task {id: "parser", stop: true}`, ends all of it: nothing is graded any more, one mail says so, and the worktrees stay as they are.
+- In the panel each entrant's row says how it stands: the clock, `grading`, `green 0.21 s`, `red exit 1`, then its place ([10](10-ui.md) § Layout).
+
 ## Width
 By machine: `clamp(cores / 2 + 2 × heavy slots, 6, 32)` at once; `--width N` caps it. Machine load is the real limit: heavy commands queue ([06](06-worktrees-and-queues.md)), and each worker runs its **own** files' tests only, at concurrency 1. The repo-wide gate runs once, by the coordinator, at the end.
 

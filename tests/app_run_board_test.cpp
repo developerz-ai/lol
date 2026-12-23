@@ -423,6 +423,7 @@ TEST_CASE("app board: a key in a report is masked before a narrow screen can bre
     };
     const ui::Report report{.verified = {"KEY=" + key + " make test"},
                             .failed = {"KEY=" + key + " make lint (exit 2)"},
+                            .timings = {"KEY=" + key + " make bench 34 s → 0.2 s"},
                             .unknown = {"KEY=" + key + " make e2e (result hidden: x)"}};
     CHECK(mask(shown(report)).contains("sk-0123")); // too late: it is in two rows by now
     CHECK_FALSE(shown(scrubbed(report, mask)).contains("sk-0123"));

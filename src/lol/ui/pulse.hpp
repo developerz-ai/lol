@@ -66,7 +66,8 @@ struct Pulse {
 // case are free, blank lines and code fences ignored. Missing a line → Code::invalid.
 [[nodiscard]] std::expected<Pulse, Error> parse_pulse(std::string_view reply);
 
-// Clamps the model's ETA to [0.5×, 2×] of the pace ETA; with no pace there is nothing to clamp to.
+// Clamps the model's ETA to [0.5×, 2×] of the pace ETA. With no pace, as nothing is finished yet,
+// there is none: what a model then guesses was off by up to 18 times (`?`, as the status line).
 [[nodiscard]] Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace);
 
 // NOLINTBEGIN(readability-redundant-member-init)

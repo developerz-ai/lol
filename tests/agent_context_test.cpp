@@ -460,6 +460,22 @@ TEST_CASE("environment: the remote, and whether PRs work there", "[agent][contex
     CHECK_FALSE(Environment{}.render().contains("- remote:"));
 }
 
+TEST_CASE("environment: what earlier runs proved stands behind the remote, or nowhere",
+          "[agent][context]") {
+    Environment env;
+    env.git = "branch main";
+    env.remote = Remote{.name = "origin", .host = "github.com"};
+    const auto without = env.render();
+    CHECK(without.contains("- remote: origin on github.com\n- tree"));
+    env.known = "- known here (x): `make test` green\n";
+    env.data_files = {"a.db"};
+    CHECK(env.render().contains("- remote: origin on github.com\n- known here (x): `make test` "
+                                "green\n- data files"));
+    env.known.clear();
+    env.data_files.clear();
+    CHECK(env.render() == without);
+}
+
 // Seen: rows added to and deleted from the project's own database, which git ignores, "to test".
 TEST_CASE("environment: the user's data files are named before anything can touch them",
           "[agent][context]") {

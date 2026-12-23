@@ -223,7 +223,11 @@ std::expected<Pulse, Error> parse_pulse(std::string_view reply) {
 }
 
 Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace) {
-    if (!pace || !pulse.eta) {
+    if (!pace) {
+        pulse.eta.reset();
+        pulse.range.reset();
+    }
+    if (!pulse.eta) {
         return pulse;
     }
     const auto pace_min = static_cast<double>(pace->count()) / 60.0;

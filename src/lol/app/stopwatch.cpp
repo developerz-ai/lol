@@ -35,7 +35,7 @@ void Stopwatch::ended(const EndedCall& call) {
 }
 
 std::vector<std::string> Stopwatch::rows() const {
-    constexpr std::chrono::seconds kApart{1};
+    static constexpr std::chrono::seconds kApart{1};
     constexpr std::size_t kNameLength = 80;
     std::vector<std::string> out;
     for (const auto& [command, cached, before, after] : timed_) {

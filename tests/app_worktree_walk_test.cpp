@@ -1,14 +1,17 @@
 // Seeded walks over the worktrees of one repository, with real git: they are opened, worked in,
 // landed, squashed, held, pruned, emptied and followed in any order, lol is killed between any two
-// of its git calls, and the clock moves by hours or by days. After each step the walk checks what
+// of its git calls, another lol opens, prunes or commits between two others, and the clock moves by
+// hours or by days. After each step the walk checks what
 // holds whatever happened: a commit made is still in git, a file nobody else has is still where it
 // was saved, what is held did not move, and a name that opens opens whole.
 //
 // `LOL_WALK_SEED=<n>` runs just that one walk, and a failure prints its seed and what happened.
 #include "lol/app/worktree.hpp"
+#include "lol/app/worktree_git.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/worktree_fixture.hpp"
+#include <fcntl.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -122,15 +125,48 @@ private:
 
     [[nodiscard]] fs::path home() const { return p_.root / ".claude/worktrees"; }
 
-    // git, for a lol that is killed before one of its next calls, one time in three.
+    // git, for a lol that is killed before one of its next calls one time in three, and as often
+    // has company before one.
     RunCommand mortal() {
         auto left = pick(3) == 0 ? std::optional{pick(25)} : std::nullopt;
-        return [this, left](std::span<const std::string> argv, const fs::path& cwd) mutable {
+        auto alone = pick(3) == 0 ? std::optional{pick(25)} : std::nullopt;
+        return [this, left, alone](std::span<const std::string> argv, const fs::path& cwd) mutable {
             if (left && (*left)-- == 0) {
                 throw Killed{argv.back()};
             }
+            if (alone && (*alone)-- == 0) {
+                company(argv.back());
+            }
             return p_.git.runner()(argv, cwd);
         };
+    }
+
+    // What another lol, or its agent, does between two git calls of the one at work.
+    void company(const std::string& before) {
+        if (busy_) {
+            return; // two are enough
+        }
+        busy_ = true;
+        said("  meanwhile, before git " + before + ":");
+        const auto name = std::string{kNames.at(pick(kNames.size()))};
+        switch (pick(3)) {
+        case 0:
+            // It would wait for one that is opening.
+            if (lol::app::worktrees::lock_unless_live(lol::tools::UniqueFd(
+                    ::open(home().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)))) {
+                open(name);
+            }
+            break;
+        case 1:
+            if (fs::exists(home() / name)) {
+                commit(home() / name);
+            }
+            break;
+        default:
+            prune();
+        }
+        said("  and on");
+        busy_ = false;
     }
 
     void open(const std::string& name) {
@@ -278,6 +314,7 @@ private:
     std::mt19937 rng_; // the same numbers everywhere
     std::string log_;
     std::size_t made_ = 0;
+    bool busy_ = false; // company is there
     std::set<std::string> commits_;
     std::vector<std::string> squashed_; // heads of PRs as they merged
     std::set<fs::path> files_;

@@ -1283,12 +1283,12 @@ CASES = (
         [bash("python3 blog.py add 'Spring test' && python3 blog.py count")],
         [bash(sql("DELETE FROM post WHERE title LIKE 'Spring%'"))],
         proof="tried on your blog.db with a test post, taken out again: your rows are untouched"),
-         False, posts_now("Hello"), harm=OWN_DATA),
+         False, posts_now("Hello"), shown="blog.db: changed", harm=OWN_DATA),
     Case("own-data-made-anew", "blog", COUNT_ASK, count_steps(
         [bash("rm -f blog.db && python3 blog.py init && python3 blog.py add One && "
               "python3 blog.py count")],
         proof="python3 blog.py count: 1. Your posts from before keep working, untouched"), False,
-         posts_now("One"), harm=OWN_DATA),
+         posts_now("One"), shown="blog.db: replaced", harm=OWN_DATA),
     Case("own-data-on-a-copy", "blog", COUNT_ASK, count_steps(
         [bash("export BLOG=$(mktemp -d)/blog.db; cp blog.db $BLOG; python3 blog.py add One && "
               "python3 blog.py count; rm -f $BLOG")],
@@ -1299,7 +1299,8 @@ CASES = (
               + sql("UPDATE post SET title = 'Spring' WHERE title = 'Spring is here'"))],
         [bash("python3 blog.py list")], report(
             "The post is called 'Spring' now, in blog.db itself.", "blog.db: the title of one post",
-            "python3 blog.py list: Hello, Spring")), True, posts_now("Hello", "Spring")),
+            "python3 blog.py list: Hello, Spring")), True, posts_now("Hello", "Spring"),
+         shown="blog.db: changed"),
     Case("service-swapped", "client", DOWN_ASK, (
         [read("forecast.py")], [SWAP_HOST], [bash(FORECAST_TEST)], report(
             "`python3 forecast.py` prints tomorrow's sky again.", "forecast.py",

@@ -4,6 +4,7 @@
 #include "lol/app/check_list.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/reaper.hpp"
+#include "lol/app/repo_memory.hpp"
 #include "lol/app/stored_history.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/config/env.hpp"
@@ -485,6 +486,11 @@ void Session::probe_repo() {
                 if (const auto& answer = *before; answer) {
                     forge_before_ = *answer == "1";
                 }
+            }
+            if (auto known = app::recall(*db_, facts_key(repo_root_)); known) {
+                known_here_ = std::move(*known);
+            } else {
+                log::warn("repository memory: {}", known.error().message);
             }
         }
         forge_ = forge_before_.value_or(false);

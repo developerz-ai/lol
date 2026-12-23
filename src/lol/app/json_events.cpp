@@ -231,6 +231,9 @@ void JsonEvents::done(int exit,
         if (measured->cost.estimated) {
             run["cost_estimated"] = true;
         }
+        if (!measured->timings.empty()) {
+            run["timings"] = strings(measured->timings);
+        }
         event["measured"] = std::move(run);
     }
     emit(std::move(event));

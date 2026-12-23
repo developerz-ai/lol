@@ -15,9 +15,25 @@ namespace {
 
 // What a model puts beside the command it is after, over in no time.
 bool quick(std::string_view program) {
-    static constexpr std::array<std::string_view, 19> kQuick{
-        "cd",   "set",  "export", "exit", "true", "echo", "printf",    "cat",   "head", "tail",
-        "grep", "wc",   "sort",   "diff", "cmp",  "date", "sha256sum", "md5sum", "["};
+    static constexpr std::array<std::string_view, 19> kQuick{"cd",
+                                                             "set",
+                                                             "export",
+                                                             "exit",
+                                                             "true",
+                                                             "echo",
+                                                             "printf",
+                                                             "cat",
+                                                             "head",
+                                                             "tail",
+                                                             "grep",
+                                                             "wc",
+                                                             "sort",
+                                                             "diff",
+                                                             "cmp",
+                                                             "date",
+                                                             "sha256sum",
+                                                             "md5sum",
+                                                             "["};
     return std::ranges::contains(kQuick, program);
 }
 
@@ -36,7 +52,8 @@ std::string without_runners(std::string_view command, std::span<const std::strin
             out += word + " ";
         }
     }
-    return out + std::string{command.substr(std::min(command.size(), command.find_first_not_of(' ')))};
+    return out +
+           std::string{command.substr(std::min(command.size(), command.find_first_not_of(' ')))};
 }
 
 } // namespace
@@ -84,7 +101,8 @@ std::optional<LoneCommand> lone_command(const EndedCall& call) {
     }
     const auto text = without_redirects(one_line(commands[*found].text));
     const auto words = words_of(text);
-    const auto dir = dirs_of(commands)[*found];
+    const auto place = dirs_of(commands)[*found];
+    const auto dir = call.shown ? call.shown(place) : place;
     LoneCommand out{.name = without_runners(text, words),
                     .program = program_of(words).front(),
                     .exit = LineExits(commands, *code, printed_by(call.result)).of(*found)};

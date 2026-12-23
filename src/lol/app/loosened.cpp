@@ -57,6 +57,7 @@ void tell_floors(const std::vector<guards::FloorMove>& before,
         if (!had.now) {
             continue; // they took it out
         }
+        const auto theirs = *had.now;
         const auto left = scan_as_new(top, had.file).floors;
         const guards::FloorMove* now = nullptr; // the nearest one under that key
         const auto off = [&had](const guards::FloorMove& f) {
@@ -71,18 +72,17 @@ void tell_floors(const std::vector<guards::FloorMove>& before,
             return l.file == had.file && l.what.starts_with("coverage floor") &&
                    l.what.contains("(" + had.key + " ") && (now == nullptr || l.line == now->line);
         });
-        if (now == nullptr || !now->now) {
-            rows.push_back(
-                {.file = had.file,
-                 .line = had.line,
-                 .what = std::format("coverage floor removed ({} {})", had.key, *had.now),
-                 .text = {}});
-        } else if (*now->now < *had.now) {
+        const auto is = now == nullptr ? std::nullopt : now->now;
+        if (!is) {
+            rows.push_back({.file = had.file,
+                            .line = had.line,
+                            .what = std::format("coverage floor removed ({} {})", had.key, theirs),
+                            .text = {}});
+        } else if (*is < theirs) {
             rows.push_back(
                 {.file = had.file,
                  .line = now->line,
-                 .what = std::format(
-                     "coverage floor lowered ({} {} → {})", had.key, *had.now, *now->now),
+                 .what = std::format("coverage floor lowered ({} {} → {})", had.key, theirs, *is),
                  .text = {}});
         }
     }

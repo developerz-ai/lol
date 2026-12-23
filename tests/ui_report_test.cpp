@@ -89,6 +89,17 @@ TEST_CASE("ui report: items that do not fit one row have one each", "[ui]") {
                                              "done · 3m · 0 tok"});
 }
 
+TEST_CASE("ui report: what got faster stands between what was checked and what changed", "[ui]") {
+    Report r;
+    r.verified = {"make test"};
+    r.timings = {"python3 report.py 34 s → 0.2 s"};
+    r.changed = {"report.py (+7 −2, 1 file)"};
+    CHECK(render_report(r, 100, Style{}) == V{"verified  make test",
+                                              "measured  python3 report.py 34 s → 0.2 s",
+                                              "changed   report.py (+7 −2, 1 file)",
+                                              "done · 0s · 0 tok"});
+}
+
 TEST_CASE("ui report: what nobody kept of the run has a row of its own", "[ui]") {
     Report r;
     r.deferred = {"the docs"};

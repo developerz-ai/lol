@@ -96,6 +96,7 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
     section(out, "deferred", r.deferred, width, style);
     section(out, "plan", r.plan, width, style);
     section(out, "verified", r.verified, width, style);
+    section(out, "measured", r.timings, width, style);
     section(out, "changed", r.changed, width, style);
     section(out, "PRs", pr_items(r.prs), width, style);
     section(out, "failed", r.failed, width, style);

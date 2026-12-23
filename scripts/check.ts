@@ -154,13 +154,27 @@ export interface Ctx {
 const listed = (c: Ctx, ...specs: string[]): Promise<string[]> =>
   c.git.lines(['ls-files', '--cached', '--others', '--exclude-standard', '--', ...specs]);
 
-/** clang-format over `files`, on every core: `xargs` ends 123 when one of its runs is red. */
+/**
+ * clang-format over `files`, on every core: `xargs` ends 123 when one of its runs is red. One line a
+ * file (`--ferror-limit`): the cure is the same for all of them, `clang-format -i`.
+ */
 async function formatStep(c: Ctx, files: readonly string[]): Promise<void> {
   const clangFormat = await pinnedTool(c.run, SCRIPT, 'clang-format', { env: c.env });
   const cores = String(jobs(c.env, availableParallelism()));
   await c.steps.step(
     'format',
-    ['xargs', '-0', '-n', '32', '-P', cores, clangFormat, '--dry-run', '--Werror'],
+    [
+      'xargs',
+      '-0',
+      '-n',
+      '32',
+      '-P',
+      cores,
+      clangFormat,
+      '--dry-run',
+      '--Werror',
+      '--ferror-limit=1',
+    ],
     { cwd: c.root, input: files.join('\0') },
   );
 }

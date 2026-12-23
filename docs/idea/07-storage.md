@@ -33,13 +33,14 @@ usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tok
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
 kv         (key, value)                 -- default_model, update.checked_at, update.latest, maintenance_at,
-                                        -- forge:<repo root> (did gh work here at the last start), …
+                                        -- forge:<repo root> (did gh work here at the last start),
+                                        -- repo:<main checkout> (what was measured there, below), …
 heavy_slots(id, pid, pid_start, host, repo, cmd, started_at)
 heavy_queue(id, pid, pid_start, host, repo, cmd, requested_at)   -- FIFO waiters for a heavy slot
 procs      (id, owner_pid, owner_start, host, pgid, pid, pid_start, cmd, started_at)  -- child groups to reap after a crash
 ```
 `scope` is the retention key (repo root, else cwd). `cost_usd` is NULL while no price is known (shown blank, never `$0`); on a session it includes its subagents, and `tokens_subs` is their tokens.
-- `run_json` = the unfinished run (goal, done-when, gaps, its command's model, how far its plan got, paused or not, what was uncommitted before it, what it did so far) and the todo list ([04](04-commands.md) § `/resume`).
+- `run_json` = the unfinished run (goal, done-when, gaps, its command's model, how far its plan got, paused or not, what was uncommitted before it, what it did so far), the todo list ([04](04-commands.md) § `/resume`) and what the stored messages were last sent behind (`sent`: model, environment block, hashes of prompt and tools, when), written only together with the messages, so a resume within the hour finds the vendor's cache ([02](02-providers-and-profiles.md) § Wire layer).
   - `so_far` = the files its agents changed with the lines their calls reported, the checks it ran, its time at work, and `usage_after`: the session's last `usage` row before it. What it cost is the sum of the session's rows after that one, never a second count. Saved with the run, at every completed step. A lol before v1.3 leaves it out when it writes the run: the next one then says what is unknown.
 - Messages are saved after every completed tool exchange and at the end of every run, so a crash loses the step in flight and nothing before it. `lol -c` resumes from the DB. Planned, not built: storing a reply while it streams (`complete` = 0 until it ends).
 - Text is stored as valid UTF-8 (bad bytes → U+FFFD); a row that cannot be read (a damaged disk, a part a newer lol wrote) costs that message, never the session: a line stands in its place, a tool call or result left without its other half is mended, signed thinking behind it is dropped, and lol says so at the resume. The first save of the resumed session replaces the stored rows in one transaction; until then the next resume finds the same. `-c` runs in the session's stored cwd when it still exists inside the same repo; else one reminder names the old and the new directory.
@@ -54,6 +55,20 @@ Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file hol
 - **Only a session that was used counts**: one with a message or with a run. A lol that was opened and closed without one deletes its session as it exits; after a kill, the day's maintenance does, unless a running lol holds its lock. So opening lol never costs a conversation.
 - **Used last is an order, not only a time**: a session used after its clock went back (two systems on one machine, a VM that slept) is stored as used 1 ms after the newest other one of its repo, so `lol -c`, the list and retention still take it for the newest.
 - `usage` rows are rolled up into `usage_daily(day, profile, provider, model, tokens…, cost)` before a session is deleted, so `/usage` totals survive pruning.
+
+## What lol remembers of a repository
+At the end of every run, one row (`kv`, `repo:<main checkout>`: a linked worktree has no row of its own) takes up what the run's tool results proved, and the next session there reads it in its environment block ([03](03-agent-loop.md) § Context assembly). Nothing a model wrote is in it ([decision 025](../decisions/025-repository-memory.md)).
+| Fact | Proof | Gone |
+|---|---|---|
+| a check, how it ended and its time: the 8 newest whole suites and gates, the 2 newest narrower ones | its exit code, when the line shows it. The time is of the last green run that had the line to itself, without a wait for a heavy slot | 30 days unseen; at once when it ends in 126 or 127 |
+| flaky | the same check ended both ways on the same files (the id of git's tree), one right after the other, with no command in between that may have changed something, and nobody else at work there | with its check, or after 20 greens in a row |
+| a slow command: the 4 newest | it is no check, had the line to itself and took 60 s or more. Not one whose time is up to another machine (`curl`, `ssh`, `gh`, …) | 14 days |
+| a missing program: the 8 newest | the shell did not find it, or `which` or `command -v` was asked for it, and it is not on `PATH` at that moment | when it is on `PATH` at the next start; 14 days |
+
+- **What is kept is a command, never its output**, and only one that says all by itself: up to 120 printable ASCII characters, without a variable, a URL, a path outside the repository, a word a password goes with (`pass`, `secret`, `--token x`, `KEY=x`) or 20 letters and digits in a row. A row is checked by the same rules when it is read.
+- **One line of 600 bytes at most**: what does not fit is left out, the narrow checks first, then the slow commands, then the oldest suites.
+- **Two lols in one repository**: the row is read, added to and written by compare-and-swap, three tries. A damaged row counts as empty; one that a newer lol wrote is neither read nor written.
+- A run that is killed (`kill -9`) takes what it learned with it; what was known before stays.
 
 ## Auto maintenance (no command, no config)
 Runs once a day: on the first lol start after the `kv.maintenance_at` stamp is > 24 h old, then every 24 h while the process lives, on a thread of its own; never delays the prompt. What walks directories (scratch, scratchpads, worktrees) runs at `SCHED_BATCH`, nice 19 and the lowest I/O priority. What writes `lol.db` does not: a thread parked at nice 19 in the middle of a write holds the lock that the run's own saves wait for (measured on a loaded box: a median of 0.3 s, up to 1.9 s, at the day's first start). Each job stamps `kv.maintenance_at.<job>`: a run cut short (a quick `lol -p`) goes on next time with the jobs not done in 24 h. A stamp in the future counts as stale; an unreadable directory in scratch is skipped.

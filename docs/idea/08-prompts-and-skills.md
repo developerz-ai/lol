@@ -21,7 +21,7 @@ Prompt rules:
 - Provider-neutral: never "you are <vendor model>". The model id goes in the Environment block (some models reason less when they don't know what they are).
 - Per-model add-ons, small: `prompts/models/<family>.md` appended when the family needs it (e.g. apply_patch for GPT-family, tool-call discipline for weaker open models). Strong models get less prompt, not more. None ships yet: no family has needed one.
 - The skill descriptions together stay at most 1,650 bytes: the index goes into every request of main and of every subagent. A description says what the skill is and when to load it, no list of synonyms.
-- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`). It ends with `# Environment`, the volatile part (date, scratch dir, the session's scratchpad with its rule, git counts, staff; the OS line says `python3, no python` where only one of the two names is there), which lol sends as a second system block after the cache mark on the stable one.
+- `prompts/system.md` stays at most 16,000 bytes (`tests/embed_test.cpp`). It ends with `# Environment`, the volatile part (date, scratch dir, the session's scratchpad with its rule, git counts, staff; the OS line says `python3, no python` where only one of the two names is there), which lol sends as a second system block after the cache mark on the stable one; `prompts/subagent.md` ends the same way, with `# You` after it, so agents of one role share all before it. When it changes while the conversation is still cached, main reads what is new in a reminder ([02](02-providers-and-profiles.md) § Wire layer).
 - A tool's guidance lives in its tool description, and only loaded tools are described.
 - Each rule carries its reason in a few words; no pressure framing, no emojis.
 - A rule asks only for what the model can know and lol does not do itself. Why: the hive rule "fill the free slots but one" named a number no model is told, while lol queues the rest anyway.
@@ -128,6 +128,7 @@ Everything that configures *behaviour* rather than *knowledge*: permissions and 
 | [verify](../../skills/verify/SKILL.md) | "verify", "prove it"; before done on a change that crosses modules or that a person runs |
 | [pr-land](../../skills/pr-land/SKILL.md) | merge it, red CI, review threads (short replies, batched resolve), the stack ledger landed bottom-up, every PR of a big task |
 | [deep-dive](../../skills/deep-dive/SKILL.md) | bug sweep, audit: hunt, disprove, gaps; one findings file per hunter |
+| [race](../../skills/race/SKILL.md) | "race 3 models", an item that failed twice and a command can grade |
 | [hive](../../skills/hive/SKILL.md) | work of hours that splits into path-disjoint parts, a plan dir to execute, "use up to N subagents" |
 | [hygiene](../../skills/hygiene/SKILL.md) | clean up; leftover worktrees, branches, processes |
 | [status-report](../../skills/status-report/SKILL.md) | "how many PRs left", "all done?" |

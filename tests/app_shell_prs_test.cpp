@@ -1,5 +1,7 @@
 #include "lol/app/shell_prs.hpp"
 
+#include "support/tools_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
@@ -9,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+using lol::test::must;
 using namespace lol;
 using namespace lol::app;
 using namespace std::chrono_literals;
@@ -145,12 +148,12 @@ TEST_CASE("shell prs: a merge by a variable is the one this login merged meanwhi
 
 TEST_CASE("shell prs: a merge that was only asked for is looked up by its number", "[app]") {
     ShellPrs prs;
-    const auto asked = note(prs, {.did = Did::asked, .number = 7, .command = "gh pr merge 7"});
-    REQUIRE(asked.has_value());
-    CHECK(asked->state == "asked to merge");
+    const auto asked =
+        must(note(prs, {.did = Did::asked, .number = 7, .command = "gh pr merge 7"}));
+    CHECK(asked.state == "asked to merge");
     CHECK(prs.unknown().empty()); // it is listed as such
     CHECK_FALSE(note(prs, {.did = Did::asked, .number = 8, .sure = false, .command = "x"}));
-    const std::vector<agent::PrEntry> own{*asked, {.number = 3, .state = "open"}};
+    const std::vector<agent::PrEntry> own{asked, {.number = 3, .state = "open"}};
     const auto questions = prs.questions(own);
     REQUIRE(questions.size() == 1);
     CHECK(questions[0].numbers == std::vector<int>{7, 8}); // #3 nobody asked to merge
@@ -212,9 +215,7 @@ TEST_CASE("shell prs: the run's own repo by its name is its own", "[app]") {
     ShellPrs prs;
     SECTION("known from a PR it opened") {
         CHECK(note(prs, {.did = Did::opened, .number = 7, .repo = "o/r"}).has_value());
-        const auto asked = note(prs, by_url);
-        REQUIRE(asked.has_value());
-        CHECK(asked->state == "asked to merge");
+        CHECK(must(note(prs, by_url)).state == "asked to merge");
     }
     SECTION("known once GitHub was asked") {
         CHECK_FALSE(note(prs, by_url));

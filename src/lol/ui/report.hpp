@@ -36,6 +36,7 @@ struct Report {
     std::vector<std::string> changed{};  // `src/x.cpp, src/y.cpp (+312 −40, 9 files)`
     std::vector<std::string> verified{}; // the checks that are green on the files as they are now
     std::vector<std::string> failed{};   // and the red ones: `make lint (exit 2)`
+    std::vector<std::string> timings{};  // what got clearly faster or slower: `x.py 34 s → 0.2 s`
     std::vector<PrOutcome> prs{};
     std::vector<std::string> deferred{}; // what was left and why
     std::vector<std::string> plan{};     // `4 of 6 done`, then what was dropped and what is open
@@ -49,6 +50,7 @@ struct Report {
 // deferred  Windows console colors: no Windows CI runner yet
 // plan      4 of 6 done · ✗ export as CSV: the API has it · ○ as PDF
 // verified  cmake --build build && ctest
+// measured  python3 report.py 34 s → 0.2 s
 // changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
 // PRs       #12 merged · #13 open https://github.com/acme/shop/pull/13
 // failed    make lint (exit 2)

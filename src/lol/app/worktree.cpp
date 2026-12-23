@@ -219,8 +219,8 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
         if (!*hidden) {
             continue; // the worktree un-ignores it: a copy there would be staged
         }
-        fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec);
-        if (ec) {
+        if (!fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec) && ec) {
+            fs::remove(tree / name, none); // half a file would pass for the worktree's own
             return std::unexpected(Error{
                 .exit = Exit::stopped,
                 .message =

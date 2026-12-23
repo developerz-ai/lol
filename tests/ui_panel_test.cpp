@@ -89,6 +89,60 @@ TEST_CASE("ui panel: a name is cut only when the action needs the room", "[ui]")
     }
 }
 
+TEST_CASE("ui panel: a race shows how each entrant stands, until it is over", "[ui]") {
+    using Is = RaceStand::Is;
+    const auto entrant = [](std::string name, RaceStand stand) {
+        AgentRow row{.name = std::move(name),
+                     .action = "edit csv.py",
+                     .elapsed = 4min,
+                     .tokens = 212'000,
+                     .model = "z/glm-5.4"};
+        row.race = std::move(stand);
+        return row;
+    };
+    std::vector<AgentRow> rows{entrant("p-1", {.is = Is::racing, .until = kNow + 102s}),
+                               entrant("p-2", {.is = Is::green, .text = "0.21 s"}),
+                               entrant("p-3", {.is = Is::grading}),
+                               entrant("p-4", {.is = Is::red, .text = "exit 1"})};
+    rows[1].state = AgentState::done;
+    rows[1].finished_at = kNow - 5min; // long folded, were the race over
+    auto lines = panel(rows, kNow, 80, Style{});
+    REQUIRE(lines.size() == 4);
+    CHECK(lines[0].starts_with(" ● p-1   z/glm-5.4   1:42 left · edit csv.py "));
+    CHECK(lines[1].starts_with(" ✓ p-2   z/glm-5.4   green 0.21 s "));
+    CHECK(lines[2].starts_with(" ◐ p-3   z/glm-5.4   grading "));
+    CHECK(lines[3].starts_with(" ✗ p-4   z/glm-5.4   red exit 1 "));
+    // The clock ticks, stands out at the end, and never goes below nothing.
+    const Style color{.color = true};
+    CHECK_FALSE(panel(rows, kNow, 80, color)[0].contains(color.paint(Tone::bold, "1:42 left")));
+    CHECK(panel(rows, kNow + 73s, 80, color)[0].contains(color.paint(Tone::bold, "0:29 left")));
+    CHECK(panel(rows, kNow + 10min, 80, Style{})[0].contains("0:00 left"));
+    CHECK(panel(rows, kNow, 80, color)[1].contains(color.paint(Tone::green, "green 0.21 s")));
+    // A narrow row keeps the standing and gives up the time and the tokens.
+    lines = panel(rows, kNow, 32, Style{});
+    CHECK(lines[0].starts_with(" ● p-1   z/glm-5.4 "));
+    CHECK(lines[0].contains("1:42 left"));
+    CHECK(lines[1].contains("green 0.21 s"));
+    for (const auto& line : lines) {
+        CHECK(text::width(line) <= 32);
+        CHECK_FALSE(line.contains("212k"));
+    }
+    // Over: the places, for as long as any finished row.
+    rows[0].race = RaceStand{.is = Is::out, .text = "out of time"};
+    rows[0].state = AgentState::failed;
+    rows[1].race->place = 1;
+    rows[1].finished_at = kNow;
+    rows[2].race = RaceStand{.is = Is::green, .text = "1.90 s", .place = 2};
+    rows[2].state = AgentState::done;
+    rows[2].finished_at = kNow;
+    lines = panel(rows, kNow + 29s, 80, Style{});
+    REQUIRE(lines.size() == 4);
+    CHECK(lines[0].contains("✗ p-1   z/glm-5.4   out: out of time"));
+    CHECK(lines[1].contains("1st · green 0.21 s"));
+    CHECK(lines[2].contains("2nd · green 1.90 s"));
+    CHECK(panel(rows, kNow + 31s, 80, Style{}).size() == 2);
+}
+
 TEST_CASE("ui panel: at most 8 rows, then +N more", "[ui]") {
     std::vector<AgentRow> rows(11);
     for (std::size_t i = 0; i < rows.size(); ++i) {

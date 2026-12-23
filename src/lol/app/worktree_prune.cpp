@@ -225,6 +225,13 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
     const auto secs =
         std::chrono::duration_cast<std::chrono::seconds>(at.options.now.time_since_epoch()).count();
     const auto to = at.trash / std::format("{}-{}", secs, wt.path.filename().string());
+    // Under the lock of whoever opens one: it would look for this one's directory, or its branch,
+    // in the middle of the move.
+    const auto opening = worktrees::lock_unless_live(tools::UniqueFd(
+        ::open(at.trash.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+    if (!opening) {
+        return std::unexpected("another lol opens a worktree right now");
+    }
     if (auto reason = worktrees::in_use_now(wt.path, wt.head, at.run)) {
         return std::unexpected(std::move(*reason));
     }

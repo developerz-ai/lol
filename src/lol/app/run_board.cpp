@@ -359,6 +359,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     auto checks = facts_->check_rows();
     r.failed = std::move(checks.failed);
     r.verified = std::move(checks.verified);
+    r.timings = facts_->timings();
     std::ranges::move(checks.unknown, std::back_inserter(r.unknown));
     std::ranges::move(facts_->unknown_prs(), std::back_inserter(r.unknown));
     for (const auto& pr : facts_->ledger().entries()) {
@@ -638,6 +639,7 @@ ui::Report scrubbed(ui::Report report, const std::function<std::string(std::stri
     for (auto* const items : {&report.decided,
                               &report.changed,
                               &report.verified,
+                              &report.timings,
                               &report.failed,
                               &report.deferred,
                               &report.plan,

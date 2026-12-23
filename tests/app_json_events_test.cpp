@@ -204,6 +204,11 @@ TEST_CASE("app: the done event has what lol measured of the run, and what nobody
     s.events.done(0, "ok", {}, &report);
     CHECK(s.last().at("measured").at("cost_usd").as_double() == 0.5);
     CHECK(s.last().at("measured").at("cost_estimated").as_bool());
+    CHECK_FALSE(s.last().at("measured").as_object().contains("timings"));
+    report.timings = {"KEY=sk-secret python3 report.py 34 s → 0.2 s"};
+    s.events.done(0, "ok", {}, &report);
+    CHECK(s.last().at("measured").at("timings") ==
+          boost::json::parse(R"(["KEY=«redacted» python3 report.py 34 s → 0.2 s"])"));
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {

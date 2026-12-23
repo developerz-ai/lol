@@ -20,10 +20,10 @@ namespace lol::net::detail {
 [[nodiscard]] std::vector<boost::asio::ip::tcp::endpoint>
 interleave_families(std::span<const boost::asio::ip::tcp::endpoint> endpoints);
 
-// Connect to the first endpoint that answers. Attempt i+1 starts `delay` after
-// attempt i, or at once when every running attempt has failed; the first success
-// wins and the rest are closed. Code::timeout after `timeout` overall,
-// Code::cancelled when the awaiting coroutine is cancelled.
+// Connect to the first endpoint that answers, tried in the order given. Attempt i+1 starts `delay`
+// after attempt i, or at once when every running attempt has failed; the first success wins and the
+// rest are closed. Code::timeout after `timeout` overall, Code::cancelled when the awaiting
+// coroutine is cancelled.
 [[nodiscard]] boost::asio::awaitable<std::expected<boost::asio::ip::tcp::socket, Error>>
 dial(std::vector<boost::asio::ip::tcp::endpoint> endpoints,
      std::chrono::milliseconds delay,
