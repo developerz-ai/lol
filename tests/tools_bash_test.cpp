@@ -199,7 +199,11 @@ TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][
     INFO(r.content);
     CHECK(r.content.starts_with("exit=127 (")); // it took over 100 ms: said, and no matter here
     CHECK(r.content.contains("\nnone\n0\n"));
+#if defined(__APPLE__)
+    CHECK(r.content.contains("nocommand: command not found")); // its bash 3.2 counts from one less
+#else
     CHECK(r.content.contains("line 2: nocommand: command not found")); // as `bash -c` counts
+#endif
 }
 
 TEST_CASE("cd persists across calls", "[tools][bash]") {

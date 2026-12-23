@@ -448,7 +448,7 @@ jobs:
         with:
           bun-version: 1.5.0
       # The compiler's major is fixed, its patch release is Homebrew's of the day: 35 s.
-      - run: brew install --quiet ccache llvm@22
+      - run: brew install --quiet ccache llvm@22 ripgrep
       - name: Restore vcpkg clone
         id: vcpkg-clone
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

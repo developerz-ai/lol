@@ -49,7 +49,7 @@ def find(notes, path):
 class Notes(http.server.BaseHTTPRequestHandler):
     def text(self):
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            body = json.loads(self.sent)
         except ValueError:
             raise Wrong(400, "the body is no JSON") from None
         if not isinstance(body, dict) or not str(body.get("text", "")).strip():
@@ -88,6 +88,8 @@ class Notes(http.server.BaseHTTPRequestHandler):
         return 200, {"deleted": True}
 
     def answer(self, what):
+        # Read whatever the answer is: with some of it unread, a Mac's client may never get that.
+        self.sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         try:
             code, body = what()
         except Wrong as e:
