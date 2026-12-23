@@ -17,18 +17,33 @@ void Mailbox::post(Mail mail) {
 
 void Mailbox::wake() {
     std::function<void()> waker;
+    std::vector<std::weak_ptr<std::function<void()>>> listeners;
     {
         std::scoped_lock lock(mu_);
         waker = waker_;
+        listeners = listeners_;
     }
     if (waker) {
         waker();
+    }
+    for (const auto& listener : listeners) {
+        if (const auto held = listener.lock()) {
+            (*held)();
+        }
     }
 }
 
 void Mailbox::on_post(std::function<void()> waker) {
     std::scoped_lock lock(mu_);
     waker_ = std::move(waker);
+}
+
+std::shared_ptr<void> Mailbox::listen(std::function<void()> listener) {
+    auto hold = std::make_shared<std::function<void()>>(std::move(listener));
+    std::scoped_lock lock(mu_);
+    std::erase_if(listeners_, [](const auto& gone) { return gone.expired(); });
+    listeners_.push_back(hold);
+    return hold;
 }
 
 std::shared_ptr<void> Mailbox::expect(std::shared_ptr<Mailbox> self) {

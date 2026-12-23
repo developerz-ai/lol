@@ -41,6 +41,7 @@ using lol::net::ClientOptions;
 using lol::net::Code;
 using lol::net::HttpsClient;
 using lol::net::Method;
+using lol::net::Next;
 using lol::test::TempDir;
 using lol::test::net::AwaitClose;
 using lol::test::net::Call;
@@ -149,7 +150,7 @@ TEST_CASE("client: the server closing mid-chunk fails the stream", "[net][client
     std::string got;
     auto res = run(ioc, client.stream({.url = server.url()}, [&](std::span<const char> c) {
         got.append(c.data(), c.size());
-        return true;
+        return Next::more;
     }));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::closed);
@@ -276,7 +277,7 @@ TEST_CASE("client: no bytes for the idle timeout is Code::timeout", "[net][clien
     const auto start = std::chrono::steady_clock::now();
     auto res = run(ioc,
                    client.stream({.url = server.url(), .idle_timeout = 150ms},
-                                 [](std::span<const char>) { return true; }));
+                                 [](std::span<const char>) { return Next::more; }));
     REQUIRE_FALSE(res.has_value());
     CHECK(res.error().code == Code::timeout);
     CHECK(std::chrono::steady_clock::now() - start < 1500ms);
@@ -310,7 +311,7 @@ TEST_CASE("client: the first byte may take longer than the idle limit, later byt
             client.stream({.url = server.url(), .idle_timeout = 150ms, .first_byte_timeout = 5s},
                           [&](std::span<const char> bytes) {
                               got.append(bytes.data(), bytes.size());
-                              return true;
+                              return Next::more;
                           }));
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().code == Code::timeout); // the second wait is an idle one
@@ -394,7 +395,7 @@ TEST_CASE("client: an error says whether the whole request had been sent", "[net
         const FakeServer server([](const Received&) {
             return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"}, Close{}};
         });
-        auto res = run(ioc, client.stream({.url = server.url()}, [](auto) { return true; }));
+        auto res = run(ioc, client.stream({.url = server.url()}, [](auto) { return Next::more; }));
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error().sent);
     }
@@ -711,7 +712,7 @@ TEST_CASE("client: request() asks for gzip and gives the decoded body", "[net][c
     CHECK(raw->header("Content-Encoding") == "gzip");
 
     // A stream is never asked for compressed: its events would arrive late.
-    auto streamed = run(ioc, client.stream({.url = server.url()}, [](auto) { return true; }));
+    auto streamed = run(ioc, client.stream({.url = server.url()}, [](auto) { return Next::more; }));
     REQUIRE(streamed.has_value());
     CHECK_FALSE(server.requests().at(2).header("Accept-Encoding").has_value());
 }
@@ -1446,7 +1447,7 @@ TEST_CASE("client: an SSE fixture streams through and parses", "[net][client][ss
                                       got.push_back(std::format(
                                           "{}|{}", ev->value().event, ev->value().data));
                                   }
-                                  return true;
+                                  return Next::more;
                               }));
         REQUIRE(res.has_value());
         CHECK(res->status == 200);
@@ -1464,7 +1465,7 @@ TEST_CASE("client: stream() collects a non-2xx body for the caller", "[net][clie
     bool called = false;
     auto res = run(ioc, client.stream({.url = server.url()}, [&](std::span<const char>) {
         called = true;
-        return true;
+        return Next::more;
     }));
     REQUIRE(res.has_value());
     CHECK(res->status == 429);
@@ -1473,7 +1474,7 @@ TEST_CASE("client: stream() collects a non-2xx body for the caller", "[net][clie
     CHECK_FALSE(called);
 }
 
-TEST_CASE("client: on_chunk returning false stops and closes", "[net][client][sse]") {
+TEST_CASE("client: Next::stop closes the connection", "[net][client][sse]") {
     const FakeServer server([](const Received&) {
         return Script{
             Send{chunked_head(200, "text/event-stream")}, Send{chunk("data: 1\n\n")}, AwaitClose{}};
@@ -1481,12 +1482,162 @@ TEST_CASE("client: on_chunk returning false stops and closes", "[net][client][ss
     asio::io_context ioc;
     HttpsClient client;
     auto res =
-        run(ioc, client.stream({.url = server.url()}, [](std::span<const char>) { return false; }));
+        run(ioc,
+            client.stream({.url = server.url()}, [](std::span<const char>) { return Next::stop; }));
     REQUIRE(res.has_value());
     for (int i = 0; i < 100 && server.peer_closes().empty(); ++i) {
         std::this_thread::sleep_for(5ms);
     }
     CHECK(server.peer_closes().size() == 1);
+}
+
+namespace {
+
+// Next::done at the piece that holds `last`, as a decoder that saw the reply's end.
+lol::net::OnChunk done_at(std::string_view last, std::string* got = nullptr) {
+    return [last, got](std::span<const char> bytes) {
+        const std::string_view piece{bytes.data(), bytes.size()};
+        if (got != nullptr) {
+            *got += piece;
+        }
+        return piece.contains(last) ? Next::done : Next::more;
+    };
+}
+
+constexpr std::string_view kDone = "data: [DONE]\n\n";
+
+// Waits for `n` connections to have been closed by the client.
+std::size_t closed_by_client(const FakeServer& server, std::size_t n) {
+    for (int i = 0; i < 1000 && server.peer_closes().size() < n; ++i) {
+        std::this_thread::sleep_for(5ms);
+    }
+    return server.peer_closes().size();
+}
+
+} // namespace
+
+TEST_CASE("client: after Next::done the connection serves the next request",
+          "[net][client][sse][pool][tls]") {
+    // Failure first: the end of a chunked body comes in a packet of its own, a millisecond after
+    // `data: [DONE]` (OpenRouter, 2026-12-23), so every step of a run connected anew.
+    const auto ca = TestCa::generate();
+    std::promise<void> seen_done;
+    std::atomic<int> requests{0};
+    const FakeServer server(
+        [&](const Received&) {
+            Script script{Send{chunked_head(200, "text/event-stream")}, Send{chunk(kDone)}};
+            if (requests++ == 0) { // the end is sent once the client has said Next::done
+                script.emplace_back(Call{[&] { seen_done.get_future().wait(); }});
+            }
+            script.emplace_back(Send{chunk("data: late\n\n") + chunk({})});
+            return script;
+        },
+        &ca);
+    const TempDir dir;
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.ca_file = ca.write_ca(dir.path()), .end_wait = 1min});
+    std::string got;
+    auto on_chunk = done_at(kDone, &got);
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, [&](std::span<const char> bytes) {
+                const auto next = on_chunk(bytes);
+                if (next == Next::done) {
+                    seen_done.set_value();
+                }
+                return next;
+            })).has_value());
+    CHECK(got == kDone); // what follows is nobody's
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, done_at(kDone))).has_value());
+    CHECK(client.stats().connects == 1);
+    CHECK(client.stats().tls_handshakes == 1);
+    CHECK(client.stats().reused == 1);
+}
+
+TEST_CASE("client: Next::done with Content-Length and with a body the close ends",
+          "[net][client][sse][pool]") {
+    const FakeServer server([](const Received& req) {
+        if (req.target == "/length") {
+            return Script{Send{http_response(200, kDone)}};
+        }
+        // No length: only the close ends it, so there is nothing to wait for.
+        return Script{Send{std::format("HTTP/1.1 200 X\r\n\r\n{}", kDone)}, AwaitClose{}};
+    });
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.end_wait = 1h});
+    REQUIRE(run(ioc, client.stream({.url = server.url("/length")}, done_at(kDone))).has_value());
+    REQUIRE(run(ioc, client.stream({.url = server.url("/length")}, done_at(kDone))).has_value());
+    CHECK(client.stats().connects == 1);
+    CHECK(client.stats().reused == 1);
+    REQUIRE(run(ioc, client.stream({.url = server.url("/close")}, done_at(kDone))).has_value());
+    CHECK(closed_by_client(server, 1) == 1); // the server never closes first
+    REQUIRE(run(ioc, client.stream({.url = server.url("/length")}, done_at(kDone))).has_value());
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: nothing that comes after Next::done is an error, and it is never pooled",
+          "[net][client][sse][pool]") {
+    const std::string after = GENERATE(std::string{},               // the server hangs up
+                                       std::string{"no chunk\r\n"}, // garbage
+                                       std::string{"0\r\n\r\nHTTP/1.1 200 X\r\n"}); // too much
+    CAPTURE(after);
+    const FakeServer server([&](const Received&) {
+        return Script{
+            Send{chunked_head(200, "text/event-stream") + chunk(kDone)}, Send{after}, Close{}};
+    });
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.end_wait = 1min});
+    std::string got;
+    const auto first = run(ioc, client.stream({.url = server.url()}, done_at(kDone, &got)));
+    REQUIRE(first.has_value());
+    CHECK(first->status == 200);
+    CHECK(got == kDone);
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, done_at(kDone))).has_value());
+    CHECK(client.stats().connects == 2);
+}
+
+TEST_CASE("client: a server that never ends its bodies is waited for once",
+          "[net][client][sse][pool]") {
+    std::atomic<int> requests{0};
+    const FakeServer server([&](const Received&) {
+        Script script{Send{chunked_head(200, "text/event-stream")}};
+        if (requests++ == 0) {
+            script.emplace_back(Send{chunk(kDone)});
+            script.emplace_back(AwaitClose{});
+        } else { // whole in one packet: only a client that no longer reads on leaves it there
+            script.emplace_back(Send{chunk(kDone) + chunk({})});
+        }
+        return script;
+    });
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.end_wait = 20ms});
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, done_at(kDone))).has_value());
+    CHECK(closed_by_client(server, 1) == 1);
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, done_at(kDone))).has_value());
+    REQUIRE(run(ioc, client.stream({.url = server.url()}, done_at(kDone))).has_value());
+    CHECK(client.stats().reused == 0);
+    CHECK(client.stats().connects == 3);
+}
+
+TEST_CASE("client: a cancel ends the wait for a body's end at once, and the reply stands",
+          "[net][client][sse][cancel]") {
+    const FakeServer server([](const Received&) {
+        return Script{Send{chunked_head(200, "text/event-stream") + chunk(kDone)}, AwaitClose{}};
+    });
+    asio::io_context ioc;
+    HttpsClient client(ClientOptions{.end_wait = 1h}); // waited out, the test would hang
+    asio::cancellation_signal cancel;
+    std::optional<bool> whole;
+    asio::co_spawn(
+        ioc,
+        client.stream({.url = server.url()},
+                      [&](std::span<const char>) {
+                          asio::post(ioc, [&] { cancel.emit(asio::cancellation_type::terminal); });
+                          return Next::done;
+                      }),
+        asio::bind_cancellation_slot(
+            cancel.slot(), [&](std::exception_ptr e, auto r) { whole = !e && r.has_value(); }));
+    ioc.run();
+    CHECK(whole == true);
+    CHECK(closed_by_client(server, 1) == 1);
 }
 
 TEST_CASE("client: cancellation mid-stream closes the socket at once, not at a timeout",
@@ -1508,7 +1659,7 @@ TEST_CASE("client: cancellation mid-stream closes the socket at once, not at a t
                                          cancelled_at = std::chrono::steady_clock::now();
                                          cancel.emit(asio::cancellation_type::terminal);
                                      });
-                                     return true;
+                                     return Next::more;
                                  }),
                    asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, auto r) {
                        REQUIRE_FALSE(e);
@@ -1545,7 +1696,7 @@ TEST_CASE("client: on_chunk cancelling inline is Code::cancelled, not an excepti
                    client.stream({.url = server.url()},
                                  [&](std::span<const char>) {
                                      cancel.emit(asio::cancellation_type::terminal);
-                                     return true;
+                                     return Next::more;
                                  }),
                    asio::bind_cancellation_slot(cancel.slot(), [&](std::exception_ptr e, auto r) {
                        REQUIRE_FALSE(e);
@@ -1572,7 +1723,7 @@ TEST_CASE("client: stream() stops reading a non-2xx body at 1 MiB", "[net][clien
     HttpsClient client;
     auto res = run(ioc,
                    client.stream({.url = server.url(), .idle_timeout = 10s},
-                                 [](std::span<const char>) { return true; }));
+                                 [](std::span<const char>) { return Next::more; }));
     REQUIRE(res.has_value());
     CHECK(res->status == 429);
     CHECK(res->body.size() == std::size_t{1} << 20U);

@@ -73,7 +73,10 @@ asio::awaitable<void> fetch(net::HttpsClient* client,
                             net::Request request,
                             std::function<bool(std::span<const char>)> on_chunk,
                             std::optional<Result>* out) {
-    out->emplace(co_await client->stream(std::move(request), std::move(on_chunk)));
+    out->emplace(
+        co_await client->stream(std::move(request), [&on_chunk](std::span<const char> piece) {
+            return on_chunk(piece) ? net::Next::more : net::Next::stop;
+        }));
 }
 
 std::string what(const std::exception_ptr& thrown) {

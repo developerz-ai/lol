@@ -20,7 +20,8 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 16> kBoolFields{{
+constexpr std::array<BoolField, 17> kBoolFields{{
+    {"effort_none", &Quirks::effort_none},
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -283,10 +284,12 @@ Quirks quirks_for_host(std::string_view host) {
     Quirks q{};
     if (host_is(host, "api.openai.com")) {
         q.max_tokens_field = MaxTokensField::max_completion_tokens;
+        q.effort_none = true;
         q.developer_role = true;
         q.prompt_cache_key = true;
     } else if (host_is(host, "openrouter.ai")) {
         q.thinking = ThinkingFormat::openrouter;
+        q.effort_none = true;
         q.replay_reasoning = true;
         q.reasoning_details = true;
         q.cache_marks = true;
@@ -371,6 +374,14 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (was_sent("cache_control") && mentions(body, "content") && wants_a_string(body)) {
         quirks.cache_marks = false;
         return quirks != before;
+    }
+    // "Reasoning is mandatory for this endpoint and cannot be disabled." (OpenRouter), "Unsupported
+    // value: 'none' is not supported with …" (OpenAI): the model always thinks, the parameter is
+    // fine.
+    if (quirks.effort_none && !ec && sent_effort(request) == "none" &&
+        (mentions(body, "reasoning") || mentions(body, "effort"))) {
+        quirks.effort_none = false;
+        return true;
     }
     if (!names_a_bad_parameter(body)) {
         return false;

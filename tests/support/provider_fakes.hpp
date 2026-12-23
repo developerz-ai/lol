@@ -134,7 +134,7 @@ public:
     }
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+    stream(net::Request request, net::OnChunk on_chunk) override {
         auto reply = next(std::move(request));
         if (auto* error = std::get_if<net::Error>(&reply)) {
             co_return std::unexpected(std::move(*error));
@@ -147,7 +147,7 @@ public:
         response.body.clear();
         for (std::size_t at = 0; at < body.size(); at += chunk_size) {
             const auto n = std::min(chunk_size, body.size() - at);
-            if (!on_chunk(std::span<const char>(body.data() + at, n))) {
+            if (on_chunk(std::span<const char>(body.data() + at, n)) != net::Next::more) {
                 break;
             }
         }

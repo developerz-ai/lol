@@ -27,6 +27,18 @@
 
 namespace lol::app {
 
+namespace {
+
+// Who a `usage` event names when no agent's reply was bought: a summary, a page read for the web
+// tool, a reply cut off.
+constexpr std::string_view kOwn = "lol";
+
+std::string model_ref(const provider::UsageRecord& record) {
+    return record.provider + "/" + record.model;
+}
+
+} // namespace
+
 std::string Fanout::clean(std::string_view text) const {
     const auto* scrubber = scrubber_.load();
     return scrubber == nullptr ? std::string{text} : scrub_text(*scrubber, text);
@@ -200,10 +212,30 @@ void Ledger::add(Totals& totals, bool& unpriced, const provider::UsageRecord& re
                  : std::optional{totals.cost_usd.value_or(0) + record.cost_usd.value_or(0)};
 }
 
-void Ledger::begin_run() {
+void Ledger::tell(Record heard) {
+    const std::scoped_lock lock(mutex_);
+    heard_ = std::move(heard);
+}
+
+void Ledger::begin_run(std::span<const store::UsageTotal> earlier, bool estimated) {
     const std::scoped_lock lock(mutex_);
     run_.clear();
     failovers_ = 0;
+    for (const auto& used : earlier) {
+        // The same model of two providers is two of these, and one here.
+        add(run_[used.model].totals,
+            run_[used.model].unpriced,
+            {.usage = {.in = used.tokens.in,
+                       .out = used.tokens.out,
+                       .cache_read = used.tokens.cached},
+             .cost_usd = used.cost_usd,
+             .estimated = estimated});
+    }
+}
+
+bool Ledger::run_estimated() const {
+    const std::scoped_lock lock(mutex_);
+    return std::ranges::any_of(run_, [](const auto& m) { return m.second.totals.estimated; });
 }
 
 std::string Ledger::by_model() const {
@@ -242,6 +274,7 @@ std::string Ledger::by_model() const {
 
 void Ledger::on_usage(const provider::UsageRecord& record) {
     double spent = 0;
+    Record heard;
     {
         const std::scoped_lock lock(mutex_);
         add(totals_, unpriced_, record);
@@ -249,9 +282,13 @@ void Ledger::on_usage(const provider::UsageRecord& record) {
         add(model.totals, model.unpriced, record);
         ceiling_usd_ += record.ceiling_usd.value_or(0);
         spent = ceiling_usd_;
+        heard = heard_;
     }
     if (record_) {
         record_(record);
+    }
+    if (heard) {
+        heard(record);
     }
     if (max_cost_usd_ && spent >= *max_cost_usd_ && !tripped_.exchange(true) && over_budget_) {
         over_budget_(spent);
@@ -315,6 +352,9 @@ void JsonObserver::on_agent(std::string_view name,
                             std::string_view model,
                             const std::vector<std::string>& files) {
     const std::scoped_lock lock(mutex_);
+    if (state != agent::AgentPhase::start) {
+        own_locked(name);
+    }
     events_.agent(name, role, state != agent::AgentPhase::start, files, model);
 }
 
@@ -323,16 +363,61 @@ void JsonObserver::on_compact(std::string_view agent, std::int64_t before, std::
     events_.compact(agent, before, after);
 }
 
+void JsonObserver::on_spent(const provider::UsageRecord& record) {
+    const std::scoped_lock lock(mutex_);
+    const auto& who = record.agent;
+    if (who.empty() || who == "judge" || who == "pulse") { // no agent: nothing claims it later
+        usage_locked(who.empty() ? kOwn : who, model_ref(record), record);
+    } else {
+        waiting_[who].push_back(record);
+    }
+}
+
+// An agent makes one call at a time, so the last bill is this reply's, and the ones before it are
+// of calls that gave none.
 void JsonObserver::on_usage(std::string_view agent,
                             std::string_view model,
                             const provider::Usage& usage) {
     const std::scoped_lock lock(mutex_);
-    events_.usage(JsonEvents::Usage{.agent = std::string{agent},
-                                    .model = std::string{model},
-                                    .in = usage.in,
-                                    .out = usage.out,
-                                    .cache_read = usage.cache_read,
-                                    .cost_usd = price_ ? price_(model, usage) : std::nullopt});
+    provider::UsageRecord bill{.usage = usage, .cost_usd = usage.cost_usd};
+    if (const auto it = waiting_.find(agent); it != waiting_.end()) {
+        bill = std::move(it->second.back());
+        it->second.pop_back();
+        own_locked(agent);
+    }
+    usage_locked(agent, model, bill);
+}
+
+void JsonObserver::settle() {
+    const std::scoped_lock lock(mutex_);
+    while (!waiting_.empty()) {
+        own_locked(std::string{waiting_.begin()->first});
+    }
+}
+
+void JsonObserver::own_locked(std::string_view agent) {
+    const auto it = waiting_.find(agent);
+    if (it == waiting_.end()) {
+        return;
+    }
+    for (const auto& record : it->second) {
+        usage_locked(kOwn, model_ref(record), record);
+    }
+    waiting_.erase(it);
+}
+
+void JsonObserver::usage_locked(std::string_view agent,
+                                std::string_view model,
+                                const provider::UsageRecord& record) {
+    const auto& u = record.usage;
+    events_.usage({.agent = std::string{agent},
+                   .model = std::string{model},
+                   .in = u.in,
+                   .out = u.out,
+                   .cache_read = u.cache_read,
+                   .cache_write = u.cache_write,
+                   .cost_usd = record.cost_usd,
+                   .cost_estimated = record.estimated});
 }
 
 void JsonObserver::on_judge(const agent::Verdict& verdict) {

@@ -13,8 +13,9 @@
 #include <string_view>
 #include <vector>
 
-// What the worktree files share (worktree.cpp opens, worktree_prune.cpp lets go, worktree_stack.cpp
-// follows a merged base): git's answers, small files, a directory's lock. Theirs alone.
+// What the worktree files share (worktree.cpp opens, worktree_prune.cpp and worktree_trash.cpp let
+// go, worktree_stack.cpp follows a merged base): git's answers, small files, a directory's lock.
+// Theirs alone.
 namespace lol::app::worktrees {
 
 [[nodiscard]] std::string_view trim(std::string_view s);
@@ -26,7 +27,8 @@ namespace lol::app::worktrees {
                                                       std::initializer_list<std::string_view> args);
 [[nodiscard]] std::expected<CommandResult, Error>
 git(const RunCommand& run, const std::filesystem::path& dir, const std::vector<std::string>& args);
-// Like git(), but a non-zero exit is an error naming the command and its stderr.
+// Like git(), but a non-zero exit is an error naming the command and its stderr, and so is an
+// output lol did not read to its end.
 [[nodiscard]] std::expected<std::string, Error>
 git_ok(const RunCommand& run,
        const std::filesystem::path& dir,
@@ -83,5 +85,21 @@ base_ref(const std::filesystem::path& root, const std::string& named, const RunC
 [[nodiscard]] bool has_own_commits(const std::filesystem::path& tree,
                                    const std::string& branch,
                                    const RunCommand& run);
+
+// A commit made on no branch: in this worktree's own history of HEAD (its reflog, which goes with
+// it), in no ref's and not in its branch's. What a rebase made on its way is not one.
+[[nodiscard]] std::expected<std::optional<std::string>, Error>
+stray_commit(const std::filesystem::path& tree, const std::string& branch, const RunCommand& run);
+
+// `dir` with its exclusive flock taken, when no live agent holds its shared one (the Worktrees
+// lease): held while the worktree is moved or emptied, so no agent opens it meanwhile and no other
+// lol does the same. nullopt = somebody holds it. One that cannot be locked (NFS), or opened,
+// counts as free: the other checks still apply.
+[[nodiscard]] std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir);
+
+// What began in `tree`, or shows in no status of it: asked right before it is moved or emptied.
+// `head` = its commit as it was looked at. nullopt = nothing.
+[[nodiscard]] std::optional<std::string>
+in_use_now(const std::filesystem::path& tree, const std::string& head, const RunCommand& run);
 
 } // namespace lol::app::worktrees

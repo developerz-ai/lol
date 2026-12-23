@@ -29,3 +29,5 @@
 - A worker that needs more hands or a file it does not own asks main by mail; main reassigns.
 
 2026-12-18
+
+**Amended 2026-12-23 (v1.3): the trash empties itself.** "lol deletes none" above left one build dir per merged worktree to the user, gigabytes each. What it says of a check made beforehand still holds, so there is none: a day after the move each file is looked at right before its own unlink, and goes only when its bytes are in the commit its branch holds, or when what makes it again is known and nobody has written it since the move. Directories go only when empty, no branch is deleted, and whatever is left stays and is named ([06](../idea/06-worktrees-and-queues.md) § Removal).

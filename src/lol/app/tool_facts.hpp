@@ -51,15 +51,10 @@ struct PrEvent {
 [[nodiscard]] std::vector<int> merges_asked(const provider::ToolCall& call,
                                             const provider::ToolResult& result);
 
-// A command of a `bash` call that changed the files checks run on: a git verb that does (`merge`,
-// `pull`, `restore`), `sed -i` or `patch`.
-struct TreeChange {
-    std::string dir{};    // where it did, seen from the directory the line begins in
-    bool checked = false; // the line ran a check before it: `make test && git pull`
-};
-
-// In order. What a script does inside is not seen.
-[[nodiscard]] std::vector<TreeChange> tree_changes(const provider::ToolCall& call);
+// The directories the commands of a `bash` call run in, and those of them it runs a check in, seen
+// from the one the line begins in (empty).
+[[nodiscard]] std::vector<std::string> dirs_worked_in(const provider::ToolCall& call);
+[[nodiscard]] std::vector<std::string> dirs_checked_in(const provider::ToolCall& call);
 
 // The paths a `bash` call gives to `git worktree add`, as it writes them.
 [[nodiscard]] std::vector<std::string> opened_trees(const provider::ToolCall& call);
@@ -81,8 +76,10 @@ struct EditFact {
 struct CheckFact {
     std::string command;       // `cd app && make test`, without where its output went
     std::optional<int> exit{}; // unset: the shell line hides it (`make test || true`)
-
-    bool operator==(const CheckFact&) const = default;
+    // Nothing else on the line ran before the last of its checks, or after the first of them.
+    bool first = true;
+    bool last = true;
+    std::vector<std::string> dirs{}; // it ran in, as dirs_checked_in() has them
 };
 
 // The checks `call` ran, or may have run, in order. `shown` names a directory of the line (empty:

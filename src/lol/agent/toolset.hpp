@@ -23,8 +23,8 @@ struct LocalTool {
 };
 
 // One agent's tool surface: the base toolbox (slice 06's registry) plus local tools, narrowed
-// to what the role may use. Unknown names go to the base, which owns repair and the
-// "unknown tool" answer.
+// to what the role may use. defs() is the one list: what is not in it is refused, by any name the
+// executor's repair would take for it.
 class ToolSet final : public Toolbox {
 public:
     ToolSet(Toolbox& base, std::vector<LocalTool> local);
@@ -64,9 +64,11 @@ public:
                                              const CallContext& ctx) override;
 
 private:
-    // Both match a name by any spelling the executor's repair accepts (case, separators).
+    // Both take a tool's own name, in any case and with any separators.
     [[nodiscard]] bool visible(std::string_view name) const;
     [[nodiscard]] const LocalTool* local(std::string_view name) const;
+    [[nodiscard]] CallOutcome refusal(const provider::ToolCall& call,
+                                      std::span<const std::string> offered) const;
 
     Toolbox& base_;
     // Taken once: the tool block is part of the cached prefix, so it never changes mid-run.

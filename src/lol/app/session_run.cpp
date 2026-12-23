@@ -9,6 +9,7 @@
 #include "lol/app/session.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
+#include "lol/ui/format.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
@@ -33,6 +34,21 @@ namespace fs = std::filesystem;
 namespace asio = boost::asio;
 
 namespace {
+
+asio::awaitable<std::vector<agent::CheckFact>>
+judge_checks(asio::awaitable<std::vector<CheckList::Check>> checks) {
+    const auto now = co_await std::move(checks);
+    co_return for_judge(now);
+}
+
+std::vector<PastCheck> past(const std::vector<CheckList::Check>& checks) {
+    std::vector<PastCheck> out;
+    out.reserve(checks.size());
+    for (const auto& check : checks) {
+        out.push_back({.command = check.command, .exit = check.exit});
+    }
+    return out;
+}
 
 constexpr std::size_t kNamed = 5; // of what a run leaves, in a line under its question
 
@@ -501,9 +517,7 @@ Outcome Session::run_input(const std::string& line,
         return std::move(*refused);
     }
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
-    // `/goal x` is a new goal; the same words without it are part of the one that is open.
-    if (auto open = unfinished();
-        open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
+    if (auto open = unfinished(); open && adds_to_open_run(invocation)) {
         const auto said = agent::attach_files(line, root);
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
@@ -608,8 +622,24 @@ std::string Session::command_model(const std::string& named) {
 
 Outcome Session::run(Work work) {
     const auto began = std::chrono::system_clock::now();
+    const auto at_work_since = std::chrono::steady_clock::now();
     reload_at_run_start();
     const auto before_run = unfinished();
+    auto& before_now = work.run.so_far; // of a run that goes on
+    const auto earlier = earlier_of(before_now);
+    ledger_->begin_run(earlier.by_model, earlier.estimated);
+    if (resumed_ && launch_.run.max_cost_usd && (earlier.tokens > 0 || before_now.older)) {
+        const bool known = earlier.cost_usd && !before_now.older;
+        fanout_.on_notice(
+            std::format("{} before now; --max-cost counts only what this lol spends",
+                        known ? std::format("This run cost {}{}",
+                                            earlier.estimated ? "~" : "",
+                                            ui::show::money(earlier.cost_usd.value_or(0)))
+                              : "Nobody knows what this run cost"));
+    }
+    if (!before_now.usage_after) {
+        begin_bill(before_now);
+    }
     catalog_->begin_run();
     staff_board_->begin_run();
     staffed_->begin_run();
@@ -618,7 +648,7 @@ Outcome Session::run(Work work) {
         looked_for_others_ = false;
         told_of_.clear();
     }
-    ledger_->begin_run();
+    hub_->begin_run();
     for (const auto& p : providers_) { // lol can stay open for days
         if (catalog_->stale(p.name)) {
             refresh_list(p.name);
@@ -627,7 +657,17 @@ Outcome Session::run(Work work) {
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
-    facts_->begin(work.run.plan, work.run.prs); // a run that goes on keeps the PRs it had
+    // A run that goes on keeps the PRs it had and what it did.
+    facts_->begin(work.run.plan, work.run.prs, before_now);
+    const auto so_far = [&] {
+        auto out = before_now;
+        out.files = facts_->files();
+        add_checks(out.checks, past(facts_->checks()));
+        out.worked += std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - at_work_since);
+        out.estimated = ledger_->run_estimated();
+        return out;
+    };
     const bool judged = work.run.judged;
     const auto model = command_model(work.run.model);
     // Its own model goes with the run until it is done, however often it stops.
@@ -692,7 +732,8 @@ Outcome Session::run(Work work) {
                                   .stop_commit = work.run.stop_commit,
                                   .decided = decided(),
                                   .prs = facts_->ledger().entries(),
-                                  .begun = begun()});
+                                  .begun = begun(),
+                                  .so_far = so_far()});
     };
     std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
                                         hive_->send_tool("main")};
@@ -829,6 +870,11 @@ Outcome Session::run(Work work) {
     mark(work.run.gaps);
     // News about a run that stopped does not end that run: its status stays what it was.
     const bool aside = work.wake && before_run;
+    if (aside) { // nor would it say that lol was killed in the middle of the news
+        auto open = *before_run;
+        open.so_far.killed = true;
+        set_unfinished(std::move(open));
+    }
     save_work(aside ? "" : "active");
 
     if (work.wake) {
@@ -892,6 +938,8 @@ Outcome Session::run(Work work) {
             .running = [&s] { return s.background_work(); },
             .loosened = std::move(loose),
             .hosts = std::move(named_hosts),
+            .checks =
+                [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
             // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
             // main's already has had its tries.
             .strongest =
@@ -920,6 +968,7 @@ Outcome Session::run(Work work) {
         const std::scoped_lock lock(agent_mutex_);
         agent_ = nullptr;
         closing = closing_;
+        stop_look_ = {}; // an Esc from here on is for it
     }
     // Else it ended before it could change anything.
     const bool recorded = tools.recorded() && work.run.user_work.has_value();
@@ -1003,7 +1052,9 @@ Outcome Session::run(Work work) {
                         .decided = decided(),
                         .prs = facts_->ledger().entries(),
                         .begun = begun(),
-                        .asked = needs_input};
+                        .asked = needs_input,
+                        // What news did is added below, to the run it is of.
+                        .so_far = work.wake ? before_now : so_far()};
         if (work.wake && needs_input) {
             // A woken run that stopped to ask is what the next line answers (017). An older run
             // it woke beside goes on inside it: its goal, items and record stand.
@@ -1021,6 +1072,7 @@ Outcome Session::run(Work work) {
                 left.start_commit = older->start_commit;
                 left.started_at = older->started_at;
                 left.begun = left.begun || older->begun;
+                left.so_far = older->so_far;
                 left.decided.insert(
                     left.decided.begin(), older->decided.begin(), older->decided.end());
             }
@@ -1036,6 +1088,12 @@ Outcome Session::run(Work work) {
         open->prs = facts_->ledger().entries(); // what news did to its PRs is the run's, too
         if (work.wake) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
+            const auto news = so_far();
+            add_files(open->so_far.files, news.files);
+            add_checks(open->so_far.checks, news.checks);
+            open->so_far.worked += news.worked;
+            open->so_far.estimated = open->so_far.estimated || news.estimated;
+            open->so_far.killed = before_run && before_run->so_far.killed; // it was not
             if (!open->stop_commit.empty() && open->stop_commit != before.commit) {
                 open->start_commit = before.commit; // the user committed before the news came
                 open->started_at = work.run.started_at;
@@ -1083,6 +1141,14 @@ Outcome Session::run(Work work) {
             fanout_.on_text("main", below);
             fanout_.finish_text("main");
         }
+    }
+    if (!closing) {
+        std::stop_token stop;
+        {
+            const std::scoped_lock lock(agent_mutex_);
+            stop = stop_look_.get_token();
+        }
+        facts_->look(stop); // the report tells how its checks stand
     }
     listen_for_news();
     return out;

@@ -4,7 +4,9 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/command_line.hpp"
+#include "lol/app/toolbox.hpp"
 #include "lol/config/project.hpp"
+#include "lol/tools/workers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -72,6 +74,63 @@ std::string tree_of(const std::string& dir, const fs::path& root) {
     const auto at = dir.rfind(kTrees);
     return at == std::string::npos ? root.string()
                                    : dir.substr(0, dir.find('/', at + kTrees.size()));
+}
+
+// The checkouts a call may write to; none when it only reads.
+std::set<std::string>
+trees_written_by(const provider::ToolCall& call, const std::string& home, const fs::path& root) {
+    std::set<std::string> out;
+    const auto* const path = call.args.if_contains("path");
+    if (only_reads(call)) {
+        return out;
+    }
+    if (call.name == "bash" || call.name == "mcp") {
+        out.insert(tree_of(home, root));
+        for (const auto& dir : dirs_worked_in(call)) {
+            out.insert(tree_of(after_cd(home, dir), root));
+        }
+    } else if ((call.name == "edit" || call.name == "write") && path != nullptr &&
+               path->is_string()) {
+        out.insert(tree_of(after_cd(home, std::string_view{path->get_string()}), root));
+    }
+    return out;
+}
+
+// The id a command goes on under in the background, as the bash tool tells it (`… as bg_1 (pgid
+// 7)`, `task bg_1 started (pgid 7)`); empty when it has ended.
+std::string left_running(std::string_view result) {
+    auto text = result.substr(0, result.find(" (pgid "));
+    if (text.size() == result.size() || agent::bash_exit_code(result)) {
+        return {};
+    }
+    constexpr std::string_view kStarted = " started";
+    text.remove_suffix(text.ends_with(kStarted) ? kStarted.size() : 0);
+    return std::string{text.substr(text.rfind(' ') + 1)};
+}
+
+Patience from_now(const std::stop_token& stop) {
+    return {.until = std::chrono::steady_clock::now() + kLookBound, .stop = stop};
+}
+
+// What is not as it was around the check.
+Told<CheckList::Since> since_look(TreeReader& reader,
+                                  const CheckList::Look& look,
+                                  const std::map<fs::path, Told<TreePrint>>& now,
+                                  const Patience& patience) {
+    if (!look.why.empty()) {
+        return std::unexpected(look.why);
+    }
+    const auto& files = now.at(look.after->top);
+    if (!files) {
+        return std::unexpected(files.error());
+    }
+    auto after = reader.changed(*look.after, *files, patience);
+    auto before =
+        look.before == look.after ? after : reader.changed(*look.before, *files, patience);
+    if (!before || !after) {
+        return std::unexpected(before ? after.error() : before.error());
+    }
+    return CheckList::Since{.before = std::move(*before), .after = std::move(*after)};
 }
 
 // `dir` as a reader at the repo's root would write it, empty for the root.
@@ -196,18 +255,32 @@ int pr_named(std::string_view brief) {
     return 0;
 }
 
-void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs) {
+void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar so_far) {
     ledger_.reset(std::move(prs));
     const std::scoped_lock lock(mutex_);
     plan_ = std::move(from);
+    files_ = std::move(so_far.files);
+    earlier_checks_ = std::move(so_far.checks);
     begun_ = false;
     // main has none in flight now; an agent in the background works on into this run.
     std::erase_if(calls_, [](const auto& entry) { return entry.first.first == "main"; });
     checks_ = {};
     trees_.clear();
-    for (auto& [key, pending] : calls_) {
-        pending.changes = 0; // counted from here
-    }
+}
+
+std::vector<FileChange> RunFacts::files() const {
+    const std::scoped_lock lock(mutex_);
+    return files_;
+}
+
+std::vector<PastCheck> RunFacts::earlier_checks() const {
+    const std::scoped_lock lock(mutex_);
+    auto out = earlier_checks_;
+    const auto now = checks_.checks();
+    std::erase_if(out, [&](const PastCheck& past) {
+        return std::ranges::contains(now, past.command, &CheckList::Check::command);
+    });
+    return out;
 }
 
 bool RunFacts::is_scratch(const std::string& path) const {
@@ -246,8 +319,16 @@ bool RunFacts::work_begun() const {
 
 void RunFacts::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
-    calls_.insert_or_assign({std::string{agent}, call.id},
-                            Pending{.call = call, .changes = checks_.changes(), .at = clock_()});
+    Pending fresh{.call = call,
+                  .agent = std::string{agent},
+                  .home = home_locked(agent),
+                  .started = ++started_,
+                  .at = clock_()};
+    if (fresh.trees = trees_written_by(call, fresh.home, root_); !fresh.trees.empty()) {
+        ++writers_;
+        meet_locked(fresh);
+    }
+    calls_.insert_or_assign({std::string{agent}, call.id}, std::move(fresh));
     // A review whose brief names no sha inspects the head the PR has now, not the one it has
     // when the report comes: a push meanwhile makes it a review of an older head.
     if (call.name == "task" && text_arg(call, "role") == "review") {
@@ -269,12 +350,16 @@ void RunFacts::on_tool_result(std::string_view agent, const provider::ToolResult
             return;
         }
         const auto& call = node.mapped().call;
-        note_checks_locked(agent, node.mapped(), result);
+        note_checks_locked(node.mapped(), result);
         note_trees_locked(agent, call, result);
         const auto prs = prs_of(agent, call, result);
         learned = ledger_facts_locked(agent, call, result, prs);
         review_heads_.erase({std::string{agent}, result.call_id});
         note_result_locked(agent, call, result, prs);
+        if (auto task = left_running(result.content);
+            call.name == "bash" && !task.empty() && over_.erase(task) == 0) {
+            left_.insert_or_assign(std::move(task), std::move(node.mapped()));
+        }
     }
     for (const auto& entry : learned) {
         ledger_.upsert(entry);
@@ -303,42 +388,204 @@ void RunFacts::note_trees_locked(std::string_view agent,
     }
 }
 
-void RunFacts::note_checks_locked(std::string_view agent,
-                                  const Pending& pending,
-                                  const provider::ToolResult& result) {
-    const auto& call = pending.call;
-    const auto home = home_locked(agent);
-    std::map<std::string, bool> changed; // by tree: a check of the line ran before
-    for (const auto& change : tree_changes(call)) {
-        changed[tree_of(after_cd(home, change.dir), root_)] = change.checked;
-    }
-    if (const auto edit = edit_fact(call, result); edit && !is_scratch(edit->path)) {
-        changed[tree_of(after_cd(home, edit->path), root_)] = true;
-    }
-    std::set<std::string> brought; // `git pull && make test` checked what it brought
-    for (const auto& [tree, checked] : changed) {
-        if (!checked && !checks_.changed_since(tree, pending.changes)) {
-            brought.insert(tree);
+void RunFacts::meet_locked(Pending& fresh) {
+    const auto meets = [&fresh](Pending& other) {
+        if (std::ranges::any_of(other.trees,
+                                [&](const std::string& t) { return fresh.trees.contains(t); })) {
+            fresh.beside = other.beside = true;
         }
-        checks_.changed(tree);
-    }
-    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
-    const auto shown = [&](const std::string& dir) {
-        return from_root(after_cd(home, dir), root_);
     };
-    for (const auto& check : check_facts(call, result, shown)) {
-        constexpr std::string_view kCd = "cd ";
-        const std::string_view name = check.command;
-        const auto dir =
-            name.starts_with(kCd)
-                ? after_cd(root_.string(), name.substr(kCd.size(), name.find(" && ") - kCd.size()))
-                : root_.string();
-        const auto tree = tree_of(dir, root_);
-        const CheckList::Start start{.changes = brought.contains(tree) ? checks_.changes()
-                                                                       : pending.changes,
-                                     .at = pending.at};
-        if (checks_.ran(check, tree, start, took) && check.exit) {
-            gates_.insert_or_assign(std::string{agent}, checks_.checks().back().command);
+    for (auto& [_, other] : calls_) {
+        meets(other);
+    }
+    for (auto& [_, other] : left_) {
+        meets(other);
+    }
+}
+
+void RunFacts::starts(const std::string& agent,
+                      const std::string& call,
+                      const fs::path& cwd,
+                      const std::stop_token& stop) {
+    const std::pair key{agent, call};
+    std::map<std::string, CheckList::Look> looks;
+    {
+        const std::scoped_lock lock(mutex_);
+        const auto it = calls_.find(key);
+        if (it == calls_.end() || !reader_) {
+            return;
+        }
+        it->second.home = cwd.string();
+        for (const auto& dir : dirs_checked_in(it->second.call)) {
+            looks.try_emplace(dir);
+        }
+    }
+    const auto patience = from_now(stop);
+    for (auto& [dir, look] : looks) {
+        const auto where = after_cd(cwd.string(), dir);
+        if (!where.starts_with('/') || where.find_first_of("$`*") != where.npos) {
+            look.why = "it ran in a folder only the shell knows";
+        } else if (auto print = reader_->read(where, patience); print) {
+            look.before = std::move(*print);
+        } else {
+            look.why = std::move(print.error());
+        }
+    }
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = calls_.find(key); it != calls_.end()) {
+        it->second.looks = std::move(looks);
+        it->second.at = clock_();
+    }
+}
+
+void RunFacts::ended(const std::string& agent,
+                     const std::string& call,
+                     std::string_view result,
+                     const std::stop_token& stop) {
+    const std::pair key{agent, call};
+    std::optional<Pending> pending;
+    bool gate = false;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (const auto it = calls_.find(key); it != calls_.end()) {
+            pending = it->second;
+            pending->as_of = writers_;
+            pending->over = clock_();
+        }
+        gate = gates_.contains(agent);
+    }
+    if (!pending || !reader_) {
+        return;
+    }
+    if (pending->looks.empty()) {
+        // An agent's newest check goes with the PR it opens or reads next, as it stands then.
+        if (gate && (pending->call.name == "pr" ||
+                     text_arg(pending->call, "command").contains("gh pr create"))) {
+            look(stop);
+        }
+        return;
+    }
+    if (!agent::bash_exit_code(result)) {
+        return; // it goes on in the background: task_ended()
+    }
+    look_after(*pending, stop);
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = calls_.find(key); it != calls_.end()) {
+        pending->beside = it->second.beside;
+        it->second = std::move(*pending);
+    }
+}
+
+void RunFacts::task_ended(const std::string& task,
+                          std::string result,
+                          const std::stop_token& stop) {
+    std::optional<Pending> pending;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (const auto it = left_.find(task); it != left_.end()) {
+            pending = it->second;
+            pending->as_of = ++writers_; // it may have written until now
+            pending->over = clock_();
+        } else {
+            over_.insert(task); // before the call that started it did, or none of this record's
+        }
+    }
+    if (!pending) {
+        return;
+    }
+    if (reader_) {
+        look_after(*pending, stop);
+    }
+    const std::scoped_lock lock(mutex_);
+    if (const auto node = left_.extract(task); !node.empty()) {
+        pending->beside = node.mapped().beside;
+        note_checks_locked(*pending, {.call_id = {}, .content = std::move(result)});
+    }
+}
+
+void RunFacts::look_after(Pending& pending, const std::stop_token& stop) {
+    const auto patience = from_now(stop);
+    for (auto& [dir, look] : pending.looks) {
+        if (!look.before) {
+            continue;
+        }
+        auto after = reader_->read(after_cd(pending.home, dir), patience);
+        auto during = after ? reader_->changed(*look.before, *after, patience)
+                            : Told<Files>{std::unexpected(after.error())};
+        if (during) {
+            look.after = std::move(*after);
+            look.during = std::move(*during);
+        } else {
+            look.why = std::move(during.error());
+        }
+    }
+}
+
+void RunFacts::look(const std::stop_token& stop) {
+    std::vector<CheckList::Entry> held;
+    std::uint64_t as_of = 0;
+    {
+        const std::scoped_lock lock(mutex_);
+        held = checks_.entries();
+        as_of = writers_;
+    }
+    if (!reader_) {
+        return;
+    }
+    const auto patience = from_now(stop);
+    std::map<fs::path, Told<TreePrint>> now; // by checkout
+    for (const auto& entry : held) {
+        for (const auto& look : entry.ran.looks) {
+            if (look.after && !now.contains(look.after->top)) {
+                now.emplace(look.after->top, reader_->read(look.after->top, patience));
+            }
+        }
+    }
+    for (const auto& entry : held) {
+        std::vector<Told<CheckList::Since>> since;
+        for (const auto& look : entry.ran.looks) {
+            since.push_back(since_look(*reader_, look, now, patience));
+        }
+        auto standing = standing_of(entry.check, entry.ran, since);
+        const auto seen = std::ranges::find_if(
+            entry.ran.looks, [](const auto& look) { return look.after.has_value(); });
+        if (!standing.files.empty() && seen != entry.ran.looks.end()) {
+            standing.committed = reader_->committed(seen->after->top, standing.files, patience);
+        }
+        const std::scoped_lock lock(mutex_);
+        checks_.stands(entry, std::move(standing), as_of);
+    }
+}
+
+boost::asio::awaitable<std::vector<CheckList::Check>>
+checks_now(std::shared_ptr<RunFacts> facts, boost::asio::any_io_executor pool) {
+    co_return co_await tools::offload(pool, [facts](const std::stop_token& stop) {
+        facts->look(stop);
+        return facts->checks();
+    });
+}
+
+void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolResult& result) {
+    const auto shown = [&](const std::string& dir) {
+        return from_root(after_cd(pending.home, dir), root_);
+    };
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+        pending.over.value_or(clock_()) - pending.at);
+    for (const auto& check : check_facts(pending.call, result, shown)) {
+        CheckList::Ran ran{.line = text_arg(pending.call, "command"),
+                           .started = pending.started,
+                           .took = took,
+                           .beside = pending.beside,
+                           .as_of = pending.as_of};
+        for (const auto& dir : check.dirs) {
+            if (const auto look = pending.looks.find(dir); look != pending.looks.end()) {
+                ran.looks.push_back(look->second);
+                auto& seen = ran.looks.back();
+                seen.why = seen.after || !seen.why.empty() ? seen.why : "its end was not seen";
+            }
+        }
+        if (checks_.ran(check, std::move(ran)) && check.exit) {
+            gates_.insert_or_assign(pending.agent, checks_.checks().back().command);
         }
     }
 }
@@ -351,7 +598,17 @@ std::string RunFacts::home_locked(std::string_view agent) const {
 
 std::vector<CheckList::Check> RunFacts::checks() const {
     const std::scoped_lock lock(mutex_);
-    return checks_.checks();
+    return checks_locked();
+}
+
+std::vector<CheckList::Check> RunFacts::checks_locked() const {
+    auto out = checks_.checks();
+    for (auto& check : out) {
+        if (check.standing.still == Still::holds && check.as_of != writers_) {
+            check.standing = {.why = "lol did not look at the files again"};
+        }
+    }
+    return out;
 }
 
 void RunFacts::note_result_locked(std::string_view agent,
@@ -362,6 +619,10 @@ void RunFacts::note_result_locked(std::string_view agent,
     begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
     if (const auto edit = edit_fact(call, result)) {
         note_file_locked(edit->path, call.name == "write");
+        if (!is_scratch(edit->path)) {
+            add_files(files_,
+                      {{.path = edit->path, .added = edit->added, .removed = edit->removed}});
+        }
     }
     for (const auto& pr : prs) {
         note_pr_locked(pr.number, pr.merged);
@@ -390,11 +651,12 @@ std::vector<agent::PrEntry> RunFacts::ledger_facts_locked(std::string_view agent
                                                           const std::vector<PrEvent>& prs) {
     std::vector<agent::PrEntry> out;
     const std::string_view said = result.content;
-    // The agent's newest check goes with the PR it opens or reads next, as its checkout stands now.
+    // The agent's newest check goes with the PR it opens or reads next, but not when files changed
+    // since. Where nobody could look it does: its own row says what is not known.
     const auto with_gate = [&](agent::PrEntry entry) {
         if (const auto gate = gates_.find(agent); gate != gates_.end()) {
-            for (const auto& check : checks_.checks()) {
-                if (check.command == gate->second && !check.stale) {
+            for (const auto& check : checks_locked()) {
+                if (check.command == gate->second && check.standing.files.empty()) {
                     entry.gate_cmd = check.command;
                     entry.gate_exit = check.exit;
                 }

@@ -16,11 +16,21 @@ export function heavyWrap(
   env: Env = process.env,
   which: (tool: string) => string | null = (tool) => Bun.which(tool),
 ): readonly string[] {
-  if (env['GITHUB_ACTIONS'] !== undefined) return argv; // a CI runner is the job's own box
-  if (env[HOLD] !== undefined) return argv; // already holding a slot
+  if (inSlot(env)) return argv;
   if (which('heavy') === null) return argv;
   return ['heavy', ...argv];
 }
+
+/** Inside a slot already, or on a CI runner, the job's own box: nothing queues. */
+export const inSlot = (env: Env): boolean =>
+  env['GITHUB_ACTIONS'] !== undefined || env[HOLD] !== undefined;
+
+/** Who a waiting run waits for, from the line heavy says; undefined when it does not name them. */
+export const holders = (log: string): string | undefined =>
+  /(?:held by|running:) (.+?)(?: — |$)/m.exec(log)?.[1];
+
+/** How many times a waiting run looks whether heavy has said why, before it says so without. */
+const MAX_LOOKS = 10;
 
 export interface SlotOptions {
   /** What the queue shows. */
@@ -63,10 +73,24 @@ export async function takeSlot(o: SlotOptions): Promise<Slot | undefined> {
   const stop = (): void => holder.kill('SIGTERM');
   if (signal.aborted) stop();
   signal.addEventListener('abort', stop);
-  const slow = setTimeout(
-    () => o.say(`waiting for a heavy slot (${o.logFile} says for whom)`),
-    o.sayAfterMs ?? 3000,
-  );
+  // heavy itself takes seconds to start on a full box: its line, which names them, is waited for.
+  const every = o.sayAfterMs ?? 3000;
+  let looks = 0;
+  const tell = (): void => {
+    const log = readFileSync(o.logFile, 'utf8');
+    looks += 1;
+    if (log === '' && looks < MAX_LOOKS) {
+      slow = setTimeout(tell, every);
+      return;
+    }
+    const who = holders(log);
+    o.say(
+      who === undefined
+        ? `waiting for a heavy slot (${o.logFile} says for whom)`
+        : `waiting for a heavy slot, held by ${who}`,
+    );
+  };
+  let slow = setTimeout(tell, every);
   let said = '';
   try {
     const reader = holder.stdout.getReader();

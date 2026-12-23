@@ -42,8 +42,8 @@ public:
     virtual void finish(EventSink& out) = 0;
 
     // The dialect's last event has been seen (Anthropic `message_stop`, Chat `[DONE]`, Responses
-    // `response.completed`/`incomplete`): the reply is whole, and nothing more is read, so a
-    // connection that fails after it costs nothing.
+    // `response.completed`/`incomplete`): the reply is whole, and nothing that follows
+    // counts, so a connection that fails after it costs nothing.
     [[nodiscard]] virtual bool done() const = 0;
 };
 

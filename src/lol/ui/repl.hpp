@@ -172,7 +172,11 @@ public:
 
     // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
     [[nodiscard]] std::vector<Completion> completions_for(std::string_view before_cursor) const;
-    void on_input(std::string_view input);
+    // It draws (Screen::editor_draws, with what that returns), and it has drawn.
+    [[nodiscard]] std::size_t on_draw(std::string_view input, std::size_t rows);
+    void on_drawn(std::size_t rows, Cell cursor);
+    // The terminal's answer to where the cursor is.
+    void on_cursor(std::size_t row);
     // What a paste (its raw bytes) puts on the prompt that now holds `input`: the text or its mark.
     [[nodiscard]] const std::string& on_paste(std::string_view bytes, std::string_view input);
 

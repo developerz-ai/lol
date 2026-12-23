@@ -272,7 +272,7 @@ private:
     }
 
     void add_reasoning(boost::json::object& body) const {
-        const auto level = detail::effort(request_.reasoning, q_.efforts);
+        const auto level = detail::effort(request_, q_);
         switch (q_.thinking) {
         case ThinkingFormat::openai:
             if (!level.empty()) {
@@ -292,14 +292,14 @@ private:
                 thinking["clear_thinking"] = false;
             }
             body["thinking"] = std::move(thinking);
-            if (!level.empty()) {
+            if (!level.empty() && !thinking_off()) {
                 body["reasoning_effort"] = level; // unsaid, it is the dearest
             }
             break;
         }
         case ThinkingFormat::qwen:
-            if (request_.reasoning != Reasoning::off) {
-                body["enable_thinking"] = true;
+            if (request_.reasoning != Reasoning::off || request_.reasons) {
+                body["enable_thinking"] = request_.reasoning != Reasoning::off;
             }
             break;
         case ThinkingFormat::none:

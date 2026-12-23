@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -91,6 +92,31 @@ TEST_CASE("app ledger: an estimated cost marks the total, it does not blank it",
     unpriced.cost_usd.reset(); // no price: there is nothing to estimate with
     ledger.on_usage(unpriced);
     CHECK_FALSE(ledger.totals().cost_usd);
+}
+
+TEST_CASE("app ledger: a run that goes on has its models from before, the cap has not", "[app]") {
+    Ledger ledger(10.0, {}, {});
+    store::UsageTotal a;
+    a.model = "p/a";
+    a.cost_usd = 4.0;
+    store::UsageTotal c;
+    c.model = "p/c";
+    c.tokens.in = 20;
+    const std::vector<store::UsageTotal> before{a, c};
+    ledger.begin_run(before);
+    CHECK_FALSE(ledger.run_estimated());
+    ledger.on_usage(spent("p/a", 1.0, false));
+    CHECK(ledger.by_model() == "models: a $5.00 · c 20 tok");
+    CHECK(ledger.totals().cost_usd == 1.0);
+    CHECK(ledger.left_usd() == 9.0);
+
+    ledger.on_usage(spent("p/b", 0.5, true));
+    CHECK(ledger.run_estimated());
+    ledger.begin_run(); // the next one is not
+    CHECK_FALSE(ledger.run_estimated());
+    CHECK(ledger.totals().estimated);
+    ledger.begin_run(before, true);
+    CHECK(ledger.run_estimated());
 }
 
 namespace {

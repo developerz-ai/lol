@@ -118,7 +118,6 @@ jobs:
             *) version=0.0.0-ci.$GITHUB_RUN_NUMBER ;;
           esac
           mkdir -p build .vcpkg-cache .ccache-musl .vcpkg-root
-          trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache .ccache-musl .vcpkg-root' EXIT # the container writes as root
           # Pinned, so that no registry or mirror can hand the release build another image.
           image=$(sh ci/pull-image.sh alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2)
           docker run --rm -v "$PWD:/src" -w /src \

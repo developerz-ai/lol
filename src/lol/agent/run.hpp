@@ -94,6 +94,9 @@ struct Judging {
     std::function<boost::asio::awaitable<std::string>()> loosened{};
     // The hosts it put into the code so far (Evidence::hosts), asked for beside that.
     std::function<boost::asio::awaitable<std::string>()> hosts{};
+    // The run's checks, held against the files as they are now, whoever changed them
+    // (Evidence::checks). Asked before each verdict.
+    std::function<boost::asio::awaitable<std::vector<CheckFact>>()> checks{};
     // How long the first wait for what still runs lasts, each one after it twice as long: one that
     // keeps printing and never reports (a server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};

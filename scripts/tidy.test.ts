@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
 import { TIDY_MAJOR } from './lib/llvm';
+import { tryLock } from './lib/lock';
 import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
 import {
   compileEntries,
@@ -24,6 +26,7 @@ import {
   lint,
   report,
   selfTest,
+  takeTurn,
   tidy,
 } from './tidy';
 
@@ -275,6 +278,100 @@ describe('lint', () => {
   });
 });
 
+describe('the turn', () => {
+  test('all in the cache: none is asked for; one file that is not: one, before its analysis', async () => {
+    const c = await checkout(['a.cpp', 'b.cpp'], () => ({}));
+    const seen: number[] = [];
+    const turn = async (): Promise<void> => {
+      seen.push(c.tidied.length);
+    };
+    const deps = { ...c.deps, turn };
+    await lint(c.files, deps);
+    expect(seen).toEqual([0]);
+    expect(flags(await lint(c.files, deps))).toEqual([
+      [true, true],
+      [true, true],
+    ]);
+    expect(seen).toEqual([0]);
+  });
+
+  /** bin/tidy on a checkout with two files, on a box without `heavy`; `during` holds an analysis. */
+  async function command(during: () => Promise<void>) {
+    const c = await checkout(['a.cpp', 'b.cpp'], () => ({}));
+    const tool = join(root, 'llvm/clang-tidy-22');
+    put(tool, '\x7fELF');
+    let analysed = 0;
+    const said: string[] = [];
+    const runner: LintDeps['run'] = async (argv, options) => {
+      if (argv[0] === 'ldd') return { ...(await c.deps.run(argv)), stdout: 'statically linked' };
+      if (argv.some((a) => a.includes('canary'))) return fakeRunner(honest).run(argv, options);
+      if (argv[0] === tool) {
+        analysed += 1;
+        await during();
+      }
+      return c.deps.run(argv, options);
+    };
+    const start = (env: Record<string, string> = {}) =>
+      tidy(['--preset', 'debug', ...c.files.keys()], {
+        root,
+        run: runner,
+        env: { XDG_CACHE_HOME: join(root, 'xdg'), LOL_JOBS: '2', ...env },
+        which: (name) => (name === 'heavy' ? null : tool),
+        queue: { say: (text) => said.push(text) },
+      });
+    return { start, said, analysed: () => analysed };
+  }
+
+  test('two runs at once: the second says whom it waits for, then takes the results of the first', async () => {
+    let open = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const c = await command(() => gate);
+    const first = c.start();
+    while (c.analysed() < 2) await Bun.sleep(1);
+    const second = c.start();
+    while (c.said.length === 0) await Bun.sleep(1);
+    expect(c.said).toEqual([`waiting for bin/tidy (pid ${process.pid}) in ${root} to end`]);
+    expect(c.analysed()).toBe(2);
+    open();
+    expect(await Promise.all([first, second])).toEqual([0, 0]);
+    expect(c.analysed()).toBe(2);
+    // All in the cache by now: not even a held lock keeps it waiting.
+    using _held = tryLock(join(root, 'xdg/lol-tidy.lock'));
+    expect(await c.start()).toBe(0);
+    expect(c.said.length).toBe(1);
+  });
+
+  test("in bin/check's slot, or on a CI runner: no second turn", async () => {
+    using _held = tryLock(join(root, 'xdg/lol-tidy.lock'));
+    for (const env of [{ ULTIMATE_HEAVY_HOLD: '/slot' }, { GITHUB_ACTIONS: 'true' }]) {
+      rmSync(join(root, 'xdg/lol-tidy'), { recursive: true, force: true });
+      const c = await command(async () => undefined);
+      expect(await c.start(env)).toBe(0);
+      expect({ analysed: c.analysed(), said: c.said }).toEqual({ analysed: 2, said: [] });
+    }
+  });
+
+  test('on a box with heavy: its slot, held until the run ends', async () => {
+    const heavy = join(root, 'heavy');
+    put(heavy, `#!/bin/sh\nshift 2\nULTIMATE_HEAVY_HOLD=/ledger/1 "$@"\n`);
+    chmodSync(heavy, 0o755);
+    const env: Record<string, string | undefined> = { XDG_CACHE_HOME: join(root, 'xdg') };
+    const turn = await takeTurn(root, {
+      label: 'bin/tidy',
+      env,
+      say: () => undefined,
+      which: () => heavy,
+      heavy,
+    });
+    expect(env['ULTIMATE_HEAVY_HOLD']).toBe('/ledger/1');
+    expect(existsSync(join(root, 'xdg/lol-tidy.lock'))).toBe(false);
+    turn[Symbol.dispose]();
+    expect(env['ULTIMATE_HEAVY_HOLD']).toBeUndefined();
+  });
+});
+
 describe('the self-test', () => {
   const deps = { tool: 'clang-tidy', toolFiles: [], seen: new Files(), env: {}, jobs: 1 };
 
@@ -355,7 +452,9 @@ describe('the command line', () => {
   const which = (name: string) => (name === 'clang-tidy-22' ? '/nowhere/clang-tidy-22' : null);
   const exit = async (...argv: string[]): Promise<ScriptExit> => {
     const { run } = fakeRunner(() => undefined);
-    const got = await tidy(argv, { root, run, env: {}, which }).catch((e: unknown) => e);
+    const got = await tidy(argv, { root, run, env: { XDG_CACHE_HOME: root }, which }).catch(
+      (e: unknown) => e,
+    );
     return got as ScriptExit;
   };
 
@@ -400,7 +499,9 @@ describe('the command line', () => {
         const entries = holds === '' ? [] : [{ directory: root, file: holds, command: 'g++' }];
         put(join(root, 'build/debug/compile_commands.json'), JSON.stringify(entries));
       };
-      return tidy(argv, { root, run, env: {}, which, configure }).catch((e: unknown) => e);
+      return tidy(argv, { root, run, env: { XDG_CACHE_HOME: root }, which, configure }).catch(
+        (e: unknown) => e,
+      );
     };
     rmSync(join(root, 'build/debug'), { recursive: true, force: true });
     const lacking = (await lintNew(['src/new.cpp'], '')) as ScriptExit;

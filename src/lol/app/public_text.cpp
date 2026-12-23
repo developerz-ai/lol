@@ -57,7 +57,6 @@ constexpr std::array kShapes{
     "maintenance: left to the newer lol: {e}"sv,
     "--max-cost reached: ${n}"sv,
     "--max-cost: listing {} failed: {e}"sv,
-    "--max-cost: {} has no known price, so it stands in for nothing"sv,
     "mcp: configuration reloaded"sv,
     "mcp: {e}"sv,
     "new hosts: git grep: {e}"sv,
@@ -99,9 +98,11 @@ constexpr std::array kShapes{
     "unused session: {e}"sv,
     "update check: {e}"sv,
     "usage record: {e}"sv,
+    "the run's bill: {e}"sv,
     "waiting for {}: {e}"sv,
     "worktrees: cannot lock {}: {e}"sv,
     "worktrees: `git merge --abort` in {} failed"sv,
+    "worktrees: {} is gone from the trash: {}"sv,
     "worktrees: {} is not where it was: kept"sv,
     "worktrees: {} stays: {}"sv,
     "worktrees: {e}"sv,
@@ -123,7 +124,6 @@ constexpr std::array kShapes{
     "the terminal's title: {e}"sv,
     "other lols here: {e}"sv,
     "worktree {}: {e}"sv,
-    "{}: no pool status within {n} s"sv,
     "{}: no pool status: {e}"sv,
     "{w}: {e}"sv, // a background task; the last, as it takes any `a: b`
 };

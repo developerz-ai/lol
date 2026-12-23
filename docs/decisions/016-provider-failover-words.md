@@ -23,3 +23,5 @@
 - Not built here: fuel pools and provider credit, and an automatic "same model on another provider" without the user naming it. Both build on this list.
 
 2026-12-18
+
+**Amended 2026-12-23 (v1.3): fallbacks are looked up late.** "One router per chain" above still holds, but the router is made with the first ref alone and looks each fallback up when a call has nobody else to ask, in order, one at a time. Before, a fallback that hung held up the first request of a run that never needed it. What this record promises holds at that moment instead of at the start: another profile is refused as the fallback is set (that needs no list); under `--max-cost` a fallback whose price is still unknown when its turn comes is passed over and logged; no reasoning is asked of a target not known to reason. "Every switch is told" now covers a model that is not even asked, because an earlier call found it out of quota: one line a run, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (out of quota until 14:05)`.

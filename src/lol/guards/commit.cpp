@@ -285,9 +285,18 @@ Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
             (has("--staged") || has("-S")) && !has("--worktree") && !has("-W") && !has("-p");
         return index_only ? staged : Step::unknown;
     }
-    // A new branch at HEAD takes the index along.
-    const bool branches = (g->sub == "switch" && (has("-c") || has("--create"))) ||
-                          (g->sub == "checkout" && has("-b"));
+    // A new branch at HEAD takes the index along; a start point, -B, -f or -m may change it.
+    if (g->sub == "checkout") {
+        const auto quiet = [](const std::string& arg) { return arg == "-q" || arg == "--quiet"; };
+        std::span<const std::string> args(g->args);
+        if (!args.empty() && quiet(args.front())) {
+            args = args.subspan(1);
+        } else if (!args.empty() && quiet(args.back())) {
+            args = args.first(args.size() - 1);
+        }
+        return args.size() == 2 && args.front() == "-b" ? Step::harmless : Step::unknown;
+    }
+    const bool branches = g->sub == "switch" && (has("-c") || has("--create"));
     return branches && g->args.size() == 2 ? Step::harmless : Step::unknown;
 }
 

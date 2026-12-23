@@ -90,9 +90,10 @@ private:
                                                      store::Now now = store::system_now());
 
 // In every repo lol has sessions in, moves the worktrees under .claude/worktrees/ that are merged
-// and hold nothing of value to the trash, where they stay until the user removes them
-// (prune_worktrees, app/worktree.hpp). A worktree a live session works in stays. The stop token
-// ends the git calls. The errors, as maintenance_task reports them; "" = none.
+// and hold nothing of value to the trash, and empties what has been there for a day of all that is
+// no only copy (prune_worktrees, app/worktree.hpp). A worktree a live session works in stays. The
+// stop token ends the git calls, and the emptying between two files. The errors, as
+// maintenance_task reports them; "" = none.
 [[nodiscard]] std::string
 prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop);
 

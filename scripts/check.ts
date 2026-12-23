@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { secondGcc } from './gcc-syntax';
 import { flagString, onlyFlags, parseArgs } from './lib/args';
 import {
   build,
@@ -11,6 +12,7 @@ import {
   buildName,
   compiledFiles,
   configure,
+  provenCxx,
   testPresetEnv,
   useSeat,
 } from './lib/cmake';
@@ -38,6 +40,7 @@ import {
   targetsFor,
   tidyScope,
   tidyScopeKind,
+  tidyWeight,
   withEntryPoints,
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
@@ -80,7 +83,7 @@ main, against HEAD^1 (the merge); every file on main outside CI and in CI's nigh
 everything when .clang-tidy, CMake, the presets, the vcpkg manifest or configuration, or a port
 changed or was deleted.
   LOL_TIDY=all|changed      override the scope
-  LOL_TIDY_SHARD=<k>/<n>    check only the k-th of n slices of it (CI runs n legs)
+  LOL_TIDY_SHARD=<k>/<n>    check only the k-th of n slices of it, of one weight (CI runs n legs)
 
 Test shards: LOL_TEST_SHARDS=<n> runs the asan stage's unit tests as Catch2 shards of lol_tests side
 by side, the [slow] cases first (n shards) and the others after (n more), and the rest (canaries,
@@ -95,12 +98,14 @@ tmp/lol/check@<name>/, so no two of them share a build dir. Without it, a second
 build dir waits for the first.
 
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
-scripts stage when bin/ or scripts/ changed, and for C++: the debug build, clang-tidy on the touched
-.cpp files and those including a touched header, and the tests of every module those files belong to
-(ctest label <module> = the Catch2 tag; a module with no tagged test is red); a prompts/ or
-skills/ change builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp
-builds lol_e2e_tests and runs that file's cases. A path neither in the tree nor deleted in git is
-bad usage (64). Passing exits 79.
+scripts stage when bin/ or scripts/ changed, and for C++: the debug build; the touched files read
+by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
+so when there is none: scripts/gcc-syntax.ts); clang-tidy on the touched .cpp files and those
+including a touched header; and the tests of every module those files belong to (ctest label
+<module> = the Catch2 tag; a module with no tagged test is red). A prompts/ or skills/ change
+builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests
+and runs that file's cases. A path neither in the tree nor deleted in git is bad usage (64).
+Passing exits 79.
 
 Output: one summary line with each step's time; on failure the error lines and the log path.
 Full logs in tmp/lol/check/last/ (one dir per run; LOL_VERBOSE=1 streams them; CI always does).
@@ -249,7 +254,12 @@ async function runTidy(c: Ctx, buildDirName: string, files: readonly string[]): 
   if (tally !== undefined) c.steps.note(tally);
 }
 
-async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
+/** The files of the tidy scope that `preset` builds: the k-th of n slices of them. */
+async function tidyFiles(
+  c: Ctx,
+  preset: string,
+  [k, n]: readonly [number, number],
+): Promise<string[]> {
   const ref =
     c.env['GITHUB_REF'] ??
     `refs/heads/${(await c.git.out(['rev-parse', '--abbrev-ref', 'HEAD'])).trim()}`;
@@ -257,11 +267,14 @@ async function tidyFiles(c: Ctx, preset: string): Promise<string[]> {
   const base = await c.git.changeBase(c.env);
   const changed = base === undefined ? undefined : await c.git.changedFiles(base);
   const deleted = base === undefined ? [] : await c.git.deletedFiles(base);
-  const files = tidyScope({ scope, changed, deleted, sources: await c.git.sources() });
+  const sources = await c.git.sources();
+  const files = tidyScope({ scope, changed, deleted, sources });
   const built = compiledFiles(c.root, preset);
   // boost_impl.cpp only compiles Boost's own implementation; a file the preset does not build is
   // another preset's sanitizer canary.
-  return files.filter((f) => f !== 'src/boost_impl.cpp' && built.has(f));
+  const mine = files.filter((f) => f !== 'src/boost_impl.cpp' && built.has(f));
+  const weigh = (f: string): number => tidyWeight(f, sources.get(f)?.length ?? 0);
+  return shardOf(new Map(mine.map((f) => [f, weigh(f)])), k, n);
 }
 
 export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
@@ -329,7 +342,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
     // Alone (a CI tidy leg), only the generated headers are needed, not the whole build.
     if (!has('asan'))
       await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], 'generated headers');
-    const files = shardOf(await tidyFiles(c, 'asan'), shard[0], shard[1]);
+    const files = await tidyFiles(c, 'asan', shard);
     if (files.length === 0) c.steps.note('clang-tidy: no C++ in scope');
     else await runTidy(c, buildName('asan'), files);
   }
@@ -406,8 +419,9 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
   if (cpp.length > 0 || modules.length > 0 || embedded || e2e.length > 0) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
-    const cxx = await needCxx(c.run, SCRIPT, c.env);
-    clangNote(c, cxx.cxx);
+    const cxx = await needCxx(c.run, SCRIPT, c.env, provenCxx(c.root, 'debug'));
+    const second = await secondGcc(c.run, cxx.cxx);
+    if (second.note !== undefined) c.steps.note(second.note);
     await c.steps.markCcache();
     await holds.build('debug');
     await configure(c.steps, c.root, 'debug', cxx);
@@ -434,6 +448,12 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     if (absent.length > 0)
       throw refuse(
         `${SCRIPT}: build/${buildName('debug')}/compile_commands.json lacks ${absent.join(' ')}: ${configureLine(buildName('debug'))} --fresh`,
+      );
+    if (cpp.length > 0 && second.cxx !== undefined)
+      await c.steps.step(
+        `${second.cxx} syntax`,
+        ['bun', 'scripts/gcc-syntax.ts', second.cxx, buildDir(c.root, 'debug'), ...cpp],
+        { cwd: c.root, heavy: true },
       );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;

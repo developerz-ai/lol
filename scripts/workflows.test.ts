@@ -346,22 +346,20 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
     const restores = build
       .split(/\n\s+- (?=name:|uses:)/)
       .filter((s) => s.includes('actions/cache/restore') && s.includes('lol-tidy'));
-    expect(restores.length).toBe(shards.length + 1);
+    expect(restores.length).toBe(2 * shards.length);
     for (const s of restores) expect(s).toContain("if: env.TIDY_READS == 'true'");
     for (const name of ['Count new clang-tidy results', 'Save clang-tidy results'])
       expect(step(build, name)).toContain("if: always() && env.TIDY_LEG == 'true'");
   });
 
-  test("each tidy leg restores every shard's results of main, then its own branch's", () => {
+  test("each tidy leg restores every shard's results of main and of its own branch", () => {
     for (const { name } of shards) {
       const k = name.replace('tidy-', '');
-      const restore = step(build, `Restore main's clang-tidy results (${k})`);
-      expect(restore).toContain(`restore-keys: ${name}-main- `);
+      const mains = step(build, `Restore main's clang-tidy results (${k})`);
+      expect(mains).toContain(`restore-keys: ${name}-main- `);
+      const own = step(build, `Restore this branch's clang-tidy results (${k})`);
+      expect(own).toContain(`restore-keys: "${name}-${expr('env.TIDY_OWNER')}-"`);
     }
-    expect(build.match(/Restore main's clang-tidy results/g)?.length).toBe(shards.length);
-    expect(step(build, "Restore this branch's clang-tidy results")).toContain(
-      `restore-keys: ${expr('env.TIDY_KEY')}-`,
-    );
   });
 
   test('a red leg saves its clean files; the key is new in every run', () => {
@@ -370,7 +368,8 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
     // cache-prune.yml's lineage: the key without a trailing run of 40 or more hex digits.
     const key = /key: (.*)$/m.exec(save)?.[1] ?? '';
     const filled = key
-      .replace(expr('env.TIDY_KEY'), 'tidy-1-pr12')
+      .replace(expr('matrix.name'), 'tidy-1')
+      .replace(expr('env.TIDY_OWNER'), 'pr12')
       .replace(expr('github.sha'), 'a'.repeat(40))
       .replace(expr('github.run_id'), '50898140719')
       .replace(expr('github.run_attempt'), '1');

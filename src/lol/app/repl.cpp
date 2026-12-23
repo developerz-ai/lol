@@ -136,13 +136,6 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
     if (!desk.leaving()) {
         const std::jthread ticker([&w, &desk](const std::stop_token& stop) {
             while (!stop.stop_requested()) {
-                if (ui::TerminalGuard::take_resize()) {
-                    if (const auto size = ui::terminal_size(STDOUT_FILENO)) {
-                        if (auto ok = w.screen.resize(*size); !ok) {
-                            log::warn("resize: {}", ok.error().message);
-                        }
-                    }
-                }
                 desk.tick();
                 if (auto painted = w.screen.tick(std::chrono::steady_clock::now()); !painted) {
                     log::warn("screen: {}", painted.error().message);
@@ -207,6 +200,7 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                                           .style = style,
                                           .prompt_marker = "❯ ",
                                           .sync = true,
+                                          .asks = edits,
                                           .min_frame = std::chrono::milliseconds{100}});
     ScreenObserver out(screen, style, width);
     // Once: for the picker, else when the session is there.
@@ -215,7 +209,8 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto open_screen = [&] {
         if (!opened) {
             auto answer = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : ui::CursorAnswer{};
-            opened = screen.open(answer ? answer->row.value_or(size.rows) : size.rows);
+            // Without an answer yet it draws from where the cursor is; without a question, low.
+            opened = screen.open(asked && answer ? answer->row : std::optional{size.rows});
             typed = early + (answer ? answer->typed : "");
         }
         return *opened;

@@ -1,0 +1,27 @@
+{
+  "version": "https://jsonfeed.org/version/1",
+  "title": "Seasons",
+  "items": [
+    {
+      "id": "3",
+      "title": "Spring",
+      "content_text": "It is warm.",
+      "author": {
+        "name": "Ann"
+      }
+    },
+    {
+      "id": "2",
+      "title": "Winter",
+      "content_text": "It snows."
+    },
+    {
+      "id": "1",
+      "title": "Autumn",
+      "content_text": "Leaves fall.",
+      "author": {
+        "name": "Bob"
+      }
+    }
+  ]
+}

@@ -38,6 +38,8 @@ public:
 
     // Called after every post and every let go of expect(), from any thread, outside the lock.
     void on_post(std::function<void()> waker);
+    // The same beside it, until the returned hold goes. One that runs just then still ends.
+    [[nodiscard]] std::shared_ptr<void> listen(std::function<void()> listener);
 
     // A background agent whose report will arrive here holds this until it has posted it.
     [[nodiscard]] static std::shared_ptr<void> expect(std::shared_ptr<Mailbox> self);
@@ -51,6 +53,7 @@ private:
     std::size_t expected_ = 0;
     std::chrono::steady_clock::time_point looked_at_{};
     std::function<void()> waker_;
+    std::vector<std::weak_ptr<std::function<void()>>> listeners_;
 };
 
 // Routes `send` and typed input between participants (docs/idea/05 § Mailbox). Mail is advice:

@@ -35,7 +35,7 @@ public:
     request(net::Request request) = 0;
 
     virtual boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) = 0;
+    stream(net::Request request, net::OnChunk on_chunk) = 0;
 };
 
 using SystemTime = std::chrono::system_clock::time_point;

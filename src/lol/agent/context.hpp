@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,15 @@
 // System prompt assembly, cached prefix first (docs/idea/03 § Context assembly):
 // lol's prompt → environment → project instructions → skill index.
 namespace lol::agent {
+
+// Where finished work can go from the checkout. Never the URL: it can hold a credential.
+struct Remote {
+    std::string name; // origin, else the first there is; empty: there is none
+    std::string host; // empty: a repository by path
+
+    // From what `git remote -v` prints.
+    [[nodiscard]] static Remote from(std::string_view listing);
+};
 
 struct Environment {
     std::string cwd;
@@ -31,6 +41,8 @@ struct Environment {
     std::string staff;
     std::string scratchpad{}; // the session's; empty: none (it could not be made)
     std::string user{}; // where the user is, when that changes the rules (`lol -p`); else empty
+    std::optional<Remote> remote{}; // nullopt: git did not say, or there is no repository
+    std::optional<bool> prs{};      // whether lol can open PRs there; nullopt: nobody asked gh
 
     [[nodiscard]] std::string render() const;
 };
@@ -49,8 +61,10 @@ inline constexpr std::size_t kTreeEntries = 200;
 [[nodiscard]] std::string tree_of_paths(std::string_view paths,
                                         std::size_t max_entries = kTreeEntries);
 
-// The one command probe_environment() runs: the branch and counts, then the tree's paths after
-// kTreeMarker (tracked and untracked files, ignore rules honoured).
+// The one command probe_environment() runs: the branch and counts, the remotes after
+// kRemotesMarker, then the tree's paths after kTreeMarker (tracked and untracked files, ignore
+// rules honoured).
+inline constexpr std::string_view kRemotesMarker = "--- lol remotes ---";
 inline constexpr std::string_view kTreeMarker = "--- lol tree ---";
 
 [[nodiscard]] boost::asio::awaitable<Environment>

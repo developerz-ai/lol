@@ -20,6 +20,9 @@
 // reading keys. Linux only (decision 005).
 namespace lol::ui {
 
+// Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.
+[[nodiscard]] std::optional<Size> terminal_size(int fd) noexcept;
+
 // Writes to a file descriptor, whole buffers, retrying short writes and EINTR.
 class FdSink final : public Sink {
 public:
@@ -27,12 +30,11 @@ public:
 
     [[nodiscard]] std::expected<void, Error> write(std::string_view bytes) override;
 
+    [[nodiscard]] std::optional<Size> size() const override { return terminal_size(fd_); }
+
 private:
     int fd_;
 };
-
-// Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.
-[[nodiscard]] std::optional<Size> terminal_size(int fd) noexcept;
 
 // Raw input mode for the lifetime of the object: no echo, no line buffering, no signal keys
 // (Ctrl-C arrives as a byte). Output processing stays on, so "\n" still returns the carriage.
@@ -64,9 +66,9 @@ private:
 // puts the terminal back as it was when the guard was made: termios, cursor, colours, bracketed
 // paste off. Input nobody read is dropped, or the shell would run the rest of a paste as commands;
 // its destructor also waits for what is still coming in, a signal cannot.
-// Then the signal does what it would have done. SIGWINCH is recorded for take_resize(). One
-// guard per process; a second one fails with Code::busy. `fd` is the terminal's input, whose mode
-// it keeps; the reset bytes go to `out` (`fd` when -1): with `lol </dev/tty` stdin is read-only.
+// Then the signal does what it would have done. One guard per process; a second one fails with
+// Code::busy. `fd` is the terminal's input, whose mode it keeps; the reset bytes go to `out` (`fd`
+// when -1): with `lol </dev/tty` stdin is read-only.
 class TerminalGuard {
 public:
     [[nodiscard]] static std::expected<TerminalGuard, Error> install(int fd, int out = -1);
@@ -78,8 +80,6 @@ public:
     // Restores the terminal and the previous signal handlers.
     ~TerminalGuard();
 
-    // True once per SIGWINCH since the last call.
-    [[nodiscard]] static bool take_resize() noexcept;
     // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
     // fatal signal pops it, or the tab keeps lol's last title.
     static void title_pushed(bool pushed) noexcept;

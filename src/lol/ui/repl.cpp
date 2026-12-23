@@ -215,8 +215,20 @@ void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
     }
 }
 
-void highlight_hook(ic_highlight_env_t* /*henv*/, const char* input, void* arg) {
-    static_cast<Repl*>(arg)->on_input(input);
+// Before it draws, with `row` -1, and after.
+long rows_hook(const char* input, long rows, long row, long col, void* arg) {
+    auto* repl = static_cast<Repl*>(arg);
+    const auto count = static_cast<std::size_t>(rows);
+    if (row < 0) {
+        return static_cast<long>(repl->on_draw(input, count));
+    }
+    repl->on_drawn(count,
+                   {.row = static_cast<std::size_t>(row), .col = static_cast<std::size_t>(col)});
+    return rows;
+}
+
+void cursor_hook(long row, long /*col*/, void* arg) {
+    static_cast<Repl*>(arg)->on_cursor(static_cast<std::size_t>(row));
 }
 
 ic_key_action_t key_hook(long key, const char* input, void* arg) {
@@ -268,9 +280,10 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
         ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
     }
     ic_set_default_completer(&complete_hook, repl.get());
-    ic_set_default_highlighter(&highlight_hook, repl.get());
     ic_set_key_handler(&key_hook, repl.get());
     ic_set_paste_handler(&paste_hook, repl.get());
+    ic_set_rows_handler(&rows_hook, repl.get());
+    ic_set_cursor_handler(&cursor_hook, repl.get());
     if (const auto& typed = repl->options_.typed;
         !typed.empty() && !ic_add_typed(typed.data(), static_cast<long>(typed.size()))) {
         repl->note("what you typed before the prompt was there is too long: type it again");
@@ -279,9 +292,10 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
 }
 
 Repl::~Repl() {
+    ic_set_cursor_handler(nullptr, nullptr);
+    ic_set_rows_handler(nullptr, nullptr);
     ic_set_paste_handler(nullptr, nullptr);
     ic_set_key_handler(nullptr, nullptr);
-    ic_set_default_highlighter(nullptr, nullptr);
     ic_set_default_completer(nullptr, nullptr);
     g_repl_live.store(false);
 }
@@ -296,15 +310,28 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
     return complete(before_cursor, source_);
 }
 
-void Repl::on_input(std::string_view input) {
+std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
     if (input != typed_) { // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
     }
-    if (auto r = screen_.input_changed(input); !r) {
+    const auto room = screen_.editor_draws(input, rows);
+    if (!room) {
+        const std::scoped_lock lock{mutex_};
+        screen_error_ = room.error();
+    }
+    return room.value_or(rows);
+}
+
+void Repl::on_drawn(std::size_t rows, Cell cursor) {
+    if (auto r = screen_.editor_drew(rows, cursor); !r) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
     }
+}
+
+void Repl::on_cursor(std::size_t row) {
+    screen_.cursor_at(row);
 }
 
 const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {

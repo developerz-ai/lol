@@ -743,7 +743,8 @@ namespace {
 
 namespace asio = boost::asio;
 
-// rg is killed after this long without output (no wall-clock limit: a big tree may take long).
+// rg is killed after this long without output or work (no wall-clock limit: a big tree may take
+// long).
 constexpr std::chrono::milliseconds kRgSilence{60'000};
 constexpr std::int64_t kDefaultMax = 200;
 constexpr std::int64_t kMaxMax = 20'000;

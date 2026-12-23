@@ -19,8 +19,10 @@ import { buildName, build as buildTargets, configure, useSeat } from './lib/cmak
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, shutdown, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { inSlot, type SlotOptions, takeSlot } from './lib/heavy';
 import { Holds } from './lib/holds';
 import { llvmTool } from './lib/llvm';
+import { holderOf, tryLock } from './lib/lock';
 import { Steps } from './lib/log';
 import {
   type CompileEntry,
@@ -63,6 +65,11 @@ from ~/.cache/lol-tidy ($XDG_CACHE_HOME/lol-tidy), shared by every checkout. The
 preprocessed file, the bytes of every header it reads, the .clang-tidy files, the compile command
 and clang-tidy itself (scripts/lib/tidy-cache.ts lists each input and why). Only clean results are
 kept, for 14 days after their last use; deleting the directory is always safe.
+
+Several runs at once take turns: the first file that needs an analysis queues the run through
+\`heavy\`, or on a box without it waits for the run before it, and says who that is. A run whose
+files are all in the cache never waits, and one that waited looks there again. bin/check has its
+turn already.
 
 Env:   LOL_JOBS parallel clang-tidy processes (default: the cores)
 
@@ -154,6 +161,8 @@ export interface LintDeps {
   readonly seen: Files;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly jobs: number;
+  /** Asked once, before the first analysis: resolves when this run may load the machine. */
+  readonly turn?: () => Promise<void>;
 }
 
 export interface Lint extends Verdict {
@@ -181,6 +190,15 @@ export async function lint(
     JSON.stringify([...commands.values()].flat()),
   );
 
+  let waiting: Promise<void> | undefined;
+  let ours = d.turn === undefined;
+  const turn = (): Promise<void> => {
+    waiting ??= (d.turn?.() ?? Promise.resolve()).then(() => {
+      ours = true;
+    });
+    return waiting;
+  };
+
   const one = async (file: string, entries: readonly CompileEntry[]): Promise<Lint> => {
     // GCC-only warning flags in a GCC database are unknown to clang: not a finding. -H lists the
     // headers it read (drifted()).
@@ -196,21 +214,28 @@ export async function lint(
       env: d.env,
     };
     // The cache never makes a run red: what goes wrong in it only means "analyse it".
-    const print: Fingerprint | Uncacheable = await fingerprint(inputs, d.run, d.seen).catch(
-      (error: unknown) => new Uncacheable(String(error)),
-    );
-    if (!(print instanceof Uncacheable)) {
-      const hit = d.cache.get(print.key);
-      if (hit !== undefined)
-        return {
-          file,
-          code: 0,
-          cached: true,
-          clean: true,
-          log: rerooted(hit.log, places),
-          dropped: hit.dropped,
-        };
+    const look = async () => {
+      const print: Fingerprint | Uncacheable = await fingerprint(inputs, d.run, d.seen).catch(
+        (error: unknown) => new Uncacheable(String(error)),
+      );
+      return { print, hit: print instanceof Uncacheable ? undefined : d.cache.get(print.key) };
+    };
+    const early = !ours;
+    let { print, hit } = await look();
+    if (hit === undefined && early) {
+      await turn();
+      // The run before us may have graded it, or somebody changed it.
+      ({ print, hit } = await look());
     }
+    if (hit !== undefined)
+      return {
+        file,
+        code: 0,
+        cached: true,
+        clean: true,
+        log: rerooted(hit.log, places),
+        dropped: hit.dropped,
+      };
     const ran = await d.run([d.tool, ...argv], { cwd: d.root, env: tidyEnv(d.env) });
     const { headers, rest } = splitHeaders(ran.stderr);
     const verdict = judge(ran.code, ran.stdout + rest, d.root);
@@ -315,6 +340,37 @@ export async function selfTest(d: SelfTestDeps): Promise<boolean> {
   }
 }
 
+// ---- the turn -------------------------------------------------------------------------------
+
+/** How often a run without `heavy` looks whether the one before it is done. */
+const TURN_POLL_MS = 500;
+
+/**
+ * A slot of the machine's queue, or where there is no `heavy` a lock of our own, one per cache:
+ * five agents' runs at once are forty clang-tidy processes on eight cores, often on the same files.
+ */
+export async function takeTurn(
+  root: string,
+  queue: Omit<SlotOptions, 'logFile'>,
+): Promise<Disposable> {
+  const dir = mkdtempSync(join(tmpdir(), 'lol-tidy-queue-'));
+  try {
+    const slot = await takeSlot({ ...queue, logFile: join(dir, 'heavy.log') });
+    if (slot !== undefined) return slot;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const path = `${cacheDir(queue.env)}.lock`;
+  const signal = queue.signal ?? shutdown.signal;
+  for (let said = false; ; said = true) {
+    const lock = tryLock(path, `${queue.label} (pid ${process.pid}) in ${root}`);
+    if (lock !== undefined) return lock;
+    if (!said) queue.say(`waiting for ${holderOf(path) || 'another run'} to end`);
+    if (signal.aborted) throw new ScriptExit(130, '');
+    await Bun.sleep(TURN_POLL_MS);
+  }
+}
+
 // ---- the command ----------------------------------------------------------------------------
 
 /** Our translation units; boost_impl.cpp only includes Boost's implementation. */
@@ -365,6 +421,8 @@ export interface TidyDeps {
   readonly run: Runner;
   readonly env: Record<string, string | undefined>;
   readonly which?: (name: string) => string | null;
+  /** The machine's queue; a test's fake. */
+  readonly queue?: Partial<SlotOptions>;
   /** Makes the debug preset's build files, and the generated headers a source may include. */
   readonly configure?: () => Promise<void>;
 }
@@ -379,7 +437,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
     process.stdout.write(`${HELP}\n`);
     return EXIT.ok;
   }
-  useSeat(SCRIPT, env);
+  const seat = useSeat(SCRIPT, env);
   const preset = flagString(args, 'preset') ?? buildName('debug', env);
   const all = flagBool(args, 'all');
   const named = [...new Set(args.positional.map((p) => relative(root, real(resolve(root, p)))))];
@@ -432,7 +490,19 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   if (!(await selfTest(deps))) return EXIT.red;
 
   const cache = new TidyCache(cacheDir(env));
-  const done = await lint(targets, { ...deps, root, build, cache });
+  let mine: Disposable | undefined;
+  const queue = {
+    label: `${SCRIPT}${seat}`,
+    env,
+    say,
+    ...(d.which && { which: d.which }),
+    ...d.queue,
+  };
+  const turn = async (): Promise<void> => {
+    mine = await takeTurn(root, queue);
+  };
+  const work = { ...deps, root, build, cache, ...(inSlot(env) ? {} : { turn }) };
+  const done = await lint(targets, work).finally(() => mine?.[Symbol.dispose]());
   await Bun.write(Bun.stdout, done.map((l) => l.log).join(''));
   try {
     if (done.some((l) => !l.cached)) cache.prune(KEEP_MS, true);

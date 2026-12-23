@@ -344,6 +344,85 @@ TEST_CASE("system prompt: the environment is the volatile tail, the rest a stabl
     CHECK(plain.tail.empty());
 }
 
+TEST_CASE("environment: the remote, and whether PRs work there", "[agent][context]") {
+    struct Row {
+        std::string_view listing; // of `git remote -v`
+        std::optional<bool> prs;
+        std::string_view line;
+    };
+
+    static const std::vector<Row> kRows{
+        {"", false, "none"},
+        {"origin\t/srv/git/calc.git (fetch)\norigin\t/srv/git/calc.git (push)\n",
+         false,
+         "origin, a repository by path: no GitHub, so no PRs, and no login changes that"},
+        {"origin\tfile:///srv/git/calc.git (fetch)\n",
+         false,
+         "origin, a repository by path: no GitHub, so no PRs, and no login changes that"},
+        {"origin\t./odd:name/calc (fetch)\n",
+         false,
+         "origin, a repository by path: no GitHub, so no PRs, and no login changes that"},
+        {"fork\thttps://github.com/me/calc (fetch)\norigin\t"
+         "git@github.com:team/calc.git (fetch)\n",
+         true,
+         "origin on github.com: PRs work"},
+        {"upstream\tssh://git@Git.Example.org:2222/team/calc.git (fetch)\n",
+         false,
+         "upstream on git.example.org: no GitHub that gh knows, so no PRs from here"},
+        {"origin\thttps://github.com/team/calc.git (fetch)\n",
+         false,
+         "origin on github.com, but no PRs from here: gh is missing or not logged in (`gh auth "
+         "login` is the user's to run)"},
+        // An alias from the user's ssh config: no host to log in to by that name.
+        {"origin\tgithub-work:team/calc.git (fetch)\n",
+         false,
+         "origin on github-work, but no PRs from here: gh is missing or not logged in (`gh auth "
+         "login` is the user's to run)"},
+        {"origin\thttps://acme.ghe.com/team/calc.git (fetch)\n",
+         false,
+         "origin on acme.ghe.com, but no PRs from here: gh is missing or not logged in (`gh auth "
+         "login --hostname acme.ghe.com` is the user's to run)"},
+        {"origin\thttps://git.example.org/team/calc.git (fetch)\n",
+         std::nullopt,
+         "origin on git.example.org"},
+        // A credential never shows, whatever is odd about the URL.
+        {"origin\thttps://bot:s3cr3t@git.example.org/team/calc.git (fetch)\n",
+         true,
+         "origin on git.example.org: PRs work"},
+        {"origin\thttps://s3cr3t/more@git.example.org/team/calc.git (fetch)\n",
+         std::nullopt,
+         "origin on a host lol cannot tell"},
+        {"origin\thttps://[2001:db8::1]:8443/team/calc.git (fetch)\n",
+         std::nullopt,
+         "origin on [2001:db8::1]"},
+    };
+    TempDir d;
+    for (const auto& row : kRows) {
+        CAPTURE(row.listing);
+        FakeShell git;
+        git.on("git status",
+               0,
+               std::format("# branch.head main\n? new.txt\n{}\n{}{}\nnew.txt\n",
+                           kRemotesMarker,
+                           row.listing,
+                           kTreeMarker));
+        auto env = run_co(
+            [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
+                co_return co_await probe_environment(shell, dir, "m", "m");
+            },
+            git,
+            d.path());
+        CHECK(env.git == "branch main, 0 changed, 1 untracked");
+        CHECK(env.tree == "  new.txt\n");
+        env.prs = row.prs;
+        const auto text = env.render();
+        CHECK(text.contains(std::format("untracked\n- remote: {}\n- tree", row.line)));
+        CHECK_FALSE(text.contains("s3cr3t"));
+    }
+    // Outside a repository, and where git did not say, nothing is claimed.
+    CHECK_FALSE(Environment{}.render().contains("- remote:"));
+}
+
 TEST_CASE("environment: where the user is, only when it is known to matter", "[agent][context]") {
     Environment env;
     env.staff = "main: m";

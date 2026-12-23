@@ -74,6 +74,16 @@ struct Response {
     }
 };
 
+// What the reader of a streamed body says to each piece of it.
+enum class Next : std::uint8_t {
+    more, // go on
+    done, // the message in it is whole: the body has only its own end left, and the connection can
+          // serve again after it
+    stop, // enough, or wrong: close now, so that the server stops sending (and billing)
+};
+
+using OnChunk = std::function<Next(std::span<const char>)>;
+
 struct ClientOptions {
     ProxyConfig proxy{};   // default: direct; the app passes ProxyConfig::from_env(std::getenv)
     std::string ca_file{}; // a PEM bundle; empty = probe (find_ca_bundle)
@@ -87,6 +97,10 @@ struct ClientOptions {
     // Below the keep-alive timeout of common servers and proxies (often 30-60 s): a socket idle
     // longer is likely closed on the far side, so it is dropped rather than reused.
     std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{20}};
+    // After Next::done the end of the body may be a packet away (OpenRouter: 0.1 to 1.6 ms after
+    // `data: [DONE]`), and a new connection costs two round trips or more. An origin that lets the
+    // wait run out once is not waited for again by this client.
+    std::chrono::milliseconds end_wait{50};
     std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{30}};
     std::chrono::milliseconds happy_eyeballs_delay{250};
@@ -171,11 +185,11 @@ public:
     // Redirects are followed before the head is returned.
     [[nodiscard]] boost::asio::awaitable<std::expected<Stream, Error>> open(Request request);
 
-    // Convenience over open(): a 2xx body goes to `on_chunk` as it arrives (return
-    // false to stop and close); any other status's body is collected (≤ 1 MiB) into
-    // Response::body so the caller can read the provider's error.
-    [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>>
-    stream(Request request, std::function<bool(std::span<const char>)> on_chunk);
+    // Convenience over open(): a 2xx body goes to `on_chunk` as it arrives; any other status's
+    // body is collected (≤ 1 MiB) into Response::body so the caller can read the provider's
+    // error. After Next::done nothing that follows reaches `on_chunk` or fails the call.
+    [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>> stream(Request request,
+                                                                                OnChunk on_chunk);
 
     // The pre-warm (16 § Startup): resolves `url`'s host, connects and finishes TLS (through the
     // proxy's CONNECT when there is one), and leaves the connection in the pool for the first

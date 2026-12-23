@@ -37,7 +37,10 @@ RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Window wi
     , clock_(std::move(clock)) {
 }
 
-void RunBoard::begin(std::string goal, std::string_view command, const Ledger::Totals& spent) {
+void RunBoard::begin(std::string goal,
+                     std::string_view command,
+                     const Ledger::Totals& spent,
+                     Earlier earlier) {
     const std::scoped_lock lock(mutex_);
     // A background agent still at work goes on into this run, which counts what it uses from here.
     std::vector<Agent> live;
@@ -53,6 +56,7 @@ void RunBoard::begin(std::string goal, std::string_view command, const Ledger::T
     run_.goal = std::move(goal);
     run_.command = command;
     run_.before = spent;
+    run_.earlier = std::move(earlier);
     before_pause_ = {};
     since_ = clock_();
     (void)agent_locked(kMain);
@@ -320,43 +324,58 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     const std::scoped_lock lock(mutex_);
     ui::Report r;
     r.outcome = std::move(outcome);
-    r.elapsed = elapsed_locked();
-    r.tokens = unsigned_of(spent.tokens - run_.before.tokens);
-    r.tokens_subs = subs_tokens_locked();
-    if (spent.cost_usd) {
-        r.cost.usd = *spent.cost_usd - run_.before.cost_usd.value_or(0.0);
-        r.cost.estimated = spent.estimated;
+    const auto& earlier = run_.earlier;
+    r.elapsed = elapsed_locked() + std::chrono::duration_cast<std::chrono::seconds>(earlier.worked);
+    r.tokens = unsigned_of(spent.tokens - run_.before.tokens) + unsigned_of(earlier.tokens);
+    r.tokens_subs = subs_tokens_locked() + unsigned_of(earlier.tokens_subs);
+    // Both or none: the one without the other would pass for the whole.
+    const bool priced =
+        (spent.tokens == 0 || spent.cost_usd) && (earlier.tokens == 0 || earlier.cost_usd);
+    if (priced && (spent.cost_usd || earlier.cost_usd)) {
+        r.cost.usd = spent.cost_usd.value_or(0.0) - run_.before.cost_usd.value_or(0.0) +
+                     earlier.cost_usd.value_or(0.0);
+        r.cost.estimated = spent.estimated || earlier.estimated;
     }
-    if (!run_.files.empty()) {
+    r.unknown = earlier.unknown;
+    if (const auto files = facts_->files(); !files.empty()) {
         std::string changed;
         int added = 0;
         int removed = 0;
-        for (std::size_t i = 0; i < run_.files.size(); ++i) {
-            const auto& [path, file] = run_.files[i];
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const auto& file = files[i];
             added += file.added;
             removed += file.removed;
             if (i < kFilesNamed) {
-                changed += (changed.empty() ? "" : ", ") + path;
+                changed += (changed.empty() ? "" : ", ") + file.path;
             }
         }
         r.changed.push_back(std::format("{} (+{} −{}, {} file{})",
                                         changed,
                                         added,
                                         removed,
-                                        run_.files.size(),
-                                        run_.files.size() == 1 ? "" : "s"));
+                                        files.size(),
+                                        files.size() == 1 ? "" : "s"));
     }
     r.decided = run_.decided;
     const auto checks = facts_->checks();
     for (const auto& check : checks) {
-        if (!check.stale) {
-            r.verified.push_back(std::format("{} (exit {})", check.command, check.exit));
+        // An older one only when it is all there is: silence would read as "nothing was checked".
+        if (check.standing.still != Still::changed ||
+            (&check == &checks.back() && r.verified.empty())) {
+            r.verified.push_back(std::format(
+                "{} (exit {}){}", check.command, check.exit, standing_text(check.standing)));
         }
     }
-    if (r.verified.empty() && !checks.empty()) { // silence would read as "nothing was checked"
-        r.verified.push_back(std::format(
-            "{} (exit {}), before the last change", checks.back().command, checks.back().exit));
+    std::vector<std::string> before;
+    for (const auto& past : facts_->earlier_checks()) {
+        before.push_back(std::format("{} (exit {}){}",
+                                     past.command,
+                                     past.exit,
+                                     standing_text({.why = "the run was stopped after it"})));
     }
+    r.verified.insert(r.verified.begin(),
+                      std::make_move_iterator(before.begin()),
+                      std::make_move_iterator(before.end()));
     if (r.verified.size() > kChecksShown) { // the latest say how it stands
         r.verified.erase(r.verified.begin(),
                          r.verified.end() - static_cast<std::ptrdiff_t>(kChecksShown));
@@ -469,17 +488,6 @@ std::vector<ui::PrState> RunBoard::prs() const {
     return out;
 }
 
-void RunBoard::note_file_locked(std::string path, int added, int removed) {
-    run_.spec = run_.spec ||
-                (path.contains("docs/idea/") && !facts_->plan().built && run_.command != "feature");
-    auto it = std::ranges::find(run_.files, path, &std::pair<std::string, File>::first);
-    if (it == run_.files.end()) {
-        it = run_.files.insert(run_.files.end(), {std::move(path), File{}});
-    }
-    it->second.added += added;
-    it->second.removed += removed;
-}
-
 // An Esc cuts calls off: their results never come.
 void RunBoard::forget_calls_locked(std::string_view agent) {
     std::erase_if(calls_, [&](const auto& entry) { return entry.first.first == agent; });
@@ -514,7 +522,8 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     }
     // A script the agent writes for itself is no change of the user's files.
     if (auto edit = edit_fact(call, result); edit && !facts_->is_scratch(edit->path)) {
-        note_file_locked(std::move(edit->path), edit->added, edit->removed);
+        run_.spec = run_.spec || (edit->path.contains("docs/idea/") && !facts_->plan().built &&
+                                  run_.command != "feature");
     }
     if (agent != kMain || result.is_error) {
         return;

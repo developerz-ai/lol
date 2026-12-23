@@ -22,6 +22,7 @@
 // |                         | Claude ≥ 4.6                       | assistant/tool                |
 // | empty text              | text blocks non-empty, non-blank;  | an assistant message says     |
 // |                         | content non-empty                  | something or calls            |
+// | prompt_cache_key        | –                                  | ≤ 64 characters               |
 // | ≤ 4 cache marks         | `cache_control` on a block         | the same (OpenRouter passes   |
 // |                         |                                    | it to Anthropic)              |
 //
@@ -688,6 +689,16 @@ inline std::size_t cache_marks(const boost::json::object& body) {
             wire,
             std::format("A maximum of 4 blocks with cache_control may be provided. Found {}.",
                         marks));
+    }
+    // As OpenAI said it on 2026-12-23 (fixtures/sse/openrouter/400-cache-key.http).
+    if (const auto key = detail::str(object, "prompt_cache_key").size();
+        wire != Wire::anthropic && key > 64) {
+        return detail::refuse(
+            wire,
+            std::format("Invalid 'prompt_cache_key': string too long. Expected a string with "
+                        "maximum length 64, but got a string with length {} instead.",
+                        key),
+            "prompt_cache_key");
     }
     switch (wire) {
     case Wire::anthropic:

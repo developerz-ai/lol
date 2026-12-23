@@ -1,0 +1,163 @@
+// A repo with worktrees to prune: what app_worktree_prune_test.cpp and app_worktree_trash_test.cpp
+// share.
+#pragma once
+
+#include "lol/app/worktree.hpp"
+
+#include "support/app_fakes.hpp"
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace lol::app::test {
+
+inline std::string slurp(const std::filesystem::path& p) {
+    std::ifstream in(p);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// A configured and built CMake tree at `dir`: its own files, and `outputs` as its .ninja_log lists
+// them, each written.
+inline void cmake_tree(const std::filesystem::path& dir, const std::vector<std::string>& outputs) {
+    write_file(dir / "CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n");
+    write_file(dir / "build.ninja", "# generated\n");
+    std::string log = "# ninja log v6\n";
+    for (const auto& out : outputs) {
+        log += "10\t20\t0\t" + out + "\t1a2b3c4d\n";
+        write_file(dir / out, "built");
+    }
+    write_file(dir / ".ninja_log", log);
+}
+
+inline bool same(const std::filesystem::path& a, const std::filesystem::path& b) {
+    return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
+}
+
+// Puts this process back in the directory it is in now, however the test ends.
+struct Back {
+    std::filesystem::path was = std::filesystem::current_path();
+
+    Back() = default;
+    Back(const Back&) = delete;
+    Back& operator=(const Back&) = delete;
+    Back(Back&&) = delete;
+    Back& operator=(Back&&) = delete;
+
+    ~Back() { std::filesystem::current_path(was); }
+};
+
+// A repo with a remote that ignores what a build makes, and a worktree per name whose branch
+// holds one commit.
+struct Pruning {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    std::filesystem::path root = make_repo(git, dir.path(), true);
+
+    Pruning() {
+        write_file(root / ".gitignore", "/build/\n/out/\n/tmp/\n/node_modules/\n.env\n");
+        git.git(root, {"add", "-A"});
+        git.git(root, {"commit", "-q", "-m", "ignore"});
+        git.git(root, {"push", "-q", "origin", "main"});
+    }
+
+    std::filesystem::path worktree(const std::string& name) {
+        auto wt = ensure_worktree(root, name, git.runner(), git.runner());
+        REQUIRE(wt.has_value());
+        write_file(wt->path / (name + ".txt"), name + "\n");
+        git.git(wt->path, {"add", "-A"});
+        git.git(wt->path, {"commit", "-q", "-m", name});
+        return wt->path;
+    }
+
+    // Its branch lands on origin/main as it is (a merge that keeps its commits).
+    void land(const std::filesystem::path& wt) {
+        const auto branch = git.git(wt, {"branch", "--show-current"});
+        git.git(root,
+                {"merge", "-q", "--no-ff", "-m", "merge", branch.substr(0, branch.size() - 1)});
+        git.git(root, {"update-ref", "refs/remotes/origin/main", "main"}); // as a push leaves it
+    }
+
+    std::string head(const std::filesystem::path& wt) {
+        auto h = git.git(wt, {"rev-parse", "HEAD"});
+        return h.substr(0, h.size() - 1);
+    }
+
+    PruneReport prune(PruneOptions options = {}) {
+        options.base = "origin/main";
+        auto r = prune_worktrees(root, options, git.runner());
+        INFO((r ? std::string{} : r.error().message));
+        REQUIRE(r.has_value());
+        return *r;
+    }
+
+    [[nodiscard]] std::string kept_why(const PruneReport& r,
+                                       const std::filesystem::path& wt) const {
+        for (const auto& [path, why] : r.kept) {
+            if (same(path, wt)) {
+                return why;
+            }
+        }
+        return {};
+    }
+};
+
+inline bool listed(const PruneReport& r, const std::filesystem::path& wt) {
+    return std::ranges::any_of(r.quarantined, [&](const auto& p) {
+        return p.filename().string().ends_with("-" + wt.filename().string());
+    });
+}
+
+// `p` itself (a link too) was last written then.
+inline void write_time(const std::filesystem::path& p, std::chrono::system_clock::time_point when) {
+    const timespec at{.tv_sec = std::chrono::system_clock::to_time_t(when), .tv_nsec = 0};
+    const std::array<timespec, 2> times{at, at};
+    REQUIRE(::utimensat(AT_FDCWD, p.c_str(), times.data(), AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+// Worktrees that lol moved to the trash an hour from now, so that all a test has written by then is
+// older than the move, and what it writes `after` it is newer.
+struct Trash : Pruning {
+    std::chrono::system_clock::time_point moved =
+        std::chrono::system_clock::now() + std::chrono::hours{1};
+    std::chrono::system_clock::time_point after = moved + std::chrono::hours{1};
+    std::chrono::system_clock::time_point next_day = moved + std::chrono::hours{25};
+
+    std::filesystem::path trash(const std::filesystem::path& worktree) {
+        land(worktree);
+        const auto r = prune({.now = moved});
+        INFO(kept_why(r, worktree));
+        REQUIRE(r.quarantined.size() == 1);
+        return r.quarantined.front();
+    }
+
+    // The files left of the worktree at `at`, but its `.git`.
+    [[nodiscard]] static std::set<std::string> files(const std::filesystem::path& at) {
+        std::set<std::string> out;
+        for (const auto& e : std::filesystem::recursive_directory_iterator(at)) {
+            if ((e.is_symlink() || !e.is_directory()) && e.path() != at / ".git") {
+                out.insert(e.path().lexically_relative(at).generic_string());
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool gone(const PruneReport& r, const std::filesystem::path& at) {
+        return std::ranges::contains(r.emptied, at) &&
+               !std::filesystem::exists(std::filesystem::symlink_status(at)) &&
+               !git.git(root, {"worktree", "list"}).contains(at.filename().string());
+    }
+};
+
+} // namespace lol::app::test

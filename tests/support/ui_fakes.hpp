@@ -18,6 +18,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::ui::test {
@@ -85,7 +86,11 @@ public:
         while (rows_ > rows) {
             scroll_off();
             --rows_;
-            row_ -= std::min<std::size_t>(row_, 1);
+            if (row_ > 0) {
+                --row_;
+            } else {
+                col_ = 0; // its own row went: the first cell
+            }
         }
         wrap_pending_ = false;
     }
@@ -113,9 +118,14 @@ public:
 
     [[nodiscard]] const std::vector<std::string>& history() const { return history_; }
 
+    [[nodiscard]] Size size() const { return {.rows = rows_, .cols = cols_}; }
+
     [[nodiscard]] std::size_t cursor_row() const { return row_; } // 0-based
 
     [[nodiscard]] std::size_t cursor_col() const { return col_; }
+
+    // The rows (1-based) it was asked for since the last call (`ESC [ 6 n`), to answer with.
+    [[nodiscard]] std::vector<std::size_t> take_asked() { return std::exchange(asked_, {}); }
 
     [[nodiscard]] const std::string& title() const { return title_; }
 
@@ -332,9 +342,12 @@ private:
             }
             col_ = 0;
             break;
+        case 'n':
+            REQUIRE(ps.at(0) == 6);
+            asked_.push_back(row_ + 1);
+            break;
         case 'm':
         case 'r':
-        case 'n':
             break;
         case 't': // the stack of window titles
             REQUIRE(ps.size() == 2);
@@ -434,6 +447,7 @@ private:
     std::pair<std::size_t, std::size_t> saved_{0, 0};
     std::string title_;
     std::vector<std::string> kept_titles_;
+    std::vector<std::size_t> asked_;
     std::string pending_;
     int bells_ = 0;
     int sync_begins_ = 0;
@@ -454,6 +468,8 @@ public:
         vt_.feed(bytes);
         return {};
     }
+
+    [[nodiscard]] std::optional<Size> size() const override { return vt_.size(); }
 
     [[nodiscard]] const std::string& bytes() const { return bytes_; }
 

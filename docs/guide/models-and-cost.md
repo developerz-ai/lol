@@ -92,7 +92,7 @@ lol --max-cost 5        # stop at about 5 USD
 lol --max-turns 40      # stop after 40 replies of the main agent
 ```
 - The limit is checked after each reply, so the last one can go a little over.
-- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too.
+- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too. What a run cost in an earlier lol is not in it: `lol -c --max-cost 5` says how much that was, and may spend 5 USD more.
 - It needs a known price, and says so if there is none:
 ```
 lol: --max-cost needs a priced model, and the price of work/claude-opus-5-5 is unknown, so the cap could not be enforced

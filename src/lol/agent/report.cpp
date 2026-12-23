@@ -215,7 +215,10 @@ void Report::rewrite(std::string said) {
 }
 
 Report report_before_stop(const provider::Messages& history, std::string_view goal) {
-    if (goal.empty() || history.empty() || history.back().role == provider::Role::assistant ||
+    // A last reply that was stopped halfway (Agent::keep_stopped_reply) is no end of a run.
+    const bool answered = !history.empty() && history.back().role == provider::Role::assistant &&
+                          history.back().stop != provider::StopReason::max_tokens;
+    if (goal.empty() || history.empty() || answered ||
         (history.back().role == provider::Role::tool && history.size() > 1 &&
          ends_with_report(history[history.size() - 2]))) {
         return {};

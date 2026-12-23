@@ -47,3 +47,12 @@ TEST_CASE("ui report: the plan cuts nothing: what was dropped and what is open",
     CHECK(lines[1] == "plan      4 of 6 done · ✗ export as CSV: the API has it · ✗ a legend: no "
                       "reason given · ○ as PDF");
 }
+
+TEST_CASE("ui report: what nobody kept of the run has a row of its own", "[ui]") {
+    Report r;
+    r.deferred = {"the docs"};
+    r.unknown = {"what it changed under an older lol", "what it cost before"};
+    const auto lines = render_report(r, 100, Style{});
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[2] == "unknown   what it changed under an older lol · what it cost before");
+}

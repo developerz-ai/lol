@@ -415,7 +415,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 decoder->on_event((*next)->event, (*next)->data, turn);
                 if (turn.error() || turn.over_budget() || decoder->done()) {
                     // An error event or a runaway turn ends it; after the dialect's last event
-                    // nothing more is read, so a failing read cannot cost a whole reply.
+                    // nothing more is decoded, so what follows cannot cost a whole reply.
                     return false;
                 }
                 turn.note_event();
@@ -432,7 +432,14 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                     head.append(bytes.substr(0, kHeadBytes - head.size()));
                 }
                 parser.feed(bytes);
-                return drain([&] { return parser.next(); });
+                if (drain([&] { return parser.next(); })) {
+                    return net::Next::more;
+                }
+                // Only a reply that ended by itself leaves a connection worth keeping: any other
+                // is closed, or the server would go on writing (and billing) it.
+                return decoder->done() && !turn.error() && !turn.over_budget() && !turn.endless()
+                           ? net::Next::done
+                           : net::Next::stop;
             });
         if (turn.endless()) {
             Message message = assembler.take();

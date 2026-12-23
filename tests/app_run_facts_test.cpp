@@ -1,11 +1,13 @@
 #include "lol/app/run_facts.hpp"
 
+#include "support/app_fakes.hpp"
 #include "support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -76,12 +78,15 @@ provider::ToolCall with_args(std::string id, std::string name, boost::json::obje
     return c;
 }
 
+// The files a check runs on are there, and stay as they are.
 void ran(RunFacts& facts,
          std::string_view agent,
          const provider::ToolCall& c,
          std::string content,
          bool error = false) {
     facts.on_tool(agent, c);
+    facts.starts(std::string{agent}, c.id, "/repo", {});
+    facts.ended(std::string{agent}, c.id, content, {});
     facts.on_tool_result(agent,
                          {.call_id = c.id, .content = std::move(content), .is_error = error});
 }
@@ -91,6 +96,7 @@ void ran(RunFacts& facts,
 TEST_CASE("run facts: the run's PRs are in its ledger, with gate, head, merge and review",
           "[app][ledger]") {
     RunFacts facts{"/repo"};
+    facts.read_with(std::make_unique<app::test::FakeTrees>());
     facts.begin({});
     std::vector<int> merged;
     facts.ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
@@ -304,27 +310,39 @@ TEST_CASE("run facts: a merge asked for in the shell is one once GitHub says so"
 }
 
 TEST_CASE("run facts: a PR goes with no gate that is of older files", "[app][ledger]") {
-    RunFacts facts{"/repo"};
-    facts.begin({});
-    facts.on_agent("worker:x", "worker", agent::AgentPhase::start, "m", {".claude/worktrees/x"});
-    const auto gate_of = [&facts](std::string_view agent, int number) {
-        ran(facts,
-            agent,
-            with_args("p", "bash", {{"command", "gh pr create --fill"}}),
-            std::format("exit=0 (1 s)\nhttps://github.com/o/r/pull/{}", number));
-        return facts.ledger().find(number).value_or(agent::PrEntry{}).gate_cmd;
+    app::test::FactsRig r;
+    const std::string x = "/repo/.claude/worktrees/x";
+    r.trees->disk[x];
+    const auto bash =
+        [&r](std::string_view agent, std::string_view command, const std::string& cwd) {
+            r.end(agent, r.start(agent, "bash", {{"command", command}}, cwd), "exit=0 (3 s)");
+        };
+    const auto gate_of = [&r](std::string_view agent, int number, const std::string& cwd) {
+        r.end(agent,
+              r.start(agent, "bash", {{"command", "gh pr create --fill"}}, cwd),
+              std::format("exit=0 (1 s)\nhttps://github.com/o/r/pull/{}", number));
+        return r.facts->ledger().find(number).value_or(agent::PrEntry{}).gate_cmd;
     };
-    const auto check = with_args("1", "bash", {{"command", "bin/check"}});
-    const auto edit = with_args("2", "write", {{"path", "src/a.cpp"}, {"content", "a"}});
-    ran(facts, "main", check, "exit=0 (3 s)");
-    ran(facts, "worker:x", check, "exit=0 (3 s)");
-    ran(facts, "main", edit, "wrote 1 lines");
-    CHECK(gate_of("main", 12).empty());
-    CHECK(gate_of("worker:x", 13) == "cd .claude/worktrees/x && bin/check"); // its own files
+    bash("main", "bin/check", "/repo");
+    bash("worker:x", "bin/check", x);
+    r.trees->put("src/a.cpp", "a formatter's");
+    CHECK(gate_of("main", 12, "/repo").empty());
+    bash("worker:x", "git commit -qam x && git push", x);
+    CHECK(gate_of("worker:x", 13, x) == "cd .claude/worktrees/x && bin/check"); // its own files
+    // Opened on the gate's own line; and where the files cannot be read, none is known to differ.
+    r.end("main",
+          r.start("main", "bash", {{"command", "bin/check && git push && gh pr create --fill"}}),
+          "exit=0 (1 s)\nhttps://github.com/o/r/pull/14");
+    CHECK(r.facts->ledger().find(14).value_or(agent::PrEntry{}).gate_cmd == "bin/check");
+    r.trees->fails = "git is not installed";
+    bash("main", "bin/check", "/repo");
+    CHECK(gate_of("main", 15, "/repo") == "bin/check");
+    CHECK(r.checks().back() == "bin/check, not known whether it still holds: git is not installed");
 }
 
 TEST_CASE("run facts: a gate that another agent overruled goes as it stands now", "[app][ledger]") {
     RunFacts facts{"/repo"};
+    facts.read_with(std::make_unique<app::test::FakeTrees>());
     facts.begin({});
     ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
     ran(facts,
@@ -344,6 +362,7 @@ TEST_CASE("run facts: a gate that another agent overruled goes as it stands now"
 
 TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {
     RunFacts facts{"/repo"};
+    facts.read_with(std::make_unique<app::test::FakeTrees>());
     facts.begin({});
     ran(facts, "main", with_args("1", "bash", {{"command", "bin/check"}}), "exit=0 (3 s)\nok");
     ran(facts,

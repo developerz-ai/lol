@@ -101,13 +101,18 @@ void JsonEvents::agent(std::string_view id,
 }
 
 void JsonEvents::usage(const Usage& u) {
-    emit({{"t", "usage"},
-          {"agent", clean(u.agent)},
-          {"model", clean(u.model)},
-          {"in", u.in},
-          {"out", u.out},
-          {"cache_read", u.cache_read},
-          {"cost_usd", number_or_null(u.cost_usd)}});
+    json::object event{{"t", "usage"},
+                       {"agent", clean(u.agent)},
+                       {"model", clean(u.model)},
+                       {"in", u.in},
+                       {"out", u.out},
+                       {"cache_read", u.cache_read},
+                       {"cache_write", u.cache_write},
+                       {"cost_usd", number_or_null(u.cost_usd)}};
+    if (u.cost_estimated) {
+        event["cost_estimated"] = true;
+    }
+    emit(std::move(event));
 }
 
 void JsonEvents::status(const Status& s) {

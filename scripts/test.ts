@@ -4,7 +4,7 @@
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { refuseNearMiss } from './lib/args';
-import { build, configure, useSeat } from './lib/cmake';
+import { build, configure, provenCxx, useSeat } from './lib/cmake';
 import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
 import { run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
@@ -103,7 +103,7 @@ if (import.meta.main) {
         : fastTargets;
 
     needVcpkg(SCRIPT);
-    const cxx = await needCxx(run, SCRIPT);
+    const cxx = await needCxx(run, SCRIPT, process.env, provenCxx(root, 'debug'));
     await steps.markCcache();
     await holds.build('debug');
     await configure(steps, root, 'debug', cxx);

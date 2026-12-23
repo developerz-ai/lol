@@ -40,18 +40,24 @@ export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
 export const ccFor = (cxx: string): string =>
   cxx.replace(/(^|\/)g\+\+(?=[^/]*$)/, '$1gcc').replace(/(^|\/)clang\+\+(?=[^/]*$)/, '$1clang');
 
-/** $CXX when it is capable, else the first capable candidate; undefined when none is. */
+/**
+ * $CXX when it is capable, else the first capable candidate; undefined when none is. `proven` (a
+ * path: provenCxx) passed the probe before and is not asked again: the probe takes 2 s of CPU, in
+ * every run of the inner loop.
+ */
 export async function pickCxx(
   run: Runner,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  proven?: string,
 ): Promise<{ cxx: string; cc: string } | undefined> {
+  const ok = async (cxx: string): Promise<boolean> =>
+    (proven !== undefined && Bun.which(cxx) === proven) || (await cxxOk(run, cxx));
   const given = env['CXX'];
   if (given !== undefined && given !== '') {
-    return (await cxxOk(run, given)) ? { cxx: given, cc: env['CC'] ?? ccFor(given) } : undefined;
+    return (await ok(given)) ? { cxx: given, cc: env['CC'] ?? ccFor(given) } : undefined;
   }
   for (const cxx of CANDIDATES) {
-    if (Bun.which(cxx) !== null && (await cxxOk(run, cxx)))
-      return { cxx, cc: env['CC'] ?? ccFor(cxx) };
+    if (Bun.which(cxx) !== null && (await ok(cxx))) return { cxx, cc: env['CC'] ?? ccFor(cxx) };
   }
   return undefined;
 }
@@ -61,8 +67,9 @@ export async function needCxx(
   run: Runner,
   script: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  proven?: string,
 ): Promise<{ cxx: string; cc: string }> {
-  const picked = await pickCxx(run, env);
+  const picked = await pickCxx(run, env, proven);
   if (picked !== undefined) return picked;
   const old = env['CXX'] === undefined ? '' : `(CXX=${env['CXX']} is too old) `;
   throw refuse(

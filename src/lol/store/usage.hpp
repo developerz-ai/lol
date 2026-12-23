@@ -54,6 +54,15 @@ namespace lol::store::usage {
 // rollups of pruned sessions (rollups count whole UTC days).
 [[nodiscard]] Result<std::vector<UsageTotal>> totals(Db& db, TimePoint since);
 
+// The session's newest row, 0 when it has none: what is recorded for it later comes after it, also
+// when other sessions' rows were deleted since.
+[[nodiscard]] Result<std::int64_t> newest(Db& db, std::int64_t session_id);
+
+// What was recorded for the session after `row`, per (profile, provider, model). One with a reply
+// of unknown price has no cost: a sum without that reply would pass for the whole.
+[[nodiscard]] Result<std::vector<UsageTotal>>
+since(Db& db, std::int64_t session_id, std::int64_t row);
+
 // Folds these sessions' usage rows into usage_daily. Retention calls it right before deleting
 // them, inside its transaction; calling it on rows that then survive would count them twice.
 [[nodiscard]] Result<void> roll_up(Db& db, std::span<const std::int64_t> session_ids);

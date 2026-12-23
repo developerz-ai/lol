@@ -45,15 +45,22 @@ public:
 
     void on_event(const provider::StreamEvent& event) override {
         if (const auto* t = std::get_if<provider::TextDelta>(&event)) {
+            shown_ += t->text;
             observer_.on_text(agent_, t->text);
         }
     }
 
-    void on_restart() override { observer_.on_restart(agent_); }
+    void on_restart() override {
+        shown_.clear(); // void
+        observer_.on_restart(agent_);
+    }
+
+    [[nodiscard]] std::string& shown() { return shown_; }
 
 private:
     Observer& observer_;
     std::string_view agent_;
+    std::string shown_; // of the reply under way
 };
 
 void canonical(const boost::json::value& v,
@@ -504,6 +511,9 @@ provider::Request Agent::request_shape() const {
     req.system_tail = spec_.system_tail;
     req.tools = services_.tools.defs();
     req.max_tokens = reply_room(limits_, spec_.max_tokens);
+    if (reply_limit_ > 0) {
+        req.max_tokens = std::min(req.max_tokens, reply_limit_);
+    }
     req.agent = spec_.name;
     if (spec_.thinking) {
         req.reasoning = *spec_.thinking;
@@ -528,7 +538,7 @@ void Agent::drop_thinking_on_new_prefix(const provider::Request& req) {
     prefix_tokens_ = static_cast<std::int64_t>(text.size() / 4);
     const auto prefix = fnv1a(text);
     if (std::exchange(prefix_, prefix) != prefix) {
-        // Signed thinking holds only behind the system prompt and tools it was made after.
+        // Some thinking holds only behind the system prompt and tools it was made after.
         (void)strip_thinking_from(history_, 0);
     }
 }
@@ -1258,9 +1268,10 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
             co_return std::nullopt;
         }
         asked_empty_ = false;
-        co_return TurnEnd{TurnEnd::Status::failed,
-                          "the model answered with an empty reply twice",
-                          Failure::Cause::provider};
+        co_return TurnEnd{.status = TurnEnd::Status::failed,
+                          .text = "the model answered with an empty reply twice",
+                          .cause = Failure::Cause::provider,
+                          .stopped = true};
     }
     asked_empty_ = false;
     report.add(std::move(said));
@@ -1276,6 +1287,7 @@ struct Agent::Asked {
     std::optional<std::expected<provider::Message, provider::Error>> reply{}; // unset: it threw
     std::string model{};                                                      // who answered
     std::string threw{};
+    std::string shown{}; // the text that came, whether or not the reply ever ended
 };
 
 asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
@@ -1304,6 +1316,7 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     } catch (const std::exception& e) {
         out.threw = e.what(); // Esc aborts the stream by throwing operation_aborted
     }
+    out.shown = std::move(sink.shown());
     if (out.model.empty()) {
         out.model = req.model;
     }
@@ -1380,6 +1393,58 @@ asio::awaitable<std::expected<std::string, std::string>> Agent::close_on_strand(
     co_return said;
 }
 
+asio::awaitable<bool> Agent::go_on_after_cut(const provider::Error& error) {
+    if (reply_limit_ == 0 && error.likely.out >= kLongReply) {
+        // Told and bounded: a model that forgets it ends its reply itself, and nothing is lost.
+        reply_limit_ = error.likely.out / 2;
+        services_.observer.on_notice(
+            std::format("{}: {}; asking for shorter replies", spec_.name, error.message));
+        tell(history_,
+             "<lol-reminder>The connection cut off your last replies before they ended, again and "
+             "again: nothing of them arrived. Keep each reply short from here on: few words, one "
+             "call at a time, and a long file in parts (write the first, add the rest with "
+             "edits).</lol-reminder>");
+        co_return true;
+    }
+    if (model_index_ + 1 < spec_.models.size()) {
+        const std::string from(model());
+        ++model_index_;
+        services_.observer.on_notice(
+            std::format("▶ failover: {} → {} ({})", from, model(), error.message));
+        co_return true;
+    }
+    if (cut_waits_ == spec_.cut_waits.size()) {
+        co_return false;
+    }
+    const auto pause = spec_.cut_waits.at(cut_waits_++);
+    services_.observer.on_notice(std::format("{}: {}; asking again in {}, or once you type a line",
+                                             spec_.name,
+                                             error.message,
+                                             std::chrono::ceil<std::chrono::minutes>(pause)));
+    const auto until = std::chrono::steady_clock::now() + pause;
+    while (!cancelled_ && std::chrono::steady_clock::now() < until &&
+           (!services_.inbox || services_.inbox->count("user") == 0)) {
+        alarm_->timer.expires_at(until);
+        (void)co_await alarm_->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    if (const auto mail = collect_mail(); !mail.empty()) {
+        tell(history_, in_one(mail));
+    }
+    co_return true;
+}
+
+void Agent::keep_stopped_reply(Asked& asked) {
+    if (asked.shown.find_first_not_of(" \t\r\n") == std::string::npos) {
+        return;
+    }
+    provider::Message said;
+    said.role = provider::Role::assistant;
+    said.parts.emplace_back(provider::Text{std::move(asked.shown)});
+    said.stop = provider::StopReason::max_tokens; // never taken for a whole answer
+    said.model = asked.model;
+    history_.push_back(std::move(said));
+}
+
 asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     started_ = true;
     if (cancelled_) {
@@ -1389,6 +1454,8 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         services_.tools.begin_turn(spec_.name);
         truncated_streak_ = 0; // a new request gets its own retries
         overflows_ = 0;
+        reply_limit_ = 0;
+        cut_waits_ = 0;
         cut_text_.clear(); // and a report of its own
         asked_written_ = false;
         add_user_text(history_, std::move(user_text));
@@ -1428,6 +1495,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         req.messages = history_;
         auto asked = co_await ask_model(req);
         if (cancelled_) {
+            keep_stopped_reply(asked);
             co_return esc();
         }
         req.messages.clear(); // what a compaction drops during the step is freed at once
@@ -1462,7 +1530,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
             // Signed thinking replayed behind bytes lol rewrote: without it the request is
             // whole, once. Nothing left to strip means the refusal was about something else.
             if (provider::refuses_thinking(reply.error()) &&
-                !std::exchange(thinking_retried_, true) && strip_thinking_from(history_, 0) > 0) {
+                !std::exchange(thinking_retried_, true) && strip_all_thinking(history_) > 0) {
                 --turns_;
                 continue;
             }
@@ -1470,10 +1538,28 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
                 --turns_;
                 continue;
             }
+            const bool cut = provider::is_cut_off(reply.error());
+            if (cut && co_await go_on_after_cut(reply.error())) {
+                --turns_;
+                continue;
+            }
             auto why = failure_of(reply.error(), "provider error: ");
+            if (cut) {
+                why.message += std::format(". lol asked again{} for {}. What was done stands",
+                                           reply_limit_ > 0 ? ", also for shorter replies," : "",
+                                           std::chrono::ceil<std::chrono::minutes>(
+                                               std::accumulate(spec_.cut_waits.begin(),
+                                                               spec_.cut_waits.end(),
+                                                               std::chrono::milliseconds{})));
+                why.message +=
+                    spec_.role == "main"
+                        ? ": `lol -c` goes on from here, after `/model` with another model"
+                        : "";
+            }
             co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }
         overflows_ = 0;
+        cut_waits_ = 0;
         thinking_retried_ = false;
         if (reply->stop == provider::StopReason::error) {
             // A failed reply is neither history nor work: its calls are never dispatched.
@@ -1502,11 +1588,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         if (calls.empty() && history_.back().stop == provider::StopReason::max_tokens) {
             // Cut at the output limit: never a finished turn. Ask for the rest, a few times.
             if (++truncated_streak_ > kTruncatedRetries) {
-                co_return TurnEnd{TurnEnd::Status::failed,
-                                  std::format("the model's reply was cut at max_tokens ({}) {} "
-                                              "times in a row",
-                                              spec_.max_tokens,
-                                              kTruncatedRetries + 1)};
+                co_return TurnEnd{.status = TurnEnd::Status::failed,
+                                  .text =
+                                      std::format("the model's reply was cut at max_tokens ({}) "
+                                                  "{} times in a row",
+                                                  req.max_tokens,
+                                                  kTruncatedRetries + 1),
+                                  .stopped = true};
             }
             cut_text_ += provider::text_of(history_.back()); // the report's first part
             history_.push_back(user_message(

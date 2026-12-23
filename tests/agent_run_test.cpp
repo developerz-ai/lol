@@ -8,6 +8,7 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <format>
@@ -1083,4 +1084,63 @@ TEST_CASE("run: an ask with nobody at the keyboard ends the run after its step, 
     const auto said = last_text(history);
     CHECK(said.contains("the run stops after this step"));
     CHECK(said.contains("exit=0 (1 ms)\nls"));
+}
+
+TEST_CASE("run: a turn that ended without an answer goes to the ladder, not to its end",
+          "[agent][run]") {
+    // Failure first: two empty replies in a row, as cheap models send them now and then, or three
+    // that filled their limit, ended the run of a night with most of the work open.
+    Rig rig;
+    if (GENERATE(true, false)) {
+        rig.model.push(say(""));
+        rig.model.push(say(""));
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            rig.model.push(cut(say("on and on")));
+        }
+    }
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([](const auto&) { return FakeProvider::Reply(say(verdict(true))); });
+    const auto result = drive_rig(rig, "fix it");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.starts_with(kReport));
+}
+
+TEST_CASE("run: a model that never answers ends the run, unproven", "[agent][run]") {
+    Rig rig;
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say("")); });
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"nothing is done"}))); });
+    const auto result = drive_rig(rig, "fix it");
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(rig.model.requests().size() <= 8);
+}
+
+TEST_CASE("run: an unjudged run that lol had to stop has failed", "[agent][run]") {
+    Rig rig;
+    int n = 0;
+    rig.model.respond([&n](const auto&) {
+        return FakeProvider::Reply(
+            calls({call(std::format("n{}", ++n), "no_such_tool", {{"n", n}})}));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            Agent agent(ex2, spec, r.services());
+            co_return co_await drive(agent, r.goal, "plan it", nullptr, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::failed); // not done, with "stopped: …" for a report
+    CHECK(result.report.starts_with("stopped: no call ran"));
+}
+
+TEST_CASE("run: a report stands though the round after it was stopped halfway", "[agent][run]") {
+    auto half = cut(say("And now the d"));
+    const Messages history{
+        user_message("fix it"), say(std::string(kReport)), user_message("Not done yet"), half};
+    CHECK(report_before_stop(history, "fix it").text() == kReport);
+    CHECK_FALSE(report_before_stop(Messages{user_message("fix it"), say(std::string(kReport))},
+                                   "fix it")
+                    .kept()); // that run ended with it
 }

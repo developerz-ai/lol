@@ -1,6 +1,7 @@
 #include "lol/app/model_hub.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/app/observers.hpp"
 #include "lol/config/env_profile.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
@@ -99,6 +100,15 @@ check_chain(const std::vector<config::Provider>& providers,
     return then;
 }
 
+provider::Error unpriced(const ModelRef& ref) {
+    return {.kind = provider::ErrorKind::config,
+            .message = std::format("--max-cost needs a priced model, and the price of {} is "
+                                   "unknown, so the cap could not count it",
+                                   ref.str()),
+            .provider = ref.provider,
+            .model = ref.model};
+}
+
 } // namespace
 
 std::string failover_line(const provider::Error& error, const provider::Target& next) {
@@ -166,10 +176,7 @@ provider::Error unknown_provider(std::string_view name) {
 }
 
 ModelHub::ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps)
-    : keys_(keys)
-    , deps_(std::move(deps))
-    , outages_(deps_.observer)
-    , relay_(deps_.listener, deps_.observer) {
+    : keys_(keys), deps_(std::move(deps)), outages_(deps_.observer), relay_(deps_) {
     auto fallbacks = checked_fallbacks(providers, std::exchange(deps_.fallbacks, {}));
     config_ = std::make_shared<const HubConfig>(
         HubConfig{.providers = std::move(providers), .fallbacks = std::move(fallbacks)});
@@ -303,6 +310,44 @@ void ModelHub::Relay::on_park(provider::SystemTime until) {
 }
 
 void ModelHub::Relay::on_failover(const provider::Error& error, const provider::Target& next) {
+    const ModelRef spent{.provider = error.provider, .model = error.model};
+    if (const auto until = gauge_.exhausted_until(spent.provider, spent.model, clock_.now())) {
+        (void)knows(spent.str(), next, *until); // this line says it for the calls to come too
+    }
+    tell(error, next);
+}
+
+void ModelHub::Relay::on_skip(const provider::Target& spent,
+                              provider::SystemTime until,
+                              const provider::Target& next) {
+    const ModelRef ref{.provider = spent.provider->name(), .model = spent.model};
+    if (knows(ref.str(), next, until)) {
+        return;
+    }
+    tell(provider::Error{.kind = provider::ErrorKind::http,
+                         .message = "out of quota until " + until_text(until, clock_.now()),
+                         .provider = ref.provider,
+                         .model = ref.model},
+         next);
+}
+
+void ModelHub::Relay::begin_run() {
+    const std::scoped_lock lock(mutex_);
+    told_.clear();
+}
+
+bool ModelHub::Relay::knows(const std::string& spent,
+                            const provider::Target& next,
+                            provider::SystemTime until) {
+    const ModelRef to{.provider = next.provider->name(), .model = next.model};
+    const std::scoped_lock lock(mutex_);
+    auto& told = told_[{spent, to.str()}];
+    const bool before = told > clock_.now();
+    told = std::max(told, until); // "in 300 s" moves a little with every agent that asks
+    return before;
+}
+
+void ModelHub::Relay::tell(const provider::Error& error, const provider::Target& next) {
     if (next_ != nullptr) {
         next_->on_failover(error, next);
     }
@@ -380,24 +425,21 @@ ModelHub::listing(std::string_view provider_name) {
         co_return std::unexpected(std::move(ep.error()));
     }
     auto listed = co_await deps_.catalog.models(*ep);
-    if (listed && listed->stale && deps_.on_stale) {
-        deps_.on_stale(std::string{provider_name});
+    if (!listed) {
+        co_return listed;
     }
-    // A gateway: how many of its accounts are ready. Read once, and not for longer than
-    // pool_wait: a slow status endpoint must not hold up the list, cached or not. An outage reads
-    // it again (stream()).
-    if (listed && !deps_.gauge.reading(provider_name) &&
-        std::ranges::any_of(listed->models,
-                            [](const provider::ModelInfo& m) { return !m.billing.empty(); })) {
-        try {
-            co_await asio::co_spawn(co_await asio::this_coro::executor,
-                                    read_pool(*ep),
-                                    asio::cancel_after(deps_.pool_wait, asio::use_awaitable));
-        } catch (const std::exception&) { // the wait ended; read_pool() logs its own failures
-            log::warn("{}: no pool status within {} s",
-                      provider_name,
-                      std::chrono::duration<double>(deps_.pool_wait).count());
-        }
+    // A gateway says how many of its accounts are ready. Only the status line shows it, so no list
+    // and no request waits for it; an outage reads it again (stream()).
+    const bool unread = !deps_.gauge.reading(provider_name) &&
+                        std::ranges::any_of(listed->models, [](const provider::ModelInfo& m) {
+                            return !m.billing.empty();
+                        });
+    if (unread) {
+        const std::scoped_lock lock(mutex_);
+        unread_pools_.emplace(provider_name);
+    }
+    if ((listed->stale || unread) && deps_.on_stale) {
+        deps_.on_stale(std::string{provider_name});
     }
     co_return listed;
 }
@@ -428,7 +470,19 @@ ModelHub::refresh(std::string_view provider_name) {
     if (!ep) {
         co_return std::unexpected(std::move(ep.error()));
     }
-    co_return co_await deps_.catalog.refresh(*ep);
+    auto refreshed = co_await deps_.catalog.refresh(*ep);
+    bool unread = false;
+    {
+        const std::scoped_lock lock(mutex_);
+        if (const auto it = unread_pools_.find(provider_name); it != unread_pools_.end()) {
+            unread_pools_.erase(it);
+            unread = true;
+        }
+    }
+    if (unread) {
+        co_await read_pool(*ep);
+    }
+    co_return refreshed;
 }
 
 std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) {
@@ -446,18 +500,81 @@ std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) 
     return it->second;
 }
 
-boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider::Error>>
-ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
-    struct Member {
-        ModelRef ref;
-        provider::Endpoint endpoint;
-        bool reasons = false;
-        std::optional<provider::ThinkingForm> thinking_form{};
+boost::asio::awaitable<std::expected<ModelHub::Member, provider::Error>>
+ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
+    const auto failed = [&ref](provider::Error error) {
+        error.provider = ref.provider; // what the switch line names
+        error.model = ref.model;
+        return std::unexpected(std::move(error));
     };
+    const auto usable = co_await look_up(ref);
+    if (!usable) {
+        co_return failed(usable.error());
+    }
+    if (!*usable) {
+        co_return failed(unpriced(ref));
+    }
+    const auto entry = std::ranges::find(snap->providers, ref.provider, &config::Provider::name);
+    if (entry == snap->providers.end()) {
+        co_return failed(unknown_provider(ref.provider));
+    }
+    auto ep = co_await connect(*snap, *entry, ref.model);
+    if (!ep) {
+        co_return failed(std::move(ep.error()));
+    }
+    // Only what the list says can reason is asked to: a model nothing is known of may refuse the
+    // parameter with a 400, which no fallback cures.
+    const auto info = deps_.catalog.find(ref.provider, ref.model);
+    co_return Member{.endpoint = std::move(*ep),
+                     .model = std::move(ref.model),
+                     .reasons = info && info->reasoning == true,
+                     .thinking_form = info ? info->thinking_form : std::nullopt};
+}
 
+provider::Target ModelHub::target_locked(Route& route, Member member) {
+    auto made = live(std::move(member.endpoint));
+    auto* const provider = made.get();
+    if (!std::ranges::contains(route.providers, made)) {
+        route.providers.push_back(std::move(made));
+    }
+    return {.provider = provider,
+            .model = std::move(member.model),
+            .reasons = member.reasons,
+            .thinking_form = member.thinking_form};
+}
+
+boost::asio::awaitable<std::optional<provider::Target>> ModelHub::stand_in(Route& route,
+                                                                           std::string name) {
+    std::shared_ptr<const HubConfig> snap;
+    {
+        const std::scoped_lock lock(mutex_);
+        snap = config_;
+        if (route.generation != snap->generation) {
+            co_return std::nullopt;
+        }
+    }
+    auto ref = split_ref(name);
+    if (!ref) {
+        co_return std::nullopt; // set_fallbacks let only full refs in
+    }
+    auto found = co_await member(snap, std::move(*ref));
+    if (!found) {
+        log::warn("{} left out of this call: {}", name, provider::describe(found.error()));
+        co_return std::nullopt;
+    }
+    const std::scoped_lock lock(mutex_);
+    if (route.generation != config_->generation) {
+        co_return std::nullopt;
+    }
+    co_return target_locked(route, std::move(*found));
+}
+
+boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider::Error>>
+ModelHub::router(const ModelRef& ref, std::optional<provider::Error>& missed) {
     // Each pass reads one snapshot: the chain, the entries and their generation. A reconfigure
     // while its endpoints are read makes another pass, on the config now in use.
     for (;;) {
+        missed.reset();
         std::shared_ptr<const HubConfig> snap;
         std::vector<std::string> names{ref.str()};
         {
@@ -467,98 +584,62 @@ ModelHub::router(const ModelRef& ref, std::vector<provider::Error>& skipped) {
                 names.insert(names.end(), it->second.begin(), it->second.end());
             }
             if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
-                co_return it->second; // every member connected before: nothing to ask again
+                co_return it->second; // its first member connected before: nothing to ask again
             }
         }
 
-        std::vector<Member> members;
-        std::optional<provider::Error> first_error;
-        for (const auto& name : names) {
-            const auto member = name == ref.str() ? std::optional{ref} : split_ref(name);
-            if (!member) {
-                continue; // set_fallbacks let only full refs in
-            }
-            if (name != ref.str() && deps_.priced_only) {
-                // The cap could not count its replies (the first ref was checked by the caller).
-                const auto info = deps_.catalog.find(member->provider, member->model);
-                if (!info || !info->pricing) {
-                    log::warn("--max-cost: {} has no known price, so it stands in for nothing",
-                              name);
-                    continue;
-                }
-            }
-            const auto entry =
-                std::ranges::find(snap->providers, member->provider, &config::Provider::name);
-            std::expected<provider::Endpoint, provider::Error> ep =
-                std::unexpected(unknown_provider(member->provider));
-            if (entry != snap->providers.end()) {
-                ep = co_await connect(*snap, *entry, member->model);
-            }
-            if (!ep) {
-                // Never answered at all: the chain goes on without it for this call.
-                log::warn("{} left out of this call: {}", name, provider::describe(ep.error()));
-                if (members.empty()) {
-                    auto told = ep.error();
-                    told.provider = member->provider; // what the switch line names
-                    told.model = member->model;
-                    skipped.push_back(std::move(told));
-                }
-                if (!first_error) {
-                    first_error = std::move(ep.error());
-                }
+        // The first that can be connected. Those after it wait until a call needs them.
+        std::optional<Member> first;
+        while (!first && !names.empty()) {
+            auto next = split_ref(names.front());
+            if (!next) {
+                names.erase(names.begin()); // set_fallbacks let only full refs in
                 continue;
             }
-            // Only what the list says can reason is asked to: a model nothing is known of may
-            // refuse the parameter with a 400, which no fallback cures. The list was read before
-            // (ask).
-            const auto info = deps_.catalog.find(member->provider, member->model);
-            members.push_back(Member{.ref = *member,
-                                     .endpoint = std::move(*ep),
-                                     .reasons = info && info->reasoning == true,
-                                     .thinking_form = info ? info->thinking_form : std::nullopt});
+            auto found = co_await member(snap, std::move(*next));
+            if (found) {
+                first = std::move(*found);
+                break;
+            }
+            // Never answered at all: the chain goes on without it for this call.
+            log::warn(
+                "{} left out of this call: {}", names.front(), provider::describe(found.error()));
+            if (!missed) {
+                missed = std::move(found.error());
+            }
+            names.erase(names.begin());
         }
-        std::vector<std::string> live_names;
-        live_names.reserve(members.size());
-        for (const auto& member : members) {
-            live_names.push_back(member.ref.str());
-        }
-        const auto key = router_key(live_names);
+        const auto key = router_key(names);
         const std::scoped_lock lock(mutex_);
         if (snap->generation != config_->generation) {
             // Reconfigured while these endpoints were read: what failed or answered was the old
             // entry's, so neither a route nor an error of it is the answer.
-            skipped.clear();
             continue;
         }
-        if (members.empty()) {
-            // Every member was left out: a --max-cost with no priced one, or none could be
-            // reached.
-            co_return std::unexpected(first_error.value_or(provider::Error{
-                .kind = provider::ErrorKind::config,
-                .message = std::format("--max-cost: no model in {}'s chain has a known price",
-                                       ref.str())}));
+        if (!first) {
+            co_return std::unexpected(missed.value_or(unknown_provider(ref.str())));
         }
         if (auto it = routers_.find(key); it != routers_.end()) {
             co_return it->second; // made before, or by another agent meanwhile
         }
         auto route = std::make_shared<Route>();
         route->generation = snap->generation;
-        std::vector<provider::Target> targets;
-        targets.reserve(members.size());
-        for (auto& member : members) {
-            route->providers.push_back(live(std::move(member.endpoint)));
-            targets.push_back(provider::Target{.provider = route->providers.back().get(),
-                                               .model = member.ref.model,
-                                               .reasons = member.reasons,
-                                               .thinking_form = member.thinking_form});
-        }
-        auto made =
-            provider::Router::create(std::move(targets),
-                                     provider::RouterDeps{.clock = deps_.clock,
-                                                          .gauge = deps_.gauge,
-                                                          .catalog = &deps_.catalog,
-                                                          .listener = &relay_,
-                                                          .roll = deps_.roll ? deps_.roll : roll});
+        std::vector<provider::Target> targets{target_locked(*route, std::move(*first))};
+        names.erase(names.begin());
+        const auto fallbacks = names.size();
+        auto made = provider::Router::create(
+            std::move(targets),
+            provider::RouterDeps{
+                .clock = deps_.clock,
+                .gauge = deps_.gauge,
+                .catalog = &deps_.catalog,
+                .listener = &relay_,
+                .roll = deps_.roll ? deps_.roll : roll,
+                .fallbacks = fallbacks,
+                // The route owns the router that holds this, and a call holds the route.
+                .fallback = [this, owner = route.get(), names = std::move(names)](std::size_t nth) {
+                    return stand_in(*owner, names[nth]);
+                }});
         if (!made) {
             co_return std::unexpected(std::move(made.error()));
         }
@@ -603,8 +684,11 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
             // A limit is the host answering: the URL and the network work, so it is waited out. A
             // 429 (free tiers send it all the time), or a 403, which is_retryable() takes only for
-            // a plan's window that is used up.
-            if (!known_to_work(*ref) && error.status != 429 && error.status != 403) {
+            // a plan's window that is used up. So is the outage of a fallback that has carried the
+            // run since its first ref was found dead.
+            if (!known_to_work(*ref) &&
+                !known_to_work({.provider = error.provider, .model = error.model}) &&
+                error.status != 429 && error.status != 403) {
                 const auto configured = find(ref->provider);
                 error.message = std::format(
                     "no reply yet from {}, so lol does not wait for it (check the URL and the "
@@ -697,42 +781,10 @@ bool ModelHub::known_to_work(const ModelRef& ref) const {
 
 boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink) {
-    if (!deps_.priced_only) {
-        // The reply's cost comes from the list; without it, the cost stays blank.
-        co_await list_once(ref);
-    }
-    if (deps_.priced_only) {
-        auto info = deps_.catalog.find(ref.provider, ref.model);
-        if (!info || !info->pricing) {
-            // Not listed or priced yet: list the provider once, then look again.
-            if (auto listed = co_await models(ref.provider); !listed) {
-                co_return std::unexpected(std::move(listed.error()));
-            }
-            info = deps_.catalog.find(ref.provider, ref.model);
-        }
-        if (!info || !info->pricing) {
-            co_return std::unexpected(provider::Error{
-                .kind = provider::ErrorKind::config,
-                .message = std::format("--max-cost needs a priced model, and the price of {} is "
-                                       "unknown, so the cap could not count it",
-                                       request.model),
-                .provider = ref.provider,
-                .model = ref.model});
-        }
-    }
-    // The fallbacks' prices too: the cost of a reply from one, and whether --max-cost may use it.
-    const auto names = chain(ref.str());
-    for (const auto& name : names) {
-        const auto other = split_ref(name);
-        if (!other || name == ref.str()) {
-            continue;
-        }
-        if (!deps_.priced_only) {
-            co_await list_once(*other);
-        } else if (const auto info = deps_.catalog.find(other->provider, other->model);
-                   !info || !info->pricing) {
-            (void)co_await models(other->provider); // a miss leaves it out of the chain
-        }
+    // The reply's cost comes from the list; without it, the cost stays blank. One that cannot be
+    // read is no reason to stop here: the chain may hold a model that answers.
+    if (const auto usable = co_await look_up(ref); usable && !*usable) {
+        co_return std::unexpected(unpriced(ref));
     }
     // What is sent: the request, with the reasoning its tier and role ask for, unless its agent
     // was given one. The router passes it on
@@ -747,15 +799,15 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         }
         return out;
     };
-    std::vector<provider::Error> skipped;
-    auto r = co_await router(ref, skipped);
+    std::optional<provider::Error> missed;
+    auto r = co_await router(ref, missed);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
     }
     auto route = std::move(*r);
-    if (!skipped.empty()) {
+    if (missed) {
         // The first ref could not even be reached: that is a switch the user should see too.
-        relay_.on_failover(skipped.front(), route->router->targets().front());
+        relay_.on_failover(*missed, route->router->targets().front());
     }
     const auto key_of = [&](const std::string& provider_name) {
         const std::scoped_lock lock(mutex_);
@@ -767,15 +819,15 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
                                       : ModelRef{.provider = error.provider, .model = error.model};
     };
     auto reply = co_await route->router->stream(sent(), sink);
-    if (!reply && reply.error().status == 401 && !reply.error().output_started) {
+    if (!reply && !reply.error().output_started &&
+        (reply.error().status == 401 || provider::can_fail_over(reply.error()))) {
         const auto who = failed(reply.error()).provider;
         // The key is renewed only while the route that got the 401 is current. Either way the
         // retry takes the chain again from the config in use: a reload meanwhile may have moved
-        // the endpoint or dropped a fallback.
-        const bool renewed = renew_key(who, key_of(who), *route);
+        // the endpoint or a fallback, or dropped one.
+        const bool renewed = reply.error().status == 401 && renew_key(who, key_of(who), *route);
         if (renewed || !current(*route)) {
-            skipped.clear();
-            auto again = co_await router(ref, skipped);
+            auto again = co_await router(ref, missed);
             if (!again) {
                 co_return std::unexpected(std::move(again.error()));
             }
@@ -821,6 +873,24 @@ void ModelHub::learn(const ModelRef& ref, const provider::Error& error, const Ro
     if (asked != route.providers.end()) {
         deps_.catalog.learn_context((*asked)->endpoint(), ref.model, *window);
     }
+}
+
+asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const ModelRef& ref) {
+    if (!deps_.priced_only) {
+        co_await list_once(ref);
+        co_return true;
+    }
+    const auto priced = [&] {
+        const auto info = deps_.catalog.find(ref.provider, ref.model);
+        return info && info->pricing;
+    };
+    if (!priced()) {
+        // Not listed or priced yet: list the provider once, then look again.
+        if (auto listed = co_await models(ref.provider); !listed) {
+            co_return std::unexpected(std::move(listed.error()));
+        }
+    }
+    co_return priced();
 }
 
 asio::awaitable<void> ModelHub::list_once(const ModelRef& ref) {

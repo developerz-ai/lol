@@ -1,0 +1,418 @@
+// What the files of a checkout hold: real git, in repositories of the test's own.
+#include "lol/app/run_facts.hpp"
+#include "lol/app/toolbox.hpp"
+#include "lol/app/tree_print.hpp"
+#include "lol/tools/builtin.hpp"
+
+#include "support/app_fakes.hpp"
+#include "support/process_state.hpp"
+#include "support/tools_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+using namespace lol::app;
+using namespace std::chrono_literals;
+using lol::app::test::write_file;
+
+namespace fs = std::filesystem;
+
+namespace {
+
+Patience patient() {
+    return {.until = std::chrono::steady_clock::now() + 1min};
+}
+
+struct Repo {
+    test::TempDir dir;
+    test::GitRunner run{dir.path()};
+    fs::path root = test::make_repo(run, dir.path(), false);
+    GitTrees trees{dir / "store"};
+
+    Repo() {
+        write("a.txt", "one\n");
+        write("b.txt", "two\n");
+        commit("files");
+    }
+
+    void write(std::string_view path, std::string_view text) const {
+        write_file(root / path, text);
+    }
+
+    std::string git(std::vector<std::string> args) { return run.git(root, std::move(args)); }
+
+    void commit(const std::string& message) {
+        git({"add", "-A"});
+        git({"commit", "-q", "-m", message});
+    }
+
+    TreePrint read() {
+        auto print = trees.read(root, patient());
+        INFO((print ? std::string{} : print.error()));
+        REQUIRE(print.has_value());
+        return *print;
+    }
+
+    Files since(const TreePrint& before) {
+        const auto changed = trees.changed(before, read(), patient());
+        INFO((changed ? std::string{} : changed.error()));
+        REQUIRE(changed.has_value());
+        return *changed;
+    }
+
+    std::string why_not() {
+        const auto print = trees.read(root, patient());
+        return print ? "it can" : print.error();
+    }
+};
+
+} // namespace
+
+TEST_CASE("app tree: a file with other content is told, however it was changed", "[app]") {
+    Repo r;
+    const auto before = r.read();
+    CHECK(before.top == fs::canonical(r.root));
+    CHECK(r.since(before).empty());
+    SECTION("written") {
+        r.write("a.txt", "1\n");
+        CHECK(r.since(before) == Files{"a.txt"});
+        r.write("a.txt", "one\n"); // and taken back
+        CHECK(r.since(before).empty());
+    }
+    SECTION("new, gone, moved, and below a new directory") {
+        r.write("sub/new file\n.txt", "x");
+        fs::rename(r.root / "b.txt", r.root / "c.txt");
+        CHECK(r.since(before) == Files{"b.txt", "c.txt", "sub/new file\n.txt"});
+    }
+    SECTION("its mode, and a link's target") {
+        fs::permissions(r.root / "a.txt", fs::perms::owner_exec, fs::perm_options::add);
+        fs::remove(r.root / "b.txt");
+        fs::create_symlink("a.txt", r.root / "b.txt");
+        CHECK(r.since(before) == Files{"a.txt", "b.txt"});
+        const auto linked = r.read();
+        fs::remove(r.root / "b.txt");
+        fs::create_symlink("README.md", r.root / "b.txt");
+        CHECK(r.since(linked) == Files{"b.txt"});
+    }
+    SECTION("staged, with the disk as it was") {
+        r.write("a.txt", "1\n");
+        r.git({"add", "a.txt"});
+        r.write("a.txt", "one\n");
+        CHECK(r.since(before).empty());
+    }
+    SECTION("not what git ignores, or the agent's notes") {
+        write_file(r.root / ".git/info/exclude", "*.log\n");
+        r.write("x.log", "x");
+        r.write("tmp/notes.md", "x");
+        CHECK(r.since(before).empty());
+    }
+    SECTION("a repository inside it by the commit it is at") {
+        r.write("clone/x", "x");
+        const auto clone = r.root / "clone";
+        r.run.git(clone, {"init", "-q"});
+        r.run.git(clone, {"add", "x"});
+        r.run.git(clone, {"commit", "-q", "-m", "x"});
+        CHECK(r.since(before) == Files{"clone"});
+    }
+}
+
+TEST_CASE("app tree: a file changed twice before a look and after it is told", "[app]") {
+    Repo r;
+    r.write("a.txt", "1\n");
+    r.write("new.txt", "1\n");
+    const auto before = r.read();
+    CHECK(r.since(before).empty());
+    r.write("a.txt", "2\n"); // as long as before, within the same moment
+    r.write("new.txt", "2\n");
+    CHECK(r.since(before) == Files{"a.txt", "new.txt"});
+}
+
+TEST_CASE("app tree: what is committed holds what it held", "[app]") {
+    Repo r;
+    const auto clean = r.read();
+    r.write("a.txt", "1\n");
+    r.write("new.txt", "x\n");
+    fs::remove(r.root / "b.txt");
+    const auto dirty = r.read();
+    r.commit("the same");
+    CHECK(r.since(dirty).empty());
+    CHECK(r.since(clean) == Files{"a.txt", "b.txt", "new.txt"});
+    const auto committed = r.read();
+    SECTION("amended, or squashed away under it") {
+        r.git({"commit", "-q", "--amend", "-m", "other words"});
+        CHECK(r.since(dirty).empty());
+        r.git({"reset", "-q", "HEAD~1"}); // the files stay: from committed to not
+        CHECK(r.since(committed).empty());
+        CHECK(r.since(dirty).empty());
+    }
+    SECTION("rebased onto what others did") {
+        r.git({"checkout", "-q", "-b", "other", "HEAD~1"});
+        r.write("theirs.txt", "x");
+        r.commit("theirs");
+        r.git({"checkout", "-q", "main"});
+        r.git({"rebase", "-q", "other"});
+        CHECK(r.since(dirty) == Files{"theirs.txt"});
+    }
+    SECTION("changed again by a later commit") {
+        r.write("a.txt", "2\n");
+        r.commit("more");
+        CHECK(r.since(dirty) == Files{"a.txt"});
+        r.git({"revert", "--no-edit", "HEAD"});
+        CHECK(r.since(dirty).empty());
+    }
+}
+
+TEST_CASE("app tree: a repository without a commit yet, then with one", "[app]") {
+    Repo r;
+    fs::remove_all(r.root / ".git");
+    r.git({"init", "-q", "-b", "main"});
+    const auto before = r.read();
+    r.commit("first");
+    CHECK(r.since(before).empty());
+    r.write("a.txt", "1\n");
+    CHECK(r.since(before) == Files{"a.txt"});
+}
+
+TEST_CASE("app tree: a worktree is a checkout of its own, also seen from a directory in it",
+          "[app]") {
+    Repo r;
+    const auto tree = r.root / ".claude/worktrees/x";
+    r.git({"worktree", "add", "-q", tree.string()});
+    write_file(r.root / ".git/info/exclude", ".claude/worktrees/\n");
+    const auto main = r.read();
+    const auto before = r.trees.read(tree / "not/there/yet", patient());
+    REQUIRE(before.has_value());
+    CHECK(before->top == fs::canonical(tree));
+    write_file(tree / "a.txt", "1\n"); // from outside it
+    const auto after = r.trees.read(tree, patient());
+    REQUIRE(after.has_value());
+    CHECK(r.trees.changed(*before, *after, patient()).value_or(Files{}) == Files{"a.txt"});
+    CHECK(r.since(main).empty());
+    r.git({"worktree", "remove", "--force", tree.string()});
+    const auto gone = r.trees.read(tree, patient()); // the checkout around it
+    REQUIRE(gone.has_value());
+    CHECK(r.trees.changed(*before, *gone, patient()).error() ==
+          "its checkout was made or removed since");
+}
+
+TEST_CASE("app tree: a look writes nothing in the repository, and runs none of its hooks",
+          "[app]") {
+    Repo r;
+    const auto files = [&r] {
+        std::map<std::string, std::string> out;
+        for (const auto& entry : fs::recursive_directory_iterator(r.root)) {
+            std::ifstream file(entry.path(), std::ios::binary);
+            out[entry.path().string()] = entry.is_regular_file()
+                                             ? std::string{std::istreambuf_iterator<char>(file), {}}
+                                             : "";
+        }
+        return out;
+    };
+    const bool split = GENERATE(false, true); // the index in two files
+    r.git({"config", "core.splitIndex", split ? "true" : "false"});
+    write_file(r.root / ".git/hooks/post-index-change", "#!/bin/sh\ntouch ran-hook\n");
+    fs::permissions(r.root / ".git/hooks/post-index-change", fs::perms::owner_all);
+    r.write("mine.sh", "#!/bin/sh\ntouch ran-monitor\n");
+    fs::permissions(r.root / "mine.sh", fs::perms::owner_all);
+    r.write("new.txt", "x");
+    r.write("a.txt", "1\n");
+    r.git({"add", "a.txt"});
+    fs::remove(r.root / "ran-hook");
+    r.git({"config", "core.fsmonitor", (r.root / "mine.sh").string()});
+    const auto before = files();
+    const auto print = r.read();
+    CHECK((files() == before)); // not printed: hundreds of files
+    r.write("new.txt", "y");
+    CHECK(r.since(print) == Files{"new.txt"});
+    // What it keeps, maybe a .env, is this user's alone.
+    CHECK((fs::status(r.dir / "store").permissions() &
+           (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+}
+
+TEST_CASE("app tree: a file a filter rewrites on its way into git is the same once committed",
+          "[app]") {
+    Repo r;
+    r.write(".gitattributes", "*.txt text eol=crlf\n*.up filter=up\n");
+    r.git({"config", "filter.up.clean", "tr a-z A-Z"});
+    r.commit("attributes");
+    r.write("a.txt", "1\r\n2\n");
+    r.write("x.up", "x");
+    r.git({"config", "core.safecrlf", "true"}); // it refuses such a file, but not here
+    const auto before = r.read();
+    r.git({"config", "core.safecrlf", "false"});
+    r.commit("in git with other bytes");
+    CHECK(r.since(before).empty());
+    CHECK(r.trees.committed(before.top, {"a.txt", "x.up", "new.txt"}, patient()) ==
+          Files{"a.txt", "x.up"});
+}
+
+TEST_CASE("app tree: what git was told not to look at is not known", "[app]") {
+    const auto* const flag = GENERATE("--assume-unchanged", "--skip-worktree");
+    CAPTURE(flag);
+    Repo r;
+    r.git({"update-index", flag, "a.txt"});
+    CHECK(r.why_not() ==
+          "git was told not to look at some files here (assume-unchanged or skip-worktree)");
+}
+
+TEST_CASE("app tree: a sparse checkout is read like any other", "[app]") {
+    Repo r;
+    r.write("far/x.txt", "x");
+    r.commit("far");
+    r.git({"sparse-checkout", "set", "near"});
+    REQUIRE_FALSE(fs::exists(r.root / "far/x.txt"));
+    const auto before = r.read();
+    r.write("a.txt", "1\n");
+    CHECK(r.since(before) == Files{"a.txt"});
+}
+
+TEST_CASE("app tree: a submodule with changes of its own is not known", "[app]") {
+    Repo r;
+    test::TempDir other;
+    const auto lib = test::make_repo(r.run, other.path(), false);
+    r.git({"-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.string(), "lib"});
+    r.commit("a submodule");
+    CHECK(r.why_not() == "it can");
+    write_file(r.root / "lib/README.md", "changed\n");
+    CHECK(r.why_not() == "a submodule has changes of its own");
+}
+
+TEST_CASE("app tree: where git cannot tell, it says why in plain words", "[app]") {
+    SECTION("no repository") {
+        const test::TempDir dir;
+        GitTrees trees{dir / "store"};
+        CHECK(trees.read(dir.path(), patient()).error() ==
+              "this folder is not in a git repository");
+    }
+    SECTION("no git") {
+        Repo r;
+        const auto bin = (r.dir / "bin").string();
+        fs::create_directories(bin);
+        fs::create_symlink("/bin/sh", bin + "/sh");
+        const lol::test::ScopedEnv path{{"PATH", bin.c_str()}};
+        CHECK(r.why_not() == "git is not installed");
+    }
+    SECTION("a file nobody should keep a copy of") {
+        Repo r;
+        r.write("a.txt", "1\n");
+        fs::resize_file(r.root / "a.txt", 210 * 1024 * 1024);
+        CHECK(r.why_not() == "a file above 100 MB changed");
+    }
+    SECTION("what it ran on is gone") {
+        Repo r;
+        auto lost = r.read();
+        lost.tree.assign(40, 'a');
+        CHECK(
+            r.trees.changed(lost, r.read(), patient()).error().starts_with("git could not tell ("));
+    }
+}
+
+TEST_CASE("app tree: a git that hangs is given up on, and at once when lol is stopped", "[app]") {
+    Repo r;
+    fs::create_directories(r.dir / "bin");
+    write_file(r.dir / "bin/git", "#!/bin/sh\necho > \"${0%/*}/asked\"\nexec sleep 1000\n");
+    fs::permissions(r.dir / "bin/git", fs::perms::owner_all);
+    const auto bin = (r.dir / "bin").string() + ":" +
+                     std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe): one thread yet
+    const lol::test::ScopedEnv path{{"PATH", bin.c_str()}};
+    SECTION("its time is up") {
+        const auto print =
+            r.trees.read(r.root, {.until = std::chrono::steady_clock::now() + 200ms});
+        CHECK(print.error() == "git did not read the files within 5s");
+    }
+    SECTION("stopped") {
+        std::stop_source stop;
+        const std::jthread stopper([&] {
+            while (!fs::exists(r.dir / "bin/asked")) {
+                std::this_thread::sleep_for(1ms);
+            }
+            stop.request_stop();
+        });
+        const auto print =
+            r.trees.read(r.root, {.until = patient().until, .stop = stop.get_token()});
+        CHECK(print.error() == "lol was stopped first");
+    }
+}
+
+TEST_CASE("app tree: the bash tool's calls are looked at around a check, in the background too",
+          "[app][concurrency]") {
+    Repo r;
+    r.write("Makefile", "test:\n\t@true\n");
+    r.commit("a check");
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = 1ms;
+    RunFacts facts{r.root};
+    facts.read_with(std::make_unique<GitTrees>(r.dir / "looks"));
+    // As the session wires them.
+    h.tasks.on_end([&facts](const std::string& id, const lol::tools::Job& job) {
+        facts.task_ended(id, lol::tools::render_job(job), {});
+    });
+    lol::tools::Registry registry;
+    REQUIRE(lol::tools::register_builtins(registry, {.forge = false}));
+    lol::tools::LocalExecutor executor{registry};
+    RegistryToolbox box{registry,
+                        executor,
+                        h.services,
+                        {.repo_root = r.root,
+                         .scratch_dir = h.dir.path(),
+                         .session_id = "s",
+                         .around = [&facts](const std::string& agent,
+                                            const std::string& call,
+                                            const fs::path& cwd,
+                                            const std::string* result,
+                                            const std::stop_token& stop) {
+                             if (result == nullptr) {
+                                 facts.starts(agent, call, cwd, stop);
+                             } else {
+                                 facts.ended(agent, call, *result, stop);
+                             }
+                         }}};
+    int calls = 0;
+    const auto bash = [&](const std::string& command, bool background = false) {
+        lol::provider::ToolCall call;
+        call.id = std::format("c{}", ++calls);
+        call.name = "bash";
+        call.args = {{"command", command}, {"background", background}};
+        facts.on_tool("main", call);
+        const auto out = lol::test::run(
+            h.io, box.call(call, lol::agent::CallContext{.agent = "main", .cwd = r.root}));
+        INFO(out.result.content);
+        REQUIRE_FALSE(out.result.is_error);
+        facts.on_tool_result("main", out.result);
+    };
+    const auto held = [&facts] {
+        facts.look({});
+        std::vector<std::string> out;
+        for (const auto& check : facts.checks()) {
+            out.push_back(check.command + standing_text(check.standing));
+        }
+        return out;
+    };
+    using Names = std::vector<std::string>;
+    bash("make test");
+    CHECK(held() == Names{"make test"});
+    bash("mv a.txt c.txt");
+    CHECK(held() == Names{"make test, before the last change: a.txt, c.txt"});
+
+    lol::test::TalkPipe gate(h.dir); // the check ends when told, long after its call returned
+    bash(std::format("read -r _ < '{}'; echo made > made.txt; make test", gate.path()), true);
+    CHECK(held() == Names{"make test, before the last change: a.txt, c.txt"});
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return held() == Names{"make test"}; }));
+    r.write("made.txt", "again");
+    CHECK(held() == Names{"make test, before the last change: made.txt"});
+}

@@ -129,7 +129,8 @@ provider::Message stored_form(const provider::Message& message, const config::Sc
 }
 
 store::Tokens tokens_of(const provider::Usage& u) {
-    return store::Tokens{.in = u.in, .out = u.out, .cached = u.cache_read};
+    // What went into the cache was sent, too: left out, the rows add up to less than was billed.
+    return store::Tokens{.in = u.in + u.cache_write, .out = u.out, .cached = u.cache_read};
 }
 
 } // namespace lol::app

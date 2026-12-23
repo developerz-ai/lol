@@ -468,6 +468,7 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     // anything.
     bool bundle_first = false;
     std::unordered_set<const asio::execution_context*> watched; // contexts with a PoolService
+    std::unordered_set<std::string> endless; // pool keys whose bodies did not end (end_wait)
     std::shared_ptr<DnsState> dns = std::make_shared<DnsState>();
 
     struct Trust {
@@ -481,6 +482,18 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     void collect_stale(Clock::time_point now, std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
+
+    // Whether the end of a body is worth a wait (ClientOptions::end_wait) on connections of `key`.
+    bool ends_bodies(const std::string& key) {
+        const std::scoped_lock lock(mutex);
+        return !endless.contains(key);
+    }
+
+    void never_ends(const std::string& key) {
+        const std::scoped_lock lock(mutex);
+        endless.insert(key);
+    }
+
     void forget_context(const asio::execution_context* context);
 
     asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
@@ -1140,6 +1153,7 @@ struct Stream::Impl {
     std::chrono::milliseconds idle_timeout{};
     std::chrono::milliseconds first_byte_timeout{}; // until the body's first byte
     bool body_started = false;
+    std::optional<Clock::time_point> end_by{}; // no read waits past it
     bool sent = false;                // the whole request was written: Error::sent of every failure
     bool credentials_dropped = false; // Response::credentials_dropped
     std::optional<Error> error;       // set once; every later read() returns it
@@ -1152,6 +1166,24 @@ struct Stream::Impl {
             conn->close();
         }
         return *error;
+    }
+
+    // After the last piece the reader wanted: takes in the end of the body, so that the destructor
+    // can pool the connection. Whatever comes instead of it closes the connection.
+    asio::awaitable<void> read_end(Stream& self) {
+        if (!parser->keep_alive() || !client->ends_bodies(conn->key)) {
+            co_return;
+        }
+        end_by = Clock::now() + client->options.end_wait;
+        while (true) {
+            const auto rest = co_await self.read();
+            if (!rest || rest->empty()) {
+                break;
+            }
+        }
+        if (error && error->code == Code::timeout) {
+            client->never_ends(conn->key);
+        }
     }
 };
 
@@ -1225,7 +1257,15 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
         }
         // A raw read, so the idle timeout restarts on every byte, chunk framing included
         // (Beast's read_some waits under one deadline until it can parse something).
-        s.conn->expires_after(s.body_started ? s.idle_timeout : s.first_byte_timeout);
+        auto wait = s.body_started ? s.idle_timeout : s.first_byte_timeout;
+        if (s.end_by) {
+            wait = std::chrono::ceil<std::chrono::milliseconds>(*s.end_by - Clock::now());
+            if (wait <= std::chrono::milliseconds::zero()) {
+                co_return std::unexpected(
+                    s.fail(make_error(Code::timeout, "the response body does not end")));
+            }
+        }
+        s.conn->expires_after(wait);
         auto [ec, n] = co_await read_raw(*s.conn, kReadBuffer);
         if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(
@@ -1565,8 +1605,8 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request req
     co_return response;
 }
 
-asio::awaitable<std::expected<Response, Error>>
-HttpsClient::stream(Request request, std::function<bool(std::span<const char>)> on_chunk) {
+asio::awaitable<std::expected<Response, Error>> HttpsClient::stream(Request request,
+                                                                    OnChunk on_chunk) {
     auto stream = co_await open(std::move(request));
     if (!stream) {
         co_return std::unexpected(std::move(stream.error()));
@@ -1586,7 +1626,7 @@ HttpsClient::stream(Request request, std::function<bool(std::span<const char>)> 
             break;
         }
         if (success) {
-            const bool more = on_chunk(*chunk);
+            const auto next = on_chunk(*chunk);
             // on_chunk may cancel this coroutine (the user pressed Esc): report it as an
             // error now, before awaiting again would throw.
             if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
@@ -1594,7 +1634,11 @@ HttpsClient::stream(Request request, std::function<bool(std::span<const char>)> 
                 why.sent = true;
                 co_return std::unexpected(std::move(why));
             }
-            if (!more) {
+            if (next == Next::done) {
+                co_await stream->impl_->read_end(*stream);
+                break;
+            }
+            if (next == Next::stop) {
                 break; // stream dies unread: its connection closes
             }
         } else {

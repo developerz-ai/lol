@@ -18,6 +18,22 @@ void bind_cost(SQLite::Statement& q, int index, std::optional<double> cost) {
     }
 }
 
+std::vector<UsageTotal> read_totals(SQLite::Statement& q) {
+    std::vector<UsageTotal> out;
+    while (q.executeStep()) {
+        const auto cost = q.getColumn(6);
+        out.push_back(
+            UsageTotal{.profile = q.getColumn(0).getString(),
+                       .provider = q.getColumn(1).getString(),
+                       .model = q.getColumn(2).getString(),
+                       .tokens = Tokens{.in = q.getColumn(3).getInt64(),
+                                        .out = q.getColumn(4).getInt64(),
+                                        .cached = q.getColumn(5).getInt64()},
+                       .cost_usd = cost.isNull() ? std::nullopt : std::optional(cost.getDouble())});
+    }
+    return out;
+}
+
 } // namespace
 
 Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
@@ -97,19 +113,28 @@ Result<std::vector<UsageTotal>> totals(Db& db, TimePoint since) {
             " GROUP BY profile, provider, model ORDER BY profile, provider, model");
         q->bind(1, to_ms(since));
         q->bind(2, utc_day(since));
-        std::vector<UsageTotal> out;
-        while (q->executeStep()) {
-            const auto cost = q->getColumn(6);
-            out.push_back(UsageTotal{.profile = q->getColumn(0).getString(),
-                                     .provider = q->getColumn(1).getString(),
-                                     .model = q->getColumn(2).getString(),
-                                     .tokens = Tokens{.in = q->getColumn(3).getInt64(),
-                                                      .out = q->getColumn(4).getInt64(),
-                                                      .cached = q->getColumn(5).getInt64()},
-                                     .cost_usd = cost.isNull() ? std::nullopt
-                                                               : std::optional(cost.getDouble())});
-        }
-        return out;
+        return read_totals(*q);
+    });
+}
+
+Result<std::int64_t> newest(Db& db, std::int64_t session_id) {
+    return guard([&]() -> std::int64_t {
+        auto q = db.stmt("SELECT COALESCE(MAX(id), 0) FROM usage WHERE session_id = ?");
+        q->bind(1, session_id);
+        return q->executeStep() ? q->getColumn(0).getInt64() : 0;
+    });
+}
+
+Result<std::vector<UsageTotal>> since(Db& db, std::int64_t session_id, std::int64_t row) {
+    return guard([&] {
+        auto q = db.stmt("SELECT profile, provider, model, SUM(tokens_in), SUM(tokens_out),"
+                         " SUM(tokens_cached),"
+                         " CASE WHEN COUNT(cost_usd) = COUNT(*) THEN SUM(cost_usd) END"
+                         " FROM usage WHERE session_id = ? AND id > ?"
+                         " GROUP BY profile, provider, model ORDER BY profile, provider, model");
+        q->bind(1, session_id);
+        q->bind(2, row);
+        return read_totals(*q);
     });
 }
 

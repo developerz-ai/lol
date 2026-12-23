@@ -14,7 +14,7 @@ public:
     request(net::Request request) override;
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override;
+    stream(net::Request request, net::OnChunk on_chunk) override;
 
 private:
     net::HttpsClient& client_;

@@ -3,7 +3,12 @@
 #include "lol/agent/ports.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/app/check_list.hpp"
+#include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
+#include "lol/app/tree_print.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -11,9 +16,11 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,8 +52,8 @@ public:
         std::filesystem::path root, Clock clock = [] { return std::chrono::steady_clock::now(); })
         : root_(std::move(root)), clock_(std::move(clock)) {}
 
-    // A new run, or one that goes on from `from` and the PRs it had.
-    void begin(PlanProgress from, std::vector<agent::PrEntry> prs = {});
+    // A new run, or one that goes on from `from`, the PRs it had and what it did so far.
+    void begin(PlanProgress from, std::vector<agent::PrEntry> prs = {}, SoFar so_far = {});
 
     // The run's own PRs (09 § 4), from the pr_write, pr, bash and review-task results of all its
     // agents. The judge's evidence reads it; run_json stores it (`prs`).
@@ -57,8 +64,34 @@ public:
     // A note of the agent's own (tmp/ in the repo, its scratchpad in /tmp), not part of the work.
     [[nodiscard]] bool is_scratch(const std::string& path) const;
 
+    // The files all its agents changed by `edit` and `write`, before it last stopped too, without
+    // those of is_scratch().
+    [[nodiscard]] std::vector<FileChange> files() const;
+    // The checks from before it last stopped, that were not run again. For its report alone: they
+    // prove nothing of the files as they are now.
+    [[nodiscard]] std::vector<PastCheck> earlier_checks() const;
+
     // The checks all its agents ran since begin(), in order, the newest result of each.
+    // How each stands to the files is as of the last look().
     [[nodiscard]] std::vector<CheckList::Check> checks() const;
+
+    // Reads the files checks run on. Without one no check is known to hold. Before the first call.
+    void read_with(std::unique_ptr<TreeReader> trees) { reader_ = std::move(trees); }
+
+    // Around a tool call, from the pool or a thread that may block, each for kLookBound at most:
+    // when a check is on its line the files are read as it starts in `cwd`, and once it `ended`
+    // with that result. One that goes on in the background ends with task_ended(), told the same.
+    void starts(const std::string& agent,
+                const std::string& call,
+                const std::filesystem::path& cwd,
+                const std::stop_token& stop);
+    void ended(const std::string& agent,
+               const std::string& call,
+               std::string_view result,
+               const std::stop_token& stop);
+    void task_ended(const std::string& task, std::string result, const std::stop_token& stop);
+    // Holds every check of the run against the files as they are now.
+    void look(const std::stop_token& stop);
 
     // Worktrees it works in beside its own: the ones an agent opened with git, as the command
     // wrote their paths, and the ones main edits in.
@@ -95,19 +128,29 @@ private:
         std::string model{};
     };
 
-    // A call whose result has not come.
+    // A call whose result has not come, or whose command goes on in the background.
     struct Pending {
         provider::ToolCall call;
-        std::uint64_t changes = 0; // of checks_, when it started
+        std::string agent{};
+        std::string home{};        // the directory it began in
+        std::uint64_t started = 0; // the how-manieth call
         std::chrono::steady_clock::time_point at{};
+        std::optional<std::chrono::steady_clock::time_point> over{};
+        std::set<std::string> trees{}; // the checkouts it may write to
+        bool beside = false;           // another one was at work in one of them meanwhile
+        std::uint64_t as_of = 0;       // CheckList::Ran::as_of
+        std::map<std::string, CheckList::Look> looks{}; // by the directory a check runs in
     };
 
     void note_trees_locked(std::string_view agent,
                            const provider::ToolCall& call,
                            const provider::ToolResult& result);
-    void note_checks_locked(std::string_view agent,
-                            const Pending& pending,
-                            const provider::ToolResult& result);
+    void note_checks_locked(const Pending& pending, const provider::ToolResult& result);
+    // Notes who is at work in the same checkout as `fresh`.
+    void meet_locked(Pending& fresh);
+    // Of a copy, outside the lock: the files of each check now, beside the ones it began with.
+    void look_after(Pending& pending, const std::stop_token& stop);
+    [[nodiscard]] std::vector<CheckList::Check> checks_locked() const;
 
     // What the ledger learns from one finished call; outside the lock, since a merge calls out.
     std::vector<agent::PrEntry> ledger_facts_locked(std::string_view agent,
@@ -130,9 +173,16 @@ private:
     Clock clock_;
     mutable std::mutex mutex_;
     PlanProgress plan_;
+    std::vector<FileChange> files_;
+    std::vector<PastCheck> earlier_checks_;
     std::size_t commands_ = 0;
     bool begun_ = false;                                           // work_begun()
     std::map<std::pair<std::string, std::string>, Pending> calls_; // by agent, call id
+    std::map<std::string, Pending, std::less<>> left_;             // in the background, by task id
+    std::set<std::string> over_; // tasks that ended before they were in it
+    std::uint64_t started_ = 0;  // calls so far
+    std::uint64_t writers_ = 0;  // and those that may write
+    std::unique_ptr<TreeReader> reader_;
     CheckList checks_;
     std::set<std::string> trees_;
     // The latest check (a test, a build, a gate) an agent ran and gave to no PR yet, by agent.
@@ -144,6 +194,10 @@ private:
     std::map<std::pair<std::string, std::string>, std::string> review_heads_;
     agent::PrLedger ledger_;
 };
+
+// Its checks, held against the files as they are now, on `pool`.
+[[nodiscard]] boost::asio::awaitable<std::vector<CheckList::Check>>
+checks_now(std::shared_ptr<RunFacts> facts, boost::asio::any_io_executor pool);
 
 // How a reviewer's report counts what it found: `findings: 3, open: 0`, `3 findings`, `no
 // findings`. Unknown counts are open: a review that says nothing proves nothing.

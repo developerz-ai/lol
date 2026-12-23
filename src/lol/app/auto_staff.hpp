@@ -10,6 +10,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/json/value.hpp>
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,6 +32,8 @@ struct AutoStaffDeps {
     provider::KvCache& cache;
     const provider::Clock& clock;
     ListRefresher& refresher;
+    // How long a first use waits for each provider's list, all asked at once, and for the scores.
+    std::chrono::milliseconds first_use{std::chrono::seconds{5}};
 };
 
 class AutoStaff {
@@ -38,11 +41,15 @@ public:
     explicit AutoStaff(AutoStaffDeps deps) : deps_(deps) {}
 
     // Cached facts answer at once, however old, and are asked for again in the background. Only a
-    // first use waits for the network, a few seconds at most. Whatever is missing, the answer is
-    // "main does it all", and the log says why.
+    // first use waits for the network, a few seconds at most, and what does not come in time is
+    // left out: a provider's list, or the scores. With too little to choose from the answer is
+    // "main does it all", and the log says why; an Esc ends in that answer at once.
     [[nodiscard]] boost::asio::awaitable<agent::StaffPicks> pick(std::string main_ref);
 
 private:
+    // One provider's models; none when it lists nothing in time.
+    [[nodiscard]] boost::asio::awaitable<std::vector<provider::ModelInfo>>
+    listed(std::string provider);
     [[nodiscard]] boost::asio::awaitable<std::optional<provider::ScoreIndex>> scores();
 
     AutoStaffDeps deps_;

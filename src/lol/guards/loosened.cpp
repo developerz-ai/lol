@@ -455,7 +455,8 @@ private:
 
     struct Off { // a line that turns a check off
         std::string directive{};
-        std::string on{}; // of a decorator: the test below it, or else its place
+        std::string on{};     // of a decorator: the test below it, or else its place
+        std::string within{}; // of any other line: the test that starts above it in the same block
         Loosening row{};
     };
 
@@ -489,8 +490,20 @@ private:
         // Lines that replace each other share the place where their block starts.
         if (gone || last_kind_ != '+' || dl.line != last_line_ + 1) {
             place_ = dl.line;
+            within_.clear();
         }
-        stands_on(dl.kind, text, names(dl, text));
+        const auto test = names(dl, text);
+        // A test ends where a line stands no deeper than its first one (a suite, the next
+        // function), but for the bracket that closes it.
+        const auto depth = std::min(dl.text.size(), dl.text.find_first_not_of(" \t"));
+        if (!test.empty()) {
+            within_ = test;
+            within_depth_ = depth;
+        } else if (!text.empty() && depth <= within_depth_ &&
+                   !std::string_view("{})]").contains(text.front())) {
+            within_.clear();
+        }
+        stands_on(dl.kind, text, test);
         last_kind_ = dl.kind;
         last_line_ = dl.line;
         for (auto& [key, value] : has_floors_ ? coverage_floors(file_, dl.text)
@@ -503,6 +516,7 @@ private:
             auto& all = gone ? off_ : off_come_;
             all.push_back({.directive = std::move(off->second),
                            .on = decorator ? std::format("line {}", place_) : std::string{},
+                           .within = decorator ? std::string{} : within_,
                            .row = {.file = file_,
                                    .line = dl.line,
                                    .what = std::string(off->first),
@@ -744,9 +758,16 @@ private:
             before.emplace(std::move(off.directive), std::move(off.on));
         }
         for (auto& off : off_come_) {
-            if (before.extract({off.directive, off.on}).empty()) {
-                out_.push_back(std::move(off.row));
+            if (!before.extract({off.directive, off.on}).empty()) {
+                continue;
             }
+            // `pytest.skip('no symlinks here')` in a test the file did not have takes nothing away.
+            // (`.only` in one takes every other test away.)
+            if (off.row.what.starts_with("test ") &&
+                tests_come_.contains(off.within.empty() ? off.on : off.within)) {
+                off.row.what += kInNewTest;
+            }
+            out_.push_back(std::move(off.row));
         }
     }
 
@@ -770,6 +791,7 @@ private:
         off_.clear();
         off_come_.clear();
         decorators_.clear();
+        within_.clear();
         last_kind_ = ' ';
         conflicts_ = 0;
         added_ = false;
@@ -795,6 +817,8 @@ private:
     std::uint64_t decorators_place_ = 0;
     std::uint64_t place_ = 0; // where the block of changed lines being read starts
     std::uint64_t last_line_ = 0;
+    std::string within_;           // the test that block is in, if it holds the test's first line
+    std::size_t within_depth_ = 0; // how far that line is indented
     char last_kind_ = ' ';
     std::vector<Gone> gone_;                                   // assertions it lost
     std::vector<Expectation> come_;                            // the ones it gained
@@ -816,6 +840,33 @@ void LooseningScanner::feed(std::string_view piece) {
 
 std::vector<Loosening> LooseningScanner::finish() {
     return impl_->finish();
+}
+
+std::vector<std::string> tests_added(std::string_view unified_diff) {
+    std::vector<std::string> added;
+    std::set<std::string, std::less<>> gone;
+    char announced = ' '; // the kind of the line above, when it said that a test follows
+    walk_diff(
+        unified_diff,
+        [&](const DiffLine& dl) {
+            if (!test_file(dl.file)) {
+                return;
+            }
+            const auto text = trimmed(dl.text);
+            const bool below = std::exchange(announced, ' ') == dl.kind;
+            if (const auto name = test_name(dl.file, text, below); !name.empty()) {
+                if (dl.kind == '-') {
+                    gone.emplace(name);
+                } else {
+                    added.emplace_back(name);
+                }
+            } else if (announces_test(text) || (below && text.find_first_of("@[#") == 0)) {
+                announced = dl.kind;
+            }
+        },
+        [](const FileHeader&) {});
+    std::erase_if(added, [&gone](const std::string& name) { return gone.contains(name); });
+    return added;
 }
 
 std::vector<Loosening> loosened(std::string_view unified_diff) {

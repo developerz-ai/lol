@@ -23,10 +23,12 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -542,7 +544,7 @@ TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for a
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     REQUIRE(ran->exit.code == 0);
-    int priced = 0;
+    std::vector<std::string> priced; // who spent it
     std::istringstream lines(ran->out);
     for (std::string line; std::getline(lines, line);) {
         const auto event = boost::json::parse(line).as_object();
@@ -554,9 +556,49 @@ TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for a
         REQUIRE(event.at("cost_usd").is_double());
         // 120 in at $10 and 42 out at $50 a million (support/anthropic_sse.cpp).
         CHECK(std::abs(event.at("cost_usd").as_double() - 0.0033) < 1e-9);
-        ++priced;
+        priced.emplace_back(event.at("agent").as_string());
     }
-    CHECK(priced == 1);
+    CHECK(priced == std::vector<std::string>{"main", "judge"});
+}
+
+TEST_CASE("e2e: the --json usage events add up to what the run spent, the judge's too", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}},
+                {Say{"Ran it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10).cached(1000); // a price lol has to estimate: none is listed for the cache
+    const auto r = rig(std::move(model));
+    const auto ran = r.world.run(r.repo.root(), {"-p", "--json", "run one command"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+
+    double cost = 0;
+    std::int64_t tokens = 0;
+    std::map<std::string, int> replies; // by who spent it
+    boost::json::object status;
+    std::istringstream lines(ran->out);
+    for (std::string line; std::getline(lines, line);) {
+        const auto event = boost::json::parse(line).as_object();
+        if (event.at("t").as_string() == "status") {
+            status = event;
+        }
+        if (event.at("t").as_string() != "usage") {
+            continue;
+        }
+        REQUIRE(event.at("cost_usd").is_double());
+        cost += event.at("cost_usd").as_double();
+        for (const auto* kind : {"in", "out", "cache_read", "cache_write"}) {
+            tokens += event.at(kind).as_int64();
+        }
+        CHECK(event.at("cost_estimated").as_bool());
+        CHECK(event.at("model").as_string() == "env.anthropic/claude-e2e-1");
+        ++replies[std::string{event.at("agent").as_string()}];
+    }
+    CHECK(replies == std::map<std::string, int>{{"main", 2}, {"judge", 1}});
+    CHECK(status.at("tokens").as_int64() == tokens);
+    CHECK(std::abs(status.at("cost_usd").as_double() - cost) < 1e-9);
 }
 
 TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does not list", "[e2e]") {

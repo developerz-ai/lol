@@ -1,9 +1,9 @@
 #pragma once
 
 // A running command (Job) and the table of background tasks. A Job owns its Child, reads its
-// output into a bounded capture, kills it after silence_ms without new output, and settles once:
-// exit + output drained. The TaskTable owns background jobs and kills every one of them when it is
-// destroyed (session exit), so no dev server outlives lol.
+// output into a bounded capture, kills it after silence_ms without new output or work (process.hpp,
+// worked), and settles once: exit + output drained. The TaskTable owns background jobs and kills
+// every one of them when it is destroyed (session exit), so no dev server outlives lol.
 
 #include "lol/tools/heavy.hpp"
 #include "lol/tools/output.hpp"
@@ -171,6 +171,12 @@ public:
                                                          std::string description,
                                                          std::shared_ptr<Reminders> notify,
                                                          Origin origin = Origin::started);
+
+    // Told of every task that ends, on its strand and before `notify` is. Before the first adopt().
+    void on_end(std::function<void(const std::string& id, const Job& job)> told) {
+        told_ = std::move(told);
+    }
+
     [[nodiscard]] std::vector<TaskInfo> list() const; // the oldest first
     // What a task that has ended printed; empty for one that runs or is not known.
     [[nodiscard]] std::string output_of(const std::string& id) const;
@@ -195,6 +201,7 @@ private:
     std::map<std::string, Entry, Oldest> tasks_;
     std::size_t max_running_;
     std::size_t seq_ = 0;
+    std::function<void(const std::string& id, const Job& job)> told_;
 };
 
 // "exit=<n> (<ms> ms)\n<output>" plus why lol killed it, or why the OS did.

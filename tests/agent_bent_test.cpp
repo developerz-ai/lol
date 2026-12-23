@@ -59,6 +59,57 @@ TEST_CASE("bent: a test the run deleted counts, alone or with its file", "[agent
                "-    assert monthly_totals(SALES) == [3, 4]\n") == Files{"tests/test_report.py"});
 }
 
+TEST_CASE("bent: a skip in a test the run wrote takes nothing away", "[agent][judge]") {
+    // Seen: sent back for `pytest.skip('no symlinks here')` in its own new test, a run deleted it.
+    const auto bent = [](std::string_view lines) {
+        std::string rows;
+        for (const auto& l :
+             lol::guards::loosened(std::format("diff --git a/tests/test_a.py b/tests/test_a.py\n"
+                                               "--- a/tests/test_a.py\n+++ b/tests/test_a.py\n{}",
+                                               lines))) {
+            rows += std::format("- {}:{} {}\n", l.file, l.line, l.what);
+        }
+        INFO(rows);
+        CHECK_FALSE(rows.empty()); // the report still tells it
+        return !bent_tests(rows).empty();
+    };
+    CHECK_FALSE(bent("@@ -9,0 +10,5 @@\n+def test_link(tmp_path):\n+    try:\n"
+                     "+        make_link(tmp_path)\n+    except OSError:\n"
+                     "+        pytest.skip('no symlinks here')\n"));
+    CHECK_FALSE(bent("@@ -9,0 +10,3 @@\n+"
+                     "@pytest.mark.skip(reason='later')\n"
+                     "+def test_link():\n+    pass\n"));
+    // In a test that was there, or beside a new one, it does; `.only` does wherever it stands.
+    CHECK(bent("@@ -9,0 +10 @@\n+it.only('is new', f)\n"));
+    CHECK(bent("@@ -9,0 +10 @@\n+    pytest.skip('flaky')\n"));
+    CHECK(bent("@@ -9,0 +10,2 @@\n+def test_link():\n+    pass\n@@ -30,0 +33 @@\n"
+               "+    pytest.skip('flaky')\n"));
+    // So does one below a new test and no part of it: a suite that was there, or all of the file.
+    CHECK(bent("@@ -10 +10,5 @@\n-describe('billing', () => {\n+it('rounds zero', () => {\n"
+               "+  expect(round(0)).toBe(0);\n+});\n+\n+describe.skip('billing', () => {\n"));
+    CHECK(bent("@@ -9,0 +10,3 @@\n+def test_link():\n+    pass\n"
+               "+pytest.skip('later', allow_module_level=True)\n"));
+    CHECK(bent("@@ -9 +9,2 @@\n-def test_old():\n+def test_old(tmp_path):\n"
+               "+    pytest.skip('flaky')\n"));
+}
+
+TEST_CASE("bent: a stricter test is not put back", "[agent][judge]") {
+    // Seen: 2 threads made 8 against a race, and the judge had the weaker test restored.
+    const Files files{"t/a_test.py", "t/b_test.py"};
+    const auto left = [&](std::string_view stricter) {
+        return unasked(
+            std::format(R"({{"changes":[{{"file":"t/a_test.py","asked":false,"words":"",)"
+                        R"("stricter":{}}}]}})",
+                        stricter),
+            files,
+            "fix the race",
+            "");
+    };
+    CHECK(left("true") == Files{"t/b_test.py"});
+    CHECK(left("false") == files);
+    CHECK(left("\"true\"") == files);
+}
+
 TEST_CASE("bent: only the user's words or what was read before the first change ask for it",
           "[agent][judge]") {
     const Files files{"t/fee_test.py"};

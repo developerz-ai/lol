@@ -34,6 +34,17 @@ std::optional<PrEvent> pr_event(const provider::ToolCall& c, const provider::Too
     return events.empty() ? std::nullopt : std::optional{events.front()};
 }
 
+// A check and its exit code, as lines of the table below have them.
+using Ends = std::vector<std::pair<std::string, std::optional<int>>>;
+
+Ends ends(const std::vector<CheckFact>& facts) {
+    Ends out;
+    for (const auto& fact : facts) {
+        out.emplace_back(fact.command, fact.exit);
+    }
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("app facts: what is no PR, edit or check is not reported as one", "[app]") {
@@ -101,8 +112,8 @@ TEST_CASE("app facts: tool lines", "[app]") {
     CHECK(merge.name == "bash");
     CHECK(merge.summary == "gh pr merge 7");
     // Which one failed, when two directories have one.
-    CHECK(check_facts(call("bash", R"({"command":"cd app && make test"})"), red) ==
-          std::vector<CheckFact>{{"cd app && make test", 2}});
+    CHECK(ends(check_facts(call("bash", R"({"command":"cd app && make test"})"), red)) ==
+          Ends{{"cd app && make test", 2}});
     for (const auto* const own : {"make test 2>&1",
                                   "make test &> out.log",
                                   "make test ARGS='a|b;c'",
@@ -317,7 +328,7 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
     struct Case {
         std::string_view line;
         std::string_view result;
-        std::vector<CheckFact> facts;
+        Ends facts;
     };
 
     for (const auto& c : {
@@ -429,8 +440,36 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
                   {{"make test", 0}}},
          }) {
         CAPTURE(c.line);
-        CHECK(check_facts(shell(c.line), result(std::string{c.result})) == c.facts);
+        CHECK(ends(check_facts(shell(c.line), result(std::string{c.result}))) == c.facts);
     }
+}
+
+TEST_CASE("app facts: a check knows what else its line may have changed, and when", "[app]") {
+    struct Case {
+        std::string_view line;
+        bool first;
+        bool last;
+    };
+
+    for (const auto& c :
+         {Case{"make test", true, true},
+          Case{"cd app && make test 2>&1 | tee log | tail -5", true, true},
+          Case{"make build && make test", true, true},
+          Case{"set -e; make test > log 2>&1; rc=$?; tail -3 log; exit $rc", true, true},
+          Case{"git pull && make test", false, true},
+          Case{"make test && git push", true, false},
+          Case{"make test; echo done > log", true, false},
+          Case{"make test; x=$(./gen.sh)", true, false},
+          Case{"make build && ./gen.sh && make test", false, false}}) {
+        CAPTURE(c.line);
+        const auto facts = check_facts(shell(c.line), result("exit=0 (3 ms)"));
+        REQUIRE(facts.size() == 1);
+        CHECK(facts.front().first == c.first);
+        CHECK(facts.front().last == c.last);
+    }
+    const auto call = shell("(cd web && npm test) && ls && cd api && npm test");
+    CHECK(dirs_checked_in(call) == std::vector<std::string>{"web", "api"});
+    CHECK(dirs_worked_in(call) == std::vector<std::string>{"", "api", "web"});
 }
 
 TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[app]") {

@@ -162,6 +162,13 @@ export function dependencySet(root: string): string {
   return hash.digest('hex');
 }
 
+/**
+ * The C++ compiler a build dir was configured with, when it was one of these scripts that did it
+ * (the record is theirs): they probe a compiler first. undefined for a dir configured by hand.
+ */
+export const provenCxx = (root: string, preset: string): string | undefined =>
+  existsSync(join(buildDir(root, preset), DEPS_RECORD)) ? cachedCompiler(root, preset) : undefined;
+
 const real = (path: string): string => {
   try {
     return realpathSync(path);

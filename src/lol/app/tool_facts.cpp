@@ -55,18 +55,6 @@ std::span<const std::string> told(std::span<const std::string> words, std::strin
     return words;
 }
 
-// Where a command run in `dir` works: git behind each `-C` before its verb, one after the other.
-std::string git_dir(std::string dir, std::span<const std::string> words) {
-    const auto verb = told(words, "git");
-    const auto before = program_of(words).first(program_of(words).size() - verb.size());
-    for (std::size_t i = 1; !verb.empty() && i + 1 < before.size(); ++i) {
-        if (before[i] == "-C") {
-            dir = after_cd(dir, before[++i]);
-        }
-    }
-    return dir;
-}
-
 bool starts(std::span<const std::string> words, std::initializer_list<std::string_view> with) {
     return words.size() >= with.size() &&
            std::ranges::equal(words.first(with.size()), with, std::equal_to<std::string_view>{});
@@ -414,49 +402,23 @@ std::vector<std::string> opened_trees(const provider::ToolCall& call) {
     return out;
 }
 
-namespace {
-
-bool changes_files(std::span<const std::string> words) {
-    const auto program = program_of(words);
-    if (program.empty()) {
-        return false;
-    }
-    const auto git = told(words, "git");
-    if (!git.empty()) {
-        const std::string_view verb = git.front();
-        const auto args = git.subspan(1);
-        static constexpr std::array<std::string_view, 9> kChange{
-            "merge", "pull", "rebase", "cherry-pick", "revert", "apply", "am", "stash", "clean"};
-        return std::ranges::contains(kChange, verb) || verb == "rm" || verb == "mv" ||
-               (verb == "restore" &&
-                (!has_any(args, {"--staged", "-S"}) || has_any(args, {"--worktree", "-W"}))) ||
-               (verb == "reset" && has_any(args, {"--hard", "--merge", "--keep"})) ||
-               // A new branch leaves the files, unless it starts elsewhere.
-               ((verb == "checkout" || verb == "switch") &&
-                (!has_any(args, {"-b", "-B", "-c", "-C", "--orphan"}) ||
-                 operands(args, {}).size() > 1));
-    }
-    return program.front() == "patch" ||
-           (program.front() == "sed" &&
-            (has_flag(words, 'i') || std::ranges::any_of(words, [](const std::string& w) {
-                 return w.starts_with("--in-place");
-             })));
+std::vector<std::string> dirs_worked_in(const provider::ToolCall& call) {
+    const auto line = call.name == "bash" ? arg(call, "command") : std::string{};
+    auto out = dirs_of(commands_of(line));
+    std::ranges::sort(out);
+    out.erase(std::ranges::unique(out).begin(), out.end());
+    return out;
 }
 
-} // namespace
-
-std::vector<TreeChange> tree_changes(const provider::ToolCall& call) {
+std::vector<std::string> dirs_checked_in(const provider::ToolCall& call) {
     const auto line = call.name == "bash" ? arg(call, "command") : std::string{};
     const auto commands = commands_of(line);
     const auto dirs = dirs_of(commands);
-    std::vector<TreeChange> out;
-    bool checked = false;
+    std::vector<std::string> out;
     for (std::size_t i = 0; i < commands.size(); ++i) {
-        const auto words = words_of(commands[i].text);
-        if (changes_files(words)) {
-            out.push_back({.dir = git_dir(dirs[i], words), .checked = checked});
+        if (tools::is_heavy(commands[i].text, {}) && !std::ranges::contains(out, dirs[i])) {
+            out.push_back(dirs[i]);
         }
-        checked = checked || tools::is_heavy(commands[i].text, {});
     }
     return out;
 }
@@ -500,6 +462,16 @@ std::optional<EditFact> edit_fact(const provider::ToolCall& call,
 }
 
 namespace {
+
+// `cd app`, `rc=$?`, `echo "exit $rc"`: known not to, not guessed.
+bool writes_nothing(std::string_view command) {
+    static constexpr std::array<std::string_view, 11> kSilent{
+        "cd", "set", "exit", "true", "echo", "printf", "cat", "head", "tail", "grep", "["};
+    const auto words = words_of(command);
+    const auto program = program_of(words);
+    return command.find_first_of(">(`") == command.npos &&
+           (program.empty() || std::ranges::contains(kSilent, program.front()));
+}
 
 // `make test 2>&1` → `make test`: where the output went is no part of the check's name.
 std::string_view without_redirects(std::string_view command) {
@@ -550,16 +522,42 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
         const auto dir = shown ? shown(place) : place;
         return dir.empty() ? name : std::format("cd {} && {}", dir, name);
     };
+    const auto tell =
+        [&](std::string name, std::optional<int> end, std::span<const std::size_t> at) {
+            // Whether [from, to) has nothing but these checks, what they are piped into, and
+            // commands that write no file.
+            const auto alone = [&](std::size_t from, std::size_t to) {
+                return std::ranges::all_of(std::views::iota(from, to), [&](std::size_t i) {
+                    return std::ranges::contains(at, i) ||
+                           (i > 0 && commands[i - 1].then == Then::pipe) ||
+                           writes_nothing(commands[i].text);
+                });
+            };
+            CheckFact fact{.command = std::move(name), .exit = end};
+            fact.first = alone(0, at.back());
+            fact.last = alone(at.front(), commands.size());
+            for (const auto i : at) {
+                if (!std::ranges::contains(fact.dirs, dirs[i])) {
+                    fact.dirs.push_back(dirs[i]);
+                }
+            }
+            out.push_back(std::move(fact));
+        };
     for (std::size_t i = 0; i < commands.size();) {
+        struct Part {
+            std::string name{};
+            std::vector<std::size_t> at{}; // its checks on the line
+        };
+
         struct Place {
             std::string dir{};
-            std::string checks{}; // what is known to have passed there, by name
-            std::string hidden{}; // whose end is not known
+            Part passed{}; // what is known to have
+            Part hidden{}; // whose end is not known
         };
 
         const auto [first, last] = exits.list_of(i);
         std::vector<Place> places;
-        std::string all; // when something failed, any part of it may have
+        Part all; // when something failed, any part of it may have
         std::optional<int> red;
         const auto add = [](std::string& to, std::string_view what) {
             to += (to.empty() ? "" : " && ") + std::string{what};
@@ -580,7 +578,7 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             const bool moved = places.empty() || places.back().dir != where;
             const auto name = heavy ? std::string{without_redirects(text)} : text;
             const auto there = moved ? in(where, name) : name;
-            add(all, moved && !places.empty() && there == name ? "cd . && " + name : there);
+            add(all.name, moved && !places.empty() && there == name ? "cd . && " + name : there);
             if (moved) {
                 places.push_back({.dir = where});
             }
@@ -589,18 +587,21 @@ std::vector<CheckFact> check_facts(const provider::ToolCall& call,
             }
             const auto of = where.empty() || !lost ? exits.of(i) : std::nullopt;
             red = of.value_or(0) != 0 && !red ? of : red;
-            add(of ? places.back().checks : places.back().hidden, name);
+            auto& part = of ? places.back().passed : places.back().hidden;
+            add(part.name, name);
+            part.at.push_back(i);
+            all.at.push_back(i);
         }
         if (red) {
-            out.push_back({.command = all, .exit = red});
+            tell(all.name, red, all.at);
             continue;
         }
         for (const auto& place : places) {
-            if (!place.checks.empty()) {
-                out.push_back({.command = in(place.dir, place.checks), .exit = 0});
+            if (!place.passed.name.empty()) {
+                tell(in(place.dir, place.passed.name), 0, place.passed.at);
             }
-            if (!place.hidden.empty()) {
-                out.push_back({.command = in(place.dir, place.hidden)});
+            if (!place.hidden.name.empty()) {
+                tell(in(place.dir, place.hidden.name), std::nullopt, place.hidden.at);
             }
         }
     }

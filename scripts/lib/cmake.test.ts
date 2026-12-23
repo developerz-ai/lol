@@ -10,6 +10,7 @@ import {
   DEPS_RECORD,
   dependencySet,
   lockBuild,
+  provenCxx,
   useSeat,
 } from './cmake';
 import type { ScriptExit } from './exit';
@@ -67,6 +68,14 @@ describe('configure', () => {
     const fake = fakeRunner(() => ({}));
     await configure(harness(fake), root, 'asan', compiler);
     expect(line(fake.calls[0] ?? [])).toContain('--fresh');
+  });
+
+  test('only a build dir these scripts configured proves its compiler', () => {
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(''));
+    expect(provenCxx(root, 'asan')).toBeUndefined(); // by hand: nobody probed it
+    writeFileSync(join(build, DEPS_RECORD), 'a set\n');
+    expect(provenCxx(root, 'asan')).toBe(compiler.cxx);
+    expect(provenCxx(root, 'debug')).toBeUndefined();
   });
 
   test('an existing toolchain and compiler configure again without --fresh', async () => {

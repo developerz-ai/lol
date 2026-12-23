@@ -16,7 +16,10 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <tuple>
 
@@ -2484,4 +2487,234 @@ TEST_CASE("loop: reads in rotation that bring nothing new get one reminder, neve
         }
     }
     CHECK(reminded == 1);
+}
+
+namespace {
+
+// A reply that was cut off after `tokens`, as often as the provider layer asks again.
+FakeProvider::Reply cut_off(std::int64_t tokens) {
+    auto error = fake_error(0, "");
+    error.message = "the reply was cut off 6 times in a row: connection reset";
+    error.output_started = true;
+    error.likely.out = tokens;
+    return std::unexpected(std::move(error));
+}
+
+// Calls `then` on each notice.
+class OnNotice final : public Observer {
+public:
+    std::vector<std::string> notices{};
+    std::function<void(std::string_view)> then{};
+
+    void on_notice(std::string_view text) override {
+        notices.emplace_back(text);
+        if (then) {
+            then(text);
+        }
+    }
+};
+
+struct AfterCuts {
+    TurnEnd end;
+    std::vector<Recorded> requests;
+    std::string notices;
+    std::size_t unread = 0;
+};
+
+// One run on `replies`; `then`, on each notice, has the agent and its inbox.
+AfterCuts after_cuts(std::vector<FakeProvider::Reply> replies,
+                     std::array<std::chrono::milliseconds, 3> waits,
+                     std::function<void(Agent&, Mailbox&)> then = {},
+                     std::vector<std::string> models = {"model-a", "model-b"}) {
+    Rig rig;
+    OnNotice observer;
+    for (auto& reply : replies) {
+        rig.provider.push(std::move(reply));
+    }
+    auto box = std::make_shared<Mailbox>();
+    auto spec = rig.spec();
+    spec.models = std::move(models);
+    spec.cut_waits = waits;
+    AfterCuts out;
+    out.end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, OnNotice& seen, AgentSpec s, auto inbox, auto told)
+                   -> asio::awaitable<TurnEnd> {
+            auto services = r.services(inbox);
+            Agent agent(ex2,
+                        std::move(s),
+                        Services{services.model,
+                                 services.tools,
+                                 seen,
+                                 services.cwd,
+                                 services.scratch_dir,
+                                 services.inbox,
+                                 services.commands,
+                                 nullptr,
+                                 nullptr});
+            seen.then = [&](std::string_view text) {
+                if (told && text.contains("asking again in")) {
+                    told(agent, *inbox);
+                }
+            };
+            auto end = co_await agent.run("write the parser");
+            seen.then = {};
+            co_return end;
+        }(ex, rig, observer, std::move(spec), box, std::move(then));
+    });
+    out.requests = rig.provider.requests();
+    for (const auto& notice : observer.notices) {
+        out.notices += notice + "\n";
+    }
+    out.unread = box->count();
+    return out;
+}
+
+constexpr std::array<std::chrono::milliseconds, 3> kNoWait{};
+constexpr std::array<std::chrono::milliseconds, 3> kLongWait{
+    std::chrono::hours{1}, std::chrono::hours{1}, std::chrono::hours{1}};
+
+} // namespace
+
+TEST_CASE("loop: long replies that are cut off again and again: shorter ones are asked for",
+          "[agent][loop]") {
+    // Failure first: the sixth cut in a row ended the run, with a way on that was never tried.
+    const auto out = after_cuts({cut_off(9000), say("done")}, kLongWait);
+    CHECK(out.end.status == TurnEnd::Status::end_turn);
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(out.requests[0].max_tokens == 32000);
+    CHECK(out.requests[1].max_tokens == 4500);
+    CHECK(out.requests[1].model == "model-a");
+    CHECK(last_text(out.requests[1]).contains("Keep each reply short from here on"));
+    CHECK(out.notices.contains("asking for shorter replies"));
+}
+
+TEST_CASE("loop: replies cut off as they begin are no matter of length: the next model is asked",
+          "[agent][loop]") {
+    const auto out = after_cuts({cut_off(20), say("done")}, kLongWait);
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(out.requests[1].model == "model-b");
+    CHECK(out.requests[1].max_tokens == 32000);
+    CHECK_FALSE(last_text(out.requests[1]).contains("cut off"));
+    CHECK(out.notices.contains("▶ failover: model-a → model-b (the reply was cut off 6 times"));
+}
+
+TEST_CASE("loop: when nothing helps against cut replies, the end says what was tried",
+          "[agent][loop]") {
+    std::vector<FakeProvider::Reply> all;
+    for (int i = 0; i < 20; ++i) {
+        all.push_back(cut_off(9000));
+    }
+    const auto out = after_cuts(std::move(all), kNoWait);
+    CHECK(out.requests.size() == 6); // as it was, shorter, the other model, three waits: bounded
+    CHECK(out.end.status == TurnEnd::Status::failed);
+    CHECK(out.end.cause == Failure::Cause::provider);
+    INFO(out.end.text);
+    CHECK(out.end.text.contains("cut off 6 times in a row: connection reset"));
+    CHECK(out.end.text.contains("also for shorter replies"));
+    CHECK(out.end.text.contains("`lol -c` goes on from here"));
+}
+
+TEST_CASE("loop: a complete reply between cuts: the waits count again", "[agent][loop]") {
+    std::vector<FakeProvider::Reply> replies;
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 0; i < 3; ++i) {
+            replies.push_back(cut_off(20));
+        }
+        replies.emplace_back(calls({call(std::format("c{}", round), "none", {{"n", round}})}));
+    }
+    replies.emplace_back(say("done"));
+    const auto out = after_cuts(std::move(replies), kNoWait, {}, {"model-a"});
+    CHECK(out.end.text == "done");
+}
+
+TEST_CASE("loop: a line typed while it waits after cut replies is asked with at once",
+          "[agent][loop]") {
+    const auto out =
+        after_cuts({cut_off(20), say("done")},
+                   kLongWait,
+                   [](Agent&, Mailbox& box) { box.post(Mail{"user", "the proxy is back"}); },
+                   {"model-a"});
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(last_text(out.requests[1]).contains("✉ from user: the proxy is back"));
+    CHECK(out.unread == 0);
+}
+
+TEST_CASE("loop: an Esc ends the wait after cut replies", "[agent][loop]") {
+    const auto out = after_cuts(
+        {cut_off(20)}, kLongWait, [](Agent& agent, Mailbox&) { agent.cancel(); }, {"model-a"});
+    CHECK(out.end.status == TurnEnd::Status::cancelled);
+    CHECK(out.requests.size() == 1);
+}
+
+namespace {
+
+// Streams half an answer, then hangs until the Esc that `streamed` brings.
+class HalfAnswer final : public Model {
+public:
+    std::function<void()> streamed{};
+
+    asio::awaitable<std::expected<Message, lol::provider::Error>>
+    stream(const lol::provider::Request&, lol::provider::EventSink& sink) override {
+        sink.on_event(lol::provider::TextDelta{"void"});
+        sink.on_restart(); // that reply was cut off, and asked again
+        sink.on_event(lol::provider::TextDelta{"Chapter one. "});
+        sink.on_event(lol::provider::TextDelta{"It was"});
+        streamed();
+        asio::steady_timer never(co_await asio::this_coro::executor, std::chrono::hours{1});
+        co_await never.async_wait(asio::use_awaitable);
+        co_return say("never");
+    }
+};
+
+} // namespace
+
+TEST_CASE("loop: what the user read of a stopped reply is in the history of the next run",
+          "[agent][loop]") {
+    Rig rig;
+    HalfAnswer half;
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, HalfAnswer& model) -> asio::awaitable<Messages> {
+            auto services = r.services();
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{model,
+                                 services.tools,
+                                 services.observer,
+                                 services.cwd,
+                                 services.scratch_dir,
+                                 services.inbox,
+                                 services.commands,
+                                 nullptr,
+                                 nullptr});
+            model.streamed = [&agent] { agent.cancel(); };
+            const auto end = co_await agent.run("write an essay");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return agent.history();
+        }(ex, rig, half);
+    });
+    // Failure first: "finish the essay from where it stopped" was answered with "what essay?".
+    REQUIRE(history.size() == 2);
+    CHECK(history[1].role == lol::provider::Role::assistant);
+    CHECK(text_of(history[1]) == "Chapter one. It was");
+    CHECK(history[1].stop == lol::provider::StopReason::max_tokens); // no whole answer
+}
+
+TEST_CASE("loop: thinking that is not bound to its prefix outlives new tools and a resume",
+          "[agent][loop]") {
+    auto thought = say("first");
+    thought.parts.insert(thought.parts.begin(), lol::provider::Thinking{"plain reasoning", ""});
+    Rig rig;
+    rig.provider.push(say("second"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Message before) -> asio::awaitable<void> {
+            Agent agent(ex2, r.spec(), r.services());
+            CHECK(agent.restore(Messages{user_message("one"), std::move(before)}).has_value());
+            (void)co_await agent.run("two");
+        }(ex, rig, thought);
+    });
+    // Failure first: a resumed run of any vendor's lost its train of thought.
+    CHECK(any_thinking(rig.provider.requests().at(0).messages));
 }

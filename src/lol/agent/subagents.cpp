@@ -32,7 +32,6 @@
 #include <set>
 #include <span>
 #include <thread>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -314,14 +313,13 @@ struct Hive::Member {
         return inbox ? std::max(started, inbox->looked_at()) : started;
     }
 
-    asio::cancellation_signal leave_line; // a background run's wait for a slot; on its strand
+    asio::cancellation_signal leave_line; // its wait for a slot; on its strand
     std::uint64_t finished = 0; // when its last run ended (Hive::finished_): the oldest go first
     bool beside = false;        // another worktree member ran while it did: its worktree was needed
     bool read_only = false;
     bool plans = false;
     bool advises = false; // `advisor`: no tools, no repo, no audit; its brief is all it has
     bool busy = false;
-    bool background = false;       // this run's report goes out as mail
     bool waiting = true;           // taken for a run that has no slot yet
     bool cancel_requested = false; // before the agent existed, or while it waited for a slot
     bool restacking = false;       // idle, its base being merged in: no follow-up meanwhile
@@ -387,7 +385,6 @@ void Hive::rest(const std::shared_ptr<Member>& member) {
     const std::scoped_lock lock(mu_);
     member->busy = false;
     member->waiting = false;
-    member->background = false;
     member->finished = ++finished_;
     if (member->agent && !std::ranges::contains(warm_, member)) {
         warm_.push_back(member); // evict_idle() frees it in its turn
@@ -472,7 +469,7 @@ void Hive::cancel_locked(const std::shared_ptr<Member>& member) {
     if (!member->files.empty()) {
         deps_.ownership.release(member->name); // it has changed nothing: free now
     }
-    if (member->background) { // in line for a slot, which may be long in coming: it leaves the line
+    if (member->agent) { // in line for a slot, which may be long in coming: it leaves the line
         asio::post(member->agent->strand(), [self = shared_from_this(), member] {
             member->leave_line.emit(asio::cancellation_type::terminal);
         });
@@ -705,17 +702,80 @@ std::expected<std::string, std::string> Hive::stop(const std::string& id) {
         id);
 }
 
-asio::awaitable<void> Hive::run_background(std::shared_ptr<Hive> self,
-                                           std::shared_ptr<Member> member,
-                                           std::string brief,
-                                           std::string parent,
-                                           std::shared_ptr<void> held) {
+struct Hive::Awaited {
+    Done news; // one waiting signal is enough: who receives it looks at everything
+    std::optional<Report> report; // under mu_, as `left`: the report goes one way or the other
+    bool left = false;            // the call went on without it
+
+    explicit Awaited(const asio::any_io_executor& ex) : news(ex, 1) {}
+
+    void ring() { news.try_send(boost::system::error_code{}); }
+};
+
+asio::awaitable<std::optional<Hive::Report>>
+Hive::await_report(std::shared_ptr<Member> member, std::shared_ptr<Awaited> awaited, Mailbox* box) {
+    const auto listening = box != nullptr ? box->listen([awaited] { awaited->ring(); }) : nullptr;
+    for (bool stopped = false;;) {
+        if ((co_await asio::this_coro::cancellation_state).cancelled() !=
+            asio::cancellation_type::none) {
+            // An Esc: the agent stops too, and the call still says what it left.
+            co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
+            stopped = true;
+            const std::scoped_lock lock(mu_);
+            if (member->busy) {
+                cancel_locked(member);
+            }
+        }
+        {
+            const std::scoped_lock lock(mu_);
+            if (awaited->report) {
+                co_return std::move(awaited->report);
+            }
+            // Not for what agents say to main: that would be a turn of main's for each word.
+            if (!stopped && box != nullptr && box->count("user") + box->count("lol") > 0) {
+                awaited->left = true;
+                ++unreported_;
+                co_return std::nullopt;
+            }
+        }
+        (void)co_await awaited->news.async_receive(asio::as_tuple(asio::use_awaitable));
+    }
+}
+
+asio::awaitable<void> Hive::run_beside(std::shared_ptr<Hive> self,
+                                       std::shared_ptr<Member> member,
+                                       std::string brief,
+                                       std::string parent,
+                                       std::shared_ptr<void> held,
+                                       std::shared_ptr<Awaited> awaits) {
     // Both on the member's strand: `over` is set and the timer cancelled where it waits.
     const auto watching = std::make_shared<Watch>(member->agent->strand());
     asio::co_spawn(member->agent->strand(), watch(self, member, parent, watching), asio::detached);
-    const auto report = co_await self->run_member(member, std::move(brief));
+    Report report;
+    try {
+        report = co_await self->run_member(member, std::move(brief));
+    } catch (const std::exception& e) { // a fault of lol's own: this agent's end, not lol's
+        report.text = std::format("agent {} failed inside lol: {}", member->name, e.what());
+        self->rest(member);
+        self->deps_.observer.on_agent(
+            member->name, member->role, AgentPhase::failed, member->models.front(), member->files);
+    }
     watching->over = true;
     watching->timer.cancel();
+    const bool answers = [&] {
+        const std::scoped_lock lock(self->mu_);
+        if (!awaits || awaits->left) {
+            return false;
+        }
+        awaits->report = std::move(report);
+        return true;
+    }();
+    if (answers) {
+        held.reset(); // before main goes on: it expects nothing more
+        awaits->ring();
+        self->background_ended();
+        co_return;
+    }
     // Who is still out, so main knows without asking what it can give the next slice to, or that
     // every report is in.
     const auto text = std::format("{} ({}):\n{}",
@@ -1442,16 +1502,10 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (dropped()) {
         co_return not_started(kDropped);
     }
-    boost::system::error_code queued;
-    if (member->background) { // nobody awaits it: a stop ends its wait
-        std::tie(queued) = co_await gate.async_send(
-            boost::system::error_code{},
-            asio::bind_cancellation_slot(member->leave_line.slot(),
-                                         asio::as_tuple(asio::use_awaitable)));
-    } else {
-        std::tie(queued) = co_await gate.async_send(boost::system::error_code{},
-                                                    asio::as_tuple(asio::use_awaitable));
-    }
+    const auto [queued] = co_await gate.async_send( // a stop ends its wait
+        boost::system::error_code{},
+        asio::bind_cancellation_slot(member->leave_line.slot(),
+                                     asio::as_tuple(asio::use_awaitable)));
     if (queued) {
         co_return not_started(kDropped); // it holds no slot, so it gives none back
     }
@@ -1474,12 +1528,32 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (dropped()) { // just as its turn came: its files may be another's by now
         co_return not_started(kDropped);
     }
+
+    struct Running {
+        Hive& hive;
+
+        explicit Running(Hive& h) : hive(h) {
+            const std::scoped_lock lock(hive.mu_);
+            ++hive.running_;
+        }
+
+        Running(const Running&) = delete;
+        Running& operator=(const Running&) = delete;
+        Running(Running&&) = delete;
+        Running& operator=(Running&&) = delete;
+
+        ~Running() {
+            const std::scoped_lock lock(hive.mu_);
+            --hive.running_;
+        }
+    };
+
+    std::optional<Running> counted{std::in_place, *this};
     {
         std::scoped_lock lock(mu_);
         member->busy = true;
         member->waiting = false;
         member->started = std::chrono::steady_clock::now();
-        ++running_;
         // Two branches live at once: what a worktree is for. Marked on both.
         if (!member->worktree.empty()) {
             for (const auto& [n, m] : members_) {
@@ -1493,10 +1567,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (!member->files.empty()) {
         // Re-claim on a follow-up; a fresh spawn already holds it.
         if (auto claimed = deps_.ownership.claim(member->name, member->files); !claimed) {
-            auto report = not_started("could not start: " + claimed.error());
-            const std::scoped_lock lock(mu_);
-            --running_;
-            co_return report;
+            co_return not_started("could not start: " + claimed.error());
         }
     }
     deps_.post.attach(member->name, member->inbox);
@@ -1540,7 +1611,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     } else {
         body = finished->text.empty() ? "(the agent ended without a report)" : finished->text;
     }
-    const bool ended = finished && finished->status == TurnEnd::Status::end_turn;
+    // One that lol had to stop did not finish: main would take its slice for done.
+    const bool ended =
+        finished && finished->status == TurnEnd::Status::end_turn && !finished->stopped;
     if (ended && !member->read_only) {
         body += unbacked(*member, body);
     }
@@ -1635,10 +1708,7 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
         member->summary = std::string(utf8_prefix(report, kSummaryBytes));
     }
     rest(member);
-    {
-        const std::scoped_lock lock(mu_);
-        --running_; // after it rests: a hive that runs nothing has nobody busy
-    }
+    counted.reset(); // after it rests: a hive that runs nothing has nobody busy
     co_await evict_idle();
     co_return Report{std::move(report), ended};
 }
@@ -1925,30 +1995,29 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         }
     }
     taken->hand_over();
-    if (!background) {
-        // Its own coroutine: an Esc reaches it, and it can still clean up after one.
-        auto report = co_await asio::co_spawn(
-            executor_, run_member(member, std::move(brief)), asio::use_awaitable);
-        co_return CallOutcome{
-            provider::ToolResult{call.id, ignored + std::move(report.text), !report.ok}};
-    }
     {
         std::scoped_lock lock(mu_);
         ++background_;
-        ++unreported_;
-        member->background = true;
-        member->busy = true; // no follow-up may slip in before the background run starts
+        unreported_ += background ? 1U : 0U;
+        member->busy = true; // no follow-up may slip in before its run starts
         if (closing_) {
             member->agent->cancel(); // admitted after shutdown's sweep: never left running
         }
     }
     auto parent = std::string(ctx.agent);
-    auto box = deps_.post.box(parent);
-    auto held = box ? Mailbox::expect(std::move(box)) : nullptr;
+    const auto box = deps_.post.box(parent);
+    auto held = box ? Mailbox::expect(box) : nullptr;
+    const auto awaited = background ? nullptr : std::make_shared<Awaited>(executor_);
     asio::co_spawn(
         member->agent->strand(),
-        run_background(shared_from_this(), member, std::move(brief), parent, std::move(held)),
+        run_beside(shared_from_this(), member, std::move(brief), parent, std::move(held), awaited),
         asio::detached);
+    if (awaited) {
+        if (auto report = co_await await_report(member, awaited, box.get())) {
+            co_return CallOutcome{
+                provider::ToolResult{call.id, ignored + std::move(report->text), !report->ok}};
+        }
+    }
     co_return CallOutcome{provider::ToolResult{
         call.id,
         // Read right when main decides what to do next: a model that is not told so here watches
@@ -1956,10 +2025,12 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         std::format(
             "{}started agent {} in the background. Its report wakes you: never poll it, ask "
             "for it or read its files meanwhile. With nothing else of yours to do, end your "
-            "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.",
+            "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.{}",
             ignored,
             member->name,
-            member->name)}};
+            member->name,
+            awaited ? " You waited for it until now, but there is word for you: see to that first."
+                    : "")}};
 }
 
 } // namespace lol::agent

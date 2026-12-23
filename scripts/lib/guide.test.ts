@@ -103,6 +103,16 @@ describe('the guide', () => {
     });
   }
 
+  test('its scripts read only --json events that exist', () => {
+    const contract = read('docs/idea/15-contracts.md');
+    const events = new Set([...contract.matchAll(/^\{"t":"(\w+)"/gm)].map((m) => m[1]));
+    const asked = pages.flatMap(({ md }) =>
+      [...md.matchAll(/(?:\.t|\["t"\]) ?== ?"(\w+)"/g)].map((m) => m[1]),
+    );
+    expect(asked).toContain('usage');
+    expect(asked.filter((t) => !events.has(t))).toEqual([]);
+  });
+
   test('every flag, subcommand and slash command is in it', () => {
     const all = pages.map(({ md }) => named(md));
     const missing = (known: Set<string>, kind: keyof Found) =>

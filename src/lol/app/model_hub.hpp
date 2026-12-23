@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::app {
@@ -57,16 +58,16 @@ struct HubDeps {
     bool priced_only = false;
     agent::Observer* observer = nullptr; // told when a provider is down and when it is back
     std::function<void()> on_new_key{};  // the resolver holds a value the scrubber must learn
-    // The list used for this provider is too old: the owner calls refresh() when it suits.
+    // The list used for this provider is too old, or it is a gateway whose pool status nobody has
+    // read: the owner calls refresh() when it suits, and no call waits for either.
     std::function<void(const std::string& provider)> on_stale{};
     std::vector<config::Fallback> fallbacks{}; // the config's [fallback] table
     // Uniform in [0, 1): spreads the retry waits of a hive that failed together. Empty: a fresh
     // random number each time; tests pass a constant.
     std::function<double()> roll{};
-    // How long a turn waits for a list it has no price from yet, and a list for a gateway's pool
-    // status, which only the status line shows. Tests of what comes after pass less.
+    // How long a turn waits for a list it has no price from yet. Tests of what comes after pass
+    // less.
     std::chrono::milliseconds list_wait{std::chrono::seconds{5}};
-    std::chrono::milliseconds pool_wait{std::chrono::seconds{2}};
 };
 
 // Every configured provider, connected on first use: key resolved, dialect probed (cached in
@@ -99,7 +100,8 @@ public:
     // As provider::Catalog::models, with how old the list is.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
     listing(std::string_view provider_name);
-    // Asks the provider again when its list is too old.
+    // Asks the provider again when its list is too old, and a gateway for its pool status when
+    // on_stale said it is unread.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
     refresh(std::string_view provider_name);
 
@@ -120,6 +122,9 @@ public:
         const std::scoped_lock lock(mutex_);
         resumed_providers_.clear();
     }
+
+    // A run starts: that a model out of quota is passed over is told once more.
+    void begin_run() { relay_.begin_run(); }
 
     // `then` stands in for `ref`, in order, when its provider is down or refuses it; empty
     // clears. Refused when a ref is no full ref of a configured provider, or crosses profiles.
@@ -146,6 +151,10 @@ private:
     // Loads the list that has the model's price and limits. Once per provider, whatever the answer;
     // who asks while it loads waits for it too.
     boost::asio::awaitable<void> list_once(const ModelRef& ref);
+    // What a call needs to know of `ref` first, asked of its provider when nobody has: its price
+    // and limits, for a few seconds at most. Under --max-cost, whether the price is known now;
+    // that its list cannot be read is then an error. True without a cap.
+    boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref);
     // A gateway's GET /v1/providers into the fuel gauge; a failure is logged, never fatal.
     boost::asio::awaitable<void> read_pool(const provider::Endpoint& endpoint);
 
@@ -168,8 +177,6 @@ private:
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::Endpoint, provider::Error>>
     connect(const HubConfig& snap, const config::Provider& entry, std::string_view model);
 
-    // The router of `ref`'s chain, over the members that could be connected now. `skipped` gets
-    // why each member before the first live one could not be.
     // A router and the providers its targets point at, kept alive by whoever streams through it:
     // one reconfigure() dropped goes with its last stream.
     struct Route {
@@ -178,10 +185,29 @@ private:
         std::uint64_t generation = 0; // of the config it was made from; under mutex_
     };
 
+    // One of a chain, ready to be asked.
+    struct Member {
+        provider::Endpoint endpoint;
+        std::string model{};
+        bool reasons = false;
+        std::optional<provider::ThinkingForm> thinking_form{};
+    };
+
+    // `ref` looked up, then connected as `snap` has it; the error names it.
+    boost::asio::awaitable<std::expected<Member, provider::Error>>
+    member(std::shared_ptr<const HubConfig> snap, ModelRef ref);
+    // As a target of `route`, which keeps its provider alive; under mutex_.
+    provider::Target target_locked(Route& route, Member member);
+    // The fallback `name` of `route`, looked up when a call needs it (provider::RouterDeps); none
+    // when it cannot be used now, or a reload retired the route: ask() then takes the new chain.
+    boost::asio::awaitable<std::optional<provider::Target>> stand_in(Route& route,
+                                                                     std::string name);
+
     // A request's snapshot, taken once: `ref`'s chain as of one config generation, and the route
-    // over it. A reconfigure meanwhile makes it take both again.
+    // over it, from the first member that can be connected on. `missed` gets why `ref` itself
+    // could not be. A reconfigure meanwhile makes it take both again.
     boost::asio::awaitable<std::expected<std::shared_ptr<Route>, provider::Error>>
-    router(const ModelRef& ref, std::vector<provider::Error>& skipped);
+    router(const ModelRef& ref, std::optional<provider::Error>& missed);
     // Still of the config in use: never retired by reconfigure().
     [[nodiscard]] bool current(const Route& route) const;
     // Only while `route`, the one that got the 401, is current; then every live connection of
@@ -197,16 +223,34 @@ private:
     // Between the routers and HubDeps::listener: every switch is also told on the screen.
     class Relay final : public provider::RouterListener {
     public:
-        Relay(provider::RouterListener* next, agent::Observer* observer)
-            : next_(next), observer_(observer) {}
+        explicit Relay(const HubDeps& deps)
+            : next_(deps.listener)
+            , observer_(deps.observer)
+            , clock_(deps.clock)
+            , gauge_(deps.gauge) {}
 
         void on_usage(const provider::UsageRecord& record) override;
         void on_park(provider::SystemTime until) override;
         void on_failover(const provider::Error& error, const provider::Target& next) override;
+        // Told once a run, until the model that is passed over should be back.
+        void on_skip(const provider::Target& spent,
+                     provider::SystemTime until,
+                     const provider::Target& next) override;
+        void begin_run();
 
     private:
+        // It is told that `next` stands in for `spent`, which is out of quota until `until`: true
+        // when it was before.
+        bool
+        knows(const std::string& spent, const provider::Target& next, provider::SystemTime until);
+        void tell(const provider::Error& error, const provider::Target& next);
+
         provider::RouterListener* next_;
         agent::Observer* observer_;
+        const provider::Clock& clock_;
+        const provider::FuelGauge& gauge_;
+        std::mutex mutex_;
+        std::map<std::pair<std::string, std::string>, provider::SystemTime> told_; // {spent, next}
     };
 
     std::shared_ptr<const HubConfig> config_; // under mutex_; replaced whole, never changed
@@ -215,10 +259,11 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
     std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
-    // "a/x|b/y" (the live members of a chain) →
+    // "a/x|b/y" (a chain, from its first live member on) →
     std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
+    std::set<std::string, std::less<>> unread_pools_; // gateways refresh() asks for their pool
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
     Relay relay_;

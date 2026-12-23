@@ -488,7 +488,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::asked; // never judged: the answers come first
             co_return result;
         }
-        if (end.status == TurnEnd::Status::failed) {
+        // What lol had to stop is the ladder's in a judged run; in any other nobody takes over.
+        if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
             if (!report.kept()) { // written in this very turn, with more to do after it
@@ -540,6 +541,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 co_return cancelled();
             }
             collected->hosts = std::move(line).value_or(""); // the callback logs why
+        }
+        if (judging->checks) {
+            auto checks = co_await on_behalf(agent, judging->checks());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            // Without them the change epoch says what is current, as far as it knows.
+            collected->checks = std::move(checks).value_or(std::vector<CheckFact>{});
         }
         const auto& evidence = *collected;
         auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);

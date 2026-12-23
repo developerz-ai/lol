@@ -93,7 +93,7 @@ std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterD
                                                     "\"; failover never crosses profiles"});
         }
     }
-    return Router(std::move(targets), deps);
+    return Router(std::move(targets), std::move(deps));
 }
 
 std::chrono::milliseconds Router::backoff(std::chrono::milliseconds step,
@@ -221,8 +221,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Request request,
                                                                              EventSink& sink) {
     const auto wanted = request.reasoning;
-    std::vector<Target> fallbacks{}; // RouterDeps::fallbacks, once this call needed them
-    bool looked_up = !deps_.fallbacks;
+    std::vector<Target> stand_ins{};    // RouterDeps::fallback, as far as this call needed them
+    stand_ins.reserve(deps_.fallbacks); // `pass` and `skipped` point into it
+    std::size_t looked_up = 0;
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
@@ -234,9 +235,10 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
             }
         };
         add(targets_);
-        add(fallbacks);
+        add(stand_ins);
 
         std::vector<const Target*> skipped{};
+        std::optional<std::pair<const Target*, SystemTime>> passed_over{}; // the first not asked
         while (!pass.empty()) {
             for (const auto* target : pass) {
                 const auto& name = target->provider->name();
@@ -244,13 +246,21 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         deps_.gauge.exhausted_until(name, target->model, deps_.clock.now())) {
                     keep_earliest(earliest_reset, *until);
                     skipped.push_back(target);
+                    if (!passed_over) {
+                        passed_over.emplace(target, *until);
+                    }
                     continue;
                 }
-                if (last && deps_.listener != nullptr) {
-                    deps_.listener->on_failover(*last, *target);
+                if (deps_.listener != nullptr) {
+                    if (last) {
+                        deps_.listener->on_failover(*last, *target);
+                    } else if (passed_over) {
+                        deps_.listener->on_skip(*passed_over->first, passed_over->second, *target);
+                    }
                 }
                 request.model = target->model;
                 request.reasoning = target->reasons ? wanted : Reasoning::off;
+                request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
 
                 bool out_of_fuel = false;
@@ -315,16 +325,15 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 }
             }
             pass.clear();
-            if (!std::exchange(looked_up, true)) {
-                fallbacks = co_await deps_.fallbacks();
-                std::erase_if(fallbacks, [&](const Target& t) {
-                    return t.provider == nullptr ||
-                           t.provider->profile() != targets_.front().provider->profile();
-                });
-                add(fallbacks);
-                if (!pass.empty()) {
-                    continue;
+            while (pass.empty() && looked_up < deps_.fallbacks) {
+                auto found = co_await deps_.fallback(looked_up++);
+                if (found && found->provider != nullptr &&
+                    found->provider->profile() == targets_.front().provider->profile()) {
+                    pass.push_back(&stand_ins.emplace_back(std::move(*found)));
                 }
+            }
+            if (!pass.empty()) {
+                continue;
             }
             // The backoffs took time: a target skipped for fuel may have its quota back. Give
             // those one more try before giving up.

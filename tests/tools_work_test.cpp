@@ -1,0 +1,243 @@
+// A command that prints nothing: at work or stuck (contracts § 3)? Real processes on a clock the
+// test moves: half a silence window at a time, and for a command that works only once it has.
+
+#include "lol/tools/fs.hpp"
+#include "lol/tools/process.hpp"
+#include "lol/tools/tasks.hpp"
+
+#include "support/tools_fakes.hpp"
+#include "support/tools_small_fakes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <format>
+#include <memory>
+#include <string>
+#include <string_view>
+
+using namespace lol::tools;
+using std::chrono::milliseconds;
+
+namespace {
+
+constexpr milliseconds kWindow(100);
+constexpr milliseconds kSomeCpu(20); // of a group that works, many times what `worked` asks for
+
+// Work that no single process shows for long: each child lives for some milliseconds.
+constexpr std::string_view kShortLived =
+    "while :; do bash -c 'i=0; while ((i<2000)); do ((i++)); done'; done";
+
+// A zombie is dead: in a container nobody may reap it.
+bool runs(pid_t pid) {
+    const auto stat = read_file(std::format("/proc/{}/stat", pid)).value_or("");
+    const auto close = stat.rfind(')');
+    return close != std::string::npos && close + 2 < stat.size() && stat[close + 2] != 'Z';
+}
+
+// The pid a script said in the file `pid`, and whether that process ends soon; one a red run left
+// is ended here.
+bool gone_soon(const lol::test::TempDir& dir) {
+    const auto pid = static_cast<pid_t>(std::stol(slurp(dir, "pid")));
+    const bool gone = lol::test::poll_until([pid] { return !runs(pid); }, milliseconds(3000));
+    if (!gone) {
+        (void)::kill(pid, SIGKILL);
+    }
+    return gone;
+}
+
+struct Silent {
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    std::shared_ptr<Job> job;
+
+    explicit Silent(std::string script) {
+        auto started =
+            Job::start(h.io.get_executor(),
+                       JobSpec{.spawn = SpawnSpec{.argv = {"bash", "-c", std::move(script)},
+                                                  .cwd = h.dir.path(),
+                                                  .env = child_environment({})},
+                               .log = h.dir / "job.log",
+                               .silence = kWindow,
+                               .clock = clock.fn(),
+                               .grace = milliseconds(300)});
+        REQUIRE(started);
+        job = std::move(*started);
+    }
+
+    // Half a window later, and the watchdog has looked.
+    void half_a_window() {
+        clock.advance(kWindow / 2);
+        const auto looks = clock.reads();
+        REQUIRE(
+            lol::test::run_until(h.io, [&] { return clock.reads() > looks || job->settled(); }));
+        h.io.run_for(milliseconds(1)); // a kill it decided on is under way
+        h.io.restart();
+    }
+
+    // Until the command has used some CPU from here on.
+    void some_work() {
+        const auto before = used_by(job->pgid()).cpu;
+        REQUIRE(
+            lol::test::poll_until([&] { return used_by(job->pgid()).cpu >= before + kSomeCpu; }));
+    }
+
+    void to_the_end() {
+        REQUIRE(lol::test::run_until(h.io, [&] { return job->settled(); }));
+    }
+};
+
+} // namespace
+
+TEST_CASE("silence: a command at work is let live, up to a bound", "[tools][bash]") {
+    // A user's own slow script, and 200 test runs that print at their end, were killed at 120 s.
+    const auto script = GENERATE(std::string(kShortLived),
+                                 // in a process group of its own
+                                 std::string("timeout 600 bash -c 'while :; do :; done'; true"));
+    CAPTURE(script);
+    Silent s(script);
+    int halves = 0;
+    for (; halves < 2 * kWorkingSilences - 2; ++halves) {
+        s.some_work();
+        s.half_a_window();
+        REQUIRE_FALSE(s.job->settled());
+        REQUIRE(s.job->result().kill_reason.empty());
+    }
+    for (; halves < 2 * kWorkingSilences + 4 && s.job->result().kill_reason.empty(); ++halves) {
+        s.some_work();
+        s.half_a_window();
+    }
+    s.to_the_end();
+    CHECK(s.job->result().killed_by_lol);
+    CHECK(s.job->result().kill_reason.starts_with("silence 1.5 s without new output, at work"));
+}
+
+TEST_CASE("silence: a command that only waits is killed at the window", "[tools][bash]") {
+    const auto script = GENERATE(std::string("sleep 600; true"),
+                                 std::string("while :; do sleep 1; done"),
+                                 std::string("read -r _ < <(sleep 600)"));
+    CAPTURE(script);
+    Silent s(script);
+    for (int i = 0; i < 5 && s.job->result().kill_reason.empty(); ++i) { // the start is work
+        s.half_a_window();
+    }
+    s.to_the_end();
+    CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output, and idle"));
+}
+
+TEST_CASE("silence: a flood of one repeated line is no work", "[tools][bash]") {
+    Silent s("yes $(printf %01000d 0)"); // long lines: a debug build reads short ones slowly
+    for (int i = 0; i < 5 && s.job->result().kill_reason.empty(); ++i) {
+        const auto seen = s.job->output().raw_bytes();
+        REQUIRE(lol::test::run_until(
+            s.h.io, [&] { return s.job->output().raw_bytes() > seen + (4U << 20U); }));
+        s.half_a_window();
+    }
+    s.to_the_end();
+    CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output"));
+}
+
+TEST_CASE("a killed command leaves nothing of the groups its session made", "[tools][process]") {
+    // `timeout` runs its command in a process group of its own: a signal to the command's never
+    // got there, and it ran on after the kill.
+    lol::test::ToolHarness h;
+    const auto child = Child::spawn(
+        h.io.get_executor(),
+        SpawnSpec{.argv = {"bash",
+                           "-c",
+                           "timeout 600 bash -c 'trap \"\" TERM; echo $$ > pid.new; mv "
+                           "pid.new pid; while :; do sleep 0.05; done'; true"},
+                  .cwd = h.dir.path(),
+                  .env = child_environment({})});
+    REQUIRE(child);
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "pid"); }));
+    CHECK(lol::test::run(h.io, (*child)->kill_tree(milliseconds(200))) == KillOutcome::killed);
+    CHECK(gone_soon(h.dir));
+}
+
+namespace {
+
+// `timeout 600 <cmd> &`, then the shell ends: <cmd> is left in a process group that is not the
+// shell's. It says its pid once it runs.
+constexpr std::string_view kLeftBehind =
+    "timeout 600 bash -c 'echo $$ > pid.new; mv pid.new pid; exec sleep 600' > dev.log 2>&1 & "
+    "while [ ! -e pid ]; do sleep 0.01; done";
+
+} // namespace
+
+TEST_CASE("what a command left behind in a group of its own ends with it", "[tools][bash]") {
+    // `timeout 600 npm run dev > dev.log 2>&1 &` outlived the call, and lol.
+    Silent s{std::string(kLeftBehind)};
+    s.to_the_end();
+    CHECK(gone_soon(s.h.dir));
+    CHECK(s.job->result().exit_code == 0);
+    CHECK(s.job->result().output_note.contains("lol stopped processes this command left running"));
+}
+
+TEST_CASE("every way to end a child ends what it left in a group of its own, its shell gone too",
+          "[tools][process]") {
+    const std::string way =
+        GENERATE("kill_tree", "kill_tree_sync", "signal_tree_sync", "destructor");
+    CAPTURE(way);
+    lol::test::ToolHarness h;
+    auto spawned = Child::spawn(h.io.get_executor(),
+                                SpawnSpec{.argv = {"bash", "-c", std::string(kLeftBehind)},
+                                          .cwd = h.dir.path(),
+                                          .env = child_environment({})});
+    REQUIRE(spawned);
+    auto child = std::move(*spawned);
+    REQUIRE(lol::test::run(h.io, child->wait()) == 0);
+    CHECK_FALSE(child->gone());
+    constexpr milliseconds kGrace(300);
+    if (way == "kill_tree") {
+        CHECK(lol::test::run(h.io, child->kill_tree(kGrace)) == KillOutcome::killed);
+    } else if (way == "kill_tree_sync") {
+        CHECK(child->kill_tree_sync(kGrace) == KillOutcome::killed);
+    } else if (way == "signal_tree_sync") {
+        CHECK(child->signal_tree_sync(kGrace) == KillOutcome::killed);
+    } else {
+        child.reset();
+    }
+    CHECK(gone_soon(h.dir));
+    if (child) {
+        CHECK(child->gone());
+    }
+}
+
+TEST_CASE("used_by counts what a command's processes wrote, those that have ended included",
+          "[tools][process]") {
+    if (!std::filesystem::exists("/proc/self/io")) {
+        SKIP("this kernel keeps no /proc/<pid>/io");
+    }
+    lol::test::ToolHarness h;
+    const lol::test::TalkPipe talk(h.dir);
+    const auto child =
+        Child::spawn(h.io.get_executor(),
+                     SpawnSpec{.argv = {"bash",
+                                        "-c",
+                                        "head -c 3000000 /dev/zero > f; touch up; read -r _ < '" +
+                                            talk.path() + "'"},
+                               .cwd = h.dir.path(),
+                               .env = child_environment({})});
+    REQUIRE(child);
+    REQUIRE(lol::test::poll_until([&] { return std::filesystem::exists(h.dir / "up"); }));
+    CHECK(used_by((*child)->pid()).written >= 3'000'000);
+}
+
+TEST_CASE("worked: a twentieth of a core or 16 KB a second, a lost process, nothing less",
+          "[tools][process]") {
+    constexpr milliseconds kMinute(60'000);
+    const Used before{.cpu = milliseconds(50'000), .written = 5'000'000};
+    const auto after = [&](std::int64_t cpu_ms, std::int64_t bytes) {
+        return Used{.cpu = before.cpu + milliseconds(cpu_ms),
+                    .written = before.written + static_cast<std::uint64_t>(bytes)};
+    };
+    CHECK_FALSE(worked(before, before, kMinute));
+    CHECK_FALSE(worked(before, after(1'200, 20'000), kMinute)); // curl once a second
+    CHECK(worked(before, after(3'000, 0), kMinute));
+    CHECK(worked(before, after(0, 1'000'000), kMinute));
+    CHECK(worked(before, after(-40'000, 0), kMinute)); // it ended, and nobody had waited for it
+}

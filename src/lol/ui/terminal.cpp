@@ -40,13 +40,11 @@ struct RestoreState {
     int out = -1; // where the reset bytes go
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
-    struct sigaction previous_winch{};
 };
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): signal handlers can only reach
-// globals; these are the terminal's restore record and the resize flag.
+// globals; this is the terminal's restore record.
 RestoreState g_restore;
-std::atomic<bool> g_resized{false};
 std::atomic<bool> g_atexit_registered{false};
 
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
@@ -141,10 +139,6 @@ void on_fatal(int sig, siginfo_t* /*info*/, void* /*context*/) {
     if (::raise(sig) != 0) {
         ::_exit(128 + sig); // could not re-raise: still end the way a fatal signal would
     }
-}
-
-void on_winch(int /*sig*/) {
-    g_resized.store(true);
 }
 
 void restore_at_exit() {
@@ -268,11 +262,6 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
             return std::unexpected(err);
         }
     }
-    struct sigaction winch{};
-    winch.sa_handler = &on_winch;
-    winch.sa_flags = SA_RESTART;
-    ::sigemptyset(&winch.sa_mask);
-    ::sigaction(SIGWINCH, &winch, &g_restore.previous_winch);
 
     if (!g_atexit_registered.exchange(true)) {
         if (std::atexit(&restore_at_exit) != 0) {
@@ -296,7 +285,6 @@ TerminalGuard::~TerminalGuard() {
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
     }
-    ::sigaction(SIGWINCH, &g_restore.previous_winch, nullptr);
     g_restore.owned.store(false); // only now may another guard take the record
 }
 
@@ -314,10 +302,6 @@ Blocking::~Blocking() {
     for (const auto& [fd, flags] : restore_) {
         ::fcntl(fd, F_SETFL, flags); // nothing to report to: lol is leaving
     }
-}
-
-bool TerminalGuard::take_resize() noexcept {
-    return g_resized.exchange(false);
 }
 
 void TerminalGuard::title_pushed(bool pushed) noexcept {

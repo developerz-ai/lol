@@ -1,0 +1,18 @@
+// GCC 13's library has no <print>. This declares what lol uses of it, which is all that
+// scripts/gcc-syntax.ts needs: it checks syntax and links nothing. Searched after the compiler's
+// own headers (-idirafter), so a library that has the real one uses that.
+#pragma once
+
+#include <cstdio>
+#include <format>
+
+namespace std {
+template <class... Args>
+void print(format_string<Args...> format, Args&&... args);
+template <class... Args>
+void print(FILE* stream, format_string<Args...> format, Args&&... args);
+template <class... Args>
+void println(format_string<Args...> format, Args&&... args);
+template <class... Args>
+void println(FILE* stream, format_string<Args...> format, Args&&... args);
+} // namespace std

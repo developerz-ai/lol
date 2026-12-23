@@ -1,6 +1,8 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/run_board.hpp"
 
+#include "support/app_fakes.hpp"
+
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -19,7 +21,8 @@ namespace {
 
 struct Rig {
     std::chrono::steady_clock::time_point now{};
-    std::shared_ptr<RunFacts> facts = std::make_shared<RunFacts>("/repo");
+    app::test::FactsRig files{};
+    std::shared_ptr<RunFacts> facts = files.facts;
     RunBoard board{facts,
                    [](std::string_view model, const provider::Usage&) {
                        return model == "p/priced" ? std::optional{0.5} : std::nullopt;
@@ -28,23 +31,18 @@ struct Rig {
                        return model == "work.router/openai/gpt-6.2-sol" ? 400'000 : 0;
                    },
                    [this] { return now; }};
-    int next_id = 0;
 
     void tool(std::string_view agent,
               std::string name,
               std::string_view args,
               std::string text,
               bool error = false) {
-        provider::ToolCall c;
-        c.id = std::to_string(++next_id);
-        c.name = std::move(name);
-        c.args = boost::json::parse(args).as_object();
-        const provider::ToolResult result{
-            .call_id = c.id, .content = std::move(text), .is_error = error};
-        facts->on_tool(agent, c);
-        facts->on_tool_result(agent, result);
+        const auto c = files.start(agent, std::move(name), boost::json::parse(args).as_object());
         board.on_tool(agent, c);
-        board.on_tool_result(agent, result);
+        files.end(agent, c, text, error);
+        board.on_tool_result(agent,
+                             {.call_id = c.id, .content = std::move(text), .is_error = error});
+        facts->look({}); // as the session does when a run ends
     }
 
     void todo(std::string_view items) {
@@ -286,7 +284,7 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     r.edit("src/a.cpp");
     // It checked an older tree: said, but never as if it had checked this one.
     CHECK(r.board.report("done", {}).verified ==
-          std::vector<std::string>{"make test (exit 0), before the last change"});
+          std::vector<std::string>{"make test (exit 0), before the last change: src/a.cpp"});
     r.edit("src/a.cpp");
     r.edit("src/b.cpp");
     r.bash("make test", "exit=2 (3 ms)");
@@ -317,9 +315,15 @@ TEST_CASE("app board: a scratch file is no change, and makes no check older", "[
     auto report = r.board.report("done", {});
     CHECK(report.verified == std::vector<std::string>{"make test (exit 0)"});
     CHECK(report.changed == std::vector<std::string>{"src/a.cpp (+2 −1, 1 file)"});
-    r.write("../other/a.cpp"); // another checkout: the check may have been of that one
+    r.files.trees->disk["/other"];
+    r.write("../other/a.cpp"); // another checkout, which the check was not of
+    CHECK(r.board.report("done", {}).verified == std::vector<std::string>{"make test (exit 0)"});
+    r.files.trees->fails = "git is not installed";
+    r.bash("make lint", "exit=0 (3 ms)");
     CHECK(r.board.report("done", {}).verified ==
-          std::vector<std::string>{"make test (exit 0), before the last change"});
+          std::vector<std::string>{
+              "make test (exit 0), not known whether it still holds: git is not installed",
+              "make lint (exit 0), not known whether it still holds: git is not installed"});
 }
 
 TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
@@ -448,4 +452,77 @@ TEST_CASE("app board: an item left unticked is no open work once the judge said 
     CHECK(r.board.report("done", {}).plan == std::vector<std::string>{"✗ csv: no reason given"});
     r.board.on_judge({}); // sent back
     CHECK(r.board.report("stopped", {}).plan.size() == 3);
+}
+
+TEST_CASE("app board: a run taken up again is reported whole", "[app]") {
+    Rig r;
+    r.facts->begin({},
+                   {},
+                   {.files = {{.path = "src/a.cpp", .added = 10, .removed = 1},
+                              {.path = "docs/b.md", .added = 4}},
+                    .checks = {{.command = "make test", .exit = 2}, {.command = "make lint"}}});
+    r.board.begin("g",
+                  "",
+                  {.tokens = 100, .cost_usd = 1.0},
+                  {.worked = 90min,
+                   .tokens = 5000,
+                   .tokens_subs = 4000,
+                   .cost_usd = 2.0,
+                   .unknown = {"the first part"}});
+    r.now += 5min;
+    // Before it did anything: what it had is not zero.
+    auto report = r.board.report("stopped", {.tokens = 100, .cost_usd = 1.0});
+    CHECK(report.elapsed == 95min);
+    CHECK(report.tokens == 5000);
+    CHECK(report.tokens_subs == 4000);
+    CHECK(report.cost.usd == 2.0);
+    CHECK_FALSE(report.cost.estimated);
+    CHECK(report.unknown == std::vector<std::string>{"the first part"});
+    CHECK(report.verified ==
+          std::vector<std::string>{
+              "make test (exit 2), not known whether it still holds: the run was stopped after it",
+              "make lint (exit 0), not known whether it still holds: the run was stopped after "
+              "it"});
+
+    r.edit("src/a.cpp");
+    r.edit("src/c.cpp");
+    r.bash("make test", "exit=0 (3 ms)");
+    report = r.board.report("done", {.tokens = 400, .cost_usd = 1.5, .estimated = true});
+    CHECK(report.tokens == 5300);
+    CHECK(report.cost.usd == 2.5);
+    CHECK(report.cost.estimated);
+    CHECK(report.changed ==
+          std::vector<std::string>{"src/a.cpp, docs/b.md, src/c.cpp (+18 −3, 3 files)"});
+    CHECK(report.verified ==
+          std::vector<std::string>{
+              "make lint (exit 0), not known whether it still holds: the run was stopped after it",
+              "make test (exit 0)"});
+    CHECK(r.board.view({.tokens = 400, .cost_usd = {}}, std::nullopt).tokens == 400); // of this lol
+
+    // The next run has none of it.
+    r.facts->begin({});
+    r.board.begin("h", "", {.tokens = 400, .cost_usd = 1.5});
+    report = r.board.report("done", {.tokens = 410, .cost_usd = 1.75});
+    CHECK(report.elapsed == 0s);
+    CHECK(report.tokens == 10);
+    CHECK(report.cost.usd == 0.25);
+    CHECK(report.changed.empty());
+    CHECK(report.verified.empty());
+    CHECK(report.unknown.empty());
+}
+
+TEST_CASE("app board: a cost of which a part is unknown is left out, before or after a stop",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {}, {.tokens = 5000}); // no price was known
+    auto report = r.board.report("done", {.tokens = 100, .cost_usd = 1.0});
+    CHECK(report.tokens == 5100);
+    CHECK_FALSE(report.cost.usd);
+
+    r.board.begin("g", "", {}, {.tokens = 5000, .cost_usd = 2.0});
+    CHECK(r.board.report("done", {}).cost.usd == 2.0);
+    report =
+        r.board.report("done", {.tokens = 100, .cost_usd = {}}); // this lol's model has no price
+    CHECK(report.tokens == 5100);
+    CHECK_FALSE(report.cost.usd);
 }

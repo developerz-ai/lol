@@ -4,15 +4,28 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,10 +58,21 @@ public:
     unsigned scores_status = 200;
     std::string scores = staff_file("eci-scores-2026-12-16.csv");
     std::string list = staff_file("openrouter-2026-12-16.json");
+    std::set<std::string> hanging;                             // hosts that never answer
+    std::function<void()> on_hang;                             // when one of them is asked
+    std::function<boost::asio::awaitable<void>()> before_list; // each answer waits for it
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
     request(net::Request request) override {
         urls.push_back(request.url);
+        if (std::ranges::any_of(hanging, [&](const auto& h) { return request.url.contains(h); })) {
+            if (on_hang) {
+                on_hang();
+            }
+            boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
+                                              boost::asio::steady_timer::time_point::max());
+            co_await forever.async_wait(boost::asio::use_awaitable);
+        }
         if (request.url.contains("epoch.ai")) {
             CHECK_FALSE(net::find_header(request.headers, "authorization").has_value());
             co_return response(scores_status, scores);
@@ -56,11 +80,14 @@ public:
         if (request.url.contains("models.dev")) {
             co_return response(200, "{}");
         }
+        if (before_list) {
+            co_await before_list();
+        }
         co_return response(200, list);
     }
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request /*request*/, std::function<bool(std::span<const char>)> /*on*/) override {
+    stream(net::Request /*request*/, net::OnChunk /*on*/) override {
         co_return response(500, "");
     }
 
@@ -76,19 +103,29 @@ struct World {
     provider::FuelGauge gauge;
     provider::Catalog catalog{web, kv, clock};
     config::KeyResolver keys{[](std::string_view) -> std::optional<std::string> { return {}; }, {}};
+    std::string third = "home"; // the profile of `more`; "job": main's own
     std::vector<config::Provider> providers{
         {.name = "work", .profile = "job", .url = "https://one.example.test/v1", .key = "k"},
-        {.name = "mine", .profile = "home", .url = "https://two.example.test/v1", .key = "k"}};
+        {.name = "mine", .profile = "home", .url = "https://two.example.test/v1", .key = "k"},
+        {.name = "more", .profile = third, .url = "https://three.example.test/v1", .key = "k"}};
+    std::chrono::milliseconds first_use = std::chrono::minutes{5}; // a wait by accident shows
     app::ModelHub hub{
         providers,
         keys,
         {.transport = web, .cache = kv, .clock = clock, .gauge = gauge, .catalog = catalog}};
     boost::asio::io_context io;
     app::ListRefresher refresher{io.get_executor()};
-    app::AutoStaff staff{
-        {.hub = hub, .transport = web, .cache = kv, .clock = clock, .refresher = refresher}};
 
-    agent::StaffPicks pick(const std::string& main) { return run(staff.pick(main)); }
+    app::AutoStaff staff() {
+        return app::AutoStaff{{.hub = hub,
+                               .transport = web,
+                               .cache = kv,
+                               .clock = clock,
+                               .refresher = refresher,
+                               .first_use = first_use}};
+    }
+
+    agent::StaffPicks pick(const std::string& main) { return run(staff().pick(main)); }
 };
 
 } // namespace
@@ -129,6 +166,7 @@ TEST_CASE("auto staff: picks from main's profile only, and asks for the scores o
         CHECK(p.ref.starts_with("work/"));
     }
     CHECK(w.web.asked("two.example.test") == 0); // a work model never asks a personal account
+    CHECK(w.web.asked("three.example.test") == 0);
     CHECK(w.pick("work/z-ai/glm-5.3").any());
     CHECK(w.web.asked("epoch.ai") == 1);
 
@@ -142,6 +180,85 @@ TEST_CASE("auto staff: picks from main's profile only, and asks for the scores o
     CHECK(same(w.pick("work/z-ai/glm-5.4"), picks));
     w.io.restart();
     w.io.run(); // still too old, so that pick asked once more: the refresher waits for its job
+}
+
+TEST_CASE("auto staff: a provider that hangs on its first list is passed over, the others count",
+          "[app][staff]") {
+    // Failure first: its timeout ended the whole pick, so every role stayed on main.
+    World w{.third = "job"};
+    w.first_use = std::chrono::milliseconds{50};
+    w.web.hanging = {"three.example.test"};
+    const auto picks = w.pick("work/z-ai/glm-5.4");
+    CHECK(w.web.asked("three.example.test") > 0);
+    CHECK(picks.plan == "work/anthropic/claude-fable-5.2");
+    CHECK(picks.worker == "work/meta/muse-ember-1.1");
+}
+
+TEST_CASE("auto staff: a score index that hangs is no index: prices stand for strength",
+          "[app][staff]") {
+    World w{.third = "job"};
+    w.first_use = std::chrono::milliseconds{50};
+    w.web.hanging = {"epoch.ai"};
+    CHECK(w.pick("work/z-ai/glm-5.4").any());
+    CHECK(w.web.asked("epoch.ai") == 1);
+}
+
+TEST_CASE("auto staff: when every provider hangs, main does it all", "[app][staff]") {
+    World w{.third = "job"};
+    w.first_use = std::chrono::milliseconds{50};
+    w.web.hanging = {"one.example.test", "three.example.test"};
+    const auto picks = w.pick("work/z-ai/glm-5.4");
+    CHECK_FALSE(picks.any());
+    CHECK(picks.worker == "work/z-ai/glm-5.4");
+    CHECK(w.web.asked("one.example.test") == 1);
+    CHECK(w.web.asked("three.example.test") == 1);
+    CHECK(w.web.asked("epoch.ai") == 0); // nothing to choose from
+}
+
+TEST_CASE("auto staff: the providers are asked side by side", "[app][staff]") {
+    // No list comes before both providers were asked: one after another, the first would wait
+    // for ever.
+    World w{.third = "job"};
+    std::vector<std::shared_ptr<boost::asio::steady_timer>> waiting;
+    w.web.before_list = [&]() -> boost::asio::awaitable<void> {
+        auto both = std::make_shared<boost::asio::steady_timer>(
+            co_await boost::asio::this_coro::executor,
+            boost::asio::steady_timer::time_point::max());
+        waiting.push_back(both);
+        if (w.web.asked("one.example.test") > 0 && w.web.asked("three.example.test") > 0) {
+            for (const auto& timer : waiting) {
+                timer->cancel();
+            }
+            co_return;
+        }
+        (void)co_await both->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+    };
+    // Both serve it, at one price.
+    CHECK(w.pick("work/z-ai/glm-5.4").plan.ends_with("/anthropic/claude-fable-5.2"));
+}
+
+TEST_CASE("auto staff: an Esc while a provider hangs ends the pick at once", "[app][staff]") {
+    World w{.third = "job"}; // a list may take five minutes here: only the Esc ends this in time
+    w.web.hanging = {"three.example.test"};
+    boost::asio::cancellation_signal esc;
+    w.web.on_hang = [&] {
+        boost::asio::post(w.io, [&] { esc.emit(boost::asio::cancellation_type::terminal); });
+    };
+    auto staff = w.staff();
+    std::optional<agent::StaffPicks> picks;
+    std::exception_ptr error;
+    boost::asio::co_spawn(
+        w.io,
+        staff.pick("work/z-ai/glm-5.4"),
+        boost::asio::bind_cancellation_slot(
+            esc.slot(), [&](std::exception_ptr e, std::optional<agent::StaffPicks> got) {
+                error = std::move(e);
+                picks = std::move(got);
+            }));
+    w.io.run();
+    CHECK_FALSE(error);
+    CHECK_FALSE(must(picks).any());
+    CHECK(w.web.asked("epoch.ai") == 0); // not taken for a provider to pass over
 }
 
 TEST_CASE("auto staff: a resumed session has the staff it was saved with", "[app][staff]") {

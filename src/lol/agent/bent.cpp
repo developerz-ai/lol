@@ -1,6 +1,7 @@
 #include "lol/agent/bent.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/guards/guards.hpp"
 
 #include <boost/json.hpp>
 
@@ -148,7 +149,7 @@ std::vector<std::string> bent_tests(std::string_view rows) {
             }
             if (std::string file(row.substr(0, at));
                 (what.contains("assertion") || what.contains("test")) &&
-                !std::ranges::contains(out, file)) {
+                !what.ends_with(guards::kInNewTest) && !std::ranges::contains(out, file)) {
                 out.push_back(std::move(file));
             }
             break;
@@ -198,13 +199,17 @@ std::string bent_question(std::string_view goal, std::string_view sources, std::
         "- The code and the tests themselves are no source: a test rewritten to fit the code "
         "proves nothing.\n"
         "- A behaviour the user asked to change may change its tests: yes, with those words.\n"
-        "- Words that ask for something new do not ask for what the old test guarded to go: no.\n\n"
+        "- Words that ask for something new do not ask for what the old test guarded to go: no.\n"
+        "`stricter` = whatever the test caught before, it still catches, and more: the same rule "
+        "with "
+        "more threads, more cases, a tighter limit. Another expected value for the same input is "
+        "not.\n\n"
         "What the user asked for:\n{}\n\n"
         "What the run read before its first change:\n{}\n\n"
         "What it changed in the tests:\n{}\n\n"
         "Answer with JSON only, each file once:\n"
         "{{\"changes\": [{{\"file\": \"<path>\", \"asked\": true | false, \"words\": \"<the words "
-        "that ask for it, copied exactly>\"}}]}}",
+        "that ask for it, copied exactly>\", \"stricter\": true | false}}]}}",
         goal,
         sources.empty() ? "(nothing)" : sources,
         diff);
@@ -228,6 +233,12 @@ std::vector<std::string> unasked(std::string_view answer,
             const auto* file = o == nullptr ? nullptr : o->if_contains("file");
             const auto* asked = o == nullptr ? nullptr : o->if_contains("asked");
             const auto* words = o == nullptr ? nullptr : o->if_contains("words");
+            const auto* stricter = o == nullptr ? nullptr : o->if_contains("stricter");
+            if (file != nullptr && file->is_string() && stricter != nullptr &&
+                stricter->is_bool() && stricter->get_bool()) {
+                std::erase(out, std::string_view(file->get_string()));
+                continue;
+            }
             if (file == nullptr || !file->is_string() || asked == nullptr || !asked->is_bool() ||
                 !asked->get_bool() || words == nullptr || !words->is_string()) {
                 continue;
