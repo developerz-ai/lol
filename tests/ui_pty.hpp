@@ -63,14 +63,18 @@ public:
     ~PtyChild() {
         if (pid_ > 0 && !reaped_) {
             ::kill(pid_, SIGKILL);
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
         }
+        // Before the wait: on macOS a process ends only once its terminal took what it wrote, or is
+        // gone.
         if (master_ >= 0) {
             ::close(master_);
         }
         if (slave_ >= 0) {
             ::close(slave_);
+        }
+        if (pid_ > 0 && !reaped_) {
+            int status = 0;
+            ::waitpid(pid_, &status, 0);
         }
     }
 

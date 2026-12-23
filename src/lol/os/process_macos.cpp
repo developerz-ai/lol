@@ -5,6 +5,7 @@
 #include "lol/os/fd.hpp"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -475,5 +476,27 @@ bool lower_thread_priority(int /*nice*/) noexcept {
 }
 
 } // namespace lol::os
+
+// Every thread's stack, unless it asks for a size: macOS gives 512 KiB, Linux 8 MiB, and what reads
+// a deeply nested page needs more than the first. libc++, Asio and lol itself, all linked in, find
+// this one; the system's libraries do not. Only what is used of it takes memory.
+extern "C" int
+pthread_create(pthread_t* thread, const pthread_attr_t* how, void* (*run)(void*), void* with) {
+    using Create = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): dlsym knows no types
+    static const auto system = reinterpret_cast<Create>(::dlsym(RTLD_NEXT, "pthread_create"));
+    if (how != nullptr) {
+        return system(thread, how, run, with);
+    }
+    constexpr std::size_t kStack = 8UZ * 1024 * 1024;
+    pthread_attr_t roomy{};
+    if (const int failed = ::pthread_attr_init(&roomy); failed != 0) {
+        return failed;
+    }
+    (void)::pthread_attr_setstacksize(&roomy, kStack);
+    const int result = system(thread, &roomy, run, with);
+    (void)::pthread_attr_destroy(&roomy);
+    return result;
+}
 
 #endif

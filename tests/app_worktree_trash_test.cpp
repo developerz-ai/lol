@@ -366,13 +366,13 @@ TEST_CASE("app: what is mounted into a worktree is not looked into, and nothing 
             evidence.again("tmp/lol/data/")) {
             return 1;
         }
-        struct stat seen{};
-        if (::lstat((tree / "tmp/lol/data/sub/keep.txt").c_str(), &seen) != 0) {
+        struct stat kept{};
+        if (::lstat((tree / "tmp/lol/data/sub/keep.txt").c_str(), &kept) != 0) {
             return 2;
         }
         const lol::tools::UniqueFd top(::open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         worktrees::Unlinker unlinker(top.get());
-        unlinker.drop_seen("tmp/lol/data/sub/keep.txt", seen);
+        unlinker.drop_seen("tmp/lol/data/sub/keep.txt", kept);
         unlinker.drop_dir("tmp/lol/data/sub");
         return unlinker.dropped() == 0 ? 0 : 3;
     });

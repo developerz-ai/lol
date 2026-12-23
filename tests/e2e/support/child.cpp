@@ -357,6 +357,7 @@ void Child::kill_and_reap() noexcept {
     }
     // The child is a session leader, so its pid is its process group id.
     ::kill(-pid_, SIGKILL);
+    close_fds(); // on macOS a process ends only once its terminal took what it wrote, or is gone
     if (!exit_) {
         int status = 0;
         while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {

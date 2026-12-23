@@ -270,8 +270,7 @@ void die_as_killed() {
     (void)::kill(::getpid(), SIGKILL);
 }
 
-// late: it ended before it could be stopped, and says nothing about its moment.
-enum class Ran : std::uint8_t { stopped, to_its_end, late, untraceable };
+enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 
 // Runs `f` in a child process that stops as it enters its `n`-th system call, so between two of
 // them whatever they are. `then(pid)` runs meanwhile, and the child goes on if it is still alive.
@@ -279,10 +278,12 @@ enum class Ran : std::uint8_t { stopped, to_its_end, late, untraceable };
 // macOS traces no system calls: here `n` is a moment, each a little after the last, so the same
 // places are reached in turn, and none can be named.
 constexpr int kPasses = 20;
+// So many ends in a row, and there is no later moment to try: one alone may be a slow test.
+constexpr int kEnds = 20;
 
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
-    constexpr std::chrono::microseconds kStep{10};
+    constexpr std::chrono::microseconds kStep{20};
     std::array<int, 2> ready{-1, -1};
     REQUIRE(::pipe(ready.data()) == 0);
     const auto pid = ::fork();
@@ -300,13 +301,12 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     while (std::chrono::steady_clock::now() < moment) {
     }
     (void)::kill(pid, SIGSTOP);
-    const bool late = std::chrono::steady_clock::now() > moment + (5 * kStep);
     ::close(ready[0]);
     ::close(ready[1]);
     int status = 0;
     REQUIRE(::waitpid(pid, &status, WUNTRACED) == pid);
     if (WIFEXITED(status)) {
-        return late ? Ran::late : Ran::to_its_end;
+        return Ran::to_its_end;
     }
     REQUIRE(WIFSTOPPED(status));
     then(pid);
@@ -317,6 +317,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
 }
 #else
 constexpr int kPasses = 2;
+constexpr int kEnds = 1;
 
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
@@ -407,9 +408,6 @@ std::unique_ptr<HalfDone> half_done() {
         if (ran == Ran::untraceable) {
             return nullptr;
         }
-        if (ran == Ran::late) {
-            continue;
-        }
         const bool a_in = slurp(half->dir, "a.txt") == "new a";
         const bool b_in = slurp(half->dir, "b.txt") == "new b";
         if (a_in && !b_in) {
@@ -458,7 +456,7 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     const std::array<std::string, 3> names{"a.txt", "b.txt", "c.txt"};
     bool told = false; // the half-done batch whose file someone worked on
     int half = 0;
-    for (int n = 0;; ++n) {
+    for (int n = 0, ends = 0; ends < kEnds; ++n) {
         TempDir dir;
         const TempDir scratch;
         const auto journals = FileBatch::journals(scratch.path());
@@ -478,10 +476,7 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
         }
-        if (ran == Ran::late) {
-            --n;
-            continue;
-        }
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         const auto is_new = [&dir](const std::string& name) {
             return slurp(dir, name).starts_with("new ");
         };
@@ -517,7 +512,6 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
         if (ran == Ran::to_its_end) {
             CHECK(now == 3);
             CHECK(left.empty());
-            break;
         }
     }
     CHECK(told);
@@ -559,52 +553,45 @@ TEST_CASE("FileBatch: a file rewritten after the kill keeps its bytes, whatever 
 TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the sweep ends",
           "[tools][mmap]") {
     for (const bool in_place : {false, true}) {
-        for (int call = 0;; ++call) {
+        bool stopped = false;
+        for (int call = 0, ends = 0; ends < kEnds; ++call) {
             const auto half = half_done();
             if (!half) {
                 SKIP("a child process cannot be traced here");
             }
             const auto ran = stopped_at_call(
                 call, [&half] { half->sweep(); }, [&](pid_t) { save(half->a, "mine", in_place); });
-            if (ran == Ran::late) {
-                --call;
-                continue;
-            }
             INFO("saved at call " << call << (in_place ? ", in place" : ", by a rename"));
+            ends = ran == Ran::to_its_end ? ends + 1 : 0;
             if (ran == Ran::to_its_end) {
-                CHECK(call > 0);
                 CHECK(slurp(half->dir, "a.txt") == "old a");
                 CHECK(half->beside().empty());
-                break;
+                continue;
             }
+            stopped = true;
             REQUIRE(slurp(half->dir, "a.txt") == "mine");
             REQUIRE(slurp(half->dir, "b.txt") == "old b");
             REQUIRE((half->beside().empty() || half->only_the_old_a_beside()));
         }
+        CHECK(stopped);
     }
 }
 
 TEST_CASE("FileBatch: a sweep killed at any system call is finished by the next one",
           "[tools][mmap]") {
-    for (int call = 0;; ++call) {
+    for (int call = 0, ends = 0; ends < kEnds; ++call) {
         const auto half = half_done();
         if (!half) {
             SKIP("a child process cannot be traced here");
         }
         const auto ran = killed_at_call(call, [&half] { half->sweep(); });
-        if (ran == Ran::late) {
-            --call;
-            continue;
-        }
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         half->sweep();
         INFO("killed at call " << call);
         REQUIRE(slurp(half->dir, "a.txt") == "old a");
         REQUIRE(slurp(half->dir, "b.txt") == "old b");
         REQUIRE(half->beside().empty());
         REQUIRE(names_in(half->journals).empty());
-        if (ran == Ran::to_its_end) {
-            break;
-        }
     }
 }
 
@@ -638,7 +625,7 @@ TEST_CASE(
 TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save",
           "[tools][mmap]") {
     // b.txt changed since it was staged, so the batch takes a.txt back.
-    for (int call = 0;; ++call) {
+    for (int call = 0, ends = 0; ends < kEnds; ++call) {
         TempDir dir;
         const auto a = put(dir, "a.txt", "old a");
         const auto b = put(dir, "b.txt", "old b");
@@ -663,16 +650,12 @@ TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
         }
-        if (ran == Ran::late) {
-            --call;
-            continue;
-        }
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         INFO("at call " << call);
         REQUIRE(slurp(dir, "a.txt") == (saved ? "mine" : "old a"));
         if (ran == Ran::to_its_end) {
             CHECK(slurp(dir, "b.txt") == "changed");
             CHECK(names_in(dir.path()).size() == 2);
-            break;
         }
     }
 }
