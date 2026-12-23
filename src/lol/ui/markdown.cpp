@@ -481,10 +481,12 @@ public:
                 for (const auto& line : wrapped(cell.pieces, 1, false)) {
                     cell.word = std::max(cell.word, line.cols); // a line a word
                 }
+                std::string whole; // a word can change its style on the way: `foo**bar**`
                 for (const auto& p : cell.pieces) {
                     cell.cols += text::width(p.text);
-                    cell.part = std::max(cell.part, longest_part(p.text));
+                    whole += p.text;
                 }
+                cell.part = longest_part(whole);
                 table_.back().push_back(std::move(cell));
             }
             pieces_.clear();

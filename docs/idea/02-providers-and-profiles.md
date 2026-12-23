@@ -71,7 +71,7 @@ Any mix, in words ([04](04-commands.md) § Dynamic): "using glm 5.4 from z.ai" s
 - Planned: the same model on another provider without the user naming it, then the role's auto pick. Never across profiles: a work key never spends a personal account; a fallback in another profile is refused when it is set.
 
 ## Fuel: how much is left
-lol reads what each source exposes, no config. Built: the rate-limit headers and a gateway's pool (`GET /v1/providers`, in the background once its model list is read, and when a call waits: only the status line shows it, so no request is held for it); OpenRouter's credit has a parser and no caller yet:
+lol reads what each source exposes, no config. Built, all three:
 | Source | Reading | Shown as |
 |---|---|---|
 | a gateway's pool (`GET /v1/providers`) | accounts `available`, `needs_reauth`, `cooling[].cooldown_until` | `pool 4/5 ready, 1 needs login` |

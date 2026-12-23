@@ -32,7 +32,7 @@ bin/check src/lol/ui/screen.cpp tests/ui_screen_test.cpp    # the gate, for the 
 ```
 The first build also compiles the dependencies, which takes a while. `bin/check <files>` ends with exit 79 when they pass: CI does the rest.
 
-It also wants clang-format 19 and clang-tidy 22, and stops with exit 75 without them. If you can't install them, send the pull request: CI runs the same gate, and `bin/ci-failures <pr>` prints the cause of a red job and the command that repeats it.
+It also wants clang-tidy 22, and stops with exit 75 without it (clang-format and the other linters come with `bin/setup`). If you can't install it, send the pull request: CI runs the same gate, and `bin/ci-failures <pr>` prints the cause of a red job and the command that repeats it.
 
 Every script has `-h`. The rules for the code, the map of the repo and all the scripts are in [CLAUDE.md](CLAUDE.md), for people and agents alike.
 

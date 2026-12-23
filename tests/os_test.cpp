@@ -135,8 +135,14 @@ TEST_CASE("os: a tethered child ends with its parent, across its exec", "[os]") 
         REQUIRE(::read(pipe[0], &child, sizeof child) == static_cast<ssize_t>(sizeof child));
     }
     ::close(pipe[0]);
-    std::this_thread::sleep_for(100ms); // both have their sleep running
+    // Both have their sleep running: one that is not tethered yet would outlive its parent.
+    const auto own = lol::test::program_of(::getpid());
+    const auto ready = std::chrono::steady_clock::now() + 5s;
     for (const pid_t child : children) {
+        while (lol::test::program_of(child) == own && std::chrono::steady_clock::now() < ready) {
+            std::this_thread::sleep_for(5ms);
+        }
+        CHECK(lol::test::program_of(child) != own);
         CHECK(os::start_time(child));
     }
     parent.kill();
@@ -198,6 +204,17 @@ TEST_CASE("os: reader_gone tells a pipe that is full from one nobody reads", "[o
     ::close(pipe[0]);
     CHECK(os::reader_gone(pipe[1]));
     ::close(pipe[1]);
+}
+
+TEST_CASE("os: reader_gone knows a socket nobody reads, as a Node program gives lol", "[os]") {
+    std::array<int, 2> pair{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair.data()) == 0);
+    CHECK_FALSE(os::reader_gone(pair[1]));
+    REQUIRE(::shutdown(pair[0], SHUT_WR) == 0); // it says nothing more, and still reads
+    CHECK_FALSE(os::reader_gone(pair[1]));
+    ::close(pair[0]);
+    CHECK(os::reader_gone(pair[1]));
+    ::close(pair[1]);
 }
 
 TEST_CASE("os: exit_fd is readable when the child has ended, before or after it was asked for",

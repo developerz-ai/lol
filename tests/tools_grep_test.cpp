@@ -852,6 +852,45 @@ TEST_CASE("grep: outside a repo the cwd's .gitignore holds below a glob's direct
     });
 }
 
+TEST_CASE("grep: outside a repo a .gitignore between the cwd and the path holds, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "src/.gitignore", "*.log\n/deep/gen.ts\n");
+    (void)put(h.dir, "src/deep/a.log", "needle\n");
+    (void)put(h.dir, "src/deep/gen.ts", "needle\n");
+    (void)put(h.dir, "src/deep/a.ts", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"path", "src/deep"}}).content ==
+              "src/deep/a.ts\n1:needle");
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "src/deep/**"}}).content ==
+              "src/deep/a.ts\n1:needle");
+    });
+}
+
+TEST_CASE("grep: two definitions on one line are that line, once", "[tools][grep]") {
+    ToolHarness h;
+    const auto file = put(h.dir, "a.js", "x\nfunction f() {} function f() {}\ny\n");
+    CHECK(h.call(grep_tool(), {{"def", "f"}}).content == "a.js\n2:function f() {} function f() {}");
+    const std::vector<search::Site> sites{
+        {.path = file, .line = 2}, {.path = file, .line = 2}, {.path = file, .line = 3}};
+    for (const int context : {0, 1}) {
+        CAPTURE(context);
+        search::GrepQuery q;
+        q.context = context;
+        q.cwd = h.dir.path();
+        const auto found = search::findings_at(sites, q);
+        REQUIRE(found.files.size() == 1);
+        std::vector<std::uint64_t> matches;
+        for (const auto& line : found.files[0].lines) {
+            if (line.match) {
+                matches.push_back(line.number);
+            }
+        }
+        CHECK(matches == std::vector<std::uint64_t>{2, 3});
+    }
+}
+
 TEST_CASE("grep: a directory named as the path is searched, whatever hides it, by either engine",
           "[tools][grep]") {
     // `grep Error in log/` of a Rails app (`/log/*` is ignored) said "no matches".

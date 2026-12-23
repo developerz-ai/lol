@@ -204,13 +204,17 @@ Weight weigh_one(const Words& w) {
         return Weight::light;
     }
     const auto sub = operand(w, p + 1);
+    // Behind it: a launcher in front may have the same word (`uv run vitest run`).
+    const auto past_sub =
+        static_cast<std::size_t>(
+            std::find(w.begin() + static_cast<std::ptrdiff_t>(p) + 1, w.end(), sub) - w.begin()) +
+        1;
     if (one_of(prog, {"playwright", "cypress", "vitest"})) {
         const bool runs = one_of(sub, {"test", "run"});
         if (!runs && prog != "vitest") {
             return Weight::light; // `playwright install` fetches a browser
         }
-        const auto named = std::ranges::find(w, sub) - w.begin();
-        return test_run(w, runs ? static_cast<std::size_t>(named) + 1 : p + 1);
+        return test_run(w, runs ? past_sub : p + 1);
     }
     if (one_of(
             prog,
@@ -240,18 +244,17 @@ Weight weigh_one(const Words& w) {
     }
     if (one_of(prog, {"cargo", "go", "dotnet", "swift", "mix", "zig", "deno", "flutter"})) {
         if (sub == "test") {
-            return test_run(w, static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin()) + 1);
+            return test_run(w, past_sub);
         }
         return one_of(sub, {"build", "check", "bench", "clippy", "vet", "compile"}) ? Weight::heavy
                                                                                     : Weight::light;
     }
     if (one_of(prog, {"npm", "pnpm", "yarn", "bun"})) {
         if (sub == "test" || sub == "t") {
-            return test_run(w, static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin()) + 1);
+            return test_run(w, past_sub);
         }
         // `npm run test:unit` runs a whole script: never known to be one file
-        const auto at = static_cast<std::size_t>(std::ranges::find(w, sub) - w.begin());
-        const auto script = sub == "run" ? operand(w, at + 1) : sub;
+        const auto script = sub == "run" ? operand(w, past_sub) : sub;
         return suite_name(script) ? Weight::heavy : Weight::light;
     }
     if (suite_name(prog)) {

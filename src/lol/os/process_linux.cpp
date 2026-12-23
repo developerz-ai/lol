@@ -65,7 +65,8 @@ int close_range(unsigned first, unsigned last) noexcept {
 
 bool reader_gone(int fd) noexcept {
     pollfd out{.fd = fd, .events = 0, .revents = 0};
-    return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
+    // A pipe says POLLERR, a socket (what Node gives a child as stdout) POLLHUP, a terminal both.
+    return ::poll(&out, 1, 0) == 1 && (out.revents & (POLLHUP | POLLERR)) != 0;
 }
 
 void notice_when_gone(int socket, int idle_s, int every_s, unsigned gone_after_ms) noexcept {

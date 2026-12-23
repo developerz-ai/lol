@@ -1318,19 +1318,19 @@ asio::awaitable<StoppedReload> stop_during_reload(std::shared_ptr<Hive> hive,
         (void)co_await task(hive, {{"prompt", std::format("job {}", i)}});
     }
     (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
+    if (!co_await wait_until([&rig] { return rig.arrived.load() > 0; })) {
+        co_return StoppedReload{.at_once = false, .report = "nobody took the only slot"};
+    }
     auto ex = co_await asio::this_coro::executor;
     asio::steady_timer timer(ex);
-    while (rig.arrived.load() == 0) {
-        timer.expires_after(2ms);
-        co_await timer.async_wait(asio::use_awaitable);
-    }
     auto gate = held->get_future().share();
     asio::post(pool, [gate] { gate.wait(); });
     const auto main_box = rig.post.join("main");
     (void)main_box->drain();
     auto follow = asio::co_spawn(
         ex, task(hive, {{"id", "worker:1"}, {"prompt", "more"}}, "f"), asio::use_future);
-    for (bool stopped = false; !stopped;) { // an error until the follow-up is admitted
+    bool stopped = false; // an error until the follow-up is admitted
+    for (int i = 0; i < 2000 && !stopped; ++i) {
         timer.expires_after(2ms);
         co_await timer.async_wait(asio::use_awaitable);
         stopped = !(co_await task(hive, {{"id", "worker:1"}, {"stop", true}}, "s")).result.is_error;
@@ -1379,6 +1379,7 @@ TEST_CASE("hive: a follow-up stopped while its history is read back waits for no
         return stop_during_reload(std::move(hive), rig, pool, held);
     });
     pool.join();
+    INFO(out.report);
     CHECK(out.at_once);
     CHECK(out.report.contains("cancelled before it started"));
 }
@@ -1421,22 +1422,15 @@ asio::awaitable<std::vector<std::string>> word_to_one_in_line(std::shared_ptr<Hi
     std::vector<std::string> out;
     (void)co_await task(hive, {{"prompt", "job"}});
     (void)co_await task(hive, {{"prompt", "hold"}, {"background", true}}, "h");
-    asio::steady_timer timer(co_await asio::this_coro::executor);
-    const auto nap = [&timer] {
-        timer.expires_after(2ms);
-        return timer.async_wait(asio::use_awaitable);
-    };
-    while (rig.arrived.load() == 0) {
-        co_await nap();
+    if (!co_await wait_until([&rig] { return rig.arrived.load() > 0; })) {
+        co_return std::vector<std::string>{"nobody took the only slot", ""};
     }
     // The only slot is taken: this one stands in line.
     (void)co_await task(hive, {{"id", "worker:1"}, {"prompt", "more"}, {"background", true}}, "f");
     const auto word = co_await task(hive, {{"id", "worker:1"}, {"prompt", "use b"}}, "w");
     out.push_back(word.result.content);
     rig.release = true;
-    while (box->expected() > 0) {
-        co_await nap();
-    }
+    (void)co_await wait_until([&box] { return box->expected() == 0; });
     std::string mail;
     for (const auto& m : box->drain()) {
         mail += m.text + "\n";
@@ -1478,6 +1472,7 @@ TEST_CASE("hive: a word to one whose follow-up waits for a slot is read when it 
     const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
         return word_to_one_in_line(std::move(hive), rig);
     });
+    INFO(said.at(0));
     // Failure first: "no agent named worker:1; live: main, worker:2".
     CHECK(said.at(0).starts_with("delivered at worker:1's next tool boundary"));
     INFO(said.at(1));

@@ -167,7 +167,10 @@ TEST_CASE("unpushed: the user's word that nothing is to be pushed is heard", "[a
     }
     for (const std::string_view said : {"fix the push notifications and push it",
                                         "no push notifications arrive: fix it",
-                                        "users cannot push to the queue, fix it"}) {
+                                        "users cannot push to the queue, fix it",
+                                        "the worker did not push to origin, fix it",
+                                        "it does not push the tag",
+                                        "I could not push. Why?"}) {
         CAPTURE(said);
         CHECK_FALSE(says_not_to_push(said));
     }

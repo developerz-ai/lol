@@ -214,6 +214,17 @@ TEST_CASE("ui markdown: a table cuts no name in the middle, it turns into record
     // Here that part has none.
     CHECK(render_markdown(table, 28, Style{}) ==
           V{"Stream", "  Where:", "  src/lol/provider/openai_chat_stream.cpp"});
+    // A name whose style changes on the way is one name.
+    for (const auto* const name : {"`stream`ReaderFactory", "stream**Reader**Factory"}) {
+        std::string shown;
+        for (const auto& row : render_markdown(
+                 std::format("| Type | Name |\n|---|---|\n| RefreshToken | {} |\n", name),
+                 29,
+                 Style{.color = true})) {
+            shown += text::strip_ansi(row) + "\n";
+        }
+        CHECK(shown == "RefreshToken\n  Name: streamReaderFactory\n");
+    }
 }
 
 TEST_CASE("ui markdown: a word cut over many rows of a cell is whole, and costs its length",

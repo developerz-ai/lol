@@ -277,6 +277,13 @@ TEST_CASE("mcp stdio: a batch of messages is read message by message", "[tools][
     CHECK(text_of(r) == "hi");
 }
 
+TEST_CASE("mcp http: a batch of messages is read message by message", "[tools][mcp]") {
+    const auto batch = "[" + says("late", "99") + "," + says("hi", "%ID%") + "]";
+    Http f(one_tool(), {raw(batch), raw("data: " + batch + "\n\n", "text/event-stream")});
+    CHECK(f.call().content == "[mcp remote · t]\nhi");
+    CHECK(f.call().content == "[mcp remote · t]\nhi");
+}
+
 // ---- a server that dies ------------------------------------------------------------------------
 
 TEST_CASE("mcp stdio: a call the server dies in says how it died", "[tools][mcp][concurrency]") {

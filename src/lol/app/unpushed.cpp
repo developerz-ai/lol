@@ -17,7 +17,8 @@ namespace lol::app {
 namespace {
 
 // Whether a fetch refspec, `+refs/heads/*:refs/remotes/origin/*`, gives `branch` a remote-tracking
-// branch: only then does a push of it leave a trace here. Of no branch (HEAD is on none): any.
+// branch: only then does a push of it leave a trace here. With HEAD on no branch nobody knows under
+// which name it was pushed, so `branch` is empty and the refspec has to cover them all.
 bool tracks(std::string_view refspec, std::string_view branch) {
     refspec.remove_prefix(refspec.starts_with('+') ? 1 : 0);
     const auto colon = refspec.find(':');
@@ -113,11 +114,11 @@ not_pushed(ProcessShell& shell, std::filesystem::path cwd, RunStart start) {
 
 bool says_not_to_push(std::string_view said) {
     static constexpr std::array<std::string_view, 6> kNot{
-        "no push", "not push", "don't push", "dont push", "never push", "without pushing"};
+        "no push", "do not push", "don't push", "dont push", "never push", "without pushing"};
     static constexpr std::array<std::string_view, 5> kWhat{
         " to ", " the ", " anything ", " it ", " yet "};
     // Where the line ends there or goes on so: `no push notifications arrive` is another matter,
-    // and so is `cannot push`.
+    // and so are `it did not push to origin` and `cannot push`.
     const auto says = [](std::string_view line, std::string_view no) {
         for (auto at = line.find(no); at != line.npos; at = line.find(no, at + 1)) {
             const auto next = line.substr(at + no.size());

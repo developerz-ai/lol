@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <expected>
 #include <format>
 #include <iterator>
@@ -201,7 +202,7 @@ struct LineHit {
     std::size_t at = 0;
 };
 
-// The lines at `hits` (in order) as matches, with `context` lines around each, merged.
+// The lines at `hits` (in order, each once) as matches, with `context` lines around each, merged.
 void add_hits(std::string_view text, std::span<const LineHit> hits, int context, FileHits& out) {
     const auto around = static_cast<std::uint64_t>(std::max(context, 0));
     std::uint64_t number = 1; // the first line not yet shown, and where it starts
@@ -571,7 +572,9 @@ Searched::What load(const std::filesystem::path& p, std::string& out) {
         const auto had = out.size();
         ssize_t n = 0;
         out.resize_and_overwrite(room, [&](char* data, std::size_t) {
-            n = ::read(fd.get(), data + had, room - had);
+            do {
+                n = ::read(fd.get(), data + had, room - had);
+            } while (n < 0 && errno == EINTR);
             return had + static_cast<std::size_t>(std::max<ssize_t>(n, 0));
         });
         if (n < 0) {
@@ -760,7 +763,8 @@ GrepFindings findings_at(std::span<const Site> sites, const GrepQuery& q) {
             for (; number < at->line && begin < text->size(); ++number) {
                 begin = std::min(text->find('\n', begin), text->size()) + 1;
             }
-            if (begin < text->size()) { // else the file is shorter by now
+            // Shorter by now, or the line of the site before: `f() {} f() {}` defines f twice.
+            if (begin < text->size() && (hits.empty() || hits.back().number != number)) {
                 hits.push_back({.number = number, .begin = begin, .at = 0});
                 ++kept;
             }
@@ -972,6 +976,28 @@ rg_findings(const std::vector<std::string>& argv,
 }
 
 asio::awaitable<std::expected<search::GrepFindings, std::string>>
+by_walk(const search::GrepQuery& q, const Ctx& ctx) {
+    co_return co_await offload(ctx.services.blocking, [&q, &ctx](std::stop_token stop) {
+        auto own = q;
+        own.pool = ctx.services.blocking;
+        own.stop = std::move(stop);
+        return search::grep_fallback(own);
+    });
+}
+
+// Is there a .gitignore below `cwd` and above `root`?
+bool ignores_between(const std::filesystem::path& cwd, const std::filesystem::path& root) {
+    std::error_code ec;
+    for (auto dir = root.parent_path(); dir != cwd && search::within(dir, cwd);
+         dir = dir.parent_path()) {
+        if (std::filesystem::exists(dir / ".gitignore", ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+asio::awaitable<std::expected<search::GrepFindings, std::string>>
 grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& ctx) {
     std::vector<std::string> argv{rg.string(),
                                   "--json",
@@ -1106,6 +1132,13 @@ grep_rg(const search::GrepQuery& q, const std::filesystem::path& rg, const Ctx& 
     if (roots.empty()) {
         co_return search::GrepFindings{}; // no prefix exists: nothing to search (rg would read .)
     }
+    // Outside a repository rg is told of no .gitignore above its roots but the cwd's: it reads one
+    // it is given as lying in the cwd, where `/gen` is another file. The walk takes them right.
+    if (!one_file && q.rules == search::Rules::all && search::enclosing_repo(q.root).empty() &&
+        std::ranges::any_of(roots,
+                            [&q](const auto& root) { return ignores_between(q.cwd, root); })) {
+        co_return co_await by_walk(q, ctx);
+    }
     argv.emplace_back("-e");
     argv.push_back(q.pattern);
     argv.emplace_back("--");
@@ -1190,12 +1223,7 @@ run_search(const search::GrepQuery& q, const Ctx& ctx) {
     if (const auto rg = find_program("rg"); !rg.empty()) {
         co_return co_await grep_rg(q, rg, ctx);
     }
-    co_return co_await offload(ctx.services.blocking, [&q, &ctx](std::stop_token stop) {
-        auto own = q;
-        own.pool = ctx.services.blocking;
-        own.stop = std::move(stop);
-        return search::grep_fallback(own);
-    });
+    co_return co_await by_walk(q, ctx);
 }
 
 // The symbol index of the tree the search runs in, brought up to date: in a repo, tracked files by

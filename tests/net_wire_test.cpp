@@ -267,9 +267,10 @@ TEST_CASE("wire: a stream packed without being asked is unpacked", "[net][client
     // A gateway that passes its upstream's `Content-Encoding: gzip` on to a client that never
     // asked for one.
     const std::string events = "data: {\"a\":1}\n\ndata: [DONE]\n\n";
-    const auto packs = [&events](unsigned status, std::string_view coding) {
-        return [&events, status, coding](const Received& r) {
-            CHECK_FALSE(r.header("accept-encoding").has_value());
+    std::atomic<bool> asked = false; // Catch2 assertions are for the test's own thread
+    const auto packs = [&](unsigned status, std::string_view coding) {
+        return [&events, &asked, status, coding](const Received& r) {
+            asked = asked || r.header("accept-encoding").has_value();
             const auto packed = lol::test::gzip(events);
             Script script{Send{std::format("HTTP/1.1 {} X\r\nContent-Encoding: {}\r\n"
                                            "Transfer-Encoding: chunked\r\n\r\n",
@@ -308,6 +309,7 @@ TEST_CASE("wire: a stream packed without being asked is unpacked", "[net][client
         CHECK(res.error().sent);
         CHECK(body.empty());
     }
+    CHECK_FALSE(asked);
 }
 
 // ---- a network that goes away -----------------------------------------------------------
@@ -325,12 +327,13 @@ TEST_CASE("wire: a connection the kernel gives up on is a timeout, not malformed
                                         std::pair{std::size_t{200} << 10U, true});
     CAPTURE(bytes);
     std::promise<void> over;
+    std::atomic<bool> told = false;
     const RawServer server([&](tcp::socket& socket) {
         read_head(socket);
         // Reads nothing more. The client's kernel, told to wait 100 ms, then gives up.
         const unsigned wait_ms = 100;
         const int fd = client_fd(socket.local_endpoint().port());
-        CHECK(::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &wait_ms, sizeof wait_ms) == 0);
+        told = ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &wait_ms, sizeof wait_ms) == 0;
         over.get_future().wait_for(30s);
     });
     HttpsClient client;
@@ -342,6 +345,7 @@ TEST_CASE("wire: a connection the kernel gives up on is a timeout, not malformed
                                .idle_timeout = 30s},
                               body);
     over.set_value();
+    CHECK(told);
     REQUIRE_FALSE(res.has_value());
     INFO(res.error().message);
     CHECK(res.error().code == Code::timeout);
@@ -387,26 +391,30 @@ TEST_CASE("wire: the kernel notices a peer that is gone within two minutes", "[n
     int idle = 0;
     int interval = 0;
     unsigned give_up_ms = 0;
+    std::atomic<int> unread = -1; // options the kernel did not tell; set after the values above
     const RawServer server([&](tcp::socket& socket) {
         read_head(socket);
         const int fd = client_fd(socket.local_endpoint().port());
         socklen_t size = sizeof idle;
+        int failed = 0;
 #if defined(__APPLE__)
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &size) == 0);
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size) == 0);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &size);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size);
         int times = 0;
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &times, &size) == 0);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &times, &size);
         give_up_ms = static_cast<unsigned>(idle + (times * interval)) * 1000;
 #else
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &size) == 0);
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size) == 0);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &size);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size);
         size = sizeof give_up_ms;
-        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &give_up_ms, &size) == 0);
+        failed -= ::getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &give_up_ms, &size);
 #endif
+        unread = failed;
         write_text(socket, http_response(200, "ok"));
     });
     HttpsClient client;
     REQUIRE(fetched(client, {.url = server.url()}).has_value());
+    REQUIRE(unread == 0);
     CHECK(idle == 30);
     CHECK(interval <= 15);
     CHECK(give_up_ms >= 60'000); // a Wi-Fi that changes rooms comes back sooner

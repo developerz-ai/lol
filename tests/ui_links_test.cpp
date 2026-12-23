@@ -92,7 +92,9 @@ TEST_CASE("ui links: a URL without the sentence around it", "[ui]") {
     CHECK(clickable(links, "\x1b[4m" + pr + "\x1b[24m") == Clickable{{pr, pr}});
     const std::string wiki = "https://en.wikipedia.org/wiki/C_(language)";
     CHECK(clickable(links, wiki) == Clickable{{wiki, wiki}});
+    CHECK(clickable(links, "http://x, on the local net") == Clickable{{"http://x", "http://x"}});
     CHECK(clickable(links, "https:// is no address").empty());
+    CHECK(clickable(links, "http:// neither.").empty());
     // A cell can hold the first half of one: that is an address of something else.
     CHECK(clickable(links, "a │ https://github.com/acme/").empty());
     CHECK(clickable(links, "https://x.org/ü") ==

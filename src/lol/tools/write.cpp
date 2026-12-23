@@ -93,6 +93,17 @@ unread(std::string why, const std::filesystem::path& path, Ctx& ctx) {
             "{}; read it first (a blind write would discard its content), or use edit", why));
     }
     page.is_error = true;
+    if (page.content.contains("\n… more lines follow; ") ||
+        page.content.contains(" … [line cut at ")) { // a part of it: that is no read of the file
+        ctx.agent.files.forget(path);
+        page.content =
+            std::format("{}. Nothing was written, since that would discard what you have "
+                        "not seen. A part of its text is below: read the rest first, or "
+                        "use edit.\n{}",
+                        why,
+                        page.content);
+        co_return page;
+    }
     page.content =
         std::format("{}. Nothing was written, since that would discard what you have not "
                     "seen. Its text is below and counts as read: write again, or use "

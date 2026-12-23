@@ -662,6 +662,16 @@ TEST_CASE("a URL as pages write it resolves as in a browser", "[tools][web][html
     CHECK(at("../../../up") == "https://a.example/up"); // nothing is above the root
     CHECK(md("<p><a href=\"my file.pdf\">f</a></p>") == "[f](/d/my%20file.pdf)");
     CHECK(md("<p><a href=\" javascript:void(0)\">open</a></p>") == "open");
+    // A browser drops a tab and a line end anywhere in an address, and so does lol's own: neither
+    // hides a script.
+    for (const auto* script : {"java&#9;script:alert(1)",
+                               "JAVA&#10;SCRIPT:alert(1)",
+                               "&#13;j\ravascript\n:alert(1)",
+                               "da&#9;ta:text/html,x",
+                               "DATA:text/html,x"}) {
+        CAPTURE(script);
+        CHECK(md(std::format("<p><a href=\"{}\">open</a></p>", script)) == "open");
+    }
 }
 
 TEST_CASE("only a page's head is searched for a refresh", "[tools][web][html]") {

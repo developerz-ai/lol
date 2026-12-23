@@ -368,8 +368,17 @@ TEST_CASE("web http: an MCP answer is taken from a stream the server holds open"
                       Send{chunk(body.substr(40))},
                       AwaitClose{}};
     });
+    const FakeServer batched([&answer](const Received& r) {
+        const auto one = answer(r);
+        const auto at = one.find('{');
+        const auto end = one.rfind('}') + 1;
+        return Script{Send{chunked_head(200, "text/event-stream")},
+                      Send{chunk(std::format("data: [{}]\n\n", one.substr(at, end - at)))},
+                      AwaitClose{}};
+    });
     const auto start = std::chrono::steady_clock::now();
     CHECK(call(held, 1) == R"({"n":1})");
+    CHECK(call(batched, 1) == R"({"n":1})");
     CHECK(std::chrono::steady_clock::now() - start < 4s);
 
     // One that ends its stream after the answer keeps its connection.

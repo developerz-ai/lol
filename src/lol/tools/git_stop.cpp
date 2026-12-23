@@ -416,8 +416,8 @@ asio::awaitable<std::string> GitStop::read_commit(const guards::GitAsk& ask,
 }
 
 // Why a push must not go: a commit no remote has yet holds a secret, however it was made (a script,
-// a rebase, a hook that added a file). Empty: it may. Merges are left out: what they bring has
-// commits of its own, and a conflict settled by hand went through read_commit.
+// a rebase, a hook that added a file). Empty: it may. Of a merge only what settling its conflicts
+// added is read (`--remerge-diff`): what it brings has commits of its own.
 asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
                                                 const std::filesystem::path& cwd,
                                                 const std::vector<std::string>& env) {
@@ -428,7 +428,7 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
         co_return std::string();
     }
     const auto log = [&](std::vector<std::string> how) {
-        auto argv = git_with(ask, {"log", "--no-merges", std::format("--since={}", spec_.since)});
+        auto argv = git_with(ask, {"log", std::format("--since={}", spec_.since)});
         std::ranges::move(how, std::back_inserter(argv));
         std::ranges::copy(ask.revs, std::back_inserter(argv));
         std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
@@ -446,7 +446,7 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
     if (commits.empty()) {
         co_return std::string();
     }
-    auto messages = log({"--format=%B"});
+    auto messages = log({"--no-merges", "--format=%B"});
     const auto said = co_await ask_git(std::move(messages), cwd, env, kMostRead);
     if (!said || said->exit_code != 0 || said->truncated || list->truncated) {
         co_return cannot(!said                  ? said.error()
@@ -460,7 +460,12 @@ asio::awaitable<std::string> GitStop::read_push(const guards::GitAsk& ask,
     }
     std::vector<std::string> how{"-p", "--format="};
     std::ranges::copy(kPlainDiff, std::back_inserter(how));
-    const auto all = co_await scan(log(how), cwd, env);
+    how.emplace_back("--remerge-diff");
+    auto all = co_await scan(log(how), cwd, env);
+    if (!all) { // git before 2.35 has no such option: of a merge it then prints nothing
+        how.pop_back();
+        all = co_await scan(log(how), cwd, env);
+    }
     if (!all) {
         co_return cannot(all.error());
     }

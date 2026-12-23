@@ -175,7 +175,7 @@ void note_mode(const termios& mode) noexcept {
 // `kill -TSTP` stops lol, as `kill -STOP` does by itself; then `fg` or `bg` wakes it.
 // Async-signal-safe: tcgetpgrp(3), getpgrp(2), raise(3) and tcsetattr(3) only.
 void on_job(int sig) {
-    if (g_restore.alone || !g_restore.armed.load()) {
+    if (!g_restore.armed.load() || g_restore.alone) {
         return; // nobody to wake it, and nothing else wrote to the terminal
     }
     const int kept = errno;

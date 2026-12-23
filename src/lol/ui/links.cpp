@@ -48,7 +48,8 @@ std::string encoded(std::string_view s, std::string_view also) {
 
 // The URL at the start of `s`, without the punctuation of the sentence around it.
 std::string_view url_at(std::string_view s) {
-    if (!s.starts_with("https://") && !s.starts_with("http://")) {
+    const std::string_view scheme = s.starts_with("https://") ? "https://" : "http://";
+    if (!s.starts_with(scheme)) {
         return {};
     }
     auto url = s.substr(0, s.find_first_of(kNoUrl));
@@ -61,7 +62,7 @@ std::string_view url_at(std::string_view s) {
         }
         url.remove_suffix(1);
     }
-    return url.size() > std::string_view{"https://"}.size() ? url : std::string_view{};
+    return url.size() > scheme.size() ? url : std::string_view{};
 }
 
 struct FileLine {

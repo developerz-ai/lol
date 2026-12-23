@@ -41,9 +41,10 @@ export function tidyScopeKind(
 }
 
 /**
- * The .cpp files clang-tidy checks: every one for 'all'; on a branch the changed .cpp files plus
- * every .cpp that includes a changed header (through other headers too); every one again when a
- * global input changed or was deleted, or when there is no base to diff against.
+ * The .cpp files a change puts in question: every one for 'all'; on a branch the changed .cpp files
+ * plus every .cpp that includes a changed header (through other headers too); every one again when a
+ * global input changed or was deleted, or when there is no base to diff against. The caller drops
+ * those clang-tidy does not check (isLinted).
  */
 export function tidyScope(i: TidyInputs): string[] {
   const all = [...i.sources.keys()].filter((f) => f.endsWith('.cpp')).sort();

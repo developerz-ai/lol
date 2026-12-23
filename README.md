@@ -9,7 +9,7 @@ A coding agent for your terminal that finishes without you: it plans, writes, te
 <p align="center">
 <a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/developerz-ai/lol/ci.yml?branch=main&label=CI"></a>
 <a href="https://github.com/developerz-ai/lol/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/developerz-ai/lol?label=release"></a>
-<a href="docs/guide/start.md"><img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-blue"></a>
+<a href="docs/guide/start.md"><img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue"></a>
 <a href="SECURITY.md#release-signing"><img alt="Releases are signed, with build provenance" src="https://img.shields.io/badge/releases-signed%20%2B%20provenance-blue"></a>
 <a href="docs/decisions/001-cpp23-single-binary.md"><img alt="Written in C++23" src="https://img.shields.io/badge/C%2B%2B-23-blue"></a>
 <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>

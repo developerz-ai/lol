@@ -1239,6 +1239,56 @@ TEST_CASE("a push takes no key along, however its commit was made", "[tools][bas
     CHECK_FALSE(c.run("git push -q").is_error);
 }
 
+TEST_CASE("a push takes no key along that settling a merge conflict brought in", "[tools][bash]") {
+    // `git merge --continue` is no `git commit`, and the key is in neither of the merge's parents.
+    Clone c;
+    const std::string sides =
+        "git checkout -q -b topic && echo topic > a.txt && git commit -qam topic && git checkout "
+        "-q main && echo main > a.txt && git commit -qam main && ! git merge -q topic >/dev/null";
+    REQUIRE_FALSE(c.run(sides).is_error);
+    REQUIRE_FALSE(c.run("printf 'topic\\nK=" + kKey +
+                        "\\n' > a.txt && git add a.txt && GIT_EDITOR=true git merge --continue")
+                      .is_error);
+    const auto r = c.run("git push -q; echo still");
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.contains("- a.txt:2: "));
+    CHECK_FALSE(r.content.contains("still"));
+    CHECK_FALSE(r.content.contains(kKey));
+    // Settled without one, it goes, whatever its sides hold that the remote has.
+    REQUIRE_FALSE(
+        c.run("git reset -q --hard HEAD~1 && ! git merge -q topic >/dev/null && echo both "
+              "> a.txt && git add a.txt && GIT_EDITOR=true git merge --continue")
+            .is_error);
+    const auto sent = c.run("git push -q");
+    INFO(sent.content);
+    CHECK_FALSE(sent.is_error);
+}
+
+TEST_CASE("a push is read with a git that cannot redo a merge, too", "[tools][bash]") {
+    // Before 2.35 git ends with an error at `--remerge-diff`: no reason to hold every push.
+    const lol::test::TempDir bin;
+    const auto real = lol::tools::find_program("git").string();
+    std::ofstream(bin / "git") << "#!/bin/sh\nfor a; do [ \"$a\" != --remerge-diff ] || { echo "
+                                  "\"fatal: unrecognized argument: $a\" >&2; exit 128; }; done\n"
+                                  "exec '"
+                               << real << "' \"$@\"\n";
+    std::filesystem::permissions(bin / "git", std::filesystem::perms::owner_all);
+    const std::string path =
+        bin.path().string() + ":" + std::getenv("PATH"); // NOLINT(concurrency-mt-unsafe)
+    const lol::test::ScopedEnv env{{"PATH", path.c_str()}};
+    Clone c;
+    const auto sent = c.run("echo c >> a.txt && git commit -qam c && git push -q");
+    INFO(sent.content);
+    CHECK_FALSE(sent.is_error);
+    std::ofstream(c.h.dir / "s.sh") << "echo 'K=" << kKey << "' >> a.txt; git commit -qam keyed\n";
+    REQUIRE_FALSE(c.run("sh ../s.sh").is_error);
+    const auto held = c.run("git push -q");
+    INFO(held.content);
+    CHECK(held.is_error);
+    CHECK(held.content.contains("- a.txt:3: "));
+}
+
 TEST_CASE("a push is not held for what came from the remote, or from before lol", "[tools][bash]") {
     Clone c;
     const std::string old = "cd '" + c.h.cwd.string() + "' && echo 'K=" + kKey +
@@ -1527,6 +1577,10 @@ TEST_CASE("heavy: the program after launchers and read-only commands decides", "
              {.command = "npx vitest run", .want = Weight::heavy},
              {.command = "npx vitest run src/a.test.ts", .want = Weight::small},
              {.command = "npx vitest src/a.test.ts", .want = Weight::small},
+             // the launcher's own `run` is not the runner's
+             {.command = "uv run vitest run src/a.test.ts", .want = Weight::small},
+             {.command = "uv run npm run test", .want = Weight::heavy},
+             {.command = "uv run go test ./pkg/auth", .want = Weight::small},
              {.command = "npm run typecheck", .want = Weight::heavy},
              {.command = "bun run dev", .want = Weight::light},
              {.command = "ctest --test-dir build -R walk", .want = Weight::small},

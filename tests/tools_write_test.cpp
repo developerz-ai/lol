@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <optional>
 #include <string>
@@ -64,6 +65,33 @@ TEST_CASE("write: refuses to overwrite a file it never read, and shows it", "[to
     const auto again = write(h, "a.txt", "meant\n");
     CHECK_FALSE(again.is_error);
     CHECK_FALSE(has(again.content, "git"));
+    CHECK(slurp(h.dir, "a.txt") == "meant\n");
+}
+
+TEST_CASE("write: a refusal that shows a part of the file does not count as a read",
+          "[tools][write]") {
+    // Of 5,000 lines 2,000 came with it, and the next write dropped the other 3,000.
+    ToolHarness h;
+    std::string big;
+    for (int i = 1; i <= 5000; ++i) {
+        big += std::format("line {}\n", i);
+    }
+    put(h.dir, "a.txt", big);
+    put(h.dir, "wide.txt", "short\n" + std::string(100'000, 'x') + "\n");
+    for (int i = 0; i < 2; ++i) {
+        const auto r = write(h, "a.txt", "clobber\n");
+        CHECK(r.is_error);
+        CHECK(has(r.content, "\n2000: line 2000\n"));
+        CHECK(has(r.content, "read the rest first"));
+        CHECK_FALSE(has(r.content, "counts as read"));
+        CHECK(r.content.ends_with("continue with offset=2001"));
+        CHECK(write(h, "wide.txt", "clobber\n").is_error); // a line of it was cut
+    }
+    CHECK(slurp(h.dir, "a.txt") == big);
+    REQUIRE_FALSE(
+        h.call(lol::tools::read_tool(), {{"path", "a.txt"}, {"offset", 2001}, {"limit", 3000}})
+            .is_error);
+    CHECK_FALSE(write(h, "a.txt", "meant\n").is_error);
     CHECK(slurp(h.dir, "a.txt") == "meant\n");
 }
 

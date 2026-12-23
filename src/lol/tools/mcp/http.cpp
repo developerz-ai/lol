@@ -17,6 +17,7 @@
 #include <cctype>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -132,6 +133,15 @@ std::string header_of(const web::HttpResponse& r, std::string_view name) {
     return {};
 }
 
+// A message, or each of a batch of them, which protocol 2025-03-26 allows.
+void add_messages(json::value v, std::vector<json::value>& to) {
+    if (auto* batch = v.if_array(); batch != nullptr) {
+        std::ranges::move(*batch, std::back_inserter(to));
+    } else {
+        to.push_back(std::move(v));
+    }
+}
+
 // True of a body once one of its events answers request `id`: some servers hold the stream open
 // after it, and the call waited out its time. Each piece is read once; JSON has no event.
 std::function<bool(std::string_view)> answer_to(std::int64_t id) {
@@ -139,10 +149,16 @@ std::function<bool(std::string_view)> answer_to(std::int64_t id) {
                std::string_view body) mutable {
         events->feed(body.substr(std::exchange(seen, body.size())));
         for (auto event = events->next(); event && *event; event = events->next()) {
-            const auto v = parse_json((*event)->data);
-            const auto in = v ? classify(*v) : std::nullopt;
-            if (in ? in->kind == Incoming::Kind::response && id_of(in->id) == id
-                   : !v && id_of_deep((*event)->data) == id) {
+            std::vector<json::value> messages;
+            if (auto v = parse_json((*event)->data)) {
+                add_messages(std::move(*v), messages);
+            } else if (id_of_deep((*event)->data) == id) {
+                return true;
+            }
+            if (std::ranges::any_of(messages, [id](const json::value& m) {
+                    const auto in = classify(m);
+                    return in && in->kind == Incoming::Kind::response && id_of(in->id) == id;
+                })) {
                 return true;
             }
         }
@@ -201,7 +217,7 @@ public:
         if (iequals(header_of(*resp, "content-type").substr(0, 17), "text/event-stream")) {
             for (const auto& data : sse_data(resp->body)) {
                 if (auto v = parse_json(data)) {
-                    messages.push_back(std::move(*v));
+                    add_messages(std::move(*v), messages);
                 } else {
                     too_deep = too_deep || v.error() == json::error::too_deep;
                 }
@@ -216,13 +232,7 @@ public:
                             ? std::format("{}: {}", label_, kTooDeep)
                             : std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
             }
-            if (v->is_array()) {
-                for (auto& m : v->get_array()) {
-                    messages.push_back(std::move(m));
-                }
-            } else {
-                messages.push_back(std::move(*v));
-            }
+            add_messages(std::move(*v), messages);
         }
         std::optional<std::expected<json::value, RpcError>> answer;
         for (const auto& m : messages) {

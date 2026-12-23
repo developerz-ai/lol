@@ -1053,8 +1053,16 @@ private:
     // nowhere: within the page, a script, a form's worth of query.
     [[nodiscard]] std::string href(std::string_view raw) const {
         raw = trim(raw);
-        if (raw.empty() || raw.front() == '#' || lower(raw.substr(0, 11)) == "javascript:" ||
-            raw.starts_with("data:")) {
+        // Its start as a browser reads it: a tab or a line end in the middle is not there.
+        std::string start;
+        for (std::size_t i = 0; i < raw.size() && start.size() < 11; ++i) {
+            if (raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r') {
+                start += raw[i];
+            }
+        }
+        start = lower(start);
+        if (start.empty() || start.front() == '#' || start == "javascript:" ||
+            start.starts_with("data:")) {
             return {};
         }
         auto url = resolve_url(base_, raw).value_or(std::string(raw));
