@@ -1,14 +1,27 @@
 #!/usr/bin/perl
-# GNU timeout, as the tests use it: `timeout <n>[smh] <command>`. It leads a process group of its
-# own with the command in it, passes a signal on, and exits 124 when it ended the command.
+# GNU timeout as the tests and bin/ use it: `timeout [-k <n>[smh]] <n>[smh] <command>`. It leads a
+# process group of its own with the command in it, passes a signal on, and exits 124 when it ended
+# the command. After -k more time what is left of the group is killed, itself with it, as GNU's does.
 use Errno;
-my ($n, $unit) = (shift // '') =~ /^(\d+)([smh]?)$/ or die "timeout: a duration, then a command\n";
+sub seconds {
+    my ($n, $unit) = (shift // '') =~ /^(\d+)([smh]?)$/ or die "timeout: a duration, then a command\n";
+    return $n * { '' => 1, s => 1, m => 60, h => 3600 }->{$unit};
+}
+my $grace = 0;
+if (($ARGV[0] // '') eq '-k') { shift; $grace = seconds(shift) }
+my $limit = seconds(shift);
 setpgrp(0, 0);
 my $pid = fork() // die "timeout: $!\n";
 if (!$pid) { exec @ARGV or exit 127 }
 my $late = 0;
 $SIG{$_} = sub { kill $_[0], $pid } for qw(TERM INT HUP);
-$SIG{ALRM} = sub { $late = 1; kill 'TERM', $pid };
-alarm $n * { '' => 1, s => 1, m => 60, h => 3600 }->{$unit};
+$SIG{ALRM} = sub {
+    kill 'KILL', -$$ if $late;
+    $late = 1;
+    $SIG{TERM} = 'IGNORE';
+    kill 'TERM', $pid, -$$;
+    alarm $grace;
+};
+alarm $limit;
 1 while waitpid($pid, 0) < 0 && $!{EINTR};
 exit($late ? 124 : $? & 127 ? 128 + ($? & 127) : $? >> 8);

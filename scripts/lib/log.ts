@@ -186,6 +186,19 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
 /** coreutils timeout's exit when the limit hit. */
 const TIMED_OUT = 124;
 
+/** `argv`, ended after `ms`: SIGTERM, and SIGKILL 30 s later. macOS has no timeout(1). */
+export function timeLimited(
+  argv: readonly string[],
+  ms: number,
+  platform: string = process.platform,
+): string[] {
+  const timeout =
+    platform === 'darwin'
+      ? join(import.meta.dir, '../../tests/support/macos-bin/timeout')
+      : 'timeout';
+  return [timeout, '-k', '30s', `${Math.ceil(ms / 1000)}s`, ...argv];
+}
+
 export class Steps {
   readonly logs: string;
   /** What this run holds (Holds): its build dirs, its TMPDIR. Every step holds them too, so one
@@ -252,8 +265,7 @@ export class Steps {
     this.logPaths.set(name, log);
     if (this.ci) this.write(`::group::${this.options.script}: ${name}\n`);
     const limit = options.limitMs;
-    const bounded =
-      limit === undefined ? argv : ['timeout', '-k', '30s', `${Math.ceil(limit / 1000)}s`, ...argv];
+    const bounded = limit === undefined ? argv : timeLimited(argv, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
     const result = await this.options.run(command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),

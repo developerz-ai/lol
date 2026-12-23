@@ -49,13 +49,13 @@ fi
 # leg) for ever, and one dropped connection must not fail it. Before each try $retry_clean, a path
 # a cut try left behind, is removed.
 retry_clean=
-limit=$(command -v timeout || true) # a Mac has none: there the network's own limits have to do
+limit=$(command -v timeout || echo tests/support/macos-bin/timeout) # a Mac has none
 tries() {
   local what=$1 n
   shift
   for n in 1 2 3; do
     if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
-    ${limit:+"$limit" 300} "$@" && return 0
+    "$limit" 300 "$@" && return 0
     echo "bin/setup: $what failed (try $n of 3)" >&2
   done
   if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
