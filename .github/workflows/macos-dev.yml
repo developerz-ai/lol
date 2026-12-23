@@ -125,7 +125,7 @@ jobs:
             build/debug/lol_tests "oracle: read's pages put together are the file" > lldb.log 2>&1 || true
           tail -60 lldb.log
       - if: "!cancelled()"
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: logs-unit, path: "*.log" }
       - name: End-to-end tests
         if: "!cancelled()"
