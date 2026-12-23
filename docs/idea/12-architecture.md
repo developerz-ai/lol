@@ -1,6 +1,6 @@
 # 12 — Architecture
 
-C++23, one binary, low memory, fast everything. **Linux first** ([decision 005](../decisions/005-linux-first.md)): v1 targets Linux x86_64/aarch64 only, so Linux APIs (`PR_SET_PDEATHSIG`, `close_range`, `/proc`, `malloc_trim`) are used directly behind small wrappers. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
+C++23, one binary, low memory, fast everything. Linux x86_64/aarch64 and macOS on Apple silicon ([decision 022](../decisions/022-macos-arm64.md)): what lol asks a kernel beyond POSIX (`close_range`, a child that ends with its parent, `/proc`) is in `src/lol/os/`, once per platform, and no other file has an `#ifdef` for it. Full stack research with versions and ready-to-adapt files: [../research/cpp-stack.md](../research/cpp-stack.md) (`As of 2026-12-14`).
 
 ## Stack (one pick per need)
 | Need | Pick | Why |
@@ -41,10 +41,11 @@ src/lol/ui/               repl (isocline), status line, agent panel, markdown re
 src/lol/app/              the wiring: session, REPL desk, -p/--json runs, observers, model hub, startup, worktrees, subcommands
 src/lol/update/           lol update
 src/lol/simd/             byte-scanning kernels (Highway): find byte/either/non-text/literal, multi-literal prefilter
+src/lol/os/               the platform seam: what lol asks a kernel beyond POSIX, a Linux and a macOS file for each header
 src/lol/proc/             how app and config start a program (git, gh, a key command): its own process group, known to a watcher before it runs
 prompts/ skills/          embedded at build time (cmake → generated .cpp of string_views)
 ```
-Dependency rule (checked by `bun scripts/deps.ts` in `bin/check`, the table in `scripts/lib/deps.ts`): `app` → {`ui`, `agent`, `cli`, `update`} → `agent` → `tools`/`guards`/`provider`/`prompt` → `net`/`store`/`config` → `simd`, `proc` (leaves: any module may use them, they use none). `ui` sits on the leaves only, `cli` on them and `tools/near.hpp` (the edit distance behind `did you mean`); `guards` sit in the tools tier and reach `tools` only through `tools/fs.hpp` and `tools/walk.hpp`; `store` may use `config`, `update` may use `net`. Nothing below `app` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
+Dependency rule (checked by `bun scripts/deps.ts` in `bin/check`, the table in `scripts/lib/deps.ts`): `app` → {`ui`, `agent`, `cli`, `update`} → `agent` → `tools`/`guards`/`provider`/`prompt` → `net`/`store`/`config` → `simd`, `proc`, `os` (leaves: any module may use them; `proc` uses `os`, the others none). `ui` sits on the leaves only, `cli` on them and `tools/near.hpp` (the edit distance behind `did you mean`); `guards` sit in the tools tier and reach `tools` only through `tools/fs.hpp` and `tools/walk.hpp`; `store` may use `config`, `update` may use `net`. Nothing below `app` knows about the UI. Every module testable without a network (SSE fixtures replayed through a local Beast server on `127.0.0.1:0`).
 
 ## Concurrency
 Boost.Asio C++20 coroutines on a small pool (the cores, 2 to 4). One strand per agent; subagents = parallel coroutines (`experimental::parallel_group`), not threads. Ctrl-C/Esc → one `cancellation_signal` per turn propagates into HTTP reads and child processes. Blocking work (SQLite, git, hashing, walks, regex over big trees) on a separate pool sized to the machine (the cores, 3 to 8); parallel scans on it are bounded by the cores and the heavy slots. The line editor owns the main thread.
@@ -160,6 +161,7 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 | `tsan` (Clang) | `tsan`: the `[concurrency]` unit tests and the end-to-end suite | the same |
 | `tidy-1` … `tidy-8` | `tidy` with `LOL_TIDY_SHARD=k/8` (fewer for a small change) | the same |
 | `bench` | `bench`, then the kernel bench | the same |
+| `macos` | not a leg but a job: `bin/test`, the debug build and the fast tests on macOS 15 | the same; every other test in the nightly and a run by hand |
 | `gcc-14-e2e` | `e2e` (the ASan build of `lol`, `lol_e2e_tests` and the fake MCP server) | the nightly, a run by hand, and a change to the gate itself (`ci.yml` or a script a leg runs); it reads `gcc-14`'s ccache and saves none |
 
 - `format` is in `lint`, not in a leg that compiles: a badly wrapped comment is red in under a minute and stops no test from running.
@@ -188,7 +190,7 @@ The net under the key: CI's nightly, and a run by hand, restore no stored result
 
 Since #148 (one sample each, 2026-12-23): every leg with warm caches, 291 s in all (run 51213369233; the longest: `tidy-8` 270 s, `gcc-14-e2e` 261, `clang-19` 249, `gcc-14` 247). The same PR's first run, from `main`'s objects of before a 47,000-line merge, took 1,695 s (run 51203267962): what `warm.yml` is for. It took 17 minutes for `clang-19` after #148, beside everything else.
 
-- `release.yml` on tags: a `preflight` job grades the tag first (`ci/release-preflight.sh`: version, annotated, on main, green, main's own release build of that commit done and not red, never published); static musl in Alpine on native x86_64 + arm64 runners (a PR builds x86_64 only; ccache kept per arch, a PR's own on top of main's; `ci/build-musl.sh` builds as the checkout's owner, not as the container's root, so nothing it leaves needs `sudo` to delete); the bench budgets on the x86_64 binary before signing; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)). On PRs and main a `budgets` job grades the memory and size budgets of the musl binary (timings reported only).
+- `release.yml` on tags: a `preflight` job grades the tag first (`ci/release-preflight.sh`: version, annotated, on main, green, main's own release build of that commit done and not red, never published); static musl in Alpine on native x86_64 + arm64 runners (a PR builds x86_64 only; macOS on a `macos-15` runner, not on a PR; ccache kept per arch, a PR's own on top of main's; `ci/build-musl.sh` builds as the checkout's owner, not as the container's root, so nothing it leaves needs `sudo` to delete); the bench budgets on the x86_64 binary before signing; Ed25519-signed `SHA256SUMS`; provenance attestation ([11](11-release-and-site.md)). On PRs and main a `budgets` job grades the memory and size budgets of the musl binary (timings reported only).
 - Every workflow pins each action to a full commit sha, its release in a comment (`@<sha> # v7.0.1`). A tag can be moved to other code, and `release.yml` signs with what these actions run. `scripts/ci-parity.test.ts` refuses an unpinned `uses:`. Dependabot moves them once a month, and the Bun packages of `scripts/` with them: one PR each, only to releases that are 14 days old (a security update does not wait). The C++ libraries (`builtin-baseline`) and the linters by checksum move by hand.
 - **The workflows are linted like code**: actionlint (syntax, expressions, the shell in `run:`) and zizmor (a stranger's text in a command, a token left in git's config, a trigger that runs foreign code with secrets), in the `scripts` stage, over `.github/` and `action.yml`. Offline, so the verdict is the tree's own. An exception is a comment at its line, `# zizmor: ignore[<rule>] <why>`.
 - No git hooks: the gate is `bin/check`, run by the agent and by CI.

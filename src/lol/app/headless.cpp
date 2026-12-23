@@ -11,6 +11,7 @@
 #include "lol/app/session.hpp"
 #include "lol/app/title.hpp"
 #include "lol/app/work_elsewhere.hpp"
+#include "lol/os/process.hpp"
 #include "lol/provider/router.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/ui/format.hpp"
@@ -261,7 +262,7 @@ class StopSignals {
 public:
     StopSignals() {
         std::array<int, 2> fds{-1, -1};
-        if (::pipe2(fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
+        if (os::pipe2(fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
             return; // the default action stays: a signal kills lol
         }
         read_ = above_stdio(tools::UniqueFd{fds[0]});
@@ -275,7 +276,7 @@ public:
         give_up_after(read_.get());
         struct sigaction on_signal{};
         on_signal.sa_handler = note;
-        ::sigemptyset(&on_signal.sa_mask);
+        sigemptyset(&on_signal.sa_mask);
         for (auto& [sig, before] : before_) {
             ::sigaction(sig, &on_signal, &before);
         }

@@ -21,7 +21,7 @@ triage:
     - "A permission system, approval prompts, allow/deny lists, an ask-user tool other than `ask` (decision 002) or a safe mode: yolo is the only mode (docs/decisions/002-yolo-only.md)"
     - "Hooks, plugins, a settings UI or prompt-injection filters (CLAUDE.md, decision 002)"
     - "More commands or flags than the five commands: a new one needs a decision record (docs/decisions/003-five-commands.md)"
-    - "Windows support: Linux first (docs/decisions/005-linux-first.md)"
+    - "Windows, or a Mac with an Intel chip (docs/decisions/022-macos-arm64.md)"
     - "A full-screen TUI: line editor plus status line only (docs/idea/12-architecture.md)"
     - "A .lol/ directory written into a user's repo: project state is .claude/ (docs/decisions/004-claude-dir-is-home.md)"
     - "A dependency outside vcpkg.json, or a second build system"

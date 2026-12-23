@@ -81,7 +81,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **stdin = `/dev/null`** for tool commands | commands that prompt (`git` credential, `npm init`) fail fast instead of hanging forever |
 | **Non-interactive env** on every child: `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`, `TERM=dumb`, `npm_config_yes=true`, `PYTHONUNBUFFERED=1`. Never `NO_COLOR` or `CI`: the user's own pass through | no pagers, no prompts; a Python server's ready line arrives when it is printed, not 8 KiB later. A project's own tests read the other two: with them a green suite was red under lol alone (colour tests, new snapshots), and an agent then "fixes" healthy code. Colours are stripped from the output instead |
 | **Children get `nice 5`** (heavy commands `nice 10`) | the REPL and your editor stay responsive while gates run |
-| **`PR_SET_PDEATHSIG(SIGKILL)` (Linux) on long-lived children** (MCP servers, background tasks) | lol dying (kill -9) takes its children with it |
+| **`PR_SET_PDEATHSIG(SIGKILL)` on long-lived children** (MCP servers, background tasks); on macOS, which has none, a small keeper process that each child reports to before its exec and that kills them at the EOF of its pipe (`src/lol/os/process_macos.cpp`) | lol dying (kill -9) takes its children with it |
 | **A program outside the tools (`git`, `gh`, `!cmd`, a key command) waits before its exec until the process guard knows its group** | lol killed between the fork and the note to the guard leaves nothing running; until the exec `PR_SET_PDEATHSIG` covers the child, after it the guard covers the whole group and asks with TERM first |
 | **Background tasks tracked in a table; all killed on session exit** (RAII owner per task) | the "leaked dev server ate the RAM" incident class |
 | **Reap through a `pidfd`** (`pidfd_open`, waited on by Asio) | no zombies, no blocking waits, no process-wide SIGCHLD handler |
@@ -163,4 +163,4 @@ Logic rules that go with them:
 - Full catalogue with sources: [../research/mcp-fs-tricks.md](../research/mcp-fs-tricks.md).
 
 ## Limits
-Numbers (pool sizes, timeouts) are starting values; `bench/` and real use tune them. Linux only in v1; a macOS port swaps `PR_SET_PDEATHSIG`→kqueue `NOTE_EXIT`, `close_range`→fd sweep.
+Numbers (pool sizes, timeouts) are starting values; `bench/` and real use tune them. Where Linux and macOS differ, `src/lol/os/` has both ([decision 022](../decisions/022-macos-arm64.md)).

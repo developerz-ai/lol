@@ -13,10 +13,14 @@
 namespace lol::test {
 
 inline bool kernel_gives_mount_ids() {
+#if defined(__APPLE__)
+    return true; // fstatfs always says which file system
+#else
     constexpr std::uint32_t kMntId = 0x1000; // STATX_MNT_ID, absent from older headers
     struct statx sx{};
     return ::statx(AT_FDCWD, "/", AT_SYMLINK_NOFOLLOW, kMntId, &sx) == 0 &&
            (sx.stx_mask & kMntId) != 0;
+#endif
 }
 
 } // namespace lol::test

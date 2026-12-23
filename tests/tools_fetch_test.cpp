@@ -1,3 +1,4 @@
+#include "lol/os/places.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/executor.hpp"
@@ -72,8 +73,9 @@ struct NoSudo {
 
     // What the run says when it has no browser.
     static std::string said() {
-        return tools::web::no_browser(
-            "no Chrome or Chromium", "install --with-deps chromium", ::geteuid() == 0);
+        return tools::web::no_browser("no Chrome or Chromium",
+                                      "install --with-deps chromium",
+                                      ::geteuid() == 0 || !os::kBrowserNeedsRoot);
     }
 };
 

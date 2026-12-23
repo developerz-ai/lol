@@ -5,6 +5,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
+#include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/maintenance.hpp"
@@ -12,9 +13,7 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 
-#include <sched.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -162,21 +161,9 @@ void BackgroundTasks::join() {
 }
 
 bool run_at_low_priority() {
-    // 0 = the calling thread (Linux schedules threads, not processes). Not SCHED_IDLE nor the
-    // idle I/O class: on a busy box those starve the thread for seconds, with lol.db's write lock
-    // held (the session's own writes wait) and an exit waiting for it to see its stop.
-    const sched_param param{};
-    const bool cpu = ::sched_setscheduler(0, SCHED_BATCH, &param) == 0 &&
-                     ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), kLowestNice) == 0;
-    // ioprio_set(IOPRIO_WHO_PROCESS, this thread, best effort, lowest level): no glibc wrapper.
-    constexpr int kWhoProcess = 1;
-    constexpr int kClassBestEffort = 2;
-    constexpr int kClassShift = 13;
-    constexpr int kLowestLevel = 7;
-    const bool io =
-        ::syscall(
-            SYS_ioprio_set, kWhoProcess, 0, (kClassBestEffort << kClassShift) | kLowestLevel) == 0;
-    return cpu && io;
+    // Last in line, never starved: that would hold lol.db's write lock for seconds (the session's
+    // own writes wait) and keep an exit waiting for this thread to see its stop.
+    return os::lower_thread_priority(kLowestNice);
 }
 
 namespace {

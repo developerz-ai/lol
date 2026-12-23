@@ -16,7 +16,7 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
                    origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
                    changes job asks); then the script and release jobs
   <leg>            e.g. gcc-14, clang-19, tidy-1, or a job of its own: lint, revert-guard [<pr>],
-                   fuzz, or release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
+                   fuzz, macos (on whatever machine this is), or release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
@@ -38,6 +38,7 @@ export const CI_SCRIPT_JOBS: Readonly<Record<string, readonly string[]>> = {
   lint: ['bin/check', '--only', 'public-tree,format,scripts'],
   'revert-guard': ['bin/revert-guard'],
   fuzz: ['ci/fuzz.sh'],
+  macos: ['bin/test'],
 };
 
 /** The shipped binary release.yml's bench job grades (ci/build-musl.sh writes it). */

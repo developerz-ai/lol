@@ -1,10 +1,10 @@
 #include "lol/config/scratchpad.hpp"
 
 #include "lol/config/project.hpp"
+#include "lol/os/file.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <array>
@@ -117,23 +117,6 @@ std::string suffix() {
     return out;
 }
 
-// The kernel's `linux_dirent64` (u64 ino, s64 off, u16 reclen, u8 type, name) and `struct statx`
-// at their fixed ABI offsets: musl declares neither `struct dirent64` nor (before 1.2.5) statx,
-// and <linux/stat.h> clashes with libc's. Read through memcpy, never a cast.
-constexpr std::size_t kReclenAt = 16;
-constexpr std::size_t kNameAt = 19;
-constexpr std::size_t kStatxSize = 256;
-constexpr std::size_t kMaskAt = 0;
-constexpr std::size_t kMntIdAt = 144;
-constexpr unsigned kEmptyPath = 0x1000; // AT_EMPTY_PATH
-
-template <typename T>
-T field(const char* at) {
-    T value{};
-    std::memcpy(&value, at, sizeof value);
-    return value;
-}
-
 // Empties the directory `top` (on mount `mount`) is open on, never through a symlink nor into
 // another mount: each entry is unlinked, a directory emptied first and then removed. Iterative:
 // `walk` holds the directories above the one being emptied, so its depth is the caller's room,
@@ -153,11 +136,10 @@ std::size_t empty_dir(int top, const MountId& mount, std::span<DirLevel> walk) n
         std::size_t left = 0;
         std::size_t subdirs = 0;
         (void)::lseek(dir, 0, SEEK_SET);
-        for (long n = 0;
-             !down && (n = ::syscall(SYS_getdents64, dir, buf.data(), buf.size())) > 0;) {
+        for (long n = 0; !down && (n = os::read_entries(dir, buf)) > 0;) {
             for (std::size_t at = 0; !down && at < static_cast<std::size_t>(n);) {
-                const char* name = buf.data() + at + kNameAt;
-                at += field<unsigned short>(buf.data() + at + kReclenAt);
+                const auto [name, type, next] = os::entry_at(buf.data(), at);
+                at = next;
                 const std::string_view view(name);
                 if (view == "." || view == "..") {
                     continue;
@@ -166,8 +148,9 @@ std::size_t empty_dir(int top, const MountId& mount, std::span<DirLevel> walk) n
                     removed = true;
                     continue;
                 }
-                const bool subdir = errno == EISDIR;
-                int sub = !subdir || subdirs++ < skip || depth == walk.size()
+                const bool subdir = errno == os::kUnlinkedDirectory;
+                int sub = !subdir || subdirs++ < skip || depth == walk.size() ||
+                                  view.size() >= DirLevel{}.name.size()
                               ? -1
                               : ::openat(dir, name, kDirFlags);
                 // The proof is of what was opened: a mount put there after any check by name
@@ -225,12 +208,8 @@ Fd open_scratchpads(const fs::path& root) {
 }
 
 MountId mount_id(int fd) noexcept {
-    alignas(8) std::array<char, kStatxSize> buf{};
-    if (::syscall(SYS_statx, fd, "", kEmptyPath, kStatxMntId, buf.data()) != 0) {
-        return {};
-    }
-    return {.mask = field<std::uint32_t>(&buf[kMaskAt]),
-            .id = field<std::uint64_t>(&buf[kMntIdAt])};
+    const auto id = os::mount_id(fd);
+    return id ? MountId{.mask = kStatxMntId, .id = *id} : MountId{};
 }
 
 std::size_t remove_dir(int at, const char* name, int dir, std::span<DirLevel> walk) noexcept {

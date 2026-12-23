@@ -177,7 +177,11 @@ TEST_CASE("glob: lol's own state dir is never listed (HOME as the repo)", "[tool
     CHECK(h.call(glob_tool(), {{"pattern", "**/*"}}).content == ".bashrc");
 }
 
-TEST_CASE("glob: a name that is not text is listed quoted, one path per line", "[tools][glob]") {
+TEST_CASE("glob: a name that is not text is listed quoted, one path per line",
+          "[tools][glob][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS takes no name that is not UTF-8");
+#endif
     // GX3: `bad\xff\xfe.txt` went raw into the next request (not UTF-8: refused). GX4: a name
     // with a newline printed as two paths.
     ToolHarness h;

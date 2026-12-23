@@ -2,10 +2,10 @@
 
 #include "lol/app/git_blob.hpp"
 #include "lol/app/worktree_git.hpp"
+#include "lol/os/file.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -72,26 +72,6 @@ std::optional<std::int64_t> number(std::string_view text) {
     return ec == std::errc{} && end == text.data() + text.size() ? std::optional{n} : std::nullopt;
 }
 
-// When the file `p` was made. A tool that writes over its own file leaves that as it was the first
-// time, and nobody can set it. nullopt = the filesystem does not say. The raw syscall and `struct
-// statx` at its fixed offsets, as in config/scratchpad.cpp: musl declares neither before 1.2.5.
-std::optional<timespec> born(const fs::path& p) {
-    constexpr unsigned kBirth = 0x800; // STATX_BTIME
-    constexpr std::size_t kBirthAt = 80;
-    alignas(8) std::array<char, 256> buf{};
-    std::uint32_t mask = 0;
-    std::int64_t secs = 0;
-    std::uint32_t nanos = 0;
-    if (::syscall(SYS_statx, AT_FDCWD, p.c_str(), AT_SYMLINK_NOFOLLOW, kBirth, buf.data()) != 0) {
-        return std::nullopt;
-    }
-    std::memcpy(&mask, buf.data(), sizeof mask);
-    std::memcpy(&secs, &buf[kBirthAt], sizeof secs);
-    std::memcpy(&nanos, &buf[kBirthAt + sizeof secs], sizeof nanos);
-    return (mask & kBirth) != 0 ? std::optional{timespec{.tv_sec = secs, .tv_nsec = nanos}}
-                                : std::nullopt;
-}
-
 template <typename... Names>
 bool one_of(std::string_view name, const Names&... names) {
     return ((name == names) || ...);
@@ -136,25 +116,7 @@ std::string joined(std::span<const std::string> parts) {
 } // namespace
 
 tools::UniqueFd open_below(int top, const fs::path& rel) {
-    // <linux/openat2.h>, which not every libc's headers come with; the number is every
-    // architecture's.
-    constexpr long kOpenat2 = 437;
-    constexpr std::uint64_t kNoMounts = 0x01;
-    constexpr std::uint64_t kNoLinks = 0x04;
-    constexpr std::uint64_t kBeneath = 0x08;
-
-    struct How {
-        std::uint64_t flags;
-        std::uint64_t mode;
-        std::uint64_t resolve;
-    };
-
-    const How how{.flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-                  .mode = 0,
-                  .resolve = kNoMounts | kNoLinks | kBeneath};
-    const auto path = rel.empty() ? std::string{"."} : rel.string();
-    return tools::UniqueFd(
-        static_cast<int>(::syscall(kOpenat2, top, path.c_str(), &how, sizeof how)));
+    return tools::UniqueFd(os::open_below(top, rel));
 }
 
 namespace {
@@ -291,9 +253,10 @@ bool Evidence::again(const fs::path& rel) {
                 continue;
             }
             Place at{.dir = dir, .in = {}};
-            std::transform(std::next(part), rel.end(), std::back_inserter(at.in), [](auto& p) {
-                return p.string();
-            });
+            std::transform(std::next(part),
+                           rel.end(),
+                           std::back_inserter(at.in),
+                           [](const auto& p) { return p.string(); });
             if (!at.in.empty() && (this->*rule.made)(at)) {
                 return true;
             }
@@ -405,7 +368,7 @@ namespace {
 bool by_pnpm_10(const fs::path& node_modules, const timespec& state_born) {
     const auto path = node_modules / ".modules.yaml";
     const auto text = written(path) ? read_file(path) : std::unexpected(Error{});
-    const auto first = born(path);
+    const auto first = os::born(path);
     return text && text->contains("\"pnpm@10.") && first && no_newer(*first, state_born) &&
            state_born.tv_sec - first->tv_sec < 2;
 }
@@ -431,12 +394,12 @@ std::optional<Evidence::Install> Evidence::installed(const fs::path& dir) {
     for (const auto& [record, lockfile] : kInstallers) {
         const auto path = tree_ / dir / "node_modules" / record;
         const auto last = written(path);
-        const auto first = born(path);
+        const auto first = os::born(path);
         // Made after it was last written: a copy with its old times, which says nothing.
         if (last && first && no_newer(*first, *last) &&
             committed_.contains((dir / lockfile).generic_string()) &&
             (!record.starts_with(".pnpm") || by_pnpm_10(path.parent_path(), *first))) {
-            if (const auto began = born(path.parent_path())) {
+            if (const auto began = os::born(path.parent_path())) {
                 return it->second = Install{.began = *began, .ended = *first};
             }
         }

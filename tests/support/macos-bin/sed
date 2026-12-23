@@ -1,0 +1,7 @@
+#!/bin/sh
+# GNU's `sed -i` takes no suffix; macOS's wants one, if only an empty one.
+if [ "$1" = -i ]; then
+    shift
+    exec /usr/bin/sed -i '' "$@"
+fi
+exec /usr/bin/sed "$@"

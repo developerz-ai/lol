@@ -18,7 +18,7 @@ class SignalsBlocked {
 public:
     SignalsBlocked() noexcept {
         sigset_t all;
-        ::sigfillset(&all);
+        sigfillset(&all);
         (void)::pthread_sigmask(SIG_SETMASK, &all, &before_);
     }
 

@@ -1,4 +1,5 @@
 #include "lol/guards/guards.hpp"
+#include "lol/os/process.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/git_stop.hpp"
 #include "lol/tools/heavy.hpp"
@@ -58,14 +59,7 @@ std::vector<pid_t> pids_in(std::string_view text) {
 }
 
 bool alive(pid_t pid) {
-    // a zombie still answers kill(0): count it as dead only once /proc says it is not running
-    std::ifstream f(std::format("/proc/{}/stat", pid));
-    std::string line;
-    if (!std::getline(f, line)) {
-        return false;
-    }
-    const auto close = line.rfind(')');
-    return close != std::string::npos && line.at(close + 2) != 'Z';
+    return lol::os::start_time(pid).has_value(); // a zombie still answers kill(0): it has none
 }
 
 bool all_dead(const std::vector<pid_t>& pids) {
@@ -140,8 +134,7 @@ TEST_CASE("bash reports its process group on spawn, then the same token once it 
         return std::uint64_t{41} + spawned.size();
     };
     h.services.on_exit = [&](std::uint64_t token) { exited.push_back(token); };
-    // field 5 of /proc/<pid>/stat is the process group
-    auto r = h.call(bash_tool(), cmd("echo pid=$(cut -d' ' -f5 /proc/$$/stat)"));
+    auto r = h.call(bash_tool(), cmd("echo pid=$(ps -o pgid= -p $$ | tr -d ' ')"));
     INFO(r.content);
     REQUIRE_FALSE(r.is_error);
     REQUIRE(spawned.size() == 1);
@@ -216,7 +209,11 @@ TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][
     INFO(r.content);
     CHECK(r.content.starts_with("exit=127 (")); // it took over 100 ms: said, and no matter here
     CHECK(r.content.contains("\nnone\n0\n"));
+#if defined(__APPLE__)
+    CHECK(r.content.contains("nocommand: command not found")); // its bash 3.2 counts from one less
+#else
     CHECK(r.content.contains("line 2: nocommand: command not found")); // as `bash -c` counts
+#endif
 }
 
 TEST_CASE("cd persists across calls", "[tools][bash]") {
@@ -401,12 +398,15 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
     // the leader and both sleeps are running before the cancel, so the check below is not vacuous
     REQUIRE(lol::test::run_until(
         h.io, [&] { return pgid != 0 && group_members(pgid).size() >= 3; }, milliseconds(5000)));
+    auto before = lol::os::processes();
+    std::erase_if(before, [&](const auto& p) { return p.second.pgrp != pgid; });
     cancel.emit(asio::cancellation_type::terminal);
     REQUIRE(lol::test::run_until(h.io, [&] { return done; }));
     // The kill ladder runs on the io_context after the cancelled call returns: run it (no other
     // action) and every process of the call must be gone and reaped within the grace.
     const auto leftovers = [&] {
         std::vector<pid_t> out;
+#if defined(__linux__)
         for (const auto& e : std::filesystem::directory_iterator("/proc")) {
             std::ifstream env(e.path() / "environ");
             std::string all((std::istreambuf_iterator<char>(env)), {});
@@ -420,6 +420,13 @@ TEST_CASE("cancelling a foreground call leaves no process of it alive",
                 }
             }
         }
+#else // macOS shows nobody another process's environment: those that were in the group
+        for (const auto& [pid, process] : before) {
+            if (lol::os::start_time(pid) == process.started) {
+                out.push_back(pid);
+            }
+        }
+#endif
         return out;
     };
     lol::test::run_until(

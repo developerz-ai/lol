@@ -1,5 +1,6 @@
 // What a run shows while it works and when it ends: the status line, the flight map, the agent
 // rows, the pulse, the title, the done report; in the REPL and for -p.
+#include "../support/platform.hpp"
 #include "support/repl.hpp"
 
 #include <boost/json/parse.hpp>
@@ -193,11 +194,13 @@ TEST_CASE("e2e: -p goes on when its stderr takes nothing", "[e2e]") {
     Repl world{model};
     world.world().set("LOL_TEST_PULSE_S=1");
     const Gate here{world.root(), "step"};
-    auto child = Child::spawn(
-        {.argv = {"/bin/sh", "-c", R"(exec "$0" -p go 2>/dev/full)", lol_binary().string()},
-         .cwd = world.root(),
-         .env = world.world().env(),
-         .stdin_data = {}});
+    auto child = Child::spawn({.argv = {"/bin/sh",
+                                        "-c",
+                                        std::format(R"(exec "$0" -p go 2{})", lol::test::kFullDisk),
+                                        lol_binary().string()},
+                               .cwd = world.root(),
+                               .env = world.world().env(),
+                               .stdin_data = {}});
     REQUIRE(child.has_value());
     CHECK(child->read_until(60s, [&] { return world.asked_with("Write a progress pulse") > 0; }));
     (void)child->wait_for_output("\x01never\x01", 1s); // the pulse is written meanwhile

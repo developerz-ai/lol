@@ -70,9 +70,10 @@ describe('violations', () => {
 });
 
 describe('the rule', () => {
-  test('leaves use nothing; nothing below agent reaches ui or app', () => {
+  test('leaves use nothing but os; nothing below agent reaches ui or app', () => {
     expect(RULE['simd']).toEqual([]);
-    expect(RULE['proc']).toEqual([]);
+    expect(RULE['os']).toEqual([]);
+    expect(RULE['proc']).toEqual(['os']);
     for (const [m, deps] of Object.entries(RULE)) {
       if (m !== 'app') expect(deps).not.toContain('ui');
       expect(deps).not.toContain('app');

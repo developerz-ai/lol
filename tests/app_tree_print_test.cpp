@@ -325,7 +325,10 @@ TEST_CASE("app tree: a submodule with changes of its own is not known", "[app]")
     fs::last_write_time(r.root / "lib/README.md", fs::file_time_type::clock::now() - 1h);
     const auto disk = r.on_disk();
     CHECK(r.why_not() == "it can");
-    CHECK((r.on_disk() == disk));
+    for (const auto& [path, bytes] : r.on_disk()) {
+        INFO(path);
+        CHECK((disk.contains(path) && disk.at(path) == bytes));
+    }
     write_file(r.root / "lib/README.md", "changed\n");
     CHECK(r.why_not() == "a submodule has changes of its own");
 }

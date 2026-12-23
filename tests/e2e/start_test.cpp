@@ -198,13 +198,14 @@ TEST_CASE("e2e: a slow model list holds no first request: its staff joins the ru
             usd / 1e6);
     };
     ScriptedModel model{"glm-e2e"};
-    // Main works until lol.log says that the staff was picked, then takes one more step.
+    // Main works until lol.log says that the staff was picked, then takes one more step: a moment
+    // later the picks are there to be taken.
     model.main(
         {{Call{"wait",
                "bash",
                R"({"command":"until grep -q 'auto staff: picked' \"$HOME/.lol/logs/lol.log\"; )"
                R"(do sleep 0.05; done"})"}},
-         {Call{"step", "bash", R"({"command":"true"})"}},
+         {Call{"step", "bash", R"({"command":"sleep 0.5"})"}},
          {Call{"t", "task", R"({"role":"worker","prompt":"CODE-IT","why":"slice"})"}},
          {Say{report("built")}}});
     model.agent("CODE-IT", {{Say{"Status: done"}}});

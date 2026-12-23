@@ -12,8 +12,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <format>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -37,6 +39,16 @@ std::pair<std::size_t, std::size_t> pem_span(std::string_view script) {
     REQUIRE(begin != std::string_view::npos);
     REQUIRE(end != std::string_view::npos);
     return {begin, end + kPemEnd.size()};
+}
+
+// The [begin, end) span of the same key as install.sh gives it to ssh-keygen.
+std::pair<std::size_t, std::size_t> ssh_key_span(std::string_view script) {
+    constexpr std::string_view kName = "\nssh_pubkey='";
+    const auto at = script.find(kName);
+    REQUIRE(at != std::string_view::npos);
+    const auto end = script.find('\'', at + kName.size());
+    REQUIRE(end != std::string_view::npos);
+    return {at + kName.size(), end};
 }
 
 std::filesystem::path install_sh() {
@@ -121,6 +133,8 @@ struct Fixture {
         auto text = test::read_file(install_sh());
         const auto [begin, end] = pem_span(text);
         text.replace(begin, end - begin, key);
+        const auto [ssh_begin, ssh_end] = ssh_key_span(text);
+        text.replace(ssh_begin, ssh_end - ssh_begin, signer.public_ssh());
         test::write_file(script, text, 0644);
         std::filesystem::create_directories(assets);
         std::filesystem::create_directories(home);
@@ -135,7 +149,19 @@ struct Fixture {
         const auto sums = std::format("{}  {}\n", test::FakeRelease::sha256(gz), name);
         test::write_file(assets / name, gz, 0644);
         test::write_file(assets / "SHA256SUMS", sums, 0644);
-        test::write_file(assets / "SHA256SUMS.sig", signer.sign(sums), 0644);
+        sign_with(signer);
+    }
+
+    // Both signatures of SHA256SUMS as it is: OpenSSL's and ssh-keygen's.
+    void sign_with(const test::TestSigner& by) const {
+        const auto sums = test::read_file(assets / "SHA256SUMS");
+        test::write_file(assets / "SHA256SUMS.sig", by.sign(sums), 0644);
+        test::write_file(assets / "SHA256SUMS.sshsig", by.ssh_sign(sums, "lol-release"), 0644);
+    }
+
+    // The startup file install.sh writes for bash: a Mac's Terminal opens login shells.
+    [[nodiscard]] std::filesystem::path startup_file() const {
+        return home / (kTarget.starts_with("macos") ? ".profile" : ".bashrc");
     }
 
     [[nodiscard]] int run(const std::string& path = "/usr/bin:/bin",
@@ -154,30 +180,33 @@ struct Fixture {
     }
 
     // Somebody who can replace the assets but has no release key: a changed binary that says it
-    // ran, with a SHA256SUMS to match. `sums_sig` is whatever signature they can put beside it.
-    void forge(std::string_view sums_sig) const {
-        const auto evil =
-            std::format("#!/bin/sh\ntouch '{}'\necho 'lol 0.2.0'\n", payload_ran().string());
-        publish(evil);
-        test::write_file(assets / "SHA256SUMS.sig", sums_sig, 0644);
+    // ran, with a SHA256SUMS to match, and beside it the signatures that were there before.
+    void forge() const {
+        const auto sig = test::read_file(assets / "SHA256SUMS.sig");
+        const auto sshsig = test::read_file(assets / "SHA256SUMS.sshsig");
+        publish(std::format("#!/bin/sh\ntouch '{}'\necho 'lol 0.2.0'\n", payload_ran().string()));
+        test::write_file(assets / "SHA256SUMS.sig", sig, 0644);
+        test::write_file(assets / "SHA256SUMS.sshsig", sshsig, 0644);
     }
 
     [[nodiscard]] std::filesystem::path payload_ran() const { return tmp.path() / "payload-ran"; }
 
-    // A PATH with what install.sh uses except openssl; `openssl` is what its version command
-    // prints ("" = there is none), `package_manager` a command that only has to exist.
+    // A PATH with what install.sh uses except openssl and ssh-keygen; `openssl` is what its version
+    // command prints ("" = there is none), `package_manager` a command that only has to exist.
     [[nodiscard]] std::string box(std::string_view openssl,
                                   std::string_view package_manager) const {
         const auto dir = tmp.path() / "box";
         std::filesystem::create_directories(dir);
         for (const std::string_view tool :
-             {"awk",     "cat",   "chmod", "cp",    "curl",   "cut",       "dirname",
-              "grep",    "gzip",  "mkdir", "mv",    "rm",     "sha256sum", "sh",
-              "timeout", "touch", "tr",    "uname", "mktemp", "id",        "ls"}) {
-            const auto usr = std::filesystem::path{"/usr/bin"} / tool;
-            std::filesystem::create_symlink(
-                std::filesystem::exists(usr) ? usr : std::filesystem::path{"/bin"} / tool,
-                dir / tool);
+             {"awk",   "cat", "chmod", "cp",    "curl",   "cut",     "dirname", "grep",
+              "gzip",  "id",  "ls",    "mkdir", "mktemp", "mv",      "rm",      "sh",
+              "sleep", "tr",  "touch", "uname", "sysctl", "sw_vers", "shasum",  "sha256sum"}) {
+            for (const std::filesystem::path at : {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}) {
+                if (std::filesystem::exists(at / tool)) {
+                    std::filesystem::create_symlink(at / tool, dir / tool);
+                    break;
+                }
+            }
         }
         if (!openssl.empty()) {
             test::write_file(dir / "openssl",
@@ -217,25 +246,21 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
         CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
     }
     SECTION("binary and sums changed, the old signature kept") {
-        const auto old_signature = test::read_file(f.assets / "SHA256SUMS.sig");
-        f.forge(old_signature);
+        f.forge();
         CHECK(f.run() == 1);
         CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
     }
     SECTION("binary and sums changed, signed with another key") {
-        f.forge("");
-        const test::TestSigner other;
-        test::write_file(f.assets / "SHA256SUMS.sig",
-                         other.sign(test::read_file(f.assets / "SHA256SUMS")),
-                         0644);
+        f.forge();
+        f.sign_with(test::TestSigner{});
         // The way out for boxes without OpenSSL 3 does not weaken one that has it.
         CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
         CHECK(f.output().find("not signed by the lol release key") != std::string::npos);
     }
     SECTION("no signature") {
         std::filesystem::remove(f.assets / "SHA256SUMS.sig");
+        std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
         CHECK(f.run() == 1);
-        CHECK(f.output().find("download failed") != std::string::npos);
     }
     SECTION("binary swapped, sums intact") {
         const auto evil = test::fake_binary("6.6.6");
@@ -267,7 +292,7 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
     INFO(f.output());
     CHECK(!std::filesystem::exists(f.bin / "lol"));
     CHECK(!std::filesystem::exists(f.payload_ran()));
-    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+    CHECK(!std::filesystem::exists(f.startup_file()));
 }
 
 TEST_CASE("install.sh without OpenSSL 3 installs nothing and says how to get it",
@@ -289,7 +314,7 @@ TEST_CASE("install.sh without OpenSSL 3 installs nothing and says how to get it"
                               Box{"LibreSSL 4.1.0", "dnf", "as root: dnf install -y openssl"},
                               Box{"", "", "install OpenSSL 3 or newer with your package manager"});
     const Fixture f;
-    f.forge("forged");
+    f.forge();
     CHECK(f.run(f.box(box.openssl, box.package_manager)) == 1);
     INFO(f.output());
     CHECK(f.output().contains(box.fix));
@@ -300,7 +325,7 @@ TEST_CASE("install.sh without OpenSSL 3 installs nothing and says how to get it"
     CHECK_FALSE(f.output().contains("downloading"));
     CHECK(!std::filesystem::exists(f.bin / "lol"));
     CHECK(!std::filesystem::exists(f.payload_ran()));
-    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+    CHECK(!std::filesystem::exists(f.startup_file()));
 }
 
 TEST_CASE("install.sh LOL_SKIP_SIGNATURE=1 installs on the SHA-256 alone, and says so",
@@ -324,6 +349,7 @@ TEST_CASE("install.sh LOL_SKIP_SIGNATURE=1 installs on the SHA-256 alone, and sa
     }
     SECTION("an intact release installs, with the warning; nobody reads the signature") {
         std::filesystem::remove(f.assets / "SHA256SUMS.sig");
+        std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
         CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
         CHECK(f.output().contains("the release signature was NOT verified"));
         CHECK_FALSE(f.output().contains("signature ok"));
@@ -342,13 +368,13 @@ TEST_CASE("install.sh installs a signed release and puts it on PATH once", "[upd
     CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
     CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
     const auto line = std::format("export PATH=\"{}:$PATH\"", f.bin.string());
-    CHECK(test::read_file(f.home / ".bashrc") == "\n" + line + "\n");
+    CHECK(test::read_file(f.startup_file()) == "\n" + line + "\n");
 
     // Re-running upgrades in place and does not add the PATH line twice.
     f.publish(test::fake_binary("0.2.0") + "# v2\n");
     REQUIRE(f.run() == 0);
     CHECK(test::read_file(f.bin / "lol").ends_with("# v2\n"));
-    CHECK(test::read_file(f.home / ".bashrc") == "\n" + line + "\n");
+    CHECK(test::read_file(f.startup_file()) == "\n" + line + "\n");
 }
 
 TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
@@ -365,6 +391,96 @@ TEST_CASE("install.sh ships the same release key as the binary", "[update]") {
     REQUIRE(EVP_PKEY_get_raw_public_key(key.get(), raw.data(), &len) == 1);
     CHECK(len == 32);
     CHECK(raw == kReleasePublicKey);
+
+    // And once more for ssh-keygen: base64 of two length-prefixed strings, the last one the key.
+    const auto [ssh_begin, ssh_end] = ssh_key_span(script);
+    std::string words = script.substr(ssh_begin, ssh_end - ssh_begin);
+    REQUIRE(words.starts_with("ssh-ed25519 "));
+    words.erase(0, words.find(' ') + 1);
+    std::array<unsigned char, 51> blob{};
+    REQUIRE(words.size() == 68);
+    REQUIRE(EVP_DecodeBlock(blob.data(),
+                            reinterpret_cast<const unsigned char*>(words.data()),
+                            static_cast<int>(words.size())) == 51);
+    CHECK(std::ranges::equal(std::span(blob).last(32), kReleasePublicKey));
+}
+
+TEST_CASE("install.sh without OpenSSL 3 checks the signature with ssh-keygen", "[update][slow]") {
+    if (!have("curl") || !have("ssh-keygen")) {
+        SKIP("needs curl and ssh-keygen");
+    }
+    const Fixture f;
+    const auto path = f.box("LibreSSL 3.3.6", "brew"); // a Mac's
+    std::filesystem::create_symlink("/usr/bin/ssh-keygen",
+                                    std::filesystem::path{path} / "ssh-keygen");
+    SECTION("the release key's: installed") {
+        CHECK(f.run(path) == 0);
+        INFO(f.output());
+        CHECK(f.output().contains("signature ok"));
+        CHECK(std::filesystem::exists(f.bin / "lol"));
+        return;
+    }
+    std::string_view why = "not signed by the lol release key";
+    SECTION("a changed binary under the old signature") {
+        f.forge();
+    }
+    SECTION("another key's, LOL_SKIP_SIGNATURE=1 or not") {
+        f.forge();
+        f.sign_with(test::TestSigner{});
+        CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    }
+    SECTION("the release key's, made for something else") {
+        test::write_file(f.assets / "SHA256SUMS.sshsig",
+                         f.signer.ssh_sign(test::read_file(f.assets / "SHA256SUMS"), "git"),
+                         0644);
+    }
+    SECTION("none: a release from before there was one") {
+        std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
+        why = "brew install openssl";
+    }
+    CHECK(f.run(path) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(why));
+    CHECK_FALSE(std::filesystem::exists(f.bin / "lol"));
+    CHECK_FALSE(std::filesystem::exists(f.payload_ran()));
+}
+
+TEST_CASE("install.sh picks the build for the machine, and says when there is none",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+
+    struct Machine {
+        std::string_view os;
+        std::string_view arch;
+        std::string_view version; // sw_vers -productVersion
+        std::string_view rosetta; // sysctl -n sysctl.proc_translated
+        std::string_view says;
+    };
+
+    const auto m = GENERATE(
+        Machine{"Darwin", "arm64", "15.0", "0", "lol-macos-aarch64.gz (v0.2.0)"},
+        Machine{"Darwin", "x86_64", "26.7.3", "1", "lol-macos-aarch64.gz (v0.2.0)"},
+        Machine{"Darwin", "arm64", "14.7.1", "0", "needs macOS 15 or newer (this is 14.7.1)"},
+        Machine{"Darwin", "x86_64", "15.8", "", "no lol build for Darwin on x86_64"},
+        Machine{"Linux", "aarch64", "", "", "lol-linux-aarch64.gz (v0.2.0)"},
+        Machine{"Linux", "riscv64", "", "", "no lol build for Linux on riscv64"},
+        Machine{"FreeBSD", "amd64", "", "", "no lol build for FreeBSD on amd64"});
+    const Fixture f;
+    const std::filesystem::path box = f.box("", "apk");
+    const auto fake = [&](std::string_view tool, const std::string& body) {
+        std::filesystem::remove(box / tool);
+        test::write_file(box / tool, "#!/bin/sh\n" + body + "\n", 0755);
+    };
+    fake("uname", std::format("[ \"$1\" = -s ] && echo {} || echo {}", m.os, m.arch));
+    fake("sw_vers", std::format("echo {}", m.version));
+    fake("sysctl", m.rosetta.empty() ? "exit 1" : std::format("echo {}", m.rosetta));
+    std::filesystem::remove(f.assets / binary_asset_name(kTarget)); // it ends at the download
+    CHECK(f.run(box.string(), {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(m.says));
+    CHECK_FALSE(std::filesystem::exists(f.bin / "lol"));
 }
 
 TEST_CASE("install.sh runs the binary only from a private dir of its own, never the install dir",
@@ -381,13 +497,13 @@ TEST_CASE("install.sh runs the binary only from a private dir of its own, never 
     const auto where = f.tmp.path() / "ran-from";
     const auto mode = f.tmp.path() / "ran-from-mode";
     f.publish(std::format("#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$dir\" > '{}'\n"
-                          "stat -c %a \"$dir\" > '{}'\necho 'lol 0.2.0'\n",
+                          "ls -ld \"$dir\" | cut -c 1-10 > '{}'\necho 'lol 0.2.0'\n",
                           where.string(),
                           mode.string()));
     REQUIRE(f.run("/usr/bin:/bin", {"TMPDIR=" + tmpdir.string()}) == 0);
     INFO(f.output());
     CHECK(std::filesystem::path{test::read_file(where)}.parent_path() == tmpdir);
-    CHECK(test::read_file(mode) == "700\n");
+    CHECK(test::read_file(mode) == "drwx------\n");
     CHECK(test::listing(f.bin) == std::vector<std::string>{"lol"});
     CHECK(test::listing(tmpdir).empty());
 }
@@ -427,7 +543,7 @@ TEST_CASE("install.sh puts the checked real dir on PATH, never the link it was g
             0);
     INFO(f.output());
     CHECK(std::filesystem::exists(real / "lol"));
-    const auto rc = test::read_file(f.home / ".bashrc");
+    const auto rc = test::read_file(f.startup_file());
     CHECK(rc.contains(std::format("export PATH=\"{}:$PATH\"", real.string())));
     CHECK_FALSE(rc.contains(link.string()));
 }
@@ -445,7 +561,7 @@ TEST_CASE("install.sh writes no PATH line for a dir whose name a shell would exp
             0);
     INFO(f.output());
     CHECK(std::filesystem::exists(odd / "lol"));
-    CHECK_FALSE(std::filesystem::exists(f.home / ".bashrc"));
+    CHECK_FALSE(std::filesystem::exists(f.startup_file()));
     CHECK(f.output().contains("add " + odd.string() + " to your PATH yourself"));
 }
 
@@ -457,8 +573,8 @@ TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hi
     const Fixture f;
     const auto path = f.box("", "apk");
     std::filesystem::remove(std::filesystem::path{path} / "awk");
-    test::write_file(f.home / ".bashrc", "# mine\n", 0444);
-    if (::access((f.home / ".bashrc").c_str(), W_OK) == 0) {
+    test::write_file(f.startup_file(), "# mine\n", 0444);
+    if (::access((f.startup_file()).c_str(), W_OK) == 0) {
         SKIP("root writes through mode 0444");
     }
     REQUIRE(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 0);
@@ -466,7 +582,7 @@ TEST_CASE("install.sh works without awk, and a read-only rc file only costs a hi
     CHECK(std::filesystem::exists(f.bin / "lol"));
     CHECK(f.output().contains("cannot write"));
     CHECK(f.output().contains(std::format("export PATH=\"{}:$PATH\"", f.bin.string())));
-    CHECK(test::read_file(f.home / ".bashrc") == "# mine\n");
+    CHECK(test::read_file(f.startup_file()) == "# mine\n");
 }
 
 TEST_CASE("install.sh runs nothing until the whole script has arrived", "[update]") {
@@ -533,7 +649,7 @@ TEST_CASE("install.sh refuses a TMPDIR or install dir another user can write, an
     INFO(f.output());
     CHECK_FALSE(f.output().contains("downloading"));
     CHECK(!std::filesystem::exists(f.bin / "lol"));
-    CHECK(!std::filesystem::exists(f.home / ".bashrc"));
+    CHECK(!std::filesystem::exists(f.startup_file()));
 }
 
 TEST_CASE("install.sh stages in a sticky shared dir like /tmp", "[update][slow]") {

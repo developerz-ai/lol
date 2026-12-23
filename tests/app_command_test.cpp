@@ -5,8 +5,6 @@
 
 #include "support/app_fakes.hpp"
 #include "support/process_state.hpp"
-#include <sys/prctl.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -44,13 +42,13 @@ public:
     explicit DeafGuard(ProcessGuard& guard) : guard_(guard) {
         ::kill(guard_.pid(), SIGSTOP);
         filler_ = std::jthread([this](const std::stop_token& stop) {
-            tid_ = static_cast<pid_t>(::syscall(SYS_gettid));
+            tid_ = lol::test::this_thread();
             while (!stop.stop_requested()) {
                 std::ignore = guard_.unwatch(1'000'000'000); // nobody's: past the largest pid
             }
         });
         // Asleep, the filler sits in its write: it waits for nothing else.
-        while (tid_ == 0 || state_of(tid_) != 'S') {
+        while (tid_ == 0 || !lol::test::asleep(tid_)) {
             std::this_thread::sleep_for(1ms);
         }
     }
@@ -68,56 +66,29 @@ public:
     }
 
 private:
-    static char state_of(pid_t tid) {
-        std::ifstream in(std::format("/proc/self/task/{}/stat", tid));
-        std::string id;
-        std::string name; // "(lol_tests)": no blank in it
-        char state = '?';
-        in >> id >> name >> state;
-        return state;
-    }
-
     ProcessGuard& guard_;
-    std::atomic<pid_t> tid_{0};
+    std::atomic<lol::test::ThreadId> tid_{0};
     std::jthread filler_;
 };
 
-// The children of `pid`'s main thread.
-std::vector<pid_t> children_of(pid_t pid) {
-    std::ifstream in(std::format("/proc/{0}/task/{0}/children", pid));
-    std::vector<pid_t> out;
-    for (pid_t child = 0; in >> child;) {
-        out.push_back(child);
-    }
-    return out;
-}
-
-// The children of every thread of this process, but for those that are not the test's.
+// The children of this process, but for those that are not the test's.
 std::vector<pid_t> my_children(std::span<const pid_t> others = {}) {
-    std::vector<pid_t> out;
-    for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
-        std::ifstream in(task.path() / "children");
-        for (pid_t child = 0; in >> child;) {
-            if (!std::ranges::contains(others, child)) {
-                out.push_back(child);
-            }
-        }
-    }
+    auto out = lol::test::children_of(::getpid());
+    std::erase_if(out, [&](pid_t child) { return std::ranges::contains(others, child); });
     return out;
 }
 
 // True while `pid` still runs this test binary: forked, not yet exec'd.
 bool before_exec(pid_t pid) {
-    std::error_code ec;
-    const auto exe = std::filesystem::read_symlink(std::format("/proc/{}/exe", pid), ec);
-    return !ec && exe == std::filesystem::read_symlink("/proc/self/exe", ec);
+    const auto exe = lol::test::program_of(pid);
+    return !exe.empty() && exe == lol::test::program_of(::getpid());
 }
 
 // What a test that forks leaves behind on any exit, a failed REQUIRE included: each process
 // group is woken, killed and reaped, and this process is no subreaper any more.
 class Leftovers {
 public:
-    Leftovers() { subreaper_ = ::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0; }
+    Leftovers() { subreaper_ = lol::test::adopt_orphans(true); }
 
     // In the order added: once the owner is reaped, what it left is this process's to reap. A
     // pid that is reaped, or no child of this process, is left alone: its number may be reused.
@@ -131,7 +102,7 @@ public:
             ::kill(-pid, SIGKILL);
             (void)::waitpid(pid, nullptr, 0);
         }
-        (void)::prctl(PR_SET_CHILD_SUBREAPER, 0);
+        (void)lol::test::adopt_orphans(false);
     }
 
     Leftovers(const Leftovers&) = delete;
@@ -152,11 +123,11 @@ private:
     std::vector<pid_t> pids_;
 };
 
-// Reaps `pid`; true when it ended within `limit`.
+// Reaps `pid` when it is this process's; true when it ended within `limit`.
 bool reaped_within(pid_t pid, std::chrono::milliseconds limit) {
     for (const auto end = std::chrono::steady_clock::now() + limit;
          std::chrono::steady_clock::now() < end;) {
-        if (::waitpid(pid, nullptr, WNOHANG) == pid) {
+        if (lol::test::ended(pid)) {
             return true;
         }
         std::this_thread::sleep_for(5ms);
@@ -233,7 +204,7 @@ TEST_CASE("run_command: a kill -9 before the guard knows the command leaves noth
     for (const auto end = std::chrono::steady_clock::now() + 20s;
          command < 0 && std::chrono::steady_clock::now() < end;
          std::this_thread::sleep_for(1ms)) {
-        for (const pid_t child : children_of(owner)) {
+        for (const pid_t child : lol::test::children_of(owner)) {
             command = child == guard ? command : child;
         }
     }
@@ -379,7 +350,7 @@ TEST_CASE("run_command: a stop request kills the child at once", "[app]") {
 
 TEST_CASE("run_command: nothing is started after a stop request", "[app]") {
     const lol::app::test::TempDir dir;
-    const std::stop_source source;
+    std::stop_source source;
     source.request_stop();
     const std::vector<std::string> argv{"touch", "started"};
     CHECK_FALSE(run_command(argv, dir.path(), 30s, {.stop = source.get_token()}).has_value());
@@ -442,18 +413,7 @@ TEST_CASE("run_command: a background helper left by a successful child is killed
     const auto helper = static_cast<pid_t>(std::stol(ran->out));
     REQUIRE(helper > 1);
     // Killed, then reaped by init or a subreaper, or a zombie until then.
-    const auto stat_of = [helper] {
-        std::ifstream in("/proc/" + std::to_string(helper) + "/stat");
-        // getline, not a stream iterator: reaped between the open and the read, the file answers
-        // ESRCH, which an iterator throws; here the line just stays empty.
-        std::string stat;
-        std::getline(in, stat);
-        return stat;
-    };
-    const auto gone = [&stat_of] {
-        const auto stat = stat_of();
-        return stat.empty() || stat.contains(") Z ") || stat.contains(") X ");
-    };
+    const auto gone = [helper] { return !lol::os::start_time(helper); };
     // The SIGKILL is sent before run_command returns; a loaded box (a sanitizer leg) may take a
     // while to run the exit. The bound only matters when the kill never came.
     const auto end = std::chrono::steady_clock::now() + 30s;
@@ -461,7 +421,6 @@ TEST_CASE("run_command: a background helper left by a successful child is killed
         std::this_thread::sleep_for(10ms);
     }
     const bool dead = gone();
-    INFO("/proc/" << helper << "/stat: " << stat_of());
     CHECK(dead);
     if (!dead) {
         ::kill(helper, SIGKILL);

@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 
+extern char**
+    environ; // NOLINT(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
+
 using namespace lol::store;
 using lol::store::test::Child;
 using lol::store::test::TempDir;

@@ -606,6 +606,6 @@ TEST_CASE("app: Ctrl-C at the hidden key prompt gives the terminal its echo back
     child.type("\x03");                       // Ctrl-C: SIGINT to the prompt
     CHECK(child.wait_exit() == 128 + SIGINT); // it still dies of the signal
     termios after{};
-    REQUIRE(::tcgetattr(child.slave(), &after) == 0);
+    REQUIRE(::tcgetattr(child.terminal(), &after) == 0);
     CHECK((after.c_lflag & ECHO) != 0);
 }

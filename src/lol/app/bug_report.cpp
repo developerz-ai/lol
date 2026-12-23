@@ -9,6 +9,7 @@
 #include "lol/config/fd.hpp"
 #include "lol/config/keys.hpp"
 #include "lol/config/project.hpp"
+#include "lol/os/process.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/provider/probe.hpp"
@@ -24,9 +25,6 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
-#ifdef __GLIBC__
-#include <gnu/libc-version.h>
-#endif
 
 #include <boost/json/parse.hpp>
 
@@ -179,11 +177,8 @@ std::string tool_version(const std::string& tool, const CommandOwner& owner) {
 }
 
 std::string libc() {
-#ifdef __GLIBC__
-    return std::format("glibc {}", public_version(::gnu_get_libc_version()));
-#else
-    return "musl";
-#endif
+    const auto [name, version] = os::libc();
+    return version.empty() ? name : std::format("{} {}", name, public_version(version));
 }
 
 struct System {
@@ -194,11 +189,11 @@ struct System {
 
 System this_system() {
     System out;
-    out.distro = public_distro(tail_of("/etc/os-release", std::size_t{64} << 10U));
+    out.distro = public_distro(os::release());
     utsname name{};
     if (::uname(&name) == 0) {
         const std::string_view release{std::data(name.release)};
-        constexpr std::array kArchs{"x86_64"sv, "aarch64"sv};
+        constexpr std::array kArchs{"x86_64"sv, "aarch64"sv, "arm64"sv};
         out.arch = public_choice(std::data(name.machine), kArchs);
         out.kernel = public_version(release) + (release.contains("icrosoft") ? " (WSL)" : "");
     }

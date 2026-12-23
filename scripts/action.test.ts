@@ -831,7 +831,7 @@ describe('v1, the ref people use', () => {
 
   test('release.yml moves it once the release installs everywhere, and never for a candidate', () => {
     const job = jobBody(read('.github/workflows/release.yml'), 'major');
-    expect(job).toContain('needs: verify');
+    expect(job).toContain('needs: [verify, verify-macos]');
     expect(job).toContain(
       "if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')",
     );

@@ -4,6 +4,7 @@
 #include "support/tools_web_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <ctime>
@@ -13,6 +14,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace lol::tools::web;
@@ -31,6 +33,33 @@ TEST_CASE("malformed HTML never crashes and keeps its text", "[tools][web][html]
     }
     deep += "bottom";
     CHECK(extract(deep, "https://a.example/", false).markdown == "bottom");
+}
+
+TEST_CASE("a page nested deeper than any is followed fits the stack a thread has by default",
+          "[tools][web][html]") {
+    // lol reads pages on threads: 8 MiB of stack on Linux, 512 KiB on macOS, and nobody asked.
+    const auto* level = GENERATE("<div>",
+                                 "<blockquote>",
+                                 "<ul><li>",
+                                 "<ol><li><p>",
+                                 "<b><i>",
+                                 "<a href=x>",
+                                 "<table><tr><td>",
+                                 "<h2><code>",
+                                 "<section><details>");
+    INFO(level);
+    std::string deep = "<body>";
+    for (int i = 0; i < 2000; ++i) {
+        deep += level;
+    }
+    deep += "bottom";
+    std::string whole;
+    std::jthread([&] {
+        whole = extract(deep, "https://a.example/", false).markdown;
+        (void)extract(deep, "https://a.example/", true);
+    }).join();
+    // Text that the deepest level leaves in a table outside any cell is none of the page's.
+    CHECK((whole.contains("bottom") || std::string_view(level).starts_with("<table>")));
 }
 
 TEST_CASE("entities decode, unknown ones stay literal", "[tools][web][html]") {

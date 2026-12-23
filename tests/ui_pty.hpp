@@ -4,13 +4,12 @@
 // parent types into the master side and reads what the child drew. RAII: the destructor kills
 // and reaps the child and closes both ends.
 
+#include "support/platform.hpp"
 #include <poll.h>
-#include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
-#include <utmp.h>
 
 #include <array>
 #include <chrono>
@@ -64,20 +63,30 @@ public:
     ~PtyChild() {
         if (pid_ > 0 && !reaped_) {
             ::kill(pid_, SIGKILL);
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
         }
+        // Before the wait: on macOS a process ends only once its terminal took what it wrote, or is
+        // gone.
         if (master_ >= 0) {
             ::close(master_);
         }
         if (slave_ >= 0) {
             ::close(slave_);
         }
+        if (pid_ > 0 && !reaped_) {
+            int status = 0;
+            ::waitpid(pid_, &status, 0);
+        }
     }
 
     [[nodiscard]] bool ok() const { return pid_ > 0; }
 
-    [[nodiscard]] int slave() const { return slave_; } // to inspect the tty's termios
+    // To ask for the terminal's mode and size, after the child's end too. It leads the terminal's
+    // session, and macOS then takes the child's side away from all who have it open.
+#if defined(__APPLE__)
+    [[nodiscard]] int terminal() const { return master_; }
+#else
+    [[nodiscard]] int terminal() const { return slave_; }
+#endif
 
     [[nodiscard]] const std::string& output() const { return output_; }
 

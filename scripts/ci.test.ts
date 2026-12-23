@@ -36,6 +36,7 @@ test('bin/ci --list marks the legs CI runs for this change, and why', () => {
     'lint             job    a CI job of its own',
     'revert-guard     job    a CI job of its own',
     'fuzz             job    a CI job of its own',
+    'macos            job    a CI job of its own',
     'release-bench    job    release.yml',
     'release-budgets  job    release.yml',
     'scope: tests/net_test.cpp: tests only, no bench; tidy: 1 file(s), 1 leg(s)',

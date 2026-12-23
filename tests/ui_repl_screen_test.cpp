@@ -33,6 +33,13 @@ using V = std::vector<std::string>;
 
 namespace {
 
+// How the line editor ends a row that goes on in the next.
+#if defined(__APPLE__)
+constexpr std::string_view kGoesOn = "↵";
+#else
+constexpr std::string_view kGoesOn = "←";
+#endif
+
 std::string rule(std::size_t cols) {
     return text::repeat("─", cols);
 }
@@ -96,8 +103,8 @@ struct Stop {
 // lol's own loop around the prompt, without a session.
 int repl_child(const V& commands, bool asks_first, Stop how = {}) {
     sigset_t wakes{};
-    ::sigemptyset(&wakes);
-    ::sigaddset(&wakes, SIGCONT);
+    sigemptyset(&wakes);
+    sigaddset(&wakes, SIGCONT);
     if (how.late) {
         ::pthread_sigmask(SIG_BLOCK, &wakes, nullptr); // for the threads to come, too
     }
@@ -124,6 +131,11 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
             if (how.late && handler.woken()) {
                 std::this_thread::sleep_for(100ms);
                 ::pthread_sigmask(SIG_UNBLOCK, &wakes, nullptr);
+#if defined(__APPLE__)
+                // The one that came while all threads blocked it is the main thread's there, for
+                // good: this one gets its own.
+                ::pthread_kill(::pthread_self(), SIGCONT);
+#endif
                 how.late = false;
             }
             if (pollfd p{.fd = how.when, .events = POLLIN, .revents = 0}; ::poll(&p, 1, 0) > 0) {
@@ -333,13 +345,13 @@ TEST_CASE("ui repl: an input longer than the window keeps to its rows", "[ui][pt
     }
     window.type(letters);
     const auto row = [](char c, bool last = false) {
-        return "  " + std::string(16, c) + (last ? "" : "←");
+        return "  " + std::string(16, c) + (last ? "" : std::string{kGoesOn});
     };
     REQUIRE(
         window.shows({rule(20), row('c'), row('d'), row('e'), row('f'), row('g', true), rule(20)}));
     window.type("\x1b[1;5H"); // Ctrl-Home
     REQUIRE(window.shows({rule(20),
-                          "❯ " + std::string(16, 'a') + "←",
+                          "❯ " + std::string(16, 'a') + std::string{kGoesOn},
                           row('b'),
                           row('c'),
                           row('d'),
@@ -358,8 +370,11 @@ TEST_CASE("ui repl: the input is laid out for the new window at once", "[ui][pty
     window.type("abcdefghijklmnopqrstuvwxyz\x1b[H"); // the cursor goes back to its start
     REQUIRE(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
     window.resize(12, 20);
-    CHECK(window.shows(text +
-                       V{rule(20), "❯ abcdefghijklmnop←", "  qrstuvwxyz", rule(20), "status"}));
+    CHECK(window.shows(text + V{rule(20),
+                                "❯ abcdefghijklmnop" + std::string{kGoesOn},
+                                "  qrstuvwxyz",
+                                rule(20),
+                                "status"}));
     window.resize(20, 40);
     CHECK(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
     window.type("X"); // where the cursor was all along

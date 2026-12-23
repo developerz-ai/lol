@@ -1,6 +1,7 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 
+#include "support/platform.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 #include "ui_pty.hpp"
@@ -458,14 +459,10 @@ TEST_CASE("a child starts with no signal blocked even when the spawning thread b
     asio::io_context io;
     sigset_t usr1;
     sigset_t old;
-    ::sigemptyset(&usr1);
-    ::sigaddset(&usr1, SIGUSR1);
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
     REQUIRE(::pthread_sigmask(SIG_BLOCK, &usr1, &old) == 0);
-    auto c = Child::spawn(
-        io.get_executor(),
-        SpawnSpec{.argv = {"grep", "-q", "^SigBlk:[[:space:]]*0*$", "/proc/self/status"},
-                  .cwd = "/",
-                  .env = child_environment({})});
+    auto c = Child::spawn(io.get_executor(), sh(lol::test::kNoSignalBlocked));
     REQUIRE(::pthread_sigmask(SIG_SETMASK, &old, nullptr) == 0);
     REQUIRE(c);
     CHECK(lol::test::run(io, (*c)->wait()) == 0);
@@ -476,8 +473,7 @@ TEST_CASE("a child inherits no descriptor lol opened without CLOEXEC", "[tools][
     // No O_CLOEXEC, as some libraries do; closed on every exit, a failed REQUIRE included.
     const lol::tools::UniqueFd leaked(::open("/dev/null", O_RDONLY));
     REQUIRE(leaked);
-    auto c =
-        Child::spawn(io.get_executor(), sh(std::format("test -e /proc/self/fd/{}", leaked.get())));
+    auto c = Child::spawn(io.get_executor(), sh(std::format("test -e /dev/fd/{}", leaked.get())));
     REQUIRE(c);
     CHECK(lol::test::run(io, (*c)->wait()) == 1);
 }
@@ -487,8 +483,7 @@ TEST_CASE("a child starts with SIGPIPE at its default even when lol ignores it",
     asio::io_context io;
     const lol::test::ScopedSignal ignored(SIGPIPE, SIG_IGN); // back on every exit
     REQUIRE(ignored.ok());
-    auto c =
-        Child::spawn(io.get_executor(), sh("grep -q '^SigIgn:[[:space:]]*0*$' /proc/self/status"));
+    auto c = Child::spawn(io.get_executor(), sh(lol::test::kNoSignalIgnored));
     REQUIRE(c);
     CHECK(lol::test::run(io, (*c)->wait()) == 0);
 }

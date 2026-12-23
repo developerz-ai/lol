@@ -36,6 +36,10 @@ source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
+  if [[ $OSTYPE == darwin* ]]; then
+    echo "bin/setup: brew install cmake ninja llvm@22 ccache pkgconf; and bun: brew install oven-sh/bun/bun" >&2
+    exit 75
+  fi
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
   echo "bin/setup: bun (the bin/ scripts' runtime): curl -fsSL https://bun.sh/install | bash" >&2
   exit 75
@@ -45,12 +49,13 @@ fi
 # leg) for ever, and one dropped connection must not fail it. Before each try $retry_clean, a path
 # a cut try left behind, is removed.
 retry_clean=
+limit=$(command -v timeout || echo tests/support/macos-bin/timeout) # a Mac has none
 tries() {
   local what=$1 n
   shift
   for n in 1 2 3; do
     if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
-    timeout 300 "$@" && return 0
+    "$limit" 300 "$@" && return 0
     echo "bin/setup: $what failed (try $n of 3)" >&2
   done
   if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
@@ -74,8 +79,9 @@ if [[ ! -d $vcpkg_root/.git ]]; then
   retry_clean=$stage/vcpkg
   tries "cloning vcpkg" git clone --quiet https://github.com/microsoft/vcpkg "$stage/vcpkg"
   retry_clean=
-  if [[ -d $vcpkg_root ]]; then rmdir "$vcpkg_root"; fi
-  mv -T "$stage/vcpkg" "$vcpkg_root"
+  # rename(2) itself, over an empty directory: mv would move into one another setup just made, and
+  # its -T is GNU's.
+  bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$stage/vcpkg" "$vcpkg_root"
 fi
 # The manifest's builtin-baseline must be reachable in the vcpkg clone.
 if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then

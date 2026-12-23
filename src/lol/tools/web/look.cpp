@@ -1,5 +1,6 @@
 #include "lol/tools/web/look.hpp"
 
+#include "lol/os/places.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
@@ -801,7 +802,7 @@ asio::awaitable<void> Browser::close() {
 
 asio::awaitable<bool> has_root(SpawnHooks hooks, std::vector<std::string> secret_env) {
     constexpr std::chrono::milliseconds kPatience{5'000}; // sudo may ask a server for its rules
-    if (::geteuid() == 0) {
+    if (!os::kBrowserNeedsRoot || ::geteuid() == 0) {
         co_return true;
     }
     SpawnSpec spec{.argv = {"sudo", "-n", "true"},
@@ -818,10 +819,13 @@ std::string no_browser(std::string_view why, std::string_view fix, bool rooted) 
                            "on without, and say in your report that nobody has seen the pages",
                            why);
     }
-    return std::format("{}: as root, npx playwright {}; without root, use a browser MCP tool if "
-                       "you have one, else go on without a browser and say so in your report",
-                       why,
-                       fix);
+    return std::format(
+        "{}: {}npx playwright {}; {}use a browser MCP tool if you have one, else go on "
+        "without a browser and say so in your report",
+        why,
+        os::kBrowserNeedsRoot ? "as root, " : "",
+        fix,
+        os::kBrowserNeedsRoot ? "without root, " : "or ");
 }
 
 std::filesystem::path find_browser() {
@@ -831,18 +835,23 @@ std::filesystem::path find_browser() {
             return p;
         }
     }
+    for (const std::filesystem::path app : os::kBrowsers) {
+        if (::access(app.c_str(), X_OK) == 0) {
+            return app;
+        }
+    }
     const char* home = std::getenv("HOME"); // NOLINT(concurrency-mt-unsafe): read-only after start
     if (home == nullptr) {
         return {};
     }
     std::error_code ec;
-    const auto cache = std::filesystem::path(home) / ".cache" / "ms-playwright";
+    const auto cache = std::filesystem::path(home) / os::kPlaywrightCache;
     std::filesystem::path best;
     for (const auto& e : std::filesystem::directory_iterator(cache, ec)) {
         if (!e.path().filename().string().starts_with("chromium-")) {
             continue; // not chromium_headless_shell: it cannot outline the same way
         }
-        for (const auto* sub : {"chrome-linux64/chrome", "chrome-linux/chrome"}) {
+        for (const auto sub : os::kPlaywrightChrome) {
             auto exe = e.path() / sub;
             if (::access(exe.c_str(), X_OK) == 0 && (best.empty() || exe > best)) {
                 best = std::move(exe); // the newest download

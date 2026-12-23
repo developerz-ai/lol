@@ -2,6 +2,7 @@
 
 #include "lol/app/guard.hpp"
 #include "lol/app/secret_env.hpp"
+#include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/tools/process.hpp"
 
@@ -230,12 +231,12 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
     }
     std::array<int, 2> out_pipe{-1, -1};
     std::array<int, 2> err_pipe{-1, -1};
-    if (::pipe2(out_pipe.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(out_pipe.data(), O_CLOEXEC) != 0) {
         return std::unexpected(errno_text("pipe", errno));
     }
     Fd out_read{out_pipe[0]};
     Fd out_write{out_pipe[1]};
-    if (::pipe2(err_pipe.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(err_pipe.data(), O_CLOEXEC) != 0) {
         return std::unexpected(errno_text("pipe", errno));
     }
     Fd err_read{err_pipe[0]};

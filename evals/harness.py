@@ -372,6 +372,13 @@ TAIL = 4000
 def session_members(sid: int) -> list[int]:
     """Every live process in session `sid` (field 6 of /proc/<pid>/stat)."""
     out = []
+    if not os.path.isdir("/proc"):  # macOS
+        listed = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, check=True)
+        for pid in listed.stdout.split():
+            with contextlib.suppress(ProcessLookupError):
+                if os.getsid(int(pid)) == sid:
+                    out.append(int(pid))
+        return out
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue

@@ -314,6 +314,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     expect(jobBody(ci, 'changes')).toContain('bun scripts/ci-scope.ts');
     const check = jobBody(ci, 'check');
     expect(check).toContain(`[[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0`);
+    expect(jobBody(ci, 'macos')).toContain("needs.changes.outputs.legs != '[]'");
     expect(check).toContain('[[ $CHANGES == success ]] ||');
   });
 
@@ -331,6 +332,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
       LINT: 'success',
       CHANGES: 'success',
       BUILD: 'success',
+      MACOS: 'success',
       GUARD: 'success',
       ACTION: 'success',
       FORK: 'false',
@@ -345,7 +347,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
 
   test('check: red when any job is not green, whatever the others say', async () => {
     expect(await verdict({})).toBe(0);
-    for (const job of ['LINT', 'CHANGES', 'BUILD', 'GUARD', 'ACTION'])
+    for (const job of ['LINT', 'CHANGES', 'BUILD', 'MACOS', 'GUARD', 'ACTION'])
       for (const result of ['failure', 'cancelled', 'skipped', ''])
         expect({ job, result, code: await verdict({ [job]: result }) }).toEqual({
           job,
@@ -355,7 +357,7 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
   });
 
   test('check: what may be skipped, and when', async () => {
-    expect(await verdict({ BUILD: 'skipped', LEGS: '[]' })).toBe(0); // no leg to run
+    expect(await verdict({ BUILD: 'skipped', MACOS: 'skipped', LEGS: '[]' })).toBe(0); // no leg to run
     expect(await verdict({ ACTION: 'skipped', FORK: 'true' })).toBe(0); // it starts nothing there
     expect(await verdict({ GUARD: 'skipped', GITHUB_EVENT_NAME: 'push' })).toBe(0);
     const warm = { WARM: 'true', LINT: 'skipped', ACTION: 'skipped', GUARD: 'skipped' };
@@ -595,8 +597,9 @@ esac`,
     ] as const) {
       const cwd = mkdtempSync(join(scratch, 'publish-'));
       mkdirSync(join(cwd, 'passed'));
-      for (const arch of ['x86_64', 'aarch64'])
-        writeFileSync(join(cwd, 'passed', `passed-linux-${arch}`), 'candidates/8\n');
+      for (const target of ['linux-x86_64', 'linux-aarch64'])
+        writeFileSync(join(cwd, 'passed', `passed-${target}`), 'candidates/9\ncandidates/8\n');
+      writeFileSync(join(cwd, 'passed', 'passed-macos-aarch64'), 'candidates/8\n'); // it decides
       mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
       writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
       writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
@@ -610,6 +613,18 @@ esac`,
       const r = await run(['bash', '-e', '-c', pick], { cwd });
       expect({ now, code: r.code }).toEqual({ now, code });
     }
+  });
+
+  test('release.yml: every target is built, signed for, tried by the old lol and verified', () => {
+    const targets = 'linux-x86_64 linux-aarch64 macos-aarch64';
+    expect(jobBody(release, 'build-macos')).toContain('sh ci/build-macos.sh');
+    const sign = jobBody(release, 'sign');
+    expect(sign).toContain(`for target in ${targets}; do`);
+    expect(sign).toContain('sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"');
+    expect(jobBody(release, 'publish')).toContain(`for target in ${targets}; do`);
+    for (const target of targets.split(' '))
+      expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
+    expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {

@@ -55,7 +55,7 @@ class Notes(http.server.BaseHTTPRequestHandler):
         return name
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        return json.loads(self.sent or b"{}")
 
     def do_GET(self):
         me = self.account()
@@ -66,6 +66,8 @@ class Notes(http.server.BaseHTTPRequestHandler):
         self.answer(200, load().get(me, []))
 
     def do_POST(self):
+        # Read whatever the answer is: with some of it unread, a Mac's client may never get that.
+        self.sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/accounts":
             return self.sign_up()
         me = self.account()

@@ -99,7 +99,8 @@ private:
 // puts in ~/.cache/ms-playwright); empty when there is none.
 [[nodiscard]] std::filesystem::path find_browser();
 
-// Can this run install system packages: it is root, or `sudo` works without a password?
+// Can this run install what a browser needs: it is root, `sudo` works without a password, or, on
+// macOS, neither is needed?
 [[nodiscard]] boost::asio::awaitable<bool> has_root(SpawnHooks hooks,
                                                     std::vector<std::string> secret_env);
 

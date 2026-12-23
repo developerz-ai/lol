@@ -35,7 +35,7 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
 
   test('a script job runs exactly what bin/ci runs for it', () => {
     for (const [job, argv] of Object.entries(CI_SCRIPT_JOBS)) {
-      const runs = jobRuns(workflow, job).filter((r) => /^(bin|ci)\//.test(r));
+      const runs = jobRuns(workflow, job).filter((r) => /^(bin|ci)\/(?!setup$)/.test(r));
       expect({ job, runs: runs.length }).toEqual({ job, runs: 1 });
       expect(`${runs[0]} `).toStartWith(`${argv.join(' ')} `);
     }
@@ -129,7 +129,7 @@ describe('release.yml jobs bin/ci reproduces', () => {
       const runs = jobRuns(release, job.replace(/^release-/, ''));
       expect(runs).toEqual([argv.join(' ')]);
     }
-    expect(release).toMatch(/needs: \[build, bench\]/);
+    expect(release).toMatch(/needs: \[build, build-macos, bench\]/);
   });
 });
 

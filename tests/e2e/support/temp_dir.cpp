@@ -1,5 +1,7 @@
 #include "temp_dir.hpp"
 
+#include <unistd.h>
+
 #include <cerrno>
 #include <cstdlib>
 #include <format>
