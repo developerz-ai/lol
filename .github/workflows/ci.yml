@@ -9,6 +9,10 @@ on:
     - cron: "17 3 * * *"
   # The nightly by hand (`gh workflow run ci.yml`): every leg, tidy over every file.
   workflow_dispatch:
+  # warm.yml, on a push to main: the legs whose verdict the merge took from its PR, for their caches.
+  workflow_call:
+    inputs:
+      warm: { type: boolean, required: true }
 
 concurrency:
   # A PR gets one group: a newer push cancels the superseded run.
@@ -70,6 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LOL_PUSH_BEFORE: ${{ github.event.before }}
+          LOL_WARM: ${{ inputs.warm }}
         run: |
           set -euo pipefail
           bun scripts/ci-scope.ts | tee -a "$GITHUB_OUTPUT"
@@ -467,7 +472,7 @@ jobs:
   # verdict (the gate and the fuzz run); a push to main notices a nightly that has not run for
   # 36 h. Grades nothing.
   nightly:
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.warm
     needs: [check, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

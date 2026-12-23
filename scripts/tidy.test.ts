@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
+import { TIDY_MAJOR } from './lib/llvm';
 import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
 import {
   compileEntries,
@@ -84,6 +85,17 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 const put = (path: string, text: string): void => {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
+};
+
+/** A clang-tidy that finds the self-test's planted error unless a NOLINT hides it. */
+const honest: Handler = (argv, options) => {
+  if (argv.includes('-MF')) return { code: 1 };
+  const canary = argv.find((a) => a.endsWith('src/canary.cpp'));
+  if (canary === undefined) return {};
+  const path = resolve(options.cwd ?? '/', canary);
+  return readFileSync(path, 'utf8').includes('NOLINT')
+    ? {}
+    : { code: 1, stdout: `${path}:1:32: error: Dereference [clang-analyzer-core]\n` };
 };
 
 /** A checkout whose clang-tidy answers `reply` for a file; `during` runs while it analyses. */
@@ -264,15 +276,6 @@ describe('lint', () => {
 });
 
 describe('the self-test', () => {
-  /** A clang-tidy that finds the planted error unless a NOLINT hides it. */
-  const honest: Handler = (argv, options) => {
-    if (argv.includes('-MF')) return { code: 1 };
-    const canary = argv.find((a) => a.endsWith('src/canary.cpp')) ?? '';
-    const path = resolve(options.cwd ?? '/', canary);
-    return readFileSync(path, 'utf8').includes('NOLINT')
-      ? {}
-      : { code: 1, stdout: `${path}:1:32: error: Dereference [clang-analyzer-core]\n` };
-  };
   const deps = { tool: 'clang-tidy', toolFiles: [], seen: new Files(), env: {}, jobs: 1 };
 
   test('a cache that cannot work here is said, never red', async () => {
@@ -384,8 +387,14 @@ describe('the command line', () => {
     const at = join(root, 'src/new.cpp');
     put(at, '');
     let made = 0;
+    const linted: string[] = [];
     const lintNew = (argv: string[], holds: string) => {
-      const { run } = fakeRunner(() => undefined);
+      const { run } = fakeRunner((command, options) => {
+        if (command.includes('--quiet')) linted.push(command.at(-1) ?? '');
+        return command.includes('--version')
+          ? { stdout: `LLVM version ${TIDY_MAJOR}.1.0\n` }
+          : honest(command, options);
+      });
       const configure = async (): Promise<void> => {
         made += 1;
         const entries = holds === '' ? [] : [{ directory: root, file: holds, command: 'g++' }];
@@ -397,7 +406,9 @@ describe('the command line', () => {
     const lacking = (await lintNew(['src/new.cpp'], '')) as ScriptExit;
     expect(made).toBe(1); // it is in no build: said, not tried again
     expect(lacking.message).toContain('src/new.cpp is not in build/debug');
-    await lintNew(['src/new.cpp'], at);
+    linted.length = 0;
+    expect(await lintNew(['src/new.cpp'], at)).toBe(0);
+    expect(linted).toContain('src/new.cpp');
     expect(made).toBe(2);
     await lintNew(['src/new.cpp'], at); // there by now
     expect(made).toBe(2);

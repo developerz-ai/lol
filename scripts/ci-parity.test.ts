@@ -145,7 +145,8 @@ describe('tool versions', () => {
 export const unpinnedActions = (text: string): string[] =>
   [...text.matchAll(/^\s*(?:- )?uses: (.*)$/gm)]
     .map((m) => (m[1] ?? '').trim())
-    .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref));
+    .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref))
+    .filter((ref) => !/^\.\/\.github\/workflows\/[\w.-]+$/.test(ref)); // this commit's own
 
 /** The files GitHub runs as workflows: both extensions count. */
 export const workflowFiles = (names: readonly string[]): string[] =>
@@ -165,6 +166,7 @@ describe('every action is pinned to a commit', () => {
       '        uses: actions/cache/save@55cc834',
       '      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6',
       '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      '    uses: ./.github/workflows/ci.yml',
     ].join('\n');
     expect(unpinnedActions(text)).toEqual([
       'actions/checkout@v7',

@@ -49,12 +49,16 @@ const step = (body: string, name: string): string =>
 describe('ci/apt-tools.sh (CI11)', () => {
   const script = join(root, 'ci', 'apt-tools.sh');
 
+  const strict = '-o APT::Update::Error-Mode=any update';
   const get =
     'apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
   const install = `${get} install -y --no-install-recommends --fix-broken`;
 
-  /** `cached`: packages GitHub's cache restored; `broken`: they do not install. */
-  async function apt(o: { updateFailures?: number; cached?: string[]; broken?: boolean } = {}) {
+  /** `cached`: packages GitHub's cache restored; `broken`: they do not install. The offline install
+   * also fails, as apt's does, when a package asked for by name is not among them. */
+  async function apt(
+    o: { updateFailures?: number; cached?: readonly string[]; broken?: boolean } = {},
+  ) {
     const dir = mkdtempSync(join(scratch, 'apt-'));
     const [sources, archives, debs] = ['sources', 'archives', 'debs'].map((d) => join(dir, d));
     for (const d of [sources, archives]) mkdirSync(d as string);
@@ -71,9 +75,9 @@ describe('ci/apt-tools.sh (CI11)', () => {
     const f = fakes({
       sudo: 'exec "$@"',
       'apt-get': `case "$*" in
-  *State::Lists*) exit ${o.broken ? 1 : 0} ;;
+  *State::Lists*) for p in ninja-build clang-19; do [ -e '${debs}/'$p.deb ] || exit 100; done; exit ${o.broken ? 1 : 0} ;;
   *update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${o.updateFailures ?? 0} ] ;;
-  *--download-only*) : > '${archives}/clang-19.deb' ;;
+  *--download-only*) [ "$(wc -l < '${count}')" -gt ${o.updateFailures ?? 0} ] || exit 100; : > '${archives}/clang-19.deb' ;;
 esac`,
       sleep: '',
     });
@@ -99,7 +103,7 @@ esac`,
     const r = await apt();
     expect(r.code).toBe(0);
     expect(r.calls).toEqual([
-      `${get} update`,
+      `${get} ${strict}`,
       `${install} --download-only ninja-build clang-19`,
       `${install} ninja-build clang-19`,
     ]);
@@ -109,34 +113,102 @@ esac`,
   });
 
   test('cached packages go in without a mirror', async () => {
-    const r = await apt({ cached: ['a.deb', 'b.deb'] });
+    const r = await apt({ cached: ['clang-19.deb', 'libz.deb', 'ninja-build.deb'] });
     expect(r.code).toBe(0);
     expect(r.calls).toHaveLength(1);
-    expect(r.calls[0]).toMatch(/ -o Dir::State::Lists=\S+ \S+a\.deb \S+b\.deb$/);
+    expect(r.calls[0]).toMatch(
+      / -o Dir::State::Lists=\S+ \S+clang-19\.deb \S+libz\.deb \S+ninja-build\.deb ninja-build clang-19$/,
+    );
   });
 
-  test('cached packages that do not install are dropped and fetched anew', async () => {
-    const r = await apt({ cached: ['old.deb'], broken: true });
+  test.each([
+    { cached: ['clang-19.deb', 'ninja-build.deb'], broken: true }, // for another image, say
+    { cached: ['ninja-build.deb'] }, // one asked for is missing
+  ])('cached packages that do not install are dropped and fetched anew: %j', async (o) => {
+    const r = await apt(o);
     expect(r.code).toBe(0);
     expect(r.calls.at(-1)).toBe(`${install} ninja-build clang-19`);
     expect(r.debs).toEqual(['clang-19.deb']);
   });
 
-  test('a failed update is tried twice more, past the first mirror, then the step fails', async () => {
+  test('a failed update is tried twice more, past the first mirror; then the download decides', async () => {
     const twice = await apt({ updateFailures: 2 });
     expect(twice.code).toBe(0);
     expect(twice.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
     expect(twice.mirrors).toBe('https://archive.example\n');
+    // One of the image's own sources is down: what lol needs may be there all the same.
+    const other = await apt({ updateFailures: 3 });
+    expect(other.code).toBe(0);
+    expect(other.calls.filter((c) => c.endsWith(' update')).at(-1)).toBe(`${get} update`);
     const never = await apt({ updateFailures: 9 });
     expect(never.code).not.toBe(0);
-    expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
-    expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
+    expect(never.calls.at(-1)).toContain('--download-only');
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
+    expect(never.stderr).toContain('apt-tools: the download failed 3 times');
   });
 
   test('the build legs install through it', () => {
     expect(step(jobBody(ci, 'build'), 'Install tools')).toContain('ci/apt-tools.sh');
     expect(ci).not.toMatch(/apt-get (update|install)/);
+  });
+});
+
+describe('ci/llvm-apt.sh', () => {
+  const script = join(root, 'ci', 'llvm-apt.sh');
+  const pinned = '6084F3CF814B57C1CF12EFD515CF4D18AF4F7421';
+  const suite = 'llvm-toolchain-noble-22';
+
+  /** `keys`: the primary keys in what apt.llvm.org sends; `sources`: files there before. */
+  async function add(keys: readonly string[], sources: Record<string, string> = {}, etc = '') {
+    const dir = etc || mkdtempSync(join(scratch, 'llvm-'));
+    mkdirSync(join(dir, 'sources.list.d'), { recursive: true });
+    for (const [name, text] of Object.entries(sources))
+      writeFileSync(join(dir, 'sources.list.d', name), text);
+    writeFileSync(join(dir, 'os-release'), 'VERSION_CODENAME=noble\n');
+    const f = fakes({
+      sudo: 'exec "$@"',
+      curl: `for to; do :; done; printf '%s\\n' ${keys.join(' ')} > "$to"`,
+      // The colon records of each key: a primary one and its subkey.
+      gpg: `for file; do :; done; while read -r k; do printf 'pub:::\\nfpr:::::::::%s:\\nsub:::\\nfpr:::::::::SUB:\\n' "$k"; done < "$file"`,
+    });
+    const env = {
+      PATH: `${f.dir}:${process.env['PATH']}`,
+      APT_ETC_DIR: dir,
+      OS_RELEASE: join(dir, 'os-release'),
+    };
+    const r = await run(['bash', script, '22'], { env });
+    const list = join(dir, 'sources.list.d', 'lol-llvm-22.list');
+    const fetched = f.calls().some((c) => c.startsWith('curl '));
+    return { ...r, dir, fetched, list: existsSync(list) ? readFileSync(list, 'utf8') : undefined };
+  }
+
+  test('the repository is bound to the pinned key; a second run changes nothing', async () => {
+    const first = await add([pinned]);
+    expect(first.code).toBe(0);
+    expect(first.list).toBe(
+      `deb [signed-by=${first.dir}/keyrings/lol-llvm.asc] https://apt.llvm.org/noble/ ${suite} main\n`,
+    );
+    const second = await add(['OTHER'], {}, first.dir);
+    expect({ code: second.code, fetched: second.fetched }).toEqual({ code: 0, fetched: false });
+    // Not when somebody put a second key beside it since.
+    writeFileSync(join(first.dir, 'keyrings/lol-llvm.asc'), `${pinned}\nOTHER\n`);
+    expect((await add([pinned], {}, first.dir)).fetched).toBe(true);
+  });
+
+  test('another key, or a second one beside the pinned, adds nothing', async () => {
+    for (const keys of [['OTHER'], [pinned, 'OTHER'], []]) {
+      const r = await add(keys);
+      expect({ keys, code: r.code, list: r.list }).toEqual({ keys, code: 1, list: undefined });
+      expect(r.stderr).toContain('nothing added');
+    }
+  });
+
+  test("somebody else's entry for the suite is named, not taken for checked", async () => {
+    const line = `deb https://apt.llvm.org/noble/ ${suite} main\n`;
+    const r = await add([pinned], { 'theirs.list': line });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`theirs.list has ${suite} already`);
+    expect((await add([pinned], { 'off.list': `# ${line}` })).code).toBe(0);
   });
 });
 

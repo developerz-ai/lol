@@ -74,6 +74,22 @@ test('the C twin of a compiler given as a path is in the same directory, not the
   expect(ccFor('/opt/g++/bin/clang++-19')).toBe('/opt/g++/bin/clang-19');
 });
 
+test('configureLine: needVcpkg() adds VCPKG_ROOT for the children, the line is for the shell', () => {
+  const code = `import { configureLine, needVcpkg } from ${JSON.stringify(join(import.meta.dir, 'toolchain.ts'))};
+needVcpkg('x'); console.log(process.env.VCPKG_ROOT, configureLine('debug'));`;
+  const home = mkdtempSync(join(tmpdir(), 'lol home-'));
+  try {
+    mkdirSync(join(home, '.cache/lol-vcpkg'), { recursive: true });
+    writeFileSync(join(home, '.cache/lol-vcpkg/vcpkg'), '');
+    const env = { PATH: process.env['PATH'] ?? '', HOME: home };
+    const at = `${home}/.cache/lol-vcpkg`;
+    const { stdout } = Bun.spawnSync([process.execPath, '-e', code], { env });
+    expect(stdout.toString()).toBe(`${at} VCPKG_ROOT="${at}" cmake --preset debug\n`); // a blank in it
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('configureLine: works in a shell without VCPKG_ROOT, and for a seat', () => {
   expect(configureLine('asan', { VCPKG_ROOT: '/v' })).toBe('cmake --preset asan');
   expect(configureLine('debug', { HOME: '/h' })).toBe(

@@ -408,9 +408,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
     db = compileEntries(root, build);
   }
   if (db === undefined)
-    throw refuse(
-      `${SCRIPT}: no build/${preset}/compile_commands.json: ${configureLine(preset, env)}`,
-    );
+    throw refuse(`${SCRIPT}: no build/${preset}/compile_commands.json: ${configureLine(preset)}`);
   const targets = new Map<string, readonly CompileEntry[]>();
   for (const file of all ? await allSources(new Git(run, root)) : named) {
     const entries = db.get(file);
@@ -421,7 +419,7 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
       throw refuse(
         `${SCRIPT}: ${file} is not in build/${preset}/compile_commands.json, so clang-tidy cannot check it` +
           (existsSync(join(root, file))
-            ? `: newer than the build files? ${configureLine(preset, env)}`
+            ? `: newer than the build files? ${configureLine(preset)}`
             : ''),
       );
     else say(`${file} is not built by the ${preset} preset, not checked here`);

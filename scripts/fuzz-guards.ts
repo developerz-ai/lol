@@ -53,14 +53,22 @@ export function added(output: string, workers: number): Tally | undefined {
     .filter((line) => line.startsWith('{'))
     .map((line) => JSON.parse(line) as Tally);
   if (all.length !== workers) return undefined;
-  const sum = (key: 'ran' | 'refused' | 'needless'): number =>
+  const sum = (key: 'ran' | 'refused' | 'needless' | 'lost'): number =>
     all.reduce((n, tally) => n + tally[key], 0);
   return {
     ran: sum('ran'),
     refused: sum('refused'),
     needless: sum('needless'),
+    lost: sum('lost'),
     losses: all.flatMap((tally) => tally.losses),
   };
+}
+
+/** `commands` over `workers` seeds from `seed` on, to the last one: each seed with its share. */
+export function shares(commands: number, seed: number, workers: number): [number, number][] {
+  const n = Math.min(workers, commands);
+  const [each, rest] = [Math.floor(commands / n), commands % n];
+  return Array.from({ length: n }, (_, k) => [seed + k, each + (k < rest ? 1 : 0)]);
 }
 
 /** /usr of this machine, read-only: its find, git and bash are what a user has, and the probe finds
@@ -69,11 +77,11 @@ export function dockerArgs(o: {
   readonly bun: string;
   readonly script: string;
   readonly probe: string;
-  readonly seed: number;
-  readonly workers: number;
-  readonly each: number;
+  /** Each worker's seed and number of commands. */
+  readonly work: readonly (readonly [number, number])[];
 }): string[] {
-  const line = `for s in $(seq ${o.seed} ${o.seed + o.workers - 1}); do /fuzz/bun /fuzz/scripts/lib/guard-fuzz.ts /fuzz/probe "$s" ${o.each} & done; wait`;
+  const worker = '/fuzz/bun /fuzz/scripts/lib/guard-fuzz.ts /fuzz/probe';
+  const line = `${o.work.map(([seed, count]) => `${worker} ${seed} ${count} & `).join('')}wait`;
   return [
     'docker',
     'run',
@@ -111,31 +119,28 @@ if (import.meta.main) {
     await holds.build('debug');
     await configure(steps, root, 'debug', cxx);
     await build(steps, root, 'debug', ['lol_guard_probe']);
-    const workers = jobs(process.env, availableParallelism());
-    const each = Math.ceil(options.commands / workers);
+    const work = shares(options.commands, options.seed, jobs(process.env, availableParallelism()));
     await steps.step(
       'fuzz',
       dockerArgs({
         bun: realpathSync(process.execPath),
         script: join(root, 'scripts'),
         probe: join(buildDir(root, 'debug'), 'lol_guard_probe'),
-        seed: options.seed,
-        workers,
-        each,
+        work,
       }),
       { cwd: root, heavy: true },
     );
-    const tally = added(await Bun.file(steps.logFor('fuzz') ?? '').text(), workers);
+    const tally = added(await Bun.file(steps.logFor('fuzz') ?? '').text(), work.length);
     if (tally === undefined) {
       await steps.summary('red', 'a worker did not finish: see the log');
       return EXIT.red;
     }
-    for (const { command, gone } of tally.losses)
-      process.stdout.write(`lost ${gone.slice(0, 3).join(', ')}: ${command}\n`);
-    const red = tally.losses.length > 0;
+    for (const { seed, nth, command, gone } of tally.losses)
+      process.stdout.write(`lost ${gone.join(', ')} (seed ${seed}, command ${nth}): ${command}\n`);
+    const red = tally.lost > 0;
     await steps.summary(
       red ? 'red' : 'green',
-      `${tally.ran} ran, ${tally.refused} refused (${tally.needless} without need), ${tally.losses.length} lost`,
+      `${tally.ran} ran, ${tally.refused} refused (${tally.needless} without need), ${tally.lost} lost`,
     );
     return red ? EXIT.red : EXIT.ok;
   });

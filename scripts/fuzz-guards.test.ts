@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { added, dockerArgs, fuzzOptions } from './fuzz-guards';
+import { added, dockerArgs, fuzzOptions, shares } from './fuzz-guards';
 import type { ScriptExit } from './lib/exit';
 import { commandOf, fuzz, numbers } from './lib/guard-fuzz';
 
@@ -40,7 +40,7 @@ describe('the commands', () => {
 });
 
 test('outside its container it runs nothing', async () => {
-  const error = await fuzz('/bin/false', '/nowhere', 1, 1).catch((e: unknown) => e);
+  const error = await fuzz('/bin/false', '/nowhere', 1, 1, false).catch((e: unknown) => e);
   expect(String(error)).toContain('only in its container');
 });
 
@@ -49,27 +49,29 @@ test('the container has no network and sees the machine read-only', () => {
     bun: '/b/bun',
     script: '/r/scripts',
     probe: '/r/probe',
-    seed: 5,
-    workers: 3,
-    each: 10,
+    work: shares(20, 5, 3),
   });
   expect(args).toContain('--network=none');
   const mounts = args.filter((arg) => arg.startsWith('-v='));
   expect(mounts.length).toBe(4);
   expect(mounts.every((mount) => mount.endsWith(':ro'))).toBe(true);
-  expect(args.at(-1)).toContain('seq 5 7');
+  expect(args.at(-1)).toMatch(/probe 5 7 & \S.*probe 6 7 & \S.*probe 7 6 & wait$/);
+});
+
+test('the commands are shared out to the last one, and no worker is there for none', () => {
+  expect(shares(1, 4, 8)).toEqual([[4, 1]]);
+  expect(shares(10, 1, 4).map(([, count]) => count)).toEqual([3, 3, 2, 2]);
 });
 
 test('the workers add up; one that did not finish is no result', () => {
-  const one = '{"ran":2,"refused":3,"needless":1,"losses":[{"command":"rm x","gone":["x"]}]}';
+  const loss = { seed: 1, nth: 9, command: 'rm x', gone: ['x'] };
+  const one = JSON.stringify({ ran: 2, refused: 3, needless: 1, lost: 40, losses: [loss] });
   expect(added(`${one}\nnoise\n${one}\n`, 2)).toEqual({
     ran: 4,
     refused: 6,
     needless: 2,
-    losses: [
-      { command: 'rm x', gone: ['x'] },
-      { command: 'rm x', gone: ['x'] },
-    ],
+    lost: 80, // all of them are counted, the first are shown
+    losses: [loss, loss],
   });
   expect(added(one, 2)).toBeUndefined();
 });

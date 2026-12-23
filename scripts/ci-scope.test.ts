@@ -127,3 +127,14 @@ test('stdout is exactly the three output lines', () => {
       "why=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
   );
 });
+
+test('warm: the legs with a cache that a taken verdict left out, else none', () => {
+  const every = everyLeg(
+    ['lint', 'clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
+    'x',
+  );
+  const names = (out: string) =>
+    (JSON.parse(/^legs=(.*)$/m.exec(out)?.[1] ?? '') as { name: string }[]).map((l) => l.name);
+  expect(names(outputLines(every, 'https://run/1', true))).toEqual(['clang-19', 'tidy-1']);
+  expect(names(outputLines(every, undefined, true))).toEqual([]); // ci.yml builds on main itself
+});

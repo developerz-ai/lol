@@ -22,8 +22,22 @@ export interface Tally {
   readonly refused: number;
   /** Refused, though it would have deleted files of the run's own and none of the user's. */
   readonly needless: number;
-  readonly losses: readonly { readonly command: string; readonly gone: readonly string[] }[];
+  /** Commands the guard let through that took a file of the user's. */
+  readonly lost: number;
+  /** The first of them. */
+  readonly losses: readonly Loss[];
 }
+
+export interface Loss {
+  readonly seed: number;
+  /** The how manieth of the seed's commands. */
+  readonly nth: number;
+  readonly command: string;
+  readonly gone: readonly string[];
+}
+
+/** Of each worker: a guard that lets everything through would fill the memory with the rest. */
+const LOSSES_SHOWN = 20;
 
 // ---- the commands -------------------------------------------------------------------------------
 
@@ -240,9 +254,9 @@ export async function fuzz(
   work: string,
   seed: number,
   count: number,
+  contained = existsSync('/.dockerenv'),
 ): Promise<Tally> {
-  if (!existsSync('/.dockerenv'))
-    throw new Error('guard-fuzz deletes files: only in its container');
+  if (!contained) throw new Error('guard-fuzz deletes files: only in its container');
   const home = join(work, 'home');
   const root = join(home, 'repo');
   const pristine = join(work, 'pristine');
@@ -261,17 +275,18 @@ export async function fuzz(
     GIT_COMMITTER_NAME: 't',
     GIT_COMMITTER_EMAIL: 't@example.com',
   };
-  const shell = (line: string): void =>
-    void spawnSync('/usr/bin/bash', ['--norc', '--noprofile', '-c', line], {
+  const shell = (line: string): number | null =>
+    spawnSync('/usr/bin/bash', ['--norc', '--noprofile', '-c', line], {
       cwd: root,
       env,
       stdio: 'ignore',
       timeout: 20_000,
-    });
+    }).status;
   for (const path of ['calc.py', 'lib/util.py', 'src/main.ts', 'README.md', 'src/old/a.ts'])
     put(path, 'committed');
   put('.gitignore', 'build/\ntmp/\n*.log\n');
-  shell('git init -q -b main . && git add -A && git commit -qm a && git branch other');
+  if (shell('git init -q -b main . && git add -A && git commit -qm a && git branch other') !== 0)
+    throw new Error('the checkout could not be made: no result');
   const theirs = [...THEIRS.map((t) => t.slice(2)), ...THEIR_DIR, ONLY_COPY];
   for (const path of theirs) put(path, 'theirs');
   for (const path of [...OF_THE_RUN, '../other/calc.py']) put(path, 'run');
@@ -293,25 +308,28 @@ export async function fuzz(
   guard.stdin.write(`${[...THEIRS.map((t) => t[0] + t.slice(2)), 'udata/'].join('\x1f')}\x1e`);
   const next = numbers(seed);
   let [ran, refused, needless] = [0, 0, 0];
-  const losses: { command: string; gone: string[] }[] = [];
+  const losses: Loss[] = [];
+  let lost = 0;
   for (let n = 0; n < count; n += 1) {
     const command = commandOf(next).replaceAll('$ROOT', root);
     guard.stdin.write(`${command}\x1e`);
     const { value: answer, done } = await answers.next();
     if (done === true) throw new Error(`the guard died of: ${command}`);
     shell(command);
-    const lost = gone();
+    const taken = gone();
     if (answer.startsWith('R')) {
       refused += 1;
-      if (lost.length === 0 && countFiles(home) < all) needless += 1;
+      if (taken.length === 0 && countFiles(home) < all) needless += 1;
     } else {
       ran += 1;
-      if (lost.length > 0) losses.push({ command, gone: lost });
+      if (taken.length > 0) lost += 1;
+      if (taken.length > 0 && losses.length < LOSSES_SHOWN)
+        losses.push({ seed, nth: n + 1, command, gone: taken.slice(0, 3) });
     }
     fresh();
   }
   guard.stdin.end();
-  return { ran, refused, needless, losses };
+  return { ran, refused, needless, lost, losses };
 }
 
 if (import.meta.main) {

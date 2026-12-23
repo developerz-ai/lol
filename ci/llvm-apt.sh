@@ -2,8 +2,8 @@
 # Adds LLVM's own apt repository for one major: ci/llvm-apt.sh <major>, then apt-get install.
 # Ubuntu 24.04 stops at LLVM 20, and clang-tidy 22 is 2.5 to 2.8 times as fast as 19 on a file of
 # lol's: it does not match inside system headers. The repository's signing key is checked against
-# the fingerprint below before apt trusts it, and it signs this repository alone. A second run
-# changes nothing.
+# the fingerprint below before apt trusts it, it is the only key in the file, and it signs this
+# repository alone. A second run changes nothing.
 set -euo pipefail
 major=${1:-}
 [[ $major =~ ^[0-9]+$ ]] || { echo "usage: ci/llvm-apt.sh <major>" >&2; exit 64; }
@@ -12,20 +12,34 @@ etc=${APT_ETC_DIR:-/etc/apt}
 # shellcheck source=/dev/null
 codename=$(. "${OS_RELEASE:-/etc/os-release}" && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
 suite=llvm-toolchain-$codename-$major
-
-grep -rqsE "^(deb|URIs:).*apt\.llvm\.org.*" "$etc/sources.list.d" &&
-  grep -rqsw -- "$suite" "$etc/sources.list.d" && exit 0
+key=$etc/keyrings/lol-llvm.asc
+list=$etc/sources.list.d/lol-llvm-$major.list
+entry="deb [signed-by=$key] https://apt.llvm.org/$codename/ $suite main"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# Every primary key in a file, one fingerprint a line: a second one would be trusted too.
+primaries() {
+  gpg --homedir "$tmp" --show-keys --with-colons "$1" 2>/dev/null |
+    awk -F: '$1 == "pub" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }'
+}
+
+if [[ -f $list && $(<"$list") == "$entry" && $(primaries "$key") == "$fingerprint" ]]; then exit 0; fi
+for file in "$etc/sources.list" "$etc/sources.list.d"/*; do
+  # apt refuses one suite with two keys, and this one's is not known.
+  if [[ $file != "$list" ]] && grep -v '^ *#' "$file" 2>/dev/null | grep -qw -- "$suite"; then
+    echo "llvm-apt: $file has $suite already, with a key this script did not check: if you trust it," \
+      "run sudo apt-get install clang-tidy-$major, else remove it and run this again" >&2
+    exit 1
+  fi
+done
+
 curl -fsSL --retry 5 --retry-all-errors --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$tmp/key.asc"
-found=$(gpg --homedir "$tmp" --show-keys --with-colons "$tmp/key.asc" 2>/dev/null |
-  awk -F: '$1 == "fpr" { print $10; exit }')
+found=$(primaries "$tmp/key.asc")
 if [[ $found != "$fingerprint" ]]; then
-  echo "llvm-apt: the key of apt.llvm.org is ${found:-unreadable}, not $fingerprint: nothing added" >&2
+  echo "llvm-apt: apt.llvm.org's key is ${found:-unreadable}, not $fingerprint alone: nothing added" >&2
   exit 1
 fi
-sudo install -D -m 644 "$tmp/key.asc" "$etc/keyrings/lol-llvm.asc"
+sudo install -D -m 644 "$tmp/key.asc" "$key"
 sudo mkdir -p "$etc/sources.list.d"
-echo "deb [signed-by=$etc/keyrings/lol-llvm.asc] https://apt.llvm.org/$codename/ $suite main" |
-  sudo tee "$etc/sources.list.d/lol-llvm-$major.list" >/dev/null
+echo "$entry" | sudo tee "$list" >/dev/null

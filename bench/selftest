@@ -109,6 +109,17 @@ fi
 "$bench_harness" run --lol "$tmp/spaced" --only first_token_ms --runs 3 --out "$tmp/sp.json" 2>"$tmp/spaced.log" ||
   { cat "$tmp/spaced.log" >&2; fail "spaced JSON events were not recognised"; }
 
+# "nan" and "inf" are numbers to the parser: a limit that nothing is over.
+refused() { # the harness's usage, exit 2
+  local code=0
+  "$bench_harness" "$@" >"$tmp/refused.log" 2>&1 || code=$?
+  [[ $code == 2 ]] && grep -q '^usage: ' "$tmp/refused.log" || fail "$* was taken"
+}
+for bad in nan inf; do
+  refused run --lol /bin/true --slow "$bad"
+  refused compare --results x --baseline x --budgets x --tolerance "$bad"
+done
+
 # A binary that fails `-v` must fail the run, not produce a number.
 if "$bench_harness" run --lol /bin/false --only startup_ms --runs 1 --out "$tmp/false.json" 2>/dev/null; then
   fail "a failing lol -v was measured as a success"

@@ -16,10 +16,11 @@ debs=${LOL_APT_DEBS:-}
 
 if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
   # Not dpkg: apt puts them in order, and changes nothing when one is missing. With no package lists
-  # it has these files alone to choose from, so it asks no mirror.
+  # it has these files alone to choose from, so it asks no mirror. By name too: what the files lack
+  # and the image has not fails here.
   none=$(mktemp -d)
   sudo apt-get -qq install -y --no-install-recommends -o Dir::State::Lists="$none" "$debs"/*.deb \
-    >/dev/null && exit 0
+    "$@" >/dev/null && exit 0
   echo "apt-tools: the cached packages do not install here, asking the mirrors" >&2
   rm -f "$debs"/*.deb
 fi
@@ -46,7 +47,10 @@ try() {
 }
 get=(apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20)
 install=(install -y --no-install-recommends --fix-broken)
-try 90 "apt-get update" "${get[@]}" update
+# An index that did not come is only a warning to apt. The last word is the download's, though: the
+# one that is down may belong to a source of the image's that lol takes nothing from.
+try 90 "apt-get update" "${get[@]}" -o APT::Update::Error-Mode=any update ||
+  sudo timeout 90 "${get[@]}" update || true
 try 180 "the download" "${get[@]}" "${install[@]}" --download-only "$@"
 if [[ -n $debs ]]; then
   mkdir -p "$debs"

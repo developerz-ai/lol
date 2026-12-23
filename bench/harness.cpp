@@ -40,6 +40,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -1628,7 +1629,13 @@ Number number(const std::string& text, Number none) {
     Number out = none;
     const auto* const end = text.data() + text.size();
     const auto [at, ec] = std::from_chars(text.data(), end, out);
-    return ec == std::errc{} && at == end ? out : none;
+    if (ec != std::errc{} || at != end) {
+        return none;
+    }
+    if constexpr (std::is_floating_point_v<Number>) {
+        return std::isfinite(out) ? out : none; // "nan" and "inf" parse
+    }
+    return out;
 }
 
 int usage() {

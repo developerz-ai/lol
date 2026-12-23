@@ -117,6 +117,14 @@ describe('runShards', () => {
     expect(v.report).toContain('in case X');
   });
 
+  test('a hung shard ends the run: none starts after it, and it is told at once', async () => {
+    const { run, calls } = fakeRunner(() => ({ code: 124, timedOut: true, stdout: 'in case X\n' }));
+    const v = await runShards(run, '/b/lol_tests', plain(3), 5000, 1);
+    expect(calls.length).toBe(1);
+    expect(v.failed).toEqual([1]);
+    expect(v.report).toContain('shard 3/3: not started, one before it timed out');
+  });
+
   test('a green shard is its summary, and the cases that took long', async () => {
     const stdout =
       'noise\n12.345 s: a long case\nmore\n\nAll tests passed (1 assertion in 1 test case)\n';
