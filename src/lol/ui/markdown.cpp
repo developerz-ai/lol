@@ -744,7 +744,7 @@ private:
                             std::string(after, ' ');
                     filled = part.cols > 0;
                 }
-                emit(filled ? line : without_trailing_spaces(std::move(line)));
+                emit(filled ? line : without_trailing_spaces(line));
             }
             if (r + 1 == header_rows_) {
                 std::string rule;

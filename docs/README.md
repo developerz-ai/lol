@@ -15,7 +15,7 @@
 | [2026/12/14/101-lol-v1-end-to-end](plans/2026/12/14/101-lol-v1-end-to-end/overview.md) | shipped as v0.1.x; M7 moved to the 2026/12/18 plan |
 | [2026/12/18/101-v1-production-ready](plans/2026/12/18/101-v1-production-ready/overview.md) | shipped as v1.0.0; the paid M7 comparison was not run |
 | [2026/12/20/101-v1-1-rock-solid](plans/2026/12/20/101-v1-1-rock-solid/overview.md) | shipped as v1.1.0 (one PR, #140) |
-| [2026/12/21/102-fast-ci-and-dev](plans/2026/12/21/102-fast-ci-and-dev/overview.md) | merged (one PR, #144); two timings still to take |
-| [2026/12/21/103-v1-2-output](plans/2026/12/21/103-v1-2-output/overview.md) | in progress: v1.2, every area, one PR beside 102 |
+| [2026/12/21/102-fast-ci-and-dev](plans/2026/12/21/102-fast-ci-and-dev/overview.md) | shipped with v1.2.0 (one PR, #144); two timings still to take |
+| [2026/12/21/103-v1-2-output](plans/2026/12/21/103-v1-2-output/overview.md) | shipped as v1.2.0 (one PR, #145) |
 
 Add a line when you add one.

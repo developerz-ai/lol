@@ -2,7 +2,7 @@
 
 The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-21`:** v1.1.0 released (plan `docs/plans/2026/12/20/101-v1-1-rock-solid/`, PR #140), every module wired in `src/lol/app/`; next: `docs/plans/2026/12/21/102-fast-ci-and-dev/`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-22`:** v1.2.0 released (plan `docs/plans/2026/12/21/103-v1-2-output/`, PR #145; the fast CI and dev loop before it: plan 102, PR #144), every module wired in `src/lol/app/`; next: v1.3, `next_step` in plan 103's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -60,11 +60,12 @@ bin/revert-guard [<pr>]                    # does the PR, merged, delete lines m
 bin/tidy [--preset p] --all|<files>        # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 bin/soak [--steps N]                       # the long soak by hand: a run of days through outages, cut replies, a kill -9; RSS/fds must stay flat
+bin/fuzz-guards [--commands N]               # random deletes and reverts run for real in a container: does the guard on the user's uncommitted work let one through?
 ```
 The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
 Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, python3 (bench and evals), and clang-format/clang-tidy **19** (CI's LLVM major, pinned in `scripts/lib/llvm.ts`; `bin/check` refuses another with exit 75); the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
+Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, python3 (bench and evals), clang-format **19** and clang-tidy **22** (CI's majors, pinned in `scripts/lib/llvm.ts`; `bin/check` refuses others with exit 75); the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.

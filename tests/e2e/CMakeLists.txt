@@ -12,6 +12,9 @@ target_include_directories(lol_e2e_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # lol_options for warnings and sanitizers; Boost.JSON (header use only, implementation from
 # lol_core) to read the --json stream.
 target_link_libraries(lol_e2e_tests PRIVATE lol_core Catch2::Catch2WithMain util)
+if(LOL_SANITIZE)
+  target_compile_options(lol_e2e_tests PRIVATE ${LOL_TEST_OPTIMIZE})
+endif()
 target_compile_definitions(lol_e2e_tests PRIVATE
   LOL_E2E_BINARY="$<TARGET_FILE:lol>"
   LOL_E2E_FAKE_MCP="$<TARGET_FILE:lol_e2e_fake_mcp>"

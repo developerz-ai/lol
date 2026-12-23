@@ -5,7 +5,15 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type CiScope, ciScope, everyLeg, gateFiles, LINT_LEG, matrixJson } from './lib/ci-scope';
+import {
+  type CiScope,
+  ciScope,
+  everyLeg,
+  gateFiles,
+  isWarmed,
+  LINT_LEG,
+  matrixJson,
+} from './lib/ci-scope';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
@@ -17,7 +25,8 @@ CI's changes job: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
   why=<text>    why that set
   taken=<url>   on a push to main whose tree is the one its PR's green run graded: that run, and
                 legs is the lint leg alone; empty otherwise
-Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, LOL_PUSH_BEFORE; gh for the PR run.
+With LOL_WARM=true (warm.yml) legs is the other half of a taken verdict: the legs with a cache to fill.
+Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, LOL_PUSH_BEFORE, LOL_WARM; gh for the PR run.
 A path it does not know runs every build leg; an error of its own runs every leg.
 
 Exit codes: 0 always once the workflow's legs are read · 1 ci.yml has no leg`;
@@ -127,9 +136,16 @@ export async function scopeHere(
 
 /**
  * The three $GITHUB_OUTPUT lines. A taken verdict covers the build legs; the lint leg still runs:
- * main's public-tree scan has the private-word list a fork PR's run is never given.
+ * main's public-tree scan has the private-word list a fork PR's run is never given. `warm` (warm.yml)
+ * is the other half: the legs a taken verdict left out that have a cache to fill.
  */
-export function outputLines(scope: CiScope, taken: string | undefined): string {
+export function outputLines(scope: CiScope, taken: string | undefined, warm = false): string {
+  if (warm) {
+    const legs = taken === undefined ? [] : scope.legs.filter((c) => isWarmed(c.leg));
+    const why =
+      taken === undefined ? 'ci.yml builds here itself' : "for main's caches: the verdict is taken";
+    return `legs=${matrixJson({ legs, why: '' })}\nwhy=${why}\ntaken=\n`;
+  }
   if (taken !== undefined) {
     const lint = scope.legs
       .filter((c) => c.leg.name === LINT_LEG)
@@ -153,7 +169,7 @@ if (import.meta.main) {
     }
     const scope = await scopeHere(run, root, legs, process.env);
     const taken = await takenVerdict(run, root, process.env).catch(() => undefined);
-    process.stdout.write(outputLines(scope, taken));
+    process.stdout.write(outputLines(scope, taken, process.env['LOL_WARM'] === 'true'));
     return EXIT.ok;
   });
 }

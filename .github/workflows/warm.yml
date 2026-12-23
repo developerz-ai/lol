@@ -1,0 +1,26 @@
+name: warm
+
+# main's caches, filled after a merge. A merge takes its PR's verdict and builds nothing (ci.yml),
+# and a PR's caches are its own: no other PR may read them, nor main. So without this the next PR
+# started from the objects of before the merge: after #145 it compiled 435 of 503 files anew, in 20
+# to 28 minutes. It runs the legs with a cache once more, on main, beside everything else: nothing
+# waits for it, no release and no PR. It does nothing where ci.yml builds on main itself.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# No concurrency group: a newer merge may be docs alone and warm nothing, so it ends no older run
+# and takes no waiting one's place.
+
+jobs:
+  legs:
+    uses: ./.github/workflows/ci.yml
+    with: { warm: true }
+    permissions: # what ci.yml's jobs name, the ones that do not run here too: GitHub asks for it
+      contents: read
+      pull-requests: read
+      actions: read
+      issues: write

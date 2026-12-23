@@ -30,7 +30,6 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <optional>
@@ -1450,7 +1449,7 @@ boost::asio::awaitable<void> record_sleep(std::vector<std::chrono::milliseconds>
 TEST_CASE("gh calls wait out GitHub's rate limit, then go on", "[tools][forge]") {
     ForgeHarness f;
     std::vector<std::chrono::milliseconds> slept;
-    f.gh.state().sleep = std::bind_front(&record_sleep, &slept);
+    f.gh.state().sleep = [&slept](std::chrono::milliseconds d) { return record_sleep(&slept, d); };
     const lol::tools::forge::GhOutput limited{
         .exit_code = 1,
         .out = {},
@@ -1471,7 +1470,9 @@ TEST_CASE("gh calls wait out GitHub's rate limit, then go on", "[tools][forge]")
     // Retry-After is honoured; past the retries the error says so.
     ForgeHarness g;
     std::vector<std::chrono::milliseconds> waited;
-    g.gh.state().sleep = std::bind_front(&record_sleep, &waited);
+    g.gh.state().sleep = [&waited](std::chrono::milliseconds d) {
+        return record_sleep(&waited, d);
+    };
     g.gh.on({"reviewThreads"},
             {.exit_code = 1, .out = {}, .err = "HTTP 429: Too Many Requests\nRetry-After: 7\n"});
     const auto held = g.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}});

@@ -199,9 +199,20 @@ if(LOL_BUILD_TESTS)
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
   target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  if(LOL_SANITIZE)
+    # Clang compiles a test file 2.5 times as fast at -O0 (guards_test.cpp: 21 s instead of 54), and
+    # the tests run no slower. Not GCC: at -O0 they ran 258 s instead of 182, at -O1 it takes
+    # Boost's use_future for uninitialized. lol's own code keeps -O2 with both.
+    set(LOL_TEST_OPTIMIZE $<$<CXX_COMPILER_ID:Clang>:-O0>)
+    target_compile_options(lol_tests PRIVATE ${LOL_TEST_OPTIMIZE})
+  endif()
   lol_discover_tests(lol_tests TIMEOUT 120)
 
   include(cmake/fuzz.cmake) # tests/fuzz: each target's seed corpus replayed, label fuzz
+
+  # bin/fuzz-guards builds it: what the guard on the user's work says to a command.
+  add_executable(lol_guard_probe EXCLUDE_FROM_ALL tests/probe/guards.cpp)
+  target_link_libraries(lol_guard_probe PRIVATE lol_core)
 
   # embed.cmake refuses a file that would break out of its raw string literal.
   add_test(NAME embed_rejects_delimiter

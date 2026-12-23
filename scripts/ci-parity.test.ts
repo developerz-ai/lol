@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW } from './ci';
-import { LLVM_MAJOR } from './lib/llvm';
+import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
 import { jobIds, jobRuns, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
@@ -69,10 +69,10 @@ describe('the legs', () => {
   });
 
   test('bin/ci hands bin/check exactly the leg', () => {
-    const tidy4 = legs.find((l) => l.name === 'tidy-4');
-    expect(tidy4 && planFor(tidy4)).toEqual({
+    const last = legs.find((l) => l.name === 'tidy-8');
+    expect(last && planFor(last)).toEqual({
       argv: ['bin/check', '--only', 'tidy'],
-      env: { CC: 'clang-19', CXX: 'clang++-19', LOL_TIDY_SHARD: '4/4' },
+      env: { CC: 'clang-19', CXX: 'clang++-19', LOL_TIDY_SHARD: '8/8' },
     });
   });
 
@@ -124,15 +124,15 @@ describe('release.yml jobs bin/ci reproduces', () => {
 });
 
 describe('tool versions', () => {
-  test('CI installs the LLVM major the local gate pins, for every LLVM tool and Clang leg', () => {
-    // The whole Install tools step: the packages are chosen per leg there.
-    const install = workflow.split('- name: Install tools')[1]?.split(/\n\s+- /)[0] ?? '';
-    for (const tool of ['clang-format', 'clang-tidy', 'clang'])
+  test('CI installs the LLVM majors the local gate pins, for every LLVM tool and Clang leg', () => {
+    // The whole step: the packages are chosen per leg there.
+    const install = workflow.split('- name: Choose tools')[1]?.split(/\n\s+- /)[0] ?? '';
+    for (const tool of ['clang-format', 'clang'])
       expect(install).toContain(`${tool}-${LLVM_MAJOR}`);
-    const majors = [...install.matchAll(/clang(?:-format|-tidy|-rt)?-(\d+)/g)].map((m) =>
-      Number(m[1]),
-    );
-    expect(new Set(majors)).toEqual(new Set([LLVM_MAJOR]));
+    const majors = (tools: RegExp) =>
+      new Set([...install.matchAll(tools)].map((m) => Number(m[1])));
+    expect(majors(/clang(?:-format|-rt)?-(\d+)/g)).toEqual(new Set([LLVM_MAJOR]));
+    expect(majors(/clang-tidy-(\d+)/g)).toEqual(new Set([TIDY_MAJOR]));
     for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
       expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
   });
@@ -145,7 +145,8 @@ describe('tool versions', () => {
 export const unpinnedActions = (text: string): string[] =>
   [...text.matchAll(/^\s*(?:- )?uses: (.*)$/gm)]
     .map((m) => (m[1] ?? '').trim())
-    .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref));
+    .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref))
+    .filter((ref) => !/^\.\/\.github\/workflows\/[\w.-]+$/.test(ref)); // this commit's own
 
 /** The files GitHub runs as workflows: both extensions count. */
 export const workflowFiles = (names: readonly string[]): string[] =>
@@ -165,6 +166,7 @@ describe('every action is pinned to a commit', () => {
       '        uses: actions/cache/save@55cc834',
       '      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6',
       '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      '    uses: ./.github/workflows/ci.yml',
     ].join('\n');
     expect(unpinnedActions(text)).toEqual([
       'actions/checkout@v7',

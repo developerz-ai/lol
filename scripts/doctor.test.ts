@@ -15,6 +15,7 @@ import { builds, ccache, doctor, linters, tidyCache } from './doctor';
 import { BUILD_LOCK } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
+import { majorOf } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { shq } from './lib/terminal';
 import { TidyCache } from './lib/tidy-cache';
@@ -213,15 +214,17 @@ describe('the linters', () => {
         timedOut: false,
         ms: 0,
       });
-  test("only another LLVM major (22) is a FIX naming CI's, not ok", async () => {
+  const byTool: Runner = (argv, options) =>
+    v(majorOf(argv[0]?.includes('tidy') ? 'clang-tidy' : 'clang-format'))(argv, options);
+  test("only another LLVM major is a FIX naming CI's, not ok", async () => {
     const r = { lines: [] as string[], fixes: 0 };
-    await linters(r, v(22), (name) => (/-\d+$/.test(name) ? null : `/usr/bin/${name}`));
+    await linters(r, v(18), (name) => (/-\d+$/.test(name) ? null : `/usr/bin/${name}`));
     expect(r.fixes).toBe(2);
-    expect(r.lines.join('\n')).toContain('sudo apt-get install -y clang-tidy-19');
+    expect(r.lines.join('\n')).toContain('sudo apt-get install -y clang-tidy-22');
   });
-  test('the pinned major is ok', async () => {
+  test('the pinned majors are ok', async () => {
     const r = { lines: [] as string[], fixes: 0 };
-    await linters(r, v(19), (name) => `/usr/bin/${name}`);
+    await linters(r, byTool, (name) => `/usr/bin/${name}`);
     expect(r.fixes).toBe(0);
   });
 });

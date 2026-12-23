@@ -72,6 +72,9 @@ export function shardsOf(n: number, cases: number, slow: number): Shard[] {
   return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
 }
 
+/** A case (or a section of one) that takes longer is named in the report, of a green shard too. */
+const LONG_CASE_S = 5;
+
 /** A shard's argv: the same cases ctest runs, in declaration order. */
 export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
@@ -82,6 +85,8 @@ export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   String(n),
   '--shard-index',
   String(k),
+  '--min-duration',
+  String(LONG_CASE_S),
 ];
 
 /** How many test cases a Catch2 run's summary says ran: "All tests passed (… in N test cases)" or
@@ -97,9 +102,10 @@ const ALL_SKIPPED = 4;
 /**
  * A shard has no per-case timeout (ctest's is 120 s): a hung case would hold its shard until the
  * gate's step limit. Past this, the shard's process group is killed and the shard is red, its
- * output so far printed, the case it was in last.
+ * output so far printed, the case it was in last. The slowest one takes 154 s (GCC's ASan on a cold
+ * CI machine); a hung one is to be known soon, not after 20 minutes.
  */
-export const SHARD_TIMEOUT_MS = 20 * 60_000;
+export const SHARD_TIMEOUT_MS = 5 * 60_000;
 
 export interface ShardsVerdict {
   /** 1-based numbers of the shards that failed or timed out. */
@@ -121,31 +127,49 @@ export async function runShards(
   const n = shards.length;
   // A pool of `slots`: more, smaller shards than cores even out (one long shard no longer ends last
   // alone), and never more processes than cores at once.
-  const results: RunResult[] = new Array(n);
+  // A hung shard ends the run: it is red already, and said at once and not after the others.
+  const results: (RunResult | undefined)[] = Array.from({ length: n }, () => undefined);
   let next = 0;
+  let hung: number | undefined;
+  const others = new AbortController();
   const worker = async (): Promise<void> => {
-    for (let shard = shards[next]; shard !== undefined; shard = shards[next]) {
+    for (
+      let shard = shards[next];
+      shard !== undefined && hung === undefined;
+      shard = shards[next]
+    ) {
       const at = next;
       next += 1;
-      results[at] = await run(shardArgv(binary, shard), { timeoutMs });
+      const result = await run(shardArgv(binary, shard), { timeoutMs, signal: others.signal });
+      if (hung !== undefined && !result.timedOut) return; // stopped below
+      results[at] = result;
+      if (!result.timedOut) continue;
+      hung ??= at + 1;
+      others.abort();
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(slots, n)) }, worker));
   const failed: number[] = [];
   let report = '';
   results.forEach((r, k) => {
+    if (r === undefined) {
+      report += `--- shard ${k + 1}/${n}: stopped or not started, as shard ${hung} timed out\n`;
+      return;
+    }
     const ok = !r.timedOut && (r.code === 0 || r.code === ALL_SKIPPED);
     const how = r.timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `exit ${r.code}`;
     const { spec = '' } = shards[k] ?? {};
     report += `--- shard ${k + 1}/${n} (${spec}): ${how} in ${Math.round(r.ms / 1000)}s\n`;
     if (ok) {
-      report += `${r.stdout.trim().split('\n').at(-1) ?? ''}\n`;
+      const lines = r.stdout.trim().split('\n');
+      const long = lines.filter((l) => /^\d+\.\d+ s: /.test(l));
+      report += `${[...long, lines.at(-1) ?? ''].join('\n')}\n`;
     } else {
       failed.push(k + 1);
       report += `${r.stdout}${r.stderr}\n`;
     }
   });
-  const cases = results.reduce((sum, r) => sum + casesRun(r.stdout), 0);
+  const cases = results.reduce((sum, r) => sum + casesRun(r?.stdout ?? ''), 0);
   return { failed, cases, report };
 }
 

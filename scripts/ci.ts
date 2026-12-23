@@ -25,7 +25,7 @@ tidy legs this change needs (one per 40 files, at most 4).
 The tidy scope follows CI's rule: everything on main, the change against origin/main on a branch.
 One thing can still differ: CI checks the PR merged into the current main, so a file main added
 since your merge base that includes a header you changed is linted there and not here (rebase onto
-origin/main first for an exact match). clang-format and clang-tidy are pinned to CI's LLVM major
+origin/main first for an exact match). clang-format and clang-tidy are pinned to CI's LLVM majors
 (scripts/lib/llvm.ts): bin/check refuses (75) another one rather than grade with it.
 
 Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is missing · other:

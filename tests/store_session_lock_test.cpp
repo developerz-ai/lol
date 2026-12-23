@@ -1,14 +1,23 @@
 #include "lol/store/session_lock.hpp"
+#include "lol/tools/fs.hpp"
 
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <thread>
 
 using namespace lol::store;
 using lol::store::test::Child;
@@ -107,6 +116,68 @@ TEST_CASE("session lock: a file that cannot be opened counts as held", "[store]"
     CHECK(SessionLock::held(locks, 7)); // EACCES is a doubt, and a doubt keeps the session
     std::filesystem::permissions(
         path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+}
+
+namespace {
+
+// How often this process has `file` open.
+int times_open(const std::filesystem::path& file) {
+    int times = 0;
+    std::error_code ec;
+    for (const auto& fd : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+        times += std::filesystem::read_symlink(fd.path(), ec) == file ? 1 : 0;
+    }
+    return times;
+}
+
+bool asleep(pid_t thread) {
+    std::ifstream in(std::format("/proc/self/task/{}/stat", thread));
+    const std::string stat((std::istreambuf_iterator<char>(in)), {});
+    const auto name = stat.rfind(") "); // the state follows it
+    return name != std::string::npos && stat.substr(name + 2, 1) == "S";
+}
+
+} // namespace
+
+TEST_CASE("session lock: a probe that falls asleep with the lock is outlasted",
+          "[store][concurrency]") {
+    const TempDir dir;
+    const auto file = std::filesystem::canonical(dir.path()) / "locks" / "1.lock";
+    lol::store::test::write_file(file, "0 0\n");
+    lol::tools::UniqueFd probe(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
+    REQUIRE(probe.get() >= 0);
+    REQUIRE(::flock(probe.get(), LOCK_SH | LOCK_NB) == 0);
+    std::atomic<bool> back = false;
+    std::atomic<bool> waited = false;
+    std::jthread wakes([&, taker = ::gettid()] {
+        // Seen with the file open and asleep: it met the lock and waits to try again.
+        while (!back && !waited) {
+            waited = times_open(file) == 2 && asleep(taker);
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{200}); // a holder gets 50
+        probe = lol::tools::UniqueFd{};
+    });
+    const auto taken = SessionLock::acquire(file.parent_path(), 1);
+    back = true;
+    wakes.join();
+    INFO((taken ? std::string{} : taken.error().message));
+    CHECK(taken);
+    CHECK(waited);
+}
+
+TEST_CASE("session lock: a probe that never lets go does not make a session look live",
+          "[store][slow]") { // 5 s: as long as a probe is waited for
+    const TempDir dir;
+    const auto locks = dir.path() / "locks";
+    lol::store::test::write_file(locks / "1.lock", "0 0\n");
+    const lol::tools::UniqueFd probe(::open((locks / "1.lock").c_str(), O_RDONLY | O_CLOEXEC));
+    REQUIRE(probe.get() >= 0);
+    REQUIRE(::flock(probe.get(), LOCK_SH | LOCK_NB) == 0);
+    const auto taken = SessionLock::acquire(locks, 1);
+    REQUIRE_FALSE(taken);
+    CHECK(taken.error().code == Code::io); // a holder's is Code::locked
+    CHECK(taken.error().message.contains("another lol has been looking at it"));
 }
 
 TEST_CASE("session lock: another lol's probe never makes a free session look live",

@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -47,18 +48,27 @@ private:
     int fd_;
 };
 
-// LOCK_EX on `fd` now, or within 50 ms: another lol's held() probe takes the lock shared for a
-// moment, and must not make a free session look live. A real holder keeps it longer. errno is the
-// last try's.
-bool lock_soon(int fd) {
-    constexpr auto kPatience = std::chrono::milliseconds{50};
-    const auto until = std::chrono::steady_clock::now() + kPatience;
+enum class Taken : std::uint8_t { yes, held, probed, failed };
+
+// LOCK_EX on `fd` now or soon: another lol's held() takes the lock shared for a moment, and must
+// not make a free session look live. A shared lock tells the two apart: only a holder refuses it. A
+// holder gets 50 ms to let go; a probe on a busy machine, which may sleep with the lock, 5 s.
+Taken lock_soon(int fd) {
+    using std::chrono::steady_clock;
+    const auto start = steady_clock::now();
     for (;;) {
         if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            return true;
+            return Taken::yes;
         }
-        if (errno != EWOULDBLOCK || std::chrono::steady_clock::now() >= until) {
-            return false;
+        if (errno != EWOULDBLOCK) {
+            return Taken::failed;
+        }
+        const bool probed = ::flock(fd, LOCK_SH | LOCK_NB) == 0;
+        if (probed) {
+            (void)::flock(fd, LOCK_UN);
+        }
+        if (steady_clock::now() - start >= std::chrono::milliseconds{probed ? 5000 : 50}) {
+            return probed ? Taken::probed : Taken::held;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{2});
     }
@@ -107,13 +117,19 @@ Result<SessionLock> SessionLock::acquire(const fs::path& locks_dir, std::int64_t
         if (fd.get() < 0) {
             return fail(Code::io, std::format("cannot open {}: {}", path.string(), errno_text()));
         }
-        if (!lock_soon(fd.get())) {
-            if (errno != EWOULDBLOCK) {
-                return fail(Code::io,
-                            std::format("cannot lock {}: {}", path.string(), errno_text()));
-            }
+        switch (lock_soon(fd.get())) {
+        case Taken::yes:
+            break;
+        case Taken::held:
             return fail(Code::locked,
                         std::format("session {} is live in {}", session_id, holder_of(path)));
+        case Taken::probed:
+            return fail(Code::io,
+                        std::format("cannot lock {}: another lol has been looking at it for 5 s. "
+                                    "Try again",
+                                    path.string()));
+        case Taken::failed:
+            return fail(Code::io, std::format("cannot lock {}: {}", path.string(), errno_text()));
         }
         // The holder we raced may have unlinked this inode just before we locked it: only a lock
         // on the file the path names now counts.

@@ -28,7 +28,7 @@
 namespace lol::test {
 
 inline std::filesystem::path mcp_fixture(std::string_view name) {
-    return std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" / "mcp" / name;
+    return std::filesystem::path(LOL_SOURCE_DIR) / "tests" / "fixtures" / "mcp" / name;
 }
 
 // Empty when python3 is not installed (the stdio tests SKIP then).

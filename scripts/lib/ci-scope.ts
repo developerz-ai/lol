@@ -42,6 +42,7 @@ export const GATE_ENTRY_POINTS = [
   'bin/setup',
   'bin/tidy',
   'ci/apt-tools.sh',
+  'ci/llvm-apt.sh',
   'scripts/check.ts',
   'scripts/check-public-tree.ts',
   'scripts/ci-scope.ts',
@@ -111,6 +112,10 @@ const tidyLeg = (leg: Leg): number | undefined => {
 /** How many tidy legs `files` need: none for 0, one per TIDY_FILES_PER_LEG, at most `max`. */
 export const tidyLegs = (files: number, max: number): number =>
   Math.min(max, Math.ceil(files / TIDY_FILES_PER_LEG));
+
+/** Has the leg a cache worth a run of its own on main? The bench's holds 3 MB, a nightly leg none. */
+export const isWarmed = (leg: Leg): boolean =>
+  leg.name !== LINT_LEG && leg.name !== BENCH_LEG && !leg.nightly;
 
 /** Every leg, tidy in all its shards. */
 export function everyLeg(legs: readonly Leg[], why: string): CiScope {

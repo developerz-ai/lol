@@ -19,7 +19,7 @@ description: "Use before every commit or PR in lol: prove the change with the re
 
 On a shared box each run takes one `heavy` slot by itself and keeps it to its end; the summary's "queued Ns" is that wait, not the change's cost (`heavy bin/check` is fine too: a nested call does not queue twice).
 
-**clang-format and clang-tidy are CI's major (19)**: `bin/check` uses `clang-tidy-19`/`clang-format-19` and refuses (75, with the apt line) rather than grade with another version, because 22 flags code 19 passes. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI grades GCC 14 and Clang 19 with clang-tidy 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
+**The linters are CI's majors (clang-format 19, clang-tidy 22)**: `bin/check` refuses (75, with the install line) rather than grade with another version. clang-tidy also reports Clang's own warnings as errors, so what only Clang refuses is red before the push. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI builds with GCC 14 and Clang 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
 
 ## Exit codes
 | Exit | Means |

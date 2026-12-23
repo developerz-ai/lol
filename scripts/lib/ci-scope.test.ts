@@ -29,11 +29,14 @@ const running = (changed: readonly string[] | undefined, event?: string): string
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
 const every = ['lint', 'gcc-14', 'clang-19', 'bench', 'tsan'];
 const nightly = ['lint', 'gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
-const tidy4 = ['tidy-1@1/4', 'tidy-2@2/4', 'tidy-3@3/4', 'tidy-4@4/4'];
+const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
 describe('path → legs', () => {
   test('the workflow has the legs this table assumes', () => {
-    expect(legs.map((l) => l.name)).toEqual([...nightly, 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4']);
+    expect(legs.map((l) => l.name)).toEqual([
+      ...nightly,
+      ...everyTidy.map((l) => l.replace(/@.*/, '')),
+    ]);
     expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e']);
   });
 
@@ -64,18 +67,18 @@ describe('path → legs', () => {
       'bin/tidy',
       'scripts/ci-scope.ts',
     ])
-      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...tidy4] });
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...everyTidy] });
   });
 
   test('ci.yml defines every leg, so it runs every leg; another workflow, ci/ and site/ only lint', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...tidy4]);
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...everyTidy]);
     expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
       ['lint'],
     );
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
-    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...tidy4]);
+    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...everyTidy]);
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
@@ -101,9 +104,9 @@ describe('path → legs', () => {
   });
 
   test('no base, the nightly, a run by hand: every leg, tidy in four', () => {
-    expect(running(undefined)).toEqual([...nightly, ...tidy4]);
-    expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...tidy4]);
-    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...tidy4]);
+    expect(running(undefined)).toEqual([...nightly, ...everyTidy]);
+    expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...everyTidy]);
+    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...everyTidy]);
   });
 
   test('a code change leaves the nightly leg out, and --list says why', () => {

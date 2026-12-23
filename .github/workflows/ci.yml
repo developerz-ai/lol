@@ -9,6 +9,10 @@ on:
     - cron: "17 3 * * *"
   # The nightly by hand (`gh workflow run ci.yml`): every leg, tidy over every file.
   workflow_dispatch:
+  # warm.yml, on a push to main: the legs whose verdict the merge took from its PR, for their caches.
+  workflow_call:
+    inputs:
+      warm: { type: boolean, required: true }
 
 concurrency:
   # A PR gets one group: a newer push cancels the superseded run.
@@ -52,10 +56,14 @@ jobs:
         - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only asan,e2e" }
         - { name: bench, cc: clang-19, cxx: clang++-19, args: "--only bench" }
         - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
-        - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
-        - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
-        - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/4 }
-        - { name: tidy-4, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 4/4 }
+        - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/8 }
+        - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/8 }
+        - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/8 }
+        - { name: tidy-4, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 4/8 }
+        - { name: tidy-5, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 5/8 }
+        - { name: tidy-6, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 6/8 }
+        - { name: tidy-7, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 7/8 }
+        - { name: tidy-8, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 8/8 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 2 } # a pull_request checkout is the merge commit; HEAD^1 is the base
@@ -66,6 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LOL_PUSH_BEFORE: ${{ github.event.before }}
+          LOL_WARM: ${{ inputs.warm }}
         run: |
           set -euo pipefail
           bun scripts/ci-scope.ts | tee -a "$GITHUB_OUTPUT"
@@ -102,10 +111,10 @@ jobs:
       # an older tip is not in the clone, and then everything is linted (scripts/lib/git.ts).
       LOL_PUSH_BEFORE: ${{ github.event.before }}
       # The asan stage runs lol_tests as Catch2 shards, 4 at a time (a runner's cores), not one
-      # ctest process per test case: scripts/lib/shards.ts. 12 of the [slow] cases first, then 12 of
-      # the others: small shards end together where 4 fixed ones ended at 21, 49, 68 and 68 s. The
+      # ctest process per test case: scripts/lib/shards.ts. 24 of the [slow] cases first, then 24 of
+      # the others: small shards end together. With 12 the longest, 154 s with GCC, ended alone. The
       # rest (canaries, corpora) still goes through ctest.
-      LOL_TEST_SHARDS: 12
+      LOL_TEST_SHARDS: 24
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
       CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
@@ -116,8 +125,8 @@ jobs:
       TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
       # The nightly and a run by hand restore no clang-tidy result: they check every file and save
       # what they find as main's newest, so a result that was wrongly stored lives a day at most.
-      # Not a flag of bin/tidy: each leg holds all four legs' results, and one that only read none
-      # would save the others' again. The price: tidy legs of 17-25 min.
+      # Not a flag of bin/tidy: each leg holds all eight legs' results, and one that only read none
+      # would save the others' again. The price: tidy legs of 3-7 min.
       TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
       # gcc-14-e2e builds a part of what gcc-14 builds: it reads that leg's ccache and saves none.
       CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name }}
@@ -140,24 +149,35 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
-      # Only what the leg uses: each package is a download and an unpack on every run.
-      - name: Install tools
+      # Only what the leg uses. The packages are cached by what is asked for, how, and the image
+      # they go into: a warm leg asks no mirror (ci/apt-tools.sh says why).
+      - name: Choose tools
+        id: tools
         env:
           LEG: ${{ matrix.name }}
         run: |
           build="ninja-build ccache mold"
           case "$LEG" in
-            lint) packages="clang-format-19 shellcheck" ;;
-            gcc-14*) packages="$build" ;;
-            tidy-*) packages="$build clang-19 clang-tidy-19" ;;
-            tsan) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
-            # clang-19: asan and e2e; bench: the kernel bench's LTO link needs llvm-19.
-            *) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
+            lint) set=lint packages="clang-format-19 shellcheck" ;;
+            gcc-14*) set=gcc packages="$build" ;;
+            tidy-*) set=tidy packages="$build clang-19 clang-tidy-22" ;;
+            # clang-19: asan and e2e; tsan; bench: the kernel bench's LTO link needs llvm-19.
+            *) set=clang packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
           esac
+          how=$(echo "$packages ${ImageOS:-} ${ImageVersion:-}" | cat - ci/apt-tools.sh ci/llvm-apt.sh | sha256sum)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "key=apt-$set-${how%% *}" >> "$GITHUB_OUTPUT"
+      - name: Cache tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-apt, key: "${{ steps.tools.outputs.key }}" }
+      - name: Install tools
+        env:
+          PACKAGES: ${{ steps.tools.outputs.packages }}
+        run: |
           # shellcheck disable=SC2086 # a word list
-          ci/apt-tools.sh $packages
+          LOL_APT_DEBS=~/.cache/lol-apt ci/apt-tools.sh $PACKAGES
           # llvm-symbolizer too: without it sanitizer frames are <null> and no suppression matches.
-          for tool in clang-format clang-tidy llvm-symbolizer; do
+          for tool in clang-format llvm-symbolizer; do
             if [[ -x /usr/bin/$tool-19 ]]; then sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; fi
           done
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
@@ -202,7 +222,7 @@ jobs:
             ccache-${{ env.CCACHE_LEG }}-${{ steps.keys.outputs.deps }}-main-
             ccache-${{ env.CCACHE_LEG }}-
       # clang-tidy's clean results (bin/tidy): files named by the hash of all they depend on, so
-      # any number of restores merge into one directory and only the hash decides a hit. All four of
+      # any number of restores merge into one directory and only the hash decides a hit. All eight of
       # main's, whichever leg this is: a small PR's one leg has files from each. Then this PR's own.
       - name: Restore main's clang-tidy results (1)
         if: env.TIDY_READS == 'true'
@@ -220,6 +240,22 @@ jobs:
         if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-4-main-newest, restore-keys: tidy-4-main- }
+      - name: Restore main's clang-tidy results (5)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-5-main-newest, restore-keys: tidy-5-main- }
+      - name: Restore main's clang-tidy results (6)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-6-main-newest, restore-keys: tidy-6-main- }
+      - name: Restore main's clang-tidy results (7)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-7-main-newest, restore-keys: tidy-7-main- }
+      - name: Restore main's clang-tidy results (8)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-8-main-newest, restore-keys: tidy-8-main- }
       - name: Restore this branch's clang-tidy results
         if: env.TIDY_READS == 'true' && github.ref_name != 'main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -436,7 +472,7 @@ jobs:
   # verdict (the gate and the fuzz run); a push to main notices a nightly that has not run for
   # 36 h. Grades nothing.
   nightly:
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.warm
     needs: [check, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

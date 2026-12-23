@@ -9,16 +9,19 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { flagBool, flagString, onlyFlags, parseArgs } from './lib/args';
-import { buildName, useSeat } from './lib/cmake';
+import { buildName, build as buildTargets, configure, useSeat } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, refuse, ScriptExit, shutdown, usage } from './lib/exit';
 import { Git } from './lib/git';
+import { Holds } from './lib/holds';
 import { llvmTool } from './lib/llvm';
+import { Steps } from './lib/log';
 import {
   type CompileEntry,
   cacheDir,
@@ -39,7 +42,7 @@ import {
   Uncacheable,
   unrooted,
 } from './lib/tidy-cache';
-import { jobs, needTools } from './lib/toolchain';
+import { configureLine, jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 
 export const HELP = `Usage: bin/tidy [--preset <name>] (--all | file...) | bin/tidy --self-test | bin/tidy -h
 
@@ -49,7 +52,8 @@ compile database.
   file...        exactly these files (bin/check passes the change's scope: bin/check -h)
   --all          every src/, tests/ and bench/ .cpp
   --preset       compile database to use, a directory under build/ (default: debug, or
-                 debug@<seat> with LOL_SEAT); configure it first
+                 debug@<seat> with LOL_SEAT, configured here when it is missing or lacks a
+                 named file); one that is named must be there
   --self-test    prove that the third-party filter keeps our own errors and that the cache sees a
                  removed NOLINT (also run before every check): a null dereference planted in a
                  src/ file must stay red
@@ -223,7 +227,10 @@ export async function lint(
     return result;
   };
 
-  const queue = [...commands].entries();
+  // The largest first: a long one that starts last leaves the other cores idle.
+  const size = (file: string): number =>
+    statSync(join(d.root, file), { throwIfNoEntry: false })?.size ?? 0;
+  const queue = [...[...commands].entries()].sort(([, [a]], [, [b]]) => size(b) - size(a)).values();
   const done: Lint[] = [];
   let failed = false;
   const worker = async (): Promise<void> => {
@@ -358,6 +365,8 @@ export interface TidyDeps {
   readonly run: Runner;
   readonly env: Record<string, string | undefined>;
   readonly which?: (name: string) => string | null;
+  /** Makes the debug preset's build files, and the generated headers a source may include. */
+  readonly configure?: () => Promise<void>;
 }
 
 export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number> {
@@ -388,12 +397,18 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   if (flagBool(args, 'self-test')) return (await selfTest(deps)) ? EXIT.ok : EXIT.red;
 
   const build = join(root, 'build', preset);
-  const db = compileEntries(root, build);
-  if (db === undefined)
-    throw refuse(`${SCRIPT}: no build/${preset}/compile_commands.json: cmake --preset ${preset}`);
   if (all && named.length > 0) throw usage(`${SCRIPT}: --all and files do not mix`);
   if (!all && named.length === 0)
     throw usage(`${SCRIPT}: name the files, or --all (bin/check <paths> picks a change's scope)`);
+  let db = compileEntries(root, build);
+  const isNew = (file: string): boolean => db?.has(file) !== true && existsSync(join(root, file));
+  // A preset by name is somebody's: bin/check holds its build dir while this runs.
+  if (flagString(args, 'preset') === undefined && (db === undefined || named.some(isNew))) {
+    await d.configure?.();
+    db = compileEntries(root, build);
+  }
+  if (db === undefined)
+    throw refuse(`${SCRIPT}: no build/${preset}/compile_commands.json: ${configureLine(preset)}`);
   const targets = new Map<string, readonly CompileEntry[]>();
   for (const file of all ? await allSources(new Git(run, root)) : named) {
     const entries = db.get(file);
@@ -401,9 +416,11 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
     // Named on the command line: an error. Found by --all: a file this preset does not build (a
     // sanitizer canary of another preset), said out loud.
     else if (!all)
-      throw new ScriptExit(
-        2,
-        `${SCRIPT}: ${file} is not in build/${preset}/compile_commands.json, so clang-tidy cannot check it`,
+      throw refuse(
+        `${SCRIPT}: ${file} is not in build/${preset}/compile_commands.json, so clang-tidy cannot check it` +
+          (existsSync(join(root, file))
+            ? `: newer than the build files? ${configureLine(preset)}`
+            : ''),
       );
     else say(`${file} is not built by the ${preset} preset, not checked here`);
   }
@@ -425,11 +442,24 @@ export async function tidy(argv: readonly string[], d: TidyDeps): Promise<number
   return report(done, say);
 }
 
+async function configureDebug(root: string): Promise<void> {
+  needTools(SCRIPT, ['cmake', 'ninja']);
+  needVcpkg(SCRIPT);
+  const cxx = await needCxx(run, SCRIPT);
+  const steps = new Steps({ script: `${SCRIPT}${useSeat(SCRIPT)}`, root, run });
+  using holds = new Holds({ script: SCRIPT, root, run, steps });
+  await holds.build('debug');
+  await configure(steps, root, 'debug', cxx, true);
+  await buildTargets(steps, root, 'debug', ['lol_embedded']);
+}
+
 if (import.meta.main)
-  await main(() =>
-    tidy(process.argv.slice(2), {
-      root: realpathSync(join(import.meta.dir, '..')),
+  await main(() => {
+    const root = realpathSync(join(import.meta.dir, '..'));
+    return tidy(process.argv.slice(2), {
+      root,
       run,
       env: process.env,
-    }),
-  );
+      configure: () => configureDebug(root),
+    });
+  });
