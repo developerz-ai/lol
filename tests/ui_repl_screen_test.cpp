@@ -131,6 +131,11 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
             if (how.late && handler.woken()) {
                 std::this_thread::sleep_for(100ms);
                 ::pthread_sigmask(SIG_UNBLOCK, &wakes, nullptr);
+#if defined(__APPLE__)
+                // The one that came while all threads blocked it is the main thread's there, for
+                // good: this one gets its own.
+                ::pthread_kill(::pthread_self(), SIGCONT);
+#endif
                 how.late = false;
             }
             if (pollfd p{.fd = how.when, .events = POLLIN, .revents = 0}; ::poll(&p, 1, 0) > 0) {
