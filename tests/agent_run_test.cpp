@@ -465,26 +465,31 @@ TEST_CASE("run: what the judge asked for and nobody owes is named under the repo
     rig.goal.set_done_when({"it opens on a phone"});
     rig.model.push(say(std::string(kReport)));
     rig.judge_model.push(say(R"({"items": [{"item": 1, "asked": "", "call": 0}],
-        "gaps": ["item 1: open it on a phone"], "verdict": "not_met", "progress": true})"));
+        "gaps": ["item 1: nobody opened it on a phone"], "verdict": "not_met", "progress": true})"));
     const auto result = drive_rig(rig, "go");
     CHECK(result.status == RunResult::Status::met);
-    CHECK(result.report == std::format("{}\n\nNot checked: it opens on a phone", kReport));
+    CHECK(result.report == std::format("{}\n\nNot checked: nobody opened it on a phone", kReport));
 }
 
 TEST_CASE("run: what any round let go is named, by words the user can read", "[agent][run]") {
     Rig rig;
-    rig.goal.set_done_when({"it opens on a phone", "it adds"});
+    // Failure first: the whole item stood there, `npm test passes` too, of which one part was open;
+    // and an item that comes up in two rounds is one line.
+    rig.goal.set_done_when({"npm test passes, and it opens on a phone", "it adds"});
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
     rig.judge_model.respond([judged = 0](const auto&) mutable {
-        ++judged;
+        const std::string_view open =
+            ++judged == 1
+                ? R"j("item 1: nobody opened it on a phone (#31)", "item 2: 2 and 2 is 5")j"
+                : R"j("\"it opens on a phone\": nobody has opened it on a phone")j";
         return FakeProvider::Reply(
-            say(judged == 1 ? R"({"items": [{"item": 1, "asked": "", "call": 0}], "progress": true,
-                "gaps": ["item 1: open it, see #31", "item 2: 2 and 2 is 5"], "verdict": "not_met"})"
-                            : verdict(true)));
+            say(std::format(R"({{"items": [{{"item": 1, "asked": "", "call": 0}}],
+                "gaps": [{}], "verdict": "not_met", "progress": true}})",
+                            open)));
     });
     const auto result = drive_rig(rig, "go");
     CHECK(result.status == RunResult::Status::met);
-    CHECK(result.report == std::format("{}\n\nNot checked: it opens on a phone", kReport));
+    CHECK(result.report == std::format("{}\n\nNot checked: nobody opened it on a phone", kReport));
     CHECK(not_checked({"the report: the calls (#31, #32) and #7 prove less"}) ==
           "\n\nNot checked: the report: the calls and prove less");
 }

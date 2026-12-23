@@ -592,7 +592,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         auto verdict = std::move(**judged);
         std::ranges::copy_if(verdict.dropped, std::back_inserter(dropped), [&](const auto& gap) {
-            return !std::ranges::contains(dropped, gap);
+            return std::ranges::none_of(dropped, [words = words_of(gap)](const auto& before) {
+                return said_in(words, words_of(before)) >= 60; // the same, of another round
+            });
         });
         if (verdict.gaps.empty() && !agent.awaits(Agent::Since::session)) {
             verdict.met = true; // it would wait, and nothing runs that could still bring anything

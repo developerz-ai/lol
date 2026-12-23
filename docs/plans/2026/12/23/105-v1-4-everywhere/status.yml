@@ -2,7 +2,7 @@ plan: 105-v1-4-everywhere
 title: "v1.4: everywhere"
 status: done
 created_by: "claude (opus 5.6), coordinator"
-worked_by: "claude (opus 5.6), coordinator + 20 seats (18 on the rows, 5 reviewers; some held by two agents)"
+worked_by: "claude (opus 5.6), coordinator + 25 seats (18 on the rows, 7 reviewers; some held by two agents)"
 owner: developerz-ai
 percent: 100
 current_focus: "one PR, #152"
@@ -11,11 +11,12 @@ slices:
 prs:
   - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 152, state: merged }
 evidence:
-  - "real asks, v1.3.0 then v1.4 on the same cheap model: accounts and shared lists on a to-do app: no commit after 23 min and $0.80, then committed after 12 min for $0.096, 29 of 29 access checks right; a Go parser fix: unfinished after 25 min, then right after 5 min for $0.011 (findings/dogfood.md)"
+  - "real asks, v1.3.0 then v1.4 on the same cheap model, one run each: accounts and shared lists on a to-do app: no commit after 23 min and $0.80, then right in every access check after 17 min and $0.15, ended by itself after 27 min and $0.28; a Go parser fix: unfinished after 25 min, then right after 5 min for $0.011 (findings/dogfood.md)"
   - "the user's live database: rows lost or added in 4 of 32 sessions on v1.3.0; every old row there at the end in 8 of 8 on v1.4 (one agent wrote into the live file, and the judge had it put back), checked row by row"
+  - "eight everyday asks, 20 runs a side on cheap models: 20 of 20 right on both, $0.79 on v1.3.0 and $0.83 on a snapshot of v1.4: no saving; 9 judge rounds against 2 (docs/idea/00-thesis.md, Limits)"
   - "judge, 76 cases, gpt-6-luna: planted defects accepted 6 of 140 by v1.3, 0 of 70 by v1.4 on the 71 cases both had; finished work sent back 4 of 143 and 4 of 72 (evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)"
   - "callgrind: lol -v 3.86 M -> 0.45 M instructions, a whole one-answer run 38.3 M -> 20.2 M, 2,000 steps of the loop 4.46 -> 1.32 billion"
-  - "five independent reviews before the merge: 37 findings, no memory error; each fixed with a test that was red first, or restated as a limit"
+  - "seven independent reviews before the merge: no memory error, no data race; what had to be fixed before a release is fixed with a test that was red first, or restated as a limit"
 works:
   - "a snapshot of the shared tree pushed every hour to a draft PR: CI builds it with three compilers and two sanitizers while the seats go on"
   - "a stop rule for a paid comparison written down before the first number: repository memory went out after 8 pairs and $0.22"
@@ -27,5 +28,5 @@ tried_failed:
   - "sixteen agents with a build directory each on 8 cores: one shared build, rebuilt by a loop, was faster for all"
 deviations:
   - "macOS came from its own branch, last: 3,840 tests on a real runner, none red"
-next_step: "v1.5, from findings/dogfood.md: the last report is rewritten after the verdict and nobody reads it (G28); `Root cause:` of something that never happened (G39); a test of code that the request replaces is ordered back (G34); the exit code of a suite with another command behind its pipe (G29); OpenRouter's hosts differ by three times for the same work"
+next_step: "v1.5. First the judge's rounds, 9 where v1.3 had 2 for the same results: a wrong figure or word in the report costs a corrected line, not a round; changed tests cost none when the report already says why. Then a provider's refusal of the content (403) is told as a missing key or credit. From findings/dogfood.md: the last report is rewritten after the verdict and nobody reads it (G28); `Root cause:` of something that never happened (G39); the exit code of a suite with another command behind its pipe (G29); `no progress` said after a round that did progress (G45); what a try downloaded stays in the cache, unsaid (G47); OpenRouter's hosts differ by three times for the same work. From the last review: the user's database and its copy are read whole on the run's thread (user_data.cpp), and a bent test's diff cut to its share is asked about again (judge.cpp)"
 last_updated: 2026-12-23

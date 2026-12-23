@@ -59,7 +59,7 @@ struct Verdict {
     };
 
     std::vector<Asked> asked{};
-    std::vector<std::string> dropped{}; // what without_wishes() took out: the item, or the gap
+    std::vector<std::string> dropped{}; // what without_wishes() took out, in the judge's words
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.

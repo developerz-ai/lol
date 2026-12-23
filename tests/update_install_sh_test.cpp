@@ -287,7 +287,9 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
     SECTION("asset missing") {
         std::filesystem::remove(f.assets / binary_asset_name(kTarget));
         CHECK(f.run() == 1);
-        CHECK(f.output().find("download failed") != std::string::npos);
+        // v1.3 and older have no macOS build: a Mac is told so, not to check the network.
+        CHECK(f.output().contains(kTarget.starts_with("macos") ? "has no build for macOS"
+                                                               : "download failed"));
     }
     INFO(f.output());
     CHECK(!std::filesystem::exists(f.bin / "lol"));

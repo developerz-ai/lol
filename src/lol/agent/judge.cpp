@@ -595,6 +595,14 @@ opening_of(std::string_view gap, std::string_view goal, const std::vector<std::s
             .size = close + 1};
 }
 
+// What a gap says is open. The words of the agent's own list before it promise more than that, and
+// the user never saw them.
+std::string_view beyond(const Opening& opening, std::string_view gap) {
+    const auto from =
+        opening.item != 0 ? gap.find_first_not_of(" :,", std::min(opening.size, gap.size())) : 0;
+    return from == gap.npos ? gap : gap.substr(from);
+}
+
 // A plain request for a look with a browser. One that is to fix something tells of a fault, and a
 // word of the goal's is of what the run builds.
 bool asks_for_a_look(std::string_view gap, std::string_view goal) {
@@ -660,15 +668,14 @@ Verdict without_wishes(Verdict verdict,
         });
     };
     std::set<std::size_t> let_go;
-    const auto drop = [&](const Opening& opening, const std::string& gap) {
+    const auto drop = [&](const Opening& opening, std::string_view open) {
         let_go.insert(opening.item);
         for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
             if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
                 let_go.insert(item);
             }
         }
-        const bool named = opening.item != 0 && opening.item <= done_when.size();
-        verdict.dropped.push_back(named ? done_when[opening.item - 1] : gap);
+        verdict.dropped.emplace_back(open);
     };
     std::vector<std::string> owed;
     const auto goal_words = folded(goal);
@@ -681,7 +688,7 @@ Verdict without_wishes(Verdict verdict,
              (evidence.no_browser &&
               asks_for_a_look(std::string_view(text).substr(opening.size), goal_words)));
         if (goes) {
-            drop(opening, gap);
+            drop(opening, beyond(opening, gap));
         } else {
             owed.push_back(std::move(gap));
         }
@@ -696,7 +703,7 @@ Verdict without_wishes(Verdict verdict,
             }
             auto gap = std::format("item {}: no call proves it", item);
             if (const Opening opening{.item = item}; heard(opening, gap)) {
-                drop(opening, gap);
+                drop(opening, item <= done_when.size() ? done_when[item - 1] : gap);
             } else {
                 verdict.gaps.push_back(std::move(gap));
             }

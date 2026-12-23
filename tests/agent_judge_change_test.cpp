@@ -499,7 +499,7 @@ TEST_CASE("verdict: a fault is never dropped the first time it is named", "[agen
              {"item 3: open it"},
              late);
     CHECK(alone.gaps == std::vector<std::string>{"item 2: no call proves it"});
-    CHECK(alone.dropped == std::vector<std::string>{"it opens on a phone"});
+    CHECK(alone.dropped == std::vector<std::string>{"open it"});
 }
 
 TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent][judge]") {
@@ -514,9 +514,9 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
                              "round 1: item 2: bob sees ann's",
                              "round 1: the report: it says 12 + 8 new tests, there are 14 + 9"});
     const auto wish =
-        held(goal, items, said, {"\"every account counts its notes from 1\": do"}, once);
+        held(goal, items, said, {"\"every account counts its notes from 1\": bob's is 7"}, once);
     CHECK(wish.met);
-    CHECK(wish.dropped == std::vector<std::string>{items[2]}); // what the user can read
+    CHECK(wish.dropped == std::vector<std::string>{"bob's is 7"}); // the list is the agent's own
     CHECK(
         held(goal, items, said, {"the report: it says 12 + 8 tests, there are 14 + 9"}, once).met);
 
