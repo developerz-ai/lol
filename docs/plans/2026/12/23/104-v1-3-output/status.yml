@@ -1,0 +1,18 @@
+plan: 104-v1-3-output
+title: "v1.3: right the first time, and always within reach"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 13 seats"
+owner: developerz-ai
+percent: 5
+current_focus: "ten seats at work on the rows of overview.md"
+slices:
+  - { file: overview.md, status: in_progress, percent: 5 }
+prs:
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "heavy bin/check", number: null, state: planned }
+evidence: []
+works: []
+tried_failed: []
+deviations: []
+next_step: "collect the seats' reports, integrate, review, then the PR"
+last_updated: 2026-12-23
