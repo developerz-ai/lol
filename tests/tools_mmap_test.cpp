@@ -277,7 +277,8 @@ enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 #if defined(__APPLE__)
 // macOS traces no system calls: here `n` is a moment, each a little after the last, so the same
 // places are reached in turn, and none can be named.
-constexpr int kPasses = 20;
+// The half done batch of each moment takes long to make, so they lie further apart.
+constexpr int kStride = 5;
 // So many ends in a row, and there is no later moment to try: one alone may be a slow test.
 constexpr int kEnds = 20;
 
@@ -317,6 +318,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
 }
 #else
 constexpr int kPasses = 2;
+constexpr int kStride = 1;
 constexpr int kEnds = 1;
 
 template <class F, class Then>
@@ -370,16 +372,14 @@ struct HalfDone {
     std::filesystem::path b = put(dir, "b.txt", "old b");
     std::filesystem::path journals = FileBatch::journals(scratch.path());
 
-    [[nodiscard]] Ran kill_batch_at(int call) const {
-        return killed_at_call(call, [this] {
-            FileBatch batch(journals);
-            for (const auto& f : {a, b}) {
-                const auto fresh = "new " + f.stem().string();
-                [[maybe_unused]] const auto staged =
-                    batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
-            }
-            [[maybe_unused]] const auto written = batch.commit();
-        });
+    void commit() const {
+        FileBatch batch(journals);
+        for (const auto& f : {a, b}) {
+            const auto fresh = "new " + f.stem().string();
+            [[maybe_unused]] const auto staged =
+                batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
+        }
+        [[maybe_unused]] const auto written = batch.commit();
     }
 
     void sweep() const { FileBatch::sweep(journals); }
@@ -400,11 +400,38 @@ struct HalfDone {
 };
 
 // nullptr: a child process cannot be traced here.
+#if defined(__APPLE__)
+std::unique_ptr<HalfDone> half_done() {
+    for (int tries = 0; tries < 500; ++tries) {
+        auto half = std::make_unique<HalfDone>();
+        const auto pid = ::fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            half->commit();
+            ::_exit(0);
+        }
+        // Killed as soon as the first file is in: the second may be by then, too.
+        bool ended = false;
+        while (!ended && slurp(half->dir, "a.txt") != "new a") {
+            ended = ::waitpid(pid, nullptr, WNOHANG) == pid;
+        }
+        if (!ended) {
+            (void)::kill(pid, SIGKILL);
+            REQUIRE(::waitpid(pid, nullptr, 0) == pid);
+        }
+        if (slurp(half->dir, "a.txt") == "new a" && slurp(half->dir, "b.txt") == "old b") {
+            return half;
+        }
+    }
+    FAIL("no kill leaves the batch half done");
+    return nullptr;
+}
+#else
 std::unique_ptr<HalfDone> half_done() {
     static int call = 0; // the last that left it so: near the next, the heap makes a few calls too
     for (int past = 0; past < kPasses;) {
         auto half = std::make_unique<HalfDone>();
-        const auto ran = half->kill_batch_at(call);
+        const auto ran = killed_at_call(call, [&half] { half->commit(); });
         if (ran == Ran::untraceable) {
             return nullptr;
         }
@@ -420,6 +447,7 @@ std::unique_ptr<HalfDone> half_done() {
     FAIL("no kill leaves the batch half done");
     return nullptr;
 }
+#endif
 
 // As an editor saves: a new file, renamed over the old one, or the old one written again.
 void save(const std::filesystem::path& p, std::string_view text, bool in_place) {
@@ -554,7 +582,7 @@ TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the 
           "[tools][mmap]") {
     for (const bool in_place : {false, true}) {
         bool stopped = false;
-        for (int call = 0, ends = 0; ends < kEnds; ++call) {
+        for (int call = 0, ends = 0; ends < kEnds; call += kStride) {
             const auto half = half_done();
             if (!half) {
                 SKIP("a child process cannot be traced here");
@@ -579,7 +607,7 @@ TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the 
 
 TEST_CASE("FileBatch: a sweep killed at any system call is finished by the next one",
           "[tools][mmap]") {
-    for (int call = 0, ends = 0; ends < kEnds; ++call) {
+    for (int call = 0, ends = 0; ends < kEnds; call += kStride) {
         const auto half = half_done();
         if (!half) {
             SKIP("a child process cannot be traced here");
