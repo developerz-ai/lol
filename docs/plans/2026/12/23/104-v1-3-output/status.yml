@@ -9,7 +9,7 @@ current_focus: "one PR, #151"
 slices:
   - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 151, state: open }
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 151, state: merged }
 evidence:
   - "judge, 59 cases, gpt-6-luna, v1.2.1 against v1.3: finished work sent back in 39 of 121 verdicts against 7 of 128; planted defects refused for the right reason in 92 of 103 against 105 of 108 (evals/results/2026-12-23-judge-gpt-6-luna.md)"
   - "50 real sessions on cheap models, $1.49: findings/dogfood.md. Hunting for a GitHub login 5 of 32 against 0 of 16; a commit left unpushed 5 of 32 against 0 of 16; stops at a version that does not exist 1 of 7 against 3 of 5"

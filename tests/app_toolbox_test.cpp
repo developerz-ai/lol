@@ -211,10 +211,10 @@ TEST_CASE("toolbox: a call stopped while lol looks at the files before it does n
     call.id = "c";
     call.name = "bash";
     call.args = {{"command", "touch ran"}};
+    const agent::CallContext ctx{.agent = "main", .cwd = h.cwd}; // read when the call starts
     asio::cancellation_signal esc;
-    auto over = asio::co_spawn(h.io,
-                               box.call(call, agent::CallContext{.agent = "main", .cwd = h.cwd}),
-                               asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    auto over = asio::co_spawn(
+        h.io, box.call(call, ctx), asio::bind_cancellation_slot(esc.slot(), asio::use_future));
     REQUIRE(test::run_until(h.io, [&look] { return look.begun(); }));
     esc.emit(asio::cancellation_type::terminal);
     REQUIRE(test::run_until(h.io, [&over] {
@@ -222,7 +222,7 @@ TEST_CASE("toolbox: a call stopped while lol looks at the files before it does n
     }));
     CHECK_THROWS_AS(over.get(), boost::system::system_error); // as every call an Esc ends
     CHECK_FALSE(std::filesystem::exists(h.cwd / "ran"));
-    const auto out = test::run(h.io, box.call(call, {.agent = "main", .cwd = h.cwd}));
+    const auto out = test::run(h.io, box.call(call, ctx));
     INFO(out.result.content);
     CHECK(std::filesystem::exists(h.cwd / "ran")); // with nobody to stop it, it does
 }

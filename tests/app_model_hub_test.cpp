@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -259,11 +260,11 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
     r.net.pool_hangs = false;
     // What its owner does in the background; models.dev is down here, the pool is read all the
     // same.
-    (void)run(hub.refresh("openrouter"));
+    std::ignore = run(hub.refresh("openrouter"));
     CHECK(asked_pool() == 1);
     CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
     REQUIRE(run(hub.models("openrouter")).has_value());
-    (void)run(hub.refresh("openrouter"));
+    std::ignore = run(hub.refresh("openrouter"));
     CHECK(asked_pool() == 1); // read once; an outage reads it again
     CHECK(told.size() == 1);
 }

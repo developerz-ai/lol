@@ -138,6 +138,7 @@ once_both_are_asked(const Web& web,
         for (const auto& timer : waiting) {
             timer->cancel();
         }
+        waiting.clear(); // none outlives the io_context it is on; who waits holds its own
         co_return;
     }
     auto both = std::make_shared<boost::asio::steady_timer>(
