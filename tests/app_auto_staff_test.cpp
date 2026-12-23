@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol;
@@ -103,7 +104,7 @@ struct World {
     provider::FuelGauge gauge;
     provider::Catalog catalog{web, kv, clock};
     config::KeyResolver keys{[](std::string_view) -> std::optional<std::string> { return {}; }, {}};
-    std::string third = "home"; // the profile of `more`; "job": main's own
+    std::string third; // the profile of `more`; "job": main's own
     std::vector<config::Provider> providers{
         {.name = "work", .profile = "job", .url = "https://one.example.test/v1", .key = "k"},
         {.name = "mine", .profile = "home", .url = "https://two.example.test/v1", .key = "k"},
@@ -126,7 +127,24 @@ struct World {
     }
 
     agent::StaffPicks pick(const std::string& main) { return run(staff().pick(main)); }
+
+    explicit World(std::string profile_of_more = "home") : third(std::move(profile_of_more)) {}
 };
+
+boost::asio::awaitable<void>
+once_both_are_asked(const Web& web,
+                    std::vector<std::shared_ptr<boost::asio::steady_timer>>& waiting) {
+    if (web.asked("one.example.test") > 0 && web.asked("three.example.test") > 0) {
+        for (const auto& timer : waiting) {
+            timer->cancel();
+        }
+        co_return;
+    }
+    auto both = std::make_shared<boost::asio::steady_timer>(
+        co_await boost::asio::this_coro::executor, boost::asio::steady_timer::time_point::max());
+    waiting.push_back(both);
+    (void)co_await both->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+}
 
 } // namespace
 
@@ -185,7 +203,7 @@ TEST_CASE("auto staff: picks from main's profile only, and asks for the scores o
 TEST_CASE("auto staff: a provider that hangs on its first list is passed over, the others count",
           "[app][staff]") {
     // Failure first: its timeout ended the whole pick, so every role stayed on main.
-    World w{.third = "job"};
+    World w{"job"};
     w.first_use = std::chrono::milliseconds{50};
     w.web.hanging = {"three.example.test"};
     const auto picks = w.pick("work/z-ai/glm-5.4");
@@ -196,7 +214,7 @@ TEST_CASE("auto staff: a provider that hangs on its first list is passed over, t
 
 TEST_CASE("auto staff: a score index that hangs is no index: prices stand for strength",
           "[app][staff]") {
-    World w{.third = "job"};
+    World w{"job"};
     w.first_use = std::chrono::milliseconds{50};
     w.web.hanging = {"epoch.ai"};
     CHECK(w.pick("work/z-ai/glm-5.4").any());
@@ -204,7 +222,7 @@ TEST_CASE("auto staff: a score index that hangs is no index: prices stand for st
 }
 
 TEST_CASE("auto staff: when every provider hangs, main does it all", "[app][staff]") {
-    World w{.third = "job"};
+    World w{"job"};
     w.first_use = std::chrono::milliseconds{50};
     w.web.hanging = {"one.example.test", "three.example.test"};
     const auto picks = w.pick("work/z-ai/glm-5.4");
@@ -218,27 +236,15 @@ TEST_CASE("auto staff: when every provider hangs, main does it all", "[app][staf
 TEST_CASE("auto staff: the providers are asked side by side", "[app][staff]") {
     // No list comes before both providers were asked: one after another, the first would wait
     // for ever.
-    World w{.third = "job"};
+    World w{"job"};
     std::vector<std::shared_ptr<boost::asio::steady_timer>> waiting;
-    w.web.before_list = [&]() -> boost::asio::awaitable<void> {
-        auto both = std::make_shared<boost::asio::steady_timer>(
-            co_await boost::asio::this_coro::executor,
-            boost::asio::steady_timer::time_point::max());
-        waiting.push_back(both);
-        if (w.web.asked("one.example.test") > 0 && w.web.asked("three.example.test") > 0) {
-            for (const auto& timer : waiting) {
-                timer->cancel();
-            }
-            co_return;
-        }
-        (void)co_await both->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
-    };
+    w.web.before_list = [&] { return once_both_are_asked(w.web, waiting); };
     // Both serve it, at one price.
     CHECK(w.pick("work/z-ai/glm-5.4").plan.ends_with("/anthropic/claude-fable-5.2"));
 }
 
 TEST_CASE("auto staff: an Esc while a provider hangs ends the pick at once", "[app][staff]") {
-    World w{.third = "job"}; // a list may take five minutes here: only the Esc ends this in time
+    World w{"job"}; // a list may take five minutes here: only the Esc ends this in time
     w.web.hanging = {"three.example.test"};
     boost::asio::cancellation_signal esc;
     w.web.on_hang = [&] {

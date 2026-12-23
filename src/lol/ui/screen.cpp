@@ -541,7 +541,11 @@ bool Screen::fits_input(std::string_view input) const {
 
 void Screen::cursor_at(std::size_t row) {
     const std::scoped_lock lock{mutex_};
-    if (asked_ == 0 || --asked_ > 0 || placed_ || !open_) {
+    if (asked_ == 0) {
+        return;
+    }
+    --asked_;
+    if (asked_ > 0 || placed_ || !open_) {
         return; // only the last answer is about what is on the screen now
     }
     if (row > asked_down_ && row - asked_down_ + drawn_height_ <= options_.size.rows + 1) {

@@ -149,7 +149,7 @@ std::vector<std::string> bent_tests(std::string_view rows) {
             }
             if (std::string file(row.substr(0, at));
                 (what.contains("assertion") || what.contains("test")) &&
-                !what.ends_with(guards::kInNewTest) && !std::ranges::contains(out, file)) {
+                !what.contains(guards::kInNewTest) && !std::ranges::contains(out, file)) {
                 out.push_back(std::move(file));
             }
             break;

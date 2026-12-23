@@ -179,14 +179,53 @@ TEST_CASE("e2e: news between two halves of a run costs its report neither of the
     repl.start({"make two files"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(here));
+    repl.mark();
     here.open();
     REQUIRE(repl.shows("HEARD-IT")); // a run of its own, about the worker's report
+    REQUIRE(repl.done());            // over: a line typed before that would be told to it
+    repl.mark();
     repl.type("go on");
     REQUIRE(repl.done());
     INFO(repl.since());
     CHECK(repl.shows("one.txt, two.txt (+2 −0, 2 files)"));
     CHECK(repl.shows("1.1k tok (subs 324) · $11.34")); // main 4, worker 2, judge 1
     CHECK_FALSE(repl.since().contains("lol was killed"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: what a line typed into a run on news did is in the open run's report", "[e2e]") {
+    const Gate agent{"", "agent"};
+    const Gate news{"", "news"};
+    auto model = priced_model(
+        {{writes("w1", "one.txt"),
+          Call{"t1",
+               "task",
+               R"({"role":"worker","prompt":"AGENT-A","why":"test","background":true})"}},
+         {Call{"n1", "bash", news.bash()}},
+         {writes("w2", "two.txt")},
+         {Say{report("HEARD-IT")}},
+         {Say{report("BUILT")}}});
+    model.refuses_once(1, "no such thing");
+    model.agent("AGENT-A", {{Call{"a0", "bash", agent.bash()}}, {Say{"A-REPORT"}}});
+    Repl repl{model};
+    const Gate agent_here{repl.root(), "agent"};
+    const Gate news_here{repl.root(), "news"};
+    repl.start({"make two files"});
+    REQUIRE(repl.shows("no such thing"));
+    REQUIRE(repl.reaches(agent_here));
+    repl.mark();
+    agent_here.open();
+    REQUIRE(repl.reaches(news_here)); // the run on news is at work
+    repl.type("the second file too");
+    REQUIRE(repl.shows("queued"));
+    news_here.open();
+    REQUIRE(repl.shows("HEARD-IT"));
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("go on"); // with the run that is still open
+    REQUIRE(repl.done());
+    CHECK(repl.shows("one.txt, two.txt (+2 −0, 2 files)"));
+    CHECK(repl.shows("1.3k tok (subs 324) · $12.96")); // main 5, worker 2, judge 1
     CHECK(repl.quit());
 }
 

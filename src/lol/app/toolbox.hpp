@@ -86,7 +86,7 @@ public:
     [[nodiscard]] tools::AgentState& state(std::string_view agent);
 
 private:
-    boost::asio::awaitable<void> look_around(const provider::ToolCall& call,
+    boost::asio::awaitable<bool> look_around(const provider::ToolCall& call,
                                              std::string_view agent,
                                              const std::filesystem::path& cwd,
                                              const std::string* result);

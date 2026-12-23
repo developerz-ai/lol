@@ -183,8 +183,8 @@ struct Loosening {
     std::string text{}; // the line itself, trimmed: which test, which rule
 };
 
-// Ends the `what` of a skip that stands in a test the same diff adds: nothing checked before is
-// off.
+// Ends the `what` of a skip that stands in a test the same diff adds to a file that was there:
+// nothing checked before is off.
 inline constexpr std::string_view kInNewTest = ", in a new test";
 
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);

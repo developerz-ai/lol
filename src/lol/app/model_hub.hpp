@@ -65,7 +65,7 @@ struct HubDeps {
     // Uniform in [0, 1): spreads the retry waits of a hive that failed together. Empty: a fresh
     // random number each time; tests pass a constant.
     std::function<double()> roll{};
-    // How long a turn waits for a list it has no price from yet. Tests of what comes after pass
+    // How long a call waits for a list it has no price from yet. Tests of what comes after pass
     // less.
     std::chrono::milliseconds list_wait{std::chrono::seconds{5}};
 };
@@ -205,7 +205,8 @@ private:
 
     // A request's snapshot, taken once: `ref`'s chain as of one config generation, and the route
     // over it, from the first member that can be connected on. `missed` gets why `ref` itself
-    // could not be. A reconfigure meanwhile makes it take both again.
+    // could not be; set by the caller, it is not tried again. A reconfigure meanwhile makes it
+    // take both again.
     boost::asio::awaitable<std::expected<std::shared_ptr<Route>, provider::Error>>
     router(const ModelRef& ref, std::optional<provider::Error>& missed);
     // Still of the config in use: never retired by reconfigure().

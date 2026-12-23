@@ -2,12 +2,22 @@
 #include "lol/app/run_facts.hpp"
 
 #include "support/app_fakes.hpp"
+#include "support/tools_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <future>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -16,6 +26,7 @@
 using namespace lol;
 using namespace lol::app;
 using namespace std::chrono_literals;
+namespace asio = boost::asio;
 
 namespace {
 
@@ -420,6 +431,27 @@ TEST_CASE("app checks: a check is named from the repo's root", "[app]") {
     CHECK(r.checks().back() ==
           "cd $OUT && make e2e, not known whether it still holds: it ran in a folder only the "
           "shell knows");
+}
+
+TEST_CASE("app checks: whoever asked how they stand and was stopped does not go on",
+          "[app][concurrency]") {
+    // Else a PR is opened after the Esc.
+    Rig r;
+    r.bash("make test");
+    app::test::UntilStopped look;
+    r.trees->on_read = std::ref(look);
+    asio::io_context io;
+    asio::thread_pool pool{1};
+    asio::cancellation_signal esc;
+    auto asked = asio::co_spawn(io,
+                                checks_now(r.facts, pool.get_executor()),
+                                asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    REQUIRE(lol::test::run_until(io, [&look] { return look.begun(); }));
+    esc.emit(asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(io, [&asked] {
+        return asked.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }));
+    CHECK_THROWS_AS(asked.get(), boost::system::system_error);
 }
 
 TEST_CASE("app checks: a receipt has the gate first, then the newest, and nothing private",

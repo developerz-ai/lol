@@ -16,6 +16,8 @@
 | facts | a check is current only when the tree is the one it ran on, however it was changed | `src/lol/app/{tool_facts,run_facts,gate_baseline,unfinished}.*` |
 | json | `usage` events add up to the run's cost; a stopped headless run reaches a script | `src/lol/app/{headless,observers}.*`, `docs/guide/` |
 | dev | GCC's verdict before the push, tidy legs of one length, no root-owned build output | `scripts/`, `bin/`, `ci/`, `.github/` |
+| tools | the model knows whether PRs work here; a tool that is not offered does not run; a silent command that works is not stopped | `src/lol/tools/`, `src/lol/agent/context.*`, `prompts/system.md` |
+| resume | a run stopped and taken up again is reported whole | `src/lol/app/{session_record,unfinished,so_far}.*`, `src/lol/store/usage.*` |
 | dogfood | v1.2.1 and this branch on real asks, on cheap models | `findings/dogfood.md` |
 
 Then, on the combined tree: a review against the spec, a hunt for memory errors and races, and the budgets.

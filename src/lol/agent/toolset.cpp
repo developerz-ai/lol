@@ -94,11 +94,11 @@ bool ToolSet::own_bound(const provider::ToolCall& call) const {
 
 // The base's reason when it has one (no forge here), else what the agent does have.
 CallOutcome ToolSet::refusal(const provider::ToolCall& call,
-                             std::span<const std::string> offered) const {
+                             std::span<const std::string> callable) const {
     auto why = base_.why_not(call.name);
     if (why.empty()) {
         std::string names;
-        for (const auto& name : offered) {
+        for (const auto& name : callable) {
             names += names.empty() ? name : ", " + name;
         }
         why =
@@ -112,13 +112,21 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& aske
     if (auto why = refused_.find(fold(asked.name)); why != refused_.end()) {
         co_return CallOutcome{provider::ToolResult{asked.id, why->second, true}};
     }
-    std::vector<std::string> offered;
+    std::vector<std::string> callable;
     for (auto& d : defs()) {
-        offered.push_back(std::move(d.name));
+        callable.push_back(std::move(d.name));
     }
-    const auto meant = tools::meant_name(offered, asked.name);
+    // What the base came to offer since (the first MCP server, added during the run) is called by
+    // name at once: the list the model sees stays as it is until the next run.
+    for (auto& d : base_.defs()) {
+        if (visible(d.name) &&
+            !std::ranges::contains(base_defs_, d.name, &provider::ToolDef::name)) {
+            callable.push_back(std::move(d.name));
+        }
+    }
+    const auto meant = tools::meant_name(callable, asked.name);
     if (!meant) {
-        co_return refusal(asked, offered);
+        co_return refusal(asked, callable);
     }
     std::optional<provider::ToolCall> renamed;
     if (*meant != asked.name) {

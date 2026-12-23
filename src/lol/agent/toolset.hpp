@@ -24,7 +24,7 @@ struct LocalTool {
 
 // One agent's tool surface: the base toolbox (slice 06's registry) plus local tools, narrowed
 // to what the role may use. defs() is the one list: what is not in it is refused, by any name the
-// executor's repair would take for it.
+// executor's repair would take for it, unless the base has come to offer it since.
 class ToolSet final : public Toolbox {
 public:
     ToolSet(Toolbox& base, std::vector<LocalTool> local);
@@ -68,7 +68,7 @@ private:
     [[nodiscard]] bool visible(std::string_view name) const;
     [[nodiscard]] const LocalTool* local(std::string_view name) const;
     [[nodiscard]] CallOutcome refusal(const provider::ToolCall& call,
-                                      std::span<const std::string> offered) const;
+                                      std::span<const std::string> callable) const;
 
     Toolbox& base_;
     // Taken once: the tool block is part of the cached prefix, so it never changes mid-run.

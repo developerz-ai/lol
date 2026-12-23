@@ -1106,14 +1106,24 @@ TEST_CASE("run: a turn that ended without an answer goes to the ladder, not to i
     CHECK(result.report.starts_with(kReport));
 }
 
-TEST_CASE("run: a model that never answers ends the run, unproven", "[agent][run]") {
+TEST_CASE("run: a model that never gives one whole answer: the run failed, with that reason",
+          "[agent][run]") {
+    // Failure first: it ended as work that only lacks its proof, and `next:` said 'prove it'.
+    const bool empty = GENERATE(true, false);
     Rig rig;
-    rig.model.respond([](const auto&) { return FakeProvider::Reply(say("")); });
+    rig.model.respond([empty](const auto&) {
+        return FakeProvider::Reply(empty ? say("") : cut(say("on and on")));
+    });
     rig.judge_model.respond(
         [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"nothing is done"}))); });
     const auto result = drive_rig(rig, "fix it");
-    CHECK(result.status == RunResult::Status::deferred);
-    CHECK(rig.model.requests().size() <= 8);
+    INFO(result.report);
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.cause == Failure::Cause::provider); // exit 2, and no resume by itself
+    CHECK(result.report.starts_with(empty ? "the model answered with an empty reply twice"
+                                          : "the model's reply was cut at max_tokens"));
+    CHECK_FALSE(result.report.contains("Not proven"));
+    CHECK(rig.model.requests().size() == (empty ? 4 : 6)); // asked again once
 }
 
 TEST_CASE("run: an unjudged run that lol had to stop has failed", "[agent][run]") {

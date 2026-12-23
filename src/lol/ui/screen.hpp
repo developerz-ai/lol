@@ -193,13 +193,13 @@ private:
     Options options_;
     bool open_ = false;
     bool closed_ = false;
-    std::vector<std::string> early_; // printed before open()
-
-    // Geometry of what is on screen now.
     // Whether the rows the live area is in are known. After a resize they are not, as terminals
     // wrap, drop and pull back rows each in their way: until the terminal says where the cursor is,
     // everything is drawn from there.
     bool placed_ = false;
+    std::vector<std::string> early_; // printed before open()
+
+    // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area
     std::size_t drawn_height_ = 0;
     std::size_t drawn_block_top_ = 0; // offset of the prompt block inside the live area
@@ -216,12 +216,12 @@ private:
     std::vector<std::string> preview_;
     std::vector<std::string> frame_;
     bool input_active_ = false;
+    bool drawing_ = false; // the editor is about to draw its input and menu
     std::string input_;
     // The width the editor laid it out at: after a resize the old one, until its next key.
     std::size_t input_cols_ = 0;
     Cell editor_;                // the editor's cursor, in the input as laid out at that width
     std::size_t block_rows_ = 0; // the rows of the editor's input and menu
-    bool drawing_ = false;       // the editor is about to draw them
 
     std::string title_;
     std::string drawn_title_;

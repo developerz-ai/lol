@@ -2,6 +2,7 @@
 
 #include "lol/app/log.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/env_profile.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
@@ -98,6 +99,13 @@ check_chain(const std::vector<config::Provider>& providers,
         }
     }
     return then;
+}
+
+// Of a chain's member, whose name the switch line shows.
+provider::Error error_of(const ModelRef& ref, provider::Error error) {
+    error.provider = ref.provider;
+    error.model = ref.model;
+    return error;
 }
 
 provider::Error unpriced(const ModelRef& ref) {
@@ -503,9 +511,7 @@ std::shared_ptr<provider::Provider> ModelHub::live(provider::Endpoint endpoint) 
 boost::asio::awaitable<std::expected<ModelHub::Member, provider::Error>>
 ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
     const auto failed = [&ref](provider::Error error) {
-        error.provider = ref.provider; // what the switch line names
-        error.model = ref.model;
-        return std::unexpected(std::move(error));
+        return std::unexpected(error_of(ref, std::move(error)));
     };
     const auto usable = co_await look_up(ref);
     if (!usable) {
@@ -573,8 +579,7 @@ boost::asio::awaitable<std::expected<std::shared_ptr<ModelHub::Route>, provider:
 ModelHub::router(const ModelRef& ref, std::optional<provider::Error>& missed) {
     // Each pass reads one snapshot: the chain, the entries and their generation. A reconfigure
     // while its endpoints are read makes another pass, on the config now in use.
-    for (;;) {
-        missed.reset();
+    for (;; missed.reset()) {
         std::shared_ptr<const HubConfig> snap;
         std::vector<std::string> names{ref.str()};
         {
@@ -582,6 +587,9 @@ ModelHub::router(const ModelRef& ref, std::optional<provider::Error>& missed) {
             snap = config_;
             if (const auto it = snap->fallbacks.find(ref.str()); it != snap->fallbacks.end()) {
                 names.insert(names.end(), it->second.begin(), it->second.end());
+            }
+            if (missed) {
+                names.erase(names.begin()); // asked for just now, in vain
             }
             if (auto it = routers_.find(router_key(names)); it != routers_.end()) {
                 co_return it->second; // its first member connected before: nothing to ask again
@@ -783,7 +791,8 @@ boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink) {
     // The reply's cost comes from the list; without it, the cost stays blank. One that cannot be
     // read is no reason to stop here: the chain may hold a model that answers.
-    if (const auto usable = co_await look_up(ref); usable && !*usable) {
+    const auto usable = co_await look_up(ref);
+    if (usable && !*usable) {
         co_return std::unexpected(unpriced(ref));
     }
     // What is sent: the request, with the reasoning its tier and role ask for, unless its agent
@@ -800,6 +809,9 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         return out;
     };
     std::optional<provider::Error> missed;
+    if (!usable) {
+        missed = error_of(ref, usable.error());
+    }
     auto r = co_await router(ref, missed);
     if (!r) {
         co_return std::unexpected(std::move(r.error()));
@@ -827,6 +839,7 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
         // the endpoint or a fallback, or dropped one.
         const bool renewed = reply.error().status == 401 && renew_key(who, key_of(who), *route);
         if (renewed || !current(*route)) {
+            missed.reset();
             auto again = co_await router(ref, missed);
             if (!again) {
                 co_return std::unexpected(std::move(again.error()));
@@ -886,8 +899,15 @@ asio::awaitable<std::expected<bool, provider::Error>> ModelHub::look_up(const Mo
     };
     if (!priced()) {
         // Not listed or priced yet: list the provider once, then look again.
-        if (auto listed = co_await models(ref.provider); !listed) {
-            co_return std::unexpected(std::move(listed.error()));
+        const auto listed = co_await within(deps_.list_wait, models(ref.provider));
+        if (!listed) {
+            co_return std::unexpected(provider::Error{
+                .kind = provider::ErrorKind::transport,
+                .message = std::format("no model list within {} s",
+                                       std::chrono::duration<double>(deps_.list_wait).count())});
+        }
+        if (!*listed) {
+            co_return std::unexpected(listed->error());
         }
     }
     co_return priced();

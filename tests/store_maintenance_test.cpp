@@ -6,6 +6,7 @@
 #include "lol/store/sessions.hpp"
 
 #include "support/mount_ids.hpp"
+#include "support/mounts.hpp"
 #include "support/store_fakes.hpp"
 #include <sqlite3.h>
 #include <unistd.h>
@@ -221,6 +222,34 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(fs::is_symlink(scratch / "escape"));
     CHECK_FALSE(fs::exists(f.paths.cache / "abc" / "old.bin"));
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
+}
+
+TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("this kernel gives no mount ids: scratch is swept only at its top");
+    }
+    const TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto mine = dir.path() / "mine";
+    write_file(mine / "old.txt", "x");
+    write_file(paths.cache / "abc" / "old.bin", "x");
+    fs::create_directories(paths.cache / "data");
+    FakeClock clock;
+    for (const fs::path& p : {mine / "old.txt", paths.cache / "abc" / "old.bin"}) {
+        set_mtime(p, clock.at() - std::chrono::days(8));
+    }
+    const auto ran = lol::test::with_bind_mount(mine, paths.cache / "data", [&] {
+        Db db = Db::open(paths.db()).value();
+        Maintenance maintenance{db, paths, clock.now()};
+        const auto done = maintenance.scratch();
+        return done && *done == "removed 1 scratch files" ? 0 : 1;
+    });
+    if (!ran) {
+        SKIP("the kernel refuses an unprivileged user and mount namespace or a bind mount in it");
+    }
+    CHECK(*ran == 0);
+    CHECK(fs::exists(mine / "old.txt"));
+    CHECK_FALSE(fs::exists(paths.cache / "abc" / "old.bin"));
 }
 
 namespace {

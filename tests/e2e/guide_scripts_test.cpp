@@ -60,7 +60,9 @@ struct Desk {
     FixtureRepo repo;
     LolWorld world;
 
+    // `argv[0]`: a script of the page, by its path, as this test's own PATH has none of them.
     [[nodiscard]] Captured run(std::vector<std::string> argv) const {
+        argv.front() = (world.home() / "bin" / argv.front()).string();
         auto ran = run_capture(std::move(argv), repo.root(), world.env());
         REQUIRE(ran.has_value());
         return *ran;

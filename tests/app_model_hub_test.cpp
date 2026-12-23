@@ -851,6 +851,8 @@ public:
     OpenRouter& router;
     std::size_t dead_calls = 0;
     std::function<void()> on_dead; // runs once, at the next call to the dead host
+    bool hangs = false;            // it takes the connection and answers nothing, for 5 s
+    bool waited_out = false;       // and somebody waited that long
 
     explicit DeadThenRouter(OpenRouter& r) : router(r) {}
 
@@ -860,6 +862,12 @@ public:
             ++dead_calls;
             if (auto hook = std::exchange(on_dead, nullptr)) {
                 hook();
+            }
+            if (hangs) {
+                boost::asio::steady_timer silence(co_await boost::asio::this_coro::executor,
+                                                  std::chrono::seconds{5});
+                co_await silence.async_wait(boost::asio::use_awaitable);
+                waited_out = true;
             }
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
         }
@@ -892,6 +900,7 @@ struct FailoverRig {
         [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
 
     bool priced_only = false;
+    std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
 
     app::ModelHub hub(std::vector<config::Fallback> fallbacks,
                       std::string dead_profile = "",
@@ -914,7 +923,8 @@ struct FailoverRig {
                          .priced_only = priced_only,
                          .observer = &seen,
                          .fallbacks = std::move(fallbacks),
-                         .roll = [] { return 0.0; }}};
+                         .roll = [] { return 0.0; },
+                         .list_wait = list_wait}};
     }
 
     [[nodiscard]] std::vector<std::string> failovers() const {
@@ -1588,6 +1598,36 @@ TEST_CASE("failover: under --max-cost a dead first ref hands over to a fallback 
     REQUIRE(reply.has_value()); // before: the first ref's list was asked for, and that ended it
     CHECK(reply->provider == "openrouter");
     CHECK(r.failovers().size() == 1);
+}
+
+TEST_CASE("failover: under --max-cost a list that hangs is given up once, and the chain goes on",
+          "[app][provider][failover]") {
+    // Failure first: the price was asked for without a limit, and of the first ref twice, before
+    // any fallback was tried.
+    FailoverRig r;
+    r.priced_only = true;
+    r.list_wait = std::chrono::milliseconds{50};
+    r.net.hangs = true;
+    SECTION("the first ref's") {
+        auto hub = r.hub(kChain);
+        const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "openrouter");
+        CHECK(r.failovers() ==
+              std::vector<std::string>{"▶ failover: dead/z-ai/glm-5.3 → openrouter/z-ai/glm-5.3 "
+                                       "(no model list within 0.05 s)"});
+    }
+    SECTION("a fallback's") {
+        auto hub = r.hub({{.ref = "openrouter/z-ai/glm-5.3",
+                           .then = {"dead/z-ai/glm-5.3", "openrouter/anthropic/claude-test"}}});
+        r.router.script.emplace_back(response(403, "no"));
+        const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->model == "anthropic/claude-test");
+        CHECK(r.failovers().size() == 1);
+    }
+    CHECK_FALSE(r.net.waited_out);
+    CHECK(r.net.dead_calls == 1);
 }
 
 TEST_CASE("failover: a fallback nothing is known of is not asked for reasoning",

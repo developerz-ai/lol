@@ -2711,7 +2711,9 @@ TEST_CASE("loop: thinking that is not bound to its prefix outlives new tools and
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r, Message before) -> asio::awaitable<void> {
             Agent agent(ex2, r.spec(), r.services());
-            CHECK(agent.restore(Messages{user_message("one"), std::move(before)}).has_value());
+            Messages history{user_message("one"), std::move(before)};
+            const bool restored = agent.restore(std::move(history)).has_value();
+            CHECK(restored);
             (void)co_await agent.run("two");
         }(ex, rig, thought);
     });

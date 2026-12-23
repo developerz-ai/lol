@@ -17,6 +17,6 @@
 | [2026/12/20/101-v1-1-rock-solid](plans/2026/12/20/101-v1-1-rock-solid/overview.md) | shipped as v1.1.0 (one PR, #140) |
 | [2026/12/21/102-fast-ci-and-dev](plans/2026/12/21/102-fast-ci-and-dev/overview.md) | shipped with v1.2.0 (one PR, #144); two timings still to take |
 | [2026/12/21/103-v1-2-output](plans/2026/12/21/103-v1-2-output/overview.md) | shipped as v1.2.0 (one PR, #145) |
-| [2026/12/23/104-v1-3-output](plans/2026/12/23/104-v1-3-output/overview.md) | in progress: v1.3, ten areas, one PR |
+| [2026/12/23/104-v1-3-output](plans/2026/12/23/104-v1-3-output/overview.md) | v1.3, twelve areas in one PR, #151 |
 
 Add a line when you add one.

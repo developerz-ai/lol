@@ -56,9 +56,10 @@ void next_tick(const fs::path& p) {
 // A repo of many languages; `make` fills a worktree with what a tool leaves there.
 struct Tools : Trash {
     Tools() {
-        write_file(root / ".gitignore",
-                   "target/\nnode_modules/\n.yarn/\n__pycache__/\n.pytest_cache/\n.mypy_cache/\n"
-                   ".ruff_cache/\n.env\n");
+        write_file(
+            root / ".gitignore",
+            "build/\ntarget/\nnode_modules/\n.yarn/\n__pycache__/\n.pytest_cache/\n.mypy_cache/\n"
+            ".ruff_cache/\n.env\n");
         for (const auto* lock :
              {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock"}) {
             write_file(root / lock, "locked\n");
@@ -243,6 +244,48 @@ void python(const fs::path& wt) {
 
 } // namespace
 
+TEST_CASE("app: an output is made again only as its own command left it, whatever was built since",
+          "[app][worktree]") {
+    Tools t;
+    const Tools::Make build = [](const fs::path& wt) {
+        cmake_tree(wt / "build", {"app.db", "a.o"});
+    };
+    t.stays(
+        "filled", // by the program, before another build of something else
+        build,
+        [](const fs::path& wt) {
+            const auto dir = wt / "build";
+            next_tick(dir / "app.db");
+            patch(dir / "app.db");
+            next_tick(dir / "app.db");
+            write_file(dir / "b.o", "built");
+            std::ofstream(dir / ".ninja_log", std::ios::app) << ninja_line(dir, "b.o");
+        },
+        "build/app.db");
+    t.stays(
+        "unsaid", // a Ninja before 1.11 does not say when
+        build,
+        [](const fs::path& wt) {
+            write_file(wt / "build/.ninja_log",
+                       "# ninja log v5\n10\t20\t0\tapp.db\t1a\n10\t20\t0\ta.o\t1a\n");
+        },
+        "build/a");
+    t.stays(
+        "byhand", // a build.ninja proves nothing alone, nor that it is generated
+        [](const fs::path& wt) { write_file(wt / "build/build.ninja", "rule cc\n"); },
+        [](const fs::path&) {},
+        "build/build.ninja");
+    t.stays(
+        "byhand2",
+        [](const fs::path& wt) {
+            cmake_tree(wt / "build", {"a.o"});
+            fs::remove(wt / "build/CMakeCache.txt");
+        },
+        [](const fs::path&) {},
+        "build/build.ninja");
+    t.goes(build);
+}
+
 TEST_CASE("app: an installed node_modules goes, a patched package or a note in it stays",
           "[app][worktree]") {
     Tools t;
@@ -270,6 +313,19 @@ TEST_CASE("app: an installed node_modules goes, a patched package or a note in i
             write_time(wt / "mine.js", system_clock::now() - std::chrono::hours{99});
             fs::rename(wt / "mine.js", wt / pad);
         },
+        pad);
+    // Patched while the clock was set back, to before node_modules was made.
+    t.stays(
+        "setback",
+        [&](const fs::path& wt) {
+            write_file(wt / "early/index.js", "patched\n");
+            next_tick(wt / "early/index.js");
+            fs::create_directories(wt / "node_modules");
+            fs::rename(wt / "early", wt / "node_modules/left-pad");
+            next_tick(wt / "node_modules/left-pad");
+            write_file(wt / "node_modules/.package-lock.json", "{}\n");
+        },
+        [](const fs::path&) {},
         pad);
     t.stays(
         "noted",
@@ -332,8 +388,8 @@ TEST_CASE("app: what Cargo made goes, a note or a patched file in target/ stays"
           "[app][worktree]") {
     Tools t;
     const auto later = system_clock::now() - std::chrono::minutes{1};
-    const auto noted = [&](const std::string& rel) {
-        return [&t, rel, later](const fs::path& wt) {
+    const auto noted = [later](const std::string& rel) {
+        return [rel, later](const fs::path& wt) {
             write_file(wt / rel, "mine\n");
             write_time(wt / rel, later);
         };
@@ -373,6 +429,7 @@ TEST_CASE("app: both of Cargo's layouts go, also after an emptying that was cut 
         const auto at = t.trash(wt);
         // What goes first is gone: the binaries, then some units.
         fs::remove(at / "target/debug/app");
+        fs::remove(at / "target/debug/libapp.so");
         fs::remove_all(at / "target/debug/deps");
         fs::remove_all(at / "target/debug/.fingerprint/app-1806d173e911a2dc");
         fs::remove_all(at / "target/debug/build/app/3357943e6125c1f6/out");

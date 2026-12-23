@@ -3073,6 +3073,11 @@ public:
 };
 
 struct ReceiptHarness {
+    static boost::asio::awaitable<std::vector<CheckRecord>>
+    recorded(std::vector<CheckRecord> record) {
+        co_return record;
+    }
+
     BodyGh gh;
     std::vector<CheckRecord> record;
     ToolHarness h;
@@ -3080,9 +3085,7 @@ struct ReceiptHarness {
     ReceiptHarness() {
         gh.state().now = gh.rest.state().now;
         h.services.gh = &gh;
-        h.services.checks = [this]() -> boost::asio::awaitable<std::vector<CheckRecord>> {
-            co_return record;
-        };
+        h.services.checks = [this] { return recorded(record); };
         gh.rest.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
         gh.rest.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
         gh.rest.on_json({"resolveReviewThread"}, batch_ok('s', 1));

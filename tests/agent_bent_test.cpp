@@ -79,6 +79,15 @@ TEST_CASE("bent: a skip in a test the run wrote takes nothing away", "[agent][ju
     CHECK_FALSE(bent("@@ -9,0 +10,3 @@\n+"
                      "@pytest.mark.skip(reason='later')\n"
                      "+def test_link():\n+    pass\n"));
+    CHECK(bent_tests("- tests/a.py:9 test skipped (pytest.skip), in a new test (in a commit; put "
+                     "back in the working tree only)")
+              .empty());
+    // A file git does not know is scanned as new, and may be the user's: a skip moved in it is one.
+    const auto whole = lol::guards::loosened(
+        "diff --git a/mine.test.js b/mine.test.js\n--- /dev/null\n+++ b/mine.test.js\n"
+        "@@ -0,0 +1,2 @@\n+it('one')\n+it.skip('two')\n");
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].what == "test skipped (.skip)");
     // In a test that was there, or beside a new one, it does; `.only` does wherever it stands.
     CHECK(bent("@@ -9,0 +10 @@\n+it.only('is new', f)\n"));
     CHECK(bent("@@ -9,0 +10 @@\n+    pytest.skip('flaky')\n"));

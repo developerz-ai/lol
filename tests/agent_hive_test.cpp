@@ -25,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -1851,7 +1852,7 @@ struct Alone {
         });
     }
 
-    void type() { (void)rig.post.send("user", "main", "use the pool"); }
+    void type() { std::ignore = rig.post.send("user", "main", "use the pool"); }
 };
 
 } // namespace
@@ -1885,7 +1886,7 @@ TEST_CASE("hive: one agent alone, and nobody types: its report is the call's res
     Alone alone;
     alone.rig.provider.respond([&alone](const auto&) {
         // What the agents say to each other is no reason for a turn of main's.
-        (void)alone.rig.post.send("worker:a", "main", "halfway there");
+        std::ignore = alone.rig.post.send("worker:a", "main", "halfway there");
         return FakeProvider::Reply(say("Status: done"));
     });
     const auto out = play_main(alone.rig, alone.main_model);

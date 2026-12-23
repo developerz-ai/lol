@@ -34,7 +34,8 @@ struct Checkout {
         dir.write("server.py", "def load():\n    return []\n");
         dir.write("tests/test_server.py",
                   "def test_load():\n    assert load() == []\n\n\ndef test_old():\n    pass\n");
-        sh("git init -q && git config user.email t@t && git config user.name t && git add -A && "
+        sh("git init -q && git config core.excludesFile /dev/null && git config user.email t@t && "
+           "git config user.name t && git add -A && "
            "git commit -qm base");
         start = sh("git rev-parse HEAD").substr(0, 40);
     }
@@ -278,6 +279,6 @@ TEST_CASE("verdict: a run is not sent back for a wish of the agent's own", "[age
     CHECK(unproved.gaps ==
           std::vector<std::string>{"item 1: no call proves it", "item 3: no call proves it"});
 
-    auto waits = Verdict{.gaps = {"item 2: see its result"}, .wait = true, .wishes = {2}};
-    CHECK_FALSE(without_wishes(std::move(waits), goal, items).met);
+    const auto waits = Verdict{.gaps = {"item 2: see its result"}, .wait = true, .wishes = {2}};
+    CHECK_FALSE(without_wishes(waits, goal, items).met);
 }

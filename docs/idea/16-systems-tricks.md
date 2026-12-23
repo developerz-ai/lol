@@ -99,7 +99,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 |---|---|
 | **Synchronized output** (`ESC[?2026h … ESC[?2026l`) around each status/panel repaint | no flicker in terminals that support it; harmless in others |
 | **Repaint only the bottom region, diffed against the last frame**, ≤ 10 Hz | scrollback stays native; cheap over SSH |
-| `SIGWINCH` → re-layout on next frame | resize just works |
+| The window size is read at every write, and the terminal is asked for the row after a change ([10](10-ui.md) § Implementation) | resize just works |
 | **One terminal writer** (mutex-guarded), never write to the tty from tool threads | no interleaved garbage |
 | Raw mode and cursor restored by an RAII guard + `atexit` + signal handlers | a crash never leaves the shell broken |
 | Detect `isatty`, `NO_COLOR`, `TERM=dumb`, width; plain text when piped | `lol -p … | tee` stays clean |

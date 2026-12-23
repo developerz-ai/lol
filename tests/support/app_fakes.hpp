@@ -10,12 +10,16 @@
 #include "support/temp_dir.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -115,6 +119,24 @@ make_repo(GitRunner& git, const std::filesystem::path& dir, bool origin) {
     return root;
 }
 
+// What a pool's function does that ends only when it is told to: the test emits its stop once it
+// has `begun`.
+class UntilStopped {
+public:
+    [[nodiscard]] bool begun() const { return begun_; }
+
+    void operator()(const std::stop_token& stop) {
+        std::unique_lock lock(mutex_);
+        begun_ = true;
+        (void)never_.wait(lock, stop, [] { return false; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable_any never_;
+    std::atomic<bool> begun_ = false;
+};
+
 // Checkouts in memory: each by its root, the files in it by path.
 class FakeTrees final : public TreeReader {
 public:
@@ -123,6 +145,7 @@ public:
     std::map<std::string, Checkout> disk{{"/repo", {}}};
     Files in_head;                    // of all of them
     std::optional<std::string> fails; // why no look works
+    std::function<void(const std::stop_token&)> on_read;
     std::size_t reads = 0;
 
     // `path` from `/repo`, or whole; empty content: gone.
@@ -132,8 +155,11 @@ public:
         disk[top][whole.substr(top.size() + 1)] = std::move(content);
     }
 
-    Told<TreePrint> read(const std::filesystem::path& dir, const Patience& /*patience*/) override {
+    Told<TreePrint> read(const std::filesystem::path& dir, const Patience& patience) override {
         ++reads;
+        if (on_read) {
+            on_read(patience.stop);
+        }
         if (fails) {
             return std::unexpected(*fails);
         }

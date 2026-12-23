@@ -1,12 +1,11 @@
 #include "lol/app/auto_staff.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/app/within.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/provider/public_doc.hpp"
 #include "lol/provider/scores.hpp"
 
-#include <boost/asio/cancel_after.hpp>
-#include <boost/asio/cancellation_state.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
@@ -41,28 +40,6 @@ ask_again(provider::Transport& transport, provider::KvCache& cache, const provid
         co_return std::unexpected(std::move(fetched.error()));
     }
     co_return std::expected<void, provider::Error>{};
-}
-
-// What `task` gives, or why it gave nothing within `limit`. An Esc is no answer: it goes on as the
-// exception it came as.
-template <class T>
-asio::awaitable<std::expected<T, std::string>> within(std::chrono::milliseconds limit,
-                                                      asio::awaitable<T> task) {
-    std::exception_ptr stopped;
-    std::string why;
-    try {
-        co_return co_await asio::co_spawn(co_await asio::this_coro::executor,
-                                          std::move(task),
-                                          asio::cancel_after(limit, asio::use_awaitable));
-    } catch (const std::exception& e) {
-        stopped = std::current_exception();
-        why = e.what();
-    }
-    const asio::cancellation_state esc = co_await asio::this_coro::cancellation_state;
-    if (esc.cancelled() != asio::cancellation_type::none) {
-        std::rethrow_exception(stopped);
-    }
-    co_return std::unexpected(std::move(why));
 }
 
 boost::json::object pick_json(const agent::Pick& p) {

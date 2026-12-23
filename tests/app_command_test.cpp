@@ -398,6 +398,13 @@ TEST_CASE("run_command: captured output is bounded; stderr keeps its tail", "[ap
     CHECK(ran->err.size() == lol::app::kErrorTail);
     CHECK(ran->err.ends_with("xxLAST\n"));
     CHECK(ran->truncated);
+
+    // A caller that needs a long list whole says so.
+    const std::vector<std::string> list{"head", "-c", "9000000", "/dev/zero"};
+    const auto whole = run_command(list, {}, 30s, {.out_cap = 10'000'000});
+    REQUIRE(whole.has_value());
+    CHECK(whole->out.size() == 9'000'000);
+    CHECK_FALSE(whole->truncated);
 }
 
 TEST_CASE("run_command: a small run is captured whole and not marked truncated", "[app]") {

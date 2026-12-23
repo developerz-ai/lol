@@ -3,16 +3,20 @@
 #include "lol/app/git_blob.hpp"
 #include "lol/app/worktree_git.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <ranges>
 #include <span>
 #include <system_error>
@@ -56,6 +60,16 @@ std::optional<timespec> written(const fs::path& p) {
 
 bool no_newer(const timespec& a, const timespec& b) {
     return std::pair{a.tv_sec, a.tv_nsec} <= std::pair{b.tv_sec, b.tv_nsec};
+}
+
+std::int64_t nanoseconds(const timespec& t) {
+    return (std::int64_t{t.tv_sec} * 1'000'000'000) + t.tv_nsec;
+}
+
+std::optional<std::int64_t> number(std::string_view text) {
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    return ec == std::errc{} && end == text.data() + text.size() ? std::optional{n} : std::nullopt;
 }
 
 // When the file `p` was made. A tool that writes over its own file leaves that as it was the first
@@ -121,39 +135,99 @@ std::string joined(std::span<const std::string> parts) {
 
 } // namespace
 
+tools::UniqueFd open_below(int top, const fs::path& rel) {
+    // <linux/openat2.h>, which not every libc's headers come with; the number is every
+    // architecture's.
+    constexpr long kOpenat2 = 437;
+    constexpr std::uint64_t kNoMounts = 0x01;
+    constexpr std::uint64_t kNoLinks = 0x04;
+    constexpr std::uint64_t kBeneath = 0x08;
+
+    struct How {
+        std::uint64_t flags;
+        std::uint64_t mode;
+        std::uint64_t resolve;
+    };
+
+    const How how{.flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                  .mode = 0,
+                  .resolve = kNoMounts | kNoLinks | kBeneath};
+    const auto path = rel.empty() ? std::string{"."} : rel.string();
+    return tools::UniqueFd(
+        static_cast<int>(::syscall(kOpenat2, top, path.c_str(), &how, sizeof how)));
+}
+
+namespace {
+
+struct Entries {
+    std::vector<fs::path> files;
+    std::vector<fs::path> dirs;
+    bool repo = false; // a `.git` is in it
+};
+
+// What is in the directory `dir` is open on; nullopt when it cannot be read to its end.
+std::optional<Entries> entries_of(tools::UniqueFd dir) {
+    struct Close {
+        void operator()(DIR* d) const { ::closedir(d); }
+    };
+
+    const std::unique_ptr<DIR, Close> open(dir ? ::fdopendir(dir.get()) : nullptr);
+    if (!open) {
+        return std::nullopt;
+    }
+    (void)dir.release(); // closedir's now
+    Entries out;
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(open.get()); // NOLINT(concurrency-mt-unsafe): its own DIR
+        if (entry == nullptr) {
+            return errno == 0 ? std::optional{std::move(out)} : std::nullopt;
+        }
+        const std::string name{&entry->d_name[0]};
+        if (name == "." || name == "..") {
+            continue;
+        }
+        if (name == ".git") {
+            out.repo = true;
+            continue;
+        }
+        struct stat st{};
+        const bool is_dir =
+            entry->d_type == DT_DIR ||
+            (entry->d_type == DT_UNKNOWN &&
+             ::fstatat(::dirfd(open.get()), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+             S_ISDIR(st.st_mode));
+        (is_dir ? out.dirs : out.files).emplace_back(name);
+    }
+}
+
+} // namespace
+
 std::vector<fs::path> each_file(const fs::path& tree,
                                 const fs::path& rel,
                                 const std::function<bool(const fs::path&)>& visit) {
+    const tools::UniqueFd top(
+        ::open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     std::vector<fs::path> walked;
     std::vector<fs::path> todo{rel};
     while (!todo.empty()) {
         const auto dir = std::move(todo.back());
         todo.pop_back();
         // Read whole first: `visit` may remove what it is called with.
-        std::vector<fs::path> files;
-        std::vector<fs::path> dirs;
-        bool repo = false;
-        std::error_code ec;
-        for (fs::directory_iterator it(tree / dir, ec), end; !ec && it != end; it.increment(ec)) {
-            auto name = it->path().filename();
-            if (name == ".git") {
-                repo = !dir.empty();
-                continue;
-            }
-            std::error_code type_ec;
-            const bool is_dir = fs::is_directory(it->symlink_status(type_ec));
-            (is_dir ? dirs : files).push_back(dir / name);
-        }
-        if (ec || repo) {
+        const auto in = entries_of(open_below(top.get(), dir));
+        if (!in || (in->repo && !dir.empty())) {
             if (!visit(dir / "")) {
                 return walked;
             }
             continue;
         }
-        if (!std::ranges::all_of(files, visit)) {
+        if (!std::ranges::all_of(in->files,
+                                 [&](const fs::path& name) { return visit(dir / name); })) {
             return walked;
         }
-        std::ranges::move(dirs, std::back_inserter(todo));
+        for (const auto& name : in->dirs) {
+            todo.push_back(dir / name);
+        }
         walked.push_back(dir);
     }
     return walked;
@@ -230,7 +304,7 @@ bool Evidence::again(const fs::path& rel) {
 
 int Evidence::proves(const fs::path& rel) {
     const auto name = rel.filename().string();
-    if (is_install_record(name) || one_of(name, "CMakeCache.txt", "build.ninja", "CACHEDIR.TAG")) {
+    if (is_install_record(name) || one_of(name, "CMakeCache.txt", "CACHEDIR.TAG")) {
         return 4;
     }
     if (name == ".gitignore") { // ruff's: its tag names no tool
@@ -253,9 +327,9 @@ int Evidence::proves(const fs::path& rel) {
 // The .ninja_log lists what it built. The nearest build tree above a file answers for it.
 
 bool Evidence::is_ninja_tree(const fs::path& dir) const {
-    std::error_code ec;
-    return fs::is_regular_file(tree_ / dir / "CMakeCache.txt", ec) ||
-           fs::is_regular_file(tree_ / dir / "build.ninja", ec);
+    const auto at = tree_ / dir;
+    return written(at / "CMakeCache.txt") ||
+           (written(at / "build.ninja") && written(at / ".ninja_log"));
 }
 
 bool Evidence::by_ninja(const fs::path& rel) {
@@ -268,34 +342,45 @@ bool Evidence::by_ninja(const fs::path& rel) {
     }
     const auto inside = (dir.empty() ? rel : rel.lexically_relative(dir)).generic_string();
     if (std::ranges::contains(kBuildFiles, inside)) {
-        return true;
+        // Without CMake somebody may have written the build.ninja by hand.
+        return inside.starts_with(".ninja_") || written(tree_ / dir / "CMakeCache.txt");
     }
     const auto& log = ninja_log(dir);
+    const auto output = log.find(inside);
     const auto file = look(tree_ / rel);
-    return log.written && log.outputs.contains(inside) && file &&
-           no_newer(file->st_mtim, *log.written);
+    return output != log.end() && file && nanoseconds(file->st_mtim) <= output->second;
 }
 
+// `<start ms>\t<end ms>\t<mtime ns>\t<output>\t<command hash>`, one line for each time a command
+// made the output, the last one counts. The mtime is the disk's clock as the command started, or as
+// the output was written when the rule asks for that (restat): with the command's duration, the
+// latest it can have written. 0 = a Ninja before 1.11, which does not say. The log's own mtime
+// would not do: a build of something else moves it past what a program wrote to this output
+// meanwhile.
 const Evidence::NinjaLog& Evidence::ninja_log(const fs::path& dir) {
     auto [it, fresh] = ninja_logs_.try_emplace(dir);
     if (!fresh) {
         return it->second;
     }
-    const auto path = tree_ / dir / ".ninja_log";
-    it->second.written = written(path);
-    std::ifstream log(path);
+    std::ifstream log(tree_ / dir / ".ninja_log");
     for (std::string line; std::getline(log, line);) {
-        if (line.starts_with('#')) {
-            continue;
+        std::array<std::string_view, 5> fields;
+        std::string_view rest = line;
+        std::size_t n = 0;
+        for (; n < fields.size() && !rest.empty(); ++n) {
+            fields.at(n) = rest.substr(0, rest.find('\t'));
+            rest.remove_prefix(std::min(rest.size(), fields.at(n).size() + 1));
         }
-        std::string_view rest = line; // the output is its 4th tab-separated field
-        for (int field = 0; field < 3 && rest.contains('\t'); ++field) {
-            rest.remove_prefix(rest.find('\t') + 1);
+        const auto start = number(fields[0]);
+        const auto end = number(fields[1]);
+        const auto mtime = number(fields[2]);
+        if (n < fields.size() || !start || !end || !mtime || fields[3].empty()) {
+            continue; // the header, or half a line
         }
-        const auto output = rest.substr(0, rest.find('\t'));
-        if (!output.empty() && output.size() < rest.size()) { // a 5th field: a whole line
-            it->second.outputs.insert(fs::path{output}.lexically_normal().generic_string());
-        }
+        constexpr std::int64_t kNanosPerMilli = 1'000'000;
+        it->second.insert_or_assign(
+            fs::path{fields[3]}.lexically_normal().generic_string(),
+            *mtime > 0 ? *mtime + (std::max<std::int64_t>(*end - *start, 0) * kNanosPerMilli) : 0);
     }
     return it->second;
 }
@@ -321,7 +406,7 @@ bool by_pnpm_10(const fs::path& node_modules, const timespec& state_born) {
 
 } // namespace
 
-std::optional<timespec> Evidence::installed(const fs::path& dir) {
+std::optional<Evidence::Install> Evidence::installed(const fs::path& dir) {
     struct Installer {
         std::string_view record;
         std::string_view lockfile; // beside node_modules, in the commit
@@ -345,25 +430,32 @@ std::optional<timespec> Evidence::installed(const fs::path& dir) {
         if (last && first && no_newer(*first, *last) &&
             committed_.contains((dir / lockfile).generic_string()) &&
             (!record.starts_with(".pnpm") || by_pnpm_10(path.parent_path(), *first))) {
-            return it->second = first;
+            if (const auto began = born(path.parent_path())) {
+                return it->second = Install{.began = *began, .ended = *first};
+            }
         }
     }
     // A workspace's package: the record is in the node_modules of the workspace.
     return it->second = dir.empty() ? std::nullopt : installed(dir.parent_path());
 }
 
-bool Evidence::untouched(const fs::path& package, const timespec& since) {
+bool Evidence::untouched(const fs::path& package, const Install& by) {
     auto [it, fresh] = packages_.try_emplace(package, false);
     if (!fresh) {
         return it->second;
     }
     const auto old = [&](const fs::path& rel) {
         const auto st = look(tree_ / rel);
+        if (!st || rel.native().ends_with('/')) {
+            return false;
+        }
         // A change of the link count moves the ctime, and pnpm links files out of its store that
         // other checkouts link to as well: there, when the bytes were written.
-        return st && !rel.native().ends_with('/') &&
-               no_newer(S_ISREG(st->st_mode) && st->st_nlink > 1 ? st->st_mtim : st->st_ctim,
-                        since);
+        if (S_ISREG(st->st_mode) && st->st_nlink > 1) {
+            return no_newer(st->st_mtim, by.ended);
+        }
+        // Older than node_modules itself: the clock was set back, and says nothing.
+        return no_newer(by.began, st->st_ctim) && no_newer(st->st_ctim, by.ended);
     };
     std::error_code ec;
     bool all = true;
@@ -376,8 +468,8 @@ bool Evidence::untouched(const fs::path& package, const timespec& since) {
 }
 
 bool Evidence::by_installer(const Place& at) {
-    const auto since = installed(at.dir.parent_path());
-    if (!since) {
+    const auto by = installed(at.dir.parent_path());
+    if (!by) {
         return false;
     }
     if (is_install_record(at.inside()) || at.inside() == ".pnpm/lock.yaml") {
@@ -399,7 +491,7 @@ bool Evidence::by_installer(const Place& at) {
         package /= *std::next(name);
     }
     const auto st = look(tree_ / package);
-    return st && !S_ISREG(st->st_mode) && untouched(package, *since); // a file is no package
+    return st && !S_ISREG(st->st_mode) && untouched(package, *by); // a file is no package
 }
 
 bool Evidence::by_vitest(const Place& at) {

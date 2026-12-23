@@ -1,7 +1,9 @@
 // The trash empties itself: what goes, and above all what never does. Every "stays" here is a
 // user's only copy.
+#include "lol/app/worktree_evidence.hpp"
 #include "lol/app/worktree_trash.hpp"
 
+#include "support/mounts.hpp"
 #include "support/worktree_fixture.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -50,7 +52,7 @@ TEST_CASE("app: a day later the trash lets go of a worktree that holds no only c
     cmake_tree(wt / "build/debug/ext/tree", {"inner.o"}); // a build tree in a build tree
     {
         std::ofstream log(wt / "build/debug/.ninja_log", std::ios::app);
-        log << "10\t20\t0\tlibc.so\t1a2b3c4d\n";
+        log << ninja_line(wt / "build/debug", "libc.so");
     }
     write_file(wt / "tmp/lol/x.log", "a run's log\n");
     REQUIRE(slurp(wt / ".env") == "TOKEN=x\n");
@@ -300,30 +302,107 @@ TEST_CASE("app: a file is removed through the directory it was found in, never t
     write_file(outside / "sub/lol", "somebody's");
     const lol::tools::UniqueFd fd(::open(top.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     REQUIRE(fd);
-    const auto ever = system_clock::to_time_t(system_clock::now() + std::chrono::hours{1});
-    const std::string built = "4e767b1ebaf8ecc1ddbab70ab1c8e3a5bd0f9d3c"; // any id: none matches
+    const auto seen = [&](const fs::path& p) {
+        struct stat st{};
+        REQUIRE(::lstat(p.c_str(), &st) == 0);
+        return st;
+    };
+    const auto built = seen(top / "build/lol");
+    const auto theirs = seen(outside / "lol");
+    const std::string no_blob(40, '0');
     // `build` is swapped for a link out of the trash after it was looked at.
     fs::rename(top / "build", top / "was");
     fs::create_directory_symlink(outside, top / "build");
 
     worktrees::Unlinker unlinker(fd.get());
-    unlinker.drop_older("build/lol", ever);
-    unlinker.drop_older("build/sub/lol", ever);
-    unlinker.drop_older("was/../../outside/lol", ever);
-    unlinker.drop_blob("was/lol", built);
+    unlinker.drop_seen("build/lol", built);
+    unlinker.drop_seen("build/lol", theirs);
+    unlinker.drop_seen("build/sub/lol", seen(outside / "sub/lol"));
+    unlinker.drop_seen("was/../../outside/lol", theirs);
+    unlinker.drop_blob("was/lol", no_blob);
     unlinker.drop_dir("build/sub");
+    write_file(top / "was/lol", "written since");
+    unlinker.drop_seen("was/lol", built);
     CHECK(unlinker.dropped() == 0);
     CHECK(unlinker.refused().empty());
     CHECK(slurp(outside / "lol") == "somebody's");
     CHECK(slurp(outside / "sub/lol") == "somebody's");
-    CHECK(slurp(top / "was/lol") == "built");
+    CHECK(slurp(top / "was/lol") == "written since");
 
-    unlinker.drop_older("build", ever); // the link itself
-    unlinker.drop_older("was/lol", ever);
+    unlinker.drop_seen("build", seen(top / "build")); // the link itself
+    unlinker.drop_seen("was/lol", seen(top / "was/lol"));
     unlinker.drop_dir("was");
     CHECK(unlinker.dropped() == 2);
     CHECK(fs::is_empty(top));
     CHECK(slurp(outside / "lol") == "somebody's");
+}
+
+TEST_CASE("app: what is mounted into a worktree is not looked into, and nothing in it goes",
+          "[app][worktree]") {
+    // A mount that every Linux has.
+    REQUIRE(fs::is_directory("/proc/self"));
+    std::vector<std::string> proc;
+    worktrees::each_file("/", "proc", [&](const fs::path& file) {
+        proc.push_back(file.generic_string());
+        return proc.size() < 2;
+    });
+    CHECK(proc == std::vector<std::string>{"proc/"});
+
+    const TempDir dir;
+    const auto tree = dir.path() / "tree";
+    const auto data = dir.path() / "data"; // an sshfs, a bind mount: somebody's, elsewhere
+    write_file(tree / "tmp/lol/x.log", "a run's log\n");
+    fs::create_directories(tree / "tmp/lol/data");
+    write_file(data / "sub/keep.txt", "mine\n");
+    const auto ran = lol::test::with_bind_mount(data, tree / "tmp/lol/data", [&] {
+        std::set<std::string> found;
+        worktrees::each_file(tree, {}, [&](const fs::path& file) {
+            found.insert(file.generic_string());
+            return true;
+        });
+        worktrees::Evidence evidence{tree, dir.path(), {}};
+        if (found != std::set<std::string>{"tmp/lol/data/", "tmp/lol/x.log"} ||
+            evidence.again("tmp/lol/data/")) {
+            return 1;
+        }
+        struct stat seen{};
+        if (::lstat((tree / "tmp/lol/data/sub/keep.txt").c_str(), &seen) != 0) {
+            return 2;
+        }
+        const lol::tools::UniqueFd top(::open(tree.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        worktrees::Unlinker unlinker(top.get());
+        unlinker.drop_seen("tmp/lol/data/sub/keep.txt", seen);
+        unlinker.drop_dir("tmp/lol/data/sub");
+        return unlinker.dropped() == 0 ? 0 : 3;
+    });
+    if (!ran) {
+        SKIP("the kernel refuses an unprivileged user and mount namespace or a bind mount in it");
+    }
+    CHECK(*ran == 0);
+    CHECK(slurp(data / "sub/keep.txt") == "mine\n");
+}
+
+TEST_CASE("app: an old file that somebody puts into the trash after the move stays",
+          "[app][worktree]") {
+    Trash t;
+    const auto wt = t.worktree("done");
+    cmake_tree(wt / "build/debug", {"lol", "a.o"});
+    write_file(wt / "tmp/lol/x.log", "a run's log\n");
+    // The move is now, so that what comes after it does.
+    t.moved = next_second(t.dir.path());
+    t.next_day = t.moved + std::chrono::hours{25};
+    const auto at = t.trash(wt);
+    // `mv` and `cp -p` keep the time a file was written: long before the move.
+    for (const auto* rel : {"build/debug/lol", "tmp/lol/mine.log"}) {
+        const auto mine = t.dir.path() / "mine";
+        write_file(mine, "mine\n");
+        write_time(mine, t.moved - std::chrono::hours{2});
+        fs::rename(mine, at / rel);
+    }
+    const auto r = t.prune({.now = t.next_day});
+    CHECK(Trash::files(at) == std::set<std::string>{"build/debug/lol", "tmp/lol/mine.log"});
+    CHECK(t.kept_why(r, at) == "2 left in it: build/debug/lol, tmp/lol/mine.log");
+    CHECK(slurp(at / "build/debug/lol") == "mine\n");
 }
 
 TEST_CASE(
@@ -400,7 +479,7 @@ TEST_CASE("app: an emptying cut short anywhere is ended by the next pass, and lo
     SECTION("a kill among the proofs") {
         fs::remove_all(at / "build/debug/obj");
         fs::remove(at / "build/debug/.ninja_log");
-        fs::remove(at / "build/debug/CMakeCache.txt");
+        fs::remove(at / "build/debug/build.ninja");
     }
     CHECK(slurp(at / "build/debug/notes.txt") == "mine\n");
     auto r = t.prune({.now = t.next_day});

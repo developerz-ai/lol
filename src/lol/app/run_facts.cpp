@@ -8,6 +8,9 @@
 #include "lol/config/project.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <boost/asio/error.hpp>
+#include <boost/system/system_error.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -117,16 +120,17 @@ Told<CheckList::Since> since_look(TreeReader& reader,
                                   const CheckList::Look& look,
                                   const std::map<fs::path, Told<TreePrint>>& now,
                                   const Patience& patience) {
-    if (!look.why.empty()) {
-        return std::unexpected(look.why);
+    if (!look.why.empty() || !look.before || !look.after) {
+        return std::unexpected(look.why.empty() ? "its end was not seen" : look.why);
     }
-    const auto& files = now.at(look.after->top);
+    const TreePrint& found = *look.before;
+    const TreePrint& left = *look.after;
+    const auto& files = now.at(left.top);
     if (!files) {
         return std::unexpected(files.error());
     }
-    auto after = reader.changed(*look.after, *files, patience);
-    auto before =
-        look.before == look.after ? after : reader.changed(*look.before, *files, patience);
+    auto after = reader.changed(left, *files, patience);
+    auto before = found == left ? after : reader.changed(found, *files, patience);
     if (!before || !after) {
         return std::unexpected(before ? after.error() : before.error());
     }
@@ -547,10 +551,11 @@ void RunFacts::look(const std::stop_token& stop) {
             since.push_back(since_look(*reader_, look, now, patience));
         }
         auto standing = standing_of(entry.check, entry.ran, since);
-        const auto seen = std::ranges::find_if(
-            entry.ran.looks, [](const auto& look) { return look.after.has_value(); });
-        if (!standing.files.empty() && seen != entry.ran.looks.end()) {
-            standing.committed = reader_->committed(seen->after->top, standing.files, patience);
+        for (const auto& look : entry.ran.looks) {
+            if (look.after && !standing.files.empty()) {
+                standing.committed = reader_->committed(look.after->top, standing.files, patience);
+                break;
+            }
         }
         const std::scoped_lock lock(mutex_);
         checks_.stands(entry, std::move(standing), as_of);
@@ -559,10 +564,16 @@ void RunFacts::look(const std::stop_token& stop) {
 
 boost::asio::awaitable<std::vector<CheckList::Check>>
 checks_now(std::shared_ptr<RunFacts> facts, boost::asio::any_io_executor pool) {
-    co_return co_await tools::offload(pool, [facts](const std::stop_token& stop) {
+    std::stop_token asked;
+    auto checks = co_await tools::offload(pool, [&](const std::stop_token& stop) {
+        asked = stop;
         facts->look(stop);
         return facts->checks();
     });
+    if (asked.stop_requested()) { // offload has used the stop up: whoever asked would go on
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+    }
+    co_return checks;
 }
 
 void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolResult& result) {
@@ -580,8 +591,6 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
         for (const auto& dir : check.dirs) {
             if (const auto look = pending.looks.find(dir); look != pending.looks.end()) {
                 ran.looks.push_back(look->second);
-                auto& seen = ran.looks.back();
-                seen.why = seen.after || !seen.why.empty() ? seen.why : "its end was not seen";
             }
         }
         if (checks_.ran(check, std::move(ran)) && check.exit) {

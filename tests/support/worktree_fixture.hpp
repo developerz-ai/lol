@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -28,6 +30,15 @@ inline std::string slurp(const std::filesystem::path& p) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+// One line of a .ninja_log for the output `out` of the build tree `dir`, as Ninja writes it: the
+// command took 10 ms and wrote it at the end.
+inline std::string ninja_line(const std::filesystem::path& dir, const std::string& out) {
+    struct stat st{};
+    REQUIRE(::lstat((dir / out).c_str(), &st) == 0);
+    const auto ns = (std::int64_t{st.st_mtim.tv_sec} * 1'000'000'000) + st.st_mtim.tv_nsec;
+    return std::format("10\t20\t{}\t{}\t1a2b3c4d\n", ns - 10'000'000, out);
+}
+
 // A configured and built CMake tree at `dir`: its own files, and `outputs` as its .ninja_log lists
 // them, each written.
 inline void cmake_tree(const std::filesystem::path& dir, const std::vector<std::string>& outputs) {
@@ -35,8 +46,8 @@ inline void cmake_tree(const std::filesystem::path& dir, const std::vector<std::
     write_file(dir / "build.ninja", "# generated\n");
     std::string log = "# ninja log v6\n";
     for (const auto& out : outputs) {
-        log += "10\t20\t0\t" + out + "\t1a2b3c4d\n";
         write_file(dir / out, "built");
+        log += ninja_line(dir, out);
     }
     write_file(dir / ".ninja_log", log);
 }
@@ -117,6 +128,21 @@ inline bool listed(const PruneReport& r, const std::filesystem::path& wt) {
     return std::ranges::any_of(r.quarantined, [&](const auto& p) {
         return p.filename().string().ends_with("-" + wt.filename().string());
     });
+}
+
+// The start of a second in which nothing under `dir` was written yet, by the disk's clock.
+inline std::chrono::system_clock::time_point next_second(const std::filesystem::path& dir) {
+    struct stat first{};
+    struct stat now{};
+    const auto probe = dir / "probe";
+    write_file(probe, "x");
+    REQUIRE(::lstat(probe.c_str(), &first) == 0);
+    do {
+        write_file(probe, "y");
+        REQUIRE(::lstat(probe.c_str(), &now) == 0);
+    } while (now.st_mtim.tv_sec == first.st_mtim.tv_sec);
+    std::filesystem::remove(probe);
+    return std::chrono::system_clock::from_time_t(now.st_mtim.tv_sec);
 }
 
 // `p` itself (a link too) was last written then.

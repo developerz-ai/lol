@@ -742,6 +742,15 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 continue;
             }
         }
+        if (end.stopped && !report.kept()) {
+            // Not one whole answer came, so there is no work to prove. The ladder made the second
+            // try: the same model on the same history would only cost the same once more.
+            result.status = RunResult::Status::failed;
+            result.cause = Failure::Cause::provider;
+            result.report =
+                end.text + "\nIt was asked again and got no further; another model may.";
+            co_return result;
+        }
         result.status = RunResult::Status::deferred;
         result.report = reported(why);
         co_return result;

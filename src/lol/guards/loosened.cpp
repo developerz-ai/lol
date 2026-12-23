@@ -762,8 +762,9 @@ private:
                 continue;
             }
             // `pytest.skip('no symlinks here')` in a test the file did not have takes nothing away.
-            // (`.only` in one takes every other test away.)
-            if (off.row.what.starts_with("test ") &&
+            // (`.only` in one takes every other test away. In a file that is new as a whole nothing
+            // tells which test is: an untracked one of the user's reads like that, too.)
+            if (!added_ && off.row.what.starts_with("test ") &&
                 tests_come_.contains(off.within.empty() ? off.on : off.within)) {
                 off.row.what += kInNewTest;
             }

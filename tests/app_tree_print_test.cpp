@@ -3,6 +3,7 @@
 #include "lol/app/toolbox.hpp"
 #include "lol/app/tree_print.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/process.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/process_state.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -32,6 +34,8 @@ using lol::app::test::write_file;
 namespace fs = std::filesystem;
 
 namespace {
+
+constexpr std::uintmax_t kMiB{1024ULL * 1024};
 
 Patience patient() {
     return {.until = std::chrono::steady_clock::now() + 1min};
@@ -72,6 +76,18 @@ struct Repo {
         INFO((changed ? std::string{} : changed.error()));
         REQUIRE(changed.has_value());
         return *changed;
+    }
+
+    // Every file below the root, `.git` too, with its bytes.
+    [[nodiscard]] std::map<std::string, std::string> on_disk() const {
+        std::map<std::string, std::string> out;
+        for (const auto& entry : fs::recursive_directory_iterator(root)) {
+            std::ifstream file(entry.path(), std::ios::binary);
+            out[entry.path().string()] = entry.is_regular_file()
+                                             ? std::string{std::istreambuf_iterator<char>(file), {}}
+                                             : "";
+        }
+        return out;
     }
 
     std::string why_not() {
@@ -212,16 +228,6 @@ TEST_CASE("app tree: a worktree is a checkout of its own, also seen from a direc
 TEST_CASE("app tree: a look writes nothing in the repository, and runs none of its hooks",
           "[app]") {
     Repo r;
-    const auto files = [&r] {
-        std::map<std::string, std::string> out;
-        for (const auto& entry : fs::recursive_directory_iterator(r.root)) {
-            std::ifstream file(entry.path(), std::ios::binary);
-            out[entry.path().string()] = entry.is_regular_file()
-                                             ? std::string{std::istreambuf_iterator<char>(file), {}}
-                                             : "";
-        }
-        return out;
-    };
     const bool split = GENERATE(false, true); // the index in two files
     r.git({"config", "core.splitIndex", split ? "true" : "false"});
     write_file(r.root / ".git/hooks/post-index-change", "#!/bin/sh\ntouch ran-hook\n");
@@ -233,9 +239,9 @@ TEST_CASE("app tree: a look writes nothing in the repository, and runs none of i
     r.git({"add", "a.txt"});
     fs::remove(r.root / "ran-hook");
     r.git({"config", "core.fsmonitor", (r.root / "mine.sh").string()});
-    const auto before = files();
+    const auto before = r.on_disk();
     const auto print = r.read();
-    CHECK((files() == before)); // not printed: hundreds of files
+    CHECK((r.on_disk() == before)); // not printed: hundreds of files
     r.write("new.txt", "y");
     CHECK(r.since(print) == Files{"new.txt"});
     // What it keeps, maybe a .env, is this user's alone.
@@ -258,6 +264,35 @@ TEST_CASE("app tree: a file a filter rewrites on its way into git is the same on
     CHECK(r.since(before).empty());
     CHECK(r.trees.committed(before.top, {"a.txt", "x.up", "new.txt"}, patient()) ==
           Files{"a.txt", "x.up"});
+}
+
+TEST_CASE("app tree: Git LFS keeps its copies with the look's own, not in the repository",
+          "[app]") {
+    if (lol::tools::find_program("git-lfs").empty()) {
+        SKIP("git-lfs not installed");
+    }
+    Repo r;
+    r.git({"config", "filter.lfs.clean", "git-lfs clean -- %f"});
+    r.git({"config", "filter.lfs.process", "git-lfs filter-process"});
+    r.git({"config", "filter.lfs.required", "true"});
+    r.write(".gitattributes", "*.bin filter=lfs -text\n");
+    r.write("first.bin", "Git LFS writes its version into .git/config when it first runs");
+    r.commit("attributes");
+    r.write("x.bin", "many bytes");
+    // Not older than the index: git runs the filter once more when it makes the tree.
+    fs::last_write_time(r.root / "x.bin", fs::file_time_type::clock::now() + 1h);
+    const auto disk = r.on_disk();
+    const auto before = r.read();
+    CHECK((r.on_disk() == disk));
+    r.commit("the pointer"); // the same id as git's own
+    CHECK(r.since(before).empty());
+    r.write("x.bin", "other bytes");
+    CHECK(r.since(before) == Files{"x.bin"});
+    for (const auto& left : fs::directory_iterator(r.dir / "store")) {
+        CHECK(left.path().filename() == "objects"); // the pointer is enough to compare
+    }
+    fs::resize_file(r.root / "x.bin", 210 * kMiB);
+    CHECK(r.why_not() == "a file above 100 MB changed");
 }
 
 TEST_CASE("app tree: what git was told not to look at is not known", "[app]") {
@@ -286,7 +321,11 @@ TEST_CASE("app tree: a submodule with changes of its own is not known", "[app]")
     const auto lib = test::make_repo(r.run, other.path(), false);
     r.git({"-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.string(), "lib"});
     r.commit("a submodule");
+    // Another time on a file makes `git status` in there write its index anew; a look does not.
+    fs::last_write_time(r.root / "lib/README.md", fs::file_time_type::clock::now() - 1h);
+    const auto disk = r.on_disk();
     CHECK(r.why_not() == "it can");
+    CHECK((r.on_disk() == disk));
     write_file(r.root / "lib/README.md", "changed\n");
     CHECK(r.why_not() == "a submodule has changes of its own");
 }
@@ -309,8 +348,17 @@ TEST_CASE("app tree: where git cannot tell, it says why in plain words", "[app]"
     SECTION("a file nobody should keep a copy of") {
         Repo r;
         r.write("a.txt", "1\n");
-        fs::resize_file(r.root / "a.txt", 210 * 1024 * 1024);
+        fs::resize_file(r.root / "a.txt", 210 * kMiB);
         CHECK(r.why_not() == "a file above 100 MB changed");
+    }
+    SECTION("more new files than anybody should keep copies of") {
+        Repo r;
+        for (const auto* const name : {"1", "2", "3", "4", "5", "6"}) {
+            r.write(name, "");
+            fs::resize_file(r.root / name, 90 * kMiB);
+        }
+        CHECK(r.why_not() == "more than 512 MB of files changed in this session");
+        CHECK(fs::is_empty(r.dir / "store/objects")); // told before one was copied
     }
     SECTION("what it ran on is gone") {
         Repo r;

@@ -6,7 +6,6 @@
 #include <sys/stat.h>
 
 #include <cstddef>
-#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -17,15 +16,14 @@
 // alone.
 namespace lol::app::worktrees {
 
-// Removes files below one directory, each through the directory it sits in, opened from `top`
-// without following a link: a path that is swapped meanwhile leads nowhere else.
+// Removes files below one directory, each through the directory it sits in, opened from `top` with
+// open_below: a path that is swapped meanwhile, or mounted over, leads nowhere else.
 class Unlinker {
 public:
     explicit Unlinker(int top) : top_(top) {}
 
-    // The file or link `rel`, only while it was last written before `moved` (seconds since the
-    // epoch).
-    void drop_older(const std::filesystem::path& rel, std::int64_t moved);
+    // The file or link `rel`, only while it is the one `seen` was asked of, not written since.
+    void drop_seen(const std::filesystem::path& rel, const struct stat& seen);
     // The same, only while its own bytes (a link's: where it points) are the git object `oid`. Its
     // raw bytes: what a filter takes off before git stores a file (a notebook's output, a CR) is in
     // no commit.

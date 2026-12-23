@@ -16,6 +16,7 @@
 #include <chrono>
 #include <format>
 #include <fstream>
+#include <map>
 #include <ranges>
 #include <span>
 #include <system_error>
@@ -98,18 +99,8 @@ bool Unlinker::open_parent(const fs::path& rel) {
     if (dir_ && parent == parent_) {
         return true;
     }
-    dir_ = tools::UniqueFd(::openat(top_, ".", kDirFlags));
+    dir_ = open_below(top_, parent);
     parent_ = parent;
-    for (const auto& part : parent) {
-        if (part == "..") { // out of the trash
-            dir_.reset();
-            return false;
-        }
-        if (!dir_) {
-            break;
-        }
-        dir_ = tools::UniqueFd(::openat(dir_.get(), part.c_str(), kDirFlags));
-    }
     if (!dir_ && (errno == EACCES || errno == EPERM)) {
         refuse(rel);
     }
@@ -148,8 +139,12 @@ std::string Unlinker::refused() const {
                         : std::format("{}, nor can {} more", first_refused_, refused_ - 1);
 }
 
-void Unlinker::drop_older(const fs::path& rel, std::int64_t moved) {
-    if (const auto file = find(rel); file && file->st.st_mtim.tv_sec < moved) {
+void Unlinker::drop_seen(const fs::path& rel, const struct stat& seen) {
+    // Not the ctime: it moves when another name of the same file goes.
+    const auto key = [](const struct stat& s) {
+        return std::tuple{s.st_dev, s.st_ino, s.st_size, s.st_mtim.tv_sec, s.st_mtim.tv_nsec};
+    };
+    if (const auto file = find(rel); file && key(file->st) == key(seen)) {
         unlink(rel, file->name, 0);
     }
 }
@@ -249,8 +244,12 @@ at_rest(const fs::path& path, const PruneOptions& options, const RunCommand& run
     if (!kept || trim(*kept) != commit) {
         return std::unexpected(std::format("the branch {} does not hold its commit", on));
     }
-    if (auto stray = stray_commit(path, on, run); !stray || *stray) {
-        return std::unexpected(stray ? **stray : stray.error().message);
+    auto stray = stray_commit(path, on, run);
+    if (!stray) {
+        return std::unexpected(stray.error().message);
+    }
+    if (auto why = std::move(*stray)) {
+        return std::unexpected(std::move(*why));
     }
     if (auto why = in_use_now(path, commit, run)) {
         return std::unexpected(std::move(*why));
@@ -269,6 +268,26 @@ std::string named(std::vector<std::string> files) {
         out += std::format(" and {} more", files.size() - kNamed);
     }
     return out;
+}
+
+// A file that may go.
+struct Going {
+    fs::path file;
+    struct stat seen{};
+    int late = 0;         // Evidence::proves
+    std::size_t turn = 0; // among those as late
+};
+
+// The file or link at `path`, when it is as it was before the move at `moved`: neither written nor
+// put there since (`mv` and `cp -p` keep the time it was written). One with other names only not
+// written: a link made or gone elsewhere moves its ctime too, and what it holds is there as well.
+std::optional<struct stat> as_moved(const fs::path& path, std::int64_t moved) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || st.st_mtim.tv_sec >= moved ||
+        (st.st_nlink == 1 && st.st_ctim.tv_sec >= moved)) {
+        return std::nullopt;
+    }
+    return st;
 }
 
 // Takes the worktree's emptied directory away, only while there is nothing but `.git` in it.
@@ -305,8 +324,7 @@ std::expected<std::string, std::string> empty_trashed(const fs::path& root,
                                "(`git worktree prune` drops it, `git gc` in time)");
     }
     const tools::UniqueFd trash(::open(path.parent_path().c_str(), kDirFlags));
-    const auto top = lock_unless_live(
-        tools::UniqueFd(::openat(trash.get(), path.filename().c_str(), kDirFlags)));
+    const auto top = lock_unless_live(open_below(trash.get(), path.filename()));
     if (!top) {
         return std::unexpected("another lol is at work in it");
     }
@@ -330,34 +348,41 @@ std::expected<std::string, std::string> empty_trashed(const fs::path& root,
     Unlinker unlinker{top->get()};
     // Every rule is asked before the first file goes: a file with two names in here (esbuild's
     // binary, in two packages) looks changed once one of them is gone.
-    each_file(path, {}, [&](const fs::path& file) {
-        (void)evidence.again(file);
-        return !options.stop.stop_requested();
-    });
-    std::vector<fs::path> proofs;
-    const auto sort_out = [&](const fs::path& file) {
+    std::vector<std::pair<fs::path, std::string_view>> held_by_git;
+    std::vector<Going> going;
+    std::map<std::pair<dev_t, ino_t>, std::size_t> linked;
+    const auto dirs = each_file(path, {}, [&](const fs::path& file) {
         const auto git_has = evidence.committed().find(file.generic_string());
         if (git_has != evidence.committed().end()) {
-            unlinker.drop_blob(file, git_has->second);
-        } else if (evidence.again(file)) {
-            if (Evidence::proves(file) != 0) {
-                proofs.push_back(file);
-            } else {
-                unlinker.drop_older(file, *moved);
-            }
+            held_by_git.emplace_back(file, git_has->second);
+        } else if (const auto seen = as_moved(path / file, *moved); seen && evidence.again(file)) {
+            // The names of one file go one after the other: cut short between them, the last one
+            // would look changed for good.
+            const auto turn =
+                seen->st_nlink > 1
+                    ? linked.try_emplace({seen->st_dev, seen->st_ino}, going.size()).first->second
+                    : going.size();
+            going.push_back(
+                {.file = file, .seen = *seen, .late = Evidence::proves(file), .turn = turn});
         }
         return !options.stop.stop_requested();
-    };
-    const auto dirs = each_file(path, {}, sort_out);
-    // Last, and only when what they prove is gone: what is left of a build when this is cut short,
-    // or refused, is still known for what it is.
-    if (unlinker.refused().empty()) {
-        std::ranges::stable_sort(proofs, {}, &Evidence::proves);
-        for (const auto& proof : proofs) {
-            if (options.stop.stop_requested()) {
-                break;
-            }
-            unlinker.drop_older(proof, *moved);
+    });
+    for (const auto& [file, oid] : held_by_git) {
+        if (options.stop.stop_requested()) {
+            break;
+        }
+        unlinker.drop_blob(file, oid);
+    }
+    // What proves others goes last, and only when those are gone: what is left of a build when this
+    // is cut short, or refused, is still known for what it is.
+    std::ranges::sort(going, {}, [](const Going& g) { return std::pair{g.late, g.turn}; });
+    for (const auto& g : going) {
+        if (options.stop.stop_requested() || (g.late > 0 && !unlinker.refused().empty())) {
+            break;
+        }
+        // The main checkout's `.env` may be another one by now.
+        if (!g.file.native().starts_with(".env") || evidence.again(g.file)) {
+            unlinker.drop_seen(g.file, g.seen);
         }
     }
     if (options.stop.stop_requested()) {

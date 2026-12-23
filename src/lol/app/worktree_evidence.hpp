@@ -1,10 +1,12 @@
 #pragma once
 
 #include "lol/app/command.hpp"
+#include "lol/tools/fs.hpp"
 
 #include <sys/stat.h>
 
 #include <array>
+#include <cstdint>
 #include <ctime>
 #include <expected>
 #include <filesystem>
@@ -15,7 +17,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -24,11 +25,16 @@
 // docs/idea/06-worktrees-and-queues.md § Removal has the rules. Theirs alone.
 namespace lol::app::worktrees {
 
+// The directory `rel` ("" = that one itself) below the one `top` is open on, reached through no
+// link, no `..` and no mount point: what is mounted there, a bind mount too, is not the worktree's.
+// Empty when there is none, or the kernel cannot tell (openat2: Linux 5.6).
+[[nodiscard]] tools::UniqueFd open_below(int top, const std::filesystem::path& rel);
+
 // Calls `visit` with every file under the directory `rel` of `tree` (relative to `tree`; "" = all
 // of it, but its own `.git`) until it returns false: a directory's own files before those of the
 // directories in it. A link is a file, never followed. What is not looked into is one path that
-// ends in '/': a directory that cannot be read, and a git repository of its own. Returns the
-// directories it did look into, each before those in it.
+// ends in '/': a directory that open_below does not open, and a git repository of its own. Returns
+// the directories it did look into, each before those in it.
 std::vector<std::filesystem::path>
 each_file(const std::filesystem::path& tree,
           const std::filesystem::path& rel,
@@ -79,9 +85,14 @@ private:
 
     static const std::array<Rule, 8> kRules;
 
-    struct NinjaLog {
-        std::optional<timespec> written;
-        std::unordered_set<std::string> outputs; // relative to the build tree
+    // Each output, relative to the build tree, and when at the latest its own command wrote it, in
+    // nanoseconds since the epoch.
+    using NinjaLog = std::unordered_map<std::string, std::int64_t>;
+
+    // The first install into a node_modules: from when it was made to when it was filled.
+    struct Install {
+        timespec began;
+        timespec ended;
     };
 
     // One compile, or one run of a build script, as Cargo's fingerprint tells of it.
@@ -113,10 +124,9 @@ private:
     [[nodiscard]] const NinjaLog& ninja_log(const std::filesystem::path& dir);
     // Does `dir` hold the cache tag this tool writes? "" = one that names no tool.
     [[nodiscard]] bool tagged(const std::filesystem::path& dir, std::string_view tool);
-    // When the first install into `dir`, or into the node_modules of a directory above it, was
-    // done.
-    [[nodiscard]] std::optional<timespec> installed(const std::filesystem::path& dir);
-    [[nodiscard]] bool untouched(const std::filesystem::path& package, const timespec& since);
+    // The one into `dir`, or into the node_modules of a directory above it.
+    [[nodiscard]] std::optional<Install> installed(const std::filesystem::path& dir);
+    [[nodiscard]] bool untouched(const std::filesystem::path& package, const Install& by);
     [[nodiscard]] CargoProfile& cargo_profile(const std::filesystem::path& dir);
     [[nodiscard]] bool cargo_unit_made(const std::filesystem::path& profile,
                                        const std::vector<std::string>& in);
@@ -127,7 +137,7 @@ private:
     Committed committed_;
     // Each asked of the disk once, before the first file that needs it goes.
     std::map<std::filesystem::path, NinjaLog> ninja_logs_;
-    std::map<std::filesystem::path, std::optional<timespec>> installs_;
+    std::map<std::filesystem::path, std::optional<Install>> installs_;
     std::map<std::filesystem::path, bool> packages_;
     std::map<std::filesystem::path, std::string> tags_;
     std::map<std::filesystem::path, CargoProfile> cargo_;

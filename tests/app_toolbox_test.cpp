@@ -8,20 +8,30 @@
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 using namespace lol;
+namespace asio = boost::asio;
 namespace json = boost::json;
 
 namespace {
@@ -172,6 +182,51 @@ TEST_CASE("toolbox: a read-only command without redirects runs beside other read
     }
 }
 
+TEST_CASE("toolbox: a call stopped while lol looks at the files before it does not run",
+          "[app][concurrency]") {
+    // An Esc or SIGTERM in that moment was lost, and nothing could stop the command any more.
+    test::ToolHarness h;
+    asio::thread_pool pool{1};
+    h.services.blocking = pool.get_executor();
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::bash_tool()));
+    tools::LocalExecutor executor{registry};
+    app::test::UntilStopped look;
+    app::RegistryToolbox box{registry,
+                             executor,
+                             h.services,
+                             {.repo_root = h.cwd,
+                              .scratch_dir = h.dir.path(),
+                              .session_id = "s",
+                              .around = [&look](const std::string&,
+                                                const std::string&,
+                                                const std::filesystem::path&,
+                                                const std::string* result,
+                                                const std::stop_token& stop) {
+                                  if (result == nullptr && !look.begun()) {
+                                      look(stop);
+                                  }
+                              }}};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "bash";
+    call.args = {{"command", "touch ran"}};
+    asio::cancellation_signal esc;
+    auto over = asio::co_spawn(h.io,
+                               box.call(call, agent::CallContext{.agent = "main", .cwd = h.cwd}),
+                               asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    REQUIRE(test::run_until(h.io, [&look] { return look.begun(); }));
+    esc.emit(asio::cancellation_type::terminal);
+    REQUIRE(test::run_until(h.io, [&over] {
+        return over.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }));
+    CHECK_THROWS_AS(over.get(), boost::system::system_error); // as every call an Esc ends
+    CHECK_FALSE(std::filesystem::exists(h.cwd / "ran"));
+    const auto out = test::run(h.io, box.call(call, {.agent = "main", .cwd = h.cwd}));
+    INFO(out.result.content);
+    CHECK(std::filesystem::exists(h.cwd / "ran")); // with nobody to stop it, it does
+}
+
 TEST_CASE("toolbox: a call by another spelling is the tool it names, for parallel runs and "
           "the model switch",
           "[app]") {
@@ -252,11 +307,15 @@ TEST_CASE("toolbox: a tool with nothing to work on is not offered, and a call to
     CHECK(refused.malformed);
     CHECK(refused.result.content == "no servers here");
 
-    // A run's tool set keeps the list it started with, offered and accepted; the next run's has the
-    // new one.
+    // A run's tool set keeps the list it started with, and takes a call to what is offered since,
+    // unless the agent may not have it; the next run's list has it.
+    agent::ToolSet narrow(box, {});
+    narrow.deny({"mcp"});
     configured = true;
     CHECK(running.defs().size() == 1);
     CHECK(test::run(h.io, running.call(call, ctx)).result.content ==
+          "no MCP servers are configured (.mcp.json, ~/.lol/mcp.json)");
+    CHECK(test::run(h.io, narrow.call(call, ctx)).result.content ==
           "tool mcp is not available to this agent; available: read");
     agent::ToolSet next(box, {});
     CHECK(next.defs().size() == 2);

@@ -17,24 +17,31 @@ namespace {
 
 // The root, what the index marks (files git was told not to look at, submodules), and the tree.
 // The copy keeps the index's time: by it git tells a file written in the same moment from one it
-// has read. No file above 100 MiB, and 512 MiB in all, so that nobody's disk fills up.
+// has read. No file above 100 MiB, no more than 512 MiB in one look, and no look once that much is
+// kept, so that nobody's disk fills up. What Git LFS copies goes with the look.
 constexpr std::string_view kRead = R"sh(
+export GIT_OPTIONAL_LOCKS=0 # a submodule's index is not refreshed
 top=$(git rev-parse --show-toplevel) && cd "$top" || exit
 marks='^([a-zS] |. 160000 )' sparse=
 [ "$(git config --type=bool core.sparseCheckout)" != true ] ||
     marks='^([a-z] |[^S] 160000 )' sparse=--sparse
+mine="$0/index.$$"
 set -- -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.splitIndex=false \
-    -c core.compression=0 -c core.safecrlf=false
+    -c core.compression=0 -c core.safecrlf=false -c lfs.storage="$mine.lfs"
 marks=$(git "$@" ls-files -s -v | grep -E "$marks" | cut -c 1-8 | sort -u)
 umask 077; mkdir -p "$0/objects" || exit
-find "$0" '(' -name 'tmp_*' -o -name 'index.*' ')' -cmin +1 -exec rm -f {} + # of a look cut short
+find "$0" '(' -name 'tmp_*' -o -name 'index.*' ')' -cmin +1 -exec rm -rf {} + # of a look cut short
 [ "$(du -sk "$0" | cut -f 1)" -lt 524288 ] || exit 90
 ulimit -f 204800; trap '' XFSZ # else the limit kills git, and that dumps a core
-real=$(git rev-parse --git-path index) mine="$0/index.$$"
-trap 'rm -f "$mine" "$mine.lock"' EXIT
+real=$(git rev-parse --git-path index)
+trap 'rm -rf "$mine" "$mine.lock" "$mine.lfs"' EXIT
 [ ! -e "$real" ] || cp -p "$real" "$mine" || exit
 GIT_ALTERNATE_OBJECT_DIRECTORIES=$(git rev-parse --git-path objects)
 export GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_OBJECT_DIRECTORY="$0/objects" GIT_INDEX_FILE="$mine"
+sum=$(git "$@" ls-files -z -m -o --exclude-standard -- . ':(exclude)tmp' |
+    xargs -0 stat -c %s -- 2>/dev/null | # none of those that are gone
+    awk '{ sum += $1 } END { printf "%.0f", sum }')
+[ "${sum:-0}" -lt 536870912 ] || exit 90
 git "$@" add -A $sparse -- . ':(exclude)tmp' || exit
 case $marks in
 *160000*) git "$@" diff-files --quiet --ignore-submodules=untracked || exit 91 ;;
@@ -72,7 +79,7 @@ std::string why(const CommandResult& ran) {
     if (ran.err.contains("not a git repository")) {
         return "this folder is not in a git repository";
     }
-    if (ran.err.contains("File too large")) {
+    if (ran.err.contains("ile too large")) { // git's words, or Git LFS's
         return "a file above 100 MB changed";
     }
     switch (ran.exit) {

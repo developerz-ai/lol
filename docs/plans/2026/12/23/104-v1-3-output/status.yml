@@ -1,18 +1,28 @@
 plan: 104-v1-3-output
 title: "v1.3: right the first time, and always within reach"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
-worked_by: "claude (opus 5.6), coordinator + 13 seats"
+worked_by: "claude (opus 5.6), coordinator + 14 seats (12 on the rows, 2 reviewers)"
 owner: developerz-ai
-percent: 5
-current_focus: "ten seats at work on the rows of overview.md"
+percent: 100
+current_focus: "one PR, #151"
 slices:
-  - { file: overview.md, status: in_progress, percent: 5 }
+  - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "heavy bin/check", number: null, state: planned }
-evidence: []
-works: []
-tried_failed: []
-deviations: []
-next_step: "collect the seats' reports, integrate, review, then the PR"
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 151, state: open }
+evidence:
+  - "judge, 59 cases, gpt-6-luna, v1.2.1 against v1.3: finished work sent back in 39 of 121 verdicts against 7 of 128; planted defects refused for the right reason in 92 of 103 against 105 of 108 (evals/results/2026-12-23-judge-gpt-6-luna.md)"
+  - "50 real sessions on cheap models, $1.49: findings/dogfood.md. Hunting for a GitHub login 5 of 32 against 0 of 16; a commit left unpushed 5 of 32 against 0 of 16; stops at a version that does not exist 1 of 7 against 3 of 5"
+  - "real servers through OpenRouter: Responses (gpt-6-luna), Kimi K2.6 and K3.1 Pro, MiniMax M3 and M3.1 Flash; cost of 61 calls equal to the bill; 16 calls over 1 connection instead of 14 over 14"
+  - "spawn to first token, local fakes, debug build, medians of 7: a fallback host that never answers 125 s -> 147 ms; a gateway's pool status that never comes 2.1 s -> 110 ms"
+  - "a leaf edit costs 11.8 s of CPU instead of 16.7 (medians of 3 and 4, busy box)"
+  - "reviews before the PR: 18 findings, two of them ways the trash could delete an only copy; all fixed or restated as limits"
+works:
+  - "CI as the machine for the first checks: a draft PR of the combined tree had clang-tidy's 27 findings back in 10 minutes, while the seats finished"
+tried_failed:
+  - "a red proof in the shared tree (setting shipped lines back for one run): every other seat builds from it"
+  - "changing a vcpkg port under a configured build dir: CMake kept the old package paths (fixed in cmake/vcpkg_installed.cmake)"
+deviations:
+  - "tools and resume became seats of their own; the trash got one rule per tool for Cargo, npm, pnpm, yarn, Vitest and Python"
+next_step: "v1.4: two flaky tests where one was fixed must not end met (F16); one rule for a home-made stand-in for something that does not exist (F17); `Root cause:` only where there was a bug (F13); drawing after `kill -STOP` and `fg`; the timings of a small code PR and of a nightly"
 last_updated: 2026-12-23

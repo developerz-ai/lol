@@ -5,6 +5,9 @@
 #include "lol/tools/services.hpp"
 #include "lol/tools/workers.hpp"
 
+#include <boost/asio/error.hpp>
+#include <boost/system/system_error.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -197,18 +200,22 @@ void RegistryToolbox::forget_reads(std::string_view agent,
     }
 }
 
-// The pool's function is over before this frame is, also when the call is cancelled.
-boost::asio::awaitable<void> RegistryToolbox::look_around(const provider::ToolCall& call,
+// The pool's function is over before this frame is, also when the call is cancelled. False then:
+// offload has used that stop up, and what comes next would not hear of it.
+boost::asio::awaitable<bool> RegistryToolbox::look_around(const provider::ToolCall& call,
                                                           std::string_view agent,
                                                           const std::filesystem::path& cwd,
                                                           const std::string* result) {
+    std::stop_token asked;
     if (where_.around && (call.name == "bash" || call.name == "pr")) {
         auto look = [&, name = std::string(agent)](const std::stop_token& stop) {
+            asked = stop;
             where_.around(name, call.id, cwd, result, stop);
             return true; // offload hands back a value
         };
         co_await tools::offload(services_.blocking, std::move(look));
     }
+    co_return !asked.stop_requested();
 }
 
 boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider::ToolCall& call,
@@ -245,10 +252,12 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
     const boost::json::value args =
         call.raw_args.empty() ? boost::json::value(call.args) : boost::json::value(call.raw_args);
     const bool known = tools::resolve_tool(registry_, call.name) != nullptr;
-    co_await look_around(call, ctx.agent, dir, nullptr);
+    if (!co_await look_around(call, ctx.agent, dir, nullptr)) {
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+    }
     auto ran = co_await executor_.dispatch(call.name, args, tool_ctx);
     auto& result = ran.result;
-    co_await look_around(call, ctx.agent, dir, &result.content);
+    (void)co_await look_around(call, ctx.agent, dir, &result.content); // it ran: its result stays
     // What each allowed write left: an audit tells it apart from a later change by a command.
     for (const auto& path : *allowed) {
         ownership_->landed(ctx.agent, path, agent::entry_fingerprint(path));

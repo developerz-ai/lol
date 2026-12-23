@@ -76,8 +76,15 @@ void paths_named(std::string_view text,
     }
 }
 
+// Is the directory `path` on `mount`? A bind mount is another one on the same device.
+bool on_mount(const fs::path& path, const config::MountId& mount) {
+    const config::Fd dir{::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    return dir && config::same_mount(config::mount_id(dir.get()), mount);
+}
+
 // Deletes entries older than `cutoff` under `root`, then empty dirs below it, except `exempt`
-// files. Never follows a directory symlink, so nothing outside `root` is reachable. A stop request
+// files. Never follows a directory symlink nor enters a mount, so nothing outside `root` is
+// reachable. A stop request
 // ends the walk before anything is deleted.
 Result<int> sweep_old(const fs::path& root,
                       TimePoint cutoff,
@@ -87,6 +94,8 @@ Result<int> sweep_old(const fs::path& root,
     if (!fs::is_directory(fs::symlink_status(root, ec))) {
         return 0;
     }
+    const config::Fd top{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    const auto mount = top ? config::mount_id(top.get()) : config::MountId{};
     std::vector<fs::path> files;
     std::vector<fs::path> dirs;
     // An unreadable directory below (EACCES) is skipped: one of them must not stop the cleaning of
@@ -103,6 +112,10 @@ Result<int> sweep_old(const fs::path& root,
         if (type == fs::file_type::directory) {
             if (it->path().filename() == "kept") {
                 it.disable_recursion_pending(); // the user's files, moved there instead of deleted
+                continue;
+            }
+            if (!on_mount(it->path(), mount)) {
+                it.disable_recursion_pending(); // mounted here from elsewhere: not lol's scratch
                 continue;
             }
             dirs.push_back(it->path());
