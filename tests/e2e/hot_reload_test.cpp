@@ -6,6 +6,7 @@
 #include "support/fixture_repo.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
+#include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 #include <unistd.h>
@@ -15,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -29,6 +31,7 @@
 
 using namespace lol;
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 namespace {
@@ -465,7 +468,8 @@ TEST_CASE("hot reload: /mcp names a server file that broke since, and its server
     const std::string one = R"({"mcpServers":{"SERVER-ONE":{"command":"true"}}})";
     write(r.file(".mcp.json"), one);
     const auto session = open_session(r.repo.root());
-    REQUIRE(session->mcp_status().size() == 1);
+    // Listed by a thread of the session's own, a moment after the start.
+    REQUIRE(within(20s, [&] { return session->mcp_status().size() == 1; }));
     write(r.file(".mcp.json"), one.substr(0, one.size() - 1)); // saved half-way
     const auto lines = session->mcp_status();
     REQUIRE(lines.size() == 2);
