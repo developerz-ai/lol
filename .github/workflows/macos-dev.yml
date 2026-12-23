@@ -117,6 +117,9 @@ jobs:
           [[ -x build/debug/lol_tests ]] || exit 1
           time ctest --test-dir build/debug -L 'slow|fuzz' -LE e2e -j4 --timeout 120 --output-on-failure > slow.log 2>&1
           rc=$?; sed -n '/tests passed/,$p' slow.log | head -400; exit $rc
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with: { name: logs-unit, path: "*.log" }
       - name: End-to-end tests
         if: "!cancelled()"
         run: |
