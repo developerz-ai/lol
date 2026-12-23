@@ -63,6 +63,7 @@ fragment pr on PullRequest {{
     }} }}
   }} }}
   mergeable mergeStateStatus reviewDecision isDraft ...reviews
+  repository {{ workflows: object(expression: "HEAD:.github/workflows") {{ __typename }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
   said: reviews(last: 100) {{ pageInfo {{ hasPreviousPage startCursor }} nodes {{ {} }} }}
   comments(last: 30) {{ pageInfo {{ hasPreviousPage }} nodes {{
@@ -71,7 +72,8 @@ fragment pr on PullRequest {{
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
-    checkSuites(first: 50) {{ nodes {{ conclusion workflowRun {{ workflow {{ name }} }} }} }}
+    checkSuites(first: 100) {{ nodes {{ status conclusion updatedAt
+      workflowRun {{ databaseId workflow {{ name }} }} }} }}
     statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{}
     }} }} }}
   }} }} }}

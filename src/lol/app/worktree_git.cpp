@@ -113,6 +113,74 @@ is_ancestor(const RunCommand& run, const fs::path& dir, std::string_view a, std:
     return r->exit == 0;
 }
 
+namespace {
+
+// The patch of a commit as git writes it, less where in its files it stands.
+std::expected<std::string, Error>
+patch_of(const RunCommand& run, const fs::path& dir, std::string_view commit) {
+    const auto diff = git_ok(
+        run,
+        dir,
+        {"diff-tree", "-p", "--root", "--no-commit-id", "--no-ext-diff", "--no-textconv", commit});
+    return diff.transform([](const std::string& text) {
+        std::string out;
+        out.reserve(text.size());
+        for (const auto part : std::views::split(text, '\n')) {
+            const std::string_view line{part};
+            if (!line.starts_with("index ")) {
+                out += line.starts_with("@@ ") ? "@@" : line;
+                out += '\n';
+            }
+        }
+        return out;
+    });
+}
+
+// Is each commit of `tip` that `base` lacks there as the same patch? Git's marks only find the
+// ones to compare: it takes patches for the same that differ in blanks or in a file's last newline
+// (a Python line out of its loop). A merge commit it never marks, whatever was resolved in it.
+std::expected<bool, Error> same_patches(const RunCommand& run,
+                                        const fs::path& dir,
+                                        const std::string& base,
+                                        const std::string& tip) {
+    const auto range = std::format("{}...{}", base, tip);
+    const auto ours = git_ok(run, dir, {"rev-list", "--right-only", "--cherry-mark", range});
+    if (!ours) {
+        return std::unexpected(ours.error());
+    }
+    if (!ours->starts_with('=') || ours->contains("\n+")) {
+        return false;
+    }
+    const auto theirs = git_ok(run, dir, {"rev-list", "--left-only", "--cherry-mark", range});
+    if (!theirs) {
+        return std::unexpected(theirs.error());
+    }
+    std::set<std::string> there;
+    for (const auto part : std::views::split(*theirs, '\n')) {
+        const std::string_view line{part};
+        if (!line.starts_with('=')) {
+            continue;
+        }
+        auto patch = patch_of(run, dir, line.substr(1));
+        if (!patch) {
+            return std::unexpected(patch.error());
+        }
+        there.insert(std::move(*patch));
+    }
+    for (const auto part : std::views::split(trim(*ours), '\n')) {
+        const auto patch = patch_of(run, dir, std::string_view{part}.substr(1));
+        if (!patch) {
+            return std::unexpected(patch.error());
+        }
+        if (!there.contains(*patch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 std::expected<bool, Error> landed(const RunCommand& run,
                                   const fs::path& dir,
                                   const std::string& commit,
@@ -120,13 +188,7 @@ std::expected<bool, Error> landed(const RunCommand& run,
     if (auto in_history = is_ancestor(run, dir, commit, base); !in_history || *in_history) {
         return in_history;
     }
-    const auto same_patches = [&](const std::string& tip) -> std::expected<bool, Error> {
-        auto out = git_ok(run, dir, {"cherry", base, tip}); // `- <commit>`: base has its patch
-        return out.transform([](const std::string& lines) {
-            return !lines.empty() && !lines.starts_with('+') && !lines.contains("\n+");
-        });
-    };
-    if (auto each = same_patches(commit); !each || *each) {
+    if (auto each = same_patches(run, dir, base, commit); !each || *each) {
         return each;
     }
     const auto fork = git(run, dir, {"merge-base", base, commit});
@@ -152,7 +214,7 @@ std::expected<bool, Error> landed(const RunCommand& run,
     if (!whole) {
         return std::unexpected(whole.error());
     }
-    return same_patches(std::string{trim(*whole)});
+    return same_patches(run, dir, base, std::string{trim(*whole)});
 }
 
 std::expected<std::string, Error> read_file(const fs::path& path) {

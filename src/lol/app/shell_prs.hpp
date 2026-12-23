@@ -16,7 +16,8 @@
 
 // The pull requests that shell lines opened or merged without saying so, or in another repo: a
 // number in a variable, a merge behind a pipe, `-R o/r`. GitHub is asked about them once, when the
-// run ends; what it does not tell either is listed as unknown.
+// run ends. It tells by login and time, so where more PRs fit than there are lines, one is of
+// another lol; that, and what GitHub does not tell either, is listed as unknown.
 namespace lol::app {
 
 class ShellPrs {
@@ -65,6 +66,7 @@ private:
     std::string home_; // the checkout's own repo, once a URL or GitHub said it
     std::vector<OtherPr> others_;
     std::vector<Open> open_;
+    std::vector<Open> told_;          // whose number is known: no other line's
     std::vector<std::string> before_; // rows from before the run last stopped
 };
 

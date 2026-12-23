@@ -59,7 +59,7 @@ By `bench/run.sh` on the v1.3.0 release binary, on a GitHub runner, 2026-12-23 (
 | first token, from a local test server | 9.8 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
-- **The judge errs:** on its own test cases it sent finished work back in 7 of 128 verdicts and passed a planted defect in 3 of 108 ([record](evals/results/2026-12-23-judge-gpt-6-luna.md)).
+- **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts; the 76 with a planted defect it all refused ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
 - **Against Claude Code:** not measured yet. The harness is built, the runs are not done.
 
 ## Limits

@@ -411,6 +411,34 @@ TEST_CASE("run: a report beside a last call outlives the provider that fails aft
     CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
 }
 
+TEST_CASE("run: a report beside a last call outlives a stop for steps that ran nothing",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(calls({call("p", "bash", {{"command", "git push"}})}, std::string(kReport)));
+    for (int i = 0; i < 20; ++i) { // the same call again and again: refused, and nothing runs
+        rig.model.push(calls({call(std::format("l{}", i), "bash", {{"command", "git log"}})}));
+    }
+    SECTION("nobody judges: the run ends there") {
+        const auto result = run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+                AgentSpec spec;
+                spec.models = {"main-model"};
+                Agent agent(ex2, spec, r.services());
+                co_return co_await drive(agent, r.goal, "go", nullptr, r.observer);
+            }(ex, rig);
+        });
+        CHECK(result.status == RunResult::Status::failed);
+        CHECK(result.report.starts_with("stopped: no call ran"));
+        CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
+    }
+    SECTION("the judge reads the report, not the stop") {
+        rig.judge_model.push(say(verdict(true)));
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::met);
+        CHECK(result.report == kReport);
+    }
+}
+
 TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));

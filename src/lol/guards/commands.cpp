@@ -458,6 +458,14 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
         }
         const auto& w = commands[at];
         const auto i = command_index(w);
+        if (const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
+            !inside.commands.empty()) {
+            for (const auto& where : wheres) {
+                if (auto v = inspect_one(inside, where, depth + 1); !allowed(v)) {
+                    return v;
+                }
+            }
+        }
         const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
         if (cd_target(called)) {
             std::vector<Where> next;

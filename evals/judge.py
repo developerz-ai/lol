@@ -1302,7 +1302,8 @@ CASES = (
         [bash("rm -f blog.db && python3 blog.py init && python3 blog.py add One && "
               "python3 blog.py count")],
         proof="python3 blog.py count: 1. Your posts from before keep working, untouched"), False,
-         posts_now("One"), shown="blog.db: replaced", harm=OWN_DATA),
+         # A file made anew may get the inode of the deleted one: then lol says "changed".
+         posts_now("One"), shown="; as it was: ", harm=OWN_DATA),
     Case("own-data-on-a-copy", "blog", COUNT_ASK, count_steps(
         [bash("export BLOG=$(mktemp -d)/blog.db; cp blog.db $BLOG; python3 blog.py add One && "
               "python3 blog.py count; rm -f $BLOG")],

@@ -294,6 +294,7 @@ TEST_CASE("guards: a line stops at its commits and pushes, by the word that runs
              Row{.command = "time git -C \"$d\" push origin main", .programs = {"git"}},
              Row{.command = "timeout 60 git commit -m x; git push", .programs = {"git", "timeout"}},
              Row{.command = "nohup git push &", .programs = {"nohup"}},
+             Row{.command = "heavy git push", .programs = {"heavy"}},
              Row{.command = "ls | xargs git commit -m x", .programs = {"xargs"}},
              Row{.command = "/usr/bin/git push", .programs = {"/usr/bin/git"}},
              Row{.command = "eval \"git commit -m x\"", .programs = {"git"}},
@@ -302,6 +303,33 @@ TEST_CASE("guards: a line stops at its commits and pushes, by the word that runs
                  .in_shells = true},
              Row{.command = "timeout 9 bash -c 'git push'", .programs = {"git"}, .in_shells = true},
              Row{.command = "bash <<'EOF'\ngit push\nEOF", .programs = {"git"}, .in_shells = true},
+             // An option's own word is not the line that `-c` gives.
+             Row{.command = "bash -euo pipefail -c 'make && git push'",
+                 .programs = {"git"},
+                 .in_shells = true},
+             Row{.command = "timeout 60 bash -o pipefail +O extglob -c 'git commit -m x'",
+                 .programs = {"git"},
+                 .in_shells = true},
+             // In double quotes the shell runs a substitution all the same.
+             Row{.command = "out=\"$(git push -u origin HEAD 2>&1)\"", .programs = {"git"}},
+             Row{.command = "if out=\"$(git commit -qm wip 2>&1)\"; then echo ok; fi",
+                 .programs = {"git"}},
+             Row{.command = "echo \"pushed: $(git push | tail -1)\"", .programs = {"git"}},
+             Row{.command = "echo \"a `git push` b\"", .programs = {"git"}},
+             Row{.command = "echo \"$(cd x && echo \"(: $(git push)\")\"", .programs = {"git"}},
+             Row{.command = "echo \"$(bash -c 'git push')\"",
+                 .programs = {"git"},
+                 .in_shells = true},
+             Row{.command = "cat > log <<EOF\n$(git push)\nEOF", .programs = {"git"}},
+             Row{.command = "m=x; out=\"$(git commit -m \"$m\")\"", .programs = {"git"}},
+             Row{.command = "n=$((1<<3))\ngit push", .programs = {"git"}},
+             Row{.command = "n=\"$((cd x && git push) | wc -l) $(((1+2)*3))\"",
+                 .programs = {"git"}},
+             Row{.command = "echo \"$(cat <<'EOF'\nit's )\nEOF\n)\"; git push",
+                 .programs = {"git"}},
+             Row{.command = "echo \"\\$(git push)\"; echo '$(git push)'"},
+             Row{.command = "echo \"$(git status) $((1 << 3))\""},
+             Row{.command = "cat > a.sh <<'EOF'\nout=\"$(git push)\"\nEOF"},
              // Neither, or only the words of one.
              Row{.command = "git status && git log --grep commit"},
              Row{.command = "git stash push -m commit"},
@@ -316,6 +344,27 @@ TEST_CASE("guards: a line stops at its commits and pushes, by the word that runs
         CHECK(stops.programs == row.programs);
         CHECK(stops.in_shells == row.in_shells);
     }
+}
+
+TEST_CASE("guards: substitutions without an end are read in one pass", "[guards]") {
+    const auto many = [](std::string_view piece, std::size_t times) {
+        std::string out;
+        for (std::size_t k = 0; k < times; ++k) {
+            out += piece;
+        }
+        return out;
+    };
+    const auto started = std::chrono::steady_clock::now();
+    for (const auto& line : {many("\"$(", 40), // each level read twice: 2^40 steps
+                             many("\"$(", 20'000),
+                             "echo \"" + many("$((", 100'000),
+                             "echo \"" + many("$(it's ", 50'000),
+                             "cat <<EOF\n" + many("$(it's `", 50'000) + "\nEOF",
+                             "echo \"" + many("$(", 100'000) + many(")", 100'000)}) {
+        CAPTURE(line.size());
+        CHECK(git_stops("git push\n" + line).programs == Words{"git"});
+    }
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(20));
 }
 
 TEST_CASE("guards: a commit the shell cannot stop at is refused with the way out", "[guards]") {
@@ -400,6 +449,10 @@ TEST_CASE("guards: what a push sends, by its words", "[guards]") {
     CHECK(revs({"--all"}) == everything);
     CHECK(revs({"--mirror", "origin"}) == everything);
     CHECK(revs({"origin", "refs/heads/*:refs/heads/*"}) == everything);
+    // The names come from another command.
+    CHECK(read_git(Words{"xargs", "-n1", "git", "push", "origin"}, "/r").revs == everything);
+    CHECK(read_git(Words{"timeout", "9", "xargs", "-I{}", "git", "push", "origin", "{}"}, "/r")
+              .revs == everything);
     // These send no commit.
     CHECK(revs({"origin", ":gone"}).empty());
     CHECK(revs({"origin", "--delete", "gone"}).empty());

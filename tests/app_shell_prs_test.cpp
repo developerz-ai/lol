@@ -146,6 +146,56 @@ TEST_CASE("shell prs: a merge by a variable is the one this login merged meanwhi
     CHECK(prs.questions({}).empty());
 }
 
+TEST_CASE("shell prs: more PRs than lines that may have opened them are nobody's", "[app]") {
+    const PrAct opens{.did = Did::opened, .command = "u=$(gh pr create --fill)"};
+    const auto ask = [](ShellPrs& prs, const std::vector<std::string>& opened) {
+        std::vector<int> out;
+        for (const auto& question : prs.questions({})) {
+            for (const auto& entry : prs.answered(question, answer("o/r", {}, {}, opened))) {
+                out.push_back(entry.number);
+            }
+        }
+        return out;
+    };
+    const auto p40 = pr(40, "OPEN", kMeanwhile);
+    const auto p41 = pr(41, "OPEN", "2026-12-23T10:00:45Z");
+    ShellPrs prs;
+    CHECK_FALSE(note(prs, opens));
+    SECTION("another lol with the same login opened one meanwhile") {
+        // Failure first: both went into the ledger, the report and the judge's evidence.
+        CHECK(ask(prs, {p41, p40}).empty());
+        CHECK(prs.unknown() == Rows{"which PR was opened: u=$(gh pr create --fill)"});
+        CHECK(prs.others().empty());
+    }
+    SECTION("of merges, too") {
+        prs.begin();
+        CHECK_FALSE(note(prs, {.did = Did::asked, .command = "gh pr merge $PR"}));
+        const auto both =
+            answer("o/r",
+                   {},
+                   {pr(8, "MERGED", kLongAgo, kMeanwhile), pr(9, "MERGED", kLongAgo, kMeanwhile)});
+        CHECK(prs.answered(prs.questions({}).at(0), both).empty());
+        CHECK(prs.unknown() == Rows{"which PR was asked to merge: gh pr merge $PR"});
+    }
+    SECTION("two lines opened two") {
+        CHECK_FALSE(note(prs, opens));
+        CHECK(ask(prs, {p41, p40}) == std::vector<int>{41, 40});
+        CHECK(prs.unknown().empty());
+    }
+    SECTION("the other one is of a line that said its number") {
+        CHECK(note(prs, {.did = Did::opened, .number = 40, .repo = "o/r"}).has_value());
+        CHECK(ask(prs, {p41, p40}) == std::vector<int>{41});
+        CHECK(prs.unknown().empty());
+    }
+    SECTION("the other one can only be of the line before") {
+        // It ran from 10:00:50 on, the first one until 10:01:00; GitHub's clock may be 10 s off.
+        CHECK_FALSE(prs.note(opens, {}, kFrom + 50s, kTo + 50s));
+        const auto p42 = pr(42, "OPEN", "2026-12-23T10:01:40Z");
+        CHECK(ask(prs, {p42, p41}) == std::vector<int>{41, 42});
+        CHECK(prs.unknown().empty());
+    }
+}
+
 TEST_CASE("shell prs: a merge that was only asked for is looked up by its number", "[app]") {
     ShellPrs prs;
     const auto asked =

@@ -63,6 +63,13 @@ struct Check {
 // Two jobs of one workflow run that share a name both stay: GitHub names no attempt.
 void drop_superseded(std::vector<Check>& checks);
 
+// A workflow run on the head that is not over.
+struct OpenRun {
+    std::int64_t id = 0;
+    std::string workflow;
+    std::optional<TimePoint> since; // when GitHub last updated it
+};
+
 // A person of the repository commented on the PR, outside its threads, and nobody answered yet.
 struct Unanswered {
     std::string id;      // pr_write reply answers it by this
@@ -93,6 +100,7 @@ struct PrFacts {
     std::optional<TimePoint> unknown_since; // GitHub has not known mergeability since then
     std::string checks_cursor;              // where the next page of contexts starts
     std::vector<Check> checks;
+    std::vector<OpenRun> open_runs; // but none that waits for an approval: its waiting job says so
     std::vector<std::string> bots_here; // every bot that reviewed or commented on the PR
     std::vector<std::pair<std::string, std::string>> refusals; // bot → how it said it will not
     std::set<std::string> outside;                             // who said something outside threads
@@ -115,6 +123,8 @@ struct PrFacts {
     bool merge_queue = false; // the base has a merge queue: it builds on the base's tip itself
     bool queued = false;      // this PR is in it
     bool draft = false;
+    bool has_workflows = false;     // the default branch has one, or the PR adds one
+    bool workflow_seen = false;     // the head has a workflow run, over or not
     bool checks_incomplete = false; // more contexts than the first page held (fetch_status pages)
     // Read only for a head with no check at all: the repository has no workflow, no check app
     // reported a suite on the head, the PR adds no workflow and the base requires no check.

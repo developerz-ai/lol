@@ -262,6 +262,25 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
     CHECK(Db::open(path));
 }
 
+TEST_CASE("a lol.db that cannot be written is named, with a fix", "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root writes to any file");
+    }
+    namespace fs = std::filesystem;
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    {
+        lol::store::test::write_file(path, ""); // no schema yet, so open() has to write
+    }
+    fs::permissions(path, fs::perms::owner_read);
+    const auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    INFO(db.error().message);
+    CHECK(db.error().message.contains(path.string()));
+    CHECK(db.error().message.contains("cannot be written"));
+    CHECK(db.error().fix.contains("chown"));
+}
+
 TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency]") {
     // Proves: a lock held past the busy wait is waited for that long, then a busy error that names
     // the file and says what to do. The wait is an option of open(): 100 ms here, not 5 s.

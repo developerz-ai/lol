@@ -53,16 +53,16 @@ struct Silent {
     lol::test::ToolHarness h;
     std::shared_ptr<Job> job;
 
-    explicit Silent(std::string script) {
-        auto started =
-            Job::start(h.io.get_executor(),
-                       JobSpec{.spawn = SpawnSpec{.argv = {"bash", "-c", std::move(script)},
-                                                  .cwd = h.dir.path(),
-                                                  .env = child_environment({})},
-                               .log = h.dir / "job.log",
-                               .silence = kWindow,
-                               .clock = clock.fn(),
-                               .grace = milliseconds(300)});
+    explicit Silent(const std::string& script) {
+        auto started = Job::start(h.io.get_executor(),
+                                  JobSpec{.spawn = SpawnSpec{.argv = {"bash", "-c", script},
+                                                             .cwd = h.dir.path(),
+                                                             .env = child_environment({})},
+                                          .command = script,
+                                          .log = h.dir / "job.log",
+                                          .silence = kWindow,
+                                          .clock = clock.fn(),
+                                          .grace = milliseconds(300)});
         REQUIRE(started);
         job = std::move(*started);
     }

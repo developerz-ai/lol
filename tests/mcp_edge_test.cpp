@@ -362,6 +362,16 @@ TEST_CASE("mcp client: structured content is shown when the text does not hold i
           "42");
     CHECK(shown(R"({"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}],)"
                 R"("structuredContent":{"result":["a","b"]}})") == "a\nb");
+    CHECK(shown(R"({"content":[{"type":"text","text":"[{\"n\": 1}, {\"n\": 2}]"}],)"
+                R"("structuredContent":{"result":[{"n":1},{"n":2}]}})") ==
+          R"([{"n": 1}, {"n": 2}])");
+    // Words about such a value are not the value.
+    CHECK(shown(R"({"content":[{"type":"text","text":"2 results"}],)"
+                R"("structuredContent":{"result":[{"n":1},{"n":2}]}})") ==
+          "2 results\n{\"result\":[{\"n\":1},{\"n\":2}]}");
+    CHECK(shown(R"({"content":[{"type":"text","text":"a"},{"type":"text","text":"and more"}],)"
+                R"("structuredContent":{"result":["a","b"]}})") ==
+          "a\nand more\n{\"result\":[\"a\",\"b\"]}");
 }
 
 TEST_CASE("mcp client: no part of a result goes missing without a word", "[tools][mcp]") {

@@ -47,7 +47,7 @@ fetch_threads(GhRunner& gh,
 
 // What lol reads of a review, as GraphQL fields.
 inline constexpr std::string_view kReviewFields =
-    "author { __typename login } viewerDidAuthor state body commit { oid } "
+    "authorAssociation author { __typename login } viewerDidAuthor state body commit { oid } "
     "comments(first: 1) { nodes { replyTo { id } } }";
 
 // Every review of the PR, oldest first. `newest` is the last page as another query read it

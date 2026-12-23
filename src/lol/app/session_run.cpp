@@ -15,16 +15,22 @@
 #include "lol/ui/format.hpp"
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -481,6 +487,17 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
             ? !run.start_commit.empty() && co_await builds_on(git, cwd_, run.start_commit)
             : run.stop_commit == commit;
 
+    // The last wait, before anything is noted in `run`: an Esc while lol copies leaves it as it
+    // was. A run that goes on keeps what stood there before its first change.
+    std::optional<DataBefore> data;
+    if (run.so_far.data) {
+        keep_copies(data_copies_dir(paths_.lol_dir()), run.so_far.copies);
+    } else {
+        data = co_await data_before(blocking_.get_executor(),
+                                    data_copies_dir(paths_.lol_dir()),
+                                    repo_root_.empty() ? cwd_ : repo_root_);
+    }
+
     // A run that goes on keeps its own record, or its changes so far would pass for the user's; so
     // does news about one. What the user changed while it stood still is added.
     if (run.user_work) {
@@ -508,18 +525,9 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     }
     run.stop_commit.clear();
     before = std::move(found);
-    if (!run.so_far.data) { // a run that goes on keeps what stood there before its first change
-        const auto root = repo_root_.empty() ? cwd_ : repo_root_;
-        auto data = data_files(root);
-        std::vector<std::string> paths;
-        for (const auto& file : data.files) {
-            paths.push_back(file.path);
-        }
-        if (!paths.empty()) { // of all, also those git tracks: it has no uncommitted row of them
-            run.so_far.copies = co_await copy_data_on(
-                blocking_.get_executor(), data_copies_dir(paths_.lol_dir()), root, paths);
-        }
-        run.so_far.data = std::move(data);
+    if (data) {
+        run.so_far.data = std::move(data->files);
+        run.so_far.copies = std::move(data->copies);
     }
     share_user_work(*run.user_work);
     co_return agent::EvidenceCollector::Start{.commit = run.start_commit,
@@ -859,42 +867,42 @@ Outcome Session::run(Work work) {
     spec.waits_for_commands = !judged;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
-    agent::Agent agent(io_.get_executor(),
-                       std::move(spec),
-                       agent::Services{.model = *staffed_,
-                                       .tools = tools,
-                                       .observer = observer,
-                                       .cwd = cwd_,
-                                       .scratch_dir = scratch_dir_,
-                                       .inbox = inbox_,
-                                       .commands = &commands_,
-                                       .compactor = compactors_.back().get(),
-                                       .pins =
-                                           [this, &goal, &decided] {
-                                               auto pins = goal.pins();
-                                               pins.todo = todo();
-                                               pins.decisions = decision_lines(decided());
-                                               return pins;
-                                           },
-                                       .hand_over = &hand_over,
-                                       .progress = &progress,
-                                       .cap = [this]() -> std::optional<agent::Services::Cap> {
-                                           const auto left = ledger_->left_usd();
-                                           return left.transform([this](double usd) {
-                                               return agent::Services::Cap{
-                                                   .of = launch_.run.max_cost_usd.value_or(0),
-                                                   .left = usd};
-                                           });
-                                       },
-                                       .proven =
-                                           [this, &work] {
-                                               return proven_uncommitted(facts_,
-                                                                         run_shell(),
-                                                                         blocking_.get_executor(),
-                                                                         repo_root_,
-                                                                         work.run.user_work);
-                                           }});
+    UncommittedProof proof(facts_, run_shell(), blocking_.get_executor(), repo_root_);
+    agent::Agent agent(
+        io_.get_executor(),
+        std::move(spec),
+        agent::Services{.model = *staffed_,
+                        .tools = tools,
+                        .observer = observer,
+                        .cwd = cwd_,
+                        .scratch_dir = scratch_dir_,
+                        .inbox = inbox_,
+                        .commands = &commands_,
+                        .compactor = compactors_.back().get(),
+                        .pins =
+                            [this, &goal, &decided] {
+                                auto pins = goal.pins();
+                                pins.todo = todo();
+                                pins.decisions = decision_lines(decided());
+                                return pins;
+                            },
+                        .hand_over = &hand_over,
+                        .progress = &progress,
+                        .cap = [this]() -> std::optional<agent::Services::Cap> {
+                            const auto left = ledger_->left_usd();
+                            return left.transform([this](double usd) {
+                                return agent::Services::Cap{
+                                    .of = launch_.run.max_cost_usd.value_or(0), .left = usd};
+                            });
+                        },
+                        .proven = [&proof, &work] { return proof.holds(work.run.user_work); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
+    // For the record, when it has to come before main's first turn.
+    const auto recording = asio::make_strand(io_);
+    const auto esc = std::make_shared<asio::cancellation_signal>();
+    agent.on_cancel([recording, esc] {
+        asio::post(recording, [esc] { esc->emit(asio::cancellation_type::terminal); });
+    });
     working = &agent;
     if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
         listen_for_news(); // the agent had taken it over
@@ -966,7 +974,15 @@ Outcome Session::run(Work work) {
                                                                  : std::nullopt;
     }
     if (work.wake || others_may_write()) {
-        block_on(tools.ensure());
+        auto recorded = asio::co_spawn(
+            recording, tools.ensure(), asio::bind_cancellation_slot(esc->slot(), asio::use_future));
+        try {
+            recorded.get();
+        } catch (const boost::system::system_error&) { // each wait has its own code for an Esc
+            if (!agent.cancelled()) {
+                throw;
+            } // else the agent ends before its first request
+        }
     }
 
     // The checks the run loosened so far (09 § No gate loosening): the judge weighs them, and the
@@ -1237,11 +1253,14 @@ Outcome Session::run(Work work) {
         for (const auto& change : changed_data) {
             changed_paths.push_back(change.path);
         }
-        lines.push_back(data_left(changed_data) +
-                        copies_text(settle(data_copies_dir(paths_.lol_dir()),
-                                           work.run.so_far.copies,
-                                           changed_paths,
-                                           !unfinished())));
+        // A command that is still at work in the background may change one yet.
+        const bool over =
+            !unfinished() &&
+            std::ranges::none_of(tasks_.list(), [](const auto& task) { return task.running; });
+        lines.push_back(
+            data_left(changed_data) +
+            copies_text(settle(
+                data_copies_dir(paths_.lol_dir()), work.run.so_far.copies, changed_paths, over)));
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;
         for (const auto& line : lines) {

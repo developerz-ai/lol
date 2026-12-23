@@ -86,6 +86,44 @@ TEST_CASE("sessions: the one used last comes first though the clock went back", 
     CHECK(sessions::get(db, other).value().updated_at == clock.at());
 }
 
+TEST_CASE("retention: a clock that was wrong once neither keeps all nor takes the last one",
+          "[store]") {
+    const TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    FakeClock clock;
+    const auto used = [&] {
+        clock.advance(1min);
+        const auto id = sessions::create(db, {.cwd = "/r"}, clock.at())->id;
+        REQUIRE(messages::append(db, id, {.role = "user", .content_json = "{}"}, clock.at()));
+        return id;
+    };
+    std::vector<std::int64_t> ids;
+    SECTION("years ahead: the sessions after it still grow old") {
+        clock.advance(24h * 1000);
+        ids.push_back(used());
+        clock.advance(-24h * 1000);
+        for (int i = 0; i < 6; ++i) {
+            ids.push_back(used());
+        }
+        CHECK(sessions::prune(db, "/r", clock.at()).value().empty());
+        clock.advance(24h * 8);
+        const auto pruned = sessions::prune(db, "/r", clock.at()).value();
+        CHECK(std::set(pruned.begin(), pruned.end()) ==
+              std::set{ids[1], ids[2]}); // the last 4 stay
+    }
+    SECTION("weeks behind: what was used then is the last one used, and stays") {
+        for (int i = 0; i < 6; ++i) {
+            ids.push_back(used());
+        }
+        clock.advance(-24h * 30);
+        const auto last = used();
+        CHECK(sessions::prune(db, "/r", clock.at()).value().empty());
+        clock.advance(24h * 30);
+        CHECK(sessions::prune(db, "/r", clock.at()).value().empty());
+        CHECK(sessions::latest(db, "/r", 1).value().front().id == last);
+    }
+}
+
 // ---- a damaged page --------------------------------------------------------------------------
 
 TEST_CASE("messages: a damaged page costs the messages on it, not the session", "[store]") {

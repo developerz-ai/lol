@@ -85,6 +85,10 @@ Error from_sqlite(const SQLite::Exception& e) {
         return Error{.code = Code::corrupt,
                      .message = std::format("lol.db is damaged: {}", e.what()),
                      .fix = broken_fix("~/.lol/lol.db", "~/.lol/broken-lol.db.XXXXXX")};
+    case SQLITE_READONLY: // most often a file that a `sudo lol` left
+        return Error{.code = Code::sqlite,
+                     .message = std::format("lol.db cannot be written: {}", e.what()),
+                     .fix = "sudo chown -R \"$(id -u)\" ~/.lol && chmod -R u+rwX ~/.lol"};
     default:
         return Error{.code = Code::sqlite, .message = e.what(), .fix = {}};
     }

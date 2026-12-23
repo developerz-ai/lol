@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
 #include <string>
 
 using namespace lol::app;
@@ -28,10 +29,9 @@ TEST_CASE("ended call: a line that only redirects runs no command", "[app]") {
     SECTION("nor does it hide the one beside it") {
         for (const std::string line : {"> out.txt; make test", "make test > out.txt; > err.log"}) {
             INFO(line);
-            const auto command = alone(line);
-            REQUIRE(command);
-            CHECK(command->program == "make");
-            CHECK(command->name == "make test");
+            const auto command = alone(line).value_or(LoneCommand{});
+            CHECK(command.program == "make");
+            CHECK(command.name == "make test");
         }
     }
 }

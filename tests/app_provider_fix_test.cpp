@@ -7,6 +7,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 
 using lol::app::no_list;
 using lol::config::Provider;
@@ -76,6 +77,29 @@ TEST_CASE("app: the key is not blamed for a wrong url", "[app]") {
     auto plain = kWork;
     plain.url = "http://llm.example/v1";
     CHECK_FALSE(no_list(plain, {.kind = ErrorKind::config, .message = "must use https"}, {}).key);
+}
+
+TEST_CASE("app: only a url that can be changed is told to be", "[app]") {
+    const auto env = [](std::string name, std::string url, std::string key) {
+        return Provider{.name = "env." + std::move(name),
+                        .profile = "env",
+                        .url = std::move(url),
+                        .key = std::move(key)};
+    };
+    // A page in the place of the API, as a hotel's network sends it. These have no url to set.
+    for (const auto& p : {env("openrouter", "https://openrouter.ai/api/v1", "$OPENROUTER_API_KEY"),
+                          env("zai", "https://api.z.ai/api/coding/paas/v4", "$ZAI_API_KEY")}) {
+        for (const int status : {200, 404}) {
+            const auto none = no_list(p, http(status), {});
+            CHECK(none.change.empty());
+            CHECK_FALSE(none.fix().contains("BASE_URL"));
+            CHECK(none.fix().ends_with("curl -I " + p.url));
+        }
+    }
+    CHECK(fix(env("openai", "https://api.openai.com/v1", "$OPENAI_API_KEY"), http(404))
+              .ends_with("or: export OPENAI_BASE_URL=…, or unset it"));
+    CHECK(fix(env("anthropic", "https://gateway.example", "$ANTHROPIC_AUTH_TOKEN"), http(404))
+              .ends_with("or: export ANTHROPIC_BASE_URL=…, or unset it"));
 }
 
 TEST_CASE("app: no answer sends the user to the network, the proxy or the local server", "[app]") {

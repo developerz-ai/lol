@@ -74,15 +74,32 @@ std::expected<std::vector<ToolDef>, std::string> deserialize_tools(std::string_v
 
 namespace {
 
-// This text part holds what `structured` does: the same JSON, however laid out, or the value that
-// FastMCP puts into an object of one key, `result` (a list is one text per element).
-bool says(std::string_view text, const json::value& structured) {
-    if (const auto* o = structured.if_object();
-        o != nullptr && o->size() == 1 && o->contains("result")) {
-        return !text.empty();
+// `text` is `value`: the same JSON, however laid out, or a string's own characters.
+bool says(std::string_view text, const json::value& value) {
+    if (const auto* s = value.if_string(); s != nullptr && text == std::string_view(*s)) {
+        return true;
     }
     const auto v = parse_json(text);
-    return v && *v == structured;
+    return v && *v == value;
+}
+
+// The text parts hold all that `structured` does. FastMCP puts what is no object into one of one
+// key, `result`, and writes a list as one text per element.
+bool says_all(const std::vector<std::string_view>& texts, const json::value& structured) {
+    const auto one_says = [&texts](const json::value& v) {
+        return std::ranges::any_of(texts, [&v](std::string_view t) { return says(t, v); });
+    };
+    if (one_says(structured)) {
+        return true;
+    }
+    const auto* o = structured.if_object();
+    const auto* result = o != nullptr && o->size() == 1 ? o->if_contains("result") : nullptr;
+    if (result == nullptr) {
+        return false;
+    }
+    const auto* items = result->if_array();
+    return one_says(*result) ||
+           (items != nullptr && !items->empty() && std::ranges::equal(texts, *items, says));
 }
 
 } // namespace
@@ -105,7 +122,7 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
         text.append(s);
     };
     const auto* structured = o.if_contains("structuredContent");
-    bool said = false; // some text holds the structured content
+    std::vector<std::string_view> texts;
     const auto* content = o.if_contains("content");
     if (content != nullptr && content->is_array()) {
         for (const auto& part : content->get_array()) {
@@ -119,7 +136,7 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
             if (kind == "text") {
                 if (const auto* t = p.if_contains("text"); t != nullptr && t->is_string()) {
                     add(t->get_string());
-                    said = said || (structured != nullptr && says(t->get_string(), *structured));
+                    texts.emplace_back(t->get_string());
                 }
             } else if (kind == "image") {
                 const auto* data = p.if_contains("data");
@@ -165,7 +182,7 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
             }
         }
     }
-    if (structured != nullptr && !said) {
+    if (structured != nullptr && !says_all(texts, *structured)) {
         add(json::serialize(*structured));
     }
     if (content == nullptr && structured == nullptr && !o.empty()) {

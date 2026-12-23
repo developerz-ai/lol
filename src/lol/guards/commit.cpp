@@ -154,9 +154,11 @@ std::span<const std::string> stop_in(std::span<const std::string> w, std::size_t
     return {};
 }
 
+using Names = std::set<std::string, std::less<>>;
+
 // The names that the line itself gives a value: `V=1`, `export V=1`, `for V in`, `read V`.
-std::set<std::string, std::less<>> names_set(const Parsed& parsed) {
-    std::set<std::string, std::less<>> out;
+Names names_set(const Parsed& parsed) {
+    Names out;
     for (const auto& w : parsed.commands) {
         const auto i = command_index(w);
         const bool names = i < w.size() && (w[i] == "for" || w[i] == "read");
@@ -173,7 +175,7 @@ std::set<std::string, std::less<>> names_set(const Parsed& parsed) {
 
 // Does the shell put anything into `text` but the variables that the line itself sets? `$(…)` and
 // backticks paste what a program prints, or, more often, were meant as they stand: "fix `f()`".
-bool pastes(std::string_view text, const std::set<std::string, std::less<>>& names) {
+bool pastes(std::string_view text, const Names& names) {
     if (text.contains('`') || text.contains("$(")) {
         return true;
     }
@@ -199,10 +201,10 @@ bool pastes(std::string_view text, const std::set<std::string, std::less<>>& nam
 std::string message_refusal(const Parsed& parsed,
                             std::size_t at,
                             std::size_t first,
+                            const Names& names,
                             const config::Scrubber* known) {
     const std::span words(parsed.commands[at]);
     const auto said = commit_args(words.subspan(first));
-    const auto names = names_set(parsed);
     for (const auto k : said.message) {
         const auto& word = words[first + k];
         if (parsed.expands[at][first + k] && pastes(word, names)) {
@@ -228,7 +230,8 @@ std::string message_refusal(const Parsed& parsed,
 
 // Programs that run the words they are given; `grep git commit` only reads them.
 bool runs_its_words(std::string_view program) {
-    static constexpr std::array<std::string_view, 18> kRunners{"xargs",
+    static constexpr std::array<std::string_view, 19> kRunners{"xargs",
+                                                               "heavy",
                                                                "find",
                                                                "nice",
                                                                "ionice",
@@ -257,19 +260,29 @@ bool can_name(std::string_view word) {
     });
 }
 
-void find_stops(std::string_view command, int depth, const config::Scrubber* known, GitStops& out) {
+// `outer`: the variables of the line that `command` is a `"$(…)"` of.
+void find_stops(std::string_view command,
+                int depth,
+                const Names& outer,
+                const config::Scrubber* known,
+                GitStops& out) {
     constexpr int kDeepest = 3;
     const auto parsed = parse_commands(command);
+    auto names = names_set(parsed);
+    names.insert(outer.begin(), outer.end());
     for (std::size_t at = 0; at < parsed.commands.size() && out.refusal.empty(); ++at) {
         const auto& w = parsed.commands[at];
+        if (!parsed.inside[at].empty() && depth < kDeepest) { // in a subshell, functions and all
+            find_stops(parsed.inside[at], depth + 1, names, known, out);
+        }
         const auto i = program_index(w);
-        if (i >= w.size()) {
+        if (i >= w.size() || !out.refusal.empty()) {
             continue;
         }
         const std::span words(w);
         const auto program = basename(w[i]);
         if (program == "eval" && depth < kDeepest) { // in this very shell
-            find_stops(inner_line(parsed, at, i), depth + 1, known, out);
+            find_stops(inner_line(parsed, at, i), depth + 1, {}, known, out);
             continue;
         }
         const bool passes = program == "command" || program == "builtin" || program == "exec";
@@ -280,7 +293,7 @@ void find_stops(std::string_view command, int depth, const config::Scrubber* kno
                 continue;
             }
             GitStops inner;
-            find_stops(line, depth + 1, known, inner);
+            find_stops(line, depth + 1, {}, known, inner);
             if (inner.programs.empty() && inner.refusal.empty()) {
                 continue;
             }
@@ -313,7 +326,7 @@ void find_stops(std::string_view command, int depth, const config::Scrubber* kno
         out.programs.push_back(w[i]);
         const auto g = git_call(Words(stop.begin(), stop.end()), {});
         if (g && g->sub == "commit") {
-            out.refusal = message_refusal(parsed, at, w.size() - g->args.size(), known);
+            out.refusal = message_refusal(parsed, at, w.size() - g->args.size(), names, known);
         }
     }
 }
@@ -322,7 +335,7 @@ void find_stops(std::string_view command, int depth, const config::Scrubber* kno
 
 GitStops git_stops(std::string_view command, const config::Scrubber* known) {
     GitStops out;
-    find_stops(command, 0, known, out);
+    find_stops(command, 0, {}, known, out);
     std::ranges::sort(out.programs);
     const auto same = std::ranges::unique(out.programs);
     out.programs.erase(same.begin(), same.end());
@@ -337,13 +350,18 @@ GitAsk read_git(std::span<const std::string> words, const std::filesystem::path&
         return out;
     }
     out.git.assign(stop.begin(), stop.end() - static_cast<std::ptrdiff_t>(g->args.size()) - 1);
+    // These add words, or fill in theirs, that nobody sees here: paths, or what is pushed.
+    const bool added =
+        std::ranges::any_of(words.first(words.size() - stop.size()), [](const std::string& word) {
+            const auto name = basename(word);
+            return name == "xargs" || name == "find" || name == "parallel";
+        });
     if (g->sub == "push") {
-        out.revs = pushed_revs(g->args);
+        out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(g->args);
         return out;
     }
     auto args = commit_args(g->args);
-    // xargs adds paths that are not in the words.
-    out.scope = basename(words.front()) == "xargs" ? CommitScope::all : args.scope;
+    out.scope = added ? CommitScope::all : args.scope;
     out.message = std::move(args.text);
     for (const auto& file : args.files) {
         if (file == "-" || file == "/dev/stdin") {

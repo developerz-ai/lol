@@ -86,8 +86,8 @@ std::vector<std::string> git_with(const guards::GitAsk& ask, std::vector<std::st
 }
 
 // How a diff is printed for the scan: added lines are all it reads.
-constexpr std::array<const char*, 4> kPlainDiff{
-    "--no-color", "--no-ext-diff", "--no-textconv", "-U0"};
+constexpr std::array<const char*, 5> kPlainDiff{
+    "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "-U0"};
 
 std::string message_refused(std::string_view why) {
     return std::format("not committed: the commit message is public text, and {}", why);
@@ -142,23 +142,28 @@ std::string GitStop::prelude(const guards::GitStops& stops) const {
     // `__lol_run` asks. FIFOs are opened to read and write, so that no open waits for the other
     // side; a lol that is gone took the directory along, or the wait ends by itself. USR1 ends the
     // line's own shell also from a pipe, a subshell or `bash -c`; its EXIT trap still runs.
+    // Its own names all start with `__lol_`: a `local` hides the user's exported variable of that
+    // name from the program that runs below it, and fails on a readonly one.
     constexpr std::string_view kFunctions =
         R"(__lol_sh=$$; trap 'exit 1' USR1; )"
         R"(__lol_was() {{ if declare -F "__lol_was_$1" >/dev/null; then "__lol_was_$@"; return; fi; )"
-        R"(local p; p=$(type -P "$1") || p=; )"
-        R"(if [ -z "$p" ] || declare -F "$p" >/dev/null; then command "$@"; )"
-        R"(else shift; "$p" "$@"; fi; }}; )"
-        R"(__lol_run() {{ local a= d=; )"
-        R"(for a; do case $a in commit|push) break;; esac; a=; done; )"
-        R"(if [ -n "$a" ]; then a=; )"
-        R"(if d=$(mktemp -d {0}/XXXXXX) && mkfifo "$d/go" && printf '%s\0' "$PWD" "${{GIT_DIR-}}" )"
-        R"("${{GIT_WORK_TREE-}}" "${{GIT_INDEX_FILE-}}" "$@" >"$d/ask"; then )"
-        R"({{ echo "${{d##*/}}" >&8 && IFS= read -r -t {1} a <&9 || a=; )"
-        R"(if [ "$a" = input ]; then cat >"$d/in" && echo "${{d##*/}}" >&8 && )"
-        R"(IFS= read -r -t {1} a <&9 || a=; fi; }} 8<>{0}/ask 9<>"$d/go"; fi; )"
-        R"(if [ "$a" != go ]; then [ -n "$a" ] || echo "stopped before $1: lol did not answer" >&2; )"
+        R"(local __lol_at; __lol_at=$(type -P "$1") || __lol_at=; )"
+        R"(if [ -z "$__lol_at" ] || declare -F "$__lol_at" >/dev/null; then command "$@"; )"
+        R"(else shift; "$__lol_at" "$@"; fi; }}; )"
+        R"(__lol_run() {{ local __lol_a= __lol_d=; )"
+        R"(for __lol_a; do case $__lol_a in commit|push) break;; esac; __lol_a=; done; )"
+        R"(if [ -n "$__lol_a" ]; then __lol_a=; )"
+        R"(if __lol_d=$(mktemp -d {0}/XXXXXX) && mkfifo "$__lol_d/go" && )"
+        R"(printf '%s\0' "$PWD" "${{GIT_DIR-}}" )"
+        R"("${{GIT_WORK_TREE-}}" "${{GIT_INDEX_FILE-}}" "$@" >"$__lol_d/ask"; then )"
+        R"({{ echo "${{__lol_d##*/}}" >&8 && IFS= read -r -t {1} __lol_a <&9 || __lol_a=; )"
+        R"(if [ "$__lol_a" = input ]; then cat >"$__lol_d/in" && echo "${{__lol_d##*/}}" >&8 && )"
+        R"(IFS= read -r -t {1} __lol_a <&9 || __lol_a=; fi; }} 8<>{0}/ask 9<>"$__lol_d/go"; fi; )"
+        R"(if [ "$__lol_a" != go ]; then )"
+        R"([ -n "$__lol_a" ] || echo "stopped before $1: lol did not answer" >&2; )"
         R"(kill -USR1 "$__lol_sh"; exit 1; fi; )"
-        R"(if [ -f "$d/in" ]; then __lol_was "$@" <"$d/in"; return; fi; fi; __lol_was "$@"; }}; )";
+        R"(if [ -f "$__lol_d/in" ]; then __lol_was "$@" <"$__lol_d/in"; return; fi; fi; )"
+        R"(__lol_was "$@"; }}; )";
     // Longer than lol takes to say that it gave up itself.
     const auto patience = std::chrono::ceil<std::chrono::seconds>(spec_.longest).count() + 30;
     const auto here = quoted(dir_);

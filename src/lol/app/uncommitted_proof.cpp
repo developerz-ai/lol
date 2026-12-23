@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <format>
 #include <utility>
 
 namespace lol::app {
@@ -17,18 +18,14 @@ bool passed_suite(const CheckList::Check& check) {
     return check.suite && check.exit == 0;
 }
 
-bool all_green(const std::vector<CheckList::Check>& checks) {
-    bool suite = false;
+// A command that ran again has another number.
+std::vector<std::string> results_of(const std::vector<CheckList::Check>& checks) {
+    std::vector<std::string> out;
+    out.reserve(checks.size());
     for (const auto& check : checks) {
-        if (check.standing.still == Still::changed || check.exit == 126 || check.exit == 127) {
-            continue; // of older files, or the shell found no such program: it says nothing
-        }
-        if (check.exit != 0 || check.standing.still == Still::unknown) {
-            return false;
-        }
-        suite = suite || check.suite;
+        out.push_back(std::format("{} {} {}", check.as_of, check.exit, check.command));
     }
-    return suite;
+    return out;
 }
 
 } // namespace
@@ -52,22 +49,31 @@ uncommitted_since(agent::Shell& shell, std::filesystem::path cwd, guards::UserWo
     co_return files;
 }
 
-asio::awaitable<bool> proven_uncommitted(std::shared_ptr<RunFacts> facts,
-                                         agent::Shell& shell,
-                                         asio::any_io_executor pool,
-                                         std::filesystem::path repo,
-                                         std::optional<guards::UserWork> had) {
-    // What memory knows first: this is asked again and again.
-    if (repo.empty() || !had || std::ranges::none_of(facts->checks(), passed_suite)) {
+UncommittedProof::UncommittedProof(std::shared_ptr<RunFacts> facts,
+                                   agent::Shell& shell,
+                                   asio::any_io_executor pool,
+                                   std::filesystem::path repo)
+    : facts_(std::move(facts)), shell_(shell), pool_(std::move(pool)), repo_(std::move(repo)) {
+}
+
+asio::awaitable<bool> UncommittedProof::holds(std::optional<guards::UserWork> had) {
+    const auto known = facts_->checks();
+    if (repo_.empty() || !had || std::ranges::none_of(known, passed_suite) ||
+        results_of(known) == asked_with_) {
         co_return false;
     }
     try {
-        const auto files = co_await uncommitted_since(shell, std::move(repo), std::move(*had));
-        if (!files || files->empty()) {
+        const auto checks = co_await checks_now(facts_, pool_);
+        asked_with_ = results_of(checks);
+        const auto told = facts_->check_rows();
+        const bool green = std::ranges::any_of(checks, [](const auto& check) {
+            return passed_suite(check) && check.standing.still == Still::holds;
+        });
+        if (!green || !told.failed.empty() || !told.unknown.empty()) {
             co_return false;
         }
-        const auto checks = co_await checks_now(std::move(facts), std::move(pool));
-        co_return all_green(checks);
+        const auto files = co_await uncommitted_since(shell_, repo_, std::move(*had));
+        co_return files && !files->empty();
     } catch (const std::exception& e) { // an Esc too: the loop sees it next
         log::warn("is the work proven and uncommitted: {}", e.what());
     }

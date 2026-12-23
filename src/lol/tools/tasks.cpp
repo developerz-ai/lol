@@ -207,7 +207,7 @@ asio::awaitable<void> Job::watch_silence() {
                   : std::format("silence {} s without new output, and idle: stuck, or waiting "
                                 "longer than silence_ms allows",
                                 seconds(spec_.silence));
-        if (watches(spec_.spawn.argv.back()) || watches(output_.render())) {
+        if (watches(spec_.command) || watches(output_.render())) {
             reason += kWatchMode;
         }
         co_await do_kill(std::move(reason));

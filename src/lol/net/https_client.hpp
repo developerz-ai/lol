@@ -104,9 +104,9 @@ struct ClientOptions {
     // `data: [DONE]`), and a new connection costs two round trips or more. An origin that lets the
     // wait run out once is not waited for again by this client.
     std::chrono::milliseconds end_wait{50};
-    // How long the body of an error reply is waited for: the status is the answer, the body only
-    // its reason.
-    std::chrono::milliseconds error_body_wait{std::chrono::seconds{5}};
+    // How long the body of an error reply is waited for, in all: the status is the answer, the
+    // body only its reason.
+    std::chrono::milliseconds error_body_wait{std::chrono::seconds{10}};
     std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{30}};
     std::chrono::milliseconds happy_eyeballs_delay{250};

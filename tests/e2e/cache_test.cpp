@@ -73,6 +73,7 @@ struct Asked {
     std::string before; // tools, then system: what stands in front of the conversation
     std::string stable; // tools and the system prompt's first block
     std::vector<std::string> messages;
+    std::vector<std::string> blocks; // of all messages: the cache ends at one, not at a message
 
     explicit Asked(std::string body) : raw(std::move(body)) {
         const auto o = json::parse(raw).as_object();
@@ -86,7 +87,18 @@ struct Asked {
             stable += json::serialize(plain.is_array() ? plain.get_array().at(0) : plain);
         }
         for (const auto& m : o.at("messages").as_array()) {
-            messages.push_back(json::serialize(unmarked(m)));
+            const auto plain = unmarked(m).as_object();
+            messages.push_back(json::serialize(plain));
+            const auto role = std::string{plain.at("role").as_string()};
+            const auto& content = plain.at("content");
+            if (const auto* parts = content.if_array()) {
+                for (const auto& part : *parts) {
+                    blocks.push_back(role + json::serialize(part));
+                }
+            } else {
+                blocks.push_back(
+                    role + json::serialize(json::object{{"type", "text"}, {"text", content}}));
+            }
         }
     }
 
@@ -127,10 +139,10 @@ std::vector<Asked> mains(std::vector<Asked> asked) {
 void check_repeats(const Asked& last, const Asked& next) {
     CHECK(next.model == last.model);
     CHECK(next.before == last.before);
-    REQUIRE(next.messages.size() >= last.messages.size());
-    for (std::size_t i = 0; i < last.messages.size(); ++i) {
+    REQUIRE(next.blocks.size() >= last.blocks.size());
+    for (std::size_t i = 0; i < last.blocks.size(); ++i) {
         CAPTURE(i);
-        CHECK(next.messages[i] == last.messages[i]);
+        CHECK(next.blocks[i] == last.blocks[i]);
     }
 }
 
@@ -255,7 +267,8 @@ TEST_CASE("e2e: the next line and a staff change repeat the conversation, and /c
                {Think{"third"}, bash("b1", "ls -a")},
                {done("two")},
                {Think{"fourth"}, done("three")},
-               {done("four")}})
+               {done("four")},
+               {done("four")}}) // the script counts replies, and the summary comes with one
         .judge({ScriptedModel::met()})
         .reasons();
     Repl repl{model};

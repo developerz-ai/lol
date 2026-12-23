@@ -611,7 +611,10 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         REQUIRE(r.has_value());
         CHECK(r->stop == StopReason::max_tokens);
         CHECK(r->usage == Usage{}); // for the router to estimate
-        CHECK_FALSE(r->parts.empty());
+        REQUIRE_FALSE(r->parts.empty());
+        if (const auto* call = std::get_if<ToolCall>(&r->parts.back())) {
+            CHECK(call->raw_args.ends_with(",")); // the blanks are not sent back on every request
+        }
         CHECK(sink.lines.size() < c.most);
         CHECK(sink.lines.back() == "stop:max_tokens");
     }
