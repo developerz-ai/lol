@@ -20,10 +20,11 @@ Checks: the toolchain (a C++23 compiler, cmake, ninja, bun, clang-format and cla
 LLVM major; optional ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the
 binary cache, the shared vcpkg_installed trees); ccache (a full one evicts what the next build
 needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or compiler is gone
-(a cleared /tmp, an upgrade), that no preset makes, or that belong to a seat (LOL_SEAT:
-build/<preset>@<seat>, with our runs' lock file in it) and were not built in for 2 days; git locks left by a
-killed git; .claude/worktrees whose PR merged or closed, whose pushed branch is gone from origin, or
-that landed on origin/main; disk use under tmp/ and free space.
+(a cleared /tmp, an upgrade), that no preset makes, that hold another user's files (a build in docker
+as root), or that belong to a seat (LOL_SEAT: build/<preset>@<seat>, with our runs' lock file in it)
+and were not built in for 2 days; git locks left by a killed git; .claude/worktrees whose PR merged
+or closed, whose pushed branch is gone from origin, or that landed on origin/main; disk use under
+tmp/ and free space.
   --prune   remove what it lists as stale:
             worktrees: a clean one only (a dirty one is named and kept), and its branch only when
             the tip is kept elsewhere (origin/main, a remote branch, or the exact head GitHub
@@ -219,6 +220,14 @@ function seatDir(r: Report, dir: string, name: string, size: string): void {
   else fix(r, `${shown}, not used for ${Math.floor(idle / DAY_MS)} days: rm -rf build/${name}`);
 }
 
+/** Does anything in `dir` belong to another user? Never to root, who can delete it all. */
+async function isForeign(run: Runner, dir: string): Promise<boolean> {
+  const uid = process.getuid?.() ?? 0;
+  if (uid === 0) return false;
+  const found = await run(['find', dir, '!', '-uid', String(uid), '-print', '-quit']);
+  return found.stdout !== '';
+}
+
 export async function builds(r: Report, run: Runner, root: string): Promise<void> {
   r.lines.push('builds');
   const presets = new Set(
@@ -239,6 +248,13 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
     if (name === 'vcpkg_installed') continue;
     const dir = join(buildDir, name);
     const size = await du(run, dir);
+    if (await isForeign(run, dir)) {
+      fix(
+        r,
+        `build/${name} (${size}) holds another user's files (a build in docker as root?), which you cannot delete: sudo rm -rf build/${name}`,
+      );
+      continue;
+    }
     // By its name and by the lock file only our runs leave in one.
     const ours = lstatSync(dir).isDirectory() && existsSync(join(dir, BUILD_LOCK));
     const seat = ours ? seatOf(name, presets) : undefined;

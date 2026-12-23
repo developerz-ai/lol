@@ -56,7 +56,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 ## Sockets and HTTP
 | Trick | Why |
 |---|---|
-| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one | a turn reuses a pooled TLS connection when one is idle and eligible: no handshake for it (saves 100–300 ms per turn) |
+| **Connection pool per (host, port, TLS)**: HTTP/1.1 keep-alive, max 8 idle per host, 20 s idle timeout (below common server keep-alive, so a reused socket is rarely already closed); a model POST dropped unanswered on a reused socket is replayed once on a fresh one, as no failed try. After a stream's last event the body's end is read too, 50 ms at most, and an origin that never sends one is not waited for again; a reply that lol stops closes its socket at once | a turn reuses a pooled TLS connection when one is idle and eligible: no handshake for it |
 | **TLS session resumption** (`SSL_SESSION` cache per host) | a reconnect after idle skips the full handshake |
 | **Certificates by subject hash first** (`/etc/ssl/certs`, Fedora's `directory-hash`), the bundle only when the directory does not vouch for a server (one more connection); a server is refused only when both refuse it, and the one that vouched is asked first from then on | the bundle is parsed whole before the first handshake: ~110 certificates, 39 M instructions, 11 ms at best; the directory opens the one or two a chain asks for. `SSL_CERT_FILE` and `SSL_CERT_DIR` still name the trust alone |
 | **`TCP_NODELAY` on, `SO_KEEPALIVE` on with 30 s idle** | requests go out immediately; dead routers/NATs are detected instead of hanging a stream |
@@ -74,7 +74,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 ## Processes
 | Trick | Why |
 |---|---|
-| **Every child in its own session** (`setsid()` in the child: its own process group, no controlling terminal, so a tty prompt like `sudo`'s fails at once instead of reading the user's keys); kill = `kill(-pgid, SIGTERM)`, 2 s, then `SIGKILL` | `npm test` spawns 40 grandchildren; they all die with it. No orphaned dev servers |
+| **Every child in its own session** (`setsid()` in the child: its own process group, no controlling terminal, so a tty prompt like `sudo`'s fails at once instead of reading the user's keys); kill = `kill(-pgid, SIGTERM)` to its group and to every other group of the session (`/proc`, looked up while the leader is not reaped or a member lives, so the number is never another's), 2 s, then `SIGKILL`; the same when the leader has exited and left something behind | `npm test` spawns 40 grandchildren; they all die with it. `timeout` puts its command in a group of its own: `timeout 600 npm run dev &` outlived the call. No orphaned dev servers |
 | **Own `fork`/`execve`, nothing allocated between them** (`tools/process.cpp`, `proc/spawn.cpp`: plain syscalls, the plan built before the fork) | a fork in a threaded process may only call async-signal-safe functions; 200 spawns under allocating threads never hang (a test) |
 | **All fds `O_CLOEXEC`; `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` before exec** where available | children don't inherit the DB, sockets, or log fds |
 | **stdin = `/dev/null`** for tool commands | commands that prompt (`git` credential, `npm init`) fail fast instead of hanging forever |
@@ -99,7 +99,7 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 |---|---|
 | **Synchronized output** (`ESC[?2026h … ESC[?2026l`) around each status/panel repaint | no flicker in terminals that support it; harmless in others |
 | **Repaint only the bottom region, diffed against the last frame**, ≤ 10 Hz | scrollback stays native; cheap over SSH |
-| `SIGWINCH` → re-layout on next frame | resize just works |
+| The window size is read at every write, and the terminal is asked for the row after a change ([10](10-ui.md) § Implementation) | resize just works |
 | **One terminal writer** (mutex-guarded), never write to the tty from tool threads | no interleaved garbage |
 | Raw mode and cursor restored by an RAII guard + `atexit` + signal handlers | a crash never leaves the shell broken |
 | Detect `isatty`, `NO_COLOR`, `TERM=dumb`, width; plain text when piped | `lol -p … | tee` stays clean |

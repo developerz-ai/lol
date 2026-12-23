@@ -1,17 +1,32 @@
 #pragma once
 
-// Test doubles for src/lol/app: a temp git repo and a recording command runner.
+// Test doubles for src/lol/app: a temp git repo, a recording command runner, and RunFacts over
+// checkouts in memory.
 
 #include "lol/app/command.hpp"
+#include "lol/app/run_facts.hpp"
+#include "lol/app/tree_print.hpp"
 
 #include "support/temp_dir.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lol::app::test {
@@ -103,5 +118,158 @@ make_repo(GitRunner& git, const std::filesystem::path& dir, bool origin) {
     }
     return root;
 }
+
+// What a pool's function does that ends only when it is told to: the test emits its stop once it
+// has `begun`.
+class UntilStopped {
+public:
+    [[nodiscard]] bool begun() const { return begun_; }
+
+    void operator()(const std::stop_token& stop) {
+        std::unique_lock lock(mutex_);
+        begun_ = true;
+        (void)never_.wait(lock, stop, [] { return false; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable_any never_;
+    std::atomic<bool> begun_ = false;
+};
+
+// Checkouts in memory: each by its root, the files in it by path.
+class FakeTrees final : public TreeReader {
+public:
+    using Checkout = std::map<std::string, std::string>;
+
+    std::map<std::string, Checkout> disk{{"/repo", {}}};
+    Files in_head;                    // of all of them
+    std::optional<std::string> fails; // why no look works
+    std::function<void(const std::stop_token&)> on_read;
+    std::size_t reads = 0;
+
+    // `path` from `/repo`, or whole; empty content: gone.
+    void put(std::string_view path, std::string content) {
+        const auto whole = (std::filesystem::path{"/repo"} / path).lexically_normal().string();
+        const auto top = top_of(whole);
+        disk[top][whole.substr(top.size() + 1)] = std::move(content);
+    }
+
+    Told<TreePrint> read(const std::filesystem::path& dir, const Patience& patience) override {
+        ++reads;
+        if (on_read) {
+            on_read(patience.stop);
+        }
+        if (fails) {
+            return std::unexpected(*fails);
+        }
+        const auto top = top_of(dir.string() + "/");
+        if (top.empty()) {
+            return std::unexpected(std::string{"this folder is not in a git repository"});
+        }
+        seen_.push_back(disk[top]);
+        return TreePrint{.top = top, .tree = std::to_string(seen_.size() - 1)};
+    }
+
+    Told<Files>
+    changed(const TreePrint& from, const TreePrint& to, const Patience& /*patience*/) override {
+        if (from.top != to.top) {
+            return std::unexpected(std::string{"its checkout was made or removed since"});
+        }
+        auto was = seen_.at(std::stoul(from.tree));
+        auto is = seen_.at(std::stoul(to.tree));
+        Files out;
+        for (const auto& [path, _] : Checkout{was}) {
+            is.try_emplace(path);
+        }
+        for (const auto& [path, content] : is) {
+            if (was[path] != content && !path.starts_with("tmp/")) {
+                out.insert(path);
+            }
+        }
+        return out;
+    }
+
+    Files committed(const std::filesystem::path& /*top*/,
+                    const Files& files,
+                    const Patience& /*patience*/) override {
+        Files out;
+        std::ranges::set_intersection(files, in_head, std::inserter(out, out.end()));
+        return out;
+    }
+
+private:
+    [[nodiscard]] std::string top_of(std::string_view path) const {
+        std::string top;
+        for (const auto& [root, _] : disk) {
+            if (path.starts_with(root + "/") && root.size() > top.size()) {
+                top = root;
+            }
+        }
+        return top;
+    }
+
+    std::vector<Checkout> seen_; // by the number a print names as its tree
+};
+
+// RunFacts as the session drives it.
+class FactsRig {
+public:
+    std::chrono::steady_clock::time_point now{};
+    std::shared_ptr<RunFacts> facts = std::make_shared<RunFacts>("/repo", [this] { return now; });
+    FakeTrees* trees = nullptr;
+
+    FactsRig() {
+        auto files = std::make_unique<FakeTrees>();
+        trees = files.get();
+        facts->read_with(std::move(files));
+    }
+
+    // `facts` asks this rig for the time.
+    FactsRig(const FactsRig&) = delete;
+    FactsRig& operator=(const FactsRig&) = delete;
+    FactsRig(FactsRig&&) = delete;
+    FactsRig& operator=(FactsRig&&) = delete;
+    ~FactsRig() = default;
+
+    provider::ToolCall start(std::string_view agent,
+                             std::string name,
+                             boost::json::object args,
+                             const std::string& cwd = "/repo") {
+        provider::ToolCall call;
+        call.id = std::to_string(++next_);
+        call.name = std::move(name);
+        call.args = std::move(args);
+        facts->on_tool(agent, call);
+        facts->starts(std::string{agent}, call.id, cwd, {});
+        return call;
+    }
+
+    void end(std::string_view agent,
+             const provider::ToolCall& call,
+             std::string text = "exit=0 (3 ms)",
+             bool error = false) {
+        if (const auto* const path = call.args.if_contains("path");
+            path != nullptr && (call.name == "edit" || call.name == "write") && !error) {
+            trees->put(std::string_view{path->get_string()}, "by call " + call.id);
+        }
+        facts->ended(std::string{agent}, call.id, text, {});
+        facts->on_tool_result(agent,
+                              {.call_id = call.id, .content = std::move(text), .is_error = error});
+    }
+
+    // `make test`, and how it stands when somebody asks now.
+    [[nodiscard]] std::vector<std::string> checks() {
+        facts->look({});
+        std::vector<std::string> out;
+        for (const auto& c : facts->checks()) {
+            out.push_back(c.command + standing_text(c.standing));
+        }
+        return out;
+    }
+
+private:
+    int next_ = 0;
+};
 
 } // namespace lol::app::test

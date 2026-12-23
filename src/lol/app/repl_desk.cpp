@@ -484,7 +484,10 @@ void ReplDesk::run(const Job& job) {
         const auto goal = goes_on                       ? unfinished->goal
                           : job.kind == Job::Kind::wake ? std::string{"a background result"}
                                                         : job.line;
-        board_.begin(brief(goal), job.command, session_.ledger().totals());
+        board_.begin(brief(goal),
+                     job.command,
+                     session_.ledger().totals(),
+                     goes_on ? session_.earlier() : Earlier{});
         // The list main keeps and the board shows: a new task starts its own (Session::run_input
         // clears the last one), a run that goes on or acts on background news keeps it.
         board_.seed_todo(goes_on || job.kind == Job::Kind::wake ? session_.todo()

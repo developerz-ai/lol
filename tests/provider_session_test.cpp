@@ -51,7 +51,7 @@ TEST_CASE("session key: HMAC of the host, per agent, never the secret", "[provid
           "3360edeae3bfb8dbe0008519ce71e832:main");
     // Any agent but lol's fixed ones goes as HMAC-SHA256("s3cret", host + "\n" + name).
     CHECK(session_key("s3cret", "openrouter.ai", "worker") ==
-          "ae913fc8c79e25a318f935e84e14622f:bbc3df9f76da70fa03116d455528b7b4");
+          "ae913fc8c79e25a318f935e84e14622f:bbc3df9f76da70fa03116d45");
     CHECK(session_key("s3cret", "openrouter.ai", "") == "ae913fc8c79e25a318f935e84e14622f:main");
     CHECK(session_key("other", "openrouter.ai", "main") !=
           session_key("s3cret", "openrouter.ai", "main"));
@@ -63,7 +63,7 @@ TEST_CASE("session key: a worker's name, a path, never leaves as such", "[provid
     const auto key = session_key("s3cret", "openrouter.ai", "worker:src/net");
     CHECK_FALSE(key.contains("src"));
     CHECK_FALSE(key.contains("worker"));
-    CHECK(key.size() == 32 + 1 + 32);
+    CHECK(key.size() == 32 + 1 + 24);
     CHECK(key == session_key("s3cret", "openrouter.ai", "worker:src/net")); // stable
     CHECK(key != session_key("s3cret", "openrouter.ai", "worker:src/ui"));  // one per agent
     CHECK(key.substr(33) != session_key("s3cret", "api.z.ai", "worker:src/net").substr(33));

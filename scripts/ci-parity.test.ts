@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW } from './ci';
+import { CI_GCC } from './gcc-syntax';
 import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
 import { jobIds, jobRuns, parseLegs } from './lib/workflow';
 
@@ -124,6 +125,11 @@ describe('release.yml jobs bin/ci reproduces', () => {
 });
 
 describe('tool versions', () => {
+  test('the GCC the scoped gate looks for a stand-in for is the one CI builds with', () => {
+    const gcc = legs.filter((l) => l.cxx.startsWith('g++')).map((l) => l.cxx);
+    expect(new Set(gcc)).toEqual(new Set([`g++-${CI_GCC}`]));
+  });
+
   test('CI installs the LLVM majors the local gate pins, for every LLVM tool and Clang leg', () => {
     // The whole step: the packages are chosen per leg there.
     const install = workflow.split('- name: Choose tools')[1]?.split(/\n\s+- /)[0] ?? '';

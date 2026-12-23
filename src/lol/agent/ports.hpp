@@ -152,6 +152,10 @@ public:
     [[nodiscard]] virtual std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) {
         return nullptr;
     }
+
+    // Why a tool this toolbox has is not in defs() now, and what to do instead; empty: it has no
+    // such tool, or nothing to say about it.
+    [[nodiscard]] virtual std::string why_not(std::string_view /*name*/) const { return {}; }
 };
 
 struct ShellResult {

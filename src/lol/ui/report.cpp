@@ -69,6 +69,7 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
     section(out, "verified", r.verified, width, style);
     section(out, "PRs", prs, width, style);
     section(out, "deferred", r.deferred, width, style);
+    section(out, "unknown", r.unknown, width, style);
     return out;
 }
 

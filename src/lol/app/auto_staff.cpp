@@ -1,20 +1,26 @@
 #include "lol/app/auto_staff.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/app/within.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/provider/public_doc.hpp"
 #include "lol/provider/scores.hpp"
 
-#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <exception>
+#include <expected>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace lol::app {
 
@@ -22,8 +28,6 @@ namespace asio = boost::asio;
 namespace json = provider::json;
 
 namespace {
-
-constexpr std::chrono::seconds kFirstUse{5};
 
 asio::awaitable<std::expected<void, provider::Error>>
 ask_again(provider::Transport& transport, provider::KvCache& cache, const provider::Clock& clock) {
@@ -88,6 +92,17 @@ asio::awaitable<std::optional<provider::ScoreIndex>> AutoStaff::scores() {
     co_return std::move(*index);
 }
 
+asio::awaitable<std::vector<provider::ModelInfo>> AutoStaff::listed(std::string provider) {
+    auto models = co_await within(deps_.first_use, deps_.hub.models(provider));
+    if (models && *models) {
+        co_return std::move(**models);
+    }
+    log::info("auto staff: {} lists nothing: {}",
+              provider,
+              models ? models->error().message : models.error());
+    co_return std::vector<provider::ModelInfo>{};
+}
+
 asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
     const agent::StaffPicks nothing = agent::pick_staff(main_ref, {}, {});
     const auto ref = split_ref(main_ref);
@@ -98,20 +113,29 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
         co_return nothing;
     }
     try {
+        // Side by side: together they take no longer than the slowest one may.
         const auto here = co_await asio::this_coro::executor;
-        std::vector<agent::ServedModel> served;
+        using Op = decltype(asio::co_spawn(here, listed({}), asio::deferred));
+        std::vector<Op> ops;
+        std::vector<std::string> names;
         for (const auto& p : *providers) {
-            if (p.profile != mine->profile) { // a work model never spends a personal account
-                continue;
+            if (p.profile == mine->profile) { // a work model never spends a personal account
+                names.push_back(p.name);
+                ops.push_back(asio::co_spawn(here, listed(p.name), asio::deferred));
             }
-            auto models = co_await asio::co_spawn(
-                here, deps_.hub.models(p.name), asio::cancel_after(kFirstUse, asio::use_awaitable));
-            if (!models) {
-                log::info("auto staff: {} lists nothing: {}", p.name, models.error().message);
-                continue;
+        }
+        auto [order, errors, lists] =
+            co_await asio::experimental::make_parallel_group(std::move(ops))
+                .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+        for (const auto& e : errors) {
+            if (e) {
+                std::rethrow_exception(e);
             }
-            for (auto& m : *models) {
-                auto full = p.name + "/" + m.id;
+        }
+        std::vector<agent::ServedModel> served;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            for (auto& m : lists[i]) {
+                auto full = names[i] + "/" + m.id;
                 served.push_back({.ref = std::move(full), .info = std::move(m)});
             }
         }
@@ -120,13 +144,17 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
                 served, [](const auto& m) { return agent::unfit_reason(m.info).empty(); }) < 2) {
             co_return nothing;
         }
-        const auto index = co_await asio::co_spawn(
-            here, scores(), asio::cancel_after(kFirstUse, asio::use_awaitable));
+        const auto index = co_await within(deps_.first_use, scores());
+        if (!index) {
+            log::warn("auto staff: no model scores, so prices stand for strength: {}",
+                      index.error());
+        }
         // Without Epoch's index, pick_staff falls back to prices.
-        auto picks = agent::pick_staff(main_ref, served, index ? *index : provider::ScoreIndex{});
+        auto picks =
+            agent::pick_staff(main_ref, served, index && *index ? **index : provider::ScoreIndex{});
         log::info("auto staff: picked: plan {}, worker {}", picks.plan, picks.worker);
         co_return picks;
-    } catch (const std::exception& e) { // a list or the index took too long, or Esc
+    } catch (const std::exception& e) { // Esc
         log::warn("auto staff: every role runs on main: {}", e.what());
     }
     co_return nothing;

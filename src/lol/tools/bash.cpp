@@ -48,9 +48,6 @@ using std::chrono::milliseconds;
 
 namespace {
 
-// A shorter silence window kills a command before its shell has started.
-constexpr std::int64_t kMinSilenceMs = 100;
-
 using Words = std::vector<std::string>;
 
 std::string_view base_of(std::string_view w) {
@@ -1107,9 +1104,13 @@ bool in_repo(const std::filesystem::path& dir, const std::filesystem::path& repo
            search::within(dir.lexically_normal(), std::filesystem::weakly_canonical(repo_root, ec));
 }
 
-ToolResult finished(const Job& job, Ctx& ctx) {
+ToolResult finished(const Job& job, std::string_view command, Ctx& ctx) {
     const auto& r = job.result();
     auto text = render_job(job);
+    if (r.term_signal != 0 && !r.killed_by_lol && command.contains("pkill -f")) {
+        text += "\n[`pkill -f` matches the command line it stands in, and ended this very command: "
+                "stop a task by its group (kill -TERM -<pgid>), or break the pattern (`[n]ame`)]";
+    }
     if (r.cwd && std::filesystem::is_directory(*r.cwd)) {
         if (in_repo(*r.cwd, ctx.repo_root)) {
             ctx.cwd = *r.cwd;
@@ -1220,10 +1221,20 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
     }
 
     // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
-    const auto silence =
-        args.contains("silence_ms")
-            ? milliseconds(std::max<std::int64_t>(args.at("silence_ms").as_int64(), kMinSilenceMs))
-            : (background ? milliseconds(0) : svc.bash.default_silence);
+    auto silence = background ? milliseconds(0) : svc.bash.default_silence;
+    std::string raised;
+    const auto asked = args.contains("silence_ms") ? args.at("silence_ms").as_int64() : 0;
+    const bool own_silence = asked > 0; // 0: none given
+    if (own_silence) {
+        silence = std::max(milliseconds(asked), svc.bash.min_silence);
+        if (silence.count() != asked) {
+            raised =
+                std::format("\n[silence_ms {} raised to {}: it is no poll interval, it kills a "
+                            "command that is silent and idle for so long]",
+                            asked,
+                            silence.count());
+        }
+    }
     const auto id = background ? svc.tasks.next_id()
                                : (ctx.call_id.empty() ? svc.tasks.next_id() : ctx.call_id);
     JobSpec spec{
@@ -1237,7 +1248,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
                safe_stem(ctx.session_id.empty() ? "run" : ctx.session_id) /
                std::format("{}.log", safe_stem(id)),
         .log_always = background,
-        .silence_after_match = args.contains("silence_ms"),
+        .silence_after_match = own_silence,
         .silence = silence,
         .clock = svc.bash.clock,
         .until = std::move(until),
@@ -1278,7 +1289,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
     }
 
     const bool waits_for_line = args.contains("until");
-    const auto with_kept = [&kept, waited_in_queue](ToolResult r) {
+    const auto with_kept = [&kept, &raised, waited_in_queue](ToolResult r) {
+        r.content += raised;
         if (!kept.empty()) {
             r.content = kept + "\n" + r.content;
         }
@@ -1291,7 +1303,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
         // The fast-fail window only: a match in it is reported by the reminder below.
         const auto start = co_await (*job)->wait_for(svc.bash.fast_fail_window);
         if (start.settled) {
-            co_return with_kept(finished(**job, ctx)); // died at once: bad flag, port in use
+            co_return with_kept(
+                finished(**job, command, ctx)); // died at once: bad flag, port in use
         }
         if (auto adopted = svc.tasks.adopt(id, *job, description, ctx.agent.reminders); !adopted) {
             co_return fail(adopted.error());
@@ -1313,7 +1326,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
     std::string serving; // the addresses a quiet command listens on: a server
     const auto waited = co_await wait_unless_server(*job, svc, weight == Weight::light, serving);
     if (waited.settled) {
-        auto r = finished(**job, ctx);
+        auto r = finished(**job, command, ctx);
         if (waits_for_line && !waited.matched) {
             r.content += "\n[until never matched]";
         }
@@ -1344,7 +1357,7 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::shared_ptr
                 "it has ended, and a `git push` waits for it]";
     }
     if (!serving.empty()) {
-        if (!args.contains("silence_ms")) {
+        if (!own_silence) {
             (*job)->allow_silence();
         }
         co_return with_kept(
@@ -1386,18 +1399,17 @@ Tool bash_tool() {
         .description =
             "Run a shell command in the session cwd: builds, tests, git, any program. Not for "
             "files (read, grep, glob, edit, write), GitHub (pr, pr_write) or the web (web). cd "
-            "persists in the repo; stdin is /dev/null. No time limit: killed only after silence_ms "
-            "without "
-            "output, moved to the background after 10 min. background: for servers and "
-            "watchers; returns a task id, and a reminder arrives when it ends, so never poll "
-            "with sleep. until: a regex; the call returns at the first output line that "
-            "matches and the command keeps running (a server's ready line). Long output keeps "
-            "its tail and the full log's path.",
+            "persists in the repo; stdin is /dev/null. No time limit: killed only when silent and "
+            "idle for silence_ms, moved to the background after 10 min. background: for servers "
+            "and watchers; returns a task id, and a reminder comes when it ends: never poll with "
+            "sleep. until: a regex; the call returns at the first output line that matches, the "
+            "command keeps running (a server's ready line). Long output keeps its tail and the "
+            "log's path.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "silence_ms": {"type": "integer", "description": "default 120000; background: none"},
+                "silence_ms": {"type": "integer", "description": "a kill limit; default 120000, background: none"},
                 "background": {"type": "boolean"},
                 "until": {"type": "string"},
                 "description": {"type": "string", "description": "a few words: what it does"}

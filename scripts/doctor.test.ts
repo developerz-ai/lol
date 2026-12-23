@@ -257,6 +257,35 @@ describe('build dirs', () => {
   });
 });
 
+test.skipIf(process.getuid?.() === 0)(
+  "root's build output is a FIX with the line that removes it",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lol-doctor-root-'));
+    try {
+      copyFileSync(
+        join(import.meta.dir, '..', 'CMakePresets.json'),
+        join(root, 'CMakePresets.json'),
+      );
+      writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
+      for (const d of ['bench', 'dist-linux'])
+        mkdirSync(join(root, 'build', d), { recursive: true });
+      // What find prints when one of the files in dist-linux is root's.
+      const rootsFile: Runner = async (argv, options) =>
+        argv[0] === 'find' && argv[1]?.endsWith('dist-linux')
+          ? { ...(await answer(0)), stdout: `${argv[1]}/lol\n` }
+          : run(argv, options);
+      const r = { lines: [] as string[], fixes: 0 };
+      await builds(r, rootsFile, root);
+      expect(r.fixes).toBe(1);
+      expect(r.lines.join('\n')).toMatch(
+        /FIX {3}build\/dist-linux .*: sudo rm -rf build\/dist-linux$/m,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 describe("a seat's build dir", () => {
   const DAY = 86_400_000;
   /** A checkout with these build dirs, each last built `days` ago. */

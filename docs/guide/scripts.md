@@ -14,7 +14,7 @@ What you pipe in becomes part of the task:
 ```bash
 git diff | lol -p "review this, change nothing"
 ```
-Text that is not UTF-8 (a Latin-1 file, an old terminal) is made so, each bad byte replaced by `�`, and stderr says so. If nothing is piped in, add `</dev/null`. lol reads stdin to its end, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
+Text that is not UTF-8 (a Latin-1 file, an old terminal) is made so, each bad byte replaced by `�`, and stderr says so. If nothing is piped in, add `</dev/null`. lol reads stdin to its end: in a `while read` loop it would take the rest of the list into its task, and some CI systems never close it. After 3 seconds it tells you what it is waiting for:
 ```
 lol: waiting for stdin to close (its text is part of the prompt); if nothing is piped in, start lol with </dev/null
 ```
@@ -26,10 +26,15 @@ On a terminal, `lol -p` prints the status line on stderr every 30 seconds, and a
 ```
 Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `status` and `pulse` events.
 
+When the run is over, stderr says what it took:
+```
+lol: done · 26s · 104k tok · $0.12
+```
+
 ## Exit codes
 | Code | Means |
 |---|---|
-| 0 | done: the task is finished, or the question answered |
+| 0 | done: the judge accepted the report. The task is finished or the question answered, or the report says why nothing had to change |
 | 1 | stopped, the report says why |
 | 2 | setup or provider problem: no key, a refused key, wrong model name, a provider that never answered; or a wrong argument, with the usage line |
 | 3 | `--max-cost` or `--max-turns` reached |
@@ -38,7 +43,7 @@ Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `stat
 
 An empty task without `-c` or `-r` is exit 2. SIGTERM, SIGINT or SIGHUP stops a run like Esc: the report (or the `done` event) is still written, the exit is 1, and `lol -c` goes on with it; a second signal ends lol at once. If nobody reads what lol prints, it gives up on that two seconds after the signal.
 
-A provider that goes down after it has answered makes `lol -p` wait until it is back ([why](long-runs.md#the-provider-is-down)). It says so on stderr, and with `--json` in `wait`, `wait_over` and `restart` events. Wrap lol in `timeout` when a script needs a bound.
+A provider that goes down after it has answered makes `lol -p` wait until it is back ([why](long-runs.md#the-provider-is-down)). It says so on stderr, and with `--json` in `wait`, `wait_over` and `restart` events. Wrap lol in `timeout` when a script needs a bound: the exit code is then `timeout`'s 124, and the report is still written.
 
 A script that runs unattended should also set a limit on what it spends:
 ```
@@ -90,7 +95,7 @@ $ lol -p --json "average of an empty list crashes" </dev/null | jq -c 'select(.t
 set -o pipefail   # else the exit code is jq's, not lol's
 lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
 ```
-For the total cost, take the last `status` line. The `usage` lines leave out the judge, summaries and progress notes. After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
+For the total cost, take the last `status` line, or add up the `usage` lines: there is one per model call, with who it was for (an agent, `judge`, `pulse` for progress notes, `lol` for summaries and replies that were cut off). After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
-## In CI
-A whole GitHub Actions job, with what to do on exits 3 and 4: [lol in CI](ci.md).
+## Whole scripts
+[Ready-made scripts](recipes.md): a run every night, a pull request per issue, a cost report. A whole GitHub Actions job: [lol in CI](ci.md).

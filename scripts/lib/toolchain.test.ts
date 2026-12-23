@@ -25,6 +25,18 @@ test('a capable $CXX is kept, with its C twin', async () => {
   expect(fake.calls[0]).toContain('-fsyntax-only');
 });
 
+test('a proven compiler is not probed again; another one, or none proven, is', async () => {
+  const here = Bun.which('sh') ?? ''; // any program that is there
+  const picked = { cxx: 'sh', cc: 'sh' };
+  const fake = fakeRunner(() => ({}));
+  expect(await pickCxx(fake.run, { CXX: 'sh' }, here)).toEqual(picked);
+  expect(fake.calls).toEqual([]);
+  for (const proven of [undefined, '/opt/other/sh']) {
+    expect(await pickCxx(fake.run, { CXX: 'sh' }, proven)).toEqual(picked);
+    expect(fake.calls.splice(0)).toHaveLength(1);
+  }
+});
+
 test('C twins', () => {
   expect(ccFor('g++-14')).toBe('gcc-14');
   expect(ccFor('clang++')).toBe('clang');

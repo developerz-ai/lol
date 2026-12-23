@@ -10,7 +10,7 @@ No permission prompts. If only you can decide something, it asks before its firs
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
 
-> **Status `As of 2026-12-23`:** v1.2.1 is the latest release, on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Install
 ```bash

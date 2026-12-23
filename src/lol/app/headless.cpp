@@ -1,3 +1,4 @@
+#include "lol/agent/ask.hpp"
 #include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/app/input.hpp"
@@ -145,6 +146,7 @@ public:
         ticker_.join();
         pulser_.cancel();
         if (json_ != nullptr) {
+            json_->settle();
             status();
         }
     }
@@ -414,11 +416,17 @@ std::string stopped_by(std::optional<int> sig) {
                              : "stopped by SIGHUP";
 }
 
+// What the run took by lol's own measure: `done · 26s · 104k tok · $0.12`, then what it changed.
+std::vector<std::string>
+took(const RunBoard& board, const std::string& outcome, const Ledger::Totals& spent) {
+    return ui::render_report(board.report(outcome, spent), kReportWidth, {});
+}
+
 // What lol measured, for a run that ended before main could report: what it changed, checked and
 // opened, and what it was waiting for.
 std::string measured(RunBoard& board, const std::string& outcome, const Ledger::Totals& spent) {
     std::string out;
-    for (const auto& line : ui::render_report(board.report(outcome, spent), kReportWidth, {})) {
+    for (const auto& line : took(board, outcome, spent)) {
         out += (out.empty() ? "" : "\n") + line;
     }
     const auto view = board.view(spent, std::nullopt);
@@ -454,6 +462,31 @@ void say_next(std::string_view next, bool asks) {
     }
     tell_stderr(std::format(
         "{}next: {}\n", asks ? "lol: stopped to ask: the questions are on stdout\n" : "", next));
+}
+
+// A GitHub Actions job has no terminal to ring: what the run waits for a person for becomes an
+// annotation, which the runner shows on the job's page. It reads stderr for them too.
+void annotate_job(const Session& session, const Outcome& outcome) {
+    const bool asks = !outcome.asked.empty();
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in lol writes the environment
+    const char* const actions = std::getenv("GITHUB_ACTIONS");
+    if (actions == nullptr || std::string_view{actions} != "true" ||
+        (!asks && outcome.blocked.empty())) {
+        return;
+    }
+    auto what = asks ? agent::questions_text(outcome.asked) : outcome.blocked;
+    what = ui::text::sanitize(session.scrubber().scrub(what));
+    what.erase(what.find_last_not_of('\n') + 1);
+    std::string message; // one line, with the runner's own escapes
+    for (const char c : what) {
+        if (c == '%' || c == '\n') {
+            message += std::format("%{:02X}", static_cast<unsigned>(c));
+        } else {
+            message += c;
+        }
+    }
+    tell_stderr(std::format(
+        "::error title=lol {}::{}\n", asks ? "stopped to ask" : "needs a person", message));
 }
 
 // Whoever started it may be at another window by now: the terminal's title says how it ended, and
@@ -550,15 +583,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
                              .message = "the prompt is empty",
                              .fix = "lol -p '<what to do>', or pipe the text in: cat x | lol -p"});
     }
-    JsonObserver json(events,
-                      [&session_ptr](std::string_view model_ref,
-                                     const provider::Usage& usage) -> std::optional<double> {
-                          if (session_ptr == nullptr) {
-                              return std::nullopt;
-                          }
-                          return session_ptr->price(model_ref, usage);
-                      });
-
+    JsonObserver json(events);
     std::optional<RunBoard> opened_board; // outlives the session, whose agents report to the end
     auto session = Session::open(Launch{.run = run, .cwd = cwd, .pick = {}, .resume_id = {}},
                                  run.json ? &json : nullptr);
@@ -577,6 +602,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     StderrObserver standstill; // a parked run looks hung otherwise
     (*session)->observers().add(standstill);
     if (run.json) {
+        (*session)->ledger().tell([&json](const auto& record) { json.on_spent(record); });
         // Picked now, so that the event names it.
         if (auto ok = (*session)->adopt_staff(); !ok) {
             log::warn("staff: {}", ok.error().message); // run_line() tries again and reports it
@@ -602,7 +628,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     const auto invocation = agent::parse_input(prompt, agent::imports::CommandCatalog{});
     board.begin(std::string{agent::first_line((*session)->scrubber().scrub(prompt))},
                 invocation.name,
-                (*session)->ledger().totals());
+                (*session)->ledger().totals(),
+                (*session)->earlier(prompt));
     Outcome outcome;
     {
         Beacon beacon(**session, board, run.json ? &json : nullptr); // gone before the session
@@ -627,7 +654,8 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         outcome.exit = Exit::budget; // a background agent spent past the cap meanwhile
     }
     // A run that was cut short may have made no report: what lol measured stands in for it.
-    if (outcome.paused || outcome.exit == Exit::budget) {
+    const bool cut_short = outcome.paused || outcome.exit == Exit::budget;
+    if (cut_short) {
         outcome.report += (outcome.report.empty() ? "" : "\n\n") +
                           measured(board,
                                    outcome.paused ? stopped_by(StopSignals::heard()) : "so far",
@@ -664,15 +692,27 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         exit = settled();
         events.done(code(exit), outcome.report, next);
         delivered = !events.failed();
-    } else if (outcome.exit == Exit::config) {
-        // The provider's error, not a report: stdout stays for what the run delivers.
-        tell_stderr(std::format(
-            "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
     } else {
-        const auto report =
-            for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
-        delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here
-        exit = settled();
+        if (outcome.exit == Exit::config) {
+            // The provider's error, not a report: stdout stays for what the run delivers.
+            tell_stderr(std::format(
+                "lol: {}\n", for_fd(STDERR_FILENO, (*session)->scrubber().scrub(outcome.report))));
+        } else {
+            const auto report =
+                for_fd(STDOUT_FILENO, (*session)->scrubber().scrub(outcome.report)) + "\n";
+            delivered = write_all(STDOUT_FILENO, report); // a full disk shows only here
+            exit = settled();
+        }
+        if (!cut_short && !stdout_widowed()) { // else the report has it
+            tell_stderr(std::format(
+                "lol: {}\n",
+                took(board, exit == Exit::done ? "done" : "stopped", (*session)->ledger().totals())
+                    .front()));
+            const auto measured = board.report({}, (*session)->ledger().totals());
+            for (const auto& what : measured.unknown) {
+                tell_stderr(std::format("lol: unknown: {}\n", what));
+            }
+        }
     }
     log::info("run ended, exit {}", code(exit));
     if (const auto sig = StopSignals::heard();
@@ -684,6 +724,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     }
     say_next(next, asks);
     signal_end(run, **session, outcome);
+    annotate_job(**session, outcome);
     session_ptr = nullptr; // what speaks after this neither prices nor holds a key
     session->reset();
     log::close();

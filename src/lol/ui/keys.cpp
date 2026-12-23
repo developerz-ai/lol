@@ -3,6 +3,7 @@
 #include "lol/ui/pastes.hpp"
 
 #include <algorithm>
+#include <charconv>
 
 namespace lol::ui {
 
@@ -94,7 +95,14 @@ std::vector<Key> decode_keys(std::string_view bytes) {
                     keys.push_back({KeyKind::other}); // truncated sequence: drop it whole
                     break;
                 }
-                keys.push_back({j == i + 2 ? arrow(bytes[j]) : KeyKind::other});
+                const auto params = bytes.substr(i + 2, j - i - 2);
+                unsigned row = 0;
+                std::from_chars(params.data(), params.data() + params.size(), row);
+                if (kind == '[' && bytes[j] == 'R' && params.contains(';') && row > 0) {
+                    keys.push_back({KeyKind::cursor, static_cast<char32_t>(row)});
+                } else {
+                    keys.push_back({j == i + 2 ? arrow(bytes[j]) : KeyKind::other});
+                }
                 i = j + 1;
                 continue;
             }

@@ -1924,8 +1924,8 @@ def main(argv: list[str]) -> int:
             capped = args.max_cost is not None or args.budget is not None
             if capped and not args.billing:
                 raise EvalError(f"a capped {args.agent} run needs --billing openrouter"
-                                f"{' (or ledger)' if args.agent == 'lol' else ''}: lol's usage events "
-                                "leave out the judge and compactor, and Claude Code guesses the price "
+                                f"{' (or ledger)' if args.agent == 'lol' else ''}: lol before "
+                                "v1.3 left the judge and compactor out of its usage events, and Claude Code guesses the price "
                                 "of a model it does not sell, so neither can enforce a cap")
             big = [t.id for t in tasks if t.kind == "big"]
             if big and not args.forge_owner:

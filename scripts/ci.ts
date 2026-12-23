@@ -21,7 +21,7 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
                    (it says so: the result is then not the leg's)
 
 A tidy leg runs its shard of the scope as CI would for this change: tidy-k is shard k/n, n the
-tidy legs this change needs (one per 40 files, at most 4).
+tidy legs this change needs (one per 40 files, at most 8).
 The tidy scope follows CI's rule: everything on main, the change against origin/main on a branch.
 One thing can still differ: CI checks the PR merged into the current main, so a file main added
 since your merge base that includes a header you changed is linted there and not here (rebase onto

@@ -24,6 +24,7 @@ You give lol one task, big or small, and walk away. These pages say how, and wha
 | [Reviews and CI](reviews-and-ci.md) | know how a pull request gets merged, and when lol stops |
 | [Sessions](sessions.md) | go on later, or run several lols at once |
 | [Scripts](scripts.md) | run lol without a terminal |
+| [Ready-made scripts](recipes.md) | copy a nightly run, a pull request per issue, a cost report |
 | [lol in CI](ci.md) | run lol as a GitHub Actions job |
 | [Project setup](project-setup.md) | give lol your rules, commands, skills and MCP servers |
 | [When something goes wrong](trouble.md) | fix an error, find the log, report a bug, update, remove |

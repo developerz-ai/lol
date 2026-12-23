@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -191,6 +192,89 @@ TEST_CASE("e2e: a run that stops to ask on a terminal rings, and its title says 
     CHECK(child->out().contains("\x1b]2;? lol · "));
     CHECK(child->out().contains("2 questions\a\a"));
     CHECK_FALSE(child->out().contains("next: ")); // the questions end with it
+}
+
+TEST_CASE("e2e: in a GitHub Actions job the questions are an annotation, and only there", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0",
+                      "ask",
+                      R"j({"questions":[{"q":"Keep 100% of the rows?\nThey cost.",)j"
+                      R"j("options":["yes","no"]},{"q":"Which host?","options":[)j"
+                      R"j("Pages","Netlify"]}]})j"}}});
+    auto r = rig(model);
+    const auto own = r.world.run(r.repo.root(), {"-p", "a bigger goal"});
+    REQUIRE(own.has_value());
+    CHECK_FALSE(own->err.contains("::error"));
+
+    r.world.set("GITHUB_ACTIONS=true");
+    for (const auto& args : {std::vector<std::string>{"-p", "a bigger goal"},
+                             std::vector<std::string>{"-p", "--json", "a bigger goal"}}) {
+        const auto job = r.world.run(r.repo.root(), args);
+        REQUIRE(job.has_value());
+        INFO(show(*job));
+        CHECK(job->exit.code == 4);
+        // On stderr, which the runner reads too: stdout is the report's or the stream's.
+        CHECK(job->err.contains("\n::error title=lol stopped to ask::1. Keep 100%25 of the rows?"));
+        CHECK(job->err.contains("%0A   options: yes (recommended) · no%0A2. Which host?%0A"));
+        CHECK(job->err.contains(" · Netlify\n"));
+        CHECK_FALSE(job->out.contains("::error"));
+    }
+
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    CHECK(done->exit.code == 0);
+    CHECK_FALSE(done->err.contains("::error"));
+}
+
+TEST_CASE("e2e: a run says on stderr what it took, once, however it ended", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10'000); // 162 tokens a call (support/anthropic_sse.cpp): $1.62
+    const auto r = rig(model);
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->err.starts_with("lol: done · "));
+    CHECK(done->err.ends_with(" · 324 tok · $3.24\n"));
+    CHECK_FALSE(done->out.contains(" tok"));
+
+    const auto json = r.world.run(r.repo.root(), {"-p", "--json", "a goal"});
+    REQUIRE(json.has_value());
+    CHECK_FALSE(json->err.contains(" tok")); // the last `status` says it
+
+    model.main({{Call{"t0", "ask", kTwo}}});
+    const auto asks = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(asks.has_value());
+    INFO(show(*asks));
+    CHECK(asks->err.starts_with("lol: stopped · "));
+    CHECK(asks->err.contains(" · 162 tok · $1.62\n"));
+
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    CHECK(cut->out.contains("so far · ")); // it stands in the report already
+    CHECK_FALSE(cut->err.contains(" tok"));
+}
+
+TEST_CASE("e2e: in a GitHub Actions job a refused key is an annotation too", "[e2e]") {
+    ScriptedModel model{kModel};
+    auto r = rig(model, [answer = model.responder()](const HttpRequest& request) {
+        return request.method == "GET"
+                   ? answer(request)
+                   : HttpResponse{.status = 401,
+                                  .body = R"({"type":"error","error":{"message":"KEY-IS-OFF"}})"};
+    });
+    r.world.set("GITHUB_ACTIONS=true");
+    const auto job = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(job.has_value());
+    INFO(show(*job));
+    CHECK(job->exit.code == 2);
+    CHECK(job->err.contains("\n::error title=lol needs a person::"));
+    CHECK(line_after(job->err, "::error title=lol needs a person::").contains("KEY-IS-OFF"));
 }
 
 TEST_CASE("e2e: a finished run asks for nothing: no bell and nothing to run next", "[e2e]") {

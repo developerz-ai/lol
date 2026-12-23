@@ -440,6 +440,38 @@ TEST_CASE("guards: only a reset of the index runs ahead of the scan", "[guards]"
     }
 }
 
+TEST_CASE("guards: a new branch made quietly may stand before the commit and its push",
+          "[guards]") {
+    // `-q` alone cost a run a turn: the whole closing line was refused.
+    const auto line = [](std::string_view checkout) {
+        return commit_plan(std::format("{} && git add a && git commit -m x && git push", checkout),
+                           "/r");
+    };
+    for (const auto* harmless : {"git checkout -b x",
+                                 "git checkout -q -b x",
+                                 "git checkout --quiet -b x",
+                                 "git checkout -b x -q",
+                                 "git checkout -b x --quiet"}) {
+        CAPTURE(harmless);
+        const auto plan = line(harmless);
+        CHECK(plan.refusal.empty());
+        CHECK(plan.stage == "git add a");
+    }
+    // These can change what the commit takes.
+    for (const auto* other : {"git checkout -q -b x origin/main",
+                              "git checkout -b x origin/main -q",
+                              "git checkout -q -B x",
+                              "git checkout -q -f -b x",
+                              "git checkout -f -b x",
+                              "git checkout -q -m -b x",
+                              "git checkout -m -b x",
+                              "git checkout -q x",
+                              "git checkout -b -q"}) {
+        CAPTURE(other);
+        CHECK_FALSE(line(other).refusal.empty());
+    }
+}
+
 TEST_CASE("guards: a commit alone, after cd or with -C, is planned in its directory", "[guards]") {
     CHECK(commit_plan("ls && git log", "/r").scope == CommitScope::none);
     const auto plain = commit_plan("git commit -m x", "/r");
@@ -856,6 +888,23 @@ TEST_CASE("guards: a rule that was off already is not turned off again", "[guard
     CHECK(loosened("diff --git a/a.test.js b/a.test.js\n--- a/a.test.js\n+++ b/a.test.js\n"
                    "@@ -5 +5 @@\n-it.skip('a', f)\n+it.skip('a', async f)\n")
               .empty());
+}
+
+TEST_CASE("guards: the tests a diff brings, by name", "[guards]") {
+    const auto added = [](std::string_view file, std::string_view lines) {
+        return tests_added(
+            std::format("diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n{1}", file, lines));
+    };
+    using Names = std::vector<std::string>;
+    CHECK(added("tests/test_a.py",
+                "@@ -1,2 +1,4 @@\n-def test_old():\n-def test_moved():\n+def test_new():\n"
+                "+def helper():\n+def test_moved():\n+async def test_b():\n") ==
+          Names{"test_new", "test_b"});
+    CHECK(added("a.test.ts", "@@ -0,0 +1,2 @@\n+  it('adds', () => {\n+  test(\"b c\", f)\n") ==
+          Names{"adds", "b c"});
+    CHECK(added("ATest.java", "@@ -0,0 +1,3 @@\n+@Test\n+@Tag(\"x\")\n+void adds() {\n") ==
+          Names{"adds"});
+    CHECK(added("src/a.py", "@@ -0,0 +1 @@\n+def test_connection():\n").empty());
 }
 
 TEST_CASE("guards: a skip is known by the test it names, or by its reason", "[guards]") {

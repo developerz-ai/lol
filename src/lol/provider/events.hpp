@@ -18,6 +18,7 @@ namespace lol::provider {
 
 struct TextDelta {
     std::string_view text{};
+    std::string_view phase{}; // Text::phase, the same on every piece of one text
 };
 
 // Thinking text and/or signature arrive in pieces; `redacted` marks an opaque block whose

@@ -68,7 +68,7 @@ The comma is optional and each part is any name `/model` takes; a command file's
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
 ```
-A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over.
+A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
 
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:
@@ -92,7 +92,7 @@ lol --max-cost 5        # stop at about 5 USD
 lol --max-turns 40      # stop after 40 replies of the main agent
 ```
 - The limit is checked after each reply, so the last one can go a little over.
-- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too.
+- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too. What a run cost in an earlier lol is not in it: `lol -c --max-cost 5` says how much that was, and may spend 5 USD more.
 - It needs a known price, and says so if there is none:
 ```
 lol: --max-cost needs a priced model, and the price of work/claude-opus-5-5 is unknown, so the cap could not be enforced

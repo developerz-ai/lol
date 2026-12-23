@@ -6,6 +6,7 @@
 
 #include <poll.h>
 #include <pty.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -88,6 +89,30 @@ public:
             }
             keys.remove_prefix(static_cast<std::size_t>(n));
         }
+    }
+
+    // The window's new size: the child gets its SIGWINCH.
+    void resize(unsigned short rows, unsigned short cols) const {
+        winsize ws{};
+        ws.ws_row = rows;
+        ws.ws_col = cols;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl(2)
+        ::ioctl(master_, TIOCSWINSZ, &ws);
+    }
+
+    // Closes the terminal under the child: it gets a SIGHUP, and its reads end.
+    void hang_up() {
+        ::close(std::exchange(slave_, -1));
+        ::close(std::exchange(master_, -1));
+    }
+
+    // Reads what the child wrote, waiting for some; false when none came in time.
+    bool read_more(std::chrono::milliseconds timeout) {
+        const auto had = output_.size();
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (output_.size() == had && pump(deadline)) {
+        }
+        return output_.size() > had;
     }
 
     // Reads until `needle` shows up after `from` (an offset into output()), or the timeout.

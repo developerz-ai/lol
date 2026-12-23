@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <utility>
 
@@ -26,13 +27,21 @@ public:
         std::filesystem::path repo_root;
         std::filesystem::path scratch_dir;
         std::string session_id;
-        // Whether a registered tool is offered to the model now; empty = every one. One that is not
-        // still answers a call, saying why there is nothing to do with it.
-        std::function<bool(std::string_view)> offered{};
+        // Why a registered tool is not offered to the model now, and what to do instead (an agent
+        // that calls it all the same is told so); "" = it is offered. Empty = every one is.
+        std::function<std::string(std::string_view)> withheld{};
         // Before each model step of an agent, on the blocking pool: the session's look at what
         // changed on disk (08 § When a change takes effect). Empty = none.
         std::function<void(std::string_view agent)> at_step{};
         std::filesystem::path scratchpad{}; // set with the session
+        // Around a `bash` or `pr` call, on the blocking pool, `result` once it has ended: the
+        // run's record reads the files a check runs on. Empty = none.
+        std::function<void(const std::string& agent,
+                           const std::string& call,
+                           const std::filesystem::path& cwd,
+                           const std::string* result,
+                           const std::stop_token& stop)>
+            around{};
     };
 
     RegistryToolbox(const tools::Registry& registry,
@@ -41,6 +50,7 @@ public:
                     Where where);
 
     [[nodiscard]] std::vector<provider::ToolDef> defs() const override;
+    [[nodiscard]] std::string why_not(std::string_view name) const override;
     [[nodiscard]] bool parallel_safe(const provider::ToolCall& call) const override;
     // web, pr and mcp wait on the network, not on the blocking pool: the per-core cap skips them.
     [[nodiscard]] bool own_bound(const provider::ToolCall& call) const override;
@@ -76,6 +86,11 @@ public:
     [[nodiscard]] tools::AgentState& state(std::string_view agent);
 
 private:
+    boost::asio::awaitable<bool> look_around(const provider::ToolCall& call,
+                                             std::string_view agent,
+                                             const std::filesystem::path& cwd,
+                                             const std::string* result);
+
     const tools::Registry& registry_;
     tools::Executor& executor_;
     tools::Services& services_;

@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, setSystemTime, test } from 'bun:test';
 import {
   existsSync,
   mkdirSync,
@@ -8,6 +8,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   utimesSync,
@@ -436,8 +437,10 @@ describe('drifted: the result is kept only when clang-tidy read what the key is 
 
   test('a .clang-tidy written a moment ago could change again unseen', async () => {
     await settle();
-    put(join(w.dir, '.clang-tidy'), 'Checks: bugprone-*\n');
-    const before = await print(w);
+    const rules = join(w.dir, '.clang-tidy');
+    put(rules, 'Checks: bugprone-*\n');
+    setSystemTime(statSync(rules).ctime); // a moment ago, however busy the box is
+    const before = await print(w).finally(() => setSystemTime());
     await settle();
     expect(drifted(before, headers(), w.dir, new Files())).toContain('changed meanwhile');
   });

@@ -265,8 +265,8 @@ private:
     }
 
     // Waits up to exit_wait for the server to exit by itself, a third of the time there is when
-    // close_by_ is nearer, then runs the kill ladder on what is left of its group. Bounded either
-    // way.
+    // close_by_ is nearer, then runs the kill ladder on what is left of its session. Bounded
+    // either way.
     static asio::awaitable<void> reap(std::shared_ptr<StdioTransport> self) {
         auto exited = std::make_shared<bool>(false);
         const auto wait =
@@ -276,7 +276,7 @@ private:
         asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
         (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
         self->exit_timer_.reset();
-        if (!*exited || !group_members(self->child_->pid()).empty()) {
+        if (!*exited || !self->child_->gone()) {
             (void)co_await self->child_->kill_tree(
                 until(self->close_by_, self->options_.kill_grace));
         }

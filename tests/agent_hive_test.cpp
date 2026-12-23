@@ -25,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -103,6 +104,7 @@ class TreeShell final : public Shell {
 public:
     std::map<fs::path, std::string> heads;
     std::atomic<int> asked{0};
+    std::atomic<bool> broken{false}; // it throws from here on
 
     // Another path of `git status --porcelain -z`, from any thread.
     void dirty(std::string_view record) {
@@ -114,6 +116,9 @@ public:
     asio::awaitable<std::expected<ShellResult, std::string>> run(std::string command,
                                                                  fs::path cwd) override {
         ++asked;
+        if (broken) {
+            throw std::runtime_error("git vanished");
+        }
         if (command.starts_with("git rev-parse --show-toplevel")) {
             co_return ShellResult{0, cwd.string() + "\n"};
         }
@@ -1331,6 +1336,58 @@ lol::provider::ToolCall order(std::string id, std::string_view task, std::string
         {{"prompt", std::format("TASK={}", task)}, {"files_owned", boost::json::array{files}}});
 }
 
+// A run of main with the `task` tool, on eight threads, as `model` plays it. `types`: the user at
+// the keyboard, on a thread of its own that ends before the agent does, as the session sees to it.
+struct Played {
+    TurnEnd end;
+    std::string read; // its whole history
+    std::vector<Mail> unread;
+    bool all_stopped = false; // by the end of the run, before the hive is shut down
+};
+
+Played play_main(Rig& rig, Model& model, std::function<void(Agent&)> types = {}) {
+    return run_async(
+        [&](auto ex) {
+            return [](auto ex2,
+                      Rig& field,
+                      Model& plays,
+                      std::function<void(Agent&)> user) -> asio::awaitable<Played> {
+                auto hive = field.make(ex2);
+                const auto box = field.post.join("main");
+                ToolSet tools(field.tools, {hive->task_tool()});
+                AgentSpec spec;
+                spec.name = "main";
+                spec.models = {"main-m"};
+                spec.system = "system";
+                Agent main_agent(ex2,
+                                 spec,
+                                 Services{plays,
+                                          tools,
+                                          field.observer,
+                                          field.dir.path(),
+                                          field.dir.path() / "tmp/lol",
+                                          box,
+                                          nullptr,
+                                          nullptr,
+                                          nullptr});
+                main_agent.on_cancel([hive] { hive->cancel_all(); }); // as the app wires an Esc
+                const std::jthread keyboard([&main_agent, &user] {
+                    if (user) {
+                        user(main_agent);
+                    }
+                });
+                Played out;
+                out.end = co_await main_agent.run("one big ask");
+                out.read = all_text(main_agent.history());
+                out.unread = box->drain();
+                out.all_stopped = co_await wait_until([&hive] { return hive->running() == 0; });
+                co_await hive->shutdown();
+                co_return out;
+            }(ex, rig, model, std::move(types));
+        },
+        8);
+}
+
 // Four workers: `early` ends at once, `dying` loses its model after an edit, `greedy` runs a
 // command that changes a file of `long`'s, which works on until main has all three reports. Main
 // answers each report with the next order, as its scripted model plays it.
@@ -1414,34 +1471,9 @@ struct BigAsk {
 
     // What main read by the end of its run.
     std::string run() {
-        return run_async(
-            [this](auto ex) {
-                return [](auto ex2, BigAsk& ask) -> asio::awaitable<std::string> {
-                    auto& field = ask.rig;
-                    auto hive = field.make(ex2);
-                    ToolSet tools(field.tools, {hive->task_tool()});
-                    AgentSpec spec;
-                    spec.name = "main";
-                    spec.models = {"main-m"};
-                    spec.system = "system";
-                    Agent main_agent(ex2,
-                                     spec,
-                                     Services{ask.main_model,
-                                              tools,
-                                              field.observer,
-                                              field.dir.path(),
-                                              field.dir.path() / "tmp/lol",
-                                              field.post.join("main"),
-                                              nullptr,
-                                              nullptr,
-                                              nullptr});
-                    const auto end = co_await main_agent.run("one big ask");
-                    CHECK(end.status == TurnEnd::Status::end_turn);
-                    co_await hive->shutdown();
-                    co_return all_text(ask.main_model.requests().back().messages);
-                }(ex, *this);
-            },
-            8);
+        const auto played = play_main(rig, main_model);
+        CHECK(played.end.status == TurnEnd::Status::end_turn);
+        return all_text(main_model.requests().back().messages);
     }
 };
 
@@ -1671,9 +1703,12 @@ TEST_CASE("hive: main is not held by a new agent while a report is still on its 
 namespace {
 
 // A worker whose reply never ends: main hears of it, stops it, and has its report.
-asio::awaitable<std::vector<std::string>> stop_the_stuck(std::shared_ptr<Hive> hive, Rig& rig) {
+asio::awaitable<std::vector<std::string>>
+stop_the_stuck(std::shared_ptr<Hive> hive, Rig& rig, bool background) {
     const auto box = rig.post.join("main");
-    (void)co_await task(hive, {{"prompt", "x"}, {"files_owned", {"a/**"}}, {"background", true}});
+    const auto sent = co_await task(
+        hive, {{"prompt", "x"}, {"files_owned", {"a/**"}}, {"background", background}});
+    CHECK(sent.result.content.starts_with("started agent worker:a in the background"));
     std::vector<std::string> out;
     out.push_back(co_await next_mail(box));
     const auto stopped = co_await task(hive, {{"id", "worker:a"}, {"stop", true}}, "s");
@@ -1699,13 +1734,16 @@ asio::awaitable<std::vector<std::string>> stop_the_stuck(std::shared_ptr<Hive> h
 
 TEST_CASE("hive: main hears of an agent stuck at one step, and can stop it",
           "[agent][hive][concurrency]") {
+    // Failure first: main could only write to it, and a run waited for it without end; then the
+    // call it was told to make was refused for want of a prompt, and the agent went on. A lone one
+    // in the foreground held main for as long as it hung, and nobody was told.
+    const bool background = GENERATE(true, false);
     Rig rig;
     rig.long_step = 30ms;
     rig.provider.push_hang();
-    // Failure first: main could only write to it, and a run waited for it without end; then the
-    // call it was told to make was refused for want of a prompt, and the agent went on.
-    const auto out = with_hive(
-        rig, [&rig](std::shared_ptr<Hive> hive) { return stop_the_stuck(std::move(hive), rig); });
+    const auto out = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return stop_the_stuck(std::move(hive), rig, background);
+    });
     REQUIRE(out.size() == 5);
     CHECK(out[0].starts_with("worker:a is at one step (a reply or a command) for "));
     CHECK(out[0].contains("task {id: \"worker:a\", stop: true} ends it"));
@@ -1783,4 +1821,166 @@ TEST_CASE("hive: a key in a worktree's name is refused before the branch exists"
     CHECK(out.result.content.contains("the worktree name holds a key"));
     CHECK_FALSE(out.result.content.contains("k3y-of-mine"));
     CHECK(rig.worktrees.opened.empty());
+}
+
+namespace {
+
+std::size_t times(std::string_view text, std::string_view what) {
+    std::size_t n = 0;
+    for (auto at = text.find(what); at != text.npos; at = text.find(what, at + what.size())) {
+        ++n;
+    }
+    return n;
+}
+
+// Main sends one worker and nothing else. `typed` is a line of the user's that main has not read
+// when its model is asked: it answers and ends its turn.
+struct Alone {
+    Rig rig;
+    FakeProvider main_model;
+    Latch answered; // main has read the line
+
+    Alone() {
+        main_model.respond([this](const auto& req) -> FakeProvider::Reply {
+            if (req.messages.size() == 1) {
+                return calls({order("1", "alone", "a/**")});
+            }
+            if (last_text(req).contains("use the pool")) {
+                answered.open();
+            }
+            return say("heard");
+        });
+    }
+
+    void type() { std::ignore = rig.post.send("user", "main", "use the pool"); }
+};
+
+} // namespace
+
+TEST_CASE("hive: a line typed while main runs one agent alone reaches main at once",
+          "[agent][hive][concurrency]") {
+    Alone alone;
+    alone.rig.tools.add("work", [&alone](const auto& c, const auto&) {
+        alone.type();
+        return ok(c, alone.answered.wait() ? "worked" : "main never heard the line");
+    });
+    alone.rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1 ? FakeProvider::Reply(calls({call("w", "work", {})}))
+                                        : FakeProvider::Reply(say(last_text(req)));
+    });
+    const auto out = play_main(alone.rig, alone.main_model);
+    INFO(out.read);
+    CHECK(out.end.status == TurnEnd::Status::end_turn);
+    // Failure first: main heard the line only with the report, however long the agent took.
+    CHECK_FALSE(out.read.contains("main never heard the line"));
+    CHECK(out.read.contains("started agent worker:a in the background"));
+    CHECK(times(out.read, "✉ from user: use the pool") == 1);
+    CHECK(times(out.read, "agent worker:a · ") == 1); // its report, as mail
+    CHECK(out.read.contains("finished (nobody else at work):\nagent worker:a · "));
+    CHECK(out.unread.empty());
+    CHECK(alone.main_model.requests().size() == 3); // the task, the line, the report
+}
+
+TEST_CASE("hive: one agent alone, and nobody types: its report is the call's result",
+          "[agent][hive][concurrency]") {
+    Alone alone;
+    alone.rig.provider.respond([&alone](const auto&) {
+        // What the agents say to each other is no reason for a turn of main's.
+        std::ignore = alone.rig.post.send("worker:a", "main", "halfway there");
+        return FakeProvider::Reply(say("Status: done"));
+    });
+    const auto out = play_main(alone.rig, alone.main_model);
+    INFO(out.read);
+    CHECK(out.read.contains("Status: done"));
+    CHECK_FALSE(out.read.contains("in the background"));
+    CHECK_FALSE(alone.rig.observer.saw("✉ worker:a → main: finished"));
+    CHECK(out.unread.empty());
+    CHECK(alone.main_model.requests().size() == 2);
+}
+
+TEST_CASE("hive: a line that comes as a lone agent ends: line and report arrive once each",
+          "[agent][hive][concurrency]") {
+    Alone alone;
+    alone.rig.provider.respond([&alone](const auto&) {
+        alone.type(); // its last reply: whichever is first, neither is lost nor told twice
+        return FakeProvider::Reply(say("Status: done"));
+    });
+    const auto out = play_main(alone.rig, alone.main_model);
+    INFO(out.read);
+    CHECK(out.end.status == TurnEnd::Status::end_turn);
+    CHECK(times(out.read, "✉ from user: use the pool") == 1);
+    CHECK(times(out.read, "agent worker:a · ") == 1);
+    CHECK(out.unread.empty());
+}
+
+TEST_CASE("hive: an Esc stops main and its lone agent, before and after a typed line",
+          "[agent][hive][concurrency]") {
+    const bool typed = GENERATE(false, true);
+    Alone alone;
+    alone.rig.provider.push_hang();
+    if (typed) {
+        alone.main_model.push(calls({order("1", "alone", "a/**")}));
+        alone.main_model.push_hang();
+    }
+    const auto out = play_main(alone.rig, alone.main_model, [&](Agent& agent) {
+        const auto asked = [](const FakeProvider& model, std::size_t n) {
+            for (int i = 0; i < 2000 && model.requests().size() < n; ++i) {
+                std::this_thread::sleep_for(5ms);
+            }
+        };
+        asked(alone.rig.provider, 1);
+        if (typed) {
+            alone.type();
+            asked(alone.main_model, 2); // main reads it
+        }
+        agent.cancel();
+    });
+    INFO(out.read);
+    CHECK(out.end.status == TurnEnd::Status::cancelled);
+    CHECK(out.all_stopped);
+    // Stopped with the call still waiting, its report is the call's; else it is mail.
+    CHECK(times(out.read, "cancelled before it finished") == (typed ? 0 : 1));
+    CHECK(out.read.contains("started agent worker:a in the background") == typed);
+}
+
+TEST_CASE("hive: a fault while an agent's work is looked over is its error, not the end of lol",
+          "[agent][hive]") {
+    const bool background = GENERATE(false, true);
+    Rig rig;
+    rig.provider.respond([&rig](const auto&) { // from here on: the audit after its last reply
+        rig.shell.broken = true;
+        return FakeProvider::Reply(say("Status: done"));
+    });
+    const auto [text, running] = with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> hv,
+                  Rig& r,
+                  bool beside) -> asio::awaitable<std::pair<std::string, std::size_t>> {
+            const auto box = r.post.join("main");
+            const auto out = co_await task(
+                hv, {{"prompt", "x"}, {"files_owned", {"a/**"}}, {"background", beside}});
+            co_return std::pair{beside ? co_await next_mail(box) : out.result.content,
+                                hv->running()};
+        }(std::move(hive), rig, background);
+    });
+    CHECK(text.ends_with("agent worker:a failed inside lol: git vanished"));
+    CHECK(running == 0);
+    CHECK(rig.ownership.claim("another", {"a/**"}).has_value()); // its files are free
+}
+
+TEST_CASE("hive: an agent that lol had to stop is no finished one", "[agent][hive]") {
+    Rig rig;
+    int n = 0;
+    rig.provider.respond([&n](const auto&) { // never finds a tool's name
+        ++n;
+        return FakeProvider::Reply(
+            calls({call(std::format("u{}", n), std::format("tool_{}", n), {})}));
+    });
+    const auto out = with_hive(rig, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"prompt", "x"}, {"files_owned", {"a/**"}}});
+    });
+    INFO(out.result.content);
+    // Failure first: main read "finished", and took the slice for done.
+    CHECK(out.result.is_error);
+    CHECK(out.result.content.contains("stopped: no call ran"));
+    CHECK(out.result.content.contains("prompt} goes on with all it knows"));
 }

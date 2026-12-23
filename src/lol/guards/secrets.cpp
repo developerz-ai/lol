@@ -131,6 +131,8 @@ struct PemHeader {
     }
 };
 
+} // namespace
+
 bool env_file(std::string_view path) {
     const auto name = basename(path);
     if (name == ".env") {
@@ -143,8 +145,6 @@ bool env_file(std::string_view path) {
     return suffix != "example" && suffix != "sample" && suffix != "template" && suffix != "dist" &&
            suffix != "test";
 }
-
-} // namespace
 
 // The secret checks of one diff, fed a line at a time: the hits found so far, no diff text kept.
 class SecretScanner::Impl {

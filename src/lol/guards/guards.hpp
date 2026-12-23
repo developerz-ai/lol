@@ -143,6 +143,9 @@ private:
     char marker_ = ' ';     // that line's first character (+, -, space)
 };
 
+// A file that holds a machine's secrets by its name: `.env`, `.env.local`; not `.env.example`.
+[[nodiscard]] bool env_file(std::string_view path);
+
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
 
@@ -180,7 +183,14 @@ struct Loosening {
     std::string text{}; // the line itself, trimmed: which test, which rule
 };
 
+// Ends the `what` of a skip that stands in a test the same diff adds to a file that was there:
+// nothing checked before is off.
+inline constexpr std::string_view kInNewTest = ", in a new test";
+
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
+
+// The tests a diff brings into test files, by name, in order; one that only moved is none.
+[[nodiscard]] std::vector<std::string> tests_added(std::string_view unified_diff);
 
 // loosened over a diff that comes in pieces, whole lines with their file's header before them (a
 // hunk at a time, say): an assertion one hunk takes out may stand in the next.

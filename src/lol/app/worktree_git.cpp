@@ -1,17 +1,57 @@
 #include "lol/app/worktree_git.hpp"
 
+#include <sys/file.h>
+
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <ranges>
+#include <set>
 #include <span>
 #include <system_error>
+#include <utility>
 
 namespace lol::app::worktrees {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// Where a process is that this user may see: its working directory, and the program it runs. A
+// shell or an editor left inside a worktree can save there at any moment.
+std::vector<fs::path> process_places() {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/proc", ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.empty() ||
+            !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        for (const auto* what : {"cwd", "exe"}) {
+            std::error_code link_ec;
+            auto place = fs::read_symlink(entry.path() / what, link_ec);
+            if (!link_ec) { // else gone, or another user's: not ours to see
+                out.push_back(std::move(place));
+            }
+        }
+    }
+    return out;
+}
+
+bool any_inside(const std::vector<fs::path>& places, const fs::path& dir) {
+    std::error_code ec;
+    const auto real = fs::weakly_canonical(dir, ec);
+    return !ec && std::ranges::any_of(places, [&](const fs::path& place) {
+        const auto rel = place.lexically_relative(real);
+        return !rel.empty() && *rel.begin() != ".."; // `..cache` is a name inside it
+    });
+}
+
+} // namespace
 
 std::string_view trim(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
@@ -60,6 +100,12 @@ git_ok(const RunCommand& run, const fs::path& dir, std::initializer_list<std::st
         return std::unexpected(
             Error{.exit = Exit::stopped,
                   .message = std::format("{} failed: {}", cmd, trim(tail(r->err))),
+                  .fix = {}});
+    }
+    if (r->truncated) { // half an answer is a wrong one: a changed file would look unchanged
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("git {} says more than lol reads", *args.begin()),
                   .fix = {}});
     }
     return std::move(r->out);
@@ -220,6 +266,76 @@ bool has_own_commits(const fs::path& tree, const std::string& branch, const RunC
         return false; // no reflog to tell: kept
     }
     return std::ranges::count(log->out, '\n') >= 2;
+}
+
+std::expected<std::optional<std::string>, Error>
+stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& run) {
+    auto head = git_ok(run, tree, {"reflog", "show", "--format=%H %gs", "HEAD"});
+    auto own = git_ok(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    if (!head || !own) {
+        return std::unexpected(!head ? head.error() : own.error());
+    }
+    std::set<std::string, std::less<>> known;
+    for (const auto line : std::views::split(std::string_view{*own}, '\n')) {
+        known.emplace(std::string_view{line});
+    }
+    std::set<std::string, std::less<>> unknown;
+    for (const auto part : std::views::split(std::string_view{*head}, '\n')) {
+        const std::string_view line{part};
+        const auto sha = line.substr(0, line.find(' '));
+        if (!sha.empty() && !line.substr(sha.size()).starts_with(" rebase") &&
+            !known.contains(sha)) {
+            unknown.emplace(sha);
+        }
+    }
+    if (unknown.empty()) {
+        return std::optional<std::string>{};
+    }
+    std::vector<std::string> args{"rev-list", "--max-count=1", "--ignore-missing"};
+    args.insert(args.end(), unknown.begin(), unknown.end());
+    args.insert(args.end(), {"--not", "--all"});
+    std::ranges::copy_if(known, std::back_inserter(args), [](const auto& k) { return !k.empty(); });
+    auto stray = git(run, tree, args);
+    if (!stray) {
+        return std::unexpected(stray.error());
+    }
+    const auto sha = trim(stray->out);
+    if (stray->exit != 0) {
+        return std::optional<std::string>{
+            std::format("its commits on no branch cannot be listed: {}", trim(stray->err))};
+    }
+    return sha.empty() ? std::optional<std::string>{}
+                       : std::optional<std::string>{std::format(
+                             "commit {} is on no branch: only this worktree's history has it",
+                             sha.substr(0, 12))};
+}
+
+std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir) {
+    if (!dir) {
+        return dir;
+    }
+    int locked = ::flock(dir.get(), LOCK_EX | LOCK_NB);
+    while (locked != 0 && errno == EINTR) {
+        locked = ::flock(dir.get(), LOCK_EX | LOCK_NB);
+    }
+    if (locked != 0 && errno == EWOULDBLOCK) {
+        return std::nullopt;
+    }
+    return dir;
+}
+
+std::optional<std::string>
+in_use_now(const fs::path& tree, const std::string& head, const RunCommand& run) {
+    if (merge_head(tree, run)) {
+        return "a merge is open in it";
+    }
+    if (const auto now = git_ok(run, tree, {"rev-parse", "HEAD"}); !now || trim(*now) != head) {
+        return "a commit was made in it just now";
+    }
+    if (any_inside(process_places(), tree)) {
+        return "a process is running inside it";
+    }
+    return std::nullopt;
 }
 
 } // namespace lol::app::worktrees

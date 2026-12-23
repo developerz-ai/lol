@@ -82,10 +82,12 @@ void Assembler::on_event(const StreamEvent& event) {
                 if (e.text.empty()) {
                     return;
                 }
-                if (auto* last = parts.empty() ? nullptr : std::get_if<Text>(&parts.back())) {
+                auto* last = parts.empty() ? nullptr : std::get_if<Text>(&parts.back());
+                if (last != nullptr && last->phase == e.phase) {
                     last->text += e.text;
                 } else {
-                    parts.emplace_back(Text{std::string{e.text}});
+                    parts.emplace_back(
+                        Text{.text = std::string{e.text}, .phase = std::string{e.phase}});
                 }
             },
             [&](const ThinkingDelta& e) {

@@ -1,0 +1,309 @@
+// The line editor and the Screen together on a real pseudo-terminal, with the test's terminal at
+// its other end: what stands on the screen, whoever of the two drew it.
+#include "lol/ui/repl.hpp"
+#include "lol/ui/terminal.hpp"
+
+#include "support/ui_fakes.hpp"
+#include "ui_pty.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <format>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace lol::ui;
+using namespace std::chrono_literals;
+using V = std::vector<std::string>;
+
+namespace {
+
+std::string rule(std::size_t cols) {
+    return text::repeat("─", cols);
+}
+
+V operator+(V rows, const V& under) {
+    rows.insert(rows.end(), under.begin(), under.end());
+    return rows;
+}
+
+// `print N` prints N lines, anything else none.
+class Obeys final : public ReplHandler {
+public:
+    explicit Obeys(Screen& screen) : screen_(screen) {}
+
+    void submit(Input input) override {
+        constexpr std::string_view kPrint = "print ";
+        V lines;
+        if (input.text.starts_with(kPrint)) {
+            for (int i = 1; i <= std::stoi(input.text.substr(kPrint.size())); ++i) {
+                lines.push_back(std::format("line {}", i));
+            }
+        }
+        say(lines);
+    }
+
+    void interrupt() override { say({"[interrupt]"}); }
+
+    void key(ReplKey /*key*/) override { // Ctrl-O: a row more in the frame, with the prompt open
+        screen_.set_frame({"status", "agent"});
+    }
+
+    [[nodiscard]] std::optional<std::string> recall() override { return std::nullopt; }
+
+    [[nodiscard]] bool busy() const override { return true; }
+
+    void say(const V& lines) {
+        if (!screen_.print(lines)) {
+            std::_Exit(6);
+        }
+    }
+
+private:
+    Screen& screen_;
+};
+
+// lol's own loop around the prompt, without a session.
+int repl_child(const V& commands, bool asks_first) {
+    auto guard = TerminalGuard::install(STDIN_FILENO);
+    const auto quiet = RawMode::quiet(STDIN_FILENO);
+    FdSink out{STDOUT_FILENO};
+    if (!guard || !quiet || (asks_first && !ask_cursor(out))) {
+        return 10;
+    }
+    Screen screen{out, {.size = terminal_size(STDIN_FILENO).value_or(Size{}), .style = Style{}}};
+    screen.set_frame({"status"});
+    if (!screen.open(asks_first ? std::nullopt : std::optional<std::size_t>{1})) {
+        return 11;
+    }
+    Obeys handler{screen};
+    Pastes pastes;
+    auto repl = Repl::create(screen, handler, pastes, {.history = {}, .color = false});
+    if (!repl) {
+        return 12;
+    }
+    (*repl)->set_completions({.commands = commands});
+    const std::jthread ticker{[&](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            if (!screen.tick(std::chrono::steady_clock::now())) {
+                std::_Exit(8);
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+    }};
+    return (*repl)->run() ? 0 : 13;
+}
+
+// The child's terminal: plays what it writes, and answers what it asks.
+class Window {
+public:
+    Window(unsigned short rows, unsigned short cols, V commands = {}, bool asks_first = false)
+        : vt_(rows, cols), child_(rows, cols, [&] { return repl_child(commands, asks_first); }) {}
+
+    test::PtyChild& child() { return child_; }
+
+    void type(std::string_view keys) const { child_.type(keys); }
+
+    // Once the child has nothing more to say to the old size.
+    void resize(unsigned short rows, unsigned short cols) {
+        do {
+            play();
+        } while (child_.read_more(50ms));
+        vt_.resize(rows, cols);
+        child_.resize(rows, cols);
+    }
+
+    // Whether everything on the screen and scrolled off it, but for blank rows at its end, comes to
+    // be this.
+    [[nodiscard]] bool shows(const V& want) {
+        const auto rows = [&] { return vt_.transcript(); };
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        for (play(); rows() != want; play()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                UNSCOPED_INFO("the screen:\n" << test::joined(rows()));
+                return false;
+            }
+            child_.read_more(50ms);
+        }
+        return true;
+    }
+
+    // From now on it does not answer until told, and then right behind the keys `before`.
+    void hold_answers() { held_ = true; }
+
+    void answer(std::string_view before) {
+        held_ = false;
+        child_.type(std::string{before} + std::exchange(answers_, {}));
+    }
+
+    [[nodiscard]] bool asked() {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        for (play(); answers_.empty() && std::chrono::steady_clock::now() < deadline; play()) {
+            child_.read_more(50ms);
+        }
+        return !answers_.empty();
+    }
+
+private:
+    void play() {
+        vt_.feed(std::string_view{child_.output()}.substr(played_));
+        played_ = child_.output().size();
+        for (const auto row : vt_.take_asked()) {
+            answers_ += std::format("\x1b[{};1R", row);
+        }
+        if (!held_ && !answers_.empty()) {
+            child_.type(std::exchange(answers_, {}));
+        }
+    }
+
+    test::Vt vt_;
+    test::PtyChild child_;
+    std::size_t played_ = 0;
+    std::string answers_;
+    bool held_ = false;
+};
+
+} // namespace
+
+TEST_CASE("ui repl: Tab's menu stands over the status line and gives its rows back", "[ui][pty]") {
+    Window window{16, 60, {"feature", "model", "planx"}};
+    REQUIRE(window.child().ok());
+    REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
+    window.type("/\t");
+    const V open{rule(60), "❯ /", " 1 /feature", " 2 /model", " 3 /planx", rule(60), "status"};
+    REQUIRE(window.shows(open));
+    window.type("\x1b"); // closes it
+    REQUIRE(window.shows({rule(60), "❯ /", rule(60), "status"}));
+    window.type("\t");
+    REQUIRE(window.shows(open));
+    window.type("\t\r"); // the first one is picked
+    REQUIRE(window.shows({rule(60), "❯ /feature", rule(60), "status"}));
+    window.type("\r");
+    CHECK(window.shows({"❯ /feature", rule(60), "❯", rule(60), "status"}));
+}
+
+TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pty]") {
+    Window window{16, 60, {"feature", "model", "planx"}};
+    REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
+    window.type("print 3\r/\t");
+    const auto live = [](std::size_t cols) {
+        return V{"❯ print 3", "line 1", "line 2", "line 3"} +
+               V{rule(cols), "❯ /", " 1 /feature", " 2 /model", " 3 /planx", rule(cols), "status"};
+    };
+    REQUIRE(window.shows(live(60)));
+    window.resize(12, 40);
+    CHECK(window.shows(live(40)));
+    window.resize(16, 60);
+    CHECK(window.shows(live(60)));
+    window.type("\t\r"); // and it still picks
+    CHECK(window.shows(V{"❯ print 3", "line 1", "line 2", "line 3"} +
+                       V{rule(60), "❯ /feature", rule(60), "status"}));
+}
+
+TEST_CASE("ui repl: more completions than the menu holds never leave its rows", "[ui][pty]") {
+    V commands;
+    for (int i = 10; i < 30; ++i) {
+        commands.push_back(std::format("c{}", i));
+    }
+    Window window{16, 60, commands};
+    REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
+    window.type("/\t");
+    const V open{rule(60),
+                 "❯ /c",
+                 " 1 /c10   4 /c13   7 /c16",
+                 " 2 /c11   5 /c14   8 /c17",
+                 " 3 /c12   6 /c15   9 /c18",
+                 "(more: type on)",
+                 rule(60),
+                 "status"};
+    REQUIRE(window.shows(open));
+    window.type("\x1b[6~"); // page down: no list of them all through the screen
+    REQUIRE(window.shows({rule(60), "❯ /c", rule(60), "status"}));
+    window.type("\t\x1bOP2\r"); // F1 neither; `2` picks the second
+    CHECK(window.shows({"❯ /c11", rule(60), "❯", rule(60), "status"}));
+}
+
+TEST_CASE("ui repl: an input longer than the window keeps to its rows", "[ui][pty]") {
+    Window window{8, 20};
+    REQUIRE(window.shows({rule(20), "❯", rule(20), "status"}));
+    std::string letters;
+    for (int i = 0; i < 7; ++i) { // seven rows of 16, the last one full
+        letters += std::string(16, static_cast<char>('a' + i));
+    }
+    window.type(letters);
+    const auto row = [](char c, bool last = false) {
+        return "  " + std::string(16, c) + (last ? "" : "←");
+    };
+    REQUIRE(
+        window.shows({rule(20), row('c'), row('d'), row('e'), row('f'), row('g', true), rule(20)}));
+    window.type("\x1b[1;5H"); // Ctrl-Home
+    REQUIRE(window.shows({rule(20),
+                          "❯ " + std::string(16, 'a') + "←",
+                          row('b'),
+                          row('c'),
+                          row('d'),
+                          "  " + std::string(16, 'e'),
+                          rule(20)}));
+    window.type("\x1b"); // cleared: the status is back
+    CHECK(window.shows({rule(20), "❯", rule(20), "status"}));
+}
+
+TEST_CASE("ui repl: the input is laid out for the new window at once", "[ui][pty]") {
+    Window window{12, 40};
+    REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+    window.type("print 2\r");
+    const V text{"❯ print 2", "line 1", "line 2"};
+    REQUIRE(window.shows(text + V{rule(40), "❯", rule(40), "status"}));
+    window.type("abcdefghijklmnopqrstuvwxyz\x1b[H"); // the cursor goes back to its start
+    REQUIRE(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
+    window.resize(12, 20);
+    CHECK(window.shows(text +
+                       V{rule(20), "❯ abcdefghijklmnop←", "  qrstuvwxyz", rule(20), "status"}));
+    window.resize(20, 40);
+    CHECK(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
+    window.type("X"); // where the cursor was all along
+    CHECK(window.shows(text + V{rule(40), "❯ Xabcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
+    window.type("\x0f"); // a row more in the frame, and the prompt is still where it was
+    CHECK(window.shows(text +
+                       V{rule(40), "❯ Xabcdefghijklmnopqrstuvwxyz", rule(40), "status", "agent"}));
+}
+
+TEST_CASE("ui repl: a slow terminal's answer is no key, and takes none away", "[ui][pty]") {
+    Window window{12, 40, {}, /*asks_first=*/true};
+    window.hold_answers();
+    REQUIRE(window.shows({rule(40), "❯", rule(40), "status"})); // no answer needed for that
+    REQUIRE(window.asked());
+    window.type("hi");
+    REQUIRE(window.shows({rule(40), "❯ hi", rule(40), "status"}));
+    window.type("\x7f\x7f");
+    REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+    window.answer("\x1b"); // Esc, and the answer right behind it
+    CHECK(window.shows({"[interrupt]", rule(40), "❯", rule(40), "status"}));
+}
+
+TEST_CASE("ui repl: a terminal that is gone ends the input, also with SIGHUP ignored",
+          "[ui][pty]") {
+    test::PtyChild child{12, 40, [] {
+                             ::signal(SIGHUP, SIG_IGN); // as under nohup
+                             FdSink out{STDOUT_FILENO};
+                             Screen screen{out, {.size = {12, 40}, .style = Style{}}};
+                             Obeys handler{screen};
+                             Pastes pastes;
+                             auto repl = Repl::create(screen, handler, pastes, {});
+                             if (!repl) {
+                                 return 12;
+                             }
+                             return (*repl)->run() ? 0 : 13;
+                         }};
+    REQUIRE(child.ok());
+    REQUIRE(child.wait_for("❯"));
+    child.hang_up();
+    CHECK(child.wait_exit() == 0);
+}

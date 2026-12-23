@@ -13,6 +13,7 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/strand.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -66,6 +67,10 @@ struct AgentSpec {
     // since their last mail, waits for the next one first, this long at most: such steps otherwise
     // go on for as long as the agents work, and each one sends the whole context.
     std::chrono::milliseconds look_hold{std::chrono::seconds{60}};
+    // Every reply is cut off, however short and whichever model: asked again after each of these,
+    // then the run ends. Each round costs a few cut replies, so there are few, far apart.
+    std::array<std::chrono::milliseconds, 3> cut_waits{
+        std::chrono::minutes{10}, std::chrono::minutes{30}, std::chrono::minutes{90}};
 };
 
 // What the agent borrows; the app (or a test) owns all of it and outlives the agent.
@@ -111,6 +116,9 @@ inline constexpr std::chrono::minutes kCacheTtl{5};
 inline constexpr int kDeadSteps = 8;
 inline constexpr std::size_t kUserLinesKept = 32;
 inline constexpr int kTruncatedRetries = 2; // "continue" asks after a reply cut at max_tokens
+// A reply that was cut off after this many tokens may have been too long for the connection, and
+// half of that is asked for. One cut earlier is no matter of its length.
+inline constexpr std::int64_t kLongReply = 4096;
 
 struct TurnEnd {
     // asked: a tool asked the user with nobody at the keyboard (CallOutcome::ends_run).
@@ -121,7 +129,9 @@ struct TurnEnd {
     // reason (failed).
     std::string text;
     Failure::Cause cause = Failure::Cause::other; // of a failed turn
-    bool stopped = false; // end_turn: lol ended it, and `text` is its reason, not the model's word
+    // Not the model's word: lol ended the turn, and `text` says why. Another try may get further,
+    // so a judged run goes on with it (the ladder); in any other it is a failure.
+    bool stopped = false;
 };
 
 // One agent: a model and its tools, looping until the model ends its turn. Runs on its own
@@ -262,6 +272,13 @@ private:
     // One request, to the agent's model, else to the next of its list.
     struct Asked;
     boost::asio::awaitable<Asked> ask_model(provider::Request& req);
+    // Every reply was cut off, as often as the provider layer asks again (15 § 2). What a person
+    // would do, one step a call: ask for shorter replies, take the next model, come back later.
+    // False: all of it was tried.
+    boost::asio::awaitable<bool> go_on_after_cut(const provider::Error& error);
+    // What the user read of a reply that an Esc or a signal stopped, for the line that goes on from
+    // it: its text alone, marked as cut.
+    void keep_stopped_reply(Asked& asked);
     // Counts what a reply took. `answered`: the ref that was asked for, not the id the provider
     // answers with (a bare or dated one): the ref is what has a price.
     void count_usage(const provider::Message& reply, std::string_view answered);
@@ -342,6 +359,8 @@ private:
     std::optional<std::chrono::steady_clock::time_point> sent_at_{};
     std::string sent_model_{};
     std::string cut_text_;         // their text, for the reply that continues them
+    std::int64_t reply_limit_ = 0; // what a reply may take after longer ones were cut off; 0 = all
+    std::size_t cut_waits_ = 0;    // of AgentSpec::cut_waits, since the last complete reply
     std::size_t dead_in_step_ = 0; // calls of this step that did not run: refused, malformed, cut
     std::string dead_why_;         // what the last of them was told, its first line
     std::int64_t cut_at_ = 0;      // the last reply was cut at this output limit; 0 = it was not

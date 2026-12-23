@@ -133,8 +133,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 2 } # the tidy scope diffs the PR merge commit against its first parent
-      # ccache-<leg>-<vcpkg.json>-<pr N or branch> and tidy-<k>-<pr N or branch>: one lineage per PR
-      # and leg.
+      # ccache-<leg>-<vcpkg.json>-<owner> and tidy-<k>-<owner>, the owner pr<N> or the branch: one
+      # lineage per PR and leg.
       - name: Cache keys
         id: keys
         env:
@@ -144,7 +144,7 @@ jobs:
           echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
           echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
           echo "CCACHE_KEY=ccache-$CCACHE_LEG-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
-          echo "TIDY_KEY=${{ matrix.name }}-${OWNER//\//-}" >> "$GITHUB_ENV"
+          echo "TIDY_OWNER=${OWNER//\//-}" >> "$GITHUB_ENV"
       # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -223,7 +223,8 @@ jobs:
             ccache-${{ env.CCACHE_LEG }}-
       # clang-tidy's clean results (bin/tidy): files named by the hash of all they depend on, so
       # any number of restores merge into one directory and only the hash decides a hit. All eight of
-      # main's, whichever leg this is: a small PR's one leg has files from each. Then this PR's own.
+      # main's and all eight of this PR's, whichever leg this is: which leg checks a file follows the
+      # weight of all of them (scripts/lib/scope.ts). A restore takes a quarter of a second.
       - name: Restore main's clang-tidy results (1)
         if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -256,13 +257,38 @@ jobs:
         if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-8-main-newest, restore-keys: tidy-8-main- }
-      - name: Restore this branch's clang-tidy results
+      - name: Restore this branch's clang-tidy results (1)
         if: env.TIDY_READS == 'true' && github.ref_name != 'main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/lol-tidy
-          key: ${{ env.TIDY_KEY }}-newest
-          restore-keys: ${{ env.TIDY_KEY }}-
+        with: { path: ~/.cache/lol-tidy, key: "tidy-1-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-1-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (2)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-2-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-2-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (3)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-3-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-3-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (4)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-4-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-4-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (5)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-5-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-5-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (6)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-6-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-6-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (7)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-7-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-7-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (8)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-8-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-8-${{ env.TIDY_OWNER }}-" }
       - name: List the clang-tidy results restored
         if: env.TIDY_LEG == 'true'
         run: |
@@ -359,7 +385,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/lol-tidy
-          key: ${{ env.TIDY_KEY }}-${{ github.sha }}${{ github.run_id }}${{ github.run_attempt }}
+          key: ${{ matrix.name }}-${{ env.TIDY_OWNER }}-${{ github.sha }}${{ github.run_id }}${{ github.run_attempt }}
       # Saved only when this run compiled something new: a rerun or a docs-only change saves nothing.
       - name: Count ccache misses
         id: ccache-misses

@@ -217,7 +217,7 @@ TEST_CASE("app: a character the provider splits over two deltas reaches --json w
     const lol::config::Scrubber scrubber{std::vector<std::string>{"Zq9wErTy7uIoPa5s"}};
     for (std::size_t cut = 0; cut <= text.size(); ++cut) {
         Sink s;
-        lol::app::JsonObserver json{s.events, {}};
+        lol::app::JsonObserver json{s.events};
         lol::app::Fanout fanout;
         fanout.scrub_with(scrubber);
         fanout.add(json);
@@ -230,6 +230,58 @@ TEST_CASE("app: a character the provider splits over two deltas reaches --json w
         }
         CHECK(got == text);
     }
+}
+
+TEST_CASE("app: every bill is one usage event, under the agent only when it bought its reply",
+          "[app]") {
+    Sink s;
+    lol::app::JsonObserver json{s.events};
+    lol::app::Ledger ledger(std::nullopt, {}, {});
+    ledger.tell([&json](const auto& bill) { json.on_spent(bill); });
+    const auto buy = [&ledger](std::string agent, std::string model, std::int64_t out, bool cut) {
+        ledger.on_usage({.agent = std::move(agent),
+                         .provider = "p",
+                         .model = std::move(model),
+                         .usage = {.in = 10, .out = out, .cache_read = 3, .cache_write = 2},
+                         .cost_usd = static_cast<double>(out),
+                         .estimated = cut});
+        return lol::provider::Usage{.in = 10, .out = out, .cache_read = 3, .cache_write = 2};
+    };
+    const auto bought = [&s] {
+        std::string out;
+        for (const auto& line : std::exchange(s.lines, {})) {
+            const auto e = boost::json::parse(line).as_object();
+            if (e.at("t").as_string() == "usage") {
+                out += std::format("{} {} {}{}; ",
+                                   std::string_view{e.at("agent").as_string()},
+                                   std::string_view{e.at("model").as_string()},
+                                   e.at("cost_usd").as_double(),
+                                   e.contains("cost_estimated") ? "~" : "");
+            }
+        }
+        return out;
+    };
+    (void)buy("main", "a", 1, true); // cut off: the reply is asked again
+    json.on_restart("main");
+    CHECK(bought().empty()); // a `usage` of main's here would end the text that is void
+    json.on_usage("main", "p/a", buy("main", "a", 2, false));
+    CHECK(bought() == "lol p/a 1~; main p/a 2; ");
+    (void)buy("judge", "j", 4, false);
+    (void)buy("pulse", "s", 5, false);
+    (void)buy("", "s", 6, false); // a page read for the web tool
+    CHECK(bought() == "judge p/j 4; pulse p/s 5; lol p/s 6; ");
+    (void)buy("main", "s", 7, false); // a summary
+    json.on_usage("worker:x", "p/w", buy("worker:x", "w", 8, false));
+    CHECK(bought() == "worker:x p/w 8; ");
+    (void)buy("worker:x", "w", 9, true); // stopped
+    json.on_agent("worker:x", "worker", lol::agent::AgentPhase::failed, "p/w", {});
+    CHECK(bought() == "lol p/w 9~; ");
+    (void)buy("main", "a", 10, false); // the reply that reached --max-cost
+    json.settle();
+    CHECK(bought() == "lol p/s 7; lol p/a 10; ");
+    json.settle();
+    CHECK(bought().empty());
+    CHECK(ledger.totals().cost_usd == 1 + 2 + 4 + 5 + 6 + 7 + 8 + 9 + 10);
 }
 
 TEST_CASE("app: a compaction is one --json event with the tokens before and after", "[app]") {

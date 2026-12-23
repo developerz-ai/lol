@@ -1,8 +1,10 @@
 #pragma once
 
 #include "lol/agent/ask.hpp"
+#include "lol/agent/commands.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/so_far.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
 
@@ -37,9 +39,16 @@ struct Unfinished {
     bool begun = false;
     // It stopped to ask with nobody at the keyboard: the next line holds the answers.
     bool asked = false;
+    SoFar so_far{}; // for its last report
 
     bool operator==(const Unfinished&) const = default;
 };
+
+// `/goal x` is a new goal, and so is a command; the same words without it are part of the run that
+// is open.
+[[nodiscard]] inline bool adds_to_open_run(const agent::Invocation& said) {
+    return said.kind == agent::Invocation::Kind::goal && said.name.empty();
+}
 
 // What lol.db keeps about a session's work besides its messages (sessions.run_json).
 struct WorkState {

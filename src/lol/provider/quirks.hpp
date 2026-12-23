@@ -36,8 +36,9 @@ struct Quirks {
     MaxTokensField max_tokens_field = MaxTokensField::max_tokens;
     ThinkingFormat thinking = ThinkingFormat::openai;
     Efforts efforts = Efforts::low_medium_high;
-    bool developer_role = false;              // system prompt as role "developer"
-    bool usage_in_streaming = true;           // stream_options.include_usage
+    bool effort_none = false;       // effort "none" turns thinking off; else "low" is least
+    bool developer_role = false;    // system prompt as role "developer"
+    bool usage_in_streaming = true; // stream_options.include_usage
     bool non_null_assistant_content = false;  // "" instead of null on tool-call-only turns
     bool tools_with_tool_history = false;     // "tools": [] when history has tool calls
     bool tool_result_name = false;            // "name" on role "tool" messages
@@ -90,10 +91,11 @@ enum class ThinkingForm : std::uint8_t {
 
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back (and on every turn, when it was sent already), tools beside a tool
-// history, a name on tool results, an assistant turn after tool results. A refusal counts only for
-// a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions one lol
-// did not send teaches nothing. Returns true when something changed, so the caller may retry once
-// with the new set.
+// history, a name on tool results, an assistant turn after tool results. An effort of "none" that
+// is refused ("Reasoning is mandatory for this endpoint") is "low" from then on. A refusal counts
+// only for a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions
+// one lol did not send teaches nothing. Returns true when something changed, so the caller may
+// retry once with the new set.
 [[nodiscard]] bool learn_from_400(std::string_view body, std::string_view sent, Quirks& quirks);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);

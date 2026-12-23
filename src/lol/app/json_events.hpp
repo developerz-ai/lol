@@ -41,7 +41,9 @@ public:
         std::int64_t in = 0;
         std::int64_t out = 0;
         std::int64_t cache_read = 0;
+        std::int64_t cache_write = 0;
         std::optional<double> cost_usd{}; // null when unpriced: never a fake 0
+        bool cost_estimated = false;      // the numbers are lol's own count, or a price is
     };
 
     struct Status {

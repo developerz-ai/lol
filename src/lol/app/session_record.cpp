@@ -322,6 +322,9 @@ std::expected<void, Error> Session::open_record() {
     }
     auto work = work_state_from(still->run_json);
     unfinished_ = std::move(work.run);
+    if (unfinished_ && still->status == "active") { // no lol wrote its end, and none has its lock
+        unfinished_->so_far.killed = true;
+    }
     resumed_ = unfinished_.has_value();
     // The provider the run itself used (its command's `model:`, else the session's) answered
     // before: down now, it is waited for.
@@ -402,6 +405,62 @@ Session::usage_since(store::TimePoint since) {
     });
 }
 
+void Session::begin_bill(SoFar& run) {
+    const std::scoped_lock lock(db_mutex_);
+    const auto newest = store::usage::newest(*db_, session_id_);
+    const auto session = store::sessions::get(*db_, session_id_);
+    if (!newest || !session) {
+        log::warn("the run's bill: {}", (newest ? session.error() : newest.error()).message);
+        return; // nor can the run be saved
+    }
+    run.usage_after = *newest;
+    run.subs_before = session->tokens_subs;
+}
+
+Earlier Session::earlier_of(const SoFar& run) {
+    Earlier out{.worked = run.worked, .estimated = run.estimated || run.killed};
+    if (run.older) {
+        out.unknown.emplace_back("what it used, changed and checked under an older lol, which kept "
+                                 "none of it: the numbers here count from after that");
+    }
+    if (run.killed) {
+        out.unknown.emplace_back(
+            "what it changed and checked in the last moments before lol was killed");
+    }
+    if (!run.usage_after) {
+        return out; // it has not begun, or not in a lol that marks it
+    }
+    const std::scoped_lock lock(db_mutex_);
+    auto bill = store::usage::since(*db_, session_id_, *run.usage_after);
+    const auto session = store::sessions::get(*db_, session_id_);
+    if (!bill || !session) {
+        log::warn("the run's bill: {}", (bill ? session.error() : bill.error()).message);
+        out.unknown.emplace_back("what it cost before: lol.db could not be read");
+        return out;
+    }
+    out.by_model = std::move(*bill);
+    out.tokens_subs = session->tokens_subs - run.subs_before;
+    double cost = 0;
+    for (const auto& used : out.by_model) {
+        out.tokens += used.tokens.in + used.tokens.out + used.tokens.cached;
+        cost += used.cost_usd.value_or(0);
+    }
+    if (!out.by_model.empty() && std::ranges::all_of(out.by_model, [](const auto& used) {
+            return used.cost_usd.has_value();
+        })) {
+        out.cost_usd = cost;
+    }
+    return out;
+}
+
+Earlier Session::earlier(std::string_view line) {
+    const auto open = unfinished();
+    const auto now = project();
+    return open && adds_to_open_run(agent::parse_input(line, now->commands, skills_.get()))
+               ? earlier_of(open->so_far)
+               : Earlier{};
+}
+
 std::optional<Unfinished> Session::unfinished() const {
     const std::scoped_lock lock(agent_mutex_);
     return unfinished_;
@@ -460,6 +519,8 @@ std::string Session::work_json() {
         }
         std::ranges::for_each(state.run->done_when, scrub);
         std::ranges::for_each(state.run->gaps, scrub);
+        std::ranges::for_each(state.run->so_far.files, scrub, &FileChange::path);
+        std::ranges::for_each(state.run->so_far.checks, scrub, &PastCheck::command);
     }
     for (auto& item : state.todo) {
         scrub(item.text);

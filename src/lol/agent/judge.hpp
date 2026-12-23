@@ -46,10 +46,19 @@ struct Verdict {
     };
 
     std::vector<Proof> proved{};
+    // The done-when items (from 1) that no words of the user ask for: the agent's own wishes.
+    std::vector<std::size_t> wishes{};
+    // Those that the user's words ask for and, says the judge, no call proves.
+    std::vector<std::size_t> unproved{};
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.
 [[nodiscard]] std::expected<Verdict, std::string> parse_verdict(std::string_view text);
+// Without the gaps that hold the run to a wish of the agent's own: the user is owed their words,
+// not the list the agent made of them. With no gap left the goal is met, unless there is
+// something to wait for, or an item the user asked for has no proof: then that is the gap.
+[[nodiscard]] Verdict
+without_wishes(Verdict verdict, std::string_view goal, const std::vector<std::string>& done_when);
 // Every whole JSON object and array in an answer, in order. Prose around them may hold braces of
 // its own; what is nested in one is no value of its own.
 [[nodiscard]] std::vector<boost::json::value> json_in(std::string_view text);
@@ -65,6 +74,16 @@ struct CommandRecord {
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
     bool earlier = false;     // from before the current request
     std::uint64_t seq = 0;    // `#n` in the evidence, set by CommandLog; 0: not logged
+};
+
+// Does the tree a command ran on still stand, whoever changed it (by content)? It wins over the
+// change epoch, which knows only `edit` and `write`.
+struct CheckFact {
+    enum class Tree : std::uint8_t { same, changed, unknown };
+
+    std::string command{}; // as the agent sent it, whole; its newest run is meant
+    Tree tree = Tree::unknown;
+    std::string detail{}; // the files that changed, or why it is not known
 };
 
 inline constexpr std::size_t kExcerptMax = 1200;
@@ -157,6 +176,8 @@ struct Evidence {
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
     std::string loosened{};               // rows of what the change did to the checks that grade it
     std::string hosts{};                  // `New hosts in the code: …`, or empty
+    std::string change{};                 // change_shown(): what it did to the files themselves
+    std::vector<CheckFact> checks{};      // of the checks it ran
     std::string size{};   // files, lines, test share, and the rest by directory past the top
     std::string ledger{}; // this run's PRs as its own tools saw them (ledger_line)
 
@@ -212,6 +233,15 @@ struct ChangeSize {
 
 [[nodiscard]] ChangeSize change_size(std::string_view numstat, std::size_t top);
 
+// One path that differs from the start commit, and its row in the evidence.
+struct Change {
+    std::string path{};
+    std::string line{};
+    std::size_t added = 0;
+    std::size_t removed = 0;
+    bool untracked = false; // git has no version of it: no diff shows it
+};
+
 // Gathers the non-transcript evidence with the harness's own shell. A failing probe is
 // reported inside the evidence ("unavailable: <why>"), never dropped.
 class EvidenceCollector {
@@ -258,6 +288,9 @@ public:
     void use_ledger(const PrLedger* ledger) { ledger_ = ledger; }
 
 private:
+    // change_shown() of the files that are the run's alone; `top`: the checkout's.
+    [[nodiscard]] boost::asio::awaitable<std::string> change_of(const std::vector<Change>& changes,
+                                                                std::filesystem::path top);
     [[nodiscard]] boost::asio::awaitable<std::string> pr_states(const std::vector<PrEntry>& prs,
                                                                 const CommandLog& log);
     // `hash` with the blob id of each path (root-relative, under `top`), by `git hash-object`

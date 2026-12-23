@@ -33,7 +33,11 @@ boost::json::value part_to_json(const Part& part) {
         [](const auto& p) -> boost::json::value {
             using T = std::decay_t<decltype(p)>;
             if constexpr (std::is_same_v<T, Text>) {
-                return {{"type", "text"}, {"text", p.text}};
+                boost::json::object o{{"type", "text"}, {"text", p.text}};
+                if (!p.phase.empty()) {
+                    o["phase"] = p.phase;
+                }
+                return o;
             } else if constexpr (std::is_same_v<T, Thinking>) {
                 return {{"type", "thinking"},
                         {"text", p.text},
@@ -65,7 +69,8 @@ std::expected<Part, DecodeError> part_from_json(const boost::json::value& v) {
     }
     const auto type = json::string_at(*o, "type");
     if (type == "text") {
-        return Text{std::string{json::string_at(*o, "text")}};
+        return Text{.text = std::string{json::string_at(*o, "text")},
+                    .phase = std::string{json::string_at(*o, "phase")}};
     }
     if (type == "thinking") {
         return Thinking{.text = std::string{json::string_at(*o, "text")},
@@ -92,6 +97,18 @@ std::expected<Part, DecodeError> part_from_json(const boost::json::value& v) {
 }
 
 } // namespace
+
+bool bound_to_prefix(const Thinking& thinking) {
+    if (thinking.redacted) {
+        return true;
+    }
+    const std::string_view signature = thinking.signature;
+    if (signature.empty() || signature.starts_with('{')) { // plain text; an OpenAI reasoning item
+        return false;
+    }
+    // OpenRouter's reasoning_details name the vendor that signed them in `format`.
+    return !signature.starts_with('[') || signature.contains("\"anthropic-claude");
+}
 
 std::string_view to_string(Role role) {
     return kRoles.at(std::to_underlying(role));

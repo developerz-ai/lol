@@ -1,8 +1,9 @@
-// Merged worktrees moved out of the way (never deleted), and following a merged base.
+// Merged worktrees moved out of the way, and following a merged base.
 #include "lol/app/worktree.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
+#include "support/worktree_fixture.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -21,101 +22,7 @@
 #include <utility>
 
 using namespace lol::app;
-using lol::app::test::GitRunner;
-using lol::app::test::make_repo;
-using lol::app::test::TempDir;
-using lol::app::test::write_file;
-
-namespace {
-
-std::string slurp(const std::filesystem::path& p) {
-    std::ifstream in(p);
-    return {std::istreambuf_iterator<char>(in), {}};
-}
-
-} // namespace
-
-namespace {
-
-// A configured and built CMake tree at `dir`: its own files, and `outputs` as its .ninja_log lists
-// them, each written.
-void cmake_tree(const std::filesystem::path& dir, const std::vector<std::string>& outputs) {
-    write_file(dir / "CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n");
-    write_file(dir / "build.ninja", "# generated\n");
-    std::string log = "# ninja log v6\n";
-    for (const auto& out : outputs) {
-        log += "10\t20\t0\t" + out + "\t1a2b3c4d\n";
-        write_file(dir / out, "built");
-    }
-    write_file(dir / ".ninja_log", log);
-}
-
-bool same(const std::filesystem::path& a, const std::filesystem::path& b) {
-    return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
-}
-
-// A repo with a remote that ignores what a build makes, and a worktree per name whose branch
-// holds one commit.
-struct Pruning {
-    TempDir dir;
-    GitRunner git{dir.path()};
-    std::filesystem::path root = make_repo(git, dir.path(), true);
-
-    Pruning() {
-        write_file(root / ".gitignore", "/build/\n/out/\n/tmp/\n/node_modules/\n.env\n");
-        git.git(root, {"add", "-A"});
-        git.git(root, {"commit", "-q", "-m", "ignore"});
-        git.git(root, {"push", "-q", "origin", "main"});
-    }
-
-    std::filesystem::path worktree(const std::string& name) {
-        auto wt = ensure_worktree(root, name, git.runner(), git.runner());
-        REQUIRE(wt.has_value());
-        write_file(wt->path / (name + ".txt"), name + "\n");
-        git.git(wt->path, {"add", "-A"});
-        git.git(wt->path, {"commit", "-q", "-m", name});
-        return wt->path;
-    }
-
-    // Its branch lands on origin/main as it is (a merge that keeps its commits).
-    void land(const std::filesystem::path& wt) {
-        const auto branch = git.git(wt, {"branch", "--show-current"});
-        git.git(root,
-                {"merge", "-q", "--no-ff", "-m", "merge", branch.substr(0, branch.size() - 1)});
-        git.git(root, {"update-ref", "refs/remotes/origin/main", "main"}); // as a push leaves it
-    }
-
-    std::string head(const std::filesystem::path& wt) {
-        auto h = git.git(wt, {"rev-parse", "HEAD"});
-        return h.substr(0, h.size() - 1);
-    }
-
-    PruneReport prune(PruneOptions options = {}) {
-        options.base = "origin/main";
-        auto r = prune_worktrees(root, options, git.runner());
-        INFO((r ? std::string{} : r.error().message));
-        REQUIRE(r.has_value());
-        return *r;
-    }
-
-    [[nodiscard]] std::string kept_why(const PruneReport& r,
-                                       const std::filesystem::path& wt) const {
-        for (const auto& [path, why] : r.kept) {
-            if (same(path, wt)) {
-                return why;
-            }
-        }
-        return {};
-    }
-};
-
-bool listed(const PruneReport& r, const std::filesystem::path& wt) {
-    return std::ranges::any_of(r.quarantined, [&](const auto& p) {
-        return p.filename().string().ends_with("-" + wt.filename().string());
-    });
-}
-
-} // namespace
+using namespace lol::app::test;
 
 TEST_CASE("app: a merged worktree with something of its own is kept", "[app][worktree]") {
     Pruning p;
@@ -177,7 +84,7 @@ TEST_CASE("app: a merged worktree with something of its own is kept", "[app][wor
     }
 }
 
-TEST_CASE("app: a merged worktree holding only build output goes to the trash, never further",
+TEST_CASE("app: a merged worktree holding only build output goes to the trash, whole for a day",
           "[app][worktree]") {
     Pruning p;
     write_file(p.root / ".env", "TOKEN=x\n"); // copied into each worktree: the same bytes
@@ -209,14 +116,14 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, n
     }
     CHECK(p.git.git(p.root, {"worktree", "list"}).contains(".trash"));
 
-    // lol deletes none of it, and says nothing about what is in it.
+    // For a day it can be taken back as it was (app_worktree_trash_test.cpp has what comes then).
     const auto again = p.prune();
     CHECK(again.quarantined.empty());
+    CHECK(again.emptied.empty());
     REQUIRE(again.kept.size() == 2);
     for (const auto& [path, why] : again.kept) {
         CHECK(std::filesystem::exists(path));
-        CHECK(why == "it is in the trash; lol deletes no worktree. Look through it, then remove it "
-                     "yourself");
+        CHECK(why == "it came to the trash less than a day ago");
     }
 }
 
@@ -246,17 +153,7 @@ TEST_CASE("app: what begins in a worktree while it is looked at keeps it in plac
         kept = "a process is running inside it";
     }
 
-    struct Back { // of this process's own directory
-        fs::path was = fs::current_path();
-
-        Back() = default;
-        Back(const Back&) = delete;
-        Back& operator=(const Back&) = delete;
-        Back(Back&&) = delete;
-        Back& operator=(Back&&) = delete;
-
-        ~Back() { fs::current_path(was); }
-    } const back;
+    const Back back;
 
     const RunCommand racing = [&](std::span<const std::string> argv, const fs::path& cwd) {
         auto r = p.git.runner()(argv, cwd);

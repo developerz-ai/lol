@@ -17,6 +17,7 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -91,12 +92,12 @@ struct SetupCommand {
 
 // ---- pruning (07-storage.md § worktrees) -------------------------------------------------------
 
-// What a worktree moved to the trash may hold, ignored. Let go only on evidence that a build or a
-// run makes it again (an output its build tree's .ninja_log lists, one of CMake's or Ninja's own
-// files at that tree's root, lol's scratch `tmp/lol/` outside `tmp/lol/kept/`). Never let go, the
-// worktree stays where it is: an `.env*` anywhere (but the top-level copy lol -w made, same bytes
-// as the main checkout's) and `tmp/lol/kept/`, and anything else with no such evidence: the report
-// names the file. Nothing is copied anywhere.
+// What a merged worktree may hold, ignored, and still go to the trash: only what a build or a run
+// makes again, on evidence (an output its build tree's .ninja_log lists and that is no newer than
+// it, one of CMake's or Ninja's own files at that tree's root, lol's scratch `tmp/lol/` outside
+// `tmp/lol/kept/`), and the top-level `.env*` lol -w copied in, same bytes as the main checkout's.
+// With anything else in it, the worktree stays where it is: the report names the file. Nothing is
+// copied anywhere.
 
 struct PruneOptions {
     // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`);
@@ -107,21 +108,27 @@ struct PruneOptions {
     std::set<std::string, std::less<>> merged_heads{};
     // A live session lock holds this worktree (a `lol -w` window): it is kept.
     std::function<bool(const std::filesystem::path&)> in_use{};
+    // Ends the emptying of the trash between two files: the next prune goes on with it.
+    std::stop_token stop{};
+    // A worktree is emptied once it has been in the trash for a day.
+    std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
 };
 
 struct PruneReport {
     std::vector<std::filesystem::path> quarantined; // moved to .claude/worktrees/.trash/
+    std::vector<std::filesystem::path> emptied;     // in the trash for a day: now gone
     std::vector<std::pair<std::filesystem::path, std::string>> kept; // with why
 };
 
 // Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash.
-// lol deletes no worktree: what is in the trash is reported as kept. Safe =
-// all of: on a branch whose head is merged (reachable from the base, so every commit is on the
-// remote, or the head of a PR the forge merged), no commit made on no branch, no live session lock
-// and no process seen working inside it, and `git status --porcelain --ignored` showing nothing
-// ignored but build products. A `.env` that is byte for byte the main checkout's (the copy
-// `lol -w` made) may go too. A dirty, unmerged or unpushed worktree is never touched: it is
-// reported and left.
+// One that has been there for a day is emptied, file by file, of what is no only copy, and goes
+// when nothing else was in it; what stays there is reported as kept, its files named. No branch is
+// ever deleted. Safe = all of: on a branch whose head is merged (reachable from the base, so every
+// commit is on the remote, or the head of a PR the forge merged), no commit made on no branch, no
+// live session lock and no process seen working inside it, and `git status --porcelain --ignored`
+// showing nothing ignored but build products. A `.env` that is byte for byte the main checkout's
+// (the copy `lol -w` made) may go too. A dirty, unmerged or unpushed worktree is never touched: it
+// is reported and left.
 [[nodiscard]] std::expected<PruneReport, Error> prune_worktrees(
     const std::filesystem::path& repo_root, const PruneOptions& options, const RunCommand& run);
 

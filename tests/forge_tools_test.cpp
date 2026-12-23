@@ -73,8 +73,7 @@ std::string thread_page(int first, int n, int unresolved, const std::string& nex
     return boost::json::serialize(boost::json::object{
         {"data",
          {{"repository",
-           {{"pullRequest",
-             {{"reviewThreads", std::move(rt)}, {"comments", no_conversation()}}}}}}}});
+           {{"pullRequest", {{"reviewThreads", rt}, {"comments", no_conversation()}}}}}}}});
 }
 
 // status_green.json with its review threads replaced by these nodes (and more pages behind them).
@@ -1066,14 +1065,13 @@ std::string threads_of(const std::vector<ThreadSpec>& specs) {
              {{"nodes",
                boost::json::array{boost::json::object{{"viewerDidAuthor", t.last_ours}}}}}}});
     }
-    return boost::json::serialize(
-        boost::json::object{{"data",
-                             {{"repository",
-                               {{"pullRequest",
-                                 {{"reviewThreads",
-                                   {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}},
-                                    {"nodes", std::move(nodes)}}},
-                                  {"comments", no_conversation()}}}}}}}});
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository",
+           {{"pullRequest",
+             {{"reviewThreads",
+               {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}}, {"nodes", nodes}}},
+              {"comments", no_conversation()}}}}}}}});
 }
 
 // GitHub's answer when asked for these nodes by id; an id in `unknown` is a null beside an error.
@@ -2609,14 +2607,13 @@ std::string threads_on_files(int n, int files) {
                                             {"line", i + 1},
                                             {"comments", {{"nodes", boost::json::array{}}}}});
     }
-    return boost::json::serialize(
-        boost::json::object{{"data",
-                             {{"repository",
-                               {{"pullRequest",
-                                 {{"reviewThreads",
-                                   {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}},
-                                    {"nodes", std::move(nodes)}}},
-                                  {"comments", no_conversation()}}}}}}}});
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository",
+           {{"pullRequest",
+             {{"reviewThreads",
+               {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}}, {"nodes", nodes}}},
+              {"comments", no_conversation()}}}}}}}});
 }
 
 } // namespace
@@ -2999,6 +2996,7 @@ TEST_CASE("pr_write create on a branch with an open PR names it and what comes n
 namespace {
 
 using lol::tools::CheckRecord;
+using lol::tools::Still;
 
 // The body `gh pr create` or `gh pr edit` was given, read while the file is still there.
 class BodyGh final : public forge::GhRunner {
@@ -3075,6 +3073,11 @@ public:
 };
 
 struct ReceiptHarness {
+    static boost::asio::awaitable<std::vector<CheckRecord>>
+    recorded(std::vector<CheckRecord> record) {
+        co_return record;
+    }
+
     BodyGh gh;
     std::vector<CheckRecord> record;
     ToolHarness h;
@@ -3082,7 +3085,7 @@ struct ReceiptHarness {
     ReceiptHarness() {
         gh.state().now = gh.rest.state().now;
         h.services.gh = &gh;
-        h.services.checks = [this] { return record; };
+        h.services.checks = [this] { return recorded(record); };
         gh.rest.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
         gh.rest.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
         gh.rest.on_json({"resolveReviewThread"}, batch_ok('s', 1));
@@ -3114,15 +3117,27 @@ TEST_CASE("a PR lol opens ends with the checks it recorded, failed and stale one
     ReceiptHarness f;
     f.record = {{.command = "bin/check", .took = std::chrono::milliseconds(252'000)},
                 {.command = "npm test | cat", .exit = 1, .took = std::chrono::milliseconds(800)},
-                {.command = "make lint", .took = std::chrono::milliseconds(3'000), .stale = true}};
+                {.command = "make lint",
+                 .took = std::chrono::milliseconds(3'000),
+                 .still = Still::changed,
+                 .files = "src/a|b.cpp and 2 more"},
+                {.command = "make fmt", .still = Still::changed},
+                {.command = "make e2e", .still = Still::unknown, .files = "src/a.cpp"},
+                {.command = "make docs", .still = Still::unknown}};
     REQUIRE_FALSE(f.create("## Why\nthe parser\n").is_error);
     CHECK(f.gh.body == "## Why\nthe parser\n\n"
                        "<!-- lol:checks -->\n"
-                       "<details><summary>Checks lol ran: 2 passed, 1 failed, 1 stale</summary>\n\n"
+                       "<details><summary>Checks lol ran: 5 passed, 1 failed, 2 stale, 2 not "
+                       "known to hold</summary>\n\n"
                        "| Check | Result | Took |\n|---|---|---|\n"
                        "| `bin/check` | passed | 4m12s |\n"
                        "| `npm test \\| cat` | **failed** (exit 1) | 1s |\n"
-                       "| `make lint` | passed, stale: files changed after it | 3s |\n\n"
+                       "| `make lint` | passed, stale: `src/a\\|b.cpp and 2 more` changed after "
+                       "it | 3s |\n"
+                       "| `make fmt` | passed, stale: files changed after it | 0s |\n"
+                       "| `make e2e` | passed, not known whether it still holds: `src/a.cpp` "
+                       "changed while it ran | 0s |\n"
+                       "| `make docs` | passed, not known whether it still holds | 0s |\n\n"
                        "Recorded by lol when each command ended.\n"
                        "</details>\n"
                        "<!-- /lol:checks -->\n");
@@ -3224,6 +3239,21 @@ TEST_CASE("the receipt stays out of other people's PRs, and never fails the call
     CHECK(has(r.content, "the checks in the PR's body were not updated: "));
 }
 
+TEST_CASE("a stop while lol looks at the checks does not lose what GitHub did before it",
+          "[tools][forge]") {
+    // Failure first: an Esc just after a merge, and the merge was told as cancelled.
+    ReceiptHarness f;
+    f.gh.body = "the body";
+    f.h.services.checks = []() -> boost::asio::awaitable<std::vector<CheckRecord>> {
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+        co_return std::vector<CheckRecord>{};
+    };
+    const auto r = f.reply();
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "the checks in the PR's body were not updated: stopped"));
+}
+
 TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tools][forge]") {
     std::vector<CheckRecord> many;
     for (int i = 0; i < 11; ++i) {
@@ -3238,7 +3268,8 @@ TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tool
         {.command = std::string("/ho") + "me/alice/run.sh", .exit = 2},
         {.command = "deploy plainkeyvalue1234"},
         {.command = "a `b`\nsecond line"},
-        {.command = std::string(300, 'x')}};
+        {.command = std::string(300, 'x')},
+        {.command = "make t", .still = Still::changed, .files = "plainkeyvalue1234.txt"}};
     const std::vector<std::string> keys{"plainkeyvalue1234"};
     const lol::config::Scrubber scrubber{keys};
     const auto s = forge::render_receipt(bad, &scrubber);
@@ -3248,6 +3279,7 @@ TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tool
     CHECK(has(s, "| (not shown: it names something private) | **failed** (exit 2) |"));
     CHECK(has(s, "| `` a `b` … `` |"));
     CHECK(has(s, std::string(120, 'x') + "…`"));
+    CHECK(has(s, "| `make t` | passed, stale: files changed after it |"));
     CHECK(forge::render_receipt({}).empty());
 }
 

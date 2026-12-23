@@ -1,6 +1,6 @@
 # Reviews and CI
 
-lol takes its pull requests to the merge by itself. This needs a GitHub remote and a logged-in `gh`; check with `gh auth status`. Without them, lol stops at a commit.
+lol takes its pull requests to the merge by itself. This needs a GitHub remote and a logged-in `gh`; check with `gh auth status`. Without them, lol pushes the commit to the remote there is, and with no remote it stops at the commit.
 
 ## What it does
 1. Opens the pull request, ready for review. Its text ends with a folded table, `Checks lol ran`: each command, its result and how long it took, as lol recorded them, not as the model tells it.

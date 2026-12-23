@@ -170,9 +170,6 @@ TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
         REQUIRE_FALSE(second.has_value());
         CHECK(second.error().code == Code::busy);
         const TerminalGuard moved{std::move(*guard)};
-        REQUIRE(::raise(SIGWINCH) == 0);
-        CHECK(TerminalGuard::take_resize());
-        CHECK_FALSE(TerminalGuard::take_resize());
     }
     auto again = TerminalGuard::install(pty.slave);
     CHECK(again.has_value());

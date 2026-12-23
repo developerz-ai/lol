@@ -113,10 +113,10 @@ std::vector<std::string> child_env(const SecretEnv* secrets) {
     return env;
 }
 
-// Keeps the first kOutputCap bytes of stdout and the last kErrorTail bytes of stderr.
-void keep(CommandResult& result, bool is_out, std::string_view chunk) {
+// Keeps the first `out_cap` bytes of stdout and the last kErrorTail bytes of stderr.
+void keep(CommandResult& result, bool is_out, std::string_view chunk, std::size_t out_cap) {
     if (is_out) {
-        const auto room = kOutputCap - std::min(kOutputCap, result.out.size());
+        const auto room = out_cap - std::min(out_cap, result.out.size());
         result.out.append(chunk.substr(0, room));
         result.truncated = result.truncated || chunk.size() > room;
         return;
@@ -142,8 +142,12 @@ std::expected<bool, std::string> has_exited(pid_t pid) {
 // Reads both pipes to EOF, or until kLastOutput after `group`'s leader exited: a helper it left
 // running (`server &`) may hold them for ever; after a stop, until the deadline. An error is a
 // deadline or a stop request (""), or a failed poll (its text).
-std::expected<void, std::string>
-drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& result) {
+std::expected<void, std::string> drain(int out_fd,
+                                       int err_fd,
+                                       pid_t group,
+                                       Deadline& deadline,
+                                       CommandResult& result,
+                                       std::size_t out_cap) {
     std::array<char, 16384> buf{};
     std::array<pollfd, 2> fds{pollfd{.fd = out_fd, .events = POLLIN, .revents = 0},
                               pollfd{.fd = err_fd, .events = POLLIN, .revents = 0}};
@@ -179,7 +183,10 @@ drain(int out_fd, int err_fd, pid_t group, Deadline& deadline, CommandResult& re
             }
             const auto n = ::read(fds[i].fd, buf.data(), buf.size());
             if (n > 0) {
-                keep(result, i == 0, std::string_view{buf.data(), static_cast<std::size_t>(n)});
+                keep(result,
+                     i == 0,
+                     std::string_view{buf.data(), static_cast<std::size_t>(n)},
+                     out_cap);
             } else if (n == 0 || errno != EINTR) {
                 fds[i].fd = -1;
                 --open;
@@ -253,7 +260,8 @@ std::expected<CommandResult, std::string> run_command(std::span<const std::strin
 
     CommandResult result;
     Deadline deadline{timeout, owner};
-    const auto drained = drain(out_read.get(), err_read.get(), pid, deadline, result);
+    const auto drained =
+        drain(out_read.get(), err_read.get(), pid, deadline, result, owner.out_cap);
     // The exit is bounded by the same deadline: a child that closed its output early (a setup
     // script logging to a file) still cannot outlive it.
     std::expected<bool, std::string> exited = false;

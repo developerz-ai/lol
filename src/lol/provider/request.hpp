@@ -34,6 +34,10 @@ struct Request {
     std::vector<ToolDef> tools{};
     std::int64_t max_tokens = 16384;
     Reasoning reasoning = Reasoning::off;
+    // The model list says this model can think: then `off` has to be said (left out, most think at
+    // their dearest level). False: unknown or it cannot, and no reasoning parameter is sent for
+    // `off`. The router sets it per target.
+    bool reasons = false;
     // Whoever spawned the agent chose `reasoning` (`task {thinking}`), off included: no default
     // by tier and role replaces it.
     bool reasoning_chosen = false;

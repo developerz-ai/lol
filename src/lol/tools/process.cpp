@@ -28,7 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -182,6 +183,20 @@ bool group_alive(pid_t pgid, bool scan = true) noexcept {
 // The kill ladders poll every kPoll / 5; a /proc scan every kScanEvery polls is enough to tell a
 // group of zombies from a live one.
 constexpr int kScanEvery = 10;
+
+// The other process groups of the session `leader` leads: `timeout` and a shell with job control
+// make them, and a signal to the leader's never gets there.
+std::vector<pid_t> other_groups(pid_t leader);
+
+bool any_alive(std::span<const pid_t> groups, bool scan) noexcept {
+    return std::ranges::any_of(groups, [scan](pid_t g) { return group_alive(g, scan); });
+}
+
+void signal_all(std::span<const pid_t> groups, int sig) noexcept {
+    for (const auto g : groups) {
+        (void)::kill(-g, sig);
+    }
+}
 
 void signal_group(pid_t pid, int sig) noexcept {
     (void)::kill(-pid, sig); // ESRCH: already gone, which is the goal
@@ -359,6 +374,13 @@ bool Child::try_reap() noexcept {
     if (exit_code_) {
         return true;
     }
+    siginfo_t info{};
+    if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+        if (info.si_signo == 0) {
+            return false; // it runs
+        }
+        others_ = other_groups(pid_); // until the leader is reaped, its number is nobody else's
+    }
     int status = 0;
     const pid_t r = ::waitpid(pid_, &status, WNOHANG);
     if (r == pid_) {
@@ -383,6 +405,9 @@ bool Child::group_gone(bool scan) noexcept {
     // Bounded anyway, since this also runs in the destructor.
     for (int i = 0; i < 100 && !try_reap(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (any_alive(others_, scan)) { // known since the leader was found to have exited
+        return false;
     }
     group_done_ = exit_code_.has_value();
     if (exit_code_ && token_) {
@@ -453,7 +478,9 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
         co_return KillOutcome::gone;
     }
     killed_by_us_ = true;
+    others_ = other_groups(pid_); // not gone: the number is the session's own
     signal_group(pid_, SIGTERM);
+    signal_all(others_, SIGTERM);
     asio::steady_timer t(executor_);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -464,7 +491,9 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
             co_return KillOutcome::killed;
         }
     }
+    others_ = other_groups(pid_); // anew: it may have made more
     signal_group(pid_, SIGKILL);
+    signal_all(others_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
@@ -483,7 +512,9 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
         return KillOutcome::gone;
     }
     killed_by_us_ = true;
+    others_ = other_groups(pid_); // not gone: the number is the session's own
     signal_group(pid_, SIGTERM);
+    signal_all(others_, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
@@ -492,7 +523,9 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
             return KillOutcome::killed;
         }
     }
+    others_ = other_groups(pid_); // anew: it may have made more
     signal_group(pid_, SIGKILL);
+    signal_all(others_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
@@ -505,21 +538,25 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
 }
 
 KillOutcome Child::signal_tree_sync(std::chrono::milliseconds grace) const noexcept {
-    if (!group_alive(pid_)) {
+    auto others = other_groups(pid_);
+    if (!group_alive(pid_) && others.empty()) {
         return KillOutcome::gone;
     }
     signal_group(pid_, SIGTERM);
+    signal_all(others, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
-        if (!group_alive(pid_, n % kScanEvery == 0)) {
+        if (!group_alive(pid_, n % kScanEvery == 0) && !any_alive(others, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
     }
+    others = other_groups(pid_); // looked up anew: a number may be another's by now
     signal_group(pid_, SIGKILL);
+    signal_all(others, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
-        if (!group_alive(pid_, n % kScanEvery == 0)) {
+        if (!group_alive(pid_, n % kScanEvery == 0) && !any_alive(others, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
         std::this_thread::sleep_for(kPoll / 5);
@@ -612,19 +649,33 @@ asio::awaitable<void> feed(std::shared_ptr<Child> child, std::shared_ptr<std::st
 
 // Past the timer: the ladder, then both read ends closed, so a reader blocked on a pipe that a
 // process outside the group still holds returns too. A silence timer is pushed back by every read
-// (which cancels this wait): it only fires once its expiry has really passed. Every coroutine of
-// one run_command runs on the same executor, so closing here does not race the reads.
+// (which cancels this wait): it only fires once its expiry has really passed, and `silence` (zero:
+// a deadline) starts again for a command that worked meanwhile. Every coroutine of one run_command
+// runs on the same executor, so closing here does not race the reads.
 asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
                                     std::shared_ptr<asio::steady_timer> timer,
-                                    std::shared_ptr<bool> done) {
-    for (;;) {
+                                    std::shared_ptr<bool> done,
+                                    std::chrono::milliseconds silence) {
+    Used before;
+    for (int windows = 1;;) {
         (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
         if (*done) {
             co_return; // the command finished first
         }
-        if (std::chrono::steady_clock::now() >= timer->expiry()) {
+        if (std::chrono::steady_clock::now() < timer->expiry()) {
+            windows = 1; // it said something
+            continue;
+        }
+        const auto live = weak.lock();
+        if (silence.count() == 0 || !live || live->reaped() || windows++ == kWorkingSilences) {
             break;
         }
+        const auto now = used_by(live->pid());
+        if (!worked(before, now, silence)) {
+            break;
+        }
+        before = now;
+        timer->expires_after(silence);
     }
     auto child = weak.lock();
     if (!child) {
@@ -666,7 +717,11 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     auto err = std::make_shared<ErrTail>(ex);
     asio::co_spawn(
         ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
-    asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline, guard.done), asio::detached);
+    asio::co_spawn(
+        ex,
+        deadline_kill(
+            guard.child, guard.deadline, guard.done, idle ? limit : std::chrono::milliseconds(0)),
+        asio::detached);
     if (spec.stdin_pipe) {
         asio::co_spawn(
             ex, feed(guard.child, std::make_shared<std::string>(std::move(input))), asio::detached);
@@ -694,7 +749,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
         co_return ran;
     }
     const auto timed_out = [&] {
-        return idle ? std::format("{}: killed after {} ms without output (silence)",
+        return idle ? std::format("{}: killed after {} ms without output or work (silence)",
                                   spec.argv.front(),
                                   limit.count())
                     : std::format(
@@ -765,69 +820,165 @@ stream_command(SpawnSpec spec,
 
 namespace {
 
-// /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may contain spaces and parens.
+// Of /proc/<pid>/stat, "pid (comm) state ppid pgrp session …"; comm may contain spaces and parens.
 struct Stat {
     char state = '?';
     pid_t ppid = 0;
     pid_t pgrp = 0;
+    pid_t session = 0;
+    std::uint64_t ticks = 0;   // of CPU: its own and those of the children it waited for
+    std::uint64_t started = 0; // with the pid, what tells it from a later process of that number
 };
 
-std::optional<Stat> read_stat(pid_t pid) {
-    std::ifstream f(std::format("/proc/{}/stat", pid));
-    std::string line;
-    if (!std::getline(f, line)) {
-        return std::nullopt;
-    }
+std::optional<Stat> parse_stat(std::string_view line) {
     const auto close = line.rfind(')');
-    if (close == std::string::npos || close + 2 >= line.size()) {
+    if (close == std::string_view::npos || close + 4 >= line.size()) {
         return std::nullopt;
     }
     Stat s;
     s.state = line[close + 2];
-    std::string_view rest(line);
-    rest.remove_prefix(close + 4);
-    auto next_int = [&rest]() {
-        pid_t v = 0;
-        const auto r = std::from_chars(rest.data(), rest.data() + rest.size(), v);
-        rest.remove_prefix(static_cast<std::size_t>(r.ptr - rest.data()));
-        if (!rest.empty()) {
-            rest.remove_prefix(1);
+    std::string_view rest = line.substr(close + 4);
+    std::array<std::int64_t, 23> field{}; // numbered as proc(5) does
+    for (std::size_t n = 4; n < field.size(); ++n) {
+        const auto r = std::from_chars(rest.data(), rest.data() + rest.size(), field.at(n));
+        if (r.ec != std::errc{}) {
+            return std::nullopt;
         }
-        return v;
-    };
-    s.ppid = next_int();
-    s.pgrp = next_int();
+        rest.remove_prefix(
+            std::min(static_cast<std::size_t>(r.ptr - rest.data()) + 1, rest.size()));
+    }
+    s.ppid = static_cast<pid_t>(field[4]);
+    s.pgrp = static_cast<pid_t>(field[5]);
+    s.session = static_cast<pid_t>(field[6]);
+    s.ticks = static_cast<std::uint64_t>(field[14] + field[15] + field[16] + field[17]);
+    s.started = static_cast<std::uint64_t>(field[22]);
     return s;
 }
 
-template <typename Pred>
-std::vector<pid_t> scan_proc(Pred pred) {
-    std::vector<pid_t> out;
+// A small file of the directory `dir`; empty when it is gone or not ours to read.
+std::string read_at(int dir, const char* name) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): openat
+    const UniqueFd fd(::openat(dir, name, O_RDONLY | O_CLOEXEC));
+    std::string out;
+    std::array<char, 1024> buf{};
+    while (fd) {
+        const auto n = ::read(fd.get(), buf.data(), buf.size());
+        if (n > 0) {
+            out.append(buf.data(), static_cast<std::size_t>(n));
+        } else if (n == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    return out;
+}
+
+// The directory is the process's own: what is read through it is never that of a later process with
+// its number.
+UniqueFd open_proc(pid_t pid) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open
+    return UniqueFd(
+        ::open(std::format("/proc/{}", pid).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+}
+
+std::map<pid_t, Stat> processes() {
+    std::map<pid_t, Stat> out;
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc", ec)) {
-        const auto name = e.path().filename().string();
+    for (std::filesystem::directory_iterator it("/proc", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        const auto name = it->path().filename().string();
         pid_t pid = 0;
         const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
         if (r.ec != std::errc{} || r.ptr != name.data() + name.size()) {
             continue;
         }
-        if (const auto s = read_stat(pid); s && pred(*s)) {
+        if (const auto s = parse_stat(read_at(AT_FDCWD, std::format("/proc/{}/stat", pid).c_str()));
+            s) {
+            out.emplace(pid, *s);
+        }
+    }
+    return out;
+}
+
+template <typename Pred>
+std::vector<pid_t> pids_where(Pred pred) {
+    std::vector<pid_t> out;
+    for (const auto& [pid, stat] : processes()) {
+        if (pred(stat)) {
             out.push_back(pid);
         }
     }
     return out;
 }
 
+std::vector<pid_t> other_groups(pid_t leader) {
+    std::set<pid_t> out;
+    for (const auto& [pid, stat] : processes()) {
+        if (stat.session == leader && stat.pgrp != leader && stat.state != 'Z') {
+            out.insert(stat.pgrp);
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
+// `wchar` of /proc/<pid>/io, that of the children it waited for included.
+std::uint64_t written_in(std::string_view io) {
+    constexpr std::string_view kKey = "wchar: ";
+    std::uint64_t bytes = 0;
+    if (const auto at = io.find(kKey); at != std::string_view::npos) {
+        const auto value = io.substr(at + kKey.size());
+        (void)std::from_chars(value.data(), value.data() + value.size(), bytes);
+    }
+    return bytes;
+}
+
 } // namespace
+
+Used used_by(pid_t leader) {
+    const auto all = processes();
+    // The session, not the group: `timeout` runs its command in a group of its own.
+    std::set<pid_t> ours;
+    for (std::size_t before = 1; before != ours.size();) {
+        before = ours.size();
+        for (const auto& [pid, stat] : all) {
+            if (stat.session == leader || ours.contains(stat.ppid)) {
+                ours.insert(pid);
+            }
+        }
+    }
+    std::uint64_t ticks = 0;
+    Used out;
+    for (const auto pid : ours) {
+        const auto dir = open_proc(pid);
+        const auto now = dir ? parse_stat(read_at(dir.get(), "stat")) : std::nullopt;
+        if (now && now->started == all.at(pid).started) {
+            ticks += now->ticks;
+            out.written += written_in(read_at(dir.get(), "io"));
+        }
+    }
+    static const auto per_second = static_cast<std::uint64_t>(std::max(::sysconf(_SC_CLK_TCK), 1L));
+    out.cpu = std::chrono::milliseconds(ticks * 1000 / per_second);
+    return out;
+}
+
+bool worked(const Used& before, const Used& now, std::chrono::milliseconds apart) noexcept {
+    // Less than before is work too: a process nobody waited for has ended and took its numbers
+    // along. A group that only waits changes neither way.
+    const auto cpu = std::max(now.cpu, before.cpu) - std::min(now.cpu, before.cpu);
+    const auto written =
+        std::max(now.written, before.written) - std::min(now.written, before.written);
+    // A twentieth of a core (a loop that asks `curl` every second takes a fiftieth), or 16 KB
+    // written a second (a slow download).
+    return cpu * 20 >= apart || written >= 16 * static_cast<std::uint64_t>(apart.count());
+}
 
 std::vector<pid_t> group_members(pid_t pgid) {
     // zombies are dead: whoever parents them reaps them (zombie_children() checks ours)
-    return scan_proc([pgid](const Stat& s) { return s.pgrp == pgid && s.state != 'Z'; });
+    return pids_where([pgid](const Stat& s) { return s.pgrp == pgid && s.state != 'Z'; });
 }
 
 std::vector<pid_t> zombie_children() {
     const pid_t self = ::getpid();
-    return scan_proc([self](const Stat& s) { return s.ppid == self && s.state == 'Z'; });
+    return pids_where([self](const Stat& s) { return s.ppid == self && s.state == 'Z'; });
 }
 
 namespace {

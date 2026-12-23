@@ -41,7 +41,7 @@ jobs:
           case $code in
             0) ;;
             3) echo "::error::lol stopped at --max-cost; the report says how far it got" ;;
-            4) echo "::error::lol needs an answer: the questions are in the job summary" ;;
+            4) ;; # lol wrote its questions as an error on this page itself
             *) echo "::error::lol exited $code" ;;
           esac
           exit $code
@@ -52,7 +52,7 @@ jobs:
 - **Not an admin.** lol merges past a branch rule only a person can meet (a required approval) when the token's user is an admin of the repo ([Reviews and CI](reviews-and-ci.md#when-it-stops)). Where an approval must hold, give it a user without admin rights.
 - **`TASK` through `env`**, never `${{ inputs.task }}` inside the script: written there, the text becomes part of the shell script.
 - **`</dev/null`**: lol reads stdin to its end, and a runner may never close it.
-- **`--max-cost`**: a cap in USD for the whole run; there is none unless you set one. It needs a model with a known price ([Models and cost](models-and-cost.md#set-a-limit)). `--max-turns` caps the main agent's replies instead.
+- **`--max-cost`**: a cap in USD for this command; there is none unless you set one. A run you take up again starts a new count, and lol says on stderr what it cost before. It needs a model with a known price ([Models and cost](models-and-cost.md#set-a-limit)). `--max-turns` caps the main agent's replies instead.
 - **`timeout-minutes`**: a provider that goes down after it has answered makes lol wait until it is back, without end. The job's timeout is the bound.
 - **The provider key** is a repository secret; any variable from [Start](start.md#give-it-a-key) works, and `lol init` is not needed. For a router or another URL, write `~/.lol/config.toml` in a step before ([Providers](providers.md)).
 
@@ -62,6 +62,11 @@ jobs:
 | 0 | done and verified | nothing |
 | 3 | `--max-cost` or `--max-turns` reached | read the report, then run again with a higher cap |
 | 4 | lol stopped to ask: something only you can settle (a key, a service, a choice the repo can't make) | answer in the task and run again |
+
+In a GitHub Actions job lol puts its questions on the job's page itself, as an error annotation, with this line on stderr. So does a run that only you can unblock, such as one whose key was refused:
+```
+::error title=lol stopped to ask::1. Which host serves the docs?%0A   options: GitHub Pages (recommended) · Netlify%0A   why: the deploy job differs
+```
 
 On your own machine, an exit 4 goes on with the command lol prints, your answers in it. A CI runner starts with an empty `~/.lol` each time, so there is no session to continue: run the job again with the answers written into the task ("deploy the docs site to GitHub Pages").
 

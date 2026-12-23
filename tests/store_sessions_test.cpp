@@ -793,6 +793,41 @@ TEST_CASE(
     CHECK_FALSE(messages::list(f.db, id).value()[0].repaired);
 }
 
+TEST_CASE("usage: a run's bill is what the session recorded after its mark, by model", "[store]") {
+    Fixture f;
+    const auto id = used(f, in_repo("/r"));
+    const auto other = used(f, in_repo("/r"));
+    CHECK(usage::newest(f.db, id).value() == 0);
+    CHECK(usage::since(f.db, id, 0).value().empty());
+    REQUIRE(usage::record(f.db, usage_of(id, 100, 0.5), f.clock.at()));
+    const auto mark = usage::newest(f.db, id).value();
+    CHECK(usage::since(f.db, id, mark).value().empty());
+
+    // Another session's rows are no part of it, and their deletion hides none of its own: SQLite
+    // gives out the highest id anew.
+    REQUIRE(usage::record(f.db, usage_of(other, 1000, 9.0), f.clock.at()));
+    REQUIRE(sessions::remove(f.db, other));
+    auto worker = usage_of(id, 200, 0.25);
+    worker.subagent = true;
+    REQUIRE(usage::record(f.db, worker, f.clock.at()));
+    REQUIRE(usage::record(f.db, usage_of(id, 20, 0.5), f.clock.at()));
+    auto bill = usage::since(f.db, id, mark).value();
+    REQUIRE(bill.size() == 1);
+    CHECK(bill[0].tokens == Tokens{.in = 220, .out = 110, .cached = 55});
+    CHECK(bill[0].cost_usd == 0.75);
+
+    // One reply of unknown price, and the model's sum is unknown; another model's is not.
+    REQUIRE(usage::record(f.db, usage_of(id, 4, std::nullopt), f.clock.at()));
+    auto judge = usage_of(id, 8, 0.125);
+    judge.model = "z";
+    REQUIRE(usage::record(f.db, judge, f.clock.at()));
+    bill = usage::since(f.db, id, mark).value();
+    REQUIRE(bill.size() == 2);
+    CHECK(bill[0].tokens.in == 224);
+    CHECK_FALSE(bill[0].cost_usd);
+    CHECK(bill[1].cost_usd == 0.125);
+}
+
 TEST_CASE("usage: a worker's usage on its lead's row counts as the subagents' share", "[store]") {
     Fixture f;
     const auto main = used(f, in_repo("/r"));

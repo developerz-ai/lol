@@ -3,6 +3,8 @@
 #include "lol/guards/guards.hpp"
 #include "lol/tools/forge/body_file.hpp"
 
+#include <boost/system/system_error.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <format>
@@ -95,6 +97,18 @@ asio::awaitable<std::expected<std::string, std::string>> body_under(
     co_return std::unexpected(std::string("GitHub shows no earlier text"));
 }
 
+// Whether it is of the files as they are now, after its result.
+std::string standing(const CheckRecord& c, const config::Scrubber* known) {
+    const bool named = !c.files.empty() && !guards::scan_public_text(c.files, known);
+    if (c.still == Still::changed) {
+        return std::format(", stale: {} changed after it", named ? cell(c.files) : "files");
+    }
+    return c.still == Still::holds ? ""
+           : named ? std::format(", not known whether it still holds: {} changed while it ran",
+                                 cell(c.files))
+                   : ", not known whether it still holds";
+}
+
 } // namespace
 
 std::string render_receipt(std::span<const CheckRecord> checks, const config::Scrubber* known) {
@@ -104,10 +118,12 @@ std::string render_receipt(std::span<const CheckRecord> checks, const config::Sc
     std::string rows;
     std::size_t failed = 0;
     std::size_t stale = 0;
+    std::size_t unknown = 0;
     for (std::size_t i = 0; i < checks.size(); ++i) {
         const auto& c = checks[i];
         failed += c.exit != 0 ? 1U : 0U;
-        stale += c.stale ? 1U : 0U;
+        stale += c.still == Still::changed ? 1U : 0U;
+        unknown += c.still == Still::unknown ? 1U : 0U;
         if (i >= kReceiptRows) {
             continue;
         }
@@ -116,7 +132,7 @@ std::string render_receipt(std::span<const CheckRecord> checks, const config::Sc
                             secret ? "(not shown: it names something private)" : cell(c.command),
                             c.exit == 0 ? std::string("passed")
                                         : std::format("**failed** (exit {})", c.exit),
-                            c.stale ? ", stale: files changed after it" : "",
+                            standing(c, known),
                             took(c.took));
     }
     std::string sum = std::format("{} passed", checks.size() - failed);
@@ -125,6 +141,9 @@ std::string render_receipt(std::span<const CheckRecord> checks, const config::Sc
     }
     if (stale > 0) {
         sum += std::format(", {} stale", stale);
+    }
+    if (unknown > 0) {
+        sum += std::format(", {} not known to hold", unknown);
     }
     if (checks.size() > kReceiptRows) {
         rows += std::format("\n\n… and {} more", checks.size() - kReceiptRows);
@@ -164,14 +183,21 @@ asio::awaitable<std::string> refresh_receipt(GhRunner& gh, std::int64_t pr, cons
     if (!ctx.services.checks) {
         co_return std::string();
     }
-    const auto receipt = render_receipt(ctx.services.checks(),
-                                        ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
-    if (receipt.empty() || gh.state().receipt(pr) == receipt) {
-        co_return std::string(); // nothing recorded, or nothing new
-    }
     const auto not_updated = [](std::string_view why) {
         return std::format("\nthe checks in the PR's body were not updated: {}", why);
     };
+    std::vector<CheckRecord> checks;
+    try {
+        checks = co_await ctx.services.checks();
+    } catch (const boost::system::system_error&) {
+        // An Esc: what GitHub did before this (a merge, the answers) is done, and is told.
+        co_return not_updated("stopped");
+    }
+    const auto receipt =
+        render_receipt(checks, ctx.services.scrubber ? ctx.services.scrubber() : nullptr);
+    if (receipt.empty() || gh.state().receipt(pr) == receipt) {
+        co_return std::string(); // nothing recorded, or nothing new
+    }
     auto v = co_await run_json(
         gh,
         pr_query("query($owner: String!, $name: String!, $number: Int!) { repository(owner: "

@@ -102,12 +102,15 @@ public:
 
     [[nodiscard]] bool killed_by_us() const noexcept { return killed_by_us_; }
 
+    // Nothing the command started is left: neither its group nor another group of its session.
+    [[nodiscard]] bool gone() noexcept { return group_gone(); }
+
 private:
     Child(const boost::asio::any_io_executor& executor, pid_t pid);
     bool try_reap() noexcept;
-    // True when no live process of the group is left; then reports the exit once (hooks.on_exit).
-    // Latched once the leader is reaped too: the numeric id may be reused by an unrelated group
-    // afterwards, so it is never probed or signalled again.
+    // True when no live process of the group, nor of others_, is left; then reports the exit once
+    // (hooks.on_exit). Latched once the leader is reaped too: the numeric id may be reused by an
+    // unrelated group afterwards, so it is never probed or signalled again.
     bool group_gone(bool scan = true) noexcept; // scan: also read /proc (zombies are not alive)
     void record_status(int status) noexcept;
 
@@ -124,6 +127,8 @@ private:
     std::function<void(std::uint64_t)> on_exit_;
     std::optional<std::uint64_t> token_;
     bool group_done_ = false;
+    // The session's other groups (`timeout` makes one), as of the leader's exit or the last signal.
+    std::vector<pid_t> others_;
 };
 
 struct CommandOutput {
@@ -150,11 +155,29 @@ struct StreamEnd {
 
 // A helper whose output is consumed as it comes and never held whole (rg, a large git diff):
 // on_out gets each chunk of stdout and returns false once it has enough, which kills the command.
-// No wall-clock limit: killed only after `silence` without new output (an error then).
+// No wall-clock limit: killed only after `silence` without new output or work (an error then).
 [[nodiscard]] boost::asio::awaitable<std::expected<StreamEnd, std::string>>
 stream_command(SpawnSpec spec,
                std::function<bool(std::string_view)> on_out,
                std::chrono::milliseconds silence);
+
+// What a command has used so far.
+struct Used {
+    std::chrono::milliseconds cpu{0};
+    std::uint64_t written = 0; // bytes, to files, pipes and sockets
+};
+
+// By every process of the session `leader` leads (a Child's pid) and every descendant of one, from
+// /proc. A child its parent has waited for is in the parent's numbers, so one that came and went
+// between two looks counts. `leader` is not reaped yet: after that its number may be another's.
+[[nodiscard]] Used used_by(pid_t leader);
+// Whether a command that says nothing is at work, by two looks `apart` from each other: a slow
+// script, a loop of test runs, a download. One that waits (a sleep, a prompt, a poll loop) is not.
+[[nodiscard]] bool
+worked(const Used& before, const Used& now, std::chrono::milliseconds apart) noexcept;
+// A silent command at work is let live for this many silence windows: a loop that never ends works
+// too.
+inline constexpr int kWorkingSilences = 15;
 
 // Living (non-zombie) pids whose process group is pgid, from /proc: what a test or the reaper
 // checks for survivors.

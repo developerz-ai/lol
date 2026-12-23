@@ -925,8 +925,7 @@ public:
     }
 
     boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
-    stream(lol::net::Request /*request*/,
-           std::function<bool(std::span<const char>)> on_chunk) override {
+    stream(lol::net::Request /*request*/, lol::net::OnChunk on_chunk) override {
         ++calls;
         on_chunk(std::span<const char>(body_.data(), body_.size()));
         co_return std::unexpected(net_error(lol::net::Code::timeout, "idle timeout"));

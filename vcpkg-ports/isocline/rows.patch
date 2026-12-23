@@ -1,0 +1,241 @@
+isocline: the rows it draws in are its own, and the application knows where they are.
+Applies after key-handler.patch and paste.patch.
+
+Why: lol keeps a rule, a status line and the agents' rows under the input and prints above it
+(docs/idea/10-ui.md § Implementation). Tab's menu was drawn over them and closing it left them
+blank; a long input was drawn over them too, and the key help and the list of all completions
+scrolled the screen. After a resize lol had to guess which row the cursor was in, as the editor did
+not say.
+
+What: `ic_set_rows_handler(fn, arg)`: `fn` runs around each drawing of the editor, hears what it
+draws, how many rows that takes and where the cursor is, and says how many rows there are.
+`ic_set_cursor_handler(fn, arg)`: `fn(row, col, arg)` gets the terminal's answer to `ESC [ 6 n`.
+Such an answer, like a resize, leaves an open menu open. With no handler set, the editor draws as
+before, but for two repairs: completions stay in the order they were added (they were sorted by
+length), and a terminal that is gone ends the input instead of being read for ever.
+
+diff --git a/include/isocline.h b/include/isocline.h
+index e2dc776..937f31f 100644
+--- a/include/isocline.h
++++ b/include/isocline.h
+@@ -319,6 +319,25 @@ typedef ic_key_action_t (ic_key_handler_fun_t)(long key, const char* input, void
+ /// Set the key handler (NULL removes it). There is one per process, like the highlighter.
+ void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg);
+ 
++/// A rows handler keeps the rows the editor draws in apart from what the application shows around
++/// them. It is called before the editor draws, with the `input`, the most `rows` it is about to
++/// write or clear (those of the input and of a menu under it) and `row` -1, and after it, with the
++/// rows there are now and where in them the cursor is (0-based). It returns the most rows the
++/// editor may use, and may write to the terminal when it leaves the cursor in the same place of the
++/// editor's rows. With a handler set, the editor writes nothing outside them: no key help, no list
++/// of all completions.
++typedef long (ic_rows_handler_fun_t)(const char* input, long rows, long row, long col, void* arg);
++
++/// Set the rows handler (NULL removes it).
++void ic_set_rows_handler(ic_rows_handler_fun_t* handler, void* arg);
++
++/// A cursor handler gets the terminal's answer when the application asked it where the cursor is
++/// (`ESC [ 6 n`) while the editor reads: 1-based, and no key for the editor.
++typedef void (ic_cursor_handler_fun_t)(long row, long col, void* arg);
++
++/// Set the cursor handler (NULL removes it).
++void ic_set_cursor_handler(ic_cursor_handler_fun_t* handler, void* arg);
++
+ /// From a key handler that returns IC_KEY_HANDLED: replace the input being edited with `text`
+ /// (the cursor goes to its end), e.g. to take back a message the application had queued.
+ void ic_set_input(const char* text);
+diff --git a/src/editline.c b/src/editline.c
+index d5504f5..1982e54 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -305,7 +305,11 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+   debug_msg("edit: refresh: rows %zd, cursor: %zd,%zd (previous rows %zd, cursor row %zd)\n", rows, rc.row, rc.col, eb->cur_rows, eb->cur_row);
+   
+   // only render at most terminal height rows
+-  const ssize_t termh = term_get_height(env->term);
++  ssize_t termh = term_get_height(env->term);
++  if (env->rows_handler != NULL) {
++    const long room = env->rows_handler(sbuf_string(eb->input), (long)(rows > eb->cur_rows ? rows : eb->cur_rows), -1, 0, env->rows_handler_arg);
++    if (room > 0 && room < termh) termh = room;
++  }
+   ssize_t first_row = 0;                 // first visible row 
+   ssize_t last_row = rows - 1;           // last visible row
+   if (rows > termh) {
+@@ -325,7 +329,7 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+ 
+   // render rows
+   edit_refresh_rows( env, eb, eb->input, eb->attrs, promptw, cpromptw, false, first_row, last_row );  
+-  if (rows_extra > 0) {
++  if (rows_extra > 0 && last_row >= rows_input) {
+     assert(extra != NULL);
+     const ssize_t first_rowx = (first_row > rows_input ? first_row - rows_input : 0);
+     const ssize_t last_rowx = last_row - rows_input; assert(last_rowx >= 0);
+@@ -365,6 +369,9 @@ static void edit_refresh(ic_env_t* env, editor_t* eb)
+   // update previous
+   eb->cur_rows = rows;
+   eb->cur_row = rc.row;
++  if (env->rows_handler != NULL) {
++    env->rows_handler(sbuf_string(eb->input), (long)rows, (long)rc.row, (long)(rc.col + (rc.row == 0 ? promptw : cpromptw)), env->rows_handler_arg);
++  }
+ }
+ 
+ // clear current output
+diff --git a/src/editline_completion.c b/src/editline_completion.c
+index 10c8ec0..bd5c0e2 100644
+--- a/src/editline_completion.c
++++ b/src/editline_completion.c
+@@ -156,7 +156,10 @@ again:
+     }
+   }
+   if (count > count_displayed) {
+-    if (more_available) {
++    if (env->rows_handler != NULL) {
++      sbuf_append(eb->extra, "\n[ic-info](more: type on)[/]");
++    }
++    else if (more_available) {
+       sbuf_append(eb->extra, "\n[ic-info](press page-down (or ctrl-j) to see all further completions)[/]");
+     }
+     else {
+@@ -176,6 +179,7 @@ again:
+   if (tty_term_resize_event(env->tty)) {
+     edit_resize(env, eb);
+   }
++  if (c == KEY_NONE) goto again;  // no key: a resize, or the terminal's answer to a question
+   sbuf_clear(eb->extra);
+   
+   // direct selection?
+@@ -226,7 +230,7 @@ again:
+     assert(selected < count);
+     edit_complete(env, eb, selected); 
+   }
+-  else if ((c == KEY_PAGEDOWN || c == KEY_LINEFEED) && count > 9) {
++  else if ((c == KEY_PAGEDOWN || c == KEY_LINEFEED) && count > 9 && env->rows_handler == NULL) {
+     // show all completions
+     c = 0;
+     if (more_available) {
+@@ -284,7 +288,6 @@ static void edit_generate_completions(ic_env_t* env, editor_t* eb, bool autotab)
+     if (!more_available) { 
+       edit_complete_longest_prefix(env,eb);
+     }    
+-    completions_sort(env->completions);
+     edit_completion_menu( env, eb, more_available);    
+   }
+ }
+diff --git a/src/editline_help.c b/src/editline_help.c
+index 5be4b52..f4933fc 100644
+--- a/src/editline_help.c
++++ b/src/editline_help.c
+@@ -123,6 +123,7 @@ static const char* help_initial =
+   "[/ansi-lightgray][/ic-info]\n";
+ 
+ static void edit_show_help(ic_env_t* env, editor_t* eb) {
++  if (env->rows_handler != NULL) return;  // its rows are not the editor's
+   edit_clear(env, eb);
+   bbcode_println(env->bbcode, help_initial);
+   for (ssize_t i = 0; help[i] != NULL && help[i+1] != NULL; i += 2) {
+diff --git a/src/env.h b/src/env.h
+index 84c2594..96a07bf 100644
+--- a/src/env.h
++++ b/src/env.h
+@@ -35,6 +35,8 @@ struct ic_env_s {
+   void*           highlighter_arg;  // user state for the highlighter.
+   ic_key_handler_fun_t* key_handler; // key callback, sees each key before the editor
+   void*           key_handler_arg;  // user state for the key handler.
++  ic_rows_handler_fun_t* rows_handler; // told of the rows the editor draws in
++  void*           rows_handler_arg; // user state for the rows handler.
+   char*           key_input;        // set by ic_set_input from a key handler; NULL otherwise
+   ic_paste_handler_fun_t* paste_handler; // paste callback, says what a paste inserts
+   void*           paste_handler_arg; // user state for the paste handler.
+diff --git a/src/isocline.c b/src/isocline.c
+index ef4225d..deb3225 100644
+--- a/src/isocline.c
++++ b/src/isocline.c
+@@ -336,6 +336,17 @@ ic_public void ic_set_key_handler(ic_key_handler_fun_t* handler, void* arg) {
+   env->key_handler_arg = arg;
+ }
+ 
++ic_public void ic_set_rows_handler(ic_rows_handler_fun_t* handler, void* arg) {
++  ic_env_t* env = ic_get_env(); if (env==NULL) return;
++  env->rows_handler = handler;
++  env->rows_handler_arg = arg;
++}
++
++ic_public void ic_set_cursor_handler(ic_cursor_handler_fun_t* handler, void* arg) {
++  ic_env_t* env = ic_get_env(); if (env==NULL || env->tty==NULL) return;
++  tty_set_cursor_handler(env->tty, handler, arg);
++}
++
+ ic_public void ic_set_input(const char* text) {
+   ic_env_t* env = ic_get_env(); if (env==NULL || text==NULL) return;
+   mem_free(env->mem, env->key_input);
+diff --git a/src/tty.c b/src/tty.c
+index 751a47d..6f20731 100644
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -61,6 +61,8 @@ struct tty_s {
+   char*     paste;                  // the last bracketed paste, NULL when taken
+   ssize_t   paste_len;
+   ssize_t   paste_size;
++  void    (*cursor_handler)(long row, long col, void* arg);
++  void*     cursor_handler_arg;
+   long      esc_initial_timeout;    // initial ms wait to see if ESC starts an escape sequence
+   long      esc_timeout;            // follow up delay for characters in an escape sequence
+   #if defined(_WIN32)
+@@ -534,6 +536,15 @@ ic_private code_t tty_read_paste(tty_t* tty) {
+   return (tty->paste == NULL ? KEY_NONE : KEY_EVENT_PASTE);
+ }
+ 
++ic_private void tty_set_cursor_handler(tty_t* tty, void (*handler)(long row, long col, void* arg), void* arg) {
++  tty->cursor_handler = handler;
++  tty->cursor_handler_arg = arg;
++}
++
++ic_private void tty_cursor_answer(const tty_t* tty, long row, long col) {
++  if (tty->cursor_handler != NULL) tty->cursor_handler(row, col, tty->cursor_handler_arg);
++}
++
+ ic_private const char* tty_paste(const tty_t* tty, ssize_t* len) {
+   *len = tty->paste_len;
+   return tty->paste;
+@@ -580,6 +591,9 @@ static bool tty_readc_blocking(tty_t* tty, uint8_t* c) {
+   if (nread < 0 && errno == EINTR) {
+     // can happen on SIGWINCH signal for terminal resize
+   }
++  else if (nread == 0 || (nread < 0 && errno != EAGAIN)) {
++    tty_code_pushback(tty, KEY_EVENT_STOP);  // the terminal is gone: do not ask it for ever
++  }
+   return (nread == 1);
+ }
+ 
+diff --git a/src/tty.h b/src/tty.h
+index 2714987..887001f 100644
+--- a/src/tty.h
++++ b/src/tty.h
+@@ -46,6 +46,10 @@ ic_private const char* tty_paste(const tty_t* tty, ssize_t* len);   // the bytes
+ ic_private void        tty_paste_free(tty_t* tty);
+ ic_private bool        tty_add_typed(tty_t* tty, const char* bytes, ssize_t len);
+ 
++// the terminal's answer to where the cursor is
++ic_private void   tty_set_cursor_handler(tty_t* tty, void (*handler)(long row, long col, void* arg), void* arg);
++ic_private void   tty_cursor_answer(const tty_t* tty, long row, long col);
++
+ // shared between tty.c and tty_esc.c: low level character push
+ ic_private void   tty_cpush_char(tty_t* tty, uint8_t c);
+ ic_private bool   tty_cpop(tty_t* tty, uint8_t* c);
+diff --git a/src/tty_esc.c b/src/tty_esc.c
+index bf3e709..3520999 100644
+--- a/src/tty_esc.c
++++ b/src/tty_esc.c
+@@ -276,6 +276,12 @@ static code_t tty_read_csi(tty_t* tty, uint8_t c1, uint8_t peek, code_t mods0, l
+   if (c1 == '[' && special == 0 && final == '~' && num1 == 200) {
+     return tty_read_paste(tty);
+   }
++
++  // where the cursor is; an ESC right before it was a key of its own
++  if (c1 == '[' && special == 0 && final == 'R') {
++    tty_cursor_answer(tty, (long)num1, (long)num2);
++    return (mods0 == 0 ? KEY_NONE : KEY_ESC);
++  }
+   
+   // Adjust special cases into standard ones.
+   if ((final == '@' || final == '9') && c1 == '[' && num1 == 1) {

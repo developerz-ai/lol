@@ -154,17 +154,33 @@ bool append_to_last_result(provider::Message& message, std::string_view text) {
     return false;
 }
 
-std::size_t strip_thinking_from(provider::Messages& history, std::size_t from) {
-    constexpr auto kThinking = [](const provider::Part& p) {
-        return std::holds_alternative<provider::Thinking>(p);
+namespace {
+
+// Drops the Thinking parts from message `from` on that `goes` says yes to.
+std::size_t drop_thinking(provider::Messages& history,
+                          std::size_t from,
+                          bool (*goes)(const provider::Thinking&)) {
+    const auto dropped = [goes](const provider::Part& p) {
+        const auto* thinking = std::get_if<provider::Thinking>(&p);
+        return thinking != nullptr && goes(*thinking);
     };
-    std::size_t dropped = 0;
+    std::size_t n = 0;
     for (auto i = from; i < history.size(); ++i) {
-        if (std::ranges::any_of(history[i].parts, kThinking)) {
-            dropped += std::erase_if(history.edit(i).parts, kThinking);
+        if (std::ranges::any_of(history[i].parts, dropped)) {
+            n += std::erase_if(history.edit(i).parts, dropped);
         }
     }
-    return dropped;
+    return n;
+}
+
+} // namespace
+
+std::size_t strip_thinking_from(provider::Messages& history, std::size_t from) {
+    return drop_thinking(history, from, &provider::bound_to_prefix);
+}
+
+std::size_t strip_all_thinking(provider::Messages& history) {
+    return drop_thinking(history, 0, [](const provider::Thinking&) { return true; });
 }
 
 } // namespace lol::agent

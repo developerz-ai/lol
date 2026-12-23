@@ -2,7 +2,7 @@
 // it is given, what the full gate runs per stage, and the exit codes they end with.
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, TSAN_LABELS } from './check';
@@ -108,6 +108,38 @@ describe('scoped', () => {
     await scoped(c, [join(sandbox, 'src/lol/net/gone.hpp')]).catch(() => undefined);
     const steps = names(calls).filter((n) => !n.startsWith('git '));
     expect(steps.slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
+  });
+
+  test('a second GCC reads the touched files after the build and before clang-tidy', async () => {
+    const file = join(sandbox, 'src/lol/net/x.cpp');
+    for (const dir of ['src/lol/net', 'build/debug'])
+      mkdirSync(join(sandbox, dir), { recursive: true });
+    writeFileSync(file, '');
+    writeFileSync(
+      join(sandbox, 'build/debug/compile_commands.json'),
+      JSON.stringify([{ directory: sandbox, file, command: `c++ -c ${file}` }]),
+    );
+    writeFileSync(join(sandbox, 'g++-13'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const stepsFor = async (built: number): Promise<string[]> => {
+      const answer: Handler = (argv) => {
+        if (argv.includes('-dumpversion')) return { stdout: argv[0]?.split('-')[1] ?? '' };
+        if (argv[0] === 'git') return { stdout: 'src/lol/net/x.cpp\0' };
+        return argv[0] === 'ctest' ? { code: 1 } : {}; // the steps in question are over by then
+      };
+      const { c, calls } = ctx(answer, { CXX: `g++-${built}` }, sandbox);
+      await scoped(c, [file]).catch(() => undefined);
+      return names(calls.map((a) => (a[0] === 'timeout' ? a.slice(4) : a))).filter((n) =>
+        /^(cmake --build|bun|bin\/tidy)/.test(n),
+      );
+    };
+    const before = ['bun scripts/deps.ts', 'cmake --build'];
+    expect(await stepsFor(16)).toEqual([
+      ...before,
+      'bun scripts/gcc-syntax.ts',
+      'bin/tidy --preset',
+    ]);
+    // Built with CI's own GCC: it has read them already.
+    expect(await stepsFor(14)).toEqual([...before, 'bin/tidy --preset']);
   });
 
   test('tooling runs the scripts stage, the dependency rule included', async () => {

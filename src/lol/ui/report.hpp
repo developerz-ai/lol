@@ -36,6 +36,7 @@ struct Report {
     std::vector<PrOutcome> prs{};
     std::vector<std::string> deferred{}; // what was left and why
     std::vector<std::string> plan{};     // `4 of 6 done`, then what was dropped and what is open
+    std::vector<std::string> unknown{};  // what it did that nobody kept: in no number here
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -47,6 +48,7 @@ struct Report {
 // verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
 // PRs       #12 merged · #13 merged
 // deferred  Windows console colors: no Windows CI runner yet
+// unknown   what it changed in the last moments before lol was killed
 // ```
 // Empty sections are left out; long ones wrap under their label.
 [[nodiscard]] std::vector<std::string>

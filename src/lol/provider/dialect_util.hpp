@@ -76,15 +76,20 @@ inline void malformed(std::string_view data, EventSink& out) {
     return "";
 }
 
-// The same in the words the model takes (Quirks::efforts); empty also when it takes no level.
-[[nodiscard]] inline std::string_view effort(Reasoning reasoning, Efforts efforts) {
-    if (efforts == Efforts::none) {
+// The same in the words the model takes (Quirks); empty: nothing is said. "Off" is said to a model
+// that can think, as its own default is to think, often at its dearest: `none` where the server
+// takes that, else the least there is.
+[[nodiscard]] inline std::string_view effort(const Request& request, const Quirks& quirks) {
+    if (quirks.efforts == Efforts::none) {
         return "";
     }
-    if (efforts == Efforts::low_high && reasoning == Reasoning::medium) {
+    if (request.reasoning == Reasoning::off && request.reasons) {
+        return quirks.effort_none ? "none" : "low";
+    }
+    if (quirks.efforts == Efforts::low_high && request.reasoning == Reasoning::medium) {
         return "high";
     }
-    return effort(reasoning);
+    return effort(request.reasoning);
 }
 
 // A thinking part's signature is whatever its producer needs back unchanged: an Anthropic

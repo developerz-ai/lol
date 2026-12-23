@@ -144,6 +144,7 @@ struct ToolHarness {
     ToolHarness() {
         services.bash.kill_grace = std::chrono::milliseconds(300);
         services.bash.pipe_drain = std::chrono::milliseconds(300);
+        services.bash.min_silence = std::chrono::milliseconds(1); // a test asks for short windows
     }
 
     tools::Ctx ctx() {

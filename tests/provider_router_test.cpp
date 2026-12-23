@@ -1,5 +1,6 @@
 // Retry before the first byte, failover inside one profile, parking when out of fuel, usage.
 
+#include "lol/provider/quirks.hpp"
 #include "lol/provider/router.hpp"
 
 #include "support/provider_fakes.hpp"
@@ -13,7 +14,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <cstddef>
 #include <format>
+#include <optional>
 
 using namespace lol::provider;
 using namespace lol::provider::testing;
@@ -27,6 +30,7 @@ public:
     std::vector<UsageRecord> usage;
     std::vector<SystemTime> parks;
     std::vector<std::string> failovers; // "<status> → <next provider>"
+    std::vector<std::string> skips;     // "<model not asked> → <model asked>"
 
     void on_usage(const UsageRecord& record) override { usage.push_back(record); }
 
@@ -34,6 +38,10 @@ public:
 
     void on_failover(const Error& error, const Target& next) override {
         failovers.push_back(std::to_string(error.status) + " → " + next.provider->name());
+    }
+
+    void on_skip(const Target& spent, SystemTime /*until*/, const Target& next) override {
+        skips.push_back(spent.model + " → " + next.model);
     }
 };
 
@@ -673,48 +681,134 @@ TEST_CASE("router: a model out of quota behind a gateway leaves the gateway's ot
 
 namespace {
 
-boost::asio::awaitable<std::vector<Target>> look_up(int& lookups, Target found) {
-    ++lookups;
-    co_return std::vector<Target>{std::move(found)};
-}
+// The fallbacks as a hub gives them, and which were looked up, in order.
+struct Lookups {
+    std::vector<std::optional<Target>> fallbacks;
+    std::vector<std::size_t> asked;
+
+    boost::asio::awaitable<std::optional<Target>> look_up(std::size_t nth) {
+        asked.push_back(nth);
+        co_return fallbacks.at(nth);
+    }
+
+    Router router(World& w, std::vector<Target> targets) {
+        auto made = Router::create(std::move(targets),
+                                   {.clock = w.clock,
+                                    .gauge = w.gauge,
+                                    .listener = &w.listener,
+                                    .fallbacks = fallbacks.size(),
+                                    .fallback = [this](std::size_t nth) { return look_up(nth); }});
+        REQUIRE(made.has_value());
+        return std::move(*made);
+    }
+};
 
 } // namespace
 
-TEST_CASE("router: fallbacks are looked up by the first call that needs one, not before",
+TEST_CASE("router: a fallback is looked up by the first call that needs it, not before",
           "[provider][router]") {
     World w;
-    int lookups = 0;
-    auto made = Router::create(
-        {{&w.first, "glm"}},
-        {.clock = w.clock, .gauge = w.gauge, .listener = &w.listener, .fallbacks = [&] {
-             return look_up(lookups, {&w.second, "glm-b"});
-         }});
-    REQUIRE(made.has_value());
-    auto& router = *made;
+    Lookups known{.fallbacks = {Target{&w.second, "glm-b"}}, .asked = {}};
+    auto router = known.router(w, {{&w.first, "glm"}});
     RecordingSink sink;
     w.transport.push_fixture("zai/text.sse");
     REQUIRE(run(router.stream(hello(), sink)).has_value());
-    CHECK(lookups == 0); // the first ref answered
+    CHECK(known.asked.empty()); // the first ref answered
 
     w.transport.push(status(401));
     w.transport.push_fixture("openrouter/text.sse");
     const auto r = run(router.stream(hello(), sink));
     REQUIRE(r.has_value());
     CHECK(r->model == "glm-b");
-    CHECK(lookups == 1);
+    CHECK(known.asked.size() == 1);
     CHECK(w.listener.failovers == std::vector<std::string>{"401 → openrouter"});
+    CHECK(w.listener.skips.empty());
 
     // Out of fuel at the first: the same way, and no pause while another can answer.
     w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2});
     w.transport.push_fixture("openrouter/text.sse");
     CHECK(run(router.stream(hello(), sink)).has_value());
     CHECK(w.listener.parks.empty());
+    CHECK(w.listener.skips == std::vector<std::string>{"glm → glm-b"});
 
     // A 400 fails anywhere: nobody is looked up for it.
     w.gauge.mark_exhausted("zai", "glm", w.clock.now());
     w.transport.push_fixture("router/400-context.http");
     CHECK_FALSE(run(router.stream(hello(), sink)).has_value());
-    CHECK(lookups == 2);
+    CHECK(known.asked.size() == 2);
+}
+
+TEST_CASE("router: the next fallback is looked up only when the one before it is no help",
+          "[provider][router]") {
+    World w;
+    Provider personal(endpoint("mine", "personal"), {.transport = w.transport});
+    Lookups known{.fallbacks = {std::nullopt, // not usable now
+                                Target{&personal, "glm-p"},
+                                Target{&w.second, "glm-c"},
+                                Target{&w.second, "glm-d"}},
+                  .asked = {}};
+    auto router = known.router(w, {{&w.first, "glm"}});
+    RecordingSink sink;
+    w.transport.push(status(403));
+    w.transport.push_fixture("openrouter/text.sse");
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->model == "glm-c"); // never the other profile's
+    CHECK(known.asked == std::vector<std::size_t>{0, 1, 2});
+
+    // All of them, in order, and the last error when none answers.
+    known.asked.clear();
+    for (int i = 0; i < 3; ++i) {
+        w.transport.push(status(403));
+    }
+    const auto none = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(none.has_value());
+    CHECK(none.error().model == "glm-d");
+    CHECK(known.asked == std::vector<std::size_t>{0, 1, 2, 3});
+}
+
+TEST_CASE("router: with every target out of fuel the pause ends with whoever is back first",
+          "[provider][router]") {
+    // The fallback looked up before the pause is asked after it, and not looked up again.
+    World w;
+    Lookups known{.fallbacks = {Target{&w.second, "glm-b"}}, .asked = {}};
+    auto router = known.router(w, {{&w.first, "glm"}});
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::hours{2});
+    w.gauge.mark_exhausted("openrouter", "glm-b", w.clock.now() + std::chrono::hours{1});
+    w.transport.push_fixture("openrouter/text.sse");
+    RecordingSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE(r.has_value());
+    CHECK(r->model == "glm-b");
+    CHECK(w.listener.parks.size() == 1);
+    CHECK(known.asked.size() == 1);
+    CHECK(w.listener.skips == std::vector<std::string>{"glm → glm-b"});
+}
+
+TEST_CASE("router: with reasoning off, only a target its list says can think is told so",
+          "[provider][router][reasoning]") {
+    // Left out, most models that think do so at their dearest level; one that cannot refuses it.
+    World w;
+    Provider openrouter{Endpoint{.name = "openrouter",
+                                 .base_url = "https://openrouter.ai/api/v1",
+                                 .key = "k",
+                                 .dialect = Dialect::openai_chat,
+                                 .quirks = quirks_for_host("openrouter.ai")},
+                        {.transport = w.transport}};
+    w.transport.push(status(403));
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router =
+        w.router({{.provider = &openrouter, .model = "z-ai/glm-5.3:free", .reasons = false},
+                  {.provider = &openrouter, .model = "moonshotai/kimi-k2.6", .reasons = true}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    REQUIRE(w.transport.requests.size() == 2);
+    const auto body = [&](std::size_t i) {
+        return boost::json::parse(w.transport.requests[i].body).as_object();
+    };
+    CHECK_FALSE(body(0).contains("reasoning"));
+    REQUIRE(body(1).contains("reasoning"));
+    CHECK(body(1).at("reasoning").at("effort") == "none");
 }
 
 TEST_CASE("router: a target that hit its quota this turn is tried again once it is back",

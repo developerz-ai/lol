@@ -9,6 +9,11 @@ using test::key;
 using test::text_key;
 using V = std::vector<Key>;
 
+TEST_CASE("ui keys: the terminal's answer to where the cursor is, is no key", "[ui]") {
+    CHECK(decode_keys("a\x1b[17;3R") == V{text_key(U'a'), Key{.kind = KeyKind::cursor, .ch = 17}});
+    CHECK(decode_keys("\x1b[R") == V{key(KeyKind::other)});
+}
+
 TEST_CASE("ui keys: truncated and unknown sequences decode as other", "[ui]") {
     CHECK(decode_keys("\x1b[1") == V{key(KeyKind::other)});
     CHECK(decode_keys("\x1b[1;5A") == V{key(KeyKind::other)}); // Ctrl-Up: not used

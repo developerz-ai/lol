@@ -55,8 +55,11 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
                                             known)) {
         co_return fail(std::format("not posted (title is line 1, the body follows): {}", *bad));
     }
-    const auto receipt = render_receipt(
-        ctx.services.checks ? ctx.services.checks() : std::vector<CheckRecord>{}, known);
+    std::vector<CheckRecord> checks;
+    if (ctx.services.checks) {
+        checks = co_await ctx.services.checks();
+    }
+    const auto receipt = render_receipt(checks, known);
     const auto body =
         BodyFile::write(ctx.scratch_dir, with_receipt(opt_str(args, "body"), receipt));
     if (!body) {

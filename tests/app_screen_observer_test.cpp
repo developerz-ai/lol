@@ -110,7 +110,7 @@ TEST_CASE("app screen: a 300 KB open code block streams in linear time, its tail
 
 TEST_CASE("app screen: replies wrap at the width the window has now", "[app]") {
     Scrollback s;
-    REQUIRE(s.screen.resize({.rows = 24, .cols = 30}));
+    s.sink.vt().resize(24, 30);
     std::string paragraph;
     for (int i = 0; i < 12; ++i) {
         paragraph += std::format("w{:05} ", i); // 7 columns: a cut at 30 falls inside a word

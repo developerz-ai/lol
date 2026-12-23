@@ -20,6 +20,7 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 - A run that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since.
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
+- The report at the end covers the whole run, however often it stopped: files, tokens, cost, checks and the time lol worked, without the hours in between. What nobody could keep stands under `unknown`, such as the last moments before a power cut.
 
 **lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
 
@@ -40,6 +41,6 @@ $ git worktree list
 /home/me/shop                                  77f806e [main]
 /home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
-It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`. It never deletes one: when you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`. The [log](trouble.md#the-log) names each with the command.
+It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`. A day later it empties it there: what git has, and what the build makes again, goes. A file that is found nowhere else stays in the trash, the [log](trouble.md#the-log) names it, and the branch is never deleted. `git worktree lock <worktree>` keeps one whole. A worktree with an ignored file that lol cannot tell from one of yours (a note, a patched package, `dist/`, a virtual environment) stays where it is, and the log says which file keeps it: when you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`.
 
 One session can be open only once. A second lol on it stops with `lol: session 1 is live in pid 768`.

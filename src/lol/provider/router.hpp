@@ -22,6 +22,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <map>
@@ -74,6 +75,10 @@ public:
     virtual void on_park(SystemTime until) = 0;
     // A target failed and the next one takes over.
     virtual void on_failover(const Error& error, const Target& next) = 0;
+
+    // `spent` was not asked: it is known to be out of fuel until `until`, so `next` is, in its
+    // place. Every call that does so says it; to tell the user once is the listener's.
+    virtual void on_skip(const Target& /*spent*/, SystemTime /*until*/, const Target& /*next*/) {}
 };
 
 struct RouterDeps {
@@ -84,10 +89,12 @@ struct RouterDeps {
     // Uniform in [0, 1): spreads each backoff wait up to 20 % longer, so the agents of a hive that
     // failed together do not retry in step. Empty: no spread (tests).
     std::function<double()> roll{};
-    // Those that stand in for create()'s targets, in order, looked up only by a call that needs
-    // one: a fallback that does not answer must not hold up a first ref that does. Asked once a
-    // call; what it returns lives as long as the router. Same profile as the targets.
-    std::function<boost::asio::awaitable<std::vector<Target>>()> fallbacks{};
+    // How many stand in for create()'s targets, and how to look up the nth of them (from 0). Each
+    // is looked up only by a call that has nobody else to ask, at most once a call: one that does
+    // not answer holds up nothing another can do. nullopt: not usable now. What it returns lives as
+    // long as the router. Same profile as the targets.
+    std::size_t fallbacks = 0;
+    std::function<boost::asio::awaitable<std::optional<Target>>(std::size_t nth)> fallback{};
 };
 
 // Cost of one call: what the server says it charged (Usage::cost_usd), else from per-million
@@ -125,7 +132,7 @@ public:
 
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
-        : targets_(std::move(targets)), deps_(deps) {}
+        : targets_(std::move(targets)), deps_(std::move(deps)) {}
 
     // The wait before the next try: the ladder's step or a longer retry-after, spread by roll.
     [[nodiscard]] std::chrono::milliseconds

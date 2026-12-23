@@ -189,6 +189,17 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
     CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
 }
 
+TEST_CASE("bash: a pkill -f that ended its own shell is said to have", "[tools][bash]") {
+    // `pkill -f "notes.web --port 876"; …` ended with exit 143 after 29 ms, and the run went
+    // looking for the reason in its server.
+    lol::test::ToolHarness h;
+    const auto r =
+        h.call(bash_tool(), cmd(std::format("pkill -f 'lol-test-{} --port'; echo on", ::getpid())));
+    CHECK(r.is_error);
+    CHECK(r.content.contains("`pkill -f` matches the command line it stands in"));
+    CHECK_FALSE(r.content.contains("\non"));
+}
+
 TEST_CASE("cd persists across calls", "[tools][bash]") {
     lol::test::ToolHarness h;
     std::filesystem::create_directories(h.dir / "sub");
@@ -600,6 +611,35 @@ TEST_CASE("a background command given silence_ms is still killed for silence",
     CHECK(notes[0].find("[killed by lol: silence") != std::string::npos);
 }
 
+TEST_CASE("a silence_ms too short to mean a silence is raised, and the result says so",
+          "[tools][bash]") {
+    // 1000, meant as a poll interval, killed a background `pip install` before it had printed.
+    lol::test::FakeSteadyClock clock;
+    lol::test::ToolHarness h;
+    h.services.bash.clock = clock.fn();
+    h.services.bash.min_silence = 4 * kQuiet;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    auto args = cmd("sleep 30");
+    args["background"] = true;
+    args["silence_ms"] = kQuiet.count();
+    const auto r = h.call(bash_tool(), args);
+    REQUIRE(r.content.starts_with("task bg_1 started"));
+    CHECK(r.content.contains("[silence_ms 100 raised to 400: "));
+    for (int looks = 0; looks < 3; ++looks) {
+        clock.advance(kQuiet);
+        const auto seen = clock.reads();
+        REQUIRE(lol::test::run_until(h.io, [&] { return clock.reads() > seen; }));
+    }
+    CHECK(h.tasks.running() == 1);
+
+    CHECK_FALSE(
+        h.call(bash_tool(), {{"command", "true"}, {"silence_ms", 400}}).content.contains("raised"));
+    // 0 is "none given": the default, not a kill at once.
+    CHECK(h.call(bash_tool(), {{"command", "true"}, {"silence_ms", 0}})
+              .content.starts_with("exit=0"));
+    CHECK(BashOptions{}.min_silence == std::chrono::seconds(10));
+}
+
 TEST_CASE("each session's background tasks log to their own files", "[tools][bash][concurrency]") {
     // Two lols (or one resumed) both number their first task bg_1: never one shared log.
     lol::test::ToolHarness a;
@@ -757,8 +797,10 @@ TEST_CASE("until keeps an explicit silence_ms after the match", "[tools][bash][c
         return notes.contains(what);
     };
     REQUIRE(lol::test::run_until(h.io, [&] { return noted("matched: ready"); }));
-    clock.advance(kQuiet);
-    CHECK(lol::test::run_until(h.io, [&] { return noted("[killed by lol: silence"); }));
+    CHECK(lol::test::run_until(h.io, [&] {
+        clock.advance(kQuiet); // two looks tell that it is idle too
+        return noted("[killed by lol: silence");
+    }));
 }
 
 TEST_CASE("until never matches a line over 64 KiB, at a piece's end or anywhere", "[tools][bash]") {

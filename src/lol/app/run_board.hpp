@@ -4,6 +4,7 @@
 #include "lol/app/eta.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
@@ -48,8 +49,12 @@ public:
         });
 
     // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
-    // goal. `spent` is the session's total before it.
-    void begin(std::string goal, std::string_view command, const Ledger::Totals& spent);
+    // goal. `spent` is the session's total before it. One that goes on after a stop used `earlier`:
+    // its report counts that in, while view() and rows() are of what this lol sees of it.
+    void begin(std::string goal,
+               std::string_view command,
+               const Ledger::Totals& spent,
+               Earlier earlier = {});
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
     // A round of picks at the start of the run, added to the earlier ones, for the report.
@@ -115,11 +120,6 @@ private:
         std::optional<TimePoint> streaming;
     };
 
-    struct File {
-        int added = 0;
-        int removed = 0;
-    };
-
     // All of one run; begin() starts over with a fresh one.
     struct Run {
         std::vector<std::string> decided;
@@ -135,9 +135,9 @@ private:
         std::vector<std::string> done_when;
         std::vector<std::string> gaps;
         bool met = false;
-        std::vector<std::pair<std::string, File>> files; // in the order first changed
-        bool spec = false;                               // wrote docs/idea/
-        std::int64_t main_context = 0;                   // tokens main's last request carried
+        Earlier earlier;
+        bool spec = false;             // wrote docs/idea/
+        std::int64_t main_context = 0; // tokens main's last request carried
     };
 
     [[nodiscard]] std::chrono::seconds elapsed_locked() const;
@@ -149,7 +149,6 @@ private:
     void set_todo_locked(const provider::ToolCall& call);
     [[nodiscard]] std::vector<ui::PrState> prs() const;
     void forget_calls_locked(std::string_view agent);
-    void note_file_locked(std::string path, int added, int removed);
 
     std::shared_ptr<const RunFacts> facts_;
     Price price_;

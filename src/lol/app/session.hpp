@@ -242,6 +242,10 @@ public:
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
     usage_since(store::TimePoint since);
 
+    // What the open run used before now, for the board that shows it from here on; nothing without
+    // one, or when `line` begins another. Between two runs.
+    [[nodiscard]] Earlier earlier(std::string_view line = {});
+
     // What is left at the main model's provider ("82% left"); empty without a reading. Any thread.
     [[nodiscard]] std::string fuel() const;
 
@@ -388,6 +392,9 @@ private:
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
+    // Marks where the bill of a run that starts now begins.
+    void begin_bill(SoFar& run);
+    [[nodiscard]] Earlier earlier_of(const SoFar& run);
     void keep_plan_status();
     // unfinished() and the todo list as lol.db keeps them, keys scrubbed.
     [[nodiscard]] std::string work_json();
@@ -585,6 +592,7 @@ private:
     std::unique_ptr<ProcessShell> shell_;
     std::unique_ptr<ProcessShell> probe_shell_; // repo_probe_'s: gives up on a hung git soon
     std::stop_source stop_commands_;            // ends what command_owner() runs
+    std::stop_source stop_look_; // ends the look at the files after a run; under agent_mutex_
 
     // What the checkout loosened before the run, which its report leaves out (09 § No gate
     // loosening). The one slow read of a large diff, so it goes on beside the first request.
@@ -633,7 +641,8 @@ private:
     };
 
     RepoProbe repo_probe_;
-    std::atomic<bool> forge_{false};   // main and its agents are offered pr and pr_write
+    // main and its agents are offered pr and pr_write; once the first request went out, for good.
+    std::atomic<bool> forge_{false};
     std::optional<bool> forge_before_; // the answer at the last start here; nullopt: never asked
 
     prompt::Library library_;

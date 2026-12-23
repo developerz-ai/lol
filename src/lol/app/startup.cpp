@@ -246,7 +246,9 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
         };
         return std::ranges::any_of(*live, inside);
     };
-    const CommandOwner owner{.stop = stop};
+    // git's list of a big repo's files: all of it, or nothing of a worktree is touched.
+    constexpr std::size_t kListCap = 64UZ * 1024 * 1024;
+    const CommandOwner owner{.stop = stop, .out_cap = kListCap};
     const RunCommand run = [&owner](std::span<const std::string> argv, const fs::path& cwd) {
         return run_command(argv, cwd, kCommandTimeout, owner);
     };
@@ -256,7 +258,7 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
         if (stop.stop_requested() || !fs::is_directory(root, ec)) {
             continue;
         }
-        auto pruned = prune_worktrees(root, PruneOptions{.in_use = in_use}, run);
+        auto pruned = prune_worktrees(root, PruneOptions{.in_use = in_use, .stop = stop}, run);
         if (!pruned) {
             errors += std::format("worktrees of {}: {}; ", root, pruned.error().message);
         }

@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScriptExit } from './exit';
-import { heavyWrap, type SlotOptions, takeSlot } from './heavy';
+import { heavyWrap, holders, type SlotOptions, takeSlot } from './heavy';
 
 const argv = ['cmake', '--build', '--preset', 'debug'];
 const found = (): string => '/usr/local/bin/heavy';
@@ -17,6 +17,14 @@ test('inside a held slot, in CI or without heavy: the command runs as is', () =>
 
 test('on a shared box: queued through heavy', () => {
   expect(heavyWrap(argv, {}, found)).toEqual(['heavy', ...argv]);
+});
+
+test('who holds the slot, from each of the two lines heavy says it in', () => {
+  const runs = 'bin/check (/r, 4160 MB, 2m1s); bin/test (/q, 1 MB, 3s)';
+  const memory = `heavy: x waits for 4160 MB, position 1 of 1; 9 of 12 MB held by ${runs} — leave it running; it starts by itself\n`;
+  const cpu = `heavy: x waits for CPU, position 1 of 1: CPU pressure 97% (new runs wait at 80%); running: ${runs} — leave it running\n`;
+  for (const log of [memory, cpu]) expect(holders(log)).toBe(runs);
+  expect(holders('')).toBeUndefined();
 });
 
 describe('takeSlot: one slot for the whole run', () => {
@@ -58,20 +66,27 @@ describe('takeSlot: one slot for the whole run', () => {
     expect(await takeSlot(options(heavy, { which: missing }))).toBeUndefined();
   });
 
-  test('a wait is said once, with the file that names what it waits for', async () => {
-    const gate = join(dir, 'gate');
-    const heavy = queue(
-      'busy',
-      `echo 'position 3 of 9' >&2\nwhile [ ! -e '${gate}' ]; do sleep 0.01; done\n"$@"`,
-    );
-    const said: string[] = [];
-    const o = options(heavy, { say: (t) => said.push(t), sayAfterMs: 1 });
-    const slot = takeSlot(o);
-    while (said.length === 0) await Bun.sleep(1);
-    writeFileSync(gate, '');
-    (await slot)?.[Symbol.dispose]();
-    expect(said).toEqual([`waiting for a heavy slot (${o.logFile} says for whom)`]);
-    expect(readFileSync(o.logFile, 'utf8')).toBe('position 3 of 9\n');
+  test('a wait is said once: who holds the slot, else the file, and a silent queue too', async () => {
+    const holds = 'bin/check (/r, 1 MB, 2m1s)';
+    for (const [line, sayAfterMs] of [
+      [`x waits for CPU; running: ${holds} — leave it running`, 200],
+      ['position 3 of 9', 200],
+      ['', 1],
+    ] as const) {
+      const gate = join(dir, crypto.randomUUID());
+      const speak = line === '' ? '' : `echo '${line}' >&2\n`;
+      const heavy = queue('busy', `${speak}while [ ! -e '${gate}' ]; do sleep 0.01; done\n"$@"`);
+      const said: string[] = [];
+      const o = options(heavy, { say: (t) => said.push(t), sayAfterMs });
+      const slot = takeSlot(o);
+      while (said.length === 0) await Bun.sleep(1);
+      writeFileSync(gate, '');
+      (await slot)?.[Symbol.dispose]();
+      const named = line.includes(holds);
+      expect(said).toEqual([
+        `waiting for a heavy slot${named ? `, held by ${holds}` : ` (${o.logFile} says for whom)`}`,
+      ]);
+    }
   });
 
   test('a queue that gives none is not run around: its reason, 75 passed through', async () => {

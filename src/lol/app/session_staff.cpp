@@ -178,6 +178,7 @@ agent::Environment Session::environment_for(const agent::Staff& staff, std::stri
     env.model = staff.main;
     env.staff = std::move(brief);
     env.scratchpad = scratchpad().string();
+    env.prs = forge_;
     if (launch_.run.headless) {
         env.user = "away (`lol -p`): no answer will come, and `ask` ends the run; take what you "
                    "would recommend, ask only for what you cannot do without them";
@@ -390,13 +391,6 @@ void Session::at_main_step() {
         fanout_.on_notice(staff_board_->summary());
     }
     const std::scoped_lock lock(step_mutex_);
-    // gh's answer, later than the first request: tools it adds are worth a cold prefix this once;
-    // those it would take away stay, and gh's error says why they fail.
-    if (auto& forge = repo_probe_.forge;
-        forge.valid() && forge.wait_for(std::chrono::seconds{0}) == std::future_status::ready &&
-        forge.get()) {
-        forge_ = true;
-    }
     tell_of_others();
     reload_mcp(); // contracts § 9: each turn boundary
     const auto reminders = main_tools_.toolbox->reminders("main");

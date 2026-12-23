@@ -2,7 +2,15 @@ import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { run } from './exec';
 import { Git } from './git';
-import { e2eScope, parseShard, shardOf, testScope, tidyScope, tidyScopeKind } from './scope';
+import {
+  e2eScope,
+  parseShard,
+  shardOf,
+  testScope,
+  tidyScope,
+  tidyScopeKind,
+  tidyWeight,
+} from './scope';
 
 const sources = new Map([
   ['src/lol/a/a.hpp', '#pragma once\n'],
@@ -79,26 +87,42 @@ describe('shards', () => {
     expect(parseShard('x')).toBeUndefined();
   });
 
-  test('every file in exactly one shard', () => {
-    const files = Array.from({ length: 10 }, (_, i) => `f${i}`);
-    const shards = [1, 2, 3, 4].map((k) => shardOf(files, k, 4));
-    expect(shards.flat().sort()).toEqual([...files].sort());
+  test('every file in exactly one shard, whatever the order the legs list them in', () => {
+    const files = Array.from({ length: 10 }, (_, i) => [`f${i}`, i % 3] as const);
+    const listed = [files, files.toReversed(), files.toSorted(), files];
+    const shards = [1, 2, 3, 4].map((k) => shardOf(new Map(listed[k - 1]), k, 4));
+    expect(shards.flat().sort()).toEqual(files.map(([f]) => f));
     expect(parseShard('2/4')).toEqual([2, 4]);
   });
 
-  test('a new file moves no other one: each shard keeps the cache it has', () => {
-    const files = Array.from({ length: 40 }, (_, i) => `src/lol/m${i}.cpp`);
-    for (const k of [1, 2, 3, 4]) {
-      const grown = shardOf(['src/lol/a_new_one.cpp', ...files], k, 4);
-      expect(grown.filter((f) => files.includes(f))).toEqual(shardOf(files, k, 4));
-    }
+  test('the heavy files are apart, and the light ones fill up the others', () => {
+    const weights = new Map([
+      ['a', 6],
+      ['b', 1],
+      ['c', 5],
+      ['d', 1],
+      ['e', 1],
+      ['f', 4],
+    ]);
+    expect([1, 2, 3].map((k) => shardOf(weights, k, 3))).toEqual([
+      ['a'],
+      ['c', 'd'],
+      ['b', 'e', 'f'],
+    ]);
   });
 
-  test("no shard of this tree's sources is far over its share", async () => {
-    const root = join(import.meta.dir, '../..');
-    const files = await new Git(run, root).paths(['ls-files', '--', 'src/*.cpp', 'tests/*.cpp']);
-    for (const k of [1, 2, 3, 4])
-      expect(shardOf(files, k, 4).length).toBeLessThan((files.length / 4) * 1.25);
+  test("this tree's sources weigh the same in each of CI's eight legs", async () => {
+    const sources = await new Git(run, join(import.meta.dir, '../..')).sources();
+    const weights = new Map(
+      [...sources]
+        .filter(([f]) => f.endsWith('.cpp'))
+        .map(([f, text]) => [f, tidyWeight(f, text.length)]),
+    );
+    const sum = (files: readonly string[]): number =>
+      files.reduce((n, f) => n + (weights.get(f) ?? 0), 0);
+    const all = sum([...weights.keys()]);
+    const legs = Array.from({ length: 8 }, (_, k) => sum(shardOf(weights, k + 1, 8)));
+    expect(Math.max(...legs)).toBeLessThan((all / 8) * 1.02);
   });
 });
 

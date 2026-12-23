@@ -16,6 +16,17 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.2 to 1.3
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`--json`: the `usage` events add up to the cost of the run.** The judge, summaries, progress notes and replies that were cut off have one now, under `agent` `judge`, `pulse` or `lol`. A script that counted these events to count replies should skip those three. New fields: `cache_write`, and `cost_estimated` where the number is lol's own count.
+- **The report covers the whole run**, also when it was stopped and taken up again with `lol -c`: files, tokens, cost, checks and time at work. A run that 1.2 began says that its first part is unknown.
+- **`lol -p` says what the run took** when it is over, on stderr: `lol: done · 26s · 104k tok · $0.12`.
+- **In a GitHub Actions job** a run that needs a person puts its questions on the job's page, as an error annotation ([lol in CI](ci.md#exit-3-and-4)).
+- **`verified` names what changed since**: a check is held against what the files hold now, so a file written by `cat >`, `mv`, a script or a formatter counts, and a commit of the same files does not.
+- **A silent command is stopped only when it is idle too**: after 2 minutes without output or work. One that works without printing gets 30 minutes.
+- **[Ready-made scripts](recipes.md)**: a run every night, a pull request per issue, a cost report.
+
 ## From 1.1 to 1.2
 Your config, your sessions and your repos' `.claude/` are kept. Three things can touch what you have set up:
 
@@ -34,7 +45,7 @@ What is new:
 - **The MCP servers of your other agents** work here too: Codex, opencode, Cursor, Gemini CLI and VS Code, beside Claude Code's ([Project setup](project-setup.md#mcp-servers)).
 - **Web search goes on** when DuckDuckGo refuses: other services stand in, those whose key you have first ([Project setup](project-setup.md#web-search)).
 - **`lol init`** takes a key that is already in your shell and asks only for the model. Without a choice, lol starts on the newest strong model, never on a mini one.
-- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/` and stay there until you remove them.
+- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/`; since 1.3 the trash empties itself a day later, and keeps any file that is found nowhere else.
 - **An answer to a question** goes back to the model once at most, so a plain question is not judged round after round.
 
 ## From 1.0 to 1.1
