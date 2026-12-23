@@ -416,9 +416,8 @@ TEST_CASE("e2e: what a `!` command prints is not the user asking for a removal",
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor owns the terminal now
     REQUIRE(lol->write("what does calc.sh do?\r"));
-    for (int i = 0; i < 300 && !std::filesystem::exists(r.repo.root() / "started"); ++i) {
-        std::this_thread::sleep_for(100ms);
-    }
+    REQUIRE(
+        lol->read_until(30s, [&] { return std::filesystem::exists(r.repo.root() / "started"); }));
     REQUIRE(lol->write("!printf 'delete %s' old-files\r"));
     REQUIRE(lol->wait_for_output("delete old-files", 30s)); // its output, not what was typed
     REQUIRE(lol->write("!echo go > release\r"));

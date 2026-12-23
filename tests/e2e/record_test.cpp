@@ -245,7 +245,7 @@ TEST_CASE("e2e: with a background command running, the run records before it ask
     repl.mark();
     const auto before = repl.asked().size();
     repl.type("next");
-    REQUIRE(within(20s, [&] { return git.held(); }));
+    REQUIRE(repl.reads_until(20s, [&] { return git.held(); }));
     // What the command writes from now on is the run's: nothing may go out before the record.
     CHECK_FALSE(repl.reads_until(1s, [&] { return repl.asked().size() > before; }));
     git.release();
