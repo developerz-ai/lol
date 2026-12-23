@@ -232,11 +232,14 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
 }
 
 TEST_CASE("os: usage grows with the work, and is never another process's", "[os]") {
-    const auto started = os::start_time(::getpid());
-    REQUIRE(started);
-    CHECK_FALSE(os::usage_of(::getpid(), *started + 1));
-    const auto before = os::usage_of(::getpid(), *started);
-    REQUIRE(before);
+    const auto started = os::start_time(::getpid()).value_or(0);
+    CHECK_FALSE(os::usage_of(::getpid(), started + 1));
+    const auto so_far = [started] {
+        const auto used = os::usage_of(::getpid(), started);
+        REQUIRE(used.has_value());
+        return used.value_or(os::Usage{});
+    };
+    const auto before = so_far();
     const TempDir dir;
     write(dir / "f", std::string(1UZ << 20U, 'x'));
     volatile unsigned spin = 0;
@@ -244,12 +247,11 @@ TEST_CASE("os: usage grows with the work, and is never another process's", "[os]
     while (std::chrono::steady_clock::now() < until) {
         spin = spin + 1;
     }
-    const auto after = os::usage_of(::getpid(), *started);
-    REQUIRE(after);
-    CHECK(after->cpu > before->cpu);
-    CHECK(after->cpu - before->cpu < 60s); // the kernel's unit was read right
-    if (after->written != 0) {             // a kernel without /proc/<pid>/io says nothing
-        CHECK(after->written >= before->written + (1U << 20U));
+    const auto after = so_far();
+    CHECK(after.cpu > before.cpu);
+    CHECK(after.cpu - before.cpu < 60s); // the kernel's unit was read right
+    if (after.written != 0) {            // a kernel without /proc/<pid>/io says nothing
+        CHECK(after.written >= before.written + (1U << 20U));
     }
 }
 
@@ -450,16 +452,15 @@ TEST_CASE("os: born is when the file was made, not when it was last written", "[
     const TempDir dir;
     const auto before = std::chrono::system_clock::now() - 2s; // a file's clock ticks coarsely
     write(dir / "f", "1");
-    const auto born = os::born(dir / "f");
-    if (!born) {
+    if (!os::born(dir / "f")) {
         SKIP("this file system does not say when a file was made");
     }
-    CHECK(born->tv_sec >= std::chrono::system_clock::to_time_t(before));
+    const auto born = os::born(dir / "f").value_or(timespec{});
+    CHECK(born.tv_sec >= std::chrono::system_clock::to_time_t(before));
     std::this_thread::sleep_for(20ms);
     write(dir / "f", "2");
-    const auto again = os::born(dir / "f");
-    REQUIRE(again);
-    CHECK((again->tv_sec == born->tv_sec && again->tv_nsec == born->tv_nsec));
+    const auto again = os::born(dir / "f").value_or(timespec{});
+    CHECK((again.tv_sec == born.tv_sec && again.tv_nsec == born.tv_nsec));
     CHECK_FALSE(os::born(dir / "missing"));
 }
 

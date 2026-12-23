@@ -6,10 +6,10 @@
 #if defined(__linux__)
 #include <linux/filter.h>
 #include <linux/seccomp.h>
-#include <sqlite3.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
+#include <sqlite3.h>
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>

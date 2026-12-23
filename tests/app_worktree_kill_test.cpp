@@ -274,7 +274,7 @@ TEST_CASE("app: an .env the disk had no room for is not left half copied", "[app
     // No file of this process grows past 16 KiB from the moment the copy is due.
     struct Full {
         rlimit was{};
-        sighandler_t handler = SIG_DFL;
+        void (*handler)(int) = SIG_DFL;
 
         Full() {
             REQUIRE(::getrlimit(RLIMIT_FSIZE, &was) == 0);
