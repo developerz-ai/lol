@@ -267,8 +267,7 @@ ToolResult listing(const std::filesystem::path& dir) {
     return ok(std::move(out));
 }
 
-// One `N: text` line, appended to `out` only when the page has room for it (or it is the first):
-// measured with formatted_size, then formatted in place, so a line costs no temporary string.
+// One `N: text` line, appended to `out` only when the page has room for it (or it is the first).
 // `head` is the start of a line of `full` bytes (CR already dropped), cut at kMaxLineChars on a
 // character boundary.
 bool append_line(std::string& out,
@@ -277,23 +276,16 @@ bool append_line(std::string& out,
                  std::int64_t n,
                  std::string_view head,
                  std::size_t full) {
-    const auto fits = [&](std::size_t size) { return first || out.size() + size <= page; };
-    if (full <= kMaxLineChars) {
-        const auto text = head.substr(0, full);
-        if (!fits(std::formatted_size("{}: {}\n", n, text))) {
-            return false;
-        }
-        std::format_to(std::back_inserter(out), "{}: {}\n", n, text);
-        return true;
-    }
+    const bool whole = full <= kMaxLineChars;
     // Back to a character boundary: never half a UTF-8 sequence in the output.
-    const auto cut = utf8_prefix(head, kMaxLineChars).size();
-    constexpr std::string_view kCut = "{}: {} … [line cut at {} of {} chars]\n";
-    const auto text = head.substr(0, cut);
-    if (!fits(std::formatted_size(kCut, n, text, cut, full))) {
+    const auto text = whole ? head.substr(0, full) : utf8_prefix(head, kMaxLineChars);
+    const auto number = std::to_string(n) + ": "; // so short that neither it nor "\n" allocates
+    const auto end = whole ? std::string("\n")
+                           : std::format(" … [line cut at {} of {} chars]\n", text.size(), full);
+    if (!first && out.size() + number.size() + text.size() + end.size() > page) {
         return false;
     }
-    std::format_to(std::back_inserter(out), kCut, n, text, cut, full);
+    out.append(number).append(text).append(end);
     return true;
 }
 

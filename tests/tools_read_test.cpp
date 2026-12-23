@@ -110,6 +110,19 @@ TEST_CASE("read: a negative offset counts from the end", "[tools][read]") {
     CHECK(read(h, "big.log", -1).content == "200000: line 200000");
 }
 
+TEST_CASE("read: a line is whole whatever its length", "[tools][read]") {
+    // macOS: lines of 256, 512, … bytes ran over the buffer of libc++ 22's format_to.
+    ToolHarness h;
+    std::string want;
+    for (std::size_t n = 1; n <= 2000; n = n % 256 == 1 ? n + 254 : n + 1) {
+        const std::string line(n, 'x');
+        put(h.dir, "one.txt", line + "\nend");
+        want = "1: " + line + "\n2: end";
+        INFO(n << " bytes");
+        CHECK(read(h, "one.txt").content == want);
+    }
+}
+
 TEST_CASE("read: long lines are cut", "[tools][read]") {
     ToolHarness h;
     put(h.dir, "min.js", std::string(5000, 'x'));

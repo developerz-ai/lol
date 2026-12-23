@@ -205,8 +205,7 @@ void DiffScanner::flush() {
     }
     // One buffer for every piece: a 100 MB diff costs one 1 MiB allocation here, not a hundred.
     piece_.assign(header_);
-    std::format_to(
-        std::back_inserter(piece_), "@@ -{},{} +{},{} @@\n", body_old_, olds_, body_new_, news_);
+    piece_ += std::format("@@ -{},{} +{},{} @@\n", body_old_, olds_, body_new_, news_);
     piece_.append(body_);
     body_.clear();
     ++pieces_;

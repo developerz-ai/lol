@@ -376,7 +376,7 @@ Result<std::string> secret(Db& db, std::int64_t id) {
     std::string made;
     made.reserve(bytes.size() * 2);
     for (const char b : bytes) {
-        std::format_to(std::back_inserter(made), "{:02x}", static_cast<unsigned char>(b));
+        made += std::format("{:02x}", static_cast<unsigned char>(b));
     }
     auto txn = Txn::begin(db);
     if (!txn) {
