@@ -52,6 +52,16 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
           "run its key command in a shell to see why, or: lol init, then: r work");
 }
 
+TEST_CASE("app: a key that cannot be sent is the key's fault, not the url's", "[app]") {
+    const auto none = no_list(kEnv,
+                              {.kind = ErrorKind::broken,
+                               .message = "header 'authorization' holds a line break or a NUL"},
+                              {});
+    CHECK(none.key);
+    CHECK(none.fix().starts_with("the key holds a line break"));
+    CHECK(none.fix().contains("export ANTHROPIC_API_KEY="));
+}
+
 TEST_CASE("app: the key is not blamed for a wrong url", "[app]") {
     for (const auto& error : {http(404),
                               http(200),

@@ -154,10 +154,9 @@ bool FindNames::may_take(const fs::path& file, const fs::path& root) const {
             return (!spelled || ++depth <= deepest_) && may_print(at, spelled);
         });
     };
-    if (follows_) {
-        return from(root, {}, false);
-    }
-    return std::ranges::any_of(starts_, [&](const Start& s) { return from(s.top, s.as, true); });
+    // With -L a file may be reached by any name, and a start by its own: `find -L . -name .`.
+    return (follows_ && from(root, {}, false)) ||
+           std::ranges::any_of(starts_, [&](const Start& s) { return from(s.top, s.as, true); });
 }
 
 } // namespace lol::guards

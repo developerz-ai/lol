@@ -5,7 +5,9 @@
 
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
+#include <boost/system/error_code.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -32,6 +34,21 @@ struct RpcError {
 
 [[nodiscard]] std::string describe(const RpcError& e);
 
+// How deep a server's JSON may nest. Parsing, checking and writing it all recurse per level, on a
+// thread's stack that is small in the static build: deeper ends one call, never lol.
+inline constexpr std::size_t kMaxJsonDepth = 100;
+inline constexpr std::string_view kTooDeep = "the server's reply is nested over 100 levels deep";
+
+// JSON as servers write it. A message that did not parse was a reply that never came, so what JSON
+// forbids and servers write all the same is taken: half a UTF-16 pair (JavaScript cuts strings
+// there) and a byte that is no UTF-8 become U+FFFD, and a byte order mark is skipped. Past
+// kMaxJsonDepth the error is boost::json::error::too_deep.
+[[nodiscard]] std::expected<boost::json::value, boost::system::error_code>
+parse_json(std::string_view text);
+
+// The integer `id` of a message too deep to parse, read without parsing it.
+[[nodiscard]] std::optional<std::int64_t> id_of_deep(std::string_view message);
+
 [[nodiscard]] boost::json::object
 make_request(std::int64_t id, std::string_view method, boost::json::value params);
 [[nodiscard]] boost::json::object make_notification(std::string_view method,
@@ -53,6 +70,15 @@ struct Incoming {
 
 // nullopt: not a JSON-RPC 2.0 message (logged and skipped by the transport).
 [[nodiscard]] std::optional<Incoming> classify(const boost::json::value& v);
+
+// A message classify() refuses that is a reply all the same: it has an id and no method, but both a
+// result and an error, neither, or an error without a code. No better one follows it.
+struct BadReply {
+    boost::json::value id;
+    std::string message; // what it says is wrong, as far as it says it
+};
+
+[[nodiscard]] std::optional<BadReply> bad_reply(const boost::json::value& v);
 
 // Integer request ids only (lol sends integers); nullopt for anything else.
 [[nodiscard]] std::optional<std::int64_t> id_of(const boost::json::value& id);

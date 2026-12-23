@@ -37,6 +37,11 @@ bool quick(std::string_view program) {
     return std::ranges::contains(kQuick, program);
 }
 
+// `command` on one line, without its redirects.
+std::string bare(std::string_view command) {
+    return without_redirects(one_line(command));
+}
+
 // `command` from the program it runs on, its assignments kept: `N=9 time python3 a.py` → `N=9
 // python3 a.py`.
 std::string without_runners(std::string_view command, std::span<const std::string> words) {
@@ -86,8 +91,8 @@ std::optional<LoneCommand> lone_command(const EndedCall& call) {
             text.contains("<<") || text.contains('\n') || commands[i].then == Then::background) {
             return std::nullopt;
         }
-        const auto words = words_of(text);
-        const auto program = program_of(words);
+        const auto words = words_of(bare(text));
+        const auto program = program_of(words); // none in `> out.txt`
         if (program.empty() || quick(program.front())) {
             continue;
         }
@@ -99,8 +104,7 @@ std::optional<LoneCommand> lone_command(const EndedCall& call) {
     if (!found || !code) {
         return std::nullopt;
     }
-    const auto line = one_line(commands[*found].text); // what `text` looks into
-    const auto text = without_redirects(line);
+    const auto text = bare(commands[*found].text);
     const auto words = words_of(text);
     const auto place = dirs_of(commands)[*found];
     const auto dir = call.shown ? call.shown(place) : place;

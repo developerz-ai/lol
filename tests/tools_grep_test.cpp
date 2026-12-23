@@ -835,6 +835,23 @@ TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does
     });
 }
 
+TEST_CASE("grep: outside a repo the cwd's .gitignore holds below a glob's directory too",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "*.log\n");
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "src/a.log", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        for (const auto* glob : {"src/**", "{src,lib}/**", "**"}) {
+            CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}}).content ==
+                  "src/a.ts\n1:needle");
+        }
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"path", "src"}}).content ==
+              "src/a.ts\n1:needle");
+    });
+}
+
 TEST_CASE("grep: a directory named as the path is searched, whatever hides it, by either engine",
           "[tools][grep]") {
     // `grep Error in log/` of a Rails app (`/log/*` is ignored) said "no matches".

@@ -34,6 +34,7 @@ A check (a test, a build, a gate) is of the files it ran on. lol reads what thos
 - **By content, not by commit.** The files are the ones git tracks and the ones it does not ignore, by content, mode and link target: the id of the tree git makes of them. A commit, an amend or a rebase that leaves them as they are leaves the check current, and so does a change that was taken back. `tmp/`, what git ignores and the file lol itself prints into do not count. Each worktree has its own files, whoever changes them and from where.
 - **What the check changes itself** (a formatter, a snapshot), or what came before it on its line (`git pull && make test`), does not make it old: it counts for the files it left. A log it wrote may be deleted again. When more came after it on its line and files changed (`make test && git pull`), or another agent or a background command was at work in that checkout meanwhile, it is not known, with the files named.
 - **A hidden result** is that of a line whose exit code is another command's (`\|\| true`, `; ls`, a condition, a pipe further ahead on the line), unless the line prints it (`echo "exit $?"`) or the bash tool does (`[exit codes of the pipe: …]`). The next run of the same check that tells takes its place. The report names whole suites and gates; a single test only when nothing else was checked.
+- **Exit 126 and 127** say that the shell found no such program: that check did not run, so it neither passed nor failed. The report names it (`python -m pytest did not run (exit 127)`) only when there is no other.
 - **A shell script is a check when one is in it** (`./ci.sh`, `sh tools/ci.sh`, `bash -c '…'`; up to 64 KB, read as the call starts). Its exit code counts, unless the script plainly drops the check's: `make test \|\| true`, a pipe without `pipefail`, no `set -e` and more commands behind it. A script with conditions or functions, or one that asks for `$?`, is taken at its word.
 - **In the background** a check counts for the files as they are when it ends, not when the call returns.
 - **Nothing is written in the repository**, no lock taken and no hook run. Git works on a copy of the index (`git add -A`, `git write-tree`), and what is new or changed goes as objects into the session's scratchpad ([07](07-storage.md)): 0700, gone when lol exits, swept after a `kill -9`. It holds copies of new files, maybe of a `.env`. Files as they are in the index are not read. A filter of the repository runs as it does for `git status`; what Git LFS copies on the way goes with the look (only the first time it ever runs in a repository does it note its format version in `.git/config`, whoever runs it). A submodule is asked, too, without its lock.
@@ -52,6 +53,15 @@ Not seen: what a `Makefile`, a `package.json` script or a script that another sc
 
 ## Invisible to git without touching your files
 On first use in a repo, lol adds `tmp/lol/` and `.claude/worktrees/` to `.git/info/exclude` (repo-local, never committed), so `git status`, `add -A` and stash never see lol's state, with no `.gitignore` diff in your repo. `/init` additionally writes them into `.gitignore` for teammates.
+
+## A copy of your databases
+Git gives back whatever a run breaks, but not a database it ignores, and no guard on a shell line sees what `flask init-db` or a script does to one. So before the first call that can write, lol copies each SQLite file of the checkout ([decision 010](../decisions/010-no-undo.md)), and refuses nothing.
+- **When:** once a run, not at its start, so the model's first words wait for nothing. A run that goes on after a stop keeps its first copies: they are the state before its first change.
+- **How:** SQLite's backup API, which gives one consistent file while your app has the database open, its `-wal` included. It waits one second for a writer. The database itself is only read.
+- **Where:** `~/.lol/data/<date>-<pid>-<n>/<path>`, 0700, never in the repository.
+- **How long:** a database that is as it was when the run is done loses its copy and nothing is said. The copy of one that changed stays 7 days, as does that of a run that never went on.
+- **Not copied:** a file above 100 MB, what goes beyond 500 MB in all, one that a program holds locked. The report says so when such a file changed.
+- The judge gets the path beside `changed`, `replaced` or `deleted`, and can send the run back to restore what nobody asked it to change.
 
 ## `/init` adds
 `tmp/` and `.claude/worktrees/` to `.gitignore`; an `.editorconfig`; the `AGENTS.md -> CLAUDE.md` symlink.

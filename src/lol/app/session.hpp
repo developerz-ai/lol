@@ -109,6 +109,9 @@ struct Launch {
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
+    // Of a run that was cut short: what stands below what lol measured of it. A reader wants to
+    // know first how far it came, then whether the work is safe.
+    std::string below{};
     bool paused = false; // Esc ended the step: the next plain line goes on with the same run
     // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
     std::string blocked{};

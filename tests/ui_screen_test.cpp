@@ -824,6 +824,7 @@ TEST_CASE("ui screen: after a stop it draws under what the shell wrote", "[ui]")
     REQUIRE(screen.print(said));
     REQUIRE(screen.begin_input());
     edited(screen, "typed", {.row = 0, .col = 7});
+    sink.vt().feed("\r❯ typed"); // the editor writes that itself
     REQUIRE(screen.paint_now());
     answer(screen, sink.vt());
     REQUIRE(
@@ -836,7 +837,7 @@ TEST_CASE("ui screen: after a stop it draws under what the shell wrote", "[ui]")
     const V next{"two"};
     REQUIRE(screen.print(next));
     REQUIRE(screen.paint_now());
-    const V shell{"one", rule(30), "❯ typed", "[1]+  Stopped  lol" + rule(12), "$ fgus", "lol"};
+    const V shell{"one", rule(30), "❯ typed", "[1]+  Stopped  lol" + rule(12), "$ fgus", "lolnt"};
     auto want = shell;
     want.insert(want.end(), {"two", rule(30), "❯ typed", rule(30), "status", "agent"});
     CHECK(sink.vt().transcript() == want);

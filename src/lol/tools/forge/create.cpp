@@ -95,7 +95,7 @@ asio::awaitable<ToolResult> pr_create_action(const Args& args, Ctx& ctx) {
     }
     const auto url = pr_url(*out);
     if (url.empty()) {
-        co_return fail(std::format("gh pr create printed no PR url: {}", out->substr(0, 200)));
+        co_return fail(std::format("gh pr create printed no PR url: {}", utf8_prefix(*out, 200)));
     }
     const auto n = number_of(url);
     if (n != 0) {

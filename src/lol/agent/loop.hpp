@@ -90,11 +90,31 @@ struct Services {
     HandOver* hand_over = nullptr;     // null = this agent's work has one phase
     Progress* progress = nullptr; // plan, work done and PRs pinned at a compaction; null = none
     std::function<std::chrono::steady_clock::time_point()> now{}; // unset = steady_clock (tests)
+
+    // --max-cost, in USD, and what is left of it now.
+    struct Cap {
+        double of = 0;
+        double left = 0;
+    };
+
+    std::function<std::optional<Cap>()> cap{}; // unset or nullopt: there is none
+    // Do the run's checks pass on the files as they are now, some of which it changed and no commit
+    // holds? Asked after kQuietSteps without an edit. Unset: nobody knows, and nothing is said.
+    std::function<boost::asio::awaitable<bool>()> proven{};
 };
 
 // From here (in % of the compaction threshold; of the window when off) the agent is told, once
 // per crossing, that its context fills.
 inline constexpr std::int64_t kContextNotePercent = 75;
+// With this share of --max-cost or --max-turns left main is told, once, to land what it has; and
+// earlier, when so many steps as dear as its last ones would not fit any more: the commit, what
+// it takes to ship it, the report.
+inline constexpr double kCapReserve = 0.2;
+inline constexpr int kClosingSteps = 3;
+// So many steps in a row without an edit are looks and trials: when the checks pass by then and no
+// commit holds the work, main is told to commit. Seen: a third of what 32 runs cost was spent
+// between the last proof and the commit.
+inline constexpr int kQuietSteps = 4;
 // What a request that overflowed says when /autocompact is off: the user's two ways on.
 inline constexpr std::string_view kContextFull = "context full; /compact or /autocompact on";
 inline constexpr std::size_t kSpillPreview = 2048;    // inline head of a spilled result
@@ -262,6 +282,10 @@ private:
     boost::asio::awaitable<void> begin_step();
     boost::asio::awaitable<void> hold_looks(std::span<const provider::ToolCall> calls);
     [[nodiscard]] std::optional<std::string> context_note();
+    [[nodiscard]] std::optional<std::string> cap_note();
+    [[nodiscard]] boost::asio::awaitable<std::optional<std::string>> proven_note();
+    // What a call that ran says of the work: a file changed, how many items its list has open.
+    void note_work(std::string_view tool, const provider::ToolCall& call);
     // What the next request takes, prompt and tools included: the provider's count, or before it
     // has counted this history, an estimate at the density it counted the last one with.
     [[nodiscard]] std::int64_t context_tokens() const;
@@ -416,8 +440,16 @@ private:
     bool thinking_retried_ = false; // sent once more without the thinking a 400 refused
     bool elide_hard_ = false;       // the last compaction left it above kAfterCompactPercent
     bool context_noted_ = false;    // told of kContextNotePercent since the context last fell below
-    bool asked_empty_ = false;      // an empty final reply was asked again once
-    bool asked_written_ = false;    // told once that a call written as text does not run
+    bool cap_noted_ = false;
+    std::optional<double> cap_left_; // of Services::cap, at the last step
+    double step_cost_ = 0; // what a step cost lately: the dearest, half of it a step later
+    int quiet_ = 0;        // steps since its last edit
+    bool edited_ = false;
+    bool proven_told_ = false; // since its last edit
+    std::size_t open_items_ =
+        0;                     // of the last todo list it sent after an edit; older ones are plans
+    bool asked_empty_ = false; // an empty final reply was asked again once
+    bool asked_written_ = false; // told once that a call written as text does not run
     std::atomic<bool> cancelled_{false};
 };
 

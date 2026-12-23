@@ -399,6 +399,8 @@ TEST_CASE("run facts: a PR goes with no gate that is of older files", "[app][led
     app::test::FactsRig r;
     const std::string x = "/repo/.claude/worktrees/x";
     r.trees->disk[x];
+    r.facts->on_agent(
+        "worker:x", "worker", agent::AgentPhase::start, "z/glm", {".claude/worktrees/x"});
     const auto bash =
         [&r](std::string_view agent, std::string_view command, const std::string& cwd) {
             r.end(agent, r.start(agent, "bash", {{"command", command}}, cwd), "exit=0 (3 s)");

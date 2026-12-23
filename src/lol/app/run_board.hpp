@@ -128,6 +128,8 @@ private:
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
         std::vector<tools::TodoItem> todo;
+        TimePoint todo_at{}; // when main last sent it, and what it called since
+        int calls_since = 0;
         bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
         Eta eta;
@@ -143,10 +145,15 @@ private:
     [[nodiscard]] std::chrono::seconds elapsed_locked() const;
     [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_locked() const;
     [[nodiscard]] std::vector<ui::Stage> stages_locked() const;
+    // Done and all of them; {0, 0} of a list that is old.
     [[nodiscard]] std::pair<int, int> progress_locked() const;
+    [[nodiscard]] std::pair<int, int> counted_locked() const; // as the list says
     [[nodiscard]] std::uint64_t subs_tokens_locked() const;
     Agent& agent_locked(std::string_view name);
     void set_todo_locked(const provider::ToolCall& call);
+    // main worked on for long without a word on its list: nobody knows what of it is done. Not
+    // so while it waits for its workers, or for one long command.
+    [[nodiscard]] bool todo_is_old_locked() const;
     [[nodiscard]] std::vector<ui::PrState> prs() const;
     void forget_calls_locked(std::string_view agent);
 

@@ -13,7 +13,7 @@ namespace lol::ui {
 namespace {
 
 constexpr std::string_view kNoWord = " \t,;()[]{}<>\"'`|";
-constexpr std::string_view kNoUrl = " \t<>\"`";
+constexpr std::string_view kNoUrl = " \t<>\"`\x1b"; // the last: a colour ends there
 
 bool digits(std::string_view s) {
     return !s.empty() && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });

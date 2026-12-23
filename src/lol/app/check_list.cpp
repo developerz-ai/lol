@@ -278,9 +278,12 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
         }
     }
     const CheckList::Check* older = nullptr;
+    const CheckList::Check* no_run = nullptr;
     for (const auto& check : checks) {
         const auto still = check.standing.still;
-        if (still == Still::holds) {
+        if (check.exit == 126 || check.exit == 127) { // the shell found no such program: `python`
+            no_run = &check;
+        } else if (still == Still::holds) {
             (check.exit == 0 ? out.verified : out.failed)
                 .push_back(check.exit == 0 ? check.command : ended(check));
         } else if (still == Still::unknown ||
@@ -296,6 +299,10 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
     if (older != nullptr && older == &checks.back() && out.failed.empty() && out.verified.empty() &&
         out.unknown.empty()) {
         out.unknown.push_back(ended(*older) + standing_text(older->standing));
+    }
+    if (no_run != nullptr && out.failed.empty() && out.verified.empty() && out.unknown.empty()) {
+        out.unknown.push_back(
+            std::format("{} did not run (exit {})", no_run->command, no_run->exit));
     }
     keep_last(out.failed);
     keep_last(out.verified);

@@ -98,15 +98,16 @@ void close_home() {
 // environment's proxy, lol.db as the probe/catalog cache. No session, no tools, no agent.
 class NetKit {
 public:
-    static std::expected<std::unique_ptr<NetKit>, std::string> open() {
+    static std::expected<std::unique_ptr<NetKit>, Error> open() {
         auto paths = store::Paths::from_env();
         if (!paths) {
-            return std::unexpected(paths.error().message);
+            return std::unexpected(setup_error(paths.error().message, paths.error().fix));
         }
         auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
         if (!cache_db || !kv_db) {
-            return std::unexpected(!cache_db ? cache_db.error().message : kv_db.error().message);
+            const auto& why = !cache_db ? cache_db.error() : kv_db.error();
+            return std::unexpected(setup_error(why.message, why.fix));
         }
         return std::unique_ptr<NetKit>(new NetKit(std::move(*cache_db), std::move(*kv_db)));
     }
@@ -273,7 +274,7 @@ int run_models(const cli::Models& models) {
     }
     auto kit = NetKit::open();
     if (!kit) {
-        print_error(kit.error(), "");
+        print_error(kit.error().message, kit.error().fix);
         return code(Exit::config);
     }
     bool any = false;
@@ -328,7 +329,7 @@ int run_init_command() {
     }
     auto kit = NetKit::open();
     if (!kit) {
-        print_error(kit.error(), "");
+        print_error(kit.error().message, kit.error().fix);
         return code(Exit::config);
     }
     auto& k = **kit;

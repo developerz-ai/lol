@@ -97,18 +97,20 @@ std::string known_in(std::string_view system) {
                              : std::string{system.substr(at, system.find("\\n", at) - at)};
 }
 
-const std::vector<ScriptedModel::Turn> kWork{
-    {bash("a1", "sed -i 's/- \\$2/+ $2/' calc.sh")},
-    {bash("a2", "./test.sh")},
-    {bash("a3", "fancylint calc.sh")},
-    {bash("a4", "KEY=e2e-not-a-real-key ./test.sh && cd /etc && ls")},
-    {Say{report("CHECKED")}}};
+const std::vector<ScriptedModel::Turn> kWork{{bash("a1", "sed -i 's/- \\$2/+ $2/' calc.sh")},
+                                             {bash("a2", "./test.sh")},
+                                             {bash("a3", "fancylint calc.sh")},
+                                             {Say{report("CHECKED")}}};
 
 } // namespace
 
 TEST_CASE("e2e: the next run knows the check and what is missing, until it is there",
           "[e2e][memory]") {
-    World w{kWork};
+    auto turns = kWork;
+    turns.insert(
+        turns.begin() + 3,
+        ScriptedModel::Turn{bash("a4", "KEY=e2e-not-a-real-key ./test.sh && cd /etc && ls")});
+    World w{turns};
     const auto first = w.run({"-p", "make calc add"});
     REQUIRE(first.size() == 5);
     for (const auto& system : first) { // nothing is known, and what is learned waits

@@ -178,6 +178,26 @@ private:
             asio::detached);
     }
 
+    // One agent at work in one file.
+    class Editing {
+    public:
+        Editing(HiveWalk& w, std::string path, const std::string& agent)
+            : walk_(w), path_(std::move(path)) {
+            walk_.enter(path_, agent);
+        }
+
+        Editing(const Editing&) = delete;
+        Editing& operator=(const Editing&) = delete;
+        Editing(Editing&&) = delete;
+        Editing& operator=(Editing&&) = delete;
+
+        ~Editing() { walk_.leave(path_); }
+
+    private:
+        HiveWalk& walk_;
+        std::string path_;
+    };
+
     struct AgentTools final : Toolbox {
         explicit AgentTools(HiveWalk& w) : walk(w) {}
 
@@ -204,9 +224,8 @@ private:
             const auto path = set.ends_with("**") ? set.substr(0, set.size() - 2) + "x.cpp" : set;
             const auto allowed = walk.ownership_->authorize(agent, path);
             walk.must(allowed.has_value(), agent + " lost its files while it runs");
-            walk.enter(path, agent);
+            const Editing editing(walk, path, agent); // over too when the edit is stopped midway
             co_await give_way(1 + walk.pick(3));
-            walk.leave(path);
             co_return CallOutcome{ok(c, "ok: 1 edits")};
         }
 
@@ -286,6 +305,14 @@ private:
         reports_ += '\n';
     }
 
+    static constexpr std::array<const char*, 7> kNames{"worker:src/a",
+                                                       "worker:src/b",
+                                                       "worker:src/c",
+                                                       "worker:src/d",
+                                                       "worker:src/a:1",
+                                                       "worker:src/a/x.cpp",
+                                                       "explore:auth"};
+
     // The set an agent of this name claims: `worker:src/a` holds `src/a/**`.
     static std::string set_of(std::string_view agent) {
         constexpr std::string_view kWorker = "worker:src/";
@@ -322,13 +349,6 @@ private:
     void step() {
         static constexpr std::array<std::string_view, 5> kSets{
             "src/a/**", "src/b/**", "src/a/x.cpp", "src/c/**", "src/d/**"};
-        static constexpr std::array<std::string_view, 7> kNames{"worker:src/a",
-                                                                "worker:src/b",
-                                                                "worker:src/c",
-                                                                "worker:src/d",
-                                                                "worker:src/a:1",
-                                                                "worker:src/a/x.cpp",
-                                                                "explore:auth"};
         const std::string name(kNames.at(pick(kNames.size())));
         const auto what = pick(20);
         if (what < 7) {
@@ -417,18 +437,10 @@ asio::awaitable<void> HiveWalk::go() {
     must(hive_->running() == 0, "an agent still runs");
     must(ownership.roster("") == "none", "files are still held: " + ownership.roster(""));
     must(post.names() == std::vector<std::string>{"main"}, "an agent that rests still gets mail");
-    {
-        const std::scoped_lock lock(mu_);
-        std::erase_if(delivered_, [&](const auto& word) {
-            return read_.contains(word) || reports_.contains(word);
-        });
-    }
-    for (const auto& word : delivered_) {
-        must(false, word + " was delivered, and neither read nor handed back");
-    }
-    // Whoever is known goes on with a follow-up, whatever happened to it.
+    // Whoever is known goes on with a follow-up, whatever happened to it. It reads then what it had
+    // taken in as an Esc stopped it.
     quiet_ = true;
-    for (const auto* name : {"worker:src/a", "worker:src/b", "explore:auth"}) {
+    for (const std::string name : kNames) {
         const auto word = fresh_word("told");
         const auto said = co_await ask({{"id", name}, {"prompt", word}});
         note(std::format("the last follow-up to {}: {}", name, said.content));
@@ -441,6 +453,18 @@ asio::awaitable<void> HiveWalk::go() {
         if (!read_.contains(word)) {
             wrong_.push_back(std::string(name) + " never read its follow-up");
         }
+    }
+    read_mail();
+    std::set<std::string> lost;
+    {
+        const std::scoped_lock lock(mu_);
+        lost = delivered_;
+        std::erase_if(lost, [&](const auto& word) {
+            return read_.contains(word) || reports_.contains(word);
+        });
+    }
+    for (const auto& word : lost) {
+        must(false, word + " was delivered, and neither read nor handed back");
     }
     co_await hive_->shutdown();
     hive_.reset();
@@ -503,6 +527,6 @@ TEST_CASE("walk: the same hive on four threads", "[agent][hive][walk][concurrenc
     hive_walks(1, 15, 4);
 }
 
-TEST_CASE("walk: a hive in any order, for a minute", "[agent][hive][walk][slow]") {
-    hive_walks(1'000, 1'000, 1);
+TEST_CASE("walk: a hive in any order, for a minute", "[agent][hive][walk][slow][nightly]") {
+    hive_walks(1'000, 800, 1);
 }

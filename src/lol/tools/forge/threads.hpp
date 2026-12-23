@@ -26,6 +26,7 @@ struct ReviewThread {
     std::string diff_hunk;
     std::vector<ThreadComment> comments;
     std::size_t comments_total = 0; // GitHub's count; more than `comments` when past the first 50
+    ThreadComment newest;           // the last one then, which `comments` does not reach
     bool bot = false;               // opened by a bot (an AI reviewer), not a person
     bool last_ours = false;         // the newest comment is ours: answered, nobody wrote after it
 };
@@ -96,7 +97,7 @@ parse_thread_page(const boost::json::value& response);
 
 // The reviews and comments beside the threads, from the same response; the PR author's own words
 // and empty bodies left out.
-[[nodiscard]] std::vector<Said> parse_said(const boost::json::value& response);
+[[nodiscard]] std::vector<Said> parse_said(const boost::json::array& reviews);
 
 // What they say, as a reader sees it, each cut to kSaidMax unless `all`. Empty for none.
 inline constexpr std::size_t kSaidMax = 4000;

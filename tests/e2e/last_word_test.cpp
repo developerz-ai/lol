@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -311,7 +312,8 @@ TEST_CASE("e2e: `timeout` signals twice: the run still reports what it did, and 
     CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
     const auto done = last(child->out(), "done");
     const std::string report{done.at("report").as_string()};
-    CHECK(report.starts_with("stopped by SIGTERM · "));
+    CHECK(report.starts_with("stopped by SIGTERM\n\n"));
+    CHECK(report.contains("\nso far · "));
     CHECK(report.contains("changed   new.txt"));
     CHECK(done.at("continue").as_string() == "lol -p --resume=id:1 --json");
     CHECK(child->err().contains("next: lol -p --resume=id:1 --json\n"));
@@ -344,7 +346,7 @@ TEST_CASE("e2e: a run stopped while its quota is out says what it was waiting fo
     child->signal(SIGTERM);
     REQUIRE(child->wait(30s).has_value());
     INFO(child->out());
-    CHECK(child->out().starts_with("stopped by SIGTERM · "));
+    CHECK(child->out().starts_with("stopped by SIGTERM\n\n"));
     CHECK(child->out().contains("waiting   out of quota until "));
 }
 
@@ -462,6 +464,48 @@ TEST_CASE("e2e: without a login a merge nobody can follow is said to be unknown"
         "unknown   whether a PR was merged: true || gh pr merge \"$PR\" --squash\nlol: done · "));
 }
 
+TEST_CASE("e2e: a run cut short says how far it came, then what is not committed", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"for i in 1 2 3 4 5; do rm test_$i.py; done"})"}},
+                {Say{report("BUILT")}}});
+    const auto r = rig(std::move(model));
+    for (const auto* const n : {"1", "2", "3", "4", "5"}) {
+        std::ofstream(r.repo.root() / std::format("test_{}.py", n))
+            << std::format("def test_{0}():\n    assert fee({0}) == {0}\n", n);
+    }
+    REQUIRE(r.repo.git({"add", "-A"}));
+    REQUIRE(r.repo.git({"commit", "-qm", "tests"}));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    const auto at = [&cut](std::string_view text) {
+        const auto found = cut->out.find(text);
+        CHECK(found != std::string::npos);
+        return found;
+    };
+    CHECK(cut->out.starts_with("stopped: --max-turns 1 reached\n\n"));
+    CHECK(at("\nso far · ") < at("\nChanged, not committed: test_1.py"));
+    CHECK(at("\nChanged, not committed: ") < at("\nGate loosened by this run:\n"));
+    CHECK(at("… and ") > at("Gate loosened"));
+    const auto gate = cut->out.substr(at("Gate loosened"));
+    CHECK(std::ranges::count(gate, '\n') <= 5); // the head, three of them, how many more
+}
+
+TEST_CASE("e2e: in a folder without git nothing is said to be not committed", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0", "bash", R"({"command":"echo 1 > hours.csv"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    std::filesystem::remove_all(r.repo.root() / ".git");
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(std::filesystem::exists(r.repo.root() / "hours.csv"));
+    CHECK_FALSE(done->out.contains("not committed"));
+}
+
 TEST_CASE("e2e: a run that --max-cost cut short says so in its report", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
@@ -481,6 +525,7 @@ namespace {
 // A checkout with a database that git ignores and that has data in it.
 Rig with_data(ScriptedModel model) {
     auto r = rig(std::move(model));
+    std::filesystem::create_directories(r.repo.root() / ".git/info");
     std::ofstream(r.repo.root() / ".git/info/exclude") << "*.sqlite\n";
     std::filesystem::create_directories(r.repo.root() / "instance");
     std::ofstream(r.repo.root() / "instance/app.sqlite") << std::string{"SQLite format 3\0", 16};

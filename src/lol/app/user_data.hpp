@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,9 +47,11 @@ struct DataChange {
 [[nodiscard]] std::vector<DataChange> data_changed(const DataFiles& before,
                                                    const std::filesystem::path& root);
 
-// For the judge a row each, `data/todo.db: changed; no copy`, and one more when `before` is not all
-// there is. Empty when none changed, also then: any text counts as a change of the run
-// (agent::Judging::data).
-[[nodiscard]] std::string data_rows(const DataFiles& before, const std::filesystem::path& root);
+// For the judge a row each, `data/todo.db: changed; as it was: <copy>` (`copies`: by path) or
+// `…; no copy`, and one more when `before` is not all there is. Empty when none changed, also then:
+// any text counts as a change of the run (agent::Judging::data).
+[[nodiscard]] std::string data_rows(const DataFiles& before,
+                                    const std::filesystem::path& root,
+                                    const std::map<std::string, std::string>& copies = {});
 
 } // namespace lol::app

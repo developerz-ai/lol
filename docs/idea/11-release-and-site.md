@@ -14,12 +14,12 @@
 
 ## GitHub Action: `developerz-ai/lol@v1`
 `action.yml` in the root, its logic in `ci/action.sh`: `lol -p --json` in somebody else's job ([decision 023](../decisions/023-github-action.md), for users [the guide](../guide/ci.md)).
-1. `start`: who is behind the event, and may they (write access, asked of GitHub; `pull_request_target` is an error, a fork starts nothing)? The task is the input `task`, or the issue that got the label `lol`: its title and body from the event, the comments of people with write access and lol's own questions from GitHub, all on stdin as material.
+1. `start`: who is behind the event, and may they (write access, asked of GitHub; `pull_request_target` is an error, a fork's pull request or a comment on one starts nothing)? The task is the input `task`, or the issue that got the label `lol`: its title and body from the event, the comments of people with write access and lol's own questions from GitHub, all on stdin as material.
 2. `actions/checkout` with the whole history, unless the workflow made a checkout in this job.
 3. `run`: the release at the commit the action was taken from (`install.sh`, the signature checked each time, no cache); git's identity and login through its environment, so that `GH_TOKEN` pushes and no file changes; then lol. The log shows the model, the pulses and the judge.
 4. `report`, also after a cancelled or timed-out job: outputs (`exit-code`, `pr-url`, `cost`, `log`), the report on the job's page, an annotation unless it is done, and for an issue without a pull request a comment. When lol needs somebody the label goes; putting it back goes on.
 
-`v1` is a branch, moved by `release.yml`'s last job (`major`, `ci/release-major.sh`) to each full release once `verify` passed, forward only.
+`v1` is a branch, moved by `release.yml`'s last job (`major`, `ci/release-major.sh`) to the commit of each full release once `verify` passed, forward only.
 
 ## Site — GitHub Pages, a Bun script
 - `site/build.ts` renders static HTML to `site/dist/`, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push to `main` touching `site/`, `docs/guide/`, `docs/idea/`, `docs/assets/`, `install.sh`, `README.md` or the two `bench/*.json` it shows, and on every published release. Not Ultimate: its static export can't serve under `/lol/` ([decision 006](../decisions/006-site-generator.md)).

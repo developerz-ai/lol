@@ -66,7 +66,7 @@ struct EditFact {
                                                 const provider::ToolResult& result);
 
 // `make test 2>&1` → `make test`: where the output went is no part of the command's name.
-[[nodiscard]] std::string_view without_redirects(std::string_view command);
+[[nodiscard]] std::string without_redirects(std::string_view command);
 
 // One of the checks a run is verified by (a test, a build, a gate), and how it ended.
 struct CheckFact {

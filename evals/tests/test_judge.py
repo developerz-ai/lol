@@ -916,7 +916,9 @@ class TerminalTest(unittest.TestCase):
         return verdict
 
     def test_the_verdict_is_the_line_lol_prints(self):
-        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met")):
+        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met"),
+                           ("\x1b[32m✓\x1b[0m judge: met", "met"),
+                           ("\x1b[31m✗\x1b[0m judge: not met", "not_met")):
             with self.subTest(line):
                 verdict = self.run_as(f"echo '… judge: waits for what still runs'; echo '{line}'; "
                                       "sleep 60")

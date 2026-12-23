@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/app/data_copies.hpp"
 #include "lol/app/user_data.hpp"
 #include "lol/store/usage.hpp"
 
@@ -50,6 +51,7 @@ struct SoFar {
     std::vector<std::string> unknown{}; // what its shell lines hid of PRs, a row each
     // The databases of the checkout before its first change; unset until that comes.
     std::optional<DataFiles> data{};
+    std::vector<DataCopy> copies{};     // of those, from then
     std::chrono::milliseconds worked{}; // without the time it lay stopped
     // The session's last usage row before the run: what it cost is the sum of those after it.
     // Unset until it starts.

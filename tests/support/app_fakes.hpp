@@ -167,8 +167,13 @@ public:
         if (top.empty()) {
             return std::unexpected(std::string{"this folder is not in a git repository"});
         }
-        seen_.push_back(disk[top]);
-        return TreePrint{.top = top, .tree = std::to_string(seen_.size() - 1)};
+        // The same files have the same print, as with git.
+        const auto at = std::ranges::find(seen_, disk[top]);
+        const auto number = std::ranges::distance(seen_.begin(), at);
+        if (at == seen_.end()) {
+            seen_.push_back(disk[top]);
+        }
+        return TreePrint{.top = top, .tree = std::to_string(number)};
     }
 
     Told<Files>

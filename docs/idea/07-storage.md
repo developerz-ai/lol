@@ -9,6 +9,7 @@
 | `~/.lol/AGENTS.md` | the user's global instructions (also reads `~/.claude/CLAUDE.md`) | n/a |
 | `~/.lol/reports/` | bug reports written by `/bug` and `lol bug` ([01](01-cli.md) § Bug reports), 0600; yours to delete | n/a |
 | `~/.lol/skills/` | the user's own skills | n/a |
+| `~/.lol/data/` | copies of a checkout's SQLite files from before a run that changed them, for 7 days ([09](09-hygiene.md#a-copy-of-your-databases)) | n/a |
 | `<repo>/.claude/` | project commands, skills, agents, worktrees: **lol's default project dir**, so Claude Code and lol share one | yes (minus worktrees) |
 | `<repo>/tmp/lol/` | scratch: full tool logs, clones for research, downloaded files. **Used when the repo has `tmp/`**; else `$XDG_CACHE_HOME/lol/<repo-hash>/` | no (`tmp/` ignored) |
 | `<repo>/docs/plans/` | plans from `/planx` | yes |
@@ -60,13 +61,13 @@ Resuming takes a lock: an `flock` on `~/.lol/locks/<session>.lock`, the file hol
 At the end of every run, one row (`kv`, `repo:<main checkout>`: a linked worktree has no row of its own) takes up what the run's tool results proved, and the next session there reads it in its environment block ([03](03-agent-loop.md) § Context assembly). Nothing a model wrote is in it ([decision 024](../decisions/024-repository-memory.md)).
 | Fact | Proof | Gone |
 |---|---|---|
-| a check, how it ended and its time: the 8 newest whole suites and gates, the 2 newest narrower ones | its exit code, when the line shows it. The time is of the last green run that had the line to itself, without a wait for a heavy slot | 30 days unseen; at once when it ends in 126 or 127 |
-| flaky | the same check ended both ways on the same files (the id of git's tree), one right after the other, with no command in between that may have changed something, and nobody else at work there | with its check, or after 20 greens in a row |
+| a check that runs all of something, how it ended and its time: the 4 newest | its exit code, when the line shows it. Of several commands on one line each check counts when the line was green; when it was red nobody knows which one was. The time is of the last green run that had the line to itself, without a wait for a heavy slot | 30 days unseen; at once when it ends in 126 or 127 |
+| flaky, the 2 newest narrower checks too (one test, one filter: news to the next run only when it is flaky) | the same check ended both ways on the same files (the id of git's tree), one right after the other, with no command in between that may have changed something, and nobody else at work there | with its check, or after 20 greens in a row |
 | a slow command: the 4 newest | it is no check, had the line to itself and took 60 s or more. Not one whose time is up to another machine (`curl`, `ssh`, `gh`, …) | 14 days |
 | a missing program: the 8 newest | the shell did not find it, or `which` or `command -v` was asked for it, and it is not on `PATH` at that moment | when it is on `PATH` at the next start; 14 days |
 
 - **What is kept is a command, never its output**, and only one that says all by itself: up to 120 printable ASCII characters, without a variable, a URL, a path outside the repository, a word a password goes with (`pass`, `secret`, `--token x`, `KEY=x`) or 20 letters and digits in a row. A row is checked by the same rules when it is read.
-- **One line of 600 bytes at most**: what does not fit is left out, the narrow checks first, then the slow commands, then the oldest suites.
+- **One line of 600 bytes at most**: what does not fit is left out, the flaky narrow checks first, then the slow commands, then the oldest suites.
 - **Two lols in one repository**: the row is read, added to and written by compare-and-swap, three tries. A damaged row counts as empty; one that a newer lol wrote is neither read nor written.
 - A run that is killed (`kill -9`) takes what it learned with it; what was known before stays.
 

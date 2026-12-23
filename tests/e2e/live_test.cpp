@@ -75,10 +75,10 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     CHECK(repl.shows("● main"));
 
     repl.mark();
-    repl.press("\x13"); // Ctrl-S: a pulse, and its estimate is the status line's from now on
+    repl.press("\x13"); // Ctrl-S: a pulse
     REQUIRE(repl.shows("now     worker:1 at the gate"));
-    CHECK(repl.shows("(±15)"));
-    CHECK(repl.shows("m–1h")); // 45 ± 15 minutes, on the status line
+    CHECK(repl.shows("ETA     ?")); // without a pace the model's 45 minutes are a guess
+    CHECK_FALSE(repl.out().contains("(±15)"));
     CHECK(repl.asked_with("Write a progress pulse") == 1);
     CHECK(repl.asked_with("in_progress: two") == 1); // from the run's state
 

@@ -186,6 +186,9 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
     CHECK(output_of("./check.sh 2>&1 | tail -1") == "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("cd . && IFS=, && ./check.sh | tail -1 | cat") ==
           "exit=0\ntwo\n[exit codes of the pipe: 3 0 0]");
+    CHECK(output_of("./check.sh | tail -1; exit 4") ==
+          "exit=4\ntwo\n[exit codes of the pipe: 3 0]");
+    CHECK(output_of("./check.sh | tail -1 # seen \\") == "exit=0\ntwo"); // never a broken line
     CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
     CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
     CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
@@ -201,7 +204,8 @@ TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][
                                           "grep -c LOL_RUN; nocommand",
                                           pattern)));
     INFO(r.content);
-    CHECK(r.content.starts_with("exit=127\nnone\n0\n"));
+    CHECK(r.content.starts_with("exit=127 (")); // it took over 100 ms: said, and no matter here
+    CHECK(r.content.contains("\nnone\n0\n"));
     CHECK(r.content.contains("line 2: nocommand: command not found")); // as `bash -c` counts
 }
 
@@ -1012,6 +1016,9 @@ TEST_CASE("the line that ends a piece of work runs whole: branch, tests, commit,
     // F9: refused in 7 of 34 real runs, a turn each, and again in 4 of 16.
     for (
         const auto* line : {
+            // as prompts/system.md says it
+            "echo c >> a.txt; git switch -c x && git add a.txt && git commit -m 'c' -- a.txt && "
+            "git push",
             "git checkout -b x && echo c >> a.txt && git add a.txt && git commit -qm c && git push "
             "-q",
             "git switch -qc x && rm -rf __pycache__ && echo c >> a.txt && git add -A && git commit "

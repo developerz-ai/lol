@@ -1,6 +1,15 @@
 #include "lol/tools/mcp/jsonrpc.hpp"
 
+#include "lol/simd/utf8.hpp"
+
+#include <boost/json/error.hpp>
+#include <boost/json/parse.hpp>
+#include <boost/json/parse_options.hpp>
+
+#include <algorithm>
+#include <charconv>
 #include <format>
+#include <system_error>
 #include <utility>
 
 namespace lol::tools::mcp {
@@ -16,11 +25,59 @@ std::string describe(const RpcError& e) {
     case RpcError::Kind::transport:
         return e.message;
     case RpcError::Kind::session_expired:
-        return std::format("session expired: {}", e.message);
+        return std::format("session expired: {}; the next call opens a new one", e.message);
     case RpcError::Kind::cancelled:
         return "cancelled";
     }
     return e.message;
+}
+
+std::expected<json::value, boost::system::error_code> parse_json(std::string_view text) {
+    constexpr std::string_view kByteOrderMark = "\xEF\xBB\xBF";
+    if (text.starts_with(kByteOrderMark)) {
+        text.remove_prefix(kByteOrderMark.size());
+    }
+    json::parse_options options;
+    options.max_depth = kMaxJsonDepth;
+    options.allow_invalid_utf16 = true;
+    boost::system::error_code ec;
+    auto v = json::parse(text, ec, {}, options);
+    if (ec && ec != json::error::too_deep) {
+        if (const auto valid = simd::valid_utf8(std::string(text)); valid != text) {
+            v = json::parse(valid, ec, {}, options);
+        }
+    }
+    if (ec) {
+        return std::unexpected(ec);
+    }
+    return v;
+}
+
+std::optional<std::int64_t> id_of_deep(std::string_view message) {
+    int depth = 0;
+    for (std::size_t i = 0; i < message.size(); ++i) {
+        const char c = message[i];
+        if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        } else if (c == '"') {
+            const auto from = i + 1;
+            for (++i; i < message.size() && message[i] != '"'; ++i) {
+                i += message[i] == '\\' ? 1U : 0U;
+            }
+            if (depth != 1 || i >= message.size() || message.substr(from, i - from) != "id") {
+                continue;
+            }
+            auto value = message.substr(i + 1);
+            value.remove_prefix(std::min(value.find_first_not_of(" \t:"), value.size()));
+            std::int64_t id = 0;
+            if (std::from_chars(value.data(), value.data() + value.size(), id).ec == std::errc{}) {
+                return id;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 json::object make_request(std::int64_t id, std::string_view method, json::value params) {
@@ -59,17 +116,41 @@ std::optional<std::int64_t> id_of(const json::value& id) {
     return std::nullopt;
 }
 
-std::optional<Incoming> classify(const json::value& v) {
-    if (!v.is_object()) {
+namespace {
+
+// A log line that happens to carry `id` and `result` is not a reply: JSON-RPC 2.0 messages say so.
+bool is_message(const json::value& v) {
+    const auto* o = v.if_object();
+    const auto* version = o == nullptr ? nullptr : o->if_contains("jsonrpc");
+    return version != nullptr && version->is_string() && version->get_string() == "2.0";
+}
+
+} // namespace
+
+std::optional<BadReply> bad_reply(const json::value& v) {
+    if (!is_message(v) || classify(v)) {
         return std::nullopt;
     }
     const auto& o = v.get_object();
-    // A log line that happens to carry `id` and `result` is not a reply: JSON-RPC 2.0 messages say
-    // so.
-    if (const auto* version = o.if_contains("jsonrpc");
-        version == nullptr || !version->is_string() || version->get_string() != "2.0") {
+    const auto* id = o.if_contains("id");
+    if (id == nullptr || o.contains("method")) {
         return std::nullopt;
     }
+    const auto* said = o.if_contains("error");
+    if (const auto* error = said == nullptr ? nullptr : said->if_object()) {
+        said = error->if_contains("message");
+    }
+    const auto* text = said == nullptr ? nullptr : said->if_string();
+    return BadReply{.id = *id,
+                    .message = text == nullptr ? std::string("neither a result nor an error")
+                                               : std::string(*text)};
+}
+
+std::optional<Incoming> classify(const json::value& v) {
+    if (!is_message(v)) {
+        return std::nullopt;
+    }
+    const auto& o = v.get_object();
     Incoming in;
     const auto* method = o.if_contains("method");
     const auto* id = o.if_contains("id");

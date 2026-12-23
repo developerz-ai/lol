@@ -29,6 +29,8 @@ loosened_since(ProcessShell& shell, std::filesystem::path cwd, std::string commi
 
 // In the report: a codemod that skips a thousand tests is told in a screenful.
 inline constexpr std::size_t kLoosenedShown = 40;
+// Of a run that was cut short, whose reader asks first whether the work is safe.
+inline constexpr std::size_t kLoosenedWhenCut = 3;
 // To the judge, who asks about each file.
 inline constexpr std::size_t kLoosenedJudged = 400;
 

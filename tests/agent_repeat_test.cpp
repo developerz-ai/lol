@@ -283,6 +283,74 @@ TEST_CASE("repeat: elision leaves a result that a line it keeps points at", "[ag
     CHECK(content(early, 4).starts_with("[superseded: "));
 }
 
+TEST_CASE("repeat: elision leaves what a result it keeps points at in its turn",
+          "[agent][compact]") {
+    // Found by the run's walk: the batch stays for the last line, and its own line pointed at a
+    // result that was gone.
+    Messages h{user_message("go"), calls({read("r0", "a.cpp")}), results({{"r0", page('a')}})};
+    h.push_back(calls({call("b1", "batch", {{"calls", json::array{}}})}));
+    h.push_back(
+        results({{"b1", "[1 read]\n" + page('x') + "\n\n[2 read]\n" + repeat_line(8'000, 1)}}));
+    for (int i = 0; i < 12; ++i) {
+        h.push_back(calls({read(std::format("y{}", i), "y.cpp")}));
+        h.push_back(results({{std::format("y{}", i), "short"}}));
+    }
+    h.push_back(calls({read("x9", "x.cpp")}));
+    h.push_back(results({{"x9", repeat_line(8'000, 13)}}));
+    CHECK(elide_old_tool_output(h) > 0);
+    CHECK(times(all_text(h), page('x')) == 1);
+    CHECK(times(all_text(h), page('a')) == 1);
+}
+
+TEST_CASE("repeat: elision leaves what a line of the same reply points at", "[agent][compact]") {
+    // r1 and the batch stand in one message; the batch says that it brought the same as r1.
+    Messages h{
+        user_message("go"),
+        calls({read("r1", "a.cpp"), call("b1", "batch", {{"calls", json::array{}}})}),
+        results({{"r1", page('a')},
+                 {"b1", "[1 read]\n" + page('x') + "\n\n[2 read]\n" + repeat_line(8'000, 0)}})};
+    SECTION("the batch stays for a later line") {
+        for (int i = 0; i < 12; ++i) {
+            h.push_back(calls({read(std::format("y{}", i), "y.cpp")}));
+            h.push_back(results({{std::format("y{}", i), "short"}}));
+        }
+        h.push_back(calls({read("x9", "x.cpp")}));
+        h.push_back(results({{"x9", repeat_line(8'000, 13)}}));
+        CHECK(elide_old_tool_output(h) > 0);
+    }
+    SECTION("a later read supersedes r1") {
+        h.push_back(calls({read("r2", "a.cpp"), read("z1", "z.cpp")}));
+        h.push_back(results({{"r2", page('b')}, {"z1", page('z')}}));
+        h.push_back(calls({read("z2", "z.cpp")}));
+        h.push_back(results({{"z2", page('Z')}}));
+        CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) > 0);
+    }
+    CHECK(times(all_text(h), page('a')) == 1);
+}
+
+TEST_CASE("elision: the rules of a directory outlive the result they came with",
+          "[agent][compact]") {
+    const std::string rules =
+        std::format("<lol-reminder>{}Use the pool.</lol-reminder>", kPathRules);
+    Messages h{user_message("go"),
+               calls({read("r0", "net/a.cpp")}),
+               results({{"r0", page('a') + "\n" + rules}}),
+               calls({read("r1", "net/a.cpp")}),
+               results({{"r1", page('b')}})};
+    SECTION("a later read supersedes it") {
+        CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) > 0);
+    }
+    SECTION("it is old") {
+        for (int i = 0; i < 12; ++i) {
+            h.push_back(calls({read(std::format("y{}", i), "y.cpp")}));
+            h.push_back(results({{std::format("y{}", i), "short"}}));
+        }
+        CHECK(elide_old_tool_output(h) > 0);
+    }
+    CHECK(times(all_text(h), page('a')) == 0);
+    CHECK(times(all_text(h), rules) == 1);
+}
+
 TEST_CASE("repeat: a summary that takes the result away puts it where the line was",
           "[agent][compact]") {
     auto h = pointed(12);
@@ -329,7 +397,7 @@ TEST_CASE("repeat: bytes sent over a 40-step run that rereads as a cheap model d
         for (const auto& m : req.messages) {
             sent += wire_bytes(m);
         }
-        for (const auto& line : repeated_in(req.messages, 0)) {
+        for (const auto& line : repeated_in(req.messages, 0, req.messages.size())) {
             before += line.bytes;
         }
     }

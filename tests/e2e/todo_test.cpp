@@ -56,7 +56,7 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
     repl.mark();
     repl.type("now the readme"); // a new task starts a new list: the last one's is settled
     REQUIRE(repl.done());
-    CHECK(repl.since().contains("plan      1 of 1 done"));
+    CHECK_FALSE(repl.since().contains("plan      ")); // done whole: `done` says it
     CHECK_FALSE(repl.since().contains("csv"));
     REQUIRE(repl.quit());
 

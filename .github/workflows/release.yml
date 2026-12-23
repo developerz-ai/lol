@@ -7,6 +7,8 @@
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
+# A tag restores compiled objects and vcpkg packages from main's cache, so whatever a job on main runs
+# is trusted with the release: accepted, for a build of minutes. A pull request's cache reaches neither.
 # A tag is graded first (preflight: the release skill's preconditions), before anything is built.
 # On a pull request and on main the memory budgets are graded on the musl binary too (budgets).
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
@@ -224,6 +226,13 @@ jobs:
       - run: bench/run.sh --budgets-only --lol build/dist-linux/lol
         env:
           CXX: g++-14 # the harness is C++23 (<print>)
+      # The next bench/baseline.json and bench/history.json entry: bench/from-release.sh takes it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }} # a missed budget still leaves its numbers
+        with:
+          name: bench
+          path: build/bench/results.json
+          if-no-files-found: error
 
   sign:
     if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key
@@ -442,4 +451,4 @@ jobs:
       # The whole history: git refuses to move a branch back only when it knows it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0 } # zizmor: ignore[artipacked] the next step pushes with this token
-      - run: sh ci/release-major.sh "$GITHUB_REF_NAME"
+      - run: sh ci/release-major.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"

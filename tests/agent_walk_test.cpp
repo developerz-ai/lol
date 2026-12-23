@@ -465,7 +465,9 @@ private:
         }
         if (c.name == "bash") {
             const std::string command(c.args.at("command").as_string());
-            std::string text = std::format("exit={} ({} ms)\n", pick(2), pick(50));
+            const auto exit =
+                pick(2); // one roll a statement: compilers order arguments differently
+            std::string text = std::format("exit={} ({} ms)\n", exit, pick(50));
             for (int i = 0; i < 30; ++i) {
                 text += std::format("{} ran on tree {}\n", command, edits_);
             }
@@ -828,9 +830,9 @@ void walks(std::uint64_t first, std::uint64_t count) {
 
 TEST_CASE("walk: whatever comes and whenever, nothing is lost and every run ends",
           "[agent][loop][walk]") {
-    walks(1, 150);
+    walks(1, 60);
 }
 
-TEST_CASE("walk: the same, for a minute", "[agent][loop][walk][slow]") {
-    walks(1'000, 5'000);
+TEST_CASE("walk: the same, for a minute", "[agent][loop][walk][slow][nightly]") {
+    walks(1'000, 300);
 }

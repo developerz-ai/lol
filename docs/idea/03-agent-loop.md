@@ -77,6 +77,8 @@ Progress at any rung resets the ladder. When rung 4 also makes no progress, the 
 
 **No default caps** on turns, tool calls, tokens or cost: caps cut runs off mid-work and leave partial output (owner ruling: value over tokens). `--max-cost` / `--max-turns` exist for scripts that want them; they are off unless passed. With one set, main is told once, when a fifth of it is left, to land what is proven: commit, report, name what is open. It is told earlier when three more steps as dear as its last ones would not fit. Seen without that: a feature built and green for $0.065, $0.70 more spent on proving it again, and nothing committed when the cap came.
 
+**Proven, then committed.** Over 32 real runs, $0.76 of $2.44 was spent between the last proof and the commit. So main hears once: the checks pass on the files as they are, no commit holds the work, commit now if every part of the ask is done. It is said after four steps in a row without an edit, while a whole suite passed on the files as they stand, and again only after another edit and another proof. It is not said while an agent is at work, nor when the todo list that main sent after its last edits has more than one item open (one may be the commit itself): one part of five that is proven is no finished run. It is a reminder, not a stop: an open part goes on.
+
 ## Waiting without burning
 - `bash background` + `until`: the agent never polls with `sleep` loops; `bash {until: <regex>}` returns as soon as the command prints a matching line (a server's "ready"), the command going on in the background; lol wakes it when a background task exits ([decision 019](../decisions/019-until-on-bash.md)).
 - Long CI/PR waits: `gh run watch`-style blocking calls in background, one wake on completion.

@@ -3,7 +3,8 @@
 **Context.** In 17 real runs, 14 % of the time went into finding out what the machine and the repository have: which gate, how long it takes, which linter is not installed. The next run in the same place found it out again.
 
 **Decision.** At the end of a run lol keeps, per repository, one row of `lol.db` with what tool results proved, and puts it as one line into the environment block of the next session ([07](../idea/07-storage.md) § What lol remembers of a repository):
-- **the checks**, with how each ended and how long it takes, and whether one ended both ways on the same files with no command in between;
+- **the checks that run all of something**, with how each ended and how long it takes;
+- **a check that is flaky**: it ended both ways on the same files with no command in between;
 - **the commands that took a minute or more**;
 - **the programs somebody asked for that are not on `PATH`**.
 

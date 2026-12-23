@@ -154,22 +154,25 @@ private:
     std::size_t cols_ = 0;
 };
 
-constexpr std::string_view kBreaks = "/-"; // a word too long for its cell breaks after one
+// A word too long for its cell breaks after a `/`, or a `-` inside it: not in `--sort`.
+bool breaks_after(std::string_view s, std::size_t at) {
+    return s[at] == '/' || (s[at] == '-' && at > 0 && s[at - 1] != '-' && s[at - 1] != ' ');
+}
 
 // The columns of the longest stretch of `s` that a cell cannot break: not at a blank, after a `/`
 // or a `-`, or at a character of two columns.
 std::size_t longest_part(std::string_view s) {
     std::size_t longest = 0;
     std::size_t open = 0;
-    while (!s.empty()) {
-        const auto one = text::first_row(s, 1);
+    for (std::size_t at = 0; at < s.size();) {
+        const auto one = text::first_row(s.substr(at), 1);
         const auto cols = text::width(one);
         open = one == " " || cols > 1 ? 0 : open + cols;
         longest = std::max(longest, open);
-        if (kBreaks.contains(one)) {
+        if (breaks_after(s, at)) {
             open = 0;
         }
-        s.remove_prefix(one.size());
+        at += one.size();
     }
     return longest;
 }
@@ -275,12 +278,19 @@ private:
                 }
                 auto n = first.size();
                 const bool goes_on = n < rest.size();
-                // A path breaks between its parts, when the next one then has room.
-                if (const auto at = first.find_last_of(kBreaks);
-                    goes_on && at != std::string_view::npos &&
-                    longest_part(rest.substr(at + 1, rest.find_first_of(kBreaks, at + 1) - at)) <=
-                        cols_) {
-                    n = at + 1;
+                // Between its parts, when the next one then has room.
+                auto at = first.size();
+                while (at > 0 && !breaks_after(first, at - 1)) {
+                    --at;
+                }
+                const auto after =
+                    text::first_row(rest.substr(at), cols_); // no further: a row's cost
+                bool fits = at + after.size() == rest.size();
+                for (auto k = at; !fits && k < at + after.size(); ++k) {
+                    fits = breaks_after(rest, k);
+                }
+                if (goes_on && at > 0 && fits) {
+                    n = at;
                 }
                 line_.add(part.sgr, rest.substr(0, n));
                 rest.remove_prefix(n);

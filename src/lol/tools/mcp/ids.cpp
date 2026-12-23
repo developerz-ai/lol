@@ -96,15 +96,20 @@ std::expected<std::string, std::string> resolve_server(std::string_view input,
     if (auto bad = check_server_name(input); !bad) {
         return std::unexpected(bad.error());
     }
-    const auto as_slug = slug(input);
     for (const auto& s : servers) {
-        if (s.id == as_slug) {
+        if (s.label == input) {
             return s.id;
         }
     }
     const auto as_label = lowered(input);
     for (const auto& s : servers) {
         if (lowered(s.label) == as_label) {
+            return s.id;
+        }
+    }
+    const auto as_slug = slug(input);
+    for (const auto& s : servers) {
+        if (s.id == as_slug) {
             return s.id;
         }
     }

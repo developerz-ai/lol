@@ -106,6 +106,7 @@ TEST_CASE("app prs: a PR is opened by the URL that gh prints for it", "[app]") {
     for (const auto& [line, said] : std::vector<std::pair<std::string_view, std::string>>{
              {"gh pr create --fill", "exit=0 (9 ms)" + kSeven},
              {"gh pr create --fill | tee url.txt", "exit=0 (9 ms)" + kSeven},
+             {"gh pr create --fill 2>&1 | tail -1", "exit=0 (9 ms)" + kSeven},
              {"cat notes.md && gh pr create --fill", "exit=0 (9 ms)\nsee #6" + kSeven},
              // GitHub answers a push with a /pull/ link of its own.
              {"git push -u origin feat/x && gh pr create --fill",
@@ -127,6 +128,8 @@ TEST_CASE("app prs: a PR is opened by the URL that gh prints for it", "[app]") {
                     "exit=0 (9 ms)\nhttps://github.com/o/r/pull/6" + kSeven)) == "opened");
     CHECK(did(shell("gh pr view 7 --json url -q .url || gh pr create --fill",
                     "exit=0 (9 ms)" + kSeven)) == "opened?");
+    CHECK(did(shell("cat pr.txt; gh pr create --fill | cat", "exit=0 (9 ms)" + kSeven)) ==
+          "opened?"); // the URL may be the file's
     CHECK(did(shell("gh -R o/other pr create --fill",
                     "exit=0 (9 ms)\nhttps://github.com/o/other/pull/9")) == "opened o/other 9");
 }

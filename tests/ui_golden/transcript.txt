@@ -9,9 +9,9 @@ done    CI sharded (#12)
 now     engine goldens
 next    mcp, analysis
 ETA     ~40 min (±10) · PRs 1 merged / 1 opened · 2.4M tok · $3.10
-done · 41m · 2.4M tok · $6.10 · 2 PRs merged
 verified  ctest (green)
 PRs       #12 merged · #13 merged
+done · 2 PRs merged · 41m · $6.10 · 2.4M tok
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  plan ✓ ── merged ✓ ── build ━━━━━░░░░ ── ship ○   ETA ~40m · PRs 1/4 · 2.4M tok · ~$3.10 → ~$7
  /goal MCP + web search · opus + glm · 4s · 3/5 done · subs 900k tok

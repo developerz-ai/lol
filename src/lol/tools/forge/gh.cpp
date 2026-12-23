@@ -2,6 +2,7 @@
 
 #include "lol/tools/forge/body_file.hpp"
 #include "lol/tools/process.hpp"
+#include "lol/tools/result.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -26,8 +27,13 @@ namespace {
 constexpr std::size_t kMaxOut = 32UZ * 1024 * 1024;
 constexpr std::size_t kExcerpt = 200;
 
+// The last `n` bytes of `s` at most, from a whole character on.
 std::string tail(std::string_view s, std::size_t n) {
-    return std::string(s.size() > n ? s.substr(s.size() - n) : s);
+    auto from = s.size() - std::min(s.size(), n);
+    while (from > 0 && from < s.size() && (static_cast<unsigned char>(s[from]) & 0xC0U) == 0x80U) {
+        ++from;
+    }
+    return std::string(s.substr(from));
 }
 
 std::string trimmed(std::string_view s) {
@@ -51,6 +57,24 @@ std::chrono::system_clock::time_point ForgeState::first_seen(std::int64_t pr,
     const auto t = now(); // outside the lock: an injected clock may do anything
     const std::scoped_lock lock(mutex_);
     return seen_.try_emplace(std::pair{pr, sha}, t).first->second;
+}
+
+std::optional<std::chrono::system_clock::time_point>
+ForgeState::unknown_since(std::int64_t pr, const std::string& sha, bool unknown) {
+    constexpr auto kGap = std::chrono::minutes(15); // it may have been known in between
+    const auto t = now();
+    const std::scoped_lock lock(mutex_);
+    const std::pair key{pr, sha};
+    if (!unknown) {
+        unknown_.erase(key);
+        return std::nullopt;
+    }
+    auto& seen = unknown_.try_emplace(key, Unknown{.since = t, .last = t}).first->second;
+    if (t - seen.last > kGap) {
+        seen.since = t;
+    }
+    seen.last = t;
+    return seen.since;
 }
 
 bool ForgeState::claim_rerun(std::int64_t run, std::string jobs, std::set<std::int64_t> ids) {
@@ -180,6 +204,9 @@ asio::awaitable<std::expected<GhOutput, std::string>> ProcessGhRunner::run(
     if (secret_env_) {
         env.strip = kept_from_gh(secret_env_());
     }
+    // With either of them gh writes into a pipe as to a terminal: its JSON is coloured, and no
+    // answer parses.
+    env.strip.insert(env.strip.end(), {"CLICOLOR_FORCE", "GH_FORCE_TTY"});
     SpawnSpec spec{.argv = {"gh"}, .cwd = cwd, .env = child_environment(env), .hooks = hooks_};
     spec.argv.insert(spec.argv.end(), args.begin(), args.end());
     auto r = co_await run_command(std::move(spec), kMaxOut, deadline_);
@@ -320,6 +347,20 @@ std::string plain_text(std::string_view raw) {
     return out;
 }
 
+namespace {
+
+// GitHub answered at least part of a GraphQL call.
+bool holds_data(std::string_view out) {
+    boost::system::error_code ec;
+    const auto v = json::parse(out, ec);
+    const auto* data = ec ? nullptr : at(v, {"data"});
+    return data != nullptr && data->is_object() &&
+           std::ranges::any_of(data->as_object(),
+                               [](const auto& field) { return !field.value().is_null(); });
+}
+
+} // namespace
+
 std::optional<RateLimit> rate_limited(const GhOutput& out) {
     if (out.exit_code == 0) {
         return std::nullopt;
@@ -337,6 +378,10 @@ std::optional<RateLimit> rate_limited(const GhOutput& out) {
     const bool exceeded = text.contains("rate limit") && text.contains("exceeded");
     if (!exceeded &&
         std::ranges::none_of(kSigns, [&text](std::string_view s) { return text.contains(s); })) {
+        return std::nullopt;
+    }
+    // What a mutation did before the limit it would do again, and a comment may quote a limit.
+    if (holds_data(out.out)) {
         return std::nullopt;
     }
     RateLimit limit;
@@ -447,10 +492,8 @@ run_json(GhRunner& gh, std::vector<std::string> args, const std::filesystem::pat
         co_return std::unexpected(std::format("{}: exit {}: {}", label, r->exit_code, why));
     }
     if (ec) {
-        co_return std::unexpected(
-            std::format("{}: expected JSON, got: {}",
-                        label,
-                        trimmed(std::string_view(r->out).substr(0, kExcerpt))));
+        co_return std::unexpected(std::format(
+            "{}: expected JSON, got: {}", label, trimmed(utf8_prefix(r->out, kExcerpt))));
     }
     co_return v;
 }

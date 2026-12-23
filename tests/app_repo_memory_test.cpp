@@ -39,6 +39,11 @@ RepoFact suite(std::string name, int exit = 0, std::chrono::milliseconds took = 
             .greens = exit == 0 ? 1 : 0};
 }
 
+RepoFact flaky(std::string name) {
+    return {
+        .kind = Kind::test, .name = std::move(name), .exit = 0, .last = kDay, .both_ways = kDay};
+}
+
 RepoFacts noted(const std::vector<RepoFact>& seen) {
     RepoFacts out;
     for (const auto& fact : seen) {
@@ -187,12 +192,15 @@ TEST_CASE("repo memory: flaky is said until it was steady for long", "[app]") {
     run.bash(test, 1);
     run.bash(test, 0);
     auto known = noted(run.watch.seen());
-    CHECK(render(known).contains("flaky: ended both ways on the same files 2026-12-21 (2026"));
+    CHECK(render(known).ends_with("green, 3.0 s, flaky: ended both ways on the same files "
+                                  "2026-12-21\n"));
+    auto green = suite(test);
+    green.kind = Kind::test;
     for (int i = 0; i < 19; ++i) {
-        note(known, suite(test));
+        note(known, green);
     }
-    CHECK(render(known).contains("2026-12-21, green 19 in a row since"));
-    note(known, suite(test));
+    CHECK(render(known).contains("2026-12-21 and green 19 in a row since"));
+    note(known, green);
     CHECK_FALSE(render(known).contains("flaky"));
 }
 
@@ -201,14 +209,16 @@ TEST_CASE("repo memory: a newer result takes the place of an older one", "[app]"
     REQUIRE(known.size() == 1);
     CHECK(render(known).contains("`make test` red at its last run (exit 2), 65 s when green"));
     note(known, suite("make test", 0, 70s));
-    CHECK(render(known).contains("`make test` green, 70 s (2026-12-21)"));
+    CHECK(render(known).contains("`make test` green, 70 s\n"));
 
     SECTION("a line that timed more than the check leaves the time as it was") {
         Run run;
         run.bash("make deps && make test", 0, "", 300s);
-        REQUIRE(run.watch.seen().size() == 1);
-        note(known, run.watch.seen().front());
-        CHECK(render(known).contains("green, 70 s"));
+        CHECK(run.names(Kind::suite) == Names{"make deps", "make test"});
+        for (const auto& fact : run.watch.seen()) {
+            note(known, fact);
+        }
+        CHECK(render(known).ends_with(": `make test` green, 70 s · `make deps` green\n"));
     }
     SECTION("one that was cut off is no word on the check") {
         note(known, {.kind = Kind::slow, .name = "make test", .exit = 143, .took = 303s});
@@ -245,10 +255,10 @@ TEST_CASE("repo memory: a slow command that is no check, by its own time", "[app
     run.bash("cd app && npm ci > /dev/null", 0, "", 60s);
     run.bash("sleep 90", 0, "", 90s);
     run.bash("curl -u me:hunter2 example.com", 0, "", 90s);
-    run.bash("make a && make deps", 0, "", 90s); // whose time it was nobody knows
+    run.bash("npm i a && npm i b", 0, "", 90s); // whose time it was nobody knows
     run.bash("make test", 0, "", 90s);
     CHECK(run.names(Kind::slow) == Names{"make deps", "cd app && npm ci"});
-    CHECK(render(noted(run.watch.seen())).contains("`make deps` 303 s, exit 143 (2026-12-21)"));
+    CHECK(render(noted(run.watch.seen())).contains("`make deps` 303 s, exit 143"));
 }
 
 TEST_CASE("repo memory: a check of a worktree is one of the repository", "[app]") {
@@ -259,12 +269,37 @@ TEST_CASE("repo memory: a check of a worktree is one of the repository", "[app]"
     CHECK(run.names(Kind::suite) == Names{"make test", "cd app && make lint"});
 }
 
+TEST_CASE("repo memory: one test out of a suite is no news to the next run", "[app]") {
+    // Seen in real runs: the last word on a test the run wrote was the red one before its fix.
+    Run run;
+    run.bash("pytest -q tests/test_a.py::test_new", 1);
+    run.bash("pytest -q", 0, "", 14s);
+    run.bash("go test ./...", 0, "", 2s);
+    run.bash("go test ./... -run '^(TestA|TestB)$' -count=100", 0);
+    auto known = noted(run.watch.seen());
+    expire(known, kDay);
+    CHECK(render(known).ends_with(": `go test ./...` green, 2.0 s · `pytest -q` green, 14 s\n"));
+}
+
+TEST_CASE("repo memory: of several commands on a line each check counts, or none", "[app]") {
+    Run run;
+    SECTION("green: each of them is, and what is no check is left out") {
+        run.bash("sed -i s/a/b/ x.py && go vet ./... && cd app && go test ./...", 0);
+        CHECK(run.names(Kind::suite) == Names{"go vet ./...", "cd app && go test ./..."});
+        CHECK(run.watch.seen().front().took == 0ms);
+    }
+    SECTION("red: nobody knows which") {
+        run.bash("sed -i s/a/b/ x.py && go vet ./... && go test ./...", 1);
+        CHECK(run.watch.seen().empty());
+    }
+}
+
 TEST_CASE("repo memory: only so much, only so long", "[app]") {
     RepoFacts many;
     for (int i = 0; i < 12; ++i) {
         const auto n = std::to_string(i);
         note(many, suite("make s" + n));
-        note(many, {.kind = Kind::test, .name = "pytest t" + n, .exit = 0, .last = kDay});
+        note(many, flaky("pytest t" + n));
         note(many, {.kind = Kind::slow, .name = "make d" + n, .took = 90s, .last = kDay});
         note(many, {.kind = Kind::missing, .name = "tool" + n, .last = kDay});
     }
@@ -272,16 +307,16 @@ TEST_CASE("repo memory: only so much, only so long", "[app]") {
     const auto count = [&many](Kind kind) {
         return std::ranges::count(many, kind, &RepoFact::kind);
     };
-    CHECK(count(Kind::suite) == 8);
+    CHECK(count(Kind::suite) == 4);
     CHECK(count(Kind::test) == 2);
     CHECK(count(Kind::slow) == 4);
     CHECK(count(Kind::missing) == 8);
     CHECK(std::ranges::contains(many, "make s11", &RepoFact::name)); // the newest
 
     expire(many, kDay + std::chrono::days{14});
-    CHECK(many.size() == 22);
+    CHECK(many.size() == 18);
     expire(many, kDay + std::chrono::days{14} + 1s);
-    CHECK(many.size() == 10);
+    CHECK(many.size() == 6);
     expire(many, kDay + std::chrono::days{30} + 1s);
     CHECK(many.empty());
     CHECK(render(many).empty());
@@ -293,7 +328,7 @@ TEST_CASE("repo memory: the line of the prompt has 600 bytes at most", "[app]") 
         note(many, suite(std::format("make {}{}", std::string(100, 's'), i)));
     }
     note(many, {.kind = Kind::slow, .name = "make deps", .took = 90s, .last = kDay});
-    note(many, {.kind = Kind::test, .name = "pytest t", .exit = 0, .last = kDay});
+    note(many, flaky("pytest t"));
     note(many, {.kind = Kind::missing, .name = "ruff", .last = kDay});
     const auto line = render(many);
     CHECK(line.size() <= 600);
@@ -307,8 +342,8 @@ TEST_CASE("repo memory: the line of the prompt has 600 bytes at most", "[app]") 
     CHECK_FALSE(line.contains("pytest"));
 
     many.resize(1);
-    many.push_back({.kind = Kind::test, .name = "pytest t", .exit = 0, .last = kDay});
-    CHECK(render(many).ends_with("`pytest t` green (2026-12-21)\n"));
+    note(many, {.kind = Kind::slow, .name = "make deps", .took = 90s, .last = kDay});
+    CHECK(render(many).ends_with("s0` green, 65 s · `make deps` 90 s\n"));
 }
 
 TEST_CASE("repo memory: the row comes back as it was written, a damaged one as nothing", "[app]") {
@@ -334,7 +369,7 @@ TEST_CASE("repo memory: the row comes back as it was written, a damaged one as n
         R"({"v":1,"facts":[{"kind":"suite","name":"make test","exit":-7,"ms":-1,
         "last":-9223372036854775808,"greens":9223372036854775807,"both_ways":1e300}]})"));
     note(odd, suite("make test"));
-    CHECK(render(odd).contains("`make test` green, 65 s (2026-12-21)"));
+    CHECK(render(odd).contains("`make test` green, 65 s\n"));
     expire(odd, kDay);
     CHECK(odd.size() == 1);
 }

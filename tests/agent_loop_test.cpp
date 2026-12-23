@@ -923,7 +923,8 @@ TEST_CASE("loop: a subdir's instructions come again once a compaction took them 
             (void)co_await agent.run("go");
             // More than a compaction keeps word for word.
             (void)co_await agent.run(std::string(100'000, 'x'));
-            CHECK(co_await agent.compact_now());
+            const auto compacted = co_await agent.compact_now();
+            CHECK(compacted.has_value());
             CHECK_FALSE(all_text(agent.history()).contains("Use the pool"));
             (void)co_await agent.run("now the pool");
         }(ex, rig, compactor);
@@ -2844,14 +2845,181 @@ public:
 
 } // namespace
 
+namespace {
+
+asio::awaitable<bool> yes_or_no(bool answer) {
+    co_return answer;
+}
+
+} // namespace
+
+TEST_CASE("loop: proven and not committed is said once, and never of a part", "[agent][loop]") {
+    // Seen in 32 runs: $0.76 of $2.44 went by between the last proof and the commit.
+    Rig rig;
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    rig.tools.add("todo", [](const auto& c, const auto&) { return ok(c, "ok"); });
+    int asked = 0;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    const auto edit = [&asked] {
+        return call(std::format("e{}", ++asked), "edit", {{"path", "a.cpp"}, {"n", asked}});
+    };
+    const auto look = [&asked] {
+        const auto n = ++asked;
+        return call(std::format("b{}", n), "bash", {{"command", std::format("look {}", n)}});
+    };
+    const auto list = [&asked](int open) {
+        boost::json::array items{boost::json::object{{"text", "part 1"}, {"status", "done"}}};
+        for (int i = 0; i < open; ++i) {
+            items.push_back(boost::json::object{{"text", std::format("part {}", i + 2)},
+                                                {"status", i == 0 ? "in_progress" : "pending"}});
+        }
+        return call(std::format("l{}", ++asked), "todo", {{"items", std::move(items)}});
+    };
+    std::vector<std::vector<lol::provider::ToolCall>> steps;
+    const auto looks = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            steps.push_back({look()});
+        }
+    };
+    bool holds = true;               // what the app says of the checks and the commit
+    std::vector<std::size_t> told{}; // before which requests
+    const auto inbox = std::make_shared<Mailbox>();
+    std::shared_ptr<void> agent_at_work;
+    SECTION("item 1 of 5 is proven: the run is not finished, and nothing is said") {
+        steps = {{edit()}, {list(4)}};
+        looks(8);
+    }
+    SECTION("all of it is proven: once") {
+        steps = {{edit()}, {list(1)}}; // the one that is open is the commit
+        looks(8);
+        told = {5}; // the edit, then four steps without one
+    }
+    SECTION("a list from before the first edit is a plan, not where the work stands") {
+        steps = {{list(4)}, {edit()}};
+        looks(8);
+        told = {6};
+    }
+    SECTION("changed and proven again: once more") {
+        steps = {{edit()}};
+        looks(5);
+        steps.push_back({edit()});
+        looks(5);
+        told = {5, 11};
+    }
+    SECTION("an agent is still at work") {
+        agent_at_work = Mailbox::expect(inbox);
+        steps = {{edit()}};
+        looks(8);
+    }
+    SECTION("the checks fail, or a commit holds it") {
+        holds = false;
+        steps = {{edit()}};
+        looks(8);
+    }
+    std::size_t at = 0;
+    rig.provider.respond([&](const auto&) {
+        if (at < steps.size()) {
+            return FakeProvider::Reply(calls(steps[at++]));
+        }
+        agent_at_work.reset(); // nothing more to wait for
+        return FakeProvider::Reply(say("done"));
+    });
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  bool& proven) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.inbox = box;
+            services.proven = [&proven] { return yes_or_no(proven); };
+            Agent agent(ex2, r.spec(), services);
+            (void)co_await agent.run("build all five");
+        }(ex, rig, inbox, holds);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() > steps.size());
+    std::vector<std::size_t> found;
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        if (last_text(reqs[i]).contains("no commit holds the work yet")) {
+            found.push_back(i);
+        }
+    }
+    CHECK(found == told);
+}
+
+TEST_CASE("loop: near a cap the agent is told once to land what is proven", "[agent][loop]") {
+    // Seen: a feature built and green for $0.065, the other $0.70 of --max-cost spent on proving it
+    // once more, and nothing committed when the run was cut off.
+    Rig rig;
+    AgentSpec spec = rig.spec();
+    std::optional<Services::Cap> cap;
+    double step = 0;
+    std::optional<std::size_t> told; // before which request
+    SECTION("a fifth of --max-cost is left") {
+        cap = {.of = 1, .left = 0.5};
+        step = 0.0625;
+        told = 5; // at 0.1875
+    }
+    SECTION("earlier, when three more steps like the last would not fit") {
+        cap = {.of = 1, .left = 1};
+        step = 0.125;
+        told = 5; // at 0.375
+    }
+    SECTION("--max-turns") {
+        spec.max_turns = 10;
+        told = 7; // three are left
+    }
+    SECTION("no cap") {
+    }
+    SECTION("a worker is main's to stop") {
+        spec.role = "worker";
+        cap = {.of = 1, .left = 0.5};
+        step = 0.0625;
+    }
+    std::size_t asked = 0;
+    rig.provider.respond([&](const auto&) {
+        if (cap) {
+            cap->left -= step;
+        }
+        ++asked;
+        return FakeProvider::Reply(
+            asked < 8 ? calls({call(std::format("b{}", asked),
+                                    "bash",
+                                    {{"command", std::format("make t{}", asked)}})})
+                      : say("done"));
+    });
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  AgentSpec s,
+                  std::optional<Services::Cap>& now) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.cap = [&now] { return now; };
+            Agent agent(ex2, std::move(s), services);
+            (void)co_await agent.run("build it");
+        }(ex, rig, spec, cap);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 8);
+    const auto notes = [](const auto& req) {
+        return all_text(req.messages).contains("Land what is proven now: commit");
+    };
+    const auto first = std::ranges::find_if(reqs, notes);
+    CHECK((first == reqs.end()
+               ? std::nullopt
+               : std::optional(static_cast<std::size_t>(first - reqs.begin()))) == told);
+    const auto all = all_text(reqs.back().messages);
+    const auto at = all.find("Land what is proven now");
+    CHECK((at == all.npos || all.find("Land what is proven now", at + 1) == all.npos)); // once
+}
+
 TEST_CASE("loop: a reply that was whole when the Esc came is counted", "[agent][loop]") {
     Rig rig;
     std::function<void()> esc;
     rig.provider.respond([&esc](const auto&) {
         esc();
-        auto reply = say("The work is done.");
-        reply.usage.out = 70;
-        return FakeProvider::Reply(reply);
+        return FakeProvider::Reply(say("The work is done.")); // 10 tokens, as each of its replies
     });
     const auto out = run_async([&](auto ex) {
         return [](auto ex2, Rig& r, std::function<void()>& stop) -> asio::awaitable<std::int64_t> {
@@ -2862,7 +3030,7 @@ TEST_CASE("loop: a reply that was whole when the Esc came is counted", "[agent][
             co_return agent.usage().out;
         }(ex, rig, esc);
     });
-    CHECK(out == 70); // failure first: 0, of a reply the vendor bills
+    CHECK(out == 10); // failure first: 0, of a reply the vendor bills
 }
 
 TEST_CASE("loop: what the user read of a stopped reply is in the history of the next run",

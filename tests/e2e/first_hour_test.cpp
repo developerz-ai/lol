@@ -101,6 +101,29 @@ TEST_CASE("e2e: a refused key says so once and names its variable", "[e2e]") {
     }
 }
 
+TEST_CASE("e2e: a key pasted with a line break is not blamed on the url", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("ANTHROPIC_API_KEY=e2e-half\ne2e-other-half");
+    const auto ran = first.run({"-p", "hello"});
+    INFO(show(ran));
+    CHECK(ran.exit.code == 2);
+    CHECK(ran.err.contains("fix: the key holds a line break"));
+    CHECK_FALSE(ran.err.contains("ANTHROPIC_BASE_URL"));
+    CHECK_FALSE(ran.err.contains("half"));
+}
+
+TEST_CASE("e2e: a home that cannot be written says so in every command", "[e2e]") {
+    FirstHour first{answers().responder()};
+    first.world.set("HOME=/dev/null/me"); // no directory for anybody, root included
+    for (const auto& args : {std::vector<std::string>{"-p", "hello"}, {"models"}, {"init"}}) {
+        const auto ran = first.run(args);
+        INFO(show(ran));
+        CHECK(ran.exit.code == 2);
+        CHECK(ran.err.contains("lol: cannot create /dev/null/me/.lol"));
+        CHECK(ran.err.contains("fix: HOME must be a directory you can write"));
+    }
+}
+
 TEST_CASE("e2e: a web page at the url is not blamed on the key", "[e2e]") {
     FirstHour first{[](const HttpRequest&) {
         return HttpResponse{.content_type = "text/html", .body = "<!doctype html><h1>Hi</h1>"};

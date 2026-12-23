@@ -137,6 +137,9 @@ std::string ignore_line(Dice& d) {
         line += i == 0 ? "" : "/";
         line += glob_piece(d);
     }
+    if (const auto at = line.find("foo**/"); at != std::string::npos) {
+        line.erase(at + 3, 1); // any depth to git before 2.52, `foo*/` from then on
+    }
     line += d.one_in(4) ? "/" : "";
     line += d.one_in(12) ? " " : "";
     line += d.one_in(12) ? "\r" : "";
@@ -166,7 +169,9 @@ std::string ignores_as_git(std::uint64_t seed) {
     std::filesystem::create_directories(t / ".git/refs");
     std::vector<std::string> dirs{""};
     for (std::size_t i = 0; i < 12; ++i) {
-        const auto dir = dirs.at(d.below(dirs.size())) + std::string(d.of(kNames)) + "/";
+        auto dir = dirs.at(d.below(dirs.size())); // one roll a statement: a seed is one tree
+        dir += d.of(kNames);
+        dir += '/';
         std::error_code ec;
         std::filesystem::create_directories(t / dir, ec);
         if (!ec) {
@@ -174,7 +179,8 @@ std::string ignores_as_git(std::uint64_t seed) {
         }
     }
     for (std::size_t i = 0; i < 40; ++i) {
-        const auto file = dirs.at(d.below(dirs.size())) + std::string(d.of(kNames));
+        auto file = dirs.at(d.below(dirs.size()));
+        file += d.of(kNames);
         if (!std::filesystem::exists(t / file)) {
             (void)put(t, file, "x");
         }
@@ -281,7 +287,9 @@ std::string engines_agree(std::uint64_t seed) {
         if (pattern.find_first_of("\\[.") != std::string::npos) {
             std::erase_if(text, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
         }
-        (void)put(h.dir, std::string(d.of(kDirs)) + std::string(d.of(kFiles)), text);
+        std::string file(d.of(kDirs));
+        file += d.of(kFiles);
+        (void)put(h.dir, file, text);
     }
     const bool repo = d.one_in(2);
     if (repo) {
@@ -695,7 +703,7 @@ TEST_CASE("oracle: the walk hides what git ignores, and nothing else", "[tools][
     seeds(1, 60, ignores_as_git);
 }
 
-TEST_CASE("oracle: the same over many trees", "[tools][walk][slow]") {
+TEST_CASE("oracle: the same over many trees", "[tools][walk][slow][nightly]") {
     seeds(10'000, 3'000, ignores_as_git);
 }
 
@@ -706,7 +714,7 @@ TEST_CASE("oracle: grep says the same with rg and without", "[tools][grep]") {
     seeds(1, 40, engines_agree);
 }
 
-TEST_CASE("oracle: grep, the same over many trees", "[tools][grep][slow]") {
+TEST_CASE("oracle: grep, the same over many trees", "[tools][grep][slow][nightly]") {
     if (find_program("rg").empty()) {
         SKIP("rg is not on PATH");
     }
@@ -717,7 +725,7 @@ TEST_CASE("oracle: edit changes what it was asked to and no other byte", "[tools
     seeds(1, 150, edits_as_the_model);
 }
 
-TEST_CASE("oracle: edit, the same over many files", "[tools][edit][slow]") {
+TEST_CASE("oracle: edit, the same over many files", "[tools][edit][slow][nightly]") {
     seeds(10'000, 5'000, edits_as_the_model);
 }
 
@@ -725,7 +733,7 @@ TEST_CASE("oracle: read's pages put together are the file", "[tools][read]") {
     seeds(1, 12, pages_are_the_file);
 }
 
-TEST_CASE("oracle: read, the same over many files", "[tools][read][slow]") {
+TEST_CASE("oracle: read, the same over many files", "[tools][read][slow][nightly]") {
     seeds(10'000, 150, pages_are_the_file);
 }
 
@@ -733,6 +741,6 @@ TEST_CASE("oracle: output is the same however it is sliced", "[tools][output]") 
     seeds(1, 200, output_in_any_slices);
 }
 
-TEST_CASE("oracle: output, the same over many streams", "[tools][output][slow]") {
+TEST_CASE("oracle: output, the same over many streams", "[tools][output][slow][nightly]") {
     seeds(10'000, 5'000, output_in_any_slices);
 }

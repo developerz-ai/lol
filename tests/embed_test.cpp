@@ -466,8 +466,11 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     CHECK(judge.find("The user added while it ran") < judge.find("- **An answer**"));
     contains("prompts/judge.md", "wins over the rest, a later line over an earlier one");
     contains("prompts/judge.md", "a question or a remark is no item");
-    // A commit after a build in one call is refused (guards/commit.cpp); this form runs.
-    contains("prompts/system.md", "`git add <paths> && git commit -m '…' -- <paths> && git push`");
+    // The stop at a commit lets the branch and the checks run first (guards/commit.cpp), so one
+    // call does it all; tools_bash_test.cpp runs this very line.
+    contains("prompts/system.md",
+             "`git switch -c <branch> && git add <paths> && git commit -m '…' "
+             "-- <paths> && git push`");
     // Without a remote, three finished runs of three left their work uncommitted, though the
     // README and the guide promise a commit.
     contains("prompts/system.md", "none → committed on the branch you were on");

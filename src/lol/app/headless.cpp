@@ -661,15 +661,20 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
     // A run that was cut short may have made no report: what lol measured stands in for it.
     const bool cut_short = outcome.paused || outcome.exit == Exit::budget;
     if (cut_short) {
-        if (outcome.report.empty() && (*session)->over_budget()) {
-            outcome.report = "stopped: --max-cost reached";
+        const auto why = outcome.paused              ? stopped_by(StopSignals::heard())
+                         : (*session)->over_budget() ? std::string{"stopped: --max-cost reached"}
+                                                     : std::string{};
+        const bool told = !outcome.report.empty();
+        if (!told) {
+            outcome.report = why; // first, whatever cut it short
         }
         outcome.report += (outcome.report.empty() ? "" : "\n\n") +
                           measured(board,
-                                   outcome.paused ? stopped_by(StopSignals::heard()) : "so far",
+                                   told && outcome.paused ? why : "so far",
                                    (*session)->ledger().totals(),
                                    (*session)->scrubber());
     }
+    outcome.report += (outcome.below.empty() ? "" : "\n\n") + outcome.below;
     for (const auto& command : (*session)->commands_at_work()) {
         outcome.report += std::format("\nStopped: {}. It was still running, and it ends with lol.",
                                       agent::first_line(command));

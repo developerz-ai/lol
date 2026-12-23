@@ -3,10 +3,11 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/mcp/ids.hpp"
+#include "lol/tools/mcp/jsonrpc.hpp"
 #include "lol/tools/mcp/manager.hpp"
 #include "lol/tools/state.hpp"
 
-#include <boost/json/parse.hpp>
+#include <boost/json/error.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
@@ -42,6 +43,7 @@ constexpr std::size_t kOutline = 1024;
 // notes: a page over that cap would be saved to a file instead of shown.
 constexpr std::size_t kChunk = 48UZ * 1024;
 constexpr std::size_t kOneLine = 120;
+constexpr std::size_t kDropped = 5; // tools a list names as not callable, per server
 constexpr std::int64_t kDefaultLimit = 200;
 constexpr int kCallWarn = 3;    // the same call a 3rd time in one turn: a warning
 constexpr int kCallRefuse = 5;  // a 5th: refused
@@ -295,12 +297,12 @@ not_served(const Manager::Found& found, std::string_view tool, std::string_view 
 
 // What a kept result looks like, so the agent can pick a projection without reading it all.
 std::string outline(std::string_view text) {
-    boost::system::error_code ec;
-    const auto v = json::parse(text, ec);
-    if (ec) {
+    const auto parsed = parse_json(text);
+    if (!parsed) {
         return std::format("text, {} lines",
                            std::ranges::count(text, '\n') + (text.ends_with('\n') ? 0 : 1));
     }
+    const auto& v = *parsed;
     if (v.is_object()) {
         std::string keys;
         std::size_t n = 0;
@@ -384,6 +386,9 @@ asio::awaitable<ToolResult> run_list(std::shared_ptr<Gateway> g, Args args) {
         }
         if (!query.empty() && here == 0) {
             continue;
+        }
+        for (std::size_t i = 0; query.empty() && i < std::min(l.dropped.size(), kDropped); ++i) {
+            lines += std::format("  cannot be called: {}\n", l.dropped[i]);
         }
         out += std::format("{} ({}, {} tools)\n{}", l.id, l.state, l.tools.size(), lines);
     }
@@ -515,13 +520,16 @@ asio::awaitable<ToolResult> run_call(std::shared_ptr<Gateway> g, Args args, Ctx&
 std::expected<json::value, std::string> at_path(json::value v, std::string_view path) {
     std::string walked;
     while (!path.empty()) {
-        const auto dot = path.find('.');
-        const auto seg = path.substr(0, dot);
-        path = dot == std::string_view::npos ? std::string_view{} : path.substr(dot + 1);
+        auto end = std::min(path.find('.'), path.size());
+        auto seg = path.substr(0, end);
         const auto where = walked.empty() ? std::string("the top") : "`" + walked + "`";
         if (v.is_object()) {
             auto& o = v.as_object();
             const auto* next = o.if_contains(seg);
+            while (next == nullptr && end < path.size()) { // a key may hold dots (`package.json`)
+                end = std::min(path.find('.', end + 1), path.size());
+                next = o.if_contains(path.substr(0, end));
+            }
             if (next == nullptr) {
                 std::string keys;
                 for (const auto& [k, _] : o) {
@@ -531,6 +539,7 @@ std::expected<json::value, std::string> at_path(json::value v, std::string_view 
                 return std::unexpected(
                     std::format("path: no key `{}` at {}; keys: {}", seg, where, keys));
             }
+            seg = path.substr(0, end);
             json::value copy = *next;
             v = std::move(copy);
         } else if (v.is_array()) {
@@ -552,6 +561,7 @@ std::expected<json::value, std::string> at_path(json::value v, std::string_view 
         }
         walked += walked.empty() ? "" : ".";
         walked += seg;
+        path.remove_prefix(std::min(end + 1, path.size()));
     }
     return v;
 }
@@ -629,18 +639,21 @@ asio::awaitable<ToolResult> run_fetch(std::shared_ptr<Gateway> g, Args args, Ctx
                                  std::string_view(*text).substr(from, to - from),
                                  note));
     }
-    boost::system::error_code ec;
     const auto all = g->manager.read_kept(*handle, 0, *size);
     if (!all) {
         co_return fail(all.error());
     }
-    auto v = json::parse(*all, ec);
-    if (ec) {
-        co_return fail(std::format("{} is text, not JSON: page it with chunk (1–{}) instead of "
+    auto parsed = parse_json(*all);
+    if (!parsed) {
+        co_return fail(std::format("{} is {}: page it with chunk (1–{}) instead of "
                                    "path/where/fields/offset/limit",
                                    *handle,
+                                   parsed.error() == json::error::too_deep
+                                       ? "nested over 100 levels deep"
+                                       : "text, not JSON",
                                    chunks));
     }
+    auto v = std::move(*parsed);
     std::string header = *handle;
     if (const auto path = text_arg(args, "path"); path && !path->empty()) {
         auto sub = at_path(std::move(v), *path);
