@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -229,6 +230,21 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
     CHECK(all.at(child.pid()).zombie);
     CHECK(all.at(child.pid()).ppid == ::getpid());
     CHECK_FALSE(os::start_time(child.pid()));
+}
+
+TEST_CASE("os: what an ended child used counts until somebody waits for it", "[os]") {
+    // Not counted on macOS, a command whose child had just ended seemed to have worked less.
+    Forked child([] {
+        while (std::clock() < CLOCKS_PER_SEC / 10) {
+        }
+    });
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(child.pid()), &info, WEXITED | WNOWAIT) == 0);
+    const auto all = os::processes();
+    REQUIRE(all.contains(child.pid()));
+    const auto used = os::usage_of(child.pid(), all.at(child.pid()).started);
+    REQUIRE(used.has_value());
+    CHECK(used.value_or(os::Usage{}).cpu >= 50ms);
 }
 
 TEST_CASE("os: usage grows with the work, and is never another process's", "[os]") {

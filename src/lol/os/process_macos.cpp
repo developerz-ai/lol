@@ -335,8 +335,14 @@ std::map<pid_t, Process> processes() {
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {
     rusage_info_v4 used{};
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): proc_pid_rusage's signature
-    if (::proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&used)) != 0 ||
-        start_time(pid) != started) { // asked after: it was that process all the while
+    if (::proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&used)) != 0) {
+        return std::nullopt;
+    }
+    // Asked after: it was that process all the while. One that has ended counts until its parent
+    // waited for it and counts it as its own, or a command would seem to have worked less by then.
+    const auto found = records(KERN_PROC_PID, pid);
+    if (found.empty() || found.front().kp_proc.p_pid != pid ||
+        micros(found.front().kp_proc.p_starttime) != started) {
         return std::nullopt;
     }
     return Usage{.cpu = from_ticks(used.ri_user_time + used.ri_system_time +

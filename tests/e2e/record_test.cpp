@@ -86,7 +86,7 @@ TEST_CASE("e2e: the first request goes out while git still reads, a deletion doe
     REQUIRE(lol.has_value());
     const bool asked = within(20s, [&] { return r.asked() > 0; });
     CHECK(asked);
-    CHECK(git.held());
+    CHECK(within(20s, [&] { return git.held(); })); // or it is slower to start than the request
     REQUIRE(lol->wait_for_output(R"({"t":"tool")", 20s)); // lol has the command now
     CHECK_FALSE(within(1s, [&] { return r.has("ran.txt") || !r.has("notes.txt"); }));
     put(r.repo.root() / "late.txt");
