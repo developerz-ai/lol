@@ -11,7 +11,7 @@
 
 namespace lol::update {
 
-// The real path of the running binary (/proc/self/exe, symlinks resolved).
+// The real path of the running binary (symlinks resolved).
 [[nodiscard]] std::expected<std::filesystem::path, Error> current_exe();
 
 // The package manager that owns `exe`, when it lives under one's prefix: updating it in place

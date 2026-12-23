@@ -1,6 +1,7 @@
 // A command that prints nothing: at work or stuck (contracts § 3)? Real processes on a clock the
 // test moves: half a silence window at a time, and for a command that works only once it has.
 
+#include "lol/os/process.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/tasks.hpp"
@@ -33,9 +34,7 @@ constexpr std::string_view kShortLived =
 
 // A zombie is dead: in a container nobody may reap it.
 bool runs(pid_t pid) {
-    const auto stat = read_file(std::format("/proc/{}/stat", pid)).value_or("");
-    const auto close = stat.rfind(')');
-    return close != std::string::npos && close + 2 < stat.size() && stat[close + 2] != 'Z';
+    return lol::os::start_time(pid).has_value();
 }
 
 // The pid a script said in the file `pid`, and whether that process ends soon; one a red run left
@@ -236,7 +235,7 @@ TEST_CASE("every way to end a child ends what it left in a group of its own, its
 TEST_CASE("used_by counts what a command's processes wrote, those that have ended included",
           "[tools][process]") {
     if (!std::filesystem::exists("/proc/self/io")) {
-        SKIP("this kernel keeps no /proc/<pid>/io");
+        SKIP("macOS counts what a child wrote until it ends; or a kernel without /proc/<pid>/io");
     }
     lol::test::ToolHarness h;
     const lol::test::TalkPipe talk(h.dir);

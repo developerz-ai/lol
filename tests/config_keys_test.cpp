@@ -1,10 +1,10 @@
 #include "lol/config/env_profile.hpp"
 #include "lol/config/keys.hpp"
+#include "lol/os/process.hpp"
 
 #include "support/config_fakes.hpp"
 #include "support/temp_dir.hpp"
 #include <poll.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -128,12 +128,12 @@ pid_t read_pid(const std::filesystem::path& file) {
     return pid;
 }
 
-// True once `pid` has exited, waiting at most 10 s on its pidfd: the group kill is immediate, the
+// True once `pid` has exited, waiting at most 10 s on os::exit_fd: the group kill is immediate, the
 // bound only allows for a loaded machine. Nothing is ever signalled by the test: the helpers are
 // finite (`sleep 60`), so a regression leaves no process for long, and a reused pid is never
 // killed.
 bool exits_soon(pid_t pid) {
-    const int fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+    const int fd = lol::os::exit_fd(pid);
     if (fd < 0) {
         return errno == ESRCH; // already gone
     }
@@ -195,7 +195,7 @@ TEST_CASE("keys: a background helper neither blocks the key nor outlives it", "[
 TEST_CASE("keys: the command never appears in a process's argv", "[config][keys]") {
     const auto run = lol::config::shell_runner();
     // The shell prints its own argv; the marker is only in the command text.
-    const auto argv = run("tr '\\0' ' ' < /proc/$$/cmdline; : marker-4711");
+    const auto argv = run("ps -o args= -p $$; : marker-4711");
     REQUIRE(argv.has_value());
     CHECK(argv->find("marker-4711") == std::string::npos);
     CHECK(argv->starts_with("sh -c"));

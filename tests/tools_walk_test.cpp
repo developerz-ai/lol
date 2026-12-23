@@ -1,7 +1,9 @@
+#include "lol/os/fd.hpp"
 #include "lol/tools/walk.hpp"
 #include "lol/tools/workers.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <fcntl.h>
 #include <sys/stat.h>
 
 #include <boost/asio/io_context.hpp>
@@ -440,11 +442,10 @@ TEST_CASE("walk: a 100k-file tree, many workers and one agree", "[tools][walk][s
             const auto dir = t / std::format("src/m{}/s{}", a, b);
             std::filesystem::create_directories(dir);
             for (int c = 0; c < 100; ++c) {
-                // empty and one syscall each: a walk lists names, it reads no file
+                // empty: a walk lists names, it reads no file
                 const auto file = dir / std::format("f{}.{}", c, c % 10 == 0 ? "log" : "cpp");
-                if (::mknod(file.c_str(), S_IFREG | 0644, 0) == 0) {
-                    ++made;
-                }
+                const lol::os::Fd fd{::open(file.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644)};
+                made += fd ? 1U : 0U;
             }
         }
     }

@@ -1,7 +1,7 @@
 #include "lol/tools/builtin.hpp"
 
+#include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
-#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <boost/asio/co_spawn.hpp>
@@ -724,18 +724,13 @@ TEST_CASE("edit: all:true on the typographic rung holds one copy of an equal rep
     }
     const auto p = put(h.dir, "a.txt", text);
     read_it(h, p);
-    const auto peak = [] {
-        rusage u{};
-        ::getrusage(RUSAGE_SELF, &u);
-        return static_cast<std::size_t>(u.ru_maxrss) * 1024;
-    };
-    const auto before = peak();
+    const auto before = lol::test::peak_resident_kb();
     auto args = one_edit(p, "-\n", std::string(4096, 'z') + "\n", true);
     args["dry_run"] = true;
     const auto r = h.call(lol::tools::edit_tool(), args);
     INFO(r.content);
     CHECK_FALSE(r.is_error);
-    CHECK(peak() - before < 64UZ * 1024 * 1024);
+    CHECK(lol::test::peak_resident_kb() - before < 64UZ * 1024);
     CHECK(slurp(h.dir, "a.txt") == text);
 }
 

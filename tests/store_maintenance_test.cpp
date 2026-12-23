@@ -1,4 +1,5 @@
 #include "lol/config/scratchpad.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
@@ -8,6 +9,7 @@
 #include "support/mount_ids.hpp"
 #include "support/mounts.hpp"
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <unistd.h>
 
@@ -361,23 +363,30 @@ TEST_CASE("maintenance: a deep orphaned scratchpad goes whole; what it cannot ta
     }
     Fixture f;
     make_root(f);
-    const auto nest = [](fs::path at, int levels) {
+    // `file` under that many directories: made and looked for one by one, as 520 are a longer path
+    // than macOS takes.
+    const auto nested = [](const fs::path& top, int levels, const char* file, int flags) {
+        fs::create_directories(top);
+        lol::os::Fd at{::open(top.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         for (int i = 0; i < levels; ++i) {
-            at /= "d";
+            if ((flags & O_CREAT) != 0) {
+                (void)::mkdirat(at.get(), "d", 0755);
+            }
+            at = lol::os::Fd{::openat(at.get(), "d", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         }
-        return at;
+        return static_cast<bool>(lol::os::Fd{::openat(at.get(), file, flags | O_CLOEXEC, 0644)});
     };
     const auto deep = pad_of(f, 4);
     const auto deeper =
         f.paths.scratchpads / (lol::config::scratchpad_name(5, f.paths.lol_dir()) + "-xyz789");
-    write_file(nest(deep, 100) / "x.txt", "x");   // past the exit's 16 levels
-    write_file(nest(deeper, 520) / "y.txt", "y"); // past the sweep's 512
+    REQUIRE(nested(deep, 100, "x.txt", O_CREAT | O_WRONLY));   // past the exit's 16 levels
+    REQUIRE(nested(deeper, 520, "y.txt", O_CREAT | O_WRONLY)); // past the sweep's 512
     for (const fs::path& dir : {deep, deeper}) {
         set_mtime(dir, f.clock.at() - std::chrono::days(2));
     }
     const auto said = f.maintenance.scratchpads().value();
     CHECK_FALSE(fs::exists(deep));
-    CHECK(fs::exists(nest(deeper, 520) / "y.txt"));
+    CHECK(nested(deeper, 520, "y.txt", O_RDONLY));
     CHECK(
         said.starts_with("removed 1 scratchpads; scratchpad " + deeper.filename().string() + ": "));
     CHECK(said.ends_with(" entries left"));

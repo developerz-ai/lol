@@ -344,7 +344,10 @@ TEST_CASE("read: extracted PDF text past the cap says it was cut", "[tools][read
     CHECK(has(r.content, "[the extracted text was cut at 4194304 bytes"));
 }
 
-TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read]") {
+TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no file that says 0 bytes and has some");
+#endif
     // procfs files report size 0 and cannot be memory-mapped, so only plain reads show them.
     ToolHarness h;
     const auto r = read(h, "/proc/self/status", 1, 5);

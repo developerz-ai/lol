@@ -58,7 +58,8 @@ TEST_CASE("close_to_others says when it cannot, and leaves what is no directory 
     fs::create_symlink(dir / "file", dir / "link");
     CHECK(close_to_others(dir / "link") == std::errc::not_a_directory);
     CHECK(mode_of(dir / "file") == 0644);
-    CHECK(close_to_others("/proc/self/task") == std::errc::operation_not_permitted);
+    CHECK(close_to_others(fs::exists("/proc/self/task") ? "/proc/self/task" : "/dev") ==
+          std::errc::operation_not_permitted);
 }
 
 TEST_CASE("close_to_others closes an open directory, through a symlink too", "[config]") {

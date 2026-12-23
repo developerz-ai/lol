@@ -1,5 +1,6 @@
 #include "live_session.hpp"
 
+#include "../../support/platform.hpp"
 #include "child.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -13,7 +14,7 @@ namespace lol::e2e {
 namespace {
 
 void replace_env(std::span<const std::string> env) {
-    ::clearenv(); // NOLINT(concurrency-mt-unsafe): before and after the Session's threads
+    test::clear_environment(); // before and after the Session's threads
     for (const auto& kv : env) {
         const auto eq = kv.find('=');
         // NOLINTNEXTLINE(concurrency-mt-unsafe): as above

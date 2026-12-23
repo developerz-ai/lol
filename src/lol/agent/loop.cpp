@@ -7,6 +7,7 @@
 #include "lol/agent/repeat.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/guards/guards.hpp"
+#include "lol/os/places.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/state.hpp"
@@ -1061,7 +1062,7 @@ bool Agent::into_scratch(const provider::ToolCall& call) {
         return true;
     }
     return !under(path, services_.cwd) && !under(path, cwd) &&
-           (under(path, "/tmp") || path.native().contains("/scratchpad/"));
+           (under(path, "/tmp") || under(path, os::kTmp) || path.native().contains("/scratchpad/"));
 }
 
 void Agent::dead_call(std::string_view told) {

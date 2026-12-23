@@ -2,13 +2,13 @@
 
 #include "lol/config/config.hpp"
 #include "lol/config/env.hpp"
+#include "lol/os/file.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -372,7 +372,8 @@ public:
             if (raw_.size() - used_ < kRoom) {
                 raw_.resize(std::max(2 * raw_.size(), kRoom));
             }
-            const auto n = read_some(dir, std::span(raw_).subspan(used_));
+            // Not readdir(3), which allocates, and copies one entry a call.
+            const auto n = os::read_entries(dir, std::span(raw_).subspan(used_));
             if (n <= 0) {
                 return n == 0;
             }
@@ -385,26 +386,16 @@ public:
     template <class Each>
     void each(Each&& each) const {
         for (std::size_t at = 0; at < used_;) {
-            const char* const record = raw_.data() + at;
-            unsigned short size = 0;
-            std::memcpy(&size, record + offsetof(struct dirent, d_reclen), sizeof size);
-            at += size;
-            const char* const entry = record + offsetof(struct dirent, d_name);
-            const std::string_view name(entry);
-            const auto type = static_cast<unsigned char>(record[offsetof(struct dirent, d_type)]);
-            if (name != "." && name != ".." && !each(entry, type)) {
+            const auto entry = os::entry_at(raw_.data(), at);
+            at = entry.next;
+            const std::string_view name(entry.name);
+            if (name != "." && name != ".." && !each(entry.name, entry.type)) {
                 return;
             }
         }
     }
 
 private:
-    // The system call itself: readdir(3) allocates, and copies one entry a call.
-    static long read_some(int dir, std::span<char> into) {
-        static_assert(offsetof(struct dirent, d_name) == 19); // as the kernel writes them
-        return ::syscall(SYS_getdents64, dir, into.data(), into.size());
-    }
-
     std::vector<char> raw_;
     std::size_t used_ = 0;
 };

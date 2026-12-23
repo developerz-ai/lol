@@ -27,7 +27,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | Path | Holds |
 |---|---|
 | `src/main.cpp` | argv → `cli::Command` → run |
-| `src/lol/` | modules (layout and dependency rule: `docs/idea/12-architecture.md`) |
+| `src/lol/` | modules (layout and dependency rule: `docs/idea/12-architecture.md`); what Linux and macOS do differently is in `src/lol/os/` alone |
 | `tests/` | tests, run by ctest |
 | `prompts/` | built-in system, command, subagent, judge, compact prompts (embedded at build) |
 | `skills/` | built-in skills (`<name>/SKILL.md`) |
@@ -65,7 +65,7 @@ bin/fuzz-guards [--commands N]               # random deletes and reverts run fo
 The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
 Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, python3 (bench and evals), clang-tidy **22** (CI's major, `scripts/lib/llvm.ts`); clang-format, actionlint and zizmor are fetched by `bin/setup`, pinned by checksum (`scripts/lib/pinned-tools.ts`); `bin/check` refuses other versions with exit 75; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
+Toolchain: GCC 14+ or Clang 19+ (on macOS Homebrew's `llvm@22` and no other, [decision 022](docs/decisions/022-macos-arm64.md)), CMake 3.28+, Ninja, Bun, python3 (bench and evals), clang-tidy **22** (CI's major, `scripts/lib/llvm.ts`); clang-format, actionlint and zizmor are fetched by `bin/setup`, pinned by checksum (`scripts/lib/pinned-tools.ts`); `bin/check` refuses other versions with exit 75; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.

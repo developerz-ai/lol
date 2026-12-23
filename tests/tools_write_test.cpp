@@ -349,13 +349,22 @@ TEST_CASE("write: the old file's extended attributes are kept", "[tools][write]"
     ToolHarness h;
     const auto p = put(h.dir, "a.txt", "a\n");
     constexpr std::string_view kValue = "kept";
-    if (::setxattr(p.c_str(), "user.lol_test", kValue.data(), kValue.size(), 0) != 0) {
+#if defined(__APPLE__)
+    const auto set = ::setxattr(p.c_str(), "user.lol_test", kValue.data(), kValue.size(), 0, 0);
+#else
+    const auto set = ::setxattr(p.c_str(), "user.lol_test", kValue.data(), kValue.size(), 0);
+#endif
+    if (set != 0) {
         SKIP("this file system takes no user xattrs");
     }
     read_it(h, "a.txt");
     REQUIRE_FALSE(write(h, "a.txt", "b\n").is_error);
     std::array<char, 16> got{};
+#if defined(__APPLE__)
+    const auto n = ::getxattr(p.c_str(), "user.lol_test", got.data(), got.size(), 0, 0);
+#else
     const auto n = ::getxattr(p.c_str(), "user.lol_test", got.data(), got.size());
+#endif
     REQUIRE(n == static_cast<ssize_t>(kValue.size()));
     CHECK(std::string_view(got.data(), kValue.size()) == kValue);
 }

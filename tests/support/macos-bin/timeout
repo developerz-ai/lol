@@ -1,0 +1,14 @@
+#!/usr/bin/perl
+# GNU timeout, as the tests use it: `timeout <n>[smh] <command>`. It leads a process group of its
+# own with the command in it, passes a signal on, and exits 124 when it ended the command.
+use Errno;
+my ($n, $unit) = (shift // '') =~ /^(\d+)([smh]?)$/ or die "timeout: a duration, then a command\n";
+setpgrp(0, 0);
+my $pid = fork() // die "timeout: $!\n";
+if (!$pid) { exec @ARGV or exit 127 }
+my $late = 0;
+$SIG{$_} = sub { kill $_[0], $pid } for qw(TERM INT HUP);
+$SIG{ALRM} = sub { $late = 1; kill 'TERM', $pid };
+alarm $n * { '' => 1, s => 1, m => 60, h => 3600 }->{$unit};
+1 while waitpid($pid, 0) < 0 && $!{EINTR};
+exit($late ? 124 : $? & 127 ? 128 + ($? & 127) : $? >> 8);

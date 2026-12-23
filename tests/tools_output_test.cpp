@@ -21,7 +21,7 @@
 using lol::tools::OutputCapture;
 
 TEST_CASE("an unwritable spill path is reported, not swallowed", "[tools][output]") {
-    OutputCapture c("/proc/lol-cannot-write-here/out.log",
+    OutputCapture c("/dev/null/cannot-write-here/out.log",
                     OutputCapture::Limits{.head_bytes = 10, .tail_bytes = 20, .tail_lines = 2});
     for (int i = 0; i < 10; ++i) {
         c.feed(std::format("line {}\n", i));

@@ -164,7 +164,51 @@ public:
         return sig;
     }
 
+    // The public key as OpenSSH writes it: `ssh-ed25519 AAAA…`.
+    [[nodiscard]] std::string public_ssh() const { return "ssh-ed25519 " + base64(ssh_key()); }
+
+    // What `ssh-keygen -Y sign -n <space>` makes of `message` with this key (PROTOCOL.sshsig).
+    [[nodiscard]] std::string ssh_sign(std::string_view message, std::string_view space) const {
+        std::array<unsigned char, 64> hash{};
+        if (EVP_Digest(
+                message.data(), message.size(), hash.data(), nullptr, EVP_sha512(), nullptr) != 1) {
+            throw std::runtime_error("sha512 failed");
+        }
+        const std::string context = ssh_string(space) + ssh_string("") + ssh_string("sha512");
+        const auto signature =
+            sign("SSHSIG" + context +
+                 ssh_string({reinterpret_cast<const char*>(hash.data()), hash.size()}));
+        return std::format("-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+                           base64(std::string("SSHSIG\0\0\0\1", 10) + ssh_string(ssh_key()) +
+                                  context +
+                                  ssh_string(ssh_string("ssh-ed25519") + ssh_string(signature))));
+    }
+
 private:
+    // A length in four bytes, then the bytes.
+    static std::string ssh_string(std::string_view bytes) {
+        std::string out;
+        for (const int shift : {24, 16, 8, 0}) {
+            out.push_back(
+                static_cast<char>((bytes.size() >> static_cast<unsigned>(shift)) & 0xffU));
+        }
+        return out.append(bytes);
+    }
+
+    static std::string base64(std::string_view bytes) {
+        std::string out(((bytes.size() + 2) / 3 * 4) + 1, '\0');
+        const int n = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()),
+                                      reinterpret_cast<const unsigned char*>(bytes.data()),
+                                      static_cast<int>(bytes.size()));
+        out.resize(static_cast<std::size_t>(n));
+        return out;
+    }
+
+    [[nodiscard]] std::string ssh_key() const {
+        return ssh_string("ssh-ed25519") +
+               ssh_string({reinterpret_cast<const char*>(public_key_.data()), public_key_.size()});
+    }
+
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key_{nullptr, &EVP_PKEY_free};
     std::array<unsigned char, 32> public_key_{};
 };

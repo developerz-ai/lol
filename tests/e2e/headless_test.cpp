@@ -4,6 +4,7 @@
 #include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
 
+#include "../support/platform.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/held_git.hpp"
@@ -11,8 +12,7 @@
 #include "support/procs.hpp"
 #include "support/scripted_model.hpp"
 #include <fcntl.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -21,6 +21,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -148,8 +149,9 @@ TEST_CASE("e2e: lol models onto a full disk exits 1 and says so, long list or sh
         auto r = rig(std::move(model));
         const auto result = run_capture({"bash",
                                          "-c",
-                                         "\"$0\" models >/dev/full 2>err.txt; echo \"status=$?\"; "
-                                         "cat err.txt",
+                                         std::format("\"$0\" models 1{} 2>err.txt; "
+                                                     "echo \"status=$?\"; cat err.txt",
+                                                     lol::test::kFullDisk),
                                          lol_binary().string()},
                                         r.repo.root(),
                                         r.world.env());
@@ -363,9 +365,10 @@ TEST_CASE("e2e: a report that cannot be written is not a success", "[e2e]") {
                      "nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
-    const auto result = run_capture({"sh", "-c", R"("$0" -p hi >/dev/full)", lol_binary().string()},
-                                    r.repo.root(),
-                                    r.world.env());
+    const auto result = run_capture(
+        {"sh", "-c", std::format(R"("$0" -p hi 1{})", lol::test::kFullDisk), lol_binary().string()},
+        r.repo.root(),
+        r.world.env());
     REQUIRE(result.has_value());
     INFO(show(*result));
     CHECK(result->exit.code == 1);
@@ -1115,24 +1118,26 @@ TEST_CASE("e2e: one SIGTERM ends lol when nobody reads what it prints", "[e2e]")
                                                  "Deferred: nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
-    const auto pipe = r.world.home() / "stdout";
-    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
-    const lol::tools::UniqueFd reader{::open(pipe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
-    REQUIRE(reader.get() >= 0);
+    // An ordinary pipe, as a shell's `|` makes it: macOS says that a named one has room when a
+    // whole write has not (00-thesis.md § Limits).
+    std::array<int, 2> pipe{-1, -1};
+    REQUIRE(::pipe(pipe.data()) == 0);
+    const lol::tools::UniqueFd reader{pipe[0]};
+    lol::tools::UniqueFd writer{pipe[1]}; // the child's
+    REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
     auto child =
         Child::spawn({.argv = {"/bin/sh",
                                "-c",
                                std::format("exec \"$0\" -p hi </dev/null >\"$1\" {}", flags),
                                lol_binary().string(),
-                               pipe.string()},
+                               std::format("/dev/fd/{}", writer.get())},
                       .cwd = r.repo.root(),
                       .env = r.world.env(),
                       .stdin_data = {}});
     REQUIRE(child.has_value());
-    const int room = ::fcntl(reader.get(), F_GETPIPE_SZ);
-    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // full: lol waits for the reader
-        int waiting = 0;
-        return ::ioctl(reader.get(), FIONREAD, &waiting) == 0 && waiting > room - 4096;
+    writer = {};
+    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // lol waits for the reader
+        return lol::test::full(reader.get());
     }));
     child->signal(SIGTERM);
     const auto exit = child->wait(std::chrono::seconds{30});
@@ -1241,7 +1246,8 @@ TEST_CASE("e2e: lol --version onto a full disk exits 1 and says so", "[e2e]") {
     const auto result =
         run_capture({"bash",
                      "-c",
-                     "\"$0\" --version >/dev/full 2>err.txt; echo \"status=$?\"; cat err.txt",
+                     std::format("\"$0\" --version 1{} 2>err.txt; echo \"status=$?\"; cat err.txt",
+                                 lol::test::kFullDisk),
                      lol_binary().string()},
                     dir.path(),
                     {"PATH=/usr/bin:/bin"});
@@ -1261,13 +1267,14 @@ TEST_CASE("e2e: lol with stdout and stderr both full exits, never aborts", "[e2e
     for (const auto& c :
          {Case{.flag = "-h", .status = 1}, Case{.flag = "--no-such", .status = 2}}) {
         INFO(c.flag);
-        const auto result = run_capture({"bash",
-                                         "-c",
-                                         "\"$0\" \"$1\" >/dev/full 2>/dev/full; echo \"status=$?\"",
-                                         lol_binary().string(),
-                                         c.flag},
-                                        dir.path(),
-                                        {"PATH=/usr/bin:/bin"});
+        const auto result = run_capture(
+            {"bash",
+             "-c",
+             std::format("\"$0\" \"$1\" 1{0} 2{0}; echo \"status=$?\"", lol::test::kFullDisk),
+             lol_binary().string(),
+             c.flag},
+            dir.path(),
+            {"PATH=/usr/bin:/bin"});
         REQUIRE(result.has_value());
         INFO(show(*result));
         CHECK(result->out.starts_with(std::format("status={}\n", c.status)));

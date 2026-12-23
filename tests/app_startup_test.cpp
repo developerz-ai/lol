@@ -13,8 +13,12 @@
 #include "support/process_state.hpp"
 #include "support/store_fakes.hpp"
 #include "support/tools_fakes.hpp"
-#include <sched.h>
 #include <sys/resource.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#else
+#include <sched.h>
+#endif
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -243,6 +247,16 @@ TEST_CASE("app: a periodic task that waits before its first round has not run wh
 }
 
 TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
+#if defined(__APPLE__)
+    qos_class_t lowered = QOS_CLASS_UNSPECIFIED;
+    const auto before = ::qos_class_self();
+    std::jthread([&] {
+        CHECK(lol::app::run_at_low_priority());
+        lowered = ::qos_class_self();
+    }).join();
+    CHECK(lowered == QOS_CLASS_UTILITY);
+    CHECK(::qos_class_self() == before); // the caller's own thread is untouched
+#else
     int policy = -1;
     int nice = 0;
     std::jthread([&] {
@@ -254,6 +268,7 @@ TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
     CHECK(policy == SCHED_BATCH);
     CHECK(nice == lol::app::kLowestNice);
     CHECK(::sched_getscheduler(0) == SCHED_OTHER); // the caller's own thread is untouched
+#endif
 }
 
 TEST_CASE("app: maintenance runs at start and again 24 h later in the same process",

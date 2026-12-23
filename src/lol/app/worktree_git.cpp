@@ -1,6 +1,7 @@
 #include "lol/app/worktree_git.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/os/process.hpp"
 
 #include <sys/file.h>
 
@@ -21,28 +22,6 @@ namespace lol::app::worktrees {
 namespace fs = std::filesystem;
 
 namespace {
-
-// Where a process is that this user may see: its working directory, and the program it runs. A
-// shell or an editor left inside a worktree can save there at any moment.
-std::vector<fs::path> process_places() {
-    std::vector<fs::path> out;
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator("/proc", ec)) {
-        const auto name = entry.path().filename().string();
-        if (name.empty() ||
-            !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
-            continue;
-        }
-        for (const auto* what : {"cwd", "exe"}) {
-            std::error_code link_ec;
-            auto place = fs::read_symlink(entry.path() / what, link_ec);
-            if (!link_ec) { // else gone, or another user's: not ours to see
-                out.push_back(std::move(place));
-            }
-        }
-    }
-    return out;
-}
 
 bool any_inside(const std::vector<fs::path>& places, const fs::path& dir) {
     std::error_code ec;
@@ -390,7 +369,7 @@ in_use_now(const fs::path& tree, const std::string& head, const RunCommand& run)
     if (const auto now = git_ok(run, tree, {"rev-parse", "HEAD"}); !now || trim(*now) != head) {
         return "a commit was made in it just now";
     }
-    if (any_inside(process_places(), tree)) {
+    if (any_inside(os::process_places(), tree)) {
         return "a process is running inside it";
     }
     return std::nullopt;

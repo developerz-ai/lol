@@ -72,7 +72,8 @@ bool OutputCapture::feed(std::string_view raw) {
         return false;
     }
     if (raw_bytes_ < kSniffBytes) {
-        const auto window = raw.substr(0, std::min(raw.size(), kSniffBytes - raw_bytes_));
+        const auto window =
+            raw.substr(0, std::min<std::uint64_t>(raw.size(), kSniffBytes - raw_bytes_));
         if (window.find('\0') != std::string_view::npos) {
             binary_ = true;
             raw_bytes_ += raw.size();

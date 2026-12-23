@@ -7,6 +7,7 @@
 #include "lol/agent/subagents.hpp"
 
 #include "support/agent_fakes.hpp"
+#include "support/platform.hpp"
 #include "support/sanitized.hpp"
 #include <unistd.h>
 
@@ -786,11 +787,7 @@ public:
 struct Quiet final : Observer {};
 
 std::size_t rss_bytes() {
-    std::ifstream statm("/proc/self/statm");
-    std::size_t pages = 0;
-    std::size_t resident = 0;
-    statm >> pages >> resident;
-    return resident * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    return lol::test::resident_kb(::getpid()) * 1024;
 }
 
 } // namespace

@@ -17,7 +17,7 @@
 #include <vector>
 
 // The tty itself: size, raw mode, restoring it on every exit (RAII, atexit, fatal signals), and
-// reading keys. Linux only (decision 005).
+// reading keys.
 namespace lol::ui {
 
 // Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.

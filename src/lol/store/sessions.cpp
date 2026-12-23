@@ -1,10 +1,9 @@
 #include "lol/store/sessions.hpp"
 
+#include "lol/os/process.hpp"
 #include "lol/simd/utf8.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sql.hpp"
-
-#include <sys/random.h>
 
 #include <algorithm>
 #include <array>
@@ -370,11 +369,7 @@ Result<std::string> secret(Db& db, std::int64_t id) {
     // The kernel's, as OpenSSL's are, without building its generator at every start (2 M
     // instructions). Up to 256 bytes come whole or not at all; a sandbox may refuse the call.
     std::array<char, 16> bytes{};
-    ssize_t got = 0;
-    do {
-        got = ::getrandom(bytes.data(), bytes.size(), 0);
-    } while (got < 0 && errno == EINTR);
-    if (got != std::ssize(bytes) &&
+    if (!os::random_bytes(bytes) &&
         !std::ifstream("/dev/urandom", std::ios::binary).read(bytes.data(), std::ssize(bytes))) {
         return fail(Code::io, "no random bytes for the session secret");
     }

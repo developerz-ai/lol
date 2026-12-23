@@ -1942,8 +1942,15 @@ def events(raw: bytes) -> list[dict]:
 
 
 def session_members(sid: int) -> list[int]:
-    """The live (not zombie) processes of session `sid`, from /proc."""
+    """The live (not zombie) processes of session `sid`, from /proc, or ps where there is none."""
     pids = []
+    if not os.path.isdir("/proc"):  # macOS
+        listed = subprocess.run(["ps", "-axo", "pid=,stat="], capture_output=True, text=True, check=True)
+        for pid, stat in map(str.split, listed.stdout.splitlines()):
+            with contextlib.suppress(ProcessLookupError):
+                if not stat.startswith("Z") and os.getsid(int(pid)) == sid:
+                    pids.append(int(pid))
+        return pids
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue

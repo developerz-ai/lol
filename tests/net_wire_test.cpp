@@ -289,7 +289,10 @@ TEST_CASE("wire: a stream packed without being asked is unpacked", "[net][client
 // ---- a network that goes away -----------------------------------------------------------
 
 TEST_CASE("wire: a connection the kernel gives up on is lost, not malformed HTTP",
-          "[net][client]") {
+          "[net][client][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS never gives up on a peer whose kernel still answers, as one on this machine does");
+#else
     // ETIMEDOUT, as when a Wi-Fi goes: `protocol` would end a run that only has to ask again.
     std::promise<void> over;
     const RawServer server([&](tcp::socket& socket) {
@@ -312,6 +315,7 @@ TEST_CASE("wire: a connection the kernel gives up on is lost, not malformed HTTP
     REQUIRE_FALSE(res.has_value());
     INFO(res.error().message);
     CHECK(res.error().code == Code::closed);
+#endif
 }
 
 TEST_CASE("wire: TLS broken in the middle of a reply is a TLS error, not malformed HTTP",
@@ -356,10 +360,18 @@ TEST_CASE("wire: the kernel notices a peer that is gone within two minutes", "[n
         read_head(socket);
         const int fd = client_fd(socket.local_endpoint().port());
         socklen_t size = sizeof idle;
+#if defined(__APPLE__)
+        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &size) == 0);
+        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size) == 0);
+        int times = 0;
+        CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &times, &size) == 0);
+        give_up_ms = static_cast<unsigned>(idle + (times * interval)) * 1000;
+#else
         CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &size) == 0);
         CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, &size) == 0);
         size = sizeof give_up_ms;
         CHECK(::getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &give_up_ms, &size) == 0);
+#endif
         write_text(socket, http_response(200, "ok"));
     });
     HttpsClient client;
@@ -373,6 +385,13 @@ TEST_CASE("wire: the kernel notices a peer that is gone within two minutes", "[n
 // ---- names and addresses -----------------------------------------------------------------
 
 namespace {
+
+// This machine by another address than 127.0.0.1: of 127.0.0.0/8 macOS answers only that one.
+#if defined(__APPLE__)
+constexpr const char* kAlsoHere = "::1";
+#else
+constexpr const char* kAlsoHere = "127.0.0.2";
+#endif
 
 // Answers a host's lookups from a list a test may change.
 struct Names {
@@ -415,7 +434,7 @@ TEST_CASE("wire: an address that refused is asked for again", "[net][client][dns
     // rest of its minute.
     const RawServer server(says("here"));
     Names names;
-    names.addresses = {"127.0.0.2"}; // nothing listens there
+    names.addresses = {kAlsoHere}; // nothing listens there
     HttpsClient client({.resolver = names.resolver()});
     const auto url = std::format("http://api.test:{}/", server.port());
     const auto lost = fetched(client, {.url = url});

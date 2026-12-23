@@ -2,16 +2,19 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__linux__)
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#endif
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -52,17 +55,6 @@ std::string numbered_lines(std::size_t from, std::size_t count, std::size_t widt
         out[((i + 1) * width) - 1] = '\n';
     }
     return out;
-}
-
-// Peak RSS (VmHWM) and current RSS of this process, in KiB.
-std::size_t status_kib(std::string_view key) {
-    std::ifstream in("/proc/self/status");
-    for (std::string line; std::getline(in, line);) {
-        if (line.starts_with(key)) {
-            return std::stoul(line.substr(key.size() + 1));
-        }
-    }
-    return 0;
 }
 
 } // namespace
@@ -159,7 +151,7 @@ TEST_CASE("replace_one writes the pieces of a rewrite together", "[tools][mmap]"
         return std::size_t{0};
     };
     if (writes() == 0) {
-        SKIP("this kernel counts no writes in /proc/self/io");
+        SKIP("macOS, or a kernel without /proc/self/io: nothing counts a process's writes");
     }
     TempDir dir;
     const auto old = numbered_lines(0, 5'000);
@@ -278,10 +270,54 @@ void die_as_killed() {
     (void)::kill(::getpid(), SIGKILL);
 }
 
-enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
+// late: it ended before it could be stopped, and says nothing about its moment.
+enum class Ran : std::uint8_t { stopped, to_its_end, late, untraceable };
 
 // Runs `f` in a child process that stops as it enters its `n`-th system call, so between two of
 // them whatever they are. `then(pid)` runs meanwhile, and the child goes on if it is still alive.
+#if defined(__APPLE__)
+// macOS traces no system calls: here `n` is a moment, each a little after the last, so the same
+// places are reached in turn, and none can be named.
+constexpr int kPasses = 20;
+
+template <class F, class Then>
+Ran stopped_at_call(int n, F&& f, Then&& then) {
+    constexpr std::chrono::microseconds kStep{10};
+    std::array<int, 2> ready{-1, -1};
+    REQUIRE(::pipe(ready.data()) == 0);
+    const auto pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        if (::write(ready[1], "r", 1) != 1) {
+            ::_exit(1);
+        }
+        f();
+        ::_exit(0);
+    }
+    char byte = 0;
+    REQUIRE(::read(ready[0], &byte, 1) == 1);
+    const auto moment = std::chrono::steady_clock::now() + (n * kStep);
+    while (std::chrono::steady_clock::now() < moment) {
+    }
+    (void)::kill(pid, SIGSTOP);
+    const bool late = std::chrono::steady_clock::now() > moment + (5 * kStep);
+    ::close(ready[0]);
+    ::close(ready[1]);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, WUNTRACED) == pid);
+    if (WIFEXITED(status)) {
+        return late ? Ran::late : Ran::to_its_end;
+    }
+    REQUIRE(WIFSTOPPED(status));
+    then(pid);
+    (void)::kill(pid, SIGCONT); // a killed one is gone already
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
+    return Ran::stopped;
+}
+#else
+constexpr int kPasses = 2;
+
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
     const auto pid = ::fork();
@@ -314,6 +350,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
     return Ran::stopped;
 }
+#endif
 
 void kill_it(pid_t pid) {
     REQUIRE(::kill(pid, SIGKILL) == 0);
@@ -364,11 +401,14 @@ struct HalfDone {
 // nullptr: a child process cannot be traced here.
 std::unique_ptr<HalfDone> half_done() {
     static int call = 0; // the last that left it so: near the next, the heap makes a few calls too
-    for (int past = 0; past < 2;) {
+    for (int past = 0; past < kPasses;) {
         auto half = std::make_unique<HalfDone>();
         const auto ran = half->kill_batch_at(call);
         if (ran == Ran::untraceable) {
             return nullptr;
+        }
+        if (ran == Ran::late) {
+            continue;
         }
         const bool a_in = slurp(half->dir, "a.txt") == "new a";
         const bool b_in = slurp(half->dir, "b.txt") == "new b";
@@ -394,6 +434,9 @@ void save(const std::filesystem::path& p, std::string_view text, bool in_place) 
 
 // Ends each renameat2 of this process with EINVAL, as a file system does that cannot swap files.
 bool without_swap() {
+#if defined(__APPLE__)
+    return false; // no seccomp
+#else
     std::array<sock_filter, 4> code{
         sock_filter{
             .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = offsetof(seccomp_data, nr)},
@@ -403,6 +446,7 @@ bool without_swap() {
     const sock_fprog program{.len = code.size(), .filter = code.data()};
     return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+#endif
 }
 
 } // namespace
@@ -433,6 +477,10 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
         });
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
+        }
+        if (ran == Ran::late) {
+            --n;
+            continue;
         }
         const auto is_new = [&dir](const std::string& name) {
             return slurp(dir, name).starts_with("new ");
@@ -518,6 +566,10 @@ TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the 
             }
             const auto ran = stopped_at_call(
                 call, [&half] { half->sweep(); }, [&](pid_t) { save(half->a, "mine", in_place); });
+            if (ran == Ran::late) {
+                --call;
+                continue;
+            }
             INFO("saved at call " << call << (in_place ? ", in place" : ", by a rename"));
             if (ran == Ran::to_its_end) {
                 CHECK(call > 0);
@@ -540,6 +592,10 @@ TEST_CASE("FileBatch: a sweep killed at any system call is finished by the next 
             SKIP("a child process cannot be traced here");
         }
         const auto ran = killed_at_call(call, [&half] { half->sweep(); });
+        if (ran == Ran::late) {
+            --call;
+            continue;
+        }
         half->sweep();
         INFO("killed at call " << call);
         REQUIRE(slurp(half->dir, "a.txt") == "old a");
@@ -606,6 +662,10 @@ TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save
             });
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
+        }
+        if (ran == Ran::late) {
+            --call;
+            continue;
         }
         INFO("at call " << call);
         REQUIRE(slurp(dir, "a.txt") == (saved ? "mine" : "old a"));
@@ -772,12 +832,10 @@ TEST_CASE("read: a 200 MB file pages with peak RSS under 25 MiB plus a page",
         }
     }
     REQUIRE(std::filesystem::file_size(p) == 204'800'000);
-    {
-        std::ofstream("/proc/self/clear_refs") << "5"; // VmHWM back to the current RSS
-    }
-    const auto before = status_kib("VmRSS:");
+    lol::test::peak_from_now();
+    const auto before = lol::test::resident_kb(::getpid());
     const auto r = h.call(read_tool(), {{"path", p.string()}, {"offset", 2'500'001}, {"limit", 3}});
-    const auto peak = status_kib("VmHWM:");
+    const auto peak = lol::test::peak_resident_kb();
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("2500001: 2500000xxx"));
     CHECK(r.content.find("continue with offset=2500004") != std::string::npos);

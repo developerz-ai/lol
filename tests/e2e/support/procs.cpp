@@ -1,9 +1,13 @@
 #include "procs.hpp"
 
-#include <sys/prctl.h>
+#include "lol/os/process.hpp"
+
+#include "../../support/platform.hpp"
+#include <sys/param.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +21,7 @@ namespace lol::e2e {
 
 namespace {
 
+#if defined(__linux__)
 // /proc/<pid>/stat: "pid (comm) state ppid pgrp session ..."; comm may hold spaces and parens,
 // so it ends at the last ')'.
 bool parse_stat(const std::string& line, ProcInfo& out) {
@@ -43,9 +48,26 @@ bool parse_stat(const std::string& line, ProcInfo& out) {
     out.sid = static_cast<pid_t>(sid);
     return true;
 }
+#endif
 
 } // namespace
 
+#if defined(__APPLE__)
+std::vector<ProcInfo> list_processes() {
+    std::vector<ProcInfo> out;
+    for (const auto& [pid, p] : os::processes()) {
+        std::array<char, 2 * MAXCOMLEN> name{};
+        (void)::proc_name(pid, name.data(), name.size());
+        out.push_back({.pid = pid,
+                       .ppid = p.ppid,
+                       .pgid = p.pgrp,
+                       .sid = p.session,
+                       .state = p.zombie ? 'Z' : 'S', // the only two a test tells apart
+                       .comm = name.data()});
+    }
+    return out;
+}
+#else
 std::vector<ProcInfo> list_processes() {
     std::vector<ProcInfo> out;
     std::error_code ec;
@@ -66,6 +88,7 @@ std::vector<ProcInfo> list_processes() {
     }
     return out;
 }
+#endif
 
 std::vector<ProcInfo> session_members(pid_t sid, pid_t except) {
     std::vector<ProcInfo> out;
@@ -107,13 +130,13 @@ std::string describe(const std::vector<ProcInfo>& procs) {
 }
 
 SubreaperScope::SubreaperScope() {
-    if (::prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) != 0) {
+    if (!test::adopt_orphans(true)) {
         std::perror("e2e: PR_SET_CHILD_SUBREAPER");
     }
 }
 
 SubreaperScope::~SubreaperScope() {
-    ::prctl(PR_SET_CHILD_SUBREAPER, 0L, 0L, 0L, 0L);
+    (void)test::adopt_orphans(false);
 }
 
 int SubreaperScope::reap_orphans(pid_t keep) {

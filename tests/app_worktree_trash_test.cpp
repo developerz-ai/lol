@@ -4,6 +4,7 @@
 #include "lol/app/worktree_trash.hpp"
 
 #include "support/mounts.hpp"
+#include "support/platform.hpp"
 #include "support/worktree_fixture.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -339,14 +340,14 @@ TEST_CASE("app: a file is removed through the directory it was found in, never t
 
 TEST_CASE("app: what is mounted into a worktree is not looked into, and nothing in it goes",
           "[app][worktree]") {
-    // A mount that every Linux has.
-    REQUIRE(fs::is_directory("/proc/self"));
-    std::vector<std::string> proc;
-    worktrees::each_file("/", "proc", [&](const fs::path& file) {
-        proc.push_back(file.generic_string());
-        return proc.size() < 2;
+    const std::string mounted = lol::test::kMountedEverywhere;
+    REQUIRE_FALSE(fs::is_empty("/" + mounted));
+    std::vector<std::string> seen;
+    worktrees::each_file("/", mounted, [&](const fs::path& file) {
+        seen.push_back(file.generic_string());
+        return seen.size() < 2;
     });
-    CHECK(proc == std::vector<std::string>{"proc/"});
+    CHECK(seen == std::vector<std::string>{mounted + "/"});
 
     const TempDir dir;
     const auto tree = dir.path() / "tree";

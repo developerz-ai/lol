@@ -1,6 +1,7 @@
 #include "lol/store/session_lock.hpp"
 #include "lol/tools/fs.hpp"
 
+#include "support/platform.hpp"
 #include "support/store_fakes.hpp"
 #include <fcntl.h>
 #include <sys/file.h>
@@ -8,6 +9,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -122,19 +124,7 @@ namespace {
 
 // How often this process has `file` open.
 int times_open(const std::filesystem::path& file) {
-    int times = 0;
-    std::error_code ec;
-    for (const auto& fd : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
-        times += std::filesystem::read_symlink(fd.path(), ec) == file ? 1 : 0;
-    }
-    return times;
-}
-
-bool asleep(pid_t thread) {
-    std::ifstream in(std::format("/proc/self/task/{}/stat", thread));
-    const std::string stat((std::istreambuf_iterator<char>(in)), {});
-    const auto name = stat.rfind(") "); // the state follows it
-    return name != std::string::npos && stat.substr(name + 2, 1) == "S";
+    return static_cast<int>(std::ranges::count(lol::test::open_files(::getpid()), file));
 }
 
 } // namespace
@@ -149,10 +139,10 @@ TEST_CASE("session lock: a probe that falls asleep with the lock is outlasted",
     REQUIRE(::flock(probe.get(), LOCK_SH | LOCK_NB) == 0);
     std::atomic<bool> back = false;
     std::atomic<bool> waited = false;
-    std::jthread wakes([&, taker = ::gettid()] {
+    std::jthread wakes([&, taker = lol::test::this_thread()] {
         // Seen with the file open and asleep: it met the lock and waits to try again.
         while (!back && !waited) {
-            waited = times_open(file) == 2 && asleep(taker);
+            waited = times_open(file) == 2 && lol::test::asleep(taker);
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{200}); // a holder gets 50

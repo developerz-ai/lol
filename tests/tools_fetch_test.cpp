@@ -380,8 +380,7 @@ TEST_CASE("challenge pages are reported as blocked", "[tools][web][fetch]") {
     f.http.on("https://cf.example/", test::response(403, test::web_fixture("blocked_cf.html")));
     const auto r = f.fetch(urls({"https://cf.example/"}));
     CHECK(r.is_error);
-    CHECK(r.content.find("blocked (no Chrome or Chromium: as root, npx playwright install ") !=
-          std::string::npos);
+    CHECK(r.content.contains("blocked (" + tools::web::no_browser()));
     CHECK(r.content.find("browser MCP") != std::string::npos);
 }
 

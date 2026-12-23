@@ -1,9 +1,9 @@
 #include "lol/proc/spawn.hpp"
 
+#include "lol/os/process.hpp"
+
 #include <fcntl.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -23,7 +23,7 @@ static_assert(std::atomic<rlim_t>::is_always_lock_free); // a forked child reads
 // Both ends CLOEXEC, closed on scope exit.
 class Pipe {
 public:
-    Pipe() : error_(::pipe2(fds_.data(), O_CLOEXEC) == 0 ? 0 : errno) {}
+    Pipe() : error_(os::pipe2(fds_.data(), O_CLOEXEC) == 0 ? 0 : errno) {}
 
     ~Pipe() {
         close_write();
@@ -80,10 +80,10 @@ void close_all_but(std::array<int, 4> keep) noexcept {
             continue;
         }
         const auto kept = static_cast<unsigned>(fd);
-        ok = ok && (kept == from || ::syscall(SYS_close_range, from, kept - 1U, 0U) == 0);
+        ok = ok && (kept == from || os::close_range(from, kept - 1U) == 0);
         from = kept + 1U;
     }
-    if (ok && ::syscall(SYS_close_range, from, ~0U, 0U) == 0) {
+    if (ok && os::close_range(from, ~0U) == 0) {
         return;
     }
     // A kernel before 5.9 has no close_range: one by one up to the descriptor limit.
@@ -102,7 +102,7 @@ void close_all_but(std::array<int, 4> keep) noexcept {
     (void)::setpgid(0, 0);
     // Until the exec, lol dying takes the child with it. EOF on `go` alone would not do: children
     // forked side by side hold copies of each other's pipes.
-    if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != plan.parent) {
+    if (!os::tether_until_exec() || ::getppid() != plan.parent) {
         ::_exit(127); // lol was gone before the call
     }
     for (int sig = 1; sig < NSIG; ++sig) { // what lol ignores stays ignored, as after any exec
@@ -134,7 +134,7 @@ void close_all_but(std::array<int, 4> keep) noexcept {
         ::dup2(out, STDOUT_FILENO) >= 0 && ::dup2(err, STDERR_FILENO) >= 0 &&
         (plan.cwd == nullptr || ::chdir(plan.cwd) == 0) &&
         // From here on it is the watcher's, which may ask with TERM before it kills.
-        ::prctl(PR_SET_PDEATHSIG, 0) == 0) {
+        os::untether()) {
         limit_open_files();
         ::execve(plan.exe, plan.argv, plan.envp);
     }

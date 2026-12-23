@@ -4,6 +4,7 @@
 #include "lol/net/decode.hpp"
 #include "lol/net/dial.hpp"
 #include "lol/net/url.hpp"
+#include "lol/os/process.hpp"
 #include "lol/version.hpp"
 
 #include <netinet/in.h>
@@ -186,20 +187,8 @@ void tune_socket(tcp::socket& socket) {
     boost::system::error_code ec; // tuning is best effort: a socket without it still works
     socket.set_option(tcp::no_delay(true), ec);
     socket.set_option(asio::socket_base::keep_alive(true), ec);
-    const auto set = [&socket](int option, const auto& value) {
-        (void)::setsockopt(socket.native_handle(), IPPROTO_TCP, option, &value, sizeof value);
-    };
-    set(TCP_KEEPIDLE, kKeepAliveIdleSeconds);
-    set(TCP_KEEPINTVL, kKeepAliveEverySeconds);
-    set(TCP_USER_TIMEOUT, kGoneAfterMs); // the end of both kinds of silence
-}
-
-// The time since boot, sleep included. The steady clock stands still while a laptop is shut, and
-// what it calls ten seconds idle in the morning was closed by the server the night before.
-std::chrono::nanoseconds since_boot() {
-    timespec now{};
-    ::clock_gettime(CLOCK_BOOTTIME, &now);
-    return std::chrono::seconds{now.tv_sec} + std::chrono::nanoseconds{now.tv_nsec};
+    os::notice_when_gone(
+        socket.native_handle(), kKeepAliveIdleSeconds, kKeepAliveEverySeconds, kGoneAfterMs);
 }
 
 } // namespace
@@ -490,7 +479,7 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
             options.user_agent = std::format("lol/{}", kVersion);
         }
         if (!options.since_boot) {
-            options.since_boot = since_boot;
+            options.since_boot = os::since_boot;
         }
     }
 

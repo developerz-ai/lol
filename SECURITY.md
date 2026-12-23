@@ -50,17 +50,18 @@ For a report, besides the action above: a key that escapes the scrubbing, a rele
 
 ## Release signing
 
-Every release is built from a tag on `main` by [release.yml](.github/workflows/release.yml), as static binaries for Linux x86_64 and aarch64, with:
+Every release is built from a tag on `main` by [release.yml](.github/workflows/release.yml), as static binaries for Linux x86_64 and aarch64 and a binary for macOS on Apple silicon, with:
 
 - `SHA256SUMS`: the SHA-256 of every asset and of `install.sh`;
 - `SHA256SUMS.sig`: an Ed25519 signature over `SHA256SUMS`, made by the release key, which lives only in the repository's secrets and reaches only the signing job;
+- `SHA256SUMS.sshsig`: the same key's signature in OpenSSH's format, for the purpose `lol-release`, for machines without OpenSSL 3 (every Mac);
 - a GitHub build provenance attestation for the binaries (`gh attestation verify <file> --repo developerz-ai/lol`).
 
 The branch `v1`, which `uses: developerz-ai/lol@v1` takes, moves to a release after it was installed and updated on every distribution we check. It installs the binary of that release through `install.sh`, below. To trust no moving ref, pin the action to a release's commit: the binary is then that release's too.
 
-The public key is in the repo twice, and the release run checks they match before it signs: at the top of [install.sh](install.sh), and raw in `src/lol/update/pubkey.hpp`.
+The public key is in the repo three times, and the release run checks they match before it publishes: at the top of [install.sh](install.sh) for OpenSSL and for `ssh-keygen`, and raw in `src/lol/update/pubkey.hpp`.
 
-**`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where OpenSSL 3 cannot be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
+**`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3; without it, `ssh-keygen -Y verify` over `SHA256SUMS.sshsig`), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where neither can be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
 
 **`lol update`** verifies the same signature with the key compiled into it, checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one.
 

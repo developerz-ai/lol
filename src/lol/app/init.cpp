@@ -620,7 +620,7 @@ public:
         }
         struct sigaction on_signal{};
         on_signal.sa_handler = restore_echo_and_die;
-        ::sigemptyset(&on_signal.sa_mask);
+        sigemptyset(&on_signal.sa_mask);
         for (auto& [sig, before] : before_) {
             ::sigaction(sig, &on_signal, &before);
         }

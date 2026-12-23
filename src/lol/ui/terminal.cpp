@@ -302,7 +302,7 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     struct sigaction fatal{};
     fatal.sa_sigaction = &on_fatal;
     fatal.sa_flags = SA_SIGINFO | SA_RESTART;
-    ::sigemptyset(&fatal.sa_mask);
+    sigemptyset(&fatal.sa_mask);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         if (::sigaction(kFatalSignals.at(i), &fatal, &g_restore.previous.at(i)) != 0) {
             const auto err = io_error("could not install a signal handler");
@@ -316,7 +316,7 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     struct sigaction job{};
     job.sa_handler = &on_job;
     job.sa_flags = SA_RESTART;
-    ::sigemptyset(&job.sa_mask);
+    sigemptyset(&job.sa_mask);
     for (std::size_t i = 0; i < kJobSignals.size(); ++i) {
         if (::sigaction(kJobSignals.at(i), &job, &g_restore.previous_job.at(i)) != 0) {
             const auto err = io_error("could not install a signal handler");

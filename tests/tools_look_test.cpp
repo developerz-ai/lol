@@ -1,3 +1,4 @@
+#include "lol/os/places.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/look.hpp"
@@ -26,6 +27,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 using namespace lol;
 using namespace std::chrono_literals;
@@ -148,6 +150,33 @@ TEST_CASE("look: phone width is a mobile viewport", "[tools][web][look]") {
     CHECK(phone);
 }
 
+TEST_CASE("look: the machine's own browser reads a page and draws it", "[tools][web][look][slow]") {
+    const auto exe = tools::web::find_browser();
+    if (exe.empty()) {
+        SKIP("no Chrome or Chromium on this machine");
+    }
+    const lol::test::net::FakeServer server([](const lol::test::net::Received&) {
+        return lol::test::net::Script{lol::test::net::Send{lol::test::net::http_response(
+            200, "<title>Shop</title><h1>Cart</h1><button>Pay</button>")}};
+    });
+    lol::test::TempDir dir;
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    const auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = exe, .profile_dir = profile, .hooks = traces.hooks(), .page_limit = 60s},
+                  server.url(),
+                  tools::web::kDesktop));
+    INFO((got ? "" : got.error()));
+    REQUIRE(got.has_value());
+    CHECK(got->title == "Shop");
+    CHECK(got->outline.contains("heading \"Cart\""));
+    CHECK(got->outline.contains("button \"Pay\""));
+    CHECK(got->png_base64.starts_with("iVBORw0KGgo"));
+    check_nothing_left(traces, profile);
+}
+
 TEST_CASE("look: a browser that exits at once says what it printed", "[tools][web][look]") {
     lol::test::TempDir dir;
     FakeDevTools devtools;
@@ -183,10 +212,9 @@ TEST_CASE("look: a browser whose system libraries are missing says which, and th
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content == "## http://127.0.0.1:1/\nerror: chrome cannot start: " + line +
-                           ": as root, npx playwright install-deps chromium; without root, use a "
-                           "browser MCP tool if you have one, else go on without a browser and say "
-                           "so in your report");
+    CHECK(r.content ==
+          "## http://127.0.0.1:1/\nerror: " +
+              tools::web::no_browser("chrome cannot start: " + line, "install-deps chromium"));
 }
 
 TEST_CASE("look: a page that never loads stops at the limit and kills the browser",
@@ -282,7 +310,23 @@ TEST_CASE("look: the outline names roles, skips what is hidden and repeats no na
     CHECK(tools::web::ax_outline(nodes, 16) == "link \"Docs\"\n[outline cut at 0 KB]");
 }
 
+TEST_CASE("look: the way to a browser names who can take it", "[tools][web][look]") {
+    CHECK(
+        tools::web::no_browser() ==
+        (lol::os::kBrowserNeedsRoot
+             ? "no Chrome or Chromium: as root, npx playwright install --with-deps chromium; "
+               "without root, use a browser MCP tool if you have one, else go on without a "
+               "browser and say so in your report"
+             : "no Chrome or Chromium: npx playwright install --with-deps chromium; or use a "
+               "browser MCP tool if you have one, else go on without a browser and say so in your "
+               "report"));
+}
+
 TEST_CASE("web look: no browser on the machine says how to get one", "[tools][web][look]") {
+    if (std::ranges::any_of(lol::os::kBrowsers,
+                            [](std::string_view app) { return std::filesystem::exists(app); })) {
+        SKIP("a browser is in /Applications, which no PATH hides");
+    }
     lol::test::TempDir empty;
     const lol::test::ScopedEnv env{{"PATH", empty.path().c_str()}, {"HOME", empty.path().c_str()}};
     test::ToolHarness h;
@@ -290,9 +334,7 @@ TEST_CASE("web look: no browser on the machine says how to get one", "[tools][we
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content == "web: no Chrome or Chromium: as root, npx playwright install --with-deps "
-                       "chromium; without root, use a browser MCP tool if you have one, else go on "
-                       "without a browser and say so in your report");
+    CHECK(r.content == "web: " + tools::web::no_browser());
     // true is taken as "desktop": the shape a model may send
     const auto alias =
         h.call(tools::web_tool(),

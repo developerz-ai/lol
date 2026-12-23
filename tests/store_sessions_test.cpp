@@ -3,11 +3,13 @@
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
+#if defined(__linux__)
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sqlite3.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#endif
 
 #include <SQLiteCpp/Database.h>
 #include <catch2/catch_test_macros.hpp>
@@ -765,7 +767,11 @@ TEST_CASE("archive: past the cap per session the oldest goes first", "[store]") 
     CHECK(messages::archived(f.db, other).value().size() == 1); // another session's is its own
 }
 
-TEST_CASE("sessions: a sandbox without getrandom still gives a secret, stored or new", "[store]") {
+TEST_CASE("sessions: a sandbox without getrandom still gives a secret, stored or new",
+          "[store][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no seccomp: nothing makes the call fail");
+#else
     Fixture f;
     const auto old = used(f, in_repo("/r"));
     const auto fresh = used(f, in_repo("/r"));
@@ -786,6 +792,7 @@ TEST_CASE("sessions: a sandbox without getrandom still gives a secret, stored or
         return sessions::secret(db, old) == stored && made && made->size() == 32 ? 0 : 1;
     });
     CHECK(sandboxed.wait() == 0);
+#endif
 }
 
 TEST_CASE("sessions: secret is made on first ask, then the same, per session", "[store]") {

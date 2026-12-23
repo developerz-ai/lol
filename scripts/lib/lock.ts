@@ -21,7 +21,9 @@ const LOCK_EX = 2;
 const LOCK_NB = 4;
 const LOCK_UN = 8;
 
-const libc = dlopen('libc.so.6', { flock: { args: ['i32', 'i32'], returns: 'i32' } });
+const libc = dlopen(process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6', {
+  flock: { args: ['i32', 'i32'], returns: 'i32' },
+});
 
 export interface Lock extends Disposable {
   readonly path: string;

@@ -1,8 +1,11 @@
 #include "child.hpp"
 
+#include "lol/os/process.hpp"
+#include "lol/tools/process.hpp"
+
+#include "../../support/platform.hpp"
 #include <fcntl.h>
 #include <poll.h>
-#include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -75,6 +78,9 @@ std::expected<Child, std::string> Child::spawn(const SpawnOptions& options) {
     const auto argv = c_strings(argv_strings);
     const auto envp = c_strings(env_strings);
     const std::string cwd = options.cwd.string();
+    const std::string program = options.argv[0].contains('/')
+                                    ? options.argv[0]
+                                    : tools::find_program(options.argv[0]).string();
 
     Child child;
     int child_in = -1;
@@ -96,8 +102,9 @@ std::expected<Child, std::string> Child::spawn(const SpawnOptions& options) {
         std::array<int, 2> in{-1, -1};
         std::array<int, 2> out{-1, -1};
         std::array<int, 2> err{-1, -1};
-        if (::pipe2(in.data(), O_CLOEXEC) != 0 || ::pipe2(out.data(), O_CLOEXEC) != 0 ||
-            ::pipe2(err.data(), O_CLOEXEC) != 0) {
+        if (lol::os::pipe2(in.data(), O_CLOEXEC) != 0 ||
+            lol::os::pipe2(out.data(), O_CLOEXEC) != 0 ||
+            lol::os::pipe2(err.data(), O_CLOEXEC) != 0) {
             const auto text = errno_text("pipe2");
             for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1]}) {
                 close_fd(fd);
@@ -134,12 +141,12 @@ std::expected<Child, std::string> Child::spawn(const SpawnOptions& options) {
             ::dup2(child_err, STDERR_FILENO);
         }
         sigset_t none;
-        ::sigemptyset(&none);
+        sigemptyset(&none);
         ::pthread_sigmask(SIG_SETMASK, &none, nullptr);
         if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
             ::_exit(126);
         }
-        ::execvpe(argv[0], argv.data(), envp.data());
+        ::execve(program.c_str(), argv.data(), envp.data());
         ::_exit(127);
     }
 
@@ -313,7 +320,7 @@ bool Child::raw_terminal() const {
 bool Child::input_read() const {
     // The child's side of the terminal, opened for this question only: held open, it would hide
     // that the child is gone.
-    int keys = ::ioctl(in_fd_, TIOCGPTPEER, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int keys = lol::test::open_other_side(in_fd_);
     if (keys < 0) {
         return false;
     }

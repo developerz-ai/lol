@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
-import { ccFor, configureLine, jobs, needCxx, needVcpkg, pickCxx } from './toolchain';
+import {
+  candidates,
+  ccFor,
+  configureLine,
+  installCxx,
+  jobs,
+  needCxx,
+  needVcpkg,
+  pickCxx,
+} from './toolchain';
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
   const fake = fakeRunner(() => ({ code: 1, stderr: 'fatal error: print: No such file' }));
@@ -37,7 +46,17 @@ test('a proven compiler is not probed again; another one, or none proven, is', a
   }
 });
 
+test('on macOS only Homebrew LLVM is looked for, and named when it is missing', () => {
+  for (const cxx of candidates('darwin')) expect(cxx).toMatch(/^\/opt\/homebrew\/opt\/llvm/);
+  expect(installCxx('darwin')).toBe('brew install llvm@22');
+  expect(candidates('linux')).toContain('g++-14');
+  expect(installCxx('linux')).toContain('apt-get');
+});
+
 test('C twins', () => {
+  expect(ccFor('/opt/homebrew/opt/llvm@22/bin/clang++')).toBe(
+    '/opt/homebrew/opt/llvm@22/bin/clang',
+  );
   expect(ccFor('g++-14')).toBe('gcc-14');
   expect(ccFor('clang++')).toBe('clang');
 });
