@@ -37,9 +37,11 @@ struct Resolution {
 //   1. a full ref `<provider>/<id>` is exact (an unknown id on a known provider is an error), and
 //      so is `<profile>/<provider>/<id>` (`personal/zai/glm-5.1`, `default/mar/…`) when the first
 //      part names no provider;
-//   2. an exact id, then a path suffix (`kimi-k3` → `moonshotai/kimi-k3`);
-//   3. fuzzy: every word of the name is a token of the id (`glm 5.4` → `glm-5.4`, `opus` →
-//      `claude-opus-5-5`), then the name's letters and digits as a run of the id's (`opus5`).
+//   2. an exact id, then a path suffix (`kimi-k3` → `moonshotai/kimi-k3`), then either in another
+//      spelling (`zai/glm-4.6` → `z-ai/glm-4.6`);
+//   3. fuzzy: every word of the name is a token of the id or its vendor (`opus` →
+//      `claude-opus-5-5`, `glm/zai` → `z-ai/glm-5.4`), the numbers of a version in a row, then the
+//      name's letters and digits as a run of the id's (`opus5`).
 // "<name> from <words>" keeps the best-matching candidates: a word naming the provider (name
 // segment, host label, domain) counts 2, one naming the id's prefix counts 1 ("from z.ai" →
 // provider `zai`, else a router's `zai/…` ids). Ties → `default_profile`,

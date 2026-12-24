@@ -33,7 +33,7 @@ messages_archive(id, session_id, seq, role, content_json, model, tokens_in, toke
 usage      (id, session_id, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd, at)
 usage_daily(day, profile, provider, model, tokens_in, tokens_out, tokens_cached, cost_usd)  -- rollups of pruned sessions
 catalog    (profile, provider, model_id, context, price_in, price_out, fetched_at)
-kv         (key, value)                 -- default_model, update.checked_at, update.latest, maintenance_at,
+kv         (key, value)                 -- default_model, last_model:<profile>, update.checked_at, update.latest, maintenance_at,
                                         -- forge:<repo root> (did gh work here at the last start),
                                         -- repo:<main checkout> (what was measured there, below), …
 heavy_slots(id, pid, pid_start, host, repo, cmd, started_at)

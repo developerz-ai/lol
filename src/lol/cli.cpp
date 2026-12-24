@@ -130,6 +130,16 @@ constexpr std::array kSubcommands{
   How old each list is goes to stderr.
 )"},
     Subcommand{
+        .name = "use", .usage = "usage: lol use [profile]", .help = R"(usage: lol use [profile]
+
+  lol use           the profiles, each with its model; * marks the one in use
+  lol use work      new sessions, in every repo, start on profile "work":
+                    on its last model, else its strongest coding model
+
+  A profile is the part before the dot of a provider's name: [work.router].
+  The start of its name is enough. An open session keeps its model.
+)"},
+    Subcommand{
         .name = "update", .usage = "usage: lol update [--pre]", .help = R"(usage: lol update [--pre]
 
   lol update          the latest release, when it is newer
@@ -152,9 +162,10 @@ const Subcommand* subcommand(std::string_view name) {
 }
 
 // What people type for a command, as other CLIs name it too, and the command.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kCommands{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kCommands{{
     {"init", "lol init"},
     {"models", "lol models"},
+    {"use", "lol use"},
     {"update", "lol update"},
     {"bug", "lol bug"},
     {"login", "lol init"},
@@ -248,6 +259,9 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
         }
         return usage_error(sub, "takes at most one profile name");
     }
+    if (sub.name == "use") {
+        return Use{.profile = std::string{rest.empty() ? std::string_view{} : rest.front()}};
+    }
     if (!rest.empty()) { // init
         return usage_error(sub, "takes no arguments");
     }
@@ -258,7 +272,9 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
 
 std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
     if (!args.empty()) {
-        if (const auto* sub = subcommand(args.front())) {
+        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`.
+        const bool prompt = args.front() == "use" && args.size() > 2;
+        if (const auto* sub = subcommand(args.front()); sub != nullptr && !prompt) {
             return parse_subcommand(*sub, args.subspan(1));
         }
     }
@@ -436,12 +452,13 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol --width <n>         at most n subagents at once (default: by machine)
   lol init                add providers (URL + key), pick the default model
   lol models [profile]    list the models each provider serves
+  lol use [profile]       start on another profile's model, in every repo
   lol update [--pre]      update lol (--pre: to a test version too)
   lol bug [text]          write a bug report for a GitHub issue (sends nothing)
   lol -- <prompt…>        everything after -- is the prompt, including flags
   lol -v | --version      version
   lol -h | --help         this help
-  lol <subcommand> -h     help for init, models, update or bug
+  lol <subcommand> -h     help for init, models, use, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
   4 needs input: it stopped to ask; answer with the command it prints

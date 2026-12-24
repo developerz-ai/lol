@@ -1,8 +1,13 @@
 #include "lol/agent/staff.hpp"
+#include "lol/config/refs.hpp"
 
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -322,7 +327,7 @@ TEST_CASE("auto staff: the brief names who does what, a short list and its sourc
           "staff: plan claude-big · worker muse-small · explore muse-small · "
           "judge of another family than the worker (scores: Epoch AI, CC BY 4.0)");
     CHECK(brief.contains("plan r/claude-big, worker r/muse-small"));
-    CHECK(brief.contains("r/claude-big (claude, capability 170, 3x)"));
+    CHECK(brief.contains("- r/claude-big: 170, 3x"));
     CHECK(brief.contains("Epoch AI, CC BY 4.0"));
     CHECK(brief.contains("`task {role: \"plan\"}` plans it"));
     CHECK(brief.size() < 1800); // it is in every request
@@ -459,4 +464,186 @@ TEST_CASE("auto staff: a role's list replaces lol's pick for it, main behind non
     REQUIRE(a.board.apply({{"role", "plan"}, {"model", "opus then gpt"}}));
     CHECK(a.board.models_for("plan") == std::vector<std::string>{"z-ai/opus", "z-ai/gpt"});
     CHECK(a.board.summary().contains("plan claude-big")); // the base: words for this command
+}
+
+namespace {
+
+// Names as `/model` matches them, on a list like OpenRouter's of 2026-12: the newest first.
+class ListResolver final : public ModelResolver {
+public:
+    explicit ListResolver(bool read = true) : read_(read) {}
+
+    std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+        if (ref.starts_with("or/")) { // a full ref is taken as written
+            return std::string(ref);
+        }
+        const auto found =
+            read_ ? lol::config::resolve(ref, list_, "") : lol::config::resolve(ref, {}, "");
+        if (!found) {
+            return std::unexpected(found.error().message);
+        }
+        return found->ref();
+    }
+
+    asio::awaitable<std::expected<std::string, std::string>> find(std::string ref) const override {
+        read_ = true;
+        co_return resolve(ref);
+    }
+
+    [[nodiscard]] bool read() const { return read_; }
+
+private:
+    static lol::config::CatalogProvider list() {
+        lol::config::CatalogProvider out{
+            .name = "or", .profile = "", .url = "https://openrouter.ai/api/v1", .models = {}};
+        std::int64_t created = 100;
+        for (const auto* id : {"anthropic/claude-opus-5.6",
+                               "z-ai/glm-5.4",
+                               "moonshotai/kimi-k3",
+                               "openai/gpt-6.3-astra",
+                               "z-ai/glm-5.3-flash",
+                               "z-ai/glm-5.3",
+                               "anthropic/claude-haiku-5.5",
+                               "openai/gpt-5.4-mini",
+                               "z-ai/glm-5.1",
+                               "z-ai/glm-4.7",
+                               "z-ai/glm-4.6v",
+                               "z-ai/glm-4.6",
+                               "anthropic/claude-haiku-4.5",
+                               "moonshotai/kimi-k2.5",
+                               "z-ai/glm-4.5-air",
+                               "anthropic/claude-opus-4.1"}) {
+            out.models.push_back({.id = id, .created = created--});
+        }
+        return out;
+    }
+
+    mutable bool read_;
+    std::vector<lol::config::CatalogProvider> list_{list()};
+};
+
+// A board whose user said `words`, one string a message.
+struct Talk {
+    ListResolver resolver;
+    StaffBoard board;
+
+    explicit Talk(std::vector<std::string_view> words, bool lists_read = true)
+        : resolver(lists_read)
+        , board(Staff::all("or/deepseek/deepseek-v4.1-flash"), resolver, [](const Staff&, bool) {
+            return std::expected<void, std::string>{};
+        }) {
+        for (const auto text : words) {
+            board.heard(text);
+        }
+    }
+
+    [[nodiscard]] std::string means(std::string_view name) const {
+        const auto found = board.named(name);
+        return found ? found->ref : found.error();
+    }
+};
+
+} // namespace
+
+TEST_CASE("staff: a version main made up is the family, as the user said it", "[agent][staff]") {
+    // Failure first: two old models out of main's memory, for a user who said "glm/zai".
+    Talk t({"/goal make test is red, three separate problems, fix them all, no commit. use "
+            "subagents with glm/zai etc whatever"});
+    const auto r = t.board.apply({{"role", "worker"}, {"model", "zai/glm-4.6, zai/glm-4.5"}});
+    REQUIRE(r);
+    INFO(*r);
+    CHECK(r->contains("Resolved: zai/glm-4.6 is no version the user named: glm → or/z-ai/glm-5.4; "
+                      "zai/glm-4.5 is no version the user named: glm → or/z-ai/glm-5.4"));
+    CHECK(t.board.current().worker == Lineup::one("or/z-ai/glm-5.4")); // one model, one seat
+    CHECK(t.means("or/z-ai/glm-4.6") == "or/z-ai/glm-5.4");            // a full ref is no better
+    CHECK(t.means("glm-5.3-flash") == "or/z-ai/glm-5.3-flash");        // the newest of that kind
+    CHECK(t.means("glm-4.6-plus") == "or/z-ai/glm-5.4");               // a kind nobody serves
+    CHECK(t.means("glm-4.5-air") == "or/z-ai/glm-5.4");       // one that ended a generation ago
+    CHECK(t.means("kimi-k2.5") == "or/moonshotai/kimi-k2.5"); // nobody named that family
+}
+
+TEST_CASE("staff: a version the user said stays, wherever they said it", "[agent][staff]") {
+    Talk t({"use glm 5.1 and kimi"});
+    CHECK(t.means("glm-5.1") == "or/z-ai/glm-5.1");
+    CHECK(t.means("zai/glm-5.1") == "or/z-ai/glm-5.1");
+    CHECK(t.means("glm-4.6") == "or/z-ai/glm-5.1"); // the user's version, not the newest
+    CHECK(t.means("moonshotai/kimi-k2.5") == "or/moonshotai/kimi-k3");
+    t.board.heard("thanks. now the docs"); // an earlier message still counts
+    CHECK(t.means("glm-5.1") == "or/z-ai/glm-5.1");
+    t.board.heard("no, use the 4.7 one");
+    CHECK(t.means("glm-4.7") == "or/z-ai/glm-4.7");
+    t.board.heard("glm is slow today"); // the last mention names no version
+    CHECK(t.means("glm-4.6") == "or/z-ai/glm-5.4");
+
+    for (const auto words : {"glm5.1", "GLM-5.1", "z-ai/glm-5.1", "on glm 5.1, please", "k3"}) {
+        INFO(words);
+        CHECK(Talk({words}).means("glm-5.1") == "or/z-ai/glm-5.1");
+    }
+    CHECK(Talk({"glm 4 workers"}).means("glm-4.6") == "or/z-ai/glm-5.4"); // four of them
+    CHECK(Talk({"kimi 3"}).means("kimi-k3") == "or/moonshotai/kimi-k3");
+    // A number of something else is no version of it.
+    CHECK(Talk({"fix the 4 tests with glm"}).means("glm-4") == "or/z-ai/glm-5.4");
+}
+
+TEST_CASE("staff: the family's name alone, its vendor's, and what kind main chose",
+          "[agent][staff]") {
+    CHECK(Talk({"opus plans"}).means("opus") == "or/anthropic/claude-opus-5.6");
+    CHECK(Talk({"opus plans"}).means("claude-opus-4.1") == "or/anthropic/claude-opus-5.6");
+    CHECK(Talk({"use claude"}).means("claude-haiku-4.5") == "or/anthropic/claude-haiku-5.5");
+    CHECK(Talk({"use anthropic"}).means("anthropic/claude-3.5-haiku") ==
+          "or/anthropic/claude-haiku-5.5");
+    CHECK(Talk({"with zai"}).means("zai/glm-4.6") == "or/z-ai/glm-5.4");
+    CHECK(Talk({"with z.ai"}).means("z-ai/glm-4.6") == "or/z-ai/glm-5.4");
+    CHECK(Talk({"moonshot does it"}).means("moonshotai/kimi-k2.5") == "or/moonshotai/kimi-k3");
+    // Words of a task are no names of models.
+    CHECK(Talk({"an open bug in the flash message"}).means("openai/gpt-5.4-mini") ==
+          "or/openai/gpt-5.4-mini");
+    CHECK(Talk({"decide yourself"}).means("glm-4.6") == "or/z-ai/glm-4.6");
+}
+
+TEST_CASE("staff: a model lol named to main stays as it is", "[agent][staff]") {
+    Talk t({"use glm, deepseek for the rest"});
+    t.board.main_is("or/z-ai/glm-5.3");
+    CHECK(t.means("glm-5.3") == "or/z-ai/glm-5.3"); // main's own, on the staff line
+    CHECK(t.means("glm-4.7") == "or/z-ai/glm-5.4");
+    StaffPicks picks{.main = a_pick("or/z-ai/glm-5.3", "glm", 0.1),
+                     .plan = "or/z-ai/glm-5.3",
+                     .worker = "or/z-ai/glm-5.3",
+                     .explore = "or/z-ai/glm-5.3",
+                     .compact = "or/z-ai/glm-5.3",
+                     .judges = {},
+                     .choices = {a_pick("or/z-ai/glm-4.7", "glm", 0.05)}};
+    t.board.offer(std::move(picks));
+    CHECK(t.means("z-ai/glm-4.7") == "or/z-ai/glm-4.7"); // on the short list
+    // Every role is main's, and main still knows whom a job may go to.
+    CHECK(t.board.brief().contains("- or/z-ai/glm-4.7: 170, 0.5x"));
+    CHECK(t.board.summary().empty());
+
+    Talk later({"use glm 5.1"}); // what set_models answered with, after the words moved on
+    REQUIRE(later.board.apply({{"role", "worker"}, {"model", "glm 5.1"}}));
+    later.board.end_command();
+    later.board.heard("and glm again");
+    CHECK(later.means("glm-5.1") == "or/z-ai/glm-5.1");
+}
+
+TEST_CASE("staff: the lists are read for a guessed version, and for nothing else",
+          "[agent][staff]") {
+    const auto ask = [](Talk& t, std::string model) {
+        auto tool = t.board.tool();
+        return run_co(
+            [](LocalTool& set, std::string& name) -> asio::awaitable<CallOutcome> {
+                co_return co_await set.run(
+                    call("1", "set_models", {{"role", "worker"}, {"model", name}}),
+                    CallContext{"main", {}});
+            },
+            tool,
+            model);
+    };
+    Talk plain({"use glm"}, false);
+    CHECK_FALSE(ask(plain, "or/moonshotai/kimi-k3").result.is_error);
+    CHECK_FALSE(plain.resolver.read()); // a full ref needs no list
+    Talk guessed({"use glm"}, false);
+    const auto out = ask(guessed, "or/z-ai/glm-4.6");
+    INFO(out.result.content);
+    CHECK(guessed.board.current().worker == Lineup::one("or/z-ai/glm-5.4"));
 }

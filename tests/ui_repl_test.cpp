@@ -9,9 +9,7 @@
 
 #include <cstdlib>
 #include <format>
-#include <fstream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -132,8 +130,6 @@ private:
 
 TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app; Ctrl-C ×2 quits",
           "[ui][pty][slow]") {
-    const lol::test::TempDir dir;
-    const auto history = dir.path() / "history";
     test::PtyChild child{
         24, 100, [&] {
             FdSink out{STDOUT_FILENO};
@@ -144,7 +140,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             }
             EchoHandler handler{screen};
             Pastes pastes;
-            auto repl = Repl::create(screen, handler, pastes, {.history = history, .color = false});
+            auto repl = Repl::create(screen, handler, pastes, {.color = false});
             if (!repl) {
                 return 11;
             }
@@ -152,6 +148,9 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
                 return 12; // isocline is process-wide: a second prompt must be refused
             }
             (*repl)->set_completions({.commands = {"feature", "planx", "model"}});
+            (*repl)->remember("from\tthe shell"); // the editor cannot show a tab: its mark can
+            // Nor a line this long, and behind a mark it would be no command any more: left out.
+            (*repl)->remember("/feature " + std::string(1000, 'x'));
             if (!(*repl)->run()) {
                 return 13;
             }
@@ -200,10 +199,19 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     child.type("\x1b[A");
     REQUIRE(seen("[recall hello again]"));
     esc(); // Esc on text clears it, no interrupt
+    // Nothing is queued any more: ↑ walks what was entered, from the newest.
+    child.type("\x1b[A\x1b[A\r");
+    REQUIRE(seen("[queued 3: prompt hello]"));
+    REQUIRE(child.wait_raw());
+    child.type("\x1b[A"); // it is queued, so it is taken back first
+    REQUIRE(seen("[recall hello]", std::chrono::seconds{10}, child.output().find("[queued 3")));
+    child.type("\x1b[A\x1b[A\r"); // `hello again`, then what the shell gave, whole behind its mark
+    REQUIRE(seen("[queued 4: prompt from    the shell]"));
+    REQUIRE(child.wait_raw());
 
     child.type("/fe\t");
     child.type(" add tests\r");
-    REQUIRE(seen("[queued 3: command feature add tests]"));
+    REQUIRE(seen("[queued 5: command feature add tests]"));
     REQUIRE(child.wait_raw());
 
     // F1 opens no help of the editor's own, Ctrl-L wipes nothing: neither draws rows the screen
@@ -212,7 +220,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     child.type("\x1bOP");
     child.type("\x0c");
     child.type("after keys\r");
-    REQUIRE(seen("[queued 4: prompt after keys]", std::chrono::seconds{10}, keys));
+    REQUIRE(seen("[queued 6: prompt after keys]", std::chrono::seconds{10}, keys));
     REQUIRE(child.wait_raw());
     CHECK_FALSE(child.output().substr(keys).contains("Navigation:"));
     CHECK_FALSE(child.output().substr(keys).contains("\x1b[23A"));
@@ -228,16 +236,11 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     CHECK(child.wait_exit() == 0);
 
     const auto after = child.output().substr(mark);
-    CHECK(after.find("[queued 5") == std::string::npos);
+    CHECK(after.find("[queued 7") == std::string::npos);
     std::size_t interrupts = 0;
     for (auto at = after.find("[interrupt]"); at != std::string::npos;
          at = after.find("[interrupt]", at + 1)) {
         ++interrupts;
     }
     CHECK(interrupts == 1);
-
-    const std::ifstream in{history};
-    std::stringstream saved;
-    saved << in.rdbuf();
-    CHECK(saved.str().find("hello") != std::string::npos);
 }

@@ -16,6 +16,14 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.4 to 1.5
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol use work`** switches to that profile, in every repo, until the next `lol use` or `/model`; `lol use` alone lists the profiles. For whoever works for two orgs with a router each ([an example](providers.md#two-orgs-two-routers)).
+- **The main agent picks a model per job.** It knows your profile's models with their capability and price, and gives each subagent the one its job needs, the cheapest that will do first. A model you name in words ("use subagents with glm") is the newest of that name, not an old version the model remembers.
+- **`↑` and `↓` walk through what you typed before** in this lol; inside a text of several rows they move the cursor first. `Ctrl-R` searches.
+- **install.sh** no longer refuses a `~/.local` that only your own group can write, as Ubuntu makes it.
+
 ## From 1.3 to 1.4
 Your config, your sessions and your repos' `.claude/` are kept.
 

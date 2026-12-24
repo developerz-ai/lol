@@ -2,6 +2,7 @@
 
 #include "lol/agent/staffing.hpp"
 #include "lol/agent/toolset.hpp"
+#include "lol/agent/user_words.hpp"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -145,6 +146,21 @@ public:
     // The staff as the main agent reads it: who does what, and what else `task {model}` may name.
     [[nodiscard]] std::string brief() const;
 
+    // The user's words, as main reads them: every message and line of the conversation.
+    void heard(std::string_view text);
+
+    struct Named {
+        std::string ref;
+        std::string how; // "glm → z-ai/glm-5.4", and that main guessed the version when it did
+        bool guessed = false;
+    };
+
+    // The model main means by `name`. A version that neither the user nor lol ever said is main's
+    // guess: the family is looked up as the user said it (UserWords).
+    [[nodiscard]] std::expected<Named, std::string> named(std::string_view name) const;
+    // Reads the providers' lists when named() needs them for one of `names`: a full ref needs none.
+    [[nodiscard]] boost::asio::awaitable<void> read_lists_for(std::string names) const;
+
     // The `set_models` tool. Always offered (contracts § 5 says why).
     [[nodiscard]] LocalTool tool();
 
@@ -158,6 +174,12 @@ private:
         Staff staff;
         Roles said; // the roles the user named a model for
     };
+
+    boost::asio::awaitable<CallOutcome> answer(provider::ToolCall call);
+    // How to look up `name` without main's guess of its version; nothing when it guessed none.
+    [[nodiscard]] std::optional<UserWords::Reading> without_guess(std::string_view name) const;
+    // lol named this model to main: on the staff, on the short list, or as a set_models answer.
+    [[nodiscard]] bool told(std::string_view name) const;
 
     // Puts `lineup` in `role`, "all" for every role.
     static void put(Words& words, std::string_view role, const Lineup& lineup);
@@ -184,6 +206,8 @@ private:
     Roles barred_;
     std::vector<std::string> worked_;
     std::map<std::string, std::size_t, std::less<>> next_; // per role: the mix's next seat
+    UserWords words_;
+    std::vector<std::string> answered_; // the refs set_models answered with
 };
 
 } // namespace lol::agent

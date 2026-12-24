@@ -14,9 +14,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -737,6 +742,36 @@ TEST_CASE("install.sh makes a missing install dir the user's alone, whatever the
     CHECK(std::filesystem::exists(f.bin / "lol"));
 }
 
+TEST_CASE("install.sh leaves nothing running", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto fakes = f.tmp.path() / "sleeps";
+    std::filesystem::create_directory(fakes);
+    // The time limit of the binary's first run: who sleeps for it, by process id.
+    test::write_file(fakes / "sleep",
+                     std::format("#!/bin/sh\necho $$ >>'{}'\nexec /bin/sleep \"$@\"\n",
+                                 (f.tmp.path() / "asleep").string()),
+                     0755);
+    // Long enough to run that the other one is asleep by then.
+    f.publish("#!/bin/sh\n/bin/sleep 0.3\necho 'lol 0.2.0'\n");
+    REQUIRE(f.run(fakes.string() + ":/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
+    std::ifstream in(f.tmp.path() / "asleep");
+    std::vector<pid_t> asleep;
+    for (pid_t pid = 0; in >> pid;) {
+        asleep.push_back(pid);
+    }
+    REQUIRE_FALSE(asleep.empty());
+    const auto gone = [&asleep] {
+        return std::ranges::none_of(asleep, [](pid_t pid) { return ::kill(pid, 0) == 0; });
+    };
+    for (int tries = 0; tries < 100 && !gone(); ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    CHECK(gone());
+}
+
 TEST_CASE("install.sh names the outermost open dir of the user's own, and changes none itself",
           "[update][slow]") {
     if (!have("curl")) {
@@ -764,9 +799,38 @@ TEST_CASE("install.sh names the outermost open dir of the user's own, and change
     const auto local = f.bin.parent_path();
     open_dir(local);
     open_dir(f.bin);
+    // The user's group as `id` and `getent` tell it: its name, and who else is in it.
+    const auto group = [&](std::string_view name, std::string_view members) {
+        const auto fakes = f.tmp.path() / "group";
+        std::filesystem::create_directories(fakes);
+        test::write_file(fakes / "id",
+                         std::format("#!/bin/sh\ncase $1 in\n-un) echo me ;;\n-gn) echo {} ;;\n"
+                                     "*) exec /usr/bin/id \"$@\" ;;\nesac\n",
+                                     name),
+                         0755);
+        test::write_file(
+            fakes / "getent", std::format("#!/bin/sh\necho \"{}:x:$2:{}\"\n", name, members), 0755);
+        return fakes.string() + ":/usr/bin:/bin";
+    };
+    const auto shared = group("staff", "");
+    SECTION("but not for a group that is the user's alone, as Ubuntu makes one for each") {
+        const auto alone = group("me", GENERATE("", "me"));
+        REQUIRE(f.run(alone, {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
+        CHECK(mode_of(local) == k0775);
+    }
+    SECTION("a group of the user's name with somebody else in it is shared") {
+        CHECK(f.run(group("me", "me,you"), {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", local.string())));
+    }
+    SECTION("others may write: no group makes that good") {
+        std::filesystem::permissions(local, k0775 | perms::others_write);
+        CHECK(f.run(group("me", ""), {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains(std::format("chmod go-w {}", local.string())));
+    }
     SECTION("a child only once its parent is closed: until then others can swap it") {
         for (const auto& dir : {local, f.bin}) {
-            CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
+            CHECK(f.run(shared, {"LOL_SKIP_SIGNATURE=1"}) == 1);
             INFO(f.output());
             CHECK(f.output().contains(
                 std::format("fix: chmod go-w {} and run this again", dir.string())));
@@ -777,7 +841,7 @@ TEST_CASE("install.sh names the outermost open dir of the user's own, and change
             CHECK(do_the_fix() == 0);
             CHECK(mode_of(dir) == k0755);
         }
-        REQUIRE(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 0);
+        REQUIRE(f.run(shared, {"LOL_SKIP_SIGNATURE=1"}) == 0);
         CHECK(test::read_file(f.bin / "lol") == test::fake_binary("0.2.0"));
     }
     SECTION("names with a space, a quote or a $ too") {
@@ -788,11 +852,11 @@ TEST_CASE("install.sh names the outermost open dir of the user's own, and change
         const std::vector<std::string> env{"LOL_SKIP_SIGNATURE=1",
                                            "LOL_INSTALL_DIR=" + bin.string()};
         for (int open_dirs = 2; open_dirs > 0; --open_dirs) {
-            CHECK(f.run("/usr/bin:/bin", env) == 1);
+            CHECK(f.run(shared, env) == 1);
             INFO(f.output());
             CHECK(do_the_fix() == 0);
         }
-        REQUIRE(f.run("/usr/bin:/bin", env) == 0);
+        REQUIRE(f.run(shared, env) == 0);
         CHECK(test::read_file(bin / "lol") == test::fake_binary("0.2.0"));
     }
 }

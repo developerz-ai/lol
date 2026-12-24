@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -36,6 +37,15 @@ constexpr long kLeft = IC_KEY_UP + 2;
 constexpr long kRight = IC_KEY_UP + 3;
 constexpr long kCtrlL = 12;
 constexpr long kF1 = IC_KEY_UP + 11; // isocline's tty.h: KEY_F1 = KEY_VIRT + 11
+
+constexpr long kHistoryKept = 200; // isocline takes no more
+
+// Until it is told so, isocline's history has room for no line at all, and told again it forgets
+// those it has. Without a file: what was typed stays in this process.
+void open_history() {
+    static std::once_flag once;
+    std::call_once(once, [] { ic_set_history(nullptr, kHistoryKept); });
+}
 
 std::string_view trim_left(std::string_view s) noexcept {
     const auto b = s.find_first_not_of(" \t");
@@ -283,14 +293,16 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_enable_brace_matching(false);
     ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
     ic_enable_beep(false);
+    // What Tab's menu has marked and Ctrl-R found: isocline's near-white cannot be read on a light
+    // window.
+    ic_style_def("ic-emphasis", "b");
+    ic_style_def("ic-diminish", "");
     ic_enable_multiline(true);
     // Once it has begun, a key or a paste mark may come in pieces, over a slow line: a paste whose
     // mark is given up on is keys, and its first line break sends it. isocline takes no wait over
     // 1 s. Only a lone Esc is told by the short wait.
     ic_set_tty_esc_delay(100, 1000);
-    if (!repl->options_.history.empty()) {
-        ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
-    }
+    open_history();
     ic_set_default_completer(&complete_hook, repl.get());
     ic_set_key_handler(&key_hook, repl.get());
     ic_set_paste_handler(&paste_hook, repl.get());
@@ -354,6 +366,17 @@ const std::string& Repl::on_paste(std::string_view bytes, std::string_view input
     return pasted_;
 }
 
+void Repl::remember(std::string_view line) {
+    auto text = clean_paste(line);
+    if (!shows_whole(text)) {
+        if (classify(text, {}).kind != Input::Kind::prompt) {
+            return; // behind a mark it would be a command no more
+        }
+        text = pastes_.keep(std::move(text));
+    }
+    ic_history_add(text.c_str());
+}
+
 void Repl::note(std::string_view text) {
     const std::vector<std::string> line{"  " + std::string{text}};
     if (auto r = screen_.print(line); !r) {
@@ -399,7 +422,7 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
                 return KeyAction::replace;
             }
         }
-        return KeyAction::pass; // the editor walks the history
+        return KeyAction::pass; // the editor moves in the text, then walks the history
     case kCtrlO:
         handler_.key(ReplKey::expand_tool);
         return KeyAction::handled;

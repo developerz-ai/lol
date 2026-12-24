@@ -285,6 +285,7 @@ struct Hive::Member {
     std::string role;
     std::vector<std::string> files; // as claimed: under its worktree's directory there
     std::vector<std::string> models;
+    std::string guess; // `task {model}` with a version nobody said: what lol took instead
     std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
     std::string brief;  // what it works on now: its own compactions keep it word for word
     std::string system; // prompts/subagent.md, rendered at its spawn
@@ -1284,11 +1285,13 @@ Hive::spawn(const boost::json::object& args) {
                                             : read_only || plans ? std::string_view(role)
                                                                  : "worker");
     if (const auto pick = arg_string(args, "model"); !pick.empty()) {
-        auto id = deps_.resolver.resolve(pick);
-        if (!id) {
-            co_return std::unexpected(std::format("model {}: {}", pick, id.error()));
+        co_await deps_.staff.read_lists_for(pick);
+        const auto meant = deps_.staff.named(pick);
+        if (!meant) {
+            co_return std::unexpected(std::format("model {}: {}", pick, meant.error()));
         }
-        lead_with(member->models, *id);
+        lead_with(member->models, meant->ref);
+        member->guess = meant->guessed ? meant->how + "\n" : std::string{};
     } else if (role_def != nullptr) {
         co_await use_role_model(*role_def, member->models);
     }
@@ -1993,11 +1996,11 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
 
     // Asked for, but the model will not get it (the router sends reasoning only to one that
     // reasons): said once, here.
-    std::string ignored;
+    auto notes = std::exchange(member->guess, {});
     if (thinking->value_or(provider::Reasoning::off) != provider::Reasoning::off) {
         const auto& model = member->models.front();
         if (const auto limits = co_await deps_.model.limits(model); limits.reasons != true) {
-            ignored = std::format("thinking ignored: {} does not reason\n", model);
+            notes += std::format("thinking ignored: {} does not reason\n", model);
         }
     }
     taken->hand_over();
@@ -2021,7 +2024,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     if (awaited) {
         if (auto report = co_await await_report(member, awaited, box.get())) {
             co_return CallOutcome{
-                provider::ToolResult{call.id, ignored + std::move(report->text), !report->ok}};
+                provider::ToolResult{call.id, notes + std::move(report->text), !report->ok}};
         }
     }
     co_return CallOutcome{provider::ToolResult{
@@ -2032,7 +2035,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
             "{}started agent {} in the background. Its report wakes you: never poll it, ask "
             "for it or read its files meanwhile. With nothing else of yours to do, end your "
             "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.{}",
-            ignored,
+            notes,
             member->name,
             member->name,
             awaited ? " You waited for it until now, but there is word for you: see to that first."

@@ -1,10 +1,10 @@
 {
-  "machine": "GitHub-hosted ubuntu-24.04 runner, x86_64, CPU not recorded",
-  "startup_ms": 1.008,
-  "startup_rss_mb": 3.059,
-  "binary_mb": 16.702,
-  "idle_rss_mb": 12.547,
-  "stream_rss_mb": 21.543,
-  "first_token_ms": 9.799,
-  "first_token_repo_ms": 15.945
+  "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+  "startup_ms": 0.557,
+  "startup_rss_mb": 1.938,
+  "binary_mb": 16.160,
+  "idle_rss_mb": 11.762,
+  "stream_rss_mb": 24.926,
+  "first_token_ms": 6.382,
+  "first_token_repo_ms": 9.951
 }

@@ -65,12 +65,14 @@ class Asking {
 public:
     // `asker`: where `screen` asks; unused by `stop`. `earlier`: the picks this run had before it
     // stopped. `work_begun`: main's first change came, so the start phase is over. `scrub` takes
-    // keys out of questions and answers.
+    // keys out of questions and answers. `heard` gets each answer that is the user's own, the
+    // earlier ones too.
     Asking(Asker* asker,
            AskMode mode,
            std::vector<Decision> earlier,
            std::function<bool()> work_begun,
-           std::function<std::string(std::string_view)> scrub);
+           std::function<std::string(std::string_view)> scrub,
+           std::function<void(std::string_view)> heard = {});
 
     [[nodiscard]] LocalTool tool();
 
@@ -80,11 +82,13 @@ public:
 
 private:
     boost::asio::awaitable<CallOutcome> answer(provider::ToolCall call);
+    void tell(const std::vector<Decision>& decisions) const;
 
     Asker* asker_;
     AskMode mode_;
     std::function<bool()> work_begun_;
     std::function<std::string(std::string_view)> scrub_;
+    std::function<void(std::string_view)> heard_;
     mutable std::mutex mutex_;
     std::vector<Decision> decisions_;
     std::vector<Question> pending_;

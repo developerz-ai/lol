@@ -136,6 +136,43 @@ TEST_CASE("refs: ties go to the default profile, then the newest, then catalog o
     CHECK(resolve("m-1", providers, "w").value().ref() == "w.c/m-1");
 }
 
+TEST_CASE("refs: the exact name wins over a longer one, however the vendor is spelled",
+          "[config][refs]") {
+    const std::vector<CatalogProvider> providers{
+        {.name = "openrouter",
+         .profile = "",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "z-ai/glm-5.4", .created = 60},
+                    {.id = "z-ai/glm-5.3-flash", .created = 50},
+                    {.id = "z-ai/glm-5.3", .created = 40},
+                    {.id = "z-ai/glm-4.7", .created = 30},
+                    {.id = "z-ai/glm-4.6v", .created = 20},
+                    {.id = "z-ai/glm-4.6", .created = 10},
+                    {.id = "anthropic/claude-opus-5.6", .created = 55},
+                    {.id = "anthropic/claude-opus-5.5", .created = 45}}}};
+    const auto want = [&](std::string_view name, std::string_view id) {
+        INFO(name);
+        const auto found = resolve(name, providers, "");
+        REQUIRE(found.has_value());
+        CHECK(found->model == id);
+    };
+    // Failure first: the vision model, which is newer and whose name only starts the same.
+    want("zai/glm-4.6", "z-ai/glm-4.6");
+    want("z.ai/glm-4.6", "z-ai/glm-4.6");
+    want("glm 4.6", "z-ai/glm-4.6");
+    want("glm 5.3", "z-ai/glm-5.3"); // and not the newer flash
+    want("zai/glm-4.6v", "z-ai/glm-4.6v");
+    want("glm 5.3 flash", "z-ai/glm-5.3-flash");
+    // The vendor's name alone, or beside the family's, in either order.
+    want("zai", "z-ai/glm-5.4");
+    want("glm/zai", "z-ai/glm-5.4");
+    want("glm", "z-ai/glm-5.4");
+    // Failure first: one 5 stood for both, so the newer 5.6 won.
+    want("opus 5.5", "anthropic/claude-opus-5.5");
+    want("opus 5", "anthropic/claude-opus-5.6");
+    CHECK_FALSE(resolve("glm 6.4", providers, "").has_value());
+}
+
 TEST_CASE("refs: a full ref that a provider lacks falls back to an exact id only",
           "[config][refs]") {
     const std::vector<CatalogProvider> providers{

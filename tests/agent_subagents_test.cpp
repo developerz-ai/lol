@@ -82,7 +82,9 @@ struct Hive_ {
     RecordingObserver observer;
     TempDir dir;
     Resolver resolver;
-    const ModelResolver* models = nullptr; // what a spawn's names are matched by; null = resolver
+    const ModelResolver* models =
+        nullptr;                 // what a role file's names are matched by; null = resolver
+    StaffBoard* board = nullptr; // null = staff
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
@@ -120,7 +122,7 @@ struct Hive_ {
                                      git != nullptr ? *git : shell,
                                      post,
                                      ownership,
-                                     staff,
+                                     board != nullptr ? *board : staff,
                                      models != nullptr ? *models : resolver,
                                      roles,
                                      dir.path(),
@@ -1131,6 +1133,39 @@ TEST_CASE("task: a role file's loosely written model is matched as /model does, 
     CHECK(h.observer.notices[0].starts_with(
         ".claude/agents/typo.md: model \"opsu\" matches nothing served here: worker-"));
     CHECK(names.listed() == 2); // the lists are not read again for a name already told about
+}
+
+TEST_CASE("task: a model version main made up is the family the user named, and the answer says so",
+          "[agent][subagents][staff]") {
+    class Listed final : public ModelResolver {
+    public:
+        std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+            return ref == "glm" ? "or/glm-5.4" : std::string(ref);
+        }
+    };
+
+    const Listed names;
+    Hive_ h;
+    // The board resolves them: it alone knows the user's words.
+    StaffBoard staff{Staff::all("main-m"), names, [](const Staff&, bool) {
+                         return std::expected<void, std::string>{};
+                     }};
+    h.board = &staff;
+    staff.heard("use glm for it");
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto spawn = [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        const auto guessed = co_await task(hive, {{"prompt", "a"}, {"model", "or/glm-4.6"}});
+        const auto named = co_await task(hive, {{"prompt", "b"}, {"model", "or/kimi-k3"}});
+        co_return guessed.result.content + "\n--\n" + named.result.content;
+    };
+    const auto out = with_hive(h, spawn);
+    INFO(out);
+    const auto asked = h.provider.requests();
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0].model == "or/glm-5.4"); // failure first: it ran on the version made up
+    CHECK(asked[1].model == "or/kimi-k3");
+    CHECK(out.starts_with("or/glm-4.6 is no version the user named: glm → or/glm-5.4\n"));
+    CHECK_FALSE(out.substr(out.find("\n--\n")).contains("no version"));
 }
 
 TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][subagents]") {

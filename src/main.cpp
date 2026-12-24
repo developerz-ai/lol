@@ -35,6 +35,7 @@ int run(const lol::cli::Command& command, const std::filesystem::path& cwd) {
                           [](const lol::cli::Update& u) { return lol::app::run_update(u); },
                           [](const lol::cli::Init&) { return lol::app::run_init_command(); },
                           [](const lol::cli::Models& m) { return lol::app::run_models(m); },
+                          [](const lol::cli::Use& u) { return lol::app::run_use(u); },
                           [&cwd](const lol::cli::Bug& b) { return lol::app::run_bug(b, cwd); },
                           [&cwd](const lol::cli::Run& run) {
                               return run.headless ? lol::app::run_headless(run, cwd)

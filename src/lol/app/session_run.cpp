@@ -301,6 +301,7 @@ void Session::queue(std::string text, std::string_view typed) {
         const std::scoped_lock lock(agent_mutex_);
         asked_to_remove_.typed(typed);
     }
+    staff_board_->heard(text);
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
 
@@ -587,6 +588,7 @@ Outcome Session::run_input(const std::string& line,
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
+        staff_board_->heard(*said);
         auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
@@ -604,6 +606,7 @@ Outcome Session::run_input(const std::string& line,
         return Outcome{
             .exit = Exit::stopped, .report = prepared.error(), .blocked = prepared.error()};
     }
+    staff_board_->heard(prepared->prompt);
     main_tools_.toolbox->state("main")
         .todo.clear(); // the last goal's: compactions would carry it on
     return run({.prompt = std::move(prepared->prompt),
@@ -740,12 +743,13 @@ Outcome Session::run(Work work) {
     // main's first change ends the start phase, also one made before the run last stopped.
     const auto begun = [this, &work] { return work.run.begun || facts_->work_begun(); };
     // On the screen while someone is at the keyboard; otherwise a question ends the run (017).
-    agent::Asking asking(asker_,
-                         asker_ != nullptr && !work.wake ? agent::AskMode::screen
-                                                         : agent::AskMode::stop,
-                         work.run.decided,
-                         begun,
-                         [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+    agent::Asking asking(
+        asker_,
+        asker_ != nullptr && !work.wake ? agent::AskMode::screen : agent::AskMode::stop,
+        work.run.decided,
+        begun,
+        [this](std::string_view text) { return scrub_text(*scrubber_, text); },
+        [this](std::string_view text) { staff_board_->heard(text); });
     const auto decided = [&asking] { return asking.decisions(); };
     // The user's picks are no pin: the summary must not be all that keeps them.
     PlanHandover hand_over(

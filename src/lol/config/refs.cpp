@@ -223,12 +223,42 @@ bool path_suffix(std::string_view name, std::string_view id) {
            iequals(id.substr(id.size() - name.size()), name);
 }
 
-// Every word of the name is a token of the id: "kimi k3" → "moonshotai/kimi-k3".
+// The whole id, or its end after a slash, spelled another way: "zai/glm-4.6" → "z-ai/glm-4.6", and
+// never "z-ai/glm-4.6v", which only starts the same.
+bool same_letters(std::string_view name, std::string_view id) {
+    const auto wanted = compact(name);
+    while (compact(id) != wanted) {
+        const auto slash = id.find('/');
+        if (slash == std::string_view::npos) {
+            return false;
+        }
+        id.remove_prefix(slash + 1);
+    }
+    return true;
+}
+
+// Every word of the name is a token of the id, or its vendor's name: "kimi k3" →
+// "moonshotai/kimi-k3", "glm/zai" → "z-ai/glm-5.4". Numbers in a row are one version: "opus 5.5" is
+// not "claude-opus-5.6".
 bool all_tokens(std::string_view name, std::string_view id) {
     const auto have = tokens(id);
-    return std::ranges::all_of(tokens(name), [&](const std::string& token) {
-        return std::ranges::find(have, token) != have.end();
-    });
+    const auto vendor = id_prefix_terms(id);
+    const auto wanted = tokens(name);
+    // "k3.1" is k3, 1: one version. "70b" is a size, wherever it stands.
+    const auto goes_on = [](const std::string& t) {
+        return is_digit(t.front()) && t.back() != 'b';
+    };
+    for (auto at = wanted.begin(); at != wanted.end();) {
+        const bool version = std::ranges::any_of(*at, is_digit) && at->back() != 'b';
+        const auto end =
+            version ? std::find_if_not(std::next(at), wanted.end(), goes_on) : std::next(at);
+        if (std::search(have.begin(), have.end(), at, end) == have.end() &&
+            !std::ranges::contains(vendor, *at)) {
+            return false;
+        }
+        at = end;
+    }
+    return true;
 }
 
 // The name's letters and digits are a run of the id's: "opus5" → "claude-opus-5-5".
@@ -357,9 +387,10 @@ std::expected<Resolution, Error> resolve(std::string_view name,
         }
     }
 
-    // 2–3. Exact id, path suffix, tokens, compact run: the first level with a (narrowed) match
-    // wins, so a precise match never loses to a looser one.
-    for (const Match match : std::array<Match, 4>{exact_id, path_suffix, all_tokens, compact_run}) {
+    // 2–3. Exact id, path suffix, the same letters, tokens, compact run: the first level with a
+    // (narrowed) match wins, so a precise match never loses to a looser one.
+    for (const Match match :
+         std::array<Match, 5>{exact_id, path_suffix, same_letters, all_tokens, compact_run}) {
         if (auto candidates = candidates_for(match); !candidates.empty()) {
             return pick(std::move(candidates), default_profile);
         }

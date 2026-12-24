@@ -55,6 +55,7 @@ TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
     // Sent to a model, `lol modles` would be a paid run on the goal "modles".
     for (const auto& [word, command] : {std::pair{"modles", "lol models"},
                                         std::pair{"model", "lol models"},
+                                        std::pair{"used", "lol use"},
                                         std::pair{"udpate", "lol update"},
                                         std::pair{"upgrade", "lol update"},
                                         std::pair{"inti", "lol init"},
@@ -106,7 +107,7 @@ TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") 
 
 TEST_CASE("cli: -h after a subcommand is that subcommand's help", "[cli]") {
     using namespace lol::cli;
-    for (const auto* sub : {"init", "models", "update", "bug"}) {
+    for (const auto* sub : {"init", "models", "use", "update", "bug"}) {
         INFO(sub);
         for (const auto* flag : {"-h", "--help"}) {
             const auto parsed = parse(Args{sub, flag});
@@ -171,6 +172,15 @@ TEST_CASE("cli: subcommands and info flags", "[cli]") {
     CHECK(std::get<Models>(*parse(Args{"models", "-work"})).profile == "-work");
 }
 
+TEST_CASE("cli: use takes one profile; with more words it is the prompt it was in 1.4", "[cli]") {
+    using namespace lol::cli;
+    CHECK(run_of({"use", "tabs", "in", "the", "Makefile"}).prompt == "use tabs in the Makefile");
+    CHECK(run_of({"use", "tabs", "-p"}).headless);
+    CHECK(run_of({"--", "use", "tabs"}).prompt == "use tabs");
+    CHECK(std::get<Use>(*parse(Args{"use"})).profile.empty());
+    CHECK(std::get<Use>(*parse(Args{"use", "work"})).profile == "work");
+}
+
 TEST_CASE("cli: a run takes flags and joins the prompt", "[cli]") {
     const auto run = run_of({"-p", "-m", "kimi", "fix", "the", "flaky", "test"});
     CHECK(run.headless);
@@ -227,7 +237,7 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
     }
-    for (const auto* command : {"init", "models", "update"}) {
+    for (const auto* command : {"init", "models", "lol use [profile]", "update"}) {
         INFO(command);
         CHECK(help.find(command) != std::string_view::npos);
     }

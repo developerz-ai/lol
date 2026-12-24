@@ -125,15 +125,16 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
     auto repl = ui::Repl::create(w.screen,
                                  desk,
                                  w.pastes,
-                                 ui::ReplOptions{.history = {},
-                                                 .history_max = 1000,
-                                                 .color = w.style.color,
+                                 ui::ReplOptions{.color = w.style.color,
                                                  .quit_window = std::chrono::milliseconds{2000},
                                                  .typed = std::exchange(w.typed, {})});
     if (!repl) {
         return std::unexpected(std::move(repl.error()));
     }
     editor = repl->get();
+    if (!prompt.empty()) {
+        editor->remember(session.scrubber().scrub(prompt)); // as it stands on the screen
+    }
     desk.begin(prompt);
     // `lol "/clear"` goes on in another session at once; `lol "/exit"` quits before the editor.
     if (!desk.leaving()) {
