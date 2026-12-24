@@ -16,8 +16,11 @@ namespace lol::provider {
 
 enum class Role : std::uint8_t { system, user, assistant, tool };
 
+// `phase` is what the producer called the text, where it says so (GPT: `commentary` before a call,
+// `final_answer`): it goes back to that provider, or a preamble is taken for the answer.
 struct Text {
     std::string text{};
+    std::string phase{};
 
     bool operator==(const Text&) const = default;
 };
@@ -31,6 +34,11 @@ struct Thinking {
 
     bool operator==(const Thinking&) const = default;
 };
+
+// The producer refuses this thinking behind any other system prompt, tools or messages than those
+// it was made after: Claude's signed blocks, also by way of OpenRouter. Every other model's (GPT's
+// sealed items, plain reasoning) stays good when they change.
+[[nodiscard]] bool bound_to_prefix(const Thinking& thinking);
 
 struct Image {
     std::string media_type{};

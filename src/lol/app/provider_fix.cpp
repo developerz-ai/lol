@@ -1,0 +1,122 @@
+#include "lol/app/provider_fix.hpp"
+
+#include "lol/config/env_profile.hpp"
+#include "lol/net/url.hpp"
+#include "lol/provider/endpoint.hpp"
+
+#include <format>
+#include <string_view>
+#include <utility>
+
+namespace lol::app {
+
+namespace {
+
+bool from_env(const config::Provider& p) {
+    return p.profile == config::kEnvProfile;
+}
+
+// Scheme, host and port, as one would type them: the scheme's own port left out.
+std::string shown(const net::Url& url) {
+    auto out = url.origin();
+    const std::string_view usual = url.tls ? ":443" : ":80";
+    if (out.ends_with(usual)) {
+        out.resize(out.size() - usual.size());
+    }
+    return out;
+}
+
+// Where a provider gets another key or url: `lol init` lists only those of config.toml.
+std::string edit(const config::Provider& p) {
+    return from_env(p) ? "lol init" : std::format("lol init, then: r {}", p.name);
+}
+
+std::string change_key(const config::Provider& p) {
+    return p.key.starts_with('$')
+               ? std::format("export {}=… (a key that works), or: {}", p.key.substr(1), edit(p))
+               : edit(p);
+}
+
+// Empty for a provider of the environment whose url is fixed (OpenRouter, Z.ai).
+std::string change_url(const config::Provider& p) {
+    if (!from_env(p)) {
+        return edit(p);
+    }
+    const bool anthropic = p.key.starts_with("$ANTHROPIC_");
+    if (!anthropic && p.key != "$OPENAI_API_KEY") {
+        return {};
+    }
+    return std::format("export {}=…, or unset it",
+                       anthropic ? "ANTHROPIC_BASE_URL" : "OPENAI_BASE_URL");
+}
+
+// A local server may have no key and plain http; anything else must be https.
+bool may_be_asked(const config::Provider& p) {
+    return provider::check_endpoint({.base_url = p.url}).has_value();
+}
+
+// No answer at all: the way there, before the url itself.
+void see_to_network(NoList& out, const config::Provider& p, const net::ProxyConfig& proxy) {
+    const auto url = net::parse_url(p.url);
+    if (!url) {
+        out.change = change_url(p);
+        return;
+    }
+    const auto through = net::proxy_for(proxy, *url);
+    if (!through) {
+        out.look = "set HTTPS_PROXY to an http:// or https:// proxy, or unset it";
+    } else if (*through) { // its origin only: a proxy's url can hold a password
+        out.look = std::format("lol went through the proxy {}: check HTTPS_PROXY, or go around "
+                               "it: export NO_PROXY={}",
+                               shown(**through),
+                               url->host);
+    } else if (!url->tls) {
+        out.look = std::format("start the server at {} (ollama: ollama serve)", shown(*url));
+        out.change = change_url(p);
+    } else {
+        out.look = std::format("check the network and the url: curl -I {}", shown(*url));
+    }
+}
+
+} // namespace
+
+std::string NoList::fix() const {
+    return look.empty() || change.empty() ? look + change : std::format("{}, or: {}", look, change);
+}
+
+NoList
+no_list(const config::Provider& provider, provider::Error error, const net::ProxyConfig& proxy) {
+    error.provider.clear(); // the caller names it
+    error.model.clear();
+    NoList out{.why = provider::describe(error), .look = {}, .change = {}, .key = false};
+    if (provider::out_of_credit(error)) {
+        out.key = true;
+        out.look = "add credit where the key comes from";
+        out.change = "lol init (another provider)";
+    } else if (error.message.starts_with("header '")) { // net refused to send it
+        out.key = true;
+        out.look = "the key holds a line break: copy it again, as one line";
+        out.change = change_key(provider);
+    } else if (error.status == 401 || error.status == 403) {
+        out.key = true;
+        out.change = change_key(provider);
+    } else if (error.status == 408 || error.status == 429 || error.status >= 500) {
+        out.look = "the provider is busy or down, not your setup: try again in a few minutes";
+    } else if (error.kind == provider::ErrorKind::transport) {
+        see_to_network(out, provider, proxy);
+    } else if (error.kind == provider::ErrorKind::config && may_be_asked(provider)) {
+        out.key = true; // it could not be read: a variable that is not set, a command that failed
+        out.look = provider.key.starts_with('!') ? "run its key command in a shell to see why" : "";
+        out.change = change_key(provider);
+    } else {
+        out.change = change_url(provider);
+        out.look = out.change.empty()
+                       ? std::format("something else answers in its place, such as a network's "
+                                     "login page: curl -I {}",
+                                     provider.url)
+                       : "its url must be that of an API, such as https://openrouter.ai/api/v1";
+    }
+    return out;
+}
+
+} // namespace lol::app

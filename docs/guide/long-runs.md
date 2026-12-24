@@ -25,7 +25,7 @@ It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and ne
 
 - **Only a provider that has worked is waited for**: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries with the host in the error, so a typo in a URL doesn't look like an outage. A 429 is waited out even then: the host did answer.
 - **A model with a [fallback](models-and-cost.md#a-model-that-stands-in-when-one-goes-down)** switches to it instead of waiting.
-- **Behind a router**, a refusal the router marks as final (every account needs a login) ends the run at once with the router's own message: no wait can cure it ([Providers](providers.md#a-router-in-front-of-many-accounts-multi-ai-router)).
+- **Behind a router**, a refusal the router marks as final (every account needs a login) ends the run at once with the router's own message: no wait can cure it ([Providers](providers.md#pool-your-subscriptions-and-keys)).
 - **What waiting can't cure ends the run**: a refused key, a bad request, an unknown model, no credit. If the provider says when the credit is back, it is a usage limit (below).
 
 ## A usage limit
@@ -36,7 +36,7 @@ A limit with a reset time parks the run until then:
 If you would rather go on now with another model: Esc, `/model <name>`, then type a line.
 
 ## A reply cut off halfway
-Nothing of a cut reply has run, because tools run only from a complete one. lol asks again after 2 s, 10 s, 30 s, 1 and 2 minutes; the sixth cut in a row ends the run, since each costs tokens. What a cut reply cost, no provider says: lol estimates it from the bytes, so the cost reads `~$1.23` from then on, and `--max-cost` counts it on the high side.
+Nothing of a cut reply has run, because tools run only from a complete one. lol asks again after 2 s, 10 s, 30 s, 1 and 2 minutes; after the sixth cut in a row it asks for shorter replies (when they were long ones), then the next model of the agent's list, and then again after 10, 30 and 90 minutes. A line you type ends such a wait. Only then does the run end, saying what it tried, and `lol -c` goes on. What a cut reply cost, no provider says: lol estimates it from the bytes, so the cost reads `~$1.23` from then on, and `--max-cost` counts it on the high side.
 
 ## A key that expired
 A key from a command (`key = "!pass show openrouter"`) is fetched again when the provider answers 401. A new key: the run goes on. The same one, or an error: it ends with the 401.

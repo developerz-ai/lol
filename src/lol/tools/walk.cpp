@@ -2,6 +2,7 @@
 
 #include "lol/config/config.hpp"
 #include "lol/config/env.hpp"
+#include "lol/os/file.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
@@ -15,12 +16,15 @@
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
+#include <cstddef>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <iterator>
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -33,6 +37,7 @@ namespace {
 
 constexpr std::size_t kMaxIgnoreFile = 5UZ * 1024 * 1024;
 constexpr std::string_view kGlobMeta = "*?[{\\";
+constexpr std::string_view kIgnoreMeta = "*?[\\"; // a brace is itself in a .gitignore
 constexpr std::size_t kMaxBraceAlternatives = 1024;
 
 // A POSIX named class (`[:digit:]`, inside a bracket expression) holds `c`; nullopt for a name
@@ -95,7 +100,7 @@ bool match_class(std::string_view p, std::size_t& i, char c, bool& hit) {
             }
             j += 2;
         }
-        if (c >= lo && c <= hi) {
+        if (c == lo || (c > lo && c <= hi)) { // of a range the wrong way round git takes `lo`
             found = true;
         }
         ++j;
@@ -299,30 +304,21 @@ IgnoreRules load_rules(const std::filesystem::path& file) {
     return rules_from(UniqueFd(::open(file.c_str(), kIgnoreOpen)));
 }
 
-// Where a work tree's info/exclude lives: its `.git` directory, or for a linked worktree (a
-// `.git` file, `gitdir: …`) the main repository's, which its `commondir` names. Empty when
-// `.git` is neither. Two small reads, no git process.
+std::string first_line_of(const std::filesystem::path& file) {
+    auto text = read_file_upto(file, 4096);
+    std::string line = text && *text ? std::move(**text) : std::string();
+    line.erase(std::min(line.find('\n'), line.size()));
+    if (line.ends_with('\r')) {
+        line.pop_back();
+    }
+    return line;
+}
+
+// Where a work tree's info/exclude lives: its git_dir, or for a linked worktree the main
+// repository's, which its `commondir` names.
 std::filesystem::path git_common_dir(const std::filesystem::path& tree) {
-    std::error_code ec;
-    const auto dot_git = tree / ".git";
-    if (std::filesystem::is_directory(dot_git, ec)) {
-        return dot_git;
-    }
-    const auto first_line = [](const std::filesystem::path& file) {
-        auto text = read_file_upto(file, 4096);
-        std::string line = text && *text ? std::move(**text) : std::string();
-        line.erase(std::min(line.find('\n'), line.size()));
-        if (line.ends_with('\r')) {
-            line.pop_back();
-        }
-        return line;
-    };
-    auto gitdir = first_line(dot_git);
-    if (!gitdir.starts_with("gitdir: ")) {
-        return {};
-    }
-    const std::filesystem::path own = tree / gitdir.substr(8); // an absolute path replaces tree
-    const auto common = first_line(own / "commondir");
+    auto own = git_dir(tree);
+    const auto common = own.empty() ? std::string() : first_line_of(own / "commondir");
     return common.empty() ? own : (own / common).lexically_normal();
 }
 
@@ -360,35 +356,115 @@ bool ignored_in(const Scopes& scopes, std::string_view rel, bool is_dir, std::st
     return false;
 }
 
-struct DirCloser {
-    void operator()(DIR* d) const noexcept { ::closedir(d); }
+// One directory read whole, into a buffer its worker keeps: its ignore files are known before any
+// of its names is judged, and none is asked for that is not there.
+class Listing {
+public:
+    // false: it could not be read, or not to its end; what was read before that stays.
+    [[nodiscard]] bool read(int dir) {
+        constexpr std::size_t kRoom = 32UZ * 1024;
+        constexpr std::size_t kKept = 1024UZ * 1024; // a huge directory's buffer is given back
+        used_ = 0;
+        if (raw_.size() > kKept) {
+            std::vector<char>().swap(raw_);
+        }
+        for (;;) {
+            if (raw_.size() - used_ < kRoom) {
+                raw_.resize(std::max(2 * raw_.size(), kRoom));
+            }
+            // Not readdir(3), which allocates, and copies one entry a call.
+            const auto n = os::read_entries(dir, std::span(raw_).subspan(used_));
+            if (n <= 0) {
+                return n == 0;
+            }
+            used_ += static_cast<std::size_t>(n);
+        }
+    }
+
+    // each(name, d_type) for every entry but `.` and `..`, until it returns false. The name is a C
+    // string: a system call may take it.
+    template <class Each>
+    void each(Each&& each) const {
+        for (std::size_t at = 0; at < used_;) {
+            const auto entry = os::entry_at(raw_.data(), at);
+            at = entry.next;
+            const std::string_view name(entry.name);
+            if (name != "." && name != ".." && !each(entry.name, entry.type)) {
+                return;
+            }
+        }
+    }
+
+private:
+    std::vector<char> raw_;
+    std::size_t used_ = 0;
 };
 
+// Whether an entry is a directory or a regular file; a link, a socket and the like are neither.
+unsigned char type_of(int dir, const char* name, unsigned char listed) {
+    if (listed != DT_UNKNOWN) {
+        return listed;
+    }
+    struct stat st{};
+    if (::fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return DT_UNKNOWN;
+    }
+    return S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
+}
+
+// The files a directory hides others with: git's, and `.ignore`, which every search tool since ag
+// reads and which wins over it.
+constexpr std::array<const char*, 2> kIgnoreFiles{".gitignore", ".ignore"};
+
+// `outer` with the rules of the directory just listed. `strip`: how much of a walk-relative path
+// leads to it.
+Scopes with_own_rules(Scopes outer, int dir, const Listing& listing, std::size_t strip) {
+    std::array<bool, kIgnoreFiles.size()> there{};
+    listing.each([&there](const char* name, unsigned char) {
+        for (std::size_t i = 0; i < there.size(); ++i) {
+            there.at(i) = there.at(i) || std::string_view(kIgnoreFiles.at(i)) == name;
+        }
+        return true;
+    });
+    for (std::size_t i = 0; i < there.size(); ++i) {
+        if (!there.at(i)) {
+            continue;
+        }
+        auto rules = rules_from(UniqueFd(::openat(dir, kIgnoreFiles.at(i), kIgnoreOpen)));
+        if (!rules.empty()) {
+            outer = std::make_shared<const ScopeChain>(
+                ScopeChain{.scope = Scope{.rules = std::move(rules), .lead = {}, .strip = strip},
+                           .outer = std::move(outer)});
+        }
+    }
+    return outer;
+}
+
 // One directory's listing, in name order: the files kept and the directories walked. Written by
-// one worker, then published through `ready`; read by the emitting thread only after that.
+// one worker, then published through `ready`; read by the emitting thread only after that. The
+// names share one string: a tree of 200,000 files has no 200,000 of them.
 struct Node {
     struct Item {
-        std::string name;
+        std::size_t at = 0; // of its name in `names`
+        std::size_t size = 0;
         std::unique_ptr<Node> dir; // null: a file
         std::int64_t mtime_ns = 0;
+        std::shared_ptr<void> prepared; // WalkOptions::prepare's answer
     };
 
+    [[nodiscard]] std::string_view name(const Item& item) const {
+        return std::string_view(names).substr(item.at, item.size);
+    }
+
+    std::string names;
     std::vector<Item> items;
     std::atomic<bool> ready{false}; // set once, after items: the emitter reads them only then
+    // What must be done before it is ready: the listing, and each Task that prepares files.
+    std::atomic<std::size_t> left{1};
     // Its task is in a lane: a worker may write it from now on. Set and read by its parent's
     // lister only, so a parent that fails mid-listing knows which children nobody will list.
     bool queued = false;
 };
-
-// A directory's path below `dir` ("/" alone is the root, not a separator to double).
-std::string child_path(std::string_view dir, std::string_view name) {
-    std::string out(dir);
-    if (!out.ends_with('/')) {
-        out += '/';
-    }
-    out += name;
-    return out;
-}
 
 // One spelling for a path that is compared as a string: lexically normal, no trailing slash
 // ("/repo/" and "/repo//tmp/lol" are "/repo" and "/repo/tmp/lol").
@@ -400,25 +476,37 @@ std::string normal_path(const std::filesystem::path& p) {
     return out;
 }
 
+// Work on one directory: listing it, or preparing the files [from, to) of its items.
 struct Task {
     Node* node = nullptr;
-    std::string abs;
     std::string rel;
     Scopes scopes;
+    std::size_t from = 0;
+    std::size_t to = 0;
 };
 
 class Walker {
 public:
     Walker(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file)
-        : opt_(options), on_file_(on_file) {
+        : opt_(options), on_file_(on_file), root_path_(normal_path(options.root)) {
+        // Under a root named through a link, what is skipped may be spelled either way.
+        std::error_code ec;
+        const auto real = normal_path(std::filesystem::weakly_canonical(options.root, ec));
+        const auto add = [&](std::vector<std::string>& to, const std::filesystem::path& p) {
+            for (const auto& root : {root_path_, ec ? root_path_ : real}) {
+                if (auto rel = below(normal_path(p), root)) { // one outside the root is never met
+                    to.push_back(std::move(*rel));
+                }
+            }
+        };
         for (const auto& s : opt_.skip) {
-            skip_.push_back(normal_path(s));
+            add(skip_, s);
         }
         for (const auto& s : lol_state_dirs()) {
-            skip_.push_back(normal_path(s));
+            add(skip_, s);
         }
         for (const auto& f : lol_state_files()) {
-            skip_files_.push_back(normal_path(f));
+            add(skip_files_, f);
         }
     }
 
@@ -436,18 +524,31 @@ public:
         return root_ignored();
     }
 
+    // rules_for(): whose rules leave something of the root to see.
+    [[nodiscard]] Rules rules() {
+        load_ancestors();
+        const UniqueFd dir(::open(root_path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        Listing listing;
+        if (!dir || !listing.read(dir.get())) {
+            return Rules::all; // the walk says so
+        }
+        const bool outside = root_ignored();
+        if (!outside && shows(listing, with_own_rules(chained(), dir.get(), listing, 0))) {
+            return Rules::all;
+        }
+        return shows(listing, with_own_rules({}, dir.get(), listing, 0)) ? Rules::own : Rules::none;
+    }
+
     WalkStats run() {
         Scopes scopes;
-        if (opt_.gitignore) {
+        if (opt_.rules == Rules::all) {
             load_ancestors();
             if (opt_.root_may_be_ignored && root_ignored()) {
-                return {};
+                WalkStats none;
+                none.ignored.resize(opt_.name_ignored ? 1 : 0);
+                return none;
             }
-            for (auto& s : ancestors_) {
-                scopes = std::make_shared<const ScopeChain>(
-                    ScopeChain{.scope = std::move(s), .outer = std::move(scopes)});
-            }
-            ancestors_.clear();
+            scopes = chained();
         }
         // Lane 0 is the calling thread's; helpers come from the blocking pool, bounded by the
         // cores (and by `threads` when the caller asks for fewer).
@@ -458,80 +559,110 @@ public:
         for (std::size_t i = 0; i <= helpers; ++i) {
             lanes_.push_back(std::make_unique<Lane>());
         }
-        push(0,
-             Task{.node = &root_,
-                  .abs = normal_path(opt_.root),
-                  .rel = {},
-                  .scopes = std::move(scopes)});
+        push(0, one(Task{.node = &root_, .rel = {}, .scopes = std::move(scopes)}));
         on_stop_.emplace(opt_.stop, std::function<void()>([this] {
                              stop_.store(true);
                              wake();
                          }));
         crew_.emplace(opt_.pool, helpers, [this](std::size_t i) { work(i); });
         WalkStats stats;
-        (void)emit(root_, opt_.root, "", stats);
+        std::string rel;
+        (void)emit(root_, rel, stats);
         halt();
         stats.peak_ahead = peak_ahead_.load();
-        stats.unreadable_dirs = unreadable_.load();
+        stats.unreadable = unreadable_.load();
         stats.pruned = std::move(pruned_);
         std::ranges::sort(stats.pruned);
+        stats.ignored = std::move(ignored_);
+        std::ranges::sort(stats.ignored);
         return stats;
     }
 
 private:
+    // A worker's own: the tasks it queued, and the buffer it reads a directory into.
     struct Lane {
         std::mutex m;
         std::deque<Task> tasks;
+        Listing listing;
     };
+
+    static std::vector<Task> one(Task task) {
+        std::vector<Task> out;
+        out.push_back(std::move(task));
+        return out;
+    }
+
+    // `path` relative to `root`; nullopt when it is not below it.
+    [[nodiscard]] static std::optional<std::string> below(std::string_view path,
+                                                          std::string_view root) {
+        if (root == "/") {
+            root = {};
+        }
+        if (path.size() <= root.size() || !path.starts_with(root) || path[root.size()] != '/') {
+            return std::nullopt;
+        }
+        return std::string(path.substr(root.size() + 1));
+    }
+
+    // The ancestors' scopes, the innermost first.
+    [[nodiscard]] Scopes chained() const {
+        Scopes scopes;
+        for (const auto& s : ancestors_) {
+            scopes = std::make_shared<const ScopeChain>(
+                ScopeChain{.scope = s, .outer = std::move(scopes)});
+        }
+        return scopes;
+    }
+
+    // Whether these rules leave an entry of the root in sight. A placeholder is none (`/log/*` with
+    // `!/log/.keep`); a directory that holds nothing else has nothing they hide.
+    [[nodiscard]] static bool shows(const Listing& listing, const Scopes& scopes) {
+        bool hidden = false;
+        bool shown = false;
+        std::string buf;
+        listing.each([&](const char* entry, unsigned char type) {
+            const std::string_view name(entry);
+            if (name.starts_with('.')) {
+                return true;
+            }
+            shown = !ignored_in(scopes, name, type == DT_DIR, buf);
+            hidden = true;
+            return !shown;
+        });
+        return shown || !hidden;
+    }
 
     // Ignore files between the enclosing repo root and the walk root (and info/exclude), so a
     // walk of src/ still honours the root's rules. Outside a repo, none.
     void load_ancestors() {
-        std::vector<std::filesystem::path> chain;
-        std::error_code ec;
-        const bool root_is_repo = std::filesystem::exists(opt_.root / ".git", ec);
-        for (auto d = opt_.root.parent_path(); !root_is_repo && !d.empty(); d = d.parent_path()) {
-            chain.push_back(d);
-            if (std::filesystem::exists(d / ".git", ec)) {
-                break;
-            }
-            if (d == d.root_path()) {
-                chain.clear();
-                break;
-            }
+        auto top = enclosing_repo(opt_.root);
+        if (top.empty() && within(opt_.root, opt_.ignore_base)) {
+            top = opt_.ignore_base;
         }
-        std::filesystem::path repo;
-        if (root_is_repo) {
-            repo = opt_.root;
-        } else if (!chain.empty()) {
-            repo = chain.back();
-        } else if (!opt_.ignore_base.empty() && opt_.root != opt_.ignore_base &&
-                   !opt_.root.lexically_relative(opt_.ignore_base).string().starts_with("..")) {
-            for (auto d = opt_.root.parent_path();; d = d.parent_path()) {
-                chain.push_back(d);
-                if (d == opt_.ignore_base || d == d.root_path()) {
-                    break;
-                }
-            }
-            repo = opt_.ignore_base;
-        }
-        if (repo.empty()) {
+        if (top.empty()) {
             return;
+        }
+        std::vector<std::filesystem::path> chain; // from the root's parent up
+        for (auto d = opt_.root; d != top && d != d.root_path();) {
+            d = d.parent_path();
+            chain.push_back(d);
         }
         const auto lead_of = [this](const std::filesystem::path& base) {
             auto rel = opt_.root.lexically_relative(base).generic_string();
             return rel == "." ? std::string() : rel + "/";
         };
-        if (const auto common = git_common_dir(repo); !common.empty()) {
+        if (const auto common = git_common_dir(top); !common.empty()) {
             auto ex = load_rules(common / "info" / "exclude");
             if (!ex.empty()) {
-                ancestors_.push_back(Scope{.rules = std::move(ex), .lead = lead_of(repo)});
+                ancestors_.push_back(Scope{.rules = std::move(ex), .lead = lead_of(top)});
             }
         }
         for (const auto& dir : std::views::reverse(chain)) {
-            auto rules = load_rules(dir / ".gitignore");
-            if (!rules.empty()) {
-                ancestors_.push_back(Scope{.rules = std::move(rules), .lead = lead_of(dir)});
+            for (const auto name : kIgnoreFiles) {
+                auto rules = load_rules(dir / name);
+                if (!rules.empty()) {
+                    ancestors_.push_back(Scope{.rules = std::move(rules), .lead = lead_of(dir)});
+                }
             }
         }
     }
@@ -570,13 +701,29 @@ private:
         return false;
     }
 
-    void push(std::size_t lane, Task task) {
-        pending_.fetch_add(1);
-        {
-            const std::scoped_lock lock(lanes_[lane]->m);
-            lanes_[lane]->tasks.push_back(std::move(task));
+    // Queues tasks of worker `lane`'s, the last one to be taken first. All of them, or (out of
+    // memory) none and an exception.
+    void push(std::size_t lane, std::vector<Task> tasks) {
+        if (tasks.empty()) {
+            return;
         }
-        queued_.fetch_add(1);
+        pending_.fetch_add(tasks.size()); // first: a worker may be done with one at once
+        try {
+            auto& to = *lanes_[lane];
+            const std::scoped_lock lock(to.m);
+            to.tasks.insert(to.tasks.end(),
+                            std::make_move_iterator(tasks.begin()),
+                            std::make_move_iterator(tasks.end()));
+            for (const auto& t : std::views::reverse(to.tasks) | std::views::take(tasks.size())) {
+                if (t.to == 0) {
+                    t.node->queued = true;
+                }
+            }
+            queued_.fetch_add(tasks.size());
+        } catch (...) {
+            pending_.fetch_sub(tasks.size());
+            throw;
+        }
         wake(); // all: the emitter waits on the same signal, and must not take a helper's wake-up
     }
 
@@ -585,6 +732,9 @@ private:
     // task is the one it needs next; the oldest would list the far end of the tree ahead of it,
     // past the bound the helpers keep.
     std::optional<Task> take(std::size_t self) {
+        if (queued_.load() == 0) {
+            return std::nullopt;
+        }
         for (std::size_t k = 0; k < lanes_.size(); ++k) {
             auto& lane = *lanes_[(self + k) % lanes_.size()];
             const std::scoped_lock lock(lane.m);
@@ -609,22 +759,41 @@ private:
         return stop_.load() || opt_.stop.stop_requested();
     }
 
-    // Lists one queued directory; false when none was queued.
+    // Does one queued task; false when none was queued.
     bool step(std::size_t self) {
         auto task = take(self);
         if (!task) {
             return false;
         }
-        list(self, *task);
+        if (task->to > 0) {
+            prepare(*task->node, task->rel, task->from, task->to);
+            done(*task->node);
+        } else {
+            list(self, *task);
+        }
         if (pending_.fetch_sub(1) == 1) {
             wake();
         }
         return true;
     }
 
+    // A lock and a system call only when a worker sleeps. No wake-up is lost: who goes to sleep
+    // counts itself first and then looks at the state, who changes the state then looks at the
+    // count, and both are in the one order of sequentially consistent operations.
     void wake() {
+        if (asleep_.load() == 0) {
+            return;
+        }
         const std::scoped_lock lock(idle_m_);
         idle_.notify_all();
+    }
+
+    template <class Ready>
+    void sleep_until(Ready ready) {
+        std::unique_lock lock(idle_m_);
+        asleep_.fetch_add(1);
+        idle_.wait(lock, ready);
+        asleep_.fetch_sub(1);
     }
 
     // A helper's loop: list until every directory is done or the walk stops.
@@ -635,9 +804,8 @@ private:
             if (!too_far_ahead() && step(self)) {
                 continue;
             }
-            std::unique_lock lock(idle_m_);
             bool counted = false;
-            idle_.wait(lock, [&] {
+            sleep_until([&] {
                 const bool far = too_far_ahead();
                 const bool go = stopping() || pending_.load() == 0 || (queued_.load() > 0 && !far);
                 if (!go && far && opt_.held_back != nullptr && !std::exchange(counted, true)) {
@@ -664,29 +832,28 @@ private:
     // The emitting thread waits for a node by listing directories itself while any is queued, so
     // the walk finishes on the caller alone when the pool has no thread to spare. false: stopped.
     bool await_ready(const Node& node) {
-        while (!node.ready.load(std::memory_order_acquire)) {
+        while (!node.ready.load()) {
             if (stopping()) {
                 return false;
             }
-            if (step(0)) {
-                continue;
+            if (!step(0)) {
+                sleep_until([&] { return node.ready.load() || queued_.load() > 0 || stopping(); });
             }
-            std::unique_lock lock(idle_m_);
-            idle_.wait(lock, [&] {
-                return node.ready.load(std::memory_order_acquire) || queued_.load() > 0 ||
-                       stopping();
-            });
         }
         return true;
-    }
-
-    [[nodiscard]] bool skipped(std::string_view abs) const {
-        return std::ranges::find(skip_, abs) != skip_.end();
     }
 
     [[nodiscard]] bool tracked(const std::vector<std::string> Tracked::* which,
                                std::string_view rel) const {
         return opt_.tracked && std::ranges::binary_search((*opt_.tracked).*which, rel);
+    }
+
+    // One part of what a node waits for is done; the last one publishes it.
+    void done(Node& node) {
+        if (node.left.fetch_sub(1) == 1) {
+            node.ready.store(true);
+            wake();
+        }
     }
 
     // Reads one directory into its node and queues its subdirectories; always publishes the node,
@@ -701,44 +868,42 @@ private:
             // never queued is published empty, so the emitter does not wait for it for ever.
             for (auto& item : node.items) {
                 if (item.dir && !item.dir->queued) {
-                    item.dir->ready.store(true, std::memory_order_release);
+                    item.dir->ready.store(true);
                 }
             }
             unreadable_.fetch_add(1);
         }
-        node.ready.store(true, std::memory_order_release);
-        wake();
+        done(node);
     }
 
     void list_into(std::size_t self, Task& task) {
-        const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (task.rel.empty() ? 0 : O_NOFOLLOW);
-        const UniqueFd dfd(::open(task.abs.c_str(), flags));
-        if (!dfd) {
+        // From the root's own descriptor: the kernel looks up what lies below it, not the way
+        // there.
+        const bool at_root = task.rel.empty();
+        const UniqueFd dir(at_root ? ::open(root_path_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                                   : ::openat(root_fd_.get(),
+                                              task.rel.c_str(),
+                                              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        auto& listing = lanes_[self]->listing;
+        if (!dir || !listing.read(dir.get())) {
             unreadable_.fetch_add(1);
-            return;
+            if (!dir) {
+                return;
+            }
+        }
+        if (at_root) { // no other task is queued yet: this is read from now on, never written
+            root_fd_ = UniqueFd(::fcntl(dir.get(), F_DUPFD_CLOEXEC, 0));
         }
         auto scopes = std::move(task.scopes);
-        if (opt_.gitignore) {
-            auto rules = rules_from(UniqueFd(::openat(dfd.get(), ".gitignore", kIgnoreOpen)));
-            if (!rules.empty()) {
-                scopes = std::make_shared<const ScopeChain>(
-                    ScopeChain{.scope = Scope{.rules = std::move(rules),
-                                              .lead = {},
-                                              .strip = task.rel.empty() ? 0 : task.rel.size() + 1},
-                               .outer = std::move(scopes)});
-            }
+        const bool obey = opt_.rules != Rules::none;
+        if (obey) {
+            scopes = with_own_rules(
+                std::move(scopes), dir.get(), listing, at_root ? 0 : task.rel.size() + 1);
         }
-        const int listing = ::dup(dfd.get());
-        const std::unique_ptr<DIR, DirCloser> dir(listing < 0 ? nullptr : ::fdopendir(listing));
-        if (!dir) {
-            if (listing >= 0) {
-                ::close(listing);
-            }
-            unreadable_.fetch_add(1);
-            return;
-        }
-        auto& items = task.node->items;
+        std::vector<Node::Item> items;
         std::vector<std::string> pruned;
+        std::vector<std::string> ignored;
+        std::string names;
         std::string lead_buf; // ignored_in's scratch
         // One buffer for every child's path: the directory's own, then each name in turn.
         std::string rel = task.rel;
@@ -746,128 +911,174 @@ private:
             rel += '/';
         }
         const auto rel_base = rel.size();
-        std::string abs = child_path(task.abs, "");
-        const auto abs_base = abs.size();
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): one DIR stream per thread, which readdir allows
-        while (const auto* ent = ::readdir(dir.get())) {
-            const std::string_view name(static_cast<const char*>(ent->d_name));
-            if (name == "." || name == ".." || name == ".git") {
-                continue;
+        listing.each([&](const char* entry, unsigned char listed) {
+            const std::string_view name(entry);
+            if (name == ".git") {
+                return true;
             }
-            auto type = ent->d_type;
-            if (type == DT_UNKNOWN) {
-                struct stat st{};
-                if (::fstatat(dfd.get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                    continue;
-                }
-                type = S_ISDIR(st.st_mode) ? DT_DIR : (S_ISREG(st.st_mode) ? DT_REG : DT_LNK);
-            }
+            const auto type = type_of(dir.get(), entry, listed);
             if (type != DT_DIR && type != DT_REG) {
-                continue; // symlinks are never followed: loops and escapes out of the tree
+                return true; // symlinks are never followed: loops and escapes out of the tree
             }
             rel.resize(rel_base);
             rel += name;
+            Node::Item item{.at = names.size(), .size = name.size(), .dir = {}, .prepared = {}};
             if (type == DT_DIR) {
                 const auto gate = opt_.enter ? opt_.enter(rel) : Enter::yes;
-                if (gate == Enter::no) {
-                    continue;
+                if (gate == Enter::no || std::ranges::contains(skip_, rel)) {
+                    return true;
                 }
-                abs.resize(abs_base);
-                abs += name;
-                if (skipped(abs) || (opt_.gitignore && ignored_in(scopes, rel, true, lead_buf))) {
-                    continue;
+                if (obey && ignored_in(scopes, rel, true, lead_buf)) {
+                    if (gate == Enter::named && opt_.name_ignored) {
+                        ignored.push_back(rel + "/");
+                    }
+                    return true;
                 }
                 if (gate != Enter::named) {
                     if (pruned_name(name)) {
-                        continue;
+                        return true;
                     }
                     if (prunable_name(name) && !tracked(&Tracked::dirs, rel)) {
                         pruned.push_back(rel);
-                        continue;
+                        return true;
                     }
                 }
-                items.push_back(Node::Item{
-                    .name = std::string(name), .dir = std::make_unique<Node>(), .mtime_ns = 0});
-                continue;
-            }
-            if ((opt_.gitignore && ignored_in(scopes, rel, false, lead_buf)) ||
-                (prunable_file(name) && !tracked(&Tracked::files, rel)) ||
-                (opt_.keep && !opt_.keep(rel))) {
-                continue;
-            }
-            if (!skip_files_.empty()) {
-                abs.resize(abs_base);
-                abs += name;
-                if (std::ranges::find(skip_files_, abs) != skip_files_.end()) {
-                    continue;
+                item.dir = std::make_unique<Node>();
+            } else {
+                const bool hidden = obey && ignored_in(scopes, rel, false, lead_buf);
+                if ((hidden && !opt_.name_ignored) ||
+                    (prunable_file(name) && !tracked(&Tracked::files, rel)) ||
+                    std::ranges::contains(skip_files_, rel) || (opt_.keep && !opt_.keep(rel))) {
+                    return true;
+                }
+                if (hidden) {
+                    ignored.push_back(rel);
+                    return true;
+                }
+                if (opt_.mtime || opt_.over > 0) {
+                    struct stat st{};
+                    const bool known = ::fstatat(dir.get(), entry, &st, AT_SYMLINK_NOFOLLOW) == 0;
+                    if (opt_.over > 0 &&
+                        (!known || static_cast<std::uint64_t>(st.st_size) <= opt_.over)) {
+                        return true;
+                    }
+                    item.mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
+                                    st.st_mtim.tv_nsec;
                 }
             }
-            std::int64_t mtime = 0;
-            if (opt_.mtime) {
-                struct stat st{};
-                if (::fstatat(dfd.get(), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    mtime = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000) +
-                            st.st_mtim.tv_nsec;
-                }
-            }
-            items.push_back(
-                Node::Item{.name = std::string(name), .dir = nullptr, .mtime_ns = mtime});
-        }
-        std::ranges::sort(items, {}, &Node::Item::name);
-        const auto held = held_.fetch_add(items.size()) + items.size();
+            names += name;
+            items.push_back(std::move(item));
+            return true;
+        });
+        auto& node = *task.node;
+        node.names = std::move(names);
+        node.items = std::move(items);
+        std::ranges::sort(node.items, {}, [&node](const Node::Item& i) { return node.name(i); });
+        const auto held = held_.fetch_add(node.items.size()) + node.items.size();
         for (auto peak = peak_ahead_.load(); held > peak;) {
             if (peak_ahead_.compare_exchange_weak(peak, held)) {
                 break;
             }
         }
-        // What can fail (the pruned list, building each task) is done before any child is
-        // published: a worker may hold a queued child from then on.
-        if (!pruned.empty()) {
-            const std::scoped_lock lock(pruned_m_);
+        // What can fail (the lists, building each task) is done before any child is published: a
+        // worker may hold a queued child from then on.
+        if (!pruned.empty() || !ignored.empty()) {
+            const std::scoped_lock lock(said_m_);
             std::ranges::move(pruned, std::back_inserter(pruned_));
+            std::ranges::move(ignored, std::back_inserter(ignored_));
         }
-        // Last pushed is taken first by this worker: queue in reverse, so the first subdirectory
+        // Last pushed is taken first by this worker: queued in reverse, so the first subdirectory
         // (the one the emitting thread waits for next) is listed first.
-        for (auto& item : std::views::reverse(items)) {
+        std::vector<Task> below;
+        for (auto& item : std::views::reverse(node.items)) {
             if (item.dir) {
-                push(self,
-                     Task{.node = item.dir.get(),
-                          .abs = child_path(task.abs, item.name),
-                          .rel = task.rel.empty() ? item.name : task.rel + "/" + item.name,
-                          .scopes = scopes});
-                item.dir->queued = true;
+                rel.resize(rel_base);
+                rel += node.name(item);
+                below.push_back(Task{.node = item.dir.get(), .rel = rel, .scopes = scopes});
+            }
+        }
+        push(self, std::move(below));
+        if (opt_.prepare) {
+            prepare_all(self, node, task.rel);
+        }
+    }
+
+    // The files of a directory in pieces, so that a directory with thousands is no one worker's.
+    void prepare_all(std::size_t self, Node& node, const std::string& rel) {
+        constexpr std::size_t kPiece = 64;
+        std::vector<Task> pieces;
+        for (std::size_t from = kPiece; from < node.items.size(); from += kPiece) {
+            pieces.push_back(Task{.node = &node,
+                                  .rel = rel,
+                                  .scopes = {},
+                                  .from = from,
+                                  .to = std::min(from + kPiece, node.items.size())});
+        }
+        std::ranges::reverse(pieces);
+        const auto n = pieces.size();
+        node.left.fetch_add(n);
+        try {
+            push(self, std::move(pieces));
+        } catch (...) { // nothing was queued: nobody but this worker will do it
+            node.left.fetch_sub(n);
+            prepare(node, rel, kPiece, node.items.size());
+        }
+        prepare(node, rel, 0, std::min(kPiece, node.items.size()));
+    }
+
+    void prepare(Node& node, const std::string& dir, std::size_t from, std::size_t to) {
+        std::string rel;
+        for (auto i = from; i < to && !stopping(); ++i) {
+            auto& item = node.items[i];
+            if (item.dir) {
+                continue;
+            }
+            try {
+                rel.assign(dir);
+                rel += dir.empty() ? "" : "/";
+                rel += node.name(item);
+                item.prepared = opt_.prepare(
+                    WalkEntry{.root = opt_.root, .rel = rel, .mtime_ns = item.mtime_ns});
+            } catch (...) { // out of memory for this one: the walk goes on without its answer
+                unreadable_.fetch_add(1);
             }
         }
     }
 
     // On the calling thread, in name order; false = the callback asked to stop. A subtree emitted
-    // whole was published whole, so no worker touches it again and its listing is freed.
-    bool
-    emit(Node& node, const std::filesystem::path& abs, const std::string& rel, WalkStats& stats) {
+    // whole was published whole, so no worker touches it again and its listing is freed. `rel` is
+    // the directory's path, and the one buffer every path of the walk is built in.
+    bool emit(Node& node, std::string& rel, WalkStats& stats) {
         if (!await_ready(node)) {
             return false;
         }
+        const auto dir = rel.size();
         for (auto& item : node.items) {
-            auto child_rel = rel.empty() ? item.name : rel + "/" + item.name;
-            auto child_abs = abs / item.name;
+            rel.resize(dir);
+            if (dir != 0) {
+                rel += '/';
+            }
+            rel += node.name(item);
             if (item.dir) {
-                if (!emit(*item.dir, child_abs, child_rel, stats)) {
+                if (!emit(*item.dir, rel, stats)) {
                     return false;
                 }
                 release(item.dir->items.size());
-                std::vector<Node::Item>().swap(item.dir->items);
+                item.dir.reset();
                 continue;
             }
             if (stopping()) {
                 return false;
             }
             ++stats.files;
-            if (!on_file_(WalkEntry{.path = std::move(child_abs),
-                                    .rel = std::move(child_rel),
-                                    .mtime_ns = item.mtime_ns})) {
+            if (!on_file_(WalkEntry{.root = opt_.root,
+                                    .rel = rel,
+                                    .mtime_ns = item.mtime_ns,
+                                    .prepared = std::move(item.prepared)})) {
                 return false;
             }
         }
+        rel.resize(dir);
         return true;
     }
 
@@ -884,19 +1095,23 @@ private:
 
     const WalkOptions& opt_;
     const std::function<bool(const WalkEntry&)>& on_file_;
-    std::vector<std::string> skip_;
+    std::string root_path_;
+    UniqueFd root_fd_;
+    std::vector<std::string> skip_;       // below the root, relative to it
     std::vector<std::string> skip_files_; // lol_state_files(): never listed
-    std::vector<Scope> ancestors_;
+    std::vector<Scope> ancestors_;        // the outermost first
     Node root_;
     std::vector<std::unique_ptr<Lane>> lanes_;
-    std::atomic<std::size_t> pending_{0}; // tasks queued or being listed
+    std::atomic<std::size_t> pending_{0}; // tasks queued or being done
     std::atomic<std::size_t> queued_{0};  // tasks in a lane
     std::atomic<bool> stop_{false};
     std::atomic<std::size_t> unreadable_{0};
     std::atomic<std::size_t> held_{0};       // entries listed and not yet emitted
     std::atomic<std::size_t> peak_ahead_{0}; // the most held_ reached
-    std::mutex pruned_m_;
+    std::mutex said_m_;
     std::vector<std::string> pruned_;
+    std::vector<std::string> ignored_;
+    std::atomic<std::size_t> asleep_{0};
     std::mutex idle_m_;
     std::condition_variable idle_;
     // A stop from the caller (the tool call was cancelled) wakes every waiting worker.
@@ -1063,6 +1278,25 @@ GlobSplit split_glob(std::string_view pattern) {
             .rest = std::string(pattern.substr(cut + 1))};
 }
 
+namespace {
+
+// Where the spaces git drops from the end of a line start: one after a backslash is a character of
+// the name, and a backslash after another one is not that one.
+std::size_t trailing_spaces(std::string_view line) {
+    std::size_t end = 0;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\') {
+            ++i;
+        } else if (line[i] == ' ') {
+            continue;
+        }
+        end = std::min(i + 1, line.size());
+    }
+    return end;
+}
+
+} // namespace
+
 IgnoreRules IgnoreRules::parse(std::string_view text) {
     IgnoreRules out;
     if (text.starts_with("\xEF\xBB\xBF")) {
@@ -1075,10 +1309,7 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
         if (line.ends_with('\r')) {
             line.remove_suffix(1);
         }
-        while (!line.empty() && line.back() == ' ' &&
-               (line.size() < 2 || line[line.size() - 2] != '\\')) {
-            line.remove_suffix(1);
-        }
+        line = line.substr(0, trailing_spaces(line));
         if (line.empty() || line.front() == '#') {
             continue;
         }
@@ -1100,24 +1331,23 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
         if (line.front() == '/') {
             line.remove_prefix(1);
         }
-        r.pattern = std::string(line);
-        // Precompiled shapes: most lines are a name, `*.ext` or `name*`, matched without
-        // wildmatch.
-        const auto meta = line.find_first_of(kGlobMeta);
-        if (meta == std::string_view::npos) {
+        // The part before the first wildcard is compared as it is, and most lines (a name, `*.ext`)
+        // never get to wildmatch. It gets the rest with the character before it: `**` stands for
+        // directories only after a '/', and `foo**/bar` is `foo*/bar` (git before 2.52 left that
+        // character out, and took it for any depth).
+        const auto meta = std::min(line.find_first_of(kIgnoreMeta), line.size());
+        r.fixed = std::string(line.substr(0, meta));
+        const auto rest = line.substr(meta == 0 ? 0 : meta - 1);
+        line.remove_prefix(meta);
+        const auto tail = line.substr(std::min(line.find_first_not_of('*'), line.size()));
+        if (line.empty()) {
             r.shape = Shape::literal;
-            r.fixed = r.pattern;
-        } else if (!r.anchored && line.size() > 1) {
-            const auto rest = line.substr(1);
-            const auto head = line.substr(0, line.size() - 1);
-            if (line.front() == '*' && rest.find_first_of(kGlobMeta) == std::string_view::npos) {
-                r.shape = Shape::suffix;
-                r.fixed = std::string(rest);
-            } else if (line.back() == '*' &&
-                       head.find_first_of(kGlobMeta) == std::string_view::npos) {
-                r.shape = Shape::prefix;
-                r.fixed = std::string(head);
-            }
+        } else if (!r.anchored && tail.find_first_of(kIgnoreMeta) == std::string_view::npos &&
+                   (tail.empty() || r.fixed.empty())) {
+            r.shape = tail.empty() ? Shape::prefix : Shape::suffix;
+            r.fixed += tail;
+        } else {
+            r.pattern = std::string(rest);
         }
         out.rules_.push_back(std::move(r));
     }
@@ -1125,7 +1355,7 @@ IgnoreRules IgnoreRules::parse(std::string_view text) {
 }
 
 bool IgnoreRules::hit(const Rule& rule, std::string_view rel) {
-    const auto subject = rule.anchored ? rel : basename(rel);
+    auto subject = rule.anchored ? rel : basename(rel);
     switch (rule.shape) {
     case Shape::literal:
         return subject == rule.fixed;
@@ -1136,6 +1366,10 @@ bool IgnoreRules::hit(const Rule& rule, std::string_view rel) {
     case Shape::general:
         break;
     }
+    if (!subject.starts_with(rule.fixed)) {
+        return false;
+    }
+    subject.remove_prefix(rule.fixed.empty() ? 0 : rule.fixed.size() - 1);
     return wildmatch(rule.pattern, subject);
 }
 
@@ -1209,6 +1443,39 @@ Enter PrefixGate::operator()(std::string_view rel_dir) const {
         }
     }
     return verdict;
+}
+
+std::filesystem::path git_dir(const std::filesystem::path& tree) {
+    std::error_code ec;
+    auto dot_git = tree / ".git";
+    if (std::filesystem::is_directory(dot_git, ec)) {
+        return dot_git;
+    }
+    const auto line = first_line_of(dot_git);
+    constexpr std::string_view kMark = "gitdir: ";
+    return line.starts_with(kMark) ? tree / line.substr(kMark.size()) : std::filesystem::path();
+}
+
+std::filesystem::path enclosing_repo(const std::filesystem::path& dir) {
+    std::error_code ec;
+    for (auto d = dir;; d = d.parent_path()) {
+        if (std::filesystem::exists(d / ".git", ec)) {
+            return d;
+        }
+        if (d.empty() || d == d.root_path()) {
+            return {};
+        }
+    }
+}
+
+Rules rules_for(const std::filesystem::path& root, const std::filesystem::path& ignore_base) {
+    std::error_code ec;
+    if (std::filesystem::exists(root / ".git", ec)) {
+        return Rules::all; // a checkout's own top: what it hides from itself stays hidden
+    }
+    const WalkOptions options{.root = root, .ignore_base = ignore_base};
+    const std::function<bool(const WalkEntry&)> none = [](const WalkEntry&) { return false; };
+    return Walker(options, none).rules();
 }
 
 bool root_ignored(const WalkOptions& options) {

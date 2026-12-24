@@ -43,6 +43,12 @@
       "displayName": "Distribution: fully static musl (run inside Alpine)",
       "inherits": "release",
       "cacheVariables": { "LOL_FULLY_STATIC": "ON", "LOL_BUILD_TESTS": "OFF", "VCPKG_MANIFEST_FEATURES": "" }
+    },
+    {
+      "name": "dist-macos",
+      "displayName": "Distribution: macOS on Apple silicon (ci/build-macos.sh)",
+      "inherits": "release",
+      "cacheVariables": { "LOL_BUILD_TESTS": "OFF", "VCPKG_MANIFEST_FEATURES": "" }
     }
   ],
   "buildPresets": [
@@ -50,7 +56,8 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "asan", "configurePreset": "asan" },
     { "name": "tsan", "configurePreset": "tsan" },
-    { "name": "dist-linux", "configurePreset": "dist-linux" }
+    { "name": "dist-linux", "configurePreset": "dist-linux" },
+    { "name": "dist-macos", "configurePreset": "dist-macos" }
   ],
   "testPresets": [
     { "name": "base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "jobs": 4, "timeout": 120 } },

@@ -4,12 +4,12 @@
 // parent types into the master side and reads what the child drew. RAII: the destructor kills
 // and reaps the child and closes both ends.
 
+#include "support/platform.hpp"
 #include <poll.h>
-#include <pty.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
-#include <utmp.h>
 
 #include <array>
 #include <chrono>
@@ -63,20 +63,30 @@ public:
     ~PtyChild() {
         if (pid_ > 0 && !reaped_) {
             ::kill(pid_, SIGKILL);
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
         }
+        // Before the wait: on macOS a process ends only once its terminal took what it wrote, or is
+        // gone.
         if (master_ >= 0) {
             ::close(master_);
         }
         if (slave_ >= 0) {
             ::close(slave_);
         }
+        if (pid_ > 0 && !reaped_) {
+            int status = 0;
+            ::waitpid(pid_, &status, 0);
+        }
     }
 
     [[nodiscard]] bool ok() const { return pid_ > 0; }
 
-    [[nodiscard]] int slave() const { return slave_; } // to inspect the tty's termios
+    // To ask for the terminal's mode and size, after the child's end too. It leads the terminal's
+    // session, and macOS then takes the child's side away from all who have it open.
+#if defined(__APPLE__)
+    [[nodiscard]] int terminal() const { return master_; }
+#else
+    [[nodiscard]] int terminal() const { return slave_; }
+#endif
 
     [[nodiscard]] const std::string& output() const { return output_; }
 
@@ -88,6 +98,30 @@ public:
             }
             keys.remove_prefix(static_cast<std::size_t>(n));
         }
+    }
+
+    // The window's new size: the child gets its SIGWINCH.
+    void resize(unsigned short rows, unsigned short cols) const {
+        winsize ws{};
+        ws.ws_row = rows;
+        ws.ws_col = cols;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl(2)
+        ::ioctl(master_, TIOCSWINSZ, &ws);
+    }
+
+    // Closes the terminal under the child: it gets a SIGHUP, and its reads end.
+    void hang_up() {
+        ::close(std::exchange(slave_, -1));
+        ::close(std::exchange(master_, -1));
+    }
+
+    // Reads what the child wrote, waiting for some; false when none came in time.
+    bool read_more(std::chrono::milliseconds timeout) {
+        const auto had = output_.size();
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (output_.size() == had && pump(deadline)) {
+        }
+        return output_.size() > had;
     }
 
     // Reads until `needle` shows up after `from` (an offset into output()), or the timeout.

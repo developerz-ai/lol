@@ -114,6 +114,9 @@ bool Pulser::start(std::string model_ref,
         }
         if (!dropped) {
             done_(reply.transform([&](ui::Pulse& pulse) {
+                if (state.finished.empty()) {
+                    pulse.done.clear(); // no item ticked off: lol does not know what is done
+                }
                 return Written{.pulse = std::move(pulse), .state = std::move(state)};
             }));
         }

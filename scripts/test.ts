@@ -4,7 +4,7 @@
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { refuseNearMiss } from './lib/args';
-import { build, configure, useSeat } from './lib/cmake';
+import { build, configure, provenCxx, useSeat } from './lib/cmake';
 import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
 import { run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
@@ -30,9 +30,9 @@ carries, is red: a change is never green untested.
 The tests' TMPDIR is a directory of this run's own, on /dev/shm when it is writable, runs programs
 and has 2 GiB free, else in the system temp dir; the summary line says which. It is removed when
 the run ends, red or green.
-Several agents in one checkout: LOL_SEAT=<name> builds in build/debug@<name> and logs under
-tmp/lol/test@<name>/, so no two of them share a build dir. Without it, a second run in the same
-build dir waits for the first.
+Several agents in one checkout share the build dir: a second run waits for the first, then compiles
+only what changed since. LOL_SEAT=<name> builds apart, in build/debug@<name>, and logs under
+tmp/lol/test@<name>/: for a run that nobody should wait for (a soak, other flags).
 
 Output: one summary line with each step's time and the ccache hit rate; on failure the error lines.
 Full logs in tmp/lol/test/last/ (one dir per run; LOL_VERBOSE=1 streams them).
@@ -103,7 +103,7 @@ if (import.meta.main) {
         : fastTargets;
 
     needVcpkg(SCRIPT);
-    const cxx = await needCxx(run, SCRIPT);
+    const cxx = await needCxx(run, SCRIPT, process.env, provenCxx(root, 'debug'));
     await steps.markCcache();
     await holds.build('debug');
     await configure(steps, root, 'debug', cxx);

@@ -26,8 +26,7 @@
 namespace lol::test {
 
 inline std::string gh_fixture(std::string_view name) {
-    const auto path =
-        std::filesystem::path(__FILE__).parent_path().parent_path() / "fixtures" / "gh" / name;
+    const auto path = std::filesystem::path(LOL_SOURCE_DIR) / "tests" / "fixtures" / "gh" / name;
     std::ifstream f(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }

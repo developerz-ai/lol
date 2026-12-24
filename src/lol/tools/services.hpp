@@ -9,6 +9,7 @@
 #include <sys/types.h>
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
 
 #include <chrono>
 #include <cstdint>
@@ -41,6 +42,9 @@ class GhRunner;
 
 struct BashOptions {
     std::chrono::milliseconds default_silence{120'000};
+    // A shorter silence_ms is raised to this: taken for a poll interval, 1000 killed a `pip
+    // install` that had not printed yet.
+    std::chrono::milliseconds min_silence{10'000};
     // What silence is measured with (JobSpec::clock).
     std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{
@@ -51,9 +55,13 @@ struct BashOptions {
     std::chrono::milliseconds fast_fail_window{1'000}; // background: checked this long for a crash
     std::chrono::milliseconds kill_grace{2'000};       // SIGTERM → this → SIGKILL
     std::chrono::milliseconds pipe_drain{2'000}; // after exit, how long a pipe holder may keep it
+    std::chrono::milliseconds git_stop{600'000}; // the longest a commit or a push is read before it
     bool external_heavy = false; // `heavy` on PATH: prefix commands instead of using the ledger
     std::vector<std::string> gate_commands{}; // the repo's gate commands (CLAUDE.md "Commands")
 };
+
+// Whether a check is of the files as they are now, by what they hold.
+enum class Still : std::uint8_t { holds, changed, unknown };
 
 // One check of this run (a test, a build, the repo's gate), as lol recorded it, not as a model
 // tells it. The body of a PR lol opens ends with them (contracts § 3b, the receipt).
@@ -61,7 +69,8 @@ struct CheckRecord {
     std::string command{}; // as a public page may show it: no key, no home path
     int exit = 0;
     std::chrono::milliseconds took{0};
-    bool stale = false; // a file changed after it started
+    Still still = Still::holds;
+    std::string files{}; // that changed since, or (unknown) while it ran; empty: not named
 };
 
 struct Services {
@@ -86,9 +95,9 @@ struct Services {
     std::function<std::shared_ptr<const guards::UserWork>()> user_work{};
     // The live one: configured keys are secrets in a commit or PR too. Empty = none configured.
     std::function<const config::Scrubber*()> scrubber{};
-    // The run's checks, the newest of each command, the full gate first. Empty = nobody records
-    // them, and a PR says nothing about checks.
-    std::function<std::vector<CheckRecord>()> checks{};
+    // The run's checks, the newest of each command, the full gate first, held against the files as
+    // they are now. Empty = nobody records them, and a PR says nothing about checks.
+    std::function<boost::asio::awaitable<std::vector<CheckRecord>>()> checks{};
     boost::asio::any_io_executor blocking{}; // the blocking pool (12-architecture): walks, index
                                              // builds, scans; empty = run inline on the caller
 };

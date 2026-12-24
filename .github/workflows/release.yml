@@ -1,11 +1,14 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
-# install.sh + `lol update` checked against the published release on four distros per arch. Before
+# install.sh + `lol update` checked against the published release on four distros per arch, then the
+# branch v1, which is the GitHub Action (major). Before
 # signing, the shipped x86_64 binary meets the bench budgets (bench); before publishing, the
 # previous release's own `lol update` must take the new files (old-update).
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
+# A tag restores compiled objects and vcpkg packages from main's cache, so whatever a job on main runs
+# is trusted with the release: accepted, for a build of minutes. A pull request's cache reaches neither.
 # A tag is graded first (preflight: the release skill's preconditions), before anything is built.
 # On a pull request and on main the memory budgets are graded on the musl binary too (budgets).
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
@@ -18,6 +21,7 @@ on:
     paths: &build-inputs # not evaluated for tags: every release tag runs
       - .github/workflows/release.yml
       - ci/build-musl.sh
+      - ci/build-macos.sh
       - ci/check-version.sh
       - ci/release-preflight.sh
       - ci/pull-image.sh
@@ -58,7 +62,7 @@ jobs:
       actions: read # ci.yml's verdict on the tagged commit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # origin/main and the annotated tag object
+        with: { fetch-depth: 0, persist-credentials: false } # origin/main and the annotated tag object
       - run: sh ci/release-preflight.sh "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,15 +74,19 @@ jobs:
       !cancelled() && (needs.preflight.result == 'success' ||
         (needs.preflight.result == 'skipped' && !startsWith(github.ref, 'refs/tags/')))
     strategy:
-      fail-fast: true
-      # A pull request builds x86_64 only; main (which warms the cache a tag restores) and tags
-      # build both arches.
+      # A tag stops at the first red build; a pull request and main hear of both arches.
+      fail-fast: ${{ startsWith(github.ref, 'refs/tags/') }}
+      # Both arches on a pull request too: what ci/build-musl.sh proves of the static binary (its
+      # start-up, a caught exception) is proven for each before the merge, in the same minutes.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"target":"linux-x86_64","runner":"ubuntu-24.04"}]' || '[{"target":"linux-x86_64","runner":"ubuntu-24.04"},{"target":"linux-aarch64","runner":"ubuntu-24.04-arm"}]') }}
+        include:
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       # restore/save are split so a red build still saves the packages it finished, under a key of
       # its own: caches are immutable, so the real key is kept for a complete set.
       - name: Restore vcpkg packages
@@ -118,7 +126,6 @@ jobs:
             *) version=0.0.0-ci.$GITHUB_RUN_NUMBER ;;
           esac
           mkdir -p build .vcpkg-cache .ccache-musl .vcpkg-root
-          trap 'sudo chown -R "$(id -u):$(id -g)" build .vcpkg-cache .ccache-musl .vcpkg-root' EXIT # the container writes as root
           # Pinned, so that no registry or mirror can hand the release build another image.
           image=$(sh ci/pull-image.sh alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2)
           docker run --rm -v "$PWD:/src" -w /src \
@@ -175,6 +182,116 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+  # macOS on Apple silicon (docs/decisions/022-macos-arm64.md), built on the oldest macOS lol runs
+  # on. Not on a pull request: ci.yml's macos job builds and tests it there.
+  build-macos:
+    needs: preflight
+    if: >-
+      !cancelled() && (needs.preflight.result == 'success' ||
+        (needs.preflight.result == 'skipped' && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')))
+    runs-on: macos-15
+    timeout-minutes: 120 # a cold vcpkg cache builds Boost and OpenSSL
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true # a tag's cache is restored by no other run
+      - name: Install tools # as in ci.yml's macos job, which says why the compiler's version is wanted
+        id: tools
+        run: |
+          tools() { brew install --quiet ccache llvm@22; }
+          tools || { sleep 10 && tools; } || { sleep 30 && tools; }
+          llvm=$(brew list --versions llvm@22)
+          echo "llvm=${llvm##* }" >> "$GITHUB_OUTPUT"
+      - name: Cache keys
+        id: keys
+        run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
+      - name: Restore vcpkg clone
+        id: vcpkg-clone
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/lol-vcpkg
+            !~/.cache/lol-vcpkg/buildtrees
+            !~/.cache/lol-vcpkg/packages
+            !~/.cache/lol-vcpkg/downloads
+          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-macos-
+      # ci.yml's macos job fills the same two: the same compiler, the same triplet.
+      - name: Restore vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
+          restore-keys: |
+            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
+            vcpkg-macos-
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-dist-macos-${{ github.sha }}
+          restore-keys: ccache-dist-macos-
+      - run: bin/setup
+      - name: Build
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) version=${GITHUB_REF_NAME#v} ;;
+            *) version=0.0.0-ci.$GITHUB_RUN_NUMBER ;;
+          esac
+          LOL_VERSION="$version" sh ci/build-macos.sh
+      # Nothing is saved on a tag: a cache saved under a tag's ref is restored by no other run.
+      - name: Save vcpkg clone
+        if: success() && !startsWith(github.ref, 'refs/tags/') && steps.vcpkg-clone.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/lol-vcpkg
+            !~/.cache/lol-vcpkg/buildtrees
+            !~/.cache/lol-vcpkg/packages
+            !~/.cache/lol-vcpkg/downloads
+          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
+      - name: Save vcpkg packages
+        if: success() && !startsWith(github.ref, 'refs/tags/') && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+      - name: Save ccache
+        if: always() && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-dist-macos-${{ github.sha }}
+      - name: Package
+        run: |
+          name=lol-macos-aarch64
+          mkdir -p "dist/$name"
+          cp build/dist-macos/lol LICENSE README.md "dist/$name/"
+          gzip -9n -c build/dist-macos/lol > "dist/$name.gz"
+          # Without the ._ files and extended attributes macOS's tar adds.
+          COPYFILE_DISABLE=1 tar --no-xattrs -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-aarch64
+          path: dist/*.gz
+          compression-level: 0 # it is gzip already
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-macos-aarch64
+          path: build/dist-macos/lol.debug
+          retention-days: 90
+          if-no-files-found: error
+
   # The memory budgets (idle_rss_mb, stream_rss_mb, binary_mb) of a pull request's and main's musl
   # binary, so growth shows before a tag. The timings are reported, not graded: a shared runner
   # is not a quiet box. Locally: bin/ci release-budgets, after ci/build-musl.sh.
@@ -186,6 +303,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: linux-x86_64, path: dist }
       - name: Unpack the binary
@@ -208,6 +326,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: linux-x86_64, path: dist }
       - name: Unpack the shipped binary
@@ -218,15 +337,23 @@ jobs:
       - run: bench/run.sh --budgets-only --lol build/dist-linux/lol
         env:
           CXX: g++-14 # the harness is C++23 (<print>)
+      # The next bench/baseline.json and bench/history.json entry: bench/from-release.sh takes it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }} # a missed budget still leaves its numbers
+        with:
+          name: bench
+          path: build/bench/results.json
+          if-no-files-found: error
 
   sign:
     if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key
-    needs: [build, bench]
+    needs: [build, build-macos, bench]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: linux-*, path: dist, merge-multiple: true } # not the symbols
+        with: { pattern: "{linux,macos}-*", path: dist, merge-multiple: true } # not the symbols
       # One candidate set per gzip level, each with its own signed SHA256SUMS: which ones the
       # previous release's `lol update` takes is known only by running it (old-update), and it
       # runs where this key is not. lol 0.1.0 refuses some streams that gzip -9 writes. The
@@ -241,16 +368,20 @@ jobs:
           trap 'shred -u "$key"' EXIT
           # The key that verifies is the one install.sh (and pubkey.hpp) ships: prove they match.
           sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' install.sh | tr -d "'" | sed 's/^pubkey=//' > "$RUNNER_TEMP/pub.pem"
+          sed -n "s/^ssh_pubkey='\(.*\)'$/lol namespaces=\"lol-release\" \1/p" install.sh > "$RUNNER_TEMP/signers"
           for level in 9 8 7 6 5 4 3 2 1; do
             c="candidates/$level"
             mkdir -p "$c"
             cp install.sh dist/*.tar.gz "$c/"
-            for target in linux-x86_64 linux-aarch64; do
+            for target in linux-x86_64 linux-aarch64 macos-aarch64; do
               gzip -dc "dist/lol-$target.gz" | gzip "-$level" -n > "$c/lol-$target.gz"
             done
             ( cd "$c" && sha256sum -- *.gz install.sh > SHA256SUMS )
             openssl pkeyutl -sign -rawin -inkey "$key" -in "$c/SHA256SUMS" -out "$c/SHA256SUMS.sig"
             openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$c/SHA256SUMS" -sigfile "$c/SHA256SUMS.sig"
+            # The same key's SSH signature, for a Mac: its openssl checks no Ed25519 (install.sh).
+            sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"
+            ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I lol -n lol-release -s "$c/SHA256SUMS.sshsig" < "$c/SHA256SUMS"
             rm "$c"/*.tar.gz
           done
           mv dist/*.tar.gz candidates/
@@ -275,11 +406,12 @@ jobs:
         include:
           - { target: linux-x86_64, runner: ubuntu-24.04 }
           - { target: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { target: macos-aarch64, runner: macos-15 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # the previous release's install.sh names the key it was signed with
+        with: { fetch-depth: 0, persist-credentials: false } # the previous release's install.sh names the key it was signed with
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -296,15 +428,21 @@ jobs:
           tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
             --json tagName --jq '.[].tagName')
           prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
+          if [ -n "$prev" ]; then
+            assets=$(gh release view "$prev" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            printf '%s\n' "$assets" | grep -qxF "lol-$TARGET.gz" || prev= # it had no build for this target
+          fi
+          # macOS's own openssl is LibreSSL: no pkeyutl -rawin.
+          ! command -v brew >/dev/null || PATH="$(brew --prefix openssl@3)/bin:$PATH"
           if [ -z "$prev" ]; then
-            echo "::notice::no earlier release: every candidate passes"
+            echo "::notice::no earlier release for $TARGET: every candidate passes"
             for l in $levels; do echo "candidates/$l"; done > "passed-$TARGET"
           else
             mkdir old && cd old
             gh release download "$prev" --repo "$GITHUB_REPOSITORY" -p "lol-$TARGET.gz" -p SHA256SUMS -p SHA256SUMS.sig
             git show "$prev:install.sh" | sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' | tr -d "'" | sed 's/^pubkey=//' > pub.pem
             openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
-            sha256sum -c --ignore-missing SHA256SUMS
+            shasum -a 256 -c --ignore-missing SHA256SUMS
             gzip -dc "lol-$TARGET.gz" > lol && chmod 755 lol
             cd ..
             # Exit 1 when it takes none: the run stops before anything is published.
@@ -320,7 +458,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') # the only job with write access
+    if: startsWith(github.ref, 'refs/tags/v') # it and `major` are the only jobs with write access
     needs: old-update
     runs-on: ubuntu-24.04
     permissions:
@@ -330,7 +468,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 } # release notes read the commits since the previous tag
+        with: { fetch-depth: 0, persist-credentials: false } # release notes read the commits since the previous tag
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: candidates, path: candidates }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -338,16 +476,17 @@ jobs:
       - name: The first candidate every arch's old lol takes
         run: |
           for level in 9 8 7 6 5 4 3 2 1; do
-            if grep -qx "candidates/$level" passed/passed-linux-x86_64 && grep -qx "candidates/$level" passed/passed-linux-aarch64; then
-              echo "gzip -$level"
-              mv "candidates/$level" dist
-              mv candidates/*.tar.gz dist/
-              cat dist/SHA256SUMS
-              ( cd dist && sha256sum -c --strict SHA256SUMS ) # what was signed is what ships
-              exit 0
-            fi
+            for target in linux-x86_64 linux-aarch64 macos-aarch64; do
+              grep -qx "candidates/$level" "passed/passed-$target" || continue 2
+            done
+            echo "gzip -$level"
+            mv "candidates/$level" dist
+            mv candidates/*.tar.gz dist/
+            cat dist/SHA256SUMS
+            ( cd dist && sha256sum -c --strict SHA256SUMS ) # what was signed is what ships
+            exit 0
           done
-          echo "no gzip level is taken by the previous release on both arches" >&2
+          echo "no gzip level is taken by the previous release on every target" >&2
           exit 1
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -383,6 +522,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -420,3 +560,45 @@ jobs:
             HOME=/tmp/prev "$old" update $pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
           '
+
+  # The same on a Mac as Apple ships it: no PATH but the system's, so LibreSSL, bash 3.2, no timeout.
+  verify-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: install.sh + lol update on ${{ matrix.runner }}, and from the previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
+        run: |
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
+            --json tagName --jq '.[].tagName')
+          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
+          if [ -n "$prev" ]; then
+            assets=$(gh release view "$prev" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            printf '%s\n' "$assets" | grep -qxF lol-macos-aarch64.gz || prev=
+          fi
+          TAG="$GITHUB_REF_NAME" PREV="$prev" sh ci/verify-macos.sh
+
+  # developerz-ai/lol@v1, the GitHub Action: its branch follows the full releases, each once it
+  # installs everywhere (docs/decisions/023-github-action.md).
+  major:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [verify, verify-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # The whole history: git refuses to move a branch back only when it knows it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 } # zizmor: ignore[artipacked] the next step pushes with this token
+      - run: sh ci/release-major.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"

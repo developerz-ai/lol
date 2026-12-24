@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <format>
 #include <functional>
 #include <ranges>
@@ -58,33 +59,105 @@ bool cheaper(const Candidate& a, const Candidate& b) {
            std::tie(b.pick.price, a.pick.score.value, b.pick.ref);
 }
 
-void add_choice(std::vector<Pick>& choices, const Pick& pick, std::string_view main_ref) {
-    const auto same = [&](const Pick& p) { return p.ref == pick.ref; };
-    if (pick.ref != main_ref && choices.size() < kMaxChoices &&
-        std::ranges::none_of(choices, same)) {
-        choices.push_back(pick);
+bool clearly_better(const Pick& a, const Pick& b) {
+    return a.score.value > b.score.value && !comparable(a.score, b.score);
+}
+
+// The short list by capability, from `fit`, the cheapest first: the first that is good enough,
+// then only clear steps up, and none that is dearer than main and no better. It ends with the first
+// step beyond kNearPrice: shown the strongest of all at 40 times its price, a cheap main took that
+// for every hard job. What fails there comes to the planner's model by itself (escalation).
+std::vector<Pick> ladder(std::span<const Candidate> fit, const Pick& main, double top) {
+    // What the next step may cost for this one to be left out.
+    constexpr double kSamePrice = 1.5;
+    const bool main_scored = main.score.value > 0;
+    std::vector<Pick> steps;
+    for (const auto& c : fit) {
+        const auto& p = c.pick;
+        const bool good =
+            p.score.value >= top - kChoiceFloor || (main_scored && !clearly_better(main, p));
+        if ((steps.empty() ? !good : !clearly_better(p, steps.back())) ||
+            (main_scored && p.price >= main.price && !clearly_better(p, main))) {
+            continue;
+        }
+        if (!steps.empty() && p.price < steps.back().price * kSamePrice) {
+            steps.pop_back();
+        } else if (steps.size() == kMaxChoices - 1 ||
+                   (!steps.empty() && steps.back().price > main.price * kNearPrice)) {
+            break;
+        }
+        steps.push_back(p);
     }
+    const auto near = [&](const Pick& p) {
+        return p.price > main.price && p.price <= main.price * kNearPrice;
+    };
+    if (std::ranges::none_of(steps, near)) {
+        const auto up = std::ranges::find_if(fit, [&](const Candidate& c) {
+            return near(c.pick) && (main_scored ? clearly_better(c.pick, main)
+                                                : c.pick.score.value >= top - kWorkerFloor);
+        });
+        if (up != fit.end()) {
+            steps.insert(std::ranges::upper_bound(steps, up->pick.price, {}, &Pick::price),
+                         up->pick);
+        }
+    }
+    return steps;
+}
+
+// The same without a score for any of them: the cheapest, the one nearest to three times main's
+// price and the dearest within kNearPrice. Beyond that a price alone is no reason to pay it.
+std::vector<Pick> price_steps(std::span<const Candidate> fit, const Pick& main) {
+    constexpr double kStep = 3;
+    std::vector<Pick> steps;
+    if (fit.front().pick.price < main.price) {
+        steps.push_back(fit.front().pick);
+    }
+    const Pick* step = nullptr;
+    const Pick* dearest = nullptr;
+    const auto off = [&](const Pick& p) {
+        return std::abs(std::log(p.price / main.price / kStep));
+    };
+    for (const auto& c : fit) {
+        if (c.pick.price > main.price && c.pick.price <= main.price * kNearPrice) {
+            step = step == nullptr || off(c.pick) < off(*step) ? &c.pick : step;
+            dearest = &c.pick;
+        }
+    }
+    if (step != nullptr) {
+        steps.push_back(*step);
+        if (dearest != step) {
+            steps.push_back(*dearest);
+        }
+    }
+    return steps;
 }
 
 // No score for main (no index, or one that does not list it): the price is the proxy for
 // strength. The dearest fit model plans, when it is dearer than main; the cheapest fit one in the
 // cheap tier works and explores, when it is cheaper than main. Judge and compactor stay on main.
-// Main without a price, or nothing fit beside it: everything on main.
-StaffPicks
-by_price(StaffPicks picks, const ServedModel& main, std::span<const ServedModel> served) {
+// Main without a price, or nothing fit beside it: everything on main. The short list goes by the
+// scores of those that have one.
+StaffPicks by_price(StaffPicks picks,
+                    const ServedModel& main,
+                    std::span<const ServedModel> served,
+                    const provider::ScoreIndex& scores) {
     if (!main.info.pricing || main.info.pricing->in <= 0) {
         return picks;
     }
     std::vector<Candidate> fit;
     for (const auto& m : served) {
+        if (m.ref == main.ref || !unfit_reason(m.info).empty()) {
+            continue;
+        }
         // A fit model has a price (unfit_reason says so); the check keeps the access local.
-        if (m.ref != main.ref && unfit_reason(m.info).empty() && m.info.pricing) {
+        if (const auto& pricing = m.info.pricing) {
+            const auto price = price_at_mix(*pricing);
             fit.push_back(Candidate{.pick = {.ref = m.ref,
                                              .family = model_family(m.info.id),
                                              .score = {},
-                                             .price = price_at_mix(*m.info.pricing)},
+                                             .price = price},
                                     .info = &m.info,
-                                    .pricing = *m.info.pricing});
+                                    .pricing = *pricing});
         }
     }
     if (fit.empty()) {
@@ -112,6 +185,14 @@ by_price(StaffPicks picks, const ServedModel& main, std::span<const ServedModel>
         picks.worker = cheapest->pick.ref;
         picks.explore = cheapest->pick.ref;
     }
+    std::vector<Candidate> scored;
+    for (auto c : fit) {
+        if (const auto score = scores.find(c.info->id)) {
+            c.pick.score = *score;
+            scored.push_back(std::move(c));
+        }
+    }
+    picks.choices = scored.empty() ? price_steps(fit, self) : ladder(scored, self, scores.top());
     return picks;
 }
 
@@ -173,7 +254,7 @@ StaffPicks pick_staff(std::string_view main_ref,
     const auto at = std::ranges::find(served, main_ref, &ServedModel::ref);
     const auto main = at != served.end() ? candidate(*at, scores) : std::nullopt;
     if (!main) {
-        return at != served.end() ? by_price(std::move(picks), *at, served) : picks;
+        return at != served.end() ? by_price(std::move(picks), *at, served, scores) : picks;
     }
     picks.main = main->pick;
 
@@ -238,65 +319,66 @@ StaffPicks pick_staff(std::string_view main_ref,
         }
     }
 
-    // The short list: the two strongest of different families, two judges, two cheap ones.
-    auto by_score = fit;
-    std::ranges::stable_sort(
-        by_score, std::ranges::greater{}, [](const auto& c) { return c.pick.score.value; });
-    for (const auto& c : by_score) {
-        const bool new_family = std::ranges::none_of(
-            picks.choices, [&](const Pick& p) { return p.family == c.pick.family; });
-        if (picks.choices.size() < 2 && new_family) {
-            add_choice(picks.choices, c.pick, main_ref);
-        }
-    }
-    for (const auto& judge : picks.judges | std::views::take(2)) {
-        add_choice(picks.choices, judge, main_ref);
-    }
-    for (const auto& c : fit | std::views::filter([&](const Candidate& f) {
-                             return f.pick.score.value >= top - kWorkerFloor;
-                         }) | std::views::take(2)) {
-        add_choice(picks.choices, c.pick, main_ref);
-    }
+    picks.choices = ladder(fit, main->pick, top);
     return picks;
 }
 
 std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named) {
-    const double main_price = picks.main ? picks.main->price : 0;
-    const auto& plan = staff.plan.empty() ? staff.main : staff.plan.first();
-    const bool plans_higher = plan != staff.main;
-    const auto& worker = staff.worker.empty() ? staff.main : staff.worker.first();
-    std::string out =
-        std::format("main {}; lol picked by capability and price: plan {}, worker {}, "
-                    "explore {}, judge and review {}",
-                    staff.main,
-                    plan,
-                    worker,
-                    staff.explore.first(),
-                    judge_named ? staff.judge.first() : "of another family than the worker");
-    if (plans_higher) {
-        out += "\n  - A goal you would plan first: `task {role: \"plan\"}` plans it, from the goal "
-               "in the "
-               "user's words. Read the plan, land it, then hand out its slices.";
-    }
-    if (worker != staff.main) {
-        out += "\n  - Workers are cheap: give each one slice with exact files, steps, checks and "
-               "traps. A slice you cannot specify that far goes to the planner's model, or to you.";
+    std::string out;
+    if (picks.any()) {
+        const auto& plan = staff.plan.empty() ? staff.main : staff.plan.first();
+        const auto& worker = staff.worker.empty() ? staff.main : staff.worker.first();
+        out = std::format("main {}; lol picked by capability and price: plan {}, worker {}, "
+                          "explore {}, judge and review {}",
+                          staff.main,
+                          plan,
+                          worker,
+                          staff.explore.first(),
+                          judge_named ? staff.judge.first() : "of another family than the worker");
+        if (plan != staff.main) {
+            out += "\n  - A goal you would plan first: `task {role: \"plan\"}` plans it, from the "
+                   "goal in the user's words. Read the plan, land it, then hand out its slices.";
+        }
+        if (worker != staff.main) {
+            out += "\n  - Workers are cheap: give each one slice with exact files, steps, checks "
+                   "and traps. A slice you cannot specify that far goes to the planner's model, or "
+                   "to you.";
+        }
+    } else {
+        out = staff.line();
     }
     // A review per slice doubles the cost of every one: only the slices where a miss is dear.
     out += "\n  - A risky slice (a contract, concurrency, security, data) can get a `task {role: "
            "\"review\"}`. Failed → `task {id, prompt}` with the findings, to the same worker; its "
            "third round runs on the planner's model.";
-    if (!picks.choices.empty()) {
-        out += std::format("\n  - `task {{model}}` sends one job elsewhere; say why in one line. "
-                           "Price against main ({}):",
-                           provider::ScoreIndex::kCredit);
-        for (const auto& c : picks.choices) {
-            out += std::format("\n    - {} ({}, capability {:.0f}, {:.2g}x)",
-                               c.ref,
-                               c.family,
-                               c.score.value,
-                               main_price > 0 ? c.price / main_price : 0);
+    if (picks.choices.empty()) {
+        return out;
+    }
+    const auto known = [](const Pick& p) { return p.score.value > 0; };
+    const bool scored = std::ranges::any_of(picks.choices, known);
+    const double main_price = picks.main ? picks.main->price : 0; // 0: a coding plan
+    out += std::format(
+        "\n  - Staff each job by what it needs, `task {{model}}`: mechanical → the cheapest that "
+        "will do; an everyday slice → the worker; a hard one (design, concurrency, a bug that "
+        "survived a try) → a step up, the top only where a miss costs more than its price. {}rice "
+        "{}{}:",
+        scored ? "Capability, p" : "P",
+        main_price > 0 ? "against main" : "per million tokens, main's is $0",
+        scored ? std::format(" ({}{})",
+                             picks.main && known(*picks.main)
+                                 ? std::format("{:.0f}; ", picks.main->score.value)
+                                 : std::string{},
+                             provider::ScoreIndex::kCredit)
+               : std::string{});
+    for (const auto& c : picks.choices) {
+        const auto price = main_price > 0 ? c.price / main_price : c.price;
+        const auto number =
+            price < 10 ? std::format("{:.2g}", price) : std::format("{:.0f}", price);
+        out += std::format("\n    - {}: ", c.ref);
+        if (known(c)) {
+            out += std::format("{:.0f}, ", c.score.value);
         }
+        out += main_price > 0 ? number + "x" : "$" + number;
     }
     return out;
 }

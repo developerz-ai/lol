@@ -10,7 +10,7 @@ NetTransport::request(net::Request request) {
 }
 
 boost::asio::awaitable<std::expected<net::Response, net::Error>>
-NetTransport::stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) {
+NetTransport::stream(net::Request request, net::OnChunk on_chunk) {
     co_return co_await client_.stream(std::move(request), std::move(on_chunk));
 }
 

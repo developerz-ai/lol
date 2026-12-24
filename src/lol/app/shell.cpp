@@ -29,8 +29,6 @@ run_sh(std::string command,
     co_return run_command(argv, cwd, timeout, owner);
 }
 
-using Scan = std::expected<std::vector<guards::Loosening>, std::string>;
-
 // `@@ -12,3 +14,0 @@` → {12, 14}; nullopt when it is no hunk header.
 std::optional<std::pair<std::uint64_t, std::uint64_t>> hunk_start(std::string_view line) {
     const auto number_after = [line](char sign) -> std::optional<std::uint64_t> {
@@ -71,7 +69,7 @@ ProcessShell::run(std::string command, std::filesystem::path cwd) {
         .exit_code = ran->exit, .output = ran->out + ran->err, .truncated = ran->truncated};
 }
 
-boost::asio::awaitable<Scan>
+boost::asio::awaitable<std::expected<ProcessShell::Scan, std::string>>
 ProcessShell::loosened(std::string commit, std::filesystem::path cwd, std::string to) {
     // Named first: GCC 14 cannot compile a braced list with temporaries inside a co_await.
     std::vector<std::string> argv{
@@ -86,7 +84,9 @@ ProcessShell::loosened(std::string commit, std::filesystem::path cwd, std::strin
     if (!ran) {
         co_return std::unexpected(ran.error());
     }
-    co_return scanner.finish();
+    Scan out{.rows = scanner.finish()};
+    out.floors = scanner.floors();
+    co_return out;
 }
 
 boost::asio::awaitable<std::expected<void, std::string>>
@@ -205,8 +205,7 @@ void DiffScanner::flush() {
     }
     // One buffer for every piece: a 100 MB diff costs one 1 MiB allocation here, not a hundred.
     piece_.assign(header_);
-    std::format_to(
-        std::back_inserter(piece_), "@@ -{},{} +{},{} @@\n", body_old_, olds_, body_new_, news_);
+    piece_ += std::format("@@ -{},{} +{},{} @@\n", body_old_, olds_, body_new_, news_);
     piece_.append(body_);
     body_.clear();
     ++pieces_;

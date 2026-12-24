@@ -29,9 +29,10 @@ struct Node {
         bool holds_main = false;  // an ancestor of the page's main content: never chrome by markup
         bool holds_block = false; // a block below it: a container, whatever its tag is
         bool holds_code = false;  // a table or a code block below it: as a table, it is layout
-        bool sample = false;   // a <code> of several lines on its own: a code block without <pre>
-        std::size_t text = 0;  // visible text bytes, whitespace collapsed, chrome left out
-        std::size_t links = 0; // the part of `text` inside links
+        bool sample = false;    // a <code> of several lines on its own: a code block without <pre>
+        std::size_t text = 0;   // visible text bytes, whitespace collapsed, chrome left out
+        std::size_t links = 0;  // the part of `text` inside links
+        std::size_t commas = 0; // in `text`
     } facts{};
 
     [[nodiscard]] bool is_text() const noexcept { return tag.empty(); }
@@ -52,7 +53,12 @@ struct Node {
 [[nodiscard]] std::string decode_entities(std::string_view text);
 // Windows-1252 (and Latin-1, which browsers read as it, WHATWG Encoding) as UTF-8.
 [[nodiscard]] std::string windows1252_to_utf8(std::string_view text);
-// ref resolved against base (absolute, relative, scheme-relative); nullopt when unparseable.
+// A URL as a request line takes it: surrounding spaces and line breaks dropped, and what RFC 3986
+// never allows (non-ASCII bytes, spaces, `[` past the host, a '%' that begins no escape …)
+// percent-encoded; everything else stays.
+[[nodiscard]] std::string encode_url(std::string_view url);
+// ref resolved against base (absolute, relative, scheme-relative), both as pages write them;
+// nullopt when unparseable.
 [[nodiscard]] std::optional<std::string> resolve_url(std::string_view base, std::string_view ref);
 
 struct Page {
@@ -68,8 +74,8 @@ struct Page {
                            bool main_only = true,
                            std::stop_token stop = {});
 
-// The target of <meta http-equiv="refresh" content="N; url=…"> (unresolved), if any, when N is at
-// most 5 s: a later refresh is a page that reloads itself, not a redirect.
+// The target of <meta http-equiv="refresh" content="N; url=…"> (unresolved) in the first 64 KB, if
+// any, when N is at most 5 s: a later refresh is a page that reloads itself, not a redirect.
 [[nodiscard]] std::optional<std::string> meta_refresh(std::string_view html);
 
 } // namespace lol::tools::web

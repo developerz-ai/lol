@@ -2,15 +2,26 @@
 
 #include "lol/net/decode.hpp"
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <format>
+#include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace lol::app {
 
 namespace {
+
+using namespace boost::asio::experimental::awaitable_operators;
 
 std::string describe(const net::Error& error) {
     if (error.fix.empty()) {
@@ -29,6 +40,20 @@ bool iequals(std::string_view a, std::string_view b) {
 // The statuses a caller that follows redirects itself acts on (fetch.cpp's is_redirect).
 bool is_redirect(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+// The next piece if it comes at once, else the end. Mostly it is the end that comes: a body read to
+// it leaves a connection that is used again.
+boost::asio::awaitable<std::expected<std::span<const char>, net::Error>>
+read_soon(net::Stream& stream) {
+    boost::asio::steady_timer soon(co_await boost::asio::this_coro::executor,
+                                   std::chrono::milliseconds(100));
+    auto first = co_await (stream.read() ||
+                           soon.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable)));
+    if (first.index() == 0) {
+        co_return std::get<0>(std::move(first));
+    }
+    co_return std::span<const char>{};
 }
 
 } // namespace
@@ -109,9 +134,13 @@ NetWebHttp::request(tools::web::HttpRequest request) {
         in.body.reserve(static_cast<std::size_t>(*length));
     }
     net::BodyDecoder decoder(*coding);
+    bool enough = false;
     std::size_t wire = 0; // encoded bytes: the decoder caps only what they decode to
     for (;;) {
-        auto chunk = co_await stream->read();
+        auto chunk = enough ? co_await read_soon(*stream) : co_await stream->read();
+        if (enough && (!chunk || chunk->empty())) {
+            break;
+        }
         if (!chunk) {
             co_return std::unexpected(describe(chunk.error()));
         }
@@ -125,8 +154,9 @@ NetWebHttp::request(tools::web::HttpRequest request) {
         if (auto r = decoder.write({chunk->data(), chunk->size()}, in.body, request.max_body); !r) {
             co_return std::unexpected(describe(r.error()));
         }
+        enough = enough || (request.enough && request.enough(in.body));
     }
-    if (auto r = decoder.finish(in.body, request.max_body); !r) {
+    if (auto r = decoder.finish(in.body, request.max_body); !r && !enough) {
         co_return std::unexpected(describe(r.error()));
     }
     if (*coding != net::Coding::identity) {

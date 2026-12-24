@@ -167,9 +167,6 @@ parse_set_cookie(std::string_view header, const UrlParts& request, Clock::time_p
              .secure = false,
              .expires = std::nullopt,
              .created = now};
-    if (c.value.size() >= 2 && c.value.front() == '"' && c.value.back() == '"') {
-        c.value = c.value.substr(1, c.value.size() - 2);
-    }
     std::optional<Clock::time_point> max_age;
     std::optional<Clock::time_point> expires;
     while (semi != std::string_view::npos) {

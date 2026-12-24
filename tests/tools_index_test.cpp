@@ -285,6 +285,7 @@ TEST_CASE("grep: a git that fails is an error, never taken for \"not a repo\"",
           "[tools][index][grep]") {
     ToolHarness h;
     (void)put(h.dir, "a.py", "def f():\n    pass\n");
+    std::filesystem::create_directory(h.dir / ".git"); // outside a repo no git is asked
     const TempDir bin;
     const auto git = put(bin, "git", "#!/bin/sh\necho 'fatal: index file corrupt' >&2\nexit 128\n");
     std::filesystem::permissions(git, std::filesystem::perms::owner_all);

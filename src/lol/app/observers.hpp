@@ -5,6 +5,7 @@
 #include "lol/config/scrub.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/provider/router.hpp"
+#include "lol/store/usage.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -94,10 +96,16 @@ public:
     void on_park(provider::SystemTime until) override;
     void on_failover(const provider::Error& error, const provider::Target& next) override;
 
+    // `heard` gets every record from now on, with what one call cost, besides `record`.
+    void tell(Record heard);
+
     [[nodiscard]] Totals totals() const;
 
-    // A run starts: by_model() counts from here.
-    void begin_run();
+    // A run starts: by_model() counts from here, and from what a run that goes on used `earlier`,
+    // `estimated` when part of that is lol's own count (nobody knows of which model).
+    void begin_run(std::span<const store::UsageTotal> earlier = {}, bool estimated = false);
+    // Part of what this run cost is lol's own count.
+    [[nodiscard]] bool run_estimated() const;
     // `models: glm-5.4 $0.41 · claude-fable-5.2 $0.62 · 1 failover`, the dearest first; empty when
     // the run so far used one model and never failed over. A model whose cost is unknown shows
     // its tokens.
@@ -116,6 +124,7 @@ private:
     std::optional<double> max_cost_usd_;
     OverBudget over_budget_;
     Record record_;
+    Record heard_;
     Parked parked_;
     mutable std::mutex mutex_;
     static void add(Totals& totals, bool& unpriced, const provider::UsageRecord& record);
@@ -176,11 +185,13 @@ public:
 // `lol -p --json`: agent events as contracts § 6 lines.
 class JsonObserver final : public agent::Observer {
 public:
-    // Price of a usage on a model ref, when the catalog knows it.
-    using Price = std::function<std::optional<double>(std::string_view model_ref,
-                                                      const provider::Usage& usage)>;
+    explicit JsonObserver(JsonEvents& events) : events_(events) {}
 
-    JsonObserver(JsonEvents& events, Price price) : events_(events), price_(std::move(price)) {}
+    // One model call's bill, from the ledger: each becomes one `usage` event, so they add up to
+    // the ledger's total. An agent's waits until on_usage says whether it was a reply of its own.
+    void on_spent(const provider::UsageRecord& record);
+    // The agents are done: the bills still waiting were no reply, and go out as lol's own.
+    void settle();
 
     void on_text(std::string_view agent, std::string_view delta) override;
     void on_tool(std::string_view agent, const provider::ToolCall& call) override;
@@ -207,9 +218,16 @@ public:
     void pulse(const JsonEvents::Pulse& pulse);
 
 private:
+    // The bills of `agent` that no reply claimed: a summary, a reply cut off or stopped.
+    void own_locked(std::string_view agent);
+    void usage_locked(std::string_view agent,
+                      std::string_view model,
+                      const provider::UsageRecord& record);
+
     std::mutex mutex_; // one line at a time from any thread
     JsonEvents& events_;
-    Price price_;
+    std::map<std::string, std::vector<provider::UsageRecord>, std::less<>>
+        waiting_; // by agent, none empty
 };
 
 } // namespace lol::app

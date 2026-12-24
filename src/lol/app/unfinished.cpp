@@ -1,5 +1,6 @@
 #include "lol/app/unfinished.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/todo_list.hpp"
 
 #include <boost/json/parse.hpp>
@@ -7,6 +8,7 @@
 #include <boost/json/value_from.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <iterator>
@@ -164,6 +166,125 @@ std::optional<guards::UserWork> user_work_at(const json::object& run) {
     return work;
 }
 
+json::object json_of(const SoFar& so_far) {
+    json::array files;
+    for (const auto& f : so_far.files) {
+        files.push_back(
+            json::object{{"path", escaped(f.path)}, {"added", f.added}, {"removed", f.removed}});
+    }
+    json::array checks;
+    for (const auto& c : so_far.checks) {
+        json::object check{{"command", c.command}, {"exit", c.exit}};
+        if (!c.hidden_by.empty()) {
+            check["hidden_by"] = c.hidden_by;
+        }
+        checks.push_back(std::move(check));
+    }
+    json::array prs;
+    for (const auto& pr : so_far.other_prs) {
+        prs.push_back(json::object{
+            {"repo", pr.repo}, {"number", pr.number}, {"state", pr.state}, {"url", pr.url}});
+    }
+    json::object o{{"files", std::move(files)},
+                   {"checks", std::move(checks)},
+                   {"other_prs", std::move(prs)},
+                   {"unknown", array_of(so_far.unknown)},
+                   {"worked_ms", so_far.worked.count()},
+                   {"subs_before", so_far.subs_before},
+                   {"estimated", so_far.estimated},
+                   {"older", so_far.older},
+                   {"killed", so_far.killed}};
+    if (so_far.data) {
+        json::array data;
+        for (const auto& f : so_far.data->files) {
+            data.push_back(json::object{{"path", escaped(f.path)},
+                                        {"size", static_cast<std::int64_t>(f.size)},
+                                        {"inode", static_cast<std::int64_t>(f.inode)},
+                                        {"written", f.written}});
+        }
+        json::array copies;
+        for (const auto& c : so_far.copies) {
+            copies.push_back(json::object{{"path", escaped(c.path)},
+                                          {"copy", escaped(c.copy.string())},
+                                          {"why_not", c.why_not}});
+        }
+        o["data"] = json::object{{"files", std::move(data)},
+                                 {"whole", so_far.data->whole},
+                                 {"copies", std::move(copies)}};
+    }
+    if (so_far.usage_after) {
+        o["usage_after"] = *so_far.usage_after;
+    }
+    return o;
+}
+
+std::optional<std::int64_t> number_at(const json::object& o, std::string_view key) {
+    const auto* v = o.if_contains(key);
+    return v != nullptr && v->is_int64() ? std::optional{v->get_int64()} : std::nullopt;
+}
+
+SoFar so_far_at(const json::object& run) {
+    const auto* v = run.if_contains("so_far");
+    const auto* o = v != nullptr ? v->if_object() : nullptr;
+    if (o == nullptr) {
+        return {.older = true};
+    }
+    SoFar out{.unknown = list_at(*o, "unknown"),
+              .worked = std::chrono::milliseconds{number_at(*o, "worked_ms").value_or(0)},
+              .usage_after = number_at(*o, "usage_after"),
+              .subs_before = number_at(*o, "subs_before").value_or(0),
+              .estimated = flag_at(*o, "estimated"),
+              .older = flag_at(*o, "older"),
+              .killed = flag_at(*o, "killed")};
+    const auto each_in = [](const json::object& in, std::string_view key, const auto& take) {
+        if (const auto* list = in.if_contains(key); list != nullptr && list->is_array()) {
+            for (const auto& entry : list->get_array()) {
+                if (const auto* item = entry.if_object()) {
+                    take(*item);
+                }
+            }
+        }
+    };
+    const auto each = [&](std::string_view key, const auto& take) { each_in(*o, key, take); };
+    const auto small = [](const json::object& item, std::string_view key) {
+        return static_cast<int>(number_at(item, key).value_or(0));
+    };
+    each("files", [&](const json::object& f) {
+        out.files.push_back({.path = unescaped(text_at(f, "path")),
+                             .added = small(f, "added"),
+                             .removed = small(f, "removed")});
+    });
+    each("checks", [&](const json::object& c) {
+        out.checks.push_back({.command = text_at(c, "command"),
+                              .exit = small(c, "exit"),
+                              .hidden_by = text_at(c, "hidden_by")});
+    });
+    each("other_prs", [&](const json::object& pr) {
+        out.other_prs.push_back({.repo = text_at(pr, "repo"),
+                                 .number = small(pr, "number"),
+                                 .state = text_at(pr, "state"),
+                                 .url = text_at(pr, "url")});
+    });
+    if (const auto* data = o->if_contains("data"); data != nullptr && data->is_object()) {
+        out.data = DataFiles{.whole = flag_at(data->get_object(), "whole")};
+        each_in(data->get_object(), "files", [&out](const json::object& f) {
+            const auto count = [&f](std::string_view key) {
+                return static_cast<std::uint64_t>(number_at(f, key).value_or(0));
+            };
+            out.data->files.push_back({.path = unescaped(text_at(f, "path")),
+                                       .size = count("size"),
+                                       .inode = count("inode"),
+                                       .written = number_at(f, "written").value_or(0)});
+        });
+        each_in(data->get_object(), "copies", [&out](const json::object& c) {
+            out.copies.push_back({.path = unescaped(text_at(c, "path")),
+                                  .copy = unescaped(text_at(c, "copy")),
+                                  .why_not = text_at(c, "why_not")});
+        });
+    }
+    return out;
+}
+
 } // namespace
 
 std::string to_json(const WorkState& state) {
@@ -190,7 +311,8 @@ std::string to_json(const WorkState& state) {
                                 {"start_commit", run->start_commit},
                                 {"started_at", run->started_at},
                                 {"stop_commit", run->stop_commit},
-                                {"decided", std::move(decided)}};
+                                {"decided", std::move(decided)},
+                                {"so_far", json_of(run->so_far)}};
         if (run->user_work) {
             o["run"].as_object()["user_work"] = json_of(*run->user_work);
         }
@@ -223,7 +345,11 @@ std::string to_json(const WorkState& state) {
         todo.push_back(std::move(entry));
     }
     o["todo"] = std::move(todo);
-    return json::serialize(o);
+    if (!state.sent.model.empty()) {
+        o["sent"] = to_json(state.sent);
+    }
+    // One bad byte (a pasted line, a file's name) and nothing of it would be read back.
+    return simd::valid_utf8(json::serialize(o));
 }
 
 WorkState work_state_from(std::string_view text) {
@@ -255,6 +381,7 @@ WorkState work_state_from(std::string_view text) {
             }
             state.run->begun = flag_at(run, "begun");
             state.run->asked = flag_at(run, "asked");
+            state.run->so_far = so_far_at(run);
             if (const auto* list = run.if_contains("decided");
                 list != nullptr && list->is_array()) {
                 for (const auto& entry : list->get_array()) {
@@ -278,6 +405,9 @@ WorkState work_state_from(std::string_view text) {
                                                      .left_out = flag_at(*item, "left_out")});
             }
         }
+    }
+    if (const auto* v = o->if_contains("sent"); v != nullptr) {
+        state.sent = sent_from(*v);
     }
     return state;
 }

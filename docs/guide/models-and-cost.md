@@ -7,7 +7,7 @@ You need not choose: without a choice lol starts on the newest model of the stro
 |---|---|
 | the best result | the strongest model your key reaches. It decides, cuts the work and reads every report |
 | a smaller bill | a cheaper main model. For big tasks lol still lets a strong one plan and check, within [limits](../idea/04-commands.md#auto-staff-a-smart-plan-cheap-code-a-strong-check) |
-| a flat bill | a coding plan (z.ai) or a [router](providers.md#a-router-in-front-of-many-accounts-multi-ai-router) over your subscriptions |
+| a flat bill | a coding plan (z.ai) or a [router](providers.md#pool-your-subscriptions-and-keys) over your subscriptions |
 | the conversation to stay on your machine | a local server, with a model that can call tools and a context window of 128k or more |
 
 ```
@@ -47,6 +47,7 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | You write | Effect |
 |---|---|
 | "… using glm 5.4" | the workers use it, the main agent stays |
+| "… use subagents with glm" | the workers use the newest GLM your provider lists. A version only when you say one: a number the main agent makes up is corrected, and it has to insist to get it (`glm-4.6 is no version the user named: glm → work/glm-5.4 (name it again to keep it)`) |
 | "… workers on deepseek and gpt" | the workers take turns between the two, and each stands in when the other fails |
 | "… workers deepseek 4 then hy4 flash then sonnet" | every worker on deepseek 4; the others only stand in when it fails, in order |
 | "… workers ds 4, hy4 flash then sonnet" | workers take turns between ds 4 and hy4 flash, sonnet stands in after both |
@@ -58,6 +59,8 @@ Small tasks stay on your model. With one model in the profile, or a list without
 
 It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
 
+Name none, and the main agent decides job by job. It knows your profile's models as a short list, cheapest first, each with its capability and its price against your own model: mechanical work goes to the cheapest that will do, a hard job a step up. "Use a subagent per problem and decide yourself which model each one runs on" has it do so for every one of them.
+
 ## A model that stands in when one goes down
 A model can have fallbacks, tried in order when it fails ([decision 016](../decisions/016-provider-failover-words.md)). Say it in words; the first model is the one used, the rest stand in:
 ```
@@ -68,7 +71,7 @@ The comma is optional and each part is any name `/model` takes; a command file's
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
 ```
-A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over.
+A fallback in another profile is refused, so a work key never pays for a personal account. Each switch is shown as one line, `▶ failover: zai/glm-5.1 → openrouter/z-ai/glm-5.1 (503)`, and the run's `models:` line ends with how many there were (`· 1 failover`). A model lol picked for a role that goes down is not waited for: your model takes that call over. A model known to be out of quota is passed over without being asked, told once a run.
 
 ## See what was spent
 The status line under the prompt is always there. While a task runs it shows that task's time, ETA, tokens and cost; between tasks it shows the model and what the session spent so far:
@@ -82,7 +85,10 @@ Each agent row names the model that agent runs on. `/usage` shows the session an
  ● main   work/claude-opus-5-5   9.1k    530  90.9k   $0.10    26s
  session  104k tok · $0.12  (judge, compaction and pulses included)
  today    104k tok · $0.12  work/claude-opus-5-5
+ account  work · pool 4/5 ready, 1 needs login
 ```
+The last line is what is left on the account, for the two that say it: a [router's pool](providers.md#pool-your-subscriptions-and-keys), and the credit limit of an OpenRouter key (`openrouter · $41.70 of $50 left`). lol reads it again every 5 minutes while it works.
+
 A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
@@ -92,7 +98,7 @@ lol --max-cost 5        # stop at about 5 USD
 lol --max-turns 40      # stop after 40 replies of the main agent
 ```
 - The limit is checked after each reply, so the last one can go a little over.
-- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too.
+- `--max-cost` covers everything this lol does until you leave it, over `/clear` and `/resume` too. What a run cost in an earlier lol is not in it: `lol -c --max-cost 5` says how much that was, and may spend 5 USD more.
 - It needs a known price, and says so if there is none:
 ```
 lol: --max-cost needs a priced model, and the price of work/claude-opus-5-5 is unknown, so the cap could not be enforced
@@ -101,4 +107,6 @@ fix: pick a model with a known price (lol models), or cap with --max-turns
 - A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
-When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+
+Vendors keep a conversation for a while and charge a tenth for what they still have. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.

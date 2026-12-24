@@ -838,6 +838,10 @@ TEST_CASE("probe: list shapes and dialect choice", "[provider][probe]") {
     CHECK(pick_dialect({.openai_chat = true, .openai_responses = true}, "gpt-test") ==
           Dialect::openai_responses);
     CHECK(pick_dialect({}, "x") == Dialect::openai_chat);
+    // What a gateway says of the model itself beats the guess from its name, never what the host
+    // speaks at all.
+    CHECK(pick_dialect(both, "gpt-test", Dialect::anthropic) == Dialect::anthropic);
+    CHECK(pick_dialect(both, "claude-opus-test", Dialect::openai_chat) == Dialect::openai_chat);
 }
 
 TEST_CASE("probe: a refused key is an error and is not cached", "[provider][probe]") {
@@ -878,6 +882,18 @@ TEST_CASE("probe: a router listing Claude models is asked one token in Anthropic
     const auto again = run(probe(t, kv, router));
     CHECK(*again == *r);
     CHECK(t.requests.size() == 2);
+}
+
+TEST_CASE("probe: multi-ai-router's list says that it speaks Anthropic: no test request",
+          "[provider][probe]") {
+    FakeTransport t;
+    MemoryKv kv;
+    t.push(ok(R"({"data":[{"id":"gpt-6.2-sol","owned_by":"openai-oauth",)"
+              R"("billing_class":"subscription"}]})"));
+    const auto r = run(probe(t, kv, ep("mar", "https://router.example.test")));
+    REQUIRE(r.has_value());
+    CHECK(*r == Capabilities{.anthropic = true, .openai_chat = true});
+    CHECK(t.requests.size() == 1);
 }
 
 TEST_CASE("probe: Anthropic itself, OpenAI itself, and a list that is missing",
@@ -1142,6 +1158,42 @@ TEST_CASE("catalog: a gateway's list says output, reasoning and billing", "[prov
     CHECK(claude.billing == "subscription");
     CHECK((*list)[1].reasoning == false);
     CHECK(must(model_from_json(to_json(claude))).billing == "subscription");
+}
+
+TEST_CASE("catalog: a gateway's row says what a name stands for and how to ask for it",
+          "[provider][catalog]") {
+    const auto list = parse_model_list(R"({"object":"list","data":[
+      {"id":"fast","owned_by":"zai","resolved_model":"glm-5.4","billing_class":"metered"},
+      {"id":"house-model","owned_by":"kimi","billing_class":"subscription"},
+      {"id":"gpt-6.2-sol","owned_by":"openai-oauth","billing_class":"subscription"},
+      {"id":"gpt-chat","owned_by":"openai-api","billing_class":"metered",
+       "preferred_dialect":"openai-chat"},
+      {"id":"claude-opus-5-5","owned_by":"anthropic-oauth","billing_class":"subscription",
+       "preferred_dialect":"a format of next year"},
+      {"id":"nobody","billing_class":"metered","resolved_model":7,"preferred_dialect":null}]})");
+    REQUIRE(list);
+    REQUIRE(list->size() == 6);
+    const auto& rows = *list;
+    CHECK(rows[0].stands_for == "glm-5.4");
+    CHECK_FALSE(rows[0].dialect);
+    CHECK(rows[1].stands_for == "kimi");
+    CHECK(rows[2].stands_for.empty()); // its name says it
+    CHECK(rows[2].dialect == Dialect::anthropic);
+    CHECK(rows[3].dialect == Dialect::openai_chat);
+    CHECK_FALSE(rows[4].dialect);
+    CHECK(rows[5].stands_for.empty());
+    for (const auto& row : rows) {
+        const auto back = must(model_from_json(to_json(row)));
+        CHECK(back.stands_for == row.stands_for);
+        CHECK(back.dialect == row.dialect);
+    }
+
+    // Elsewhere `owned_by` is anybody's word: OpenAI's own list says "openai" or a company's name.
+    const auto plain = parse_model_list(
+        R"({"data":[{"id":"house-model","owned_by":"openai-api","resolved_model":"glm-5.4"}]})");
+    REQUIRE(plain);
+    CHECK(plain->front().stands_for.empty());
+    CHECK_FALSE(plain->front().dialect);
 }
 
 TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",

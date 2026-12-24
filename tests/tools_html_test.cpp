@@ -1,15 +1,21 @@
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/web/html.hpp"
 
 #include "support/tools_web_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <ctime>
 #include <format>
 #include <limits>
+#include <random>
 #include <stop_token>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 using namespace lol::tools::web;
 
@@ -27,6 +33,33 @@ TEST_CASE("malformed HTML never crashes and keeps its text", "[tools][web][html]
     }
     deep += "bottom";
     CHECK(extract(deep, "https://a.example/", false).markdown == "bottom");
+}
+
+TEST_CASE("a page nested deeper than any is followed fits the stack a thread has by default",
+          "[tools][web][html]") {
+    // lol reads pages on threads: 8 MiB of stack on Linux, 512 KiB on macOS, and nobody asked.
+    const auto* level = GENERATE("<div>",
+                                 "<blockquote>",
+                                 "<ul><li>",
+                                 "<ol><li><p>",
+                                 "<b><i>",
+                                 "<a href=x>",
+                                 "<table><tr><td>",
+                                 "<h2><code>",
+                                 "<section><details>");
+    INFO(level);
+    std::string deep = "<body>";
+    for (int i = 0; i < 2000; ++i) {
+        deep += level;
+    }
+    deep += "bottom";
+    std::string whole;
+    std::jthread([&] {
+        whole = extract(deep, "https://a.example/", false).markdown;
+        (void)extract(deep, "https://a.example/", true);
+    }).join();
+    // Text that the deepest level leaves in a table outside any cell is none of the page's.
+    CHECK((whole.contains("bottom") || std::string_view(level).starts_with("<table>")));
 }
 
 TEST_CASE("entities decode, unknown ones stay literal", "[tools][web][html]") {
@@ -467,4 +500,390 @@ TEST_CASE("a stopped extraction returns at once with nothing", "[tools][web][htm
     stop.request_stop();
     const auto page = extract(threads_page(1, 10), "https://a.example/", true, stop.get_token());
     CHECK(page.markdown.empty());
+}
+
+namespace {
+
+std::string times(std::string_view s, std::size_t n) {
+    std::string out;
+    out.reserve(s.size() * n);
+    for (std::size_t i = 0; i < n; ++i) {
+        out += s;
+    }
+    return out;
+}
+
+std::string md(std::string_view html) {
+    return extract(html, "https://a.example/d/", false).markdown;
+}
+
+} // namespace
+
+TEST_CASE("the named characters of HTML 4 decode, with or without their semicolon",
+          "[tools][web][html]") {
+    CHECK(decode_entities(
+              "Caf&eacute; &Uuml;ber &szlig; &ntilde; &alpha;&le;&infin; &lbrace;x&rbrace;") ==
+          "Café Über ß ñ α≤∞ {x}");
+    CHECK(decode_entities("&copy 2020 &amp more &#8217s &#x2019t") == "© 2020 & more ’s ’t");
+    // Not a character: a query's parameters, a name that needs its semicolon.
+    CHECK(decode_entities("/x?a=1&copy=2&lang=en&alpha") == "/x?a=1&copy=2&lang=en&alpha");
+    CHECK(decode_entities("AT&T &; &# &#; &#x;") == "AT&T &; &# &#; &#x;");
+}
+
+TEST_CASE("a numeric character past Unicode, a surrogate or a C1 control reads as browsers read it",
+          "[tools][web][html]") {
+    CHECK(decode_entities("&#x110000;&#xD800;&#99999999999999999999;") == "\uFFFD\uFFFD\uFFFD");
+    CHECK(decode_entities("&#147;it&#146;s&#148; &#150; &#128;5") == "“it’s” – €5"); // Windows-1252
+    CHECK(decode_entities("a&#160;b") == decode_entities("a&nbsp;b"));
+}
+
+TEST_CASE("a comment ends where a browser ends it", "[tools][web][html]") {
+    CHECK(md("<!--><p>after an empty one</p><!-- x --><p>b</p>") == "after an empty one\n\nb");
+    CHECK(md("<!---><p>c</p><!-- x --><p>d</p>") == "c\n\nd");
+    CHECK(md("<!-- x --!><p>e</p><!-- y -->") == "e");
+    CHECK(md("<p>a</p><!-- a > b -- c --><p>b</p>") == "a\n\nb");
+    CHECK(md("<p>a</p><!-- never closed <p>b</p>") == "a");
+}
+
+TEST_CASE("text after </body> is still the page", "[tools][web][html]") {
+    const auto page = extract("<html><body><p>the first half of the page</p></body></html>"
+                              "<p>the second half, after an early end tag</p>",
+                              "https://a.example/");
+    CHECK(page.markdown == "the first half of the page\n\nthe second half, after an early end tag");
+}
+
+TEST_CASE("a stray end tag breaks the line it breaks in a browser", "[tools][web][html]") {
+    CHECK(md("<p>a</br>b</p>") == "a\nb");
+    CHECK(md("<div>a</p>b</div>") == "a\n\nb");
+}
+
+TEST_CASE("an end tag does not reach out of its table cell", "[tools][web][html]") {
+    CHECK(md("<div><table><tr><th>K</th><th>V</th></tr><tr><td>a</div></span></td><td>b</td></tr>"
+             "</table></div>") == "| K | V |\n| --- | --- |\n| a | b |");
+}
+
+TEST_CASE("an <a> that is never closed does not swallow the page", "[tools][web][html]") {
+    // Old manuals: <a name=…> without an end tag before every heading.
+    const auto page = md("<a name=one><h1>One</h1><p>first</p><pre>if x:\n    y</pre>"
+                         "<a name=two><h1>Two</h1><p>second</p>");
+    CHECK(page == "# One\n\nfirst\n\n```\nif x:\n    y\n```\n\n# Two\n\nsecond");
+    CHECK(md("<p><a href=/1>one<a href=/2>two</a></p>") == "[one](/1)[two](/2)");
+}
+
+TEST_CASE("a space at the end of marked text is still a space", "[tools][web][html]") {
+    CHECK(md("<p><b>Note: </b>read<a href=/x> this </a>now, <code>x </code>and<i> y</i></p>") ==
+          "**Note:** read [this](/x) now, `x` and *y*");
+}
+
+TEST_CASE("a mark within the same mark is not marked again", "[tools][web][html]") {
+    CHECK(md("<p><b>all <strong>bold</strong> <i>both <b>here</b></i></b></p>") ==
+          "**all bold *both here***");
+}
+
+TEST_CASE("lists and quotes nested past any page's depth keep their text, without more indent",
+          "[tools][web][html]") {
+    const auto deepest = [](std::string_view open) {
+        const auto page = md(times(open, 100) + "one<br>two");
+        return page.substr(page.rfind('\n') + 1);
+    };
+    CHECK(deepest("<ul><li>x") == std::string(32, ' ') + "two");
+    CHECK(deepest("<blockquote>") == times("> ", 16) + "two");
+}
+
+TEST_CASE("a power is not a digit more", "[tools][web][html]") {
+    CHECK(md("<p>10<sup>6</sup> of 2<sup>-32</sup>, the 21<sup>st</sup> H<sub>2</sub>O</p>") ==
+          "10^6 of 2^-32, the 21st H2O");
+}
+
+TEST_CASE("a heading in a link is the link's text", "[tools][web][html]") {
+    CHECK(md("<h2><a href=/x>Post</a></h2>") == "## [Post](/x)");
+    CHECK(md("<a href=/x><h3>Post</h3><p>what it says</p></a>") == "[Post what it says](/x)");
+}
+
+TEST_CASE("a page inside a form without <main> is still the page", "[tools][web][html]") {
+    const auto page =
+        extract("<body><form id=\"aspnetForm\"><div><p>The text of a page that a server framework "
+                "wraps in one form, some of it here,</p><p>and the rest of it in a second "
+                "paragraph.</p></div><select><option>en<option>fr</select></form></body>",
+                "https://a.example/");
+    CHECK(page.markdown.starts_with("The text of a page"));
+    CHECK(page.markdown.ends_with("in a second paragraph."));
+    // A search box on a page is not the page.
+    const auto with_box = extract("<body><form><label>Search this site</label></form><div><p>A "
+                                  "paragraph that is longer than the label of the search box above "
+                                  "it, by far.</p></div></body>",
+                                  "https://a.example/");
+    CHECK_FALSE(with_box.markdown.contains("Search this site"));
+}
+
+TEST_CASE("a list keeps its numbers and what stands in it outside an item", "[tools][web][html]") {
+    CHECK(md("<ol start=3><li>three<li>four<li value=9>nine<li>ten</ol>") ==
+          "3. three\n4. four\n9. nine\n10. ten");
+    CHECK(md("<ul><li>a</li><ul><li>under a</li></ul><li>b</li></ul>") == "- a\n  - under a\n- b");
+    CHECK(md("<ul><div><li>a</li><li>b</li></div>tail</ul>") == "- a\n- b\n  tail");
+}
+
+TEST_CASE("rowspan keeps the cells of the rows below under their headers", "[tools][web][html]") {
+    CHECK(md("<table><tr><th>K</th><th>V</th><th>N</th></tr>"
+             "<tr><td rowspan=2>k</td><td>v1</td><td rowspan=0>n</td></tr>"
+             "<tr><td>v2</td></tr><tr><td>k3</td><td>v3</td></tr></table>") ==
+          "| K | V | N |\n| --- | --- | --- |\n| k | v1 | n |\n|  | v2 |  |\n| k3 | v3 |  |");
+    CHECK(md("<table><tr><th rowspan=2>Name</th><th colspan=2>Size</th></tr>"
+             "<tr><th>W</th><th>H</th></tr><tr><td>a</td><td>1</td><td>2</td></tr></table>") ==
+          "| Name | Size |  |\n| --- | --- | --- |\n|  | W | H |\n| a | 1 | 2 |");
+}
+
+TEST_CASE("a table's caption is kept", "[tools][web][html]") {
+    CHECK(md("<table><caption>Limits per <b>plan</b></caption><tr><th>K</th></tr><tr><td>v</td>"
+             "</tr></table>") == "Limits per **plan**\n\n| K |\n| --- |\n| v |");
+}
+
+TEST_CASE("a code block has line feeds alone and a language of one word", "[tools][web][html]") {
+    CHECK(md("<pre>\r\na\r\n  b\r\n</pre>") == "```\na\n  b\n```");
+    CHECK(md("<pre class=\"language-js\nline-numbers\">x</pre>") == "```js\nx\n```");
+    CHECK(md("<ul><li>x<pre>a\n\n\n\nb</pre></li></ul>").contains("a\n  \n  \n  \n  b"));
+}
+
+TEST_CASE("a NUL in a page is no text", "[tools][web][html]") {
+    CHECK(md(std::string("<p>a\0b</p>", 10)) == "ab");
+}
+
+TEST_CASE("a URL as pages write it resolves as in a browser", "[tools][web][html]") {
+    const auto at = [](std::string_view ref) {
+        return resolve_url("https://a.example/d/page?q[]=1", ref).value_or("none");
+    };
+    CHECK(at("my file.pdf") == "https://a.example/d/my%20file.pdf");
+    CHECK(at("/s?f[state]=open&n[]=2") == "https://a.example/s?f%5Bstate%5D=open&n%5B%5D=2");
+    CHECK(at("/sale?off=100%&x=%20y") == "https://a.example/sale?off=100%25&x=%20y");
+    CHECK(at("/x#a#b") == "https://a.example/x#a%23b");
+    CHECK(at("\n  /a\n/b ") == "https://a.example/a/b");
+    CHECK(at("https://[::1]:80/x[1]") == "https://[::1]:80/x%5B1%5D");
+    CHECK(at("//b.example/y") == "https://b.example/y");
+    CHECK(at("../../../up") == "https://a.example/up"); // nothing is above the root
+    CHECK(md("<p><a href=\"my file.pdf\">f</a></p>") == "[f](/d/my%20file.pdf)");
+    CHECK(md("<p><a href=\" javascript:void(0)\">open</a></p>") == "open");
+    // A browser drops a tab and a line end anywhere in an address, and so does lol's own: neither
+    // hides a script.
+    for (const auto* script : {"java&#9;script:alert(1)",
+                               "JAVA&#10;SCRIPT:alert(1)",
+                               "&#13;j\ravascript\n:alert(1)",
+                               "da&#9;ta:text/html,x",
+                               "DATA:text/html,x"}) {
+        CAPTURE(script);
+        CHECK(md(std::format("<p><a href=\"{}\">open</a></p>", script)) == "open");
+    }
+}
+
+TEST_CASE("only a page's head is searched for a refresh", "[tools][web][html]") {
+    const std::string refresh = "<meta http-equiv=refresh content=\"0;url=/b\">";
+    CHECK(meta_refresh("<html><head><title>t</title>" + refresh) == "/b");
+    CHECK_FALSE(meta_refresh("<p>" + std::string(200'000, 'x') + "</p>" + refresh));
+}
+
+namespace {
+
+// CPU time of `f`, the best of three.
+template <typename F>
+std::clock_t cpu(const F& f) {
+    auto best = std::numeric_limits<std::clock_t>::max();
+    for (int i = 0; i < 3; ++i) {
+        const auto start = std::clock();
+        f();
+        best = std::min(best, std::clock() - start);
+    }
+    return std::max<std::clock_t>(best, 1);
+}
+
+struct Shape {
+    std::string_view name;
+    std::string before;
+    std::string_view part; // repeated
+    std::string after;
+};
+
+// Markup that costs a naive reader a pass over the rest of the page for every part of it.
+std::vector<Shape> hostile_shapes() {
+    return {
+        {"line feeds before code", "<pre>", "\n", "x</pre>"},
+        {"line feeds in a diff",
+         "<table><tr><td class=\"blob-code\">",
+         "\n+a",
+         "</td></tr></table>"},
+        {"spaces before a link", "<a href=\"", " ", "/x\">y</a>"},
+        {"steps up in a link", "<a href=\"", "../", "x\">y</a>"},
+        {"unclosed comments", "", "<!-- a --", ""},
+        {"unclosed tags", "", "<a href=\"x", ""},
+        {"unclosed scripts", "", "<script>a", ""},
+        {"unclosed quotes", "", "<p a='", ""},
+        {"bare ampersands", "", "&&#&a", ""},
+        {"open tags", "", "<div>", "x"},
+        {"open inline tags", "", "<b>x", ""},
+        {"end tags", "<div>", "</p>x</b>", ""},
+        {"attributes", "<p ", "a=1 ", ">x</p>"},
+        {"class names", "<p class=\"", "ab ", "\">x</p>"},
+        {"spanning cells", "<table>", "<tr><td rowspan=9 colspan=99>x", "</table>"},
+        {"templates", "", "<template>x", ""},
+        {"backticks", "<pre>", "```\n", "</pre>"},
+        {"headers", "", "<header>x</header>", ""},
+        {"links", "", "<a name=x>y", ""},
+        {"list items", "<ol>", "<li>x<ul>", ""},
+        {"nested code", times("<code>", 250), "x", ""},
+        {"nested tables", times("<table><tr><td>", 80), "<pre>x</pre>", ""},
+    };
+}
+
+} // namespace
+
+TEST_CASE("no markup costs more than its length", "[tools][web][html]") {
+    for (const auto& s : hostile_shapes()) {
+        const auto page = [&s](std::size_t bytes) {
+            return s.before + times(s.part, bytes / s.part.size()) + s.after;
+        };
+        const auto once = page(25'000);
+        const auto four = page(100'000);
+        const auto small = cpu([&] { (void)extract(once, "https://a.example/"); });
+        const auto large = cpu([&] { (void)extract(four, "https://a.example/"); });
+        INFO(s.name << ": " << small << " then " << large);
+        CHECK(large < small * 9 + CLOCKS_PER_SEC / 50); // linear is 4 times, the square 16
+    }
+}
+
+namespace {
+
+// Pages of tags, entities, broken bytes' neighbours and text in no order at all.
+std::string random_page(std::mt19937& rng, std::size_t parts) {
+    static const std::vector<std::string> kParts{"<p>",
+                                                 "</p>",
+                                                 "<div>",
+                                                 "</div>",
+                                                 "<div class=\"sidebar\">",
+                                                 "<a href=\"/x?a[]=1&copy=2#f\">",
+                                                 "<a href='",
+                                                 "</a>",
+                                                 "<table>",
+                                                 "</table>",
+                                                 "<tr>",
+                                                 "<td rowspan=3>",
+                                                 "<td colspan=70>",
+                                                 "</td>",
+                                                 "<th>",
+                                                 "<caption>",
+                                                 "<ul>",
+                                                 "<ol start=-5>",
+                                                 "<li>",
+                                                 "<li value=7>",
+                                                 "</ul>",
+                                                 "<pre>",
+                                                 "</pre>",
+                                                 "<pre class=\"language-\t`x\">",
+                                                 "<code>",
+                                                 "</code>",
+                                                 "```",
+                                                 "`",
+                                                 "\n",
+                                                 "\r\n",
+                                                 "\n\n\n",
+                                                 " ",
+                                                 "<b>",
+                                                 "</b>",
+                                                 "<i>",
+                                                 "<h2>",
+                                                 "</h2>",
+                                                 "<br>",
+                                                 "</br>",
+                                                 "<hr>",
+                                                 "<img alt=\"é]\" src=x>",
+                                                 "<blockquote>",
+                                                 "</blockquote>",
+                                                 "<!--",
+                                                 "-->",
+                                                 "<!-->",
+                                                 "<!",
+                                                 "<",
+                                                 ">",
+                                                 "</",
+                                                 "<script>",
+                                                 "</script>",
+                                                 "\"</script",
+                                                 "<style>",
+                                                 "<template>",
+                                                 "</template>",
+                                                 "<title>",
+                                                 "</title>",
+                                                 "<form>",
+                                                 "</form>",
+                                                 "<article>",
+                                                 "</article>",
+                                                 "<main>",
+                                                 "<body>",
+                                                 "</body>",
+                                                 "</html>",
+                                                 "<header>",
+                                                 "<svg>",
+                                                 "<base href=\"//b.example\">",
+                                                 "<meta http-equiv=refresh content=\"0;url='/é\">",
+                                                 "&amp;",
+                                                 "&eacute",
+                                                 "&#xD800;",
+                                                 "&#0;",
+                                                 "&#128;",
+                                                 "&#99999999999999;",
+                                                 "&",
+                                                 "&#",
+                                                 "é",
+                                                 "日本",
+                                                 "🚀",
+                                                 "\u00A0",
+                                                 "\u200B",
+                                                 "text",
+                                                 "a, b, c",
+                                                 "<td class=\"blob-code blob-code-addition\">",
+                                                 "<dl>",
+                                                 "<dt>",
+                                                 "<dd>",
+                                                 "=\"",
+                                                 "'",
+                                                 std::string(1, '\0'),
+                                                 "|",
+                                                 "](",
+                                                 "<textarea>",
+                                                 "<select>",
+                                                 "<option>",
+                                                 "<my-app>"};
+    std::uniform_int_distribution<std::size_t> pick(0, kParts.size() - 1);
+    std::string out;
+    for (std::size_t i = 0; i < parts; ++i) {
+        out += kParts[pick(rng)];
+    }
+    return out;
+}
+
+void check_random_pages(int pages, std::size_t parts) {
+    const auto seed = std::random_device{}();
+    for (int i = 0; i < pages; ++i) {
+        const auto page_seed = seed + static_cast<unsigned>(i);
+        std::mt19937 rng(page_seed);
+        const auto html = random_page(rng, parts);
+        INFO("seed " << page_seed << ", " << parts << " parts:\n" << html);
+        for (const bool main_only : {true, false}) {
+            const auto page = extract(html, "https://a.example/d/", main_only);
+            REQUIRE(lol::simd::valid_utf8(page.markdown) == page.markdown);
+            REQUIRE(lol::simd::valid_utf8(page.title) == page.title);
+            REQUIRE(page.markdown.find('\0') == std::string::npos);
+        }
+        if (const auto target = meta_refresh(html)) {
+            REQUIRE(lol::simd::valid_utf8(*target) == *target);
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("any page at all reads as UTF-8", "[tools][web][html]") {
+    check_random_pages(300, 60);
+}
+
+TEST_CASE("any page at all reads as UTF-8, for longer", "[tools][web][html][slow]") {
+    check_random_pages(6'000, 200);
+    check_random_pages(20, 40'000);
 }

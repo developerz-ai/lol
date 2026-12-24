@@ -201,7 +201,7 @@ void ReplDesk::begin(const std::string& prompt) {
     const auto unfinished = session_.unfinished();
     if (!prompt.empty()) {
         // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
-        say("❯ " + prompt);
+        out_.say_all(ui::asked_rows(clean(prompt), style_));
         submit(ui::classify(prompt, {}));
     } else if (unfinished && unfinished->paused) {
         say_paused(unfinished->goal);
@@ -484,7 +484,10 @@ void ReplDesk::run(const Job& job) {
         const auto goal = goes_on                       ? unfinished->goal
                           : job.kind == Job::Kind::wake ? std::string{"a background result"}
                                                         : job.line;
-        board_.begin(brief(goal), job.command, session_.ledger().totals());
+        board_.begin(brief(goal),
+                     job.command,
+                     session_.ledger().totals(),
+                     goes_on ? session_.earlier() : Earlier{});
         // The list main keeps and the board shows: a new task starts its own (Session::run_input
         // clears the last one), a run that goes on or acts on background news keeps it.
         board_.seed_todo(goes_on || job.kind == Job::Kind::wake ? session_.todo()
@@ -573,17 +576,26 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         out_.say_all(lines);
         return;
     }
-    const auto why = std::string{agent::first_line(outcome.report)};
+    // Whole, but for a page of it: a provider says at the end what to do about its error.
+    constexpr std::size_t kWhyMax = 1000;
+    const std::string why{agent::first_line(outcome.report, kWhyMax)};
     const auto report = board_.report({}, session_.ledger().totals());
     if (job.kind == Job::Kind::wake && report.tokens == 0) {
         return; // there was nothing to hear
     }
+    // The provider refused, and only a person can change that.
+    const bool refused = !outcome.blocked.empty() && outcome.exit == Exit::config;
+    constexpr std::string_view kRefusedFix =
+        "fix: add credit or a working key, or /model for another one; then: go on";
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
         if (why.empty()) {
             say("stopped before it started");
         } else if (outcome.exit != Exit::stopped || session_.unfinished()) {
-            say(why);
+            out_.say_all(ui::text::wrap_line(why, width(), 2));
+            if (refused) {
+                say(std::string{kRefusedFix});
+            }
         }
         return;
     }
@@ -595,15 +607,23 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     if (outcome.exit == Exit::stopped && !session_.unfinished()) {
         full.outcome += std::format(": {}", kNotProven); // the open gaps are its `deferred`
     } else if (outcome.exit != Exit::done && !why.empty()) {
-        lines.push_back("✗ " + why);
+        lines = ui::text::wrap_line(style_.paint(ui::Tone::red, "✗") + " " + why, width(), 2);
     }
+    for (const auto& pr : full.prs) { // of a run taken up again nothing else says where they are
+        screen_.learn_link(std::format("{}#{}", pr.repo, pr.number), pr.url);
+    }
+    // Before it is broken into rows: half a key on each of two is not seen as one.
+    full = scrubbed(std::move(full),
+                    [this](std::string_view text) { return session_.scrubber().scrub(text); });
     for (auto& l : ui::render_report(full, width(), style_)) {
         lines.push_back(std::move(l));
     }
     if (auto where = work_elsewhere(session_, launched_in_); !where.empty()) {
         lines.push_back(clean(where));
     }
-    if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
+    if (refused) {
+        lines.emplace_back(kRefusedFix);
+    } else if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
         lines.emplace_back("your next line continues it");
     }
     out_.say_all(lines);
@@ -723,8 +743,8 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
 void ReplDesk::choose_model(const std::string& text) {
     const auto names = text.empty() ? std::vector<std::string>{} : std::vector{text};
     const auto listing = session_.models().list(session_.models().provider_of(text), names);
-    for (const auto& why : listing.failed) {
-        say("no model list from " + why);
+    for (const auto& failed : listing.failed) {
+        say(std::format("no model list from {}\nfix: {}", failed.line, failed.fix));
     }
     // The model, then what stands in for it ("glm 5.1, then openrouter/z-ai/glm-5.1").
     std::expected<std::vector<std::string>, Error> chain;
@@ -930,6 +950,9 @@ void ReplDesk::usage() {
                             t.provider,
                             t.model));
         }
+    }
+    if (const auto account = session_.account(); !account.empty()) {
+        lines.push_back(" account  " + account);
     }
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);

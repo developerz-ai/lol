@@ -8,22 +8,27 @@ import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
-import { LLVM_MAJOR, llvmTool } from './lib/llvm';
+import { clangTidy } from './lib/llvm';
 import { tryLock } from './lib/lock';
+import { PINNED_TOOLS, pinnedTool, type ToolName, type Which } from './lib/pinned-tools';
+import { quotas, utcClock } from './lib/quota';
+import { type RunTmpOptions, runTmp } from './lib/run-tmp';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
-import { pickCxx, vcpkgRoot } from './lib/toolchain';
+import { configureLine, NEEDS_BUN, pickCxx, vcpkgRoot } from './lib/toolchain';
 
 export const HELP = `Usage: bin/doctor [--prune]
 
-Checks: the toolchain (a C++23 compiler, cmake, ninja, bun, clang-format and clang-tidy of CI's
-LLVM major; optional ccache, mold, gh, heavy); vcpkg (its root, the manifest's baseline, the
+Checks: the toolchain (a C++23 compiler, cmake, ninja, bun, the linters in CI's versions: clang-tidy,
+clang-format, actionlint, zizmor; optional ccache, mold, gh, heavy); where the tests' files go (a disk
+is slow); gh's login and GitHub's hourly quota; vcpkg (its root, the manifest's baseline, the
 binary cache, the shared vcpkg_installed trees); ccache (a full one evicts what the next build
 needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or compiler is gone
-(a cleared /tmp, an upgrade), that no preset makes, or that belong to a seat (LOL_SEAT:
-build/<preset>@<seat>, with our runs' lock file in it) and were not built in for 2 days; git locks left by a
-killed git; .claude/worktrees whose PR merged or closed, whose pushed branch is gone from origin, or
-that landed on origin/main; disk use under tmp/ and free space.
+(a cleared /tmp, an upgrade), that no preset makes, that hold another user's files (a build in docker
+as root), or that nobody built in for 2 days (a seat's, LOL_SEAT: build/<preset>@<seat>, or one
+configured by hand); git locks left by a killed git; .claude/worktrees whose PR merged
+or closed, whose pushed branch is gone from origin, or that landed on origin/main; disk use under
+tmp/ and free space.
   --prune   remove what it lists as stale:
             worktrees: a clean one only (a dirty one is named and kept), and its branch only when
             the tip is kept elsewhere (origin/main, a remote branch, or the exact head GitHub
@@ -57,7 +62,8 @@ async function toolchain(r: Report, run: Runner): Promise<void> {
   if (cxx === undefined)
     fix(r, 'no GCC 14+ or Clang 19+: sudo apt-get install -y g++-14, or set CXX');
   else ok(r, `C++23 compiler: ${cxx.cxx}`);
-  for (const tool of ['cmake', 'ninja', 'bun']) {
+  bunVersion(r);
+  for (const tool of ['cmake', 'ninja']) {
     if (Bun.which(tool) === null) fix(r, `missing ${tool}: run bin/setup`);
     else ok(r, tool);
   }
@@ -67,29 +73,46 @@ async function toolchain(r: Report, run: Runner): Promise<void> {
   }
 }
 
-/**
- * clang-format and clang-tidy of CI's LLVM major (scripts/lib/llvm.ts): another major formats and
- * lints differently, so bin/check refuses it; doctor says so instead of calling it ok.
- */
+export function bunVersion(r: Report, version = Bun.version, needs = NEEDS_BUN): void {
+  if (Bun.semver.satisfies(version, needs)) ok(r, `bun ${version}`);
+  else fix(r, `bun ${version} is too old for scripts/ (package.json wants ${needs}): bun upgrade`);
+}
+
+/** Where a test run's files would go now, and why not the tmpfs (run-tmp.ts). */
+export async function testDir(r: Report, run: Runner, options: RunTmpOptions = {}): Promise<void> {
+  using tmp = await runTmp(run, options);
+  if (tmp.where.includes('on disk')) note(r, `tests: ${tmp.where}: several times slower`);
+  else ok(r, `tests: ${tmp.where}`);
+}
+
+/** gh's login, and what is left of GitHub's hourly quotas. */
+export async function github(r: Report, run: Runner, which: Which = Bun.which): Promise<void> {
+  if (which('gh') === null) return; // said above
+  const left = await quotas(run);
+  if (left.length === 0)
+    note(r, 'gh does not reach GitHub or is logged out (gh auth login): no bin/pr-*, no PR states');
+  for (const { api, remaining, reset } of left)
+    if (remaining === 0)
+      note(r, `GitHub's hourly ${api} quota is used up; it refills at ${utcClock(reset)} UTC`);
+    else ok(r, `GitHub: ${remaining} ${api} requests left until ${utcClock(reset)} UTC`);
+}
+
+/** The linters in CI's versions: bin/check refuses another one, with the line this shows. */
 export async function linters(
   r: Report,
   run: Runner,
-  which: (name: string) => string | null = (name) => Bun.which(name),
+  which: Which = Bun.which,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<void> {
-  for (const tool of ['clang-format', 'clang-tidy'] as const) {
-    const found = await llvmTool(run, 'bin/doctor', tool, which).then(
-      () => true,
-      (error: unknown) => {
-        if (error instanceof ScriptExit) return false;
-        throw error;
-      },
-    );
-    if (found) ok(r, `${tool} ${LLVM_MAJOR}`);
-    else
-      fix(
-        r,
-        `no ${tool} ${LLVM_MAJOR} (CI's major; bin/check refuses another): sudo apt-get install -y ${tool}-${LLVM_MAJOR}`,
-      );
+  const names = Object.keys(PINNED_TOOLS) as ToolName[];
+  const looked = [
+    clangTidy(run, 'bin/check', which),
+    ...names.map((name) => pinnedTool(run, 'bin/check', name, { env, which })),
+  ];
+  for (const found of await Promise.allSettled(looked)) {
+    if (found.status === 'fulfilled') ok(r, found.value);
+    else if (found.reason instanceof ScriptExit) fix(r, found.reason.message);
+    else throw found.reason;
   }
 }
 
@@ -120,11 +143,7 @@ async function vcpkg(r: Report, run: Runner, root: string): Promise<void> {
 
 const GIB_IN_KIB = 1024 * 1024;
 
-export async function ccache(
-  r: Report,
-  run: Runner,
-  which: (name: string) => string | null = (name) => Bun.which(name),
-): Promise<void> {
+export async function ccache(r: Report, run: Runner, which: Which = Bun.which): Promise<void> {
   r.lines.push('ccache');
   if (which('ccache') === null) {
     note(r, 'ccache not installed: every build compiles from scratch');
@@ -188,8 +207,8 @@ export const ROOT_ARTEFACTS = [
 /** Build dirs no preset names but a script makes: bench/run.sh and ci/build-musl.sh. */
 export const SCRIPT_BUILD_DIRS = ['bench', 'dist-linux'];
 
-/** A seat's build dir with nothing built in it for this long belongs to an agent that is gone. */
-const SEAT_IDLE_MS = 2 * DAY_MS;
+/** A build dir of an agent's own with nothing built in it for this long: the agent is gone. */
+const IDLE_MS = 2 * DAY_MS;
 
 /** The seat of build/<preset>@<seat> (LOL_SEAT). */
 function seatOf(name: string, presets: ReadonlySet<string | undefined>): string | undefined {
@@ -210,13 +229,21 @@ function lastUse(dir: string): number {
 function seatDir(r: Report, dir: string, name: string, size: string): void {
   const shown = `build/${name} (${size}): a seat's`;
   const idle = Date.now() - lastUse(dir);
-  if (idle < SEAT_IDLE_MS) {
+  if (idle < IDLE_MS) {
     ok(r, `${shown}, last used ${Math.floor(idle / 3_600_000)} h ago`);
     return;
   }
   using lock = tryLock(join(dir, BUILD_LOCK));
   if (lock === undefined) ok(r, `${shown}, and a run holds it: in use`);
   else fix(r, `${shown}, not used for ${Math.floor(idle / DAY_MS)} days: rm -rf build/${name}`);
+}
+
+/** Does anything in `dir` belong to another user? Never to root, who can delete it all. */
+async function isForeign(run: Runner, dir: string): Promise<boolean> {
+  const uid = process.getuid?.() ?? 0;
+  if (uid === 0) return false;
+  const found = await run(['find', dir, '!', '-uid', String(uid), '-print', '-quit']);
+  return found.stdout !== '';
 }
 
 export async function builds(r: Report, run: Runner, root: string): Promise<void> {
@@ -235,10 +262,22 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
   }
   const buildDir = join(root, 'build');
   if (!existsSync(buildDir)) return;
-  for (const name of readdirSync(buildDir)) {
-    if (name === 'vcpkg_installed') continue;
-    const dir = join(buildDir, name);
-    const size = await du(run, dir);
+  const names = readdirSync(buildDir).filter((name) => name !== 'vcpkg_installed');
+  // Each reads a whole tree: side by side, a checkout of twenty takes as long as its largest.
+  const looked = await Promise.all(
+    names.map(async (name) => {
+      const dir = join(buildDir, name);
+      return { name, dir, size: await du(run, dir), foreign: await isForeign(run, dir) };
+    }),
+  );
+  for (const { name, dir, size, foreign } of looked) {
+    if (foreign) {
+      fix(
+        r,
+        `build/${name} (${size}) holds another user's files (a build in docker as root?), which you cannot delete: sudo rm -rf build/${name}`,
+      );
+      continue;
+    }
     // By its name and by the lock file only our runs leave in one.
     const ours = lstatSync(dir).isDirectory() && existsSync(join(dir, BUILD_LOCK));
     const seat = ours ? seatOf(name, presets) : undefined;
@@ -246,13 +285,20 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
       seatDir(r, dir, name, size);
       continue;
     }
+    const cachePath = join(dir, 'CMakeCache.txt');
     if (!presets.has(name) && !SCRIPT_BUILD_DIRS.includes(name)) {
-      fix(r, `build/${name} (${size}) is not a preset's build dir: rm -rf build/${name}`);
+      const idle = Date.now() - lastUse(dir);
+      if (existsSync(cachePath) && idle < IDLE_MS)
+        ok(r, `build/${name} (${size}): by hand, last used ${Math.floor(idle / 3_600_000)} h ago`);
+      else fix(r, `build/${name} (${size}) is not a preset's build dir: rm -rf build/${name}`);
       continue;
     }
-    const cachePath = join(dir, 'CMakeCache.txt');
     if (!existsSync(cachePath)) {
-      note(r, `build/${name} (${size}) was never configured: cmake --preset ${name}`);
+      if (!presets.has(name)) {
+        ok(r, `build/${name} (${size})`); // bench/lib.sh compiles there without CMake
+        continue;
+      }
+      note(r, `build/${name} (${size}) was never configured: ${configureLine(name)}`);
       continue;
     }
     const cache = readFileSync(cachePath, 'utf8');
@@ -267,7 +313,7 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
     const recordPath = join(dir, DEPS_RECORD);
     const recorded = existsSync(recordPath) ? readFileSync(recordPath, 'utf8').trim() : undefined;
     if (gone.length > 0)
-      fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && cmake --preset ${name}`);
+      fix(r, `build/${name}: ${gone.join('; ')}: rm -rf build/${name} && ${configureLine(name)}`);
     else if (recorded !== undefined && recorded !== dependencySet(root))
       note(
         r,
@@ -327,6 +373,59 @@ async function localFiles(run: Runner, tree: string): Promise<string[]> {
     .filter((path) => !REGENERABLE.test(path));
 }
 
+/** The first three of `files`, for a line. */
+const someOf = (files: readonly string[]): string =>
+  `${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''}`;
+
+/** Registrations whose directory is gone (git's own `prunable` mark in the listing). */
+async function missingTrees(r: Report, git: Git, prune: boolean): Promise<void> {
+  const missing = (await git.worktrees()).filter((w) => w.prunable === true);
+  if (missing.length === 0) return;
+  // Never plain `git worktree prune`: it forgets a detached HEAD that is the only ref to its
+  // commits. --prune keeps each such HEAD as a ref first.
+  fix(
+    r,
+    `worktrees whose directory is missing: bin/doctor --prune (keeps their unreferenced commits under refs/doctor/ first)\n${missing.map((w) => `      ${w.path}`).join('\n')}`,
+  );
+  if (!prune) return;
+  const unknown = missing.filter((w) => w.head === undefined && w.branch === undefined);
+  if (unknown.length > 0) {
+    fix(r, `not pruning: cannot read the HEAD of ${unknown.map((w) => w.path).join(', ')}`);
+    return;
+  }
+  for (const t of missing) {
+    if (t.head === undefined) continue;
+    if ((await git.out(['branch', '--all', '--contains', t.head])).trim() !== '') continue;
+    const ref = `refs/doctor/${t.path.split('/').at(-1) ?? 'worktree'}-${t.head.slice(0, 9)}`;
+    await git.out(['update-ref', ref, t.head]);
+    note(r, `kept ${t.head.slice(0, 9)} of missing ${t.path} as ${ref}`);
+  }
+  await git.out(['worktree', 'prune']);
+}
+
+/** Every PR's state and head by branch, in one query; empty when gh cannot say. */
+async function prHeads(run: Runner, cwd: string): Promise<Map<string, PrHead>> {
+  const prs = new Map<string, PrHead>();
+  if (Bun.which('gh') === null) return prs;
+  const fields = 'headRefName,state,headRefOid,isCrossRepository';
+  const list = await run(
+    ['gh', 'pr', 'list', '--state', 'all', '--limit', '300', '--json', fields],
+    { cwd },
+  );
+  if (list.code !== 0) return prs;
+  for (const p of JSON.parse(list.stdout) as {
+    headRefName: string;
+    state: string;
+    headRefOid: string;
+    isCrossRepository: boolean;
+  }[]) {
+    // A fork's PR can share a branch name with ours: it says nothing about our branch.
+    if (p.isCrossRepository || prs.has(p.headRefName)) continue;
+    prs.set(p.headRefName, { state: p.state, head: p.headRefOid });
+  }
+  return prs;
+}
+
 async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Promise<void> {
   r.lines.push('worktrees');
   // origin/main is evidence only when this run fetched it: a stale one (offline, or main since
@@ -342,61 +441,8 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
   if (!fresh)
     note(r, 'git fetch origin failed: nothing is judged merged or deleted on its evidence');
   const main = await git.commonRoot();
-  // Registrations whose directory is gone (git's own `prunable` mark in the listing).
-  const missing = (await git.worktrees()).filter((w) => w.prunable === true);
-  if (missing.length > 0) {
-    // Never plain `git worktree prune`: it forgets a detached HEAD that is the only ref to its
-    // commits. --prune keeps each such HEAD as a ref first.
-    fix(
-      r,
-      `worktrees whose directory is missing: bin/doctor --prune (keeps their unreferenced commits under refs/doctor/ first)\n${missing.map((w) => `      ${w.path}`).join('\n')}`,
-    );
-    const unknown = missing.filter((w) => w.head === undefined && w.branch === undefined);
-    if (prune && unknown.length > 0)
-      fix(r, `not pruning: cannot read the HEAD of ${unknown.map((w) => w.path).join(', ')}`);
-    else if (prune) {
-      // A registration may hold the only ref to a detached HEAD's commits: keep each such HEAD
-      // under refs/doctor/ before git forgets it.
-      for (const t of missing) {
-        if (t.head === undefined) continue;
-        if ((await git.out(['branch', '--all', '--contains', t.head])).trim() !== '') continue;
-        const ref = `refs/doctor/${t.path.split('/').at(-1) ?? 'worktree'}-${t.head.slice(0, 9)}`;
-        await git.out(['update-ref', ref, t.head]);
-        note(r, `kept ${t.head.slice(0, 9)} of missing ${t.path} as ${ref}`);
-      }
-      await git.out(['worktree', 'prune']);
-    }
-  }
-  // One query each: every PR's state and head by branch, and origin's branches.
-  const prs = new Map<string, PrHead>();
-  if (Bun.which('gh') !== null && (await run(['gh', 'auth', 'status'])).code === 0) {
-    const list = await run(
-      [
-        'gh',
-        'pr',
-        'list',
-        '--state',
-        'all',
-        '--limit',
-        '300',
-        '--json',
-        'headRefName,state,headRefOid,isCrossRepository',
-      ],
-      { cwd: git.cwd },
-    );
-    if (list.code === 0) {
-      for (const p of JSON.parse(list.stdout) as {
-        headRefName: string;
-        state: string;
-        headRefOid: string;
-        isCrossRepository: boolean;
-      }[]) {
-        // A fork's PR can share a branch name with ours: it says nothing about our branch.
-        if (p.isCrossRepository) continue;
-        if (!prs.has(p.headRefName)) prs.set(p.headRefName, { state: p.state, head: p.headRefOid });
-      }
-    }
-  }
+  await missingTrees(r, git, prune);
+  const prs = await prHeads(run, git.cwd);
   // A failed listing (offline) proves nothing: "gone" is inferred only from a good one.
   const listing = await run(['git', 'ls-remote', '--heads', 'origin'], { cwd: git.cwd });
   const remote =
@@ -441,7 +487,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
         fix(
           r,
           local.length > 0
-            ? `${rel} (${size}): a detached HEAD already on origin/main, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): move them, then git worktree remove ${shq(rel)}`
+            ? `${rel} (${size}): a detached HEAD already on origin/main, but it holds files git would lose (${someOf(local)}): move them, then git worktree remove ${shq(rel)}`
             : `${rel} (${size}): a detached HEAD already on origin/main, nothing local: git worktree remove ${shq(rel)}`,
         );
       } else ok(r, `${rel} (${size}) on a detached HEAD with its own commits: in flight`);
@@ -469,7 +515,7 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
     if (local.length > 0) {
       fix(
         r,
-        `${rel} (${size}): ${why}, but it holds files git would lose (${local.slice(0, 3).join(', ')}${local.length > 3 ? ', …' : ''}): kept; commit, move or discard them first`,
+        `${rel} (${size}): ${why}, but it holds files git would lose (${someOf(local)}): kept; commit, move or discard them first`,
       );
       continue;
     }
@@ -511,6 +557,8 @@ export async function doctor(run: Runner, root: string, prune: boolean): Promise
   const git = new Git(run, root);
   await toolchain(r, run);
   await linters(r, run);
+  await testDir(r, run);
+  await github(r, run);
   await vcpkg(r, run, root);
   await ccache(r, run);
   await tidyCache(r, run, cacheDir(), prune);

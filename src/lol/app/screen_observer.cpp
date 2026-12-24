@@ -5,6 +5,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/pr_acts.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/panel.hpp"
@@ -77,6 +78,12 @@ void ScreenObserver::on_tool_result(std::string_view agent, const provider::Tool
     if (it == calls_.end()) {
         return;
     }
+    // First, so the line that says `PR #12 opened` leads there too. Another repo's #12 is not ours.
+    for (const auto& act : pr_acts(it->second, result)) {
+        if (!act.named && act.dir.empty() && act.number > 0) {
+            screen_.learn_link(std::format("#{}", act.number), act.url);
+        }
+    }
     if (worth_showing(it->second, result)) {
         show_call(agent, it->second, result);
     }
@@ -119,9 +126,13 @@ void ScreenObserver::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     flush_text();
     judged_ = std::exchange(said_, {});
-    const std::string line = verdict.met                    ? "✓ judge: met"
-                             : verdict.wait.value_or(false) ? "… judge: waits for what still runs"
-                                                            : "✗ judge: not met";
+    if (verdict.met) { // the run is over: a blank row between what main said and what lol adds
+        print({"", style_.paint(ui::Tone::green, "✓") + " judge: met"});
+        return;
+    }
+    const std::string line = verdict.wait.value_or(false)
+                                 ? "… judge: waits for what still runs"
+                                 : style_.paint(ui::Tone::red, "✗") + " judge: not met";
     if (verdict.gaps.size() < 2) {
         say_line(line +
                  (verdict.gaps.empty() ? "" : " · " + ui::text::sanitize(verdict.gaps.front())));
@@ -151,14 +162,15 @@ void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::st
     const std::scoped_lock lock(mutex_);
     if (const auto report =
             agent::report_mail(text)) { // its end, on one row: what it did before what it cost
-        std::string row = std::format("{} {}{}",
-                                      report->finished ? "✓" : "✗",
-                                      style_.agent(from, ui::text::sanitize(from)),
-                                      report->finished ? "" : " stopped early");
+        const auto who = (report->finished ? style_.paint(ui::Tone::green, "✓")
+                                           : style_.paint(ui::Tone::red, "✗")) +
+                         " " + style_.agent(from, ui::text::sanitize(from));
+        std::string rest = report->finished ? "" : " stopped early";
         for (const auto& part : {std::string{report->gist}, short_tokens(report->cost)}) {
-            row += part.empty() ? "" : " · " + ui::text::sanitize(part);
+            rest += part.empty() ? "" : " · " + ui::text::sanitize(part);
         }
-        print({ui::text::truncate(row, screen_.size().cols)});
+        const auto cols = screen_.size().cols; // only plain text can be cut
+        print({who + ui::text::truncate(rest, cols - std::min(cols, ui::text::width(who)))});
         return;
     }
     say_line(std::format("✉ {} → {}: {}",

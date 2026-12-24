@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -26,6 +27,9 @@ struct Allow {
     // Files of the user's that the command loses, as the user's own words asked: the bash tool
     // copies them to <scratch>/kept/ (keep_copies) before it runs. Relative to UserWork::root.
     std::vector<std::string> keep{};
+    // What it loses that nobody asked for and git has no copy of, though it is no uncommitted work:
+    // an `.env`, the repository itself. Copied as well.
+    std::vector<std::string> unasked{};
 };
 
 struct Redirect {
@@ -55,8 +59,8 @@ inline constexpr std::string_view kKeptDir = "kept";
 // loops (`while …; do sleep N; done`, `watch`), and what would lose the user's uncommitted work.
 [[nodiscard]] Verdict inspect_command(std::string_view command, const Where& where);
 
-// Copies Allow::keep into <scratch>/kept/ (a name already there gets a `.1`, `.2` … suffix), so a
-// loss the user asked for can still be undone by hand. The line to tell the model, or why not.
+// Copies what `allow` names into <scratch>/kept/ (a name already there gets a `.1`, `.2` … suffix),
+// so the loss can still be undone by hand. The line to tell the model, or why not.
 [[nodiscard]] std::expected<std::string, std::string> keep_copies(const Allow& allow,
                                                                   const Where& where);
 
@@ -65,41 +69,40 @@ inline constexpr std::string_view kKeptDir = "kept";
 // here-document bodies are data, not commands. What a classifier of commands looks at.
 [[nodiscard]] std::vector<std::vector<std::string>> command_words(std::string_view command);
 
-// The repository git finds from `dir`, a bare one too, by the git directory all its worktrees
-// share, links resolved: they share the branches as well. `dir` itself where there is none.
-[[nodiscard]] std::filesystem::path repo_of(const std::filesystem::path& dir);
+// Does `command` end inside a here-document without its last line? What is put behind it would be
+// text of that one, and no command.
+[[nodiscard]] bool ends_in_heredoc(std::string_view command);
 
-// The repositories (repo_of) that a `git push` in the command may push from, `cwd`'s always among
-// them: a `cd` may not last. An empty path: it may be any (`cd "$d"`, `--git-dir`). No path: the
-// command has no push.
-[[nodiscard]] std::vector<std::filesystem::path> pushed_from(std::string_view command,
-                                                             const std::filesystem::path& cwd);
+// Where a bash call runs `git commit` or `git push`. No key gets into git unseen, whatever stands
+// before them on the line (an edit, a build, a `git add` that may not run): the shell itself stops
+// there and asks lol, which reads what is staged, or what a push would send, and says go or not
+// (tools/git_stop.hpp).
+struct GitStops {
+    // The words that call them, sorted: `git`, `timeout`, `xargs`. Empty: the call runs none.
+    std::vector<std::string> programs{};
+    bool in_shells = false; // one stands in a `bash -c`: that shell must stop, too
+    std::string refusal{};  // non-empty: refused, saying what to run instead
+};
 
-// Does the command create a commit, and from what? The bash tool then scans that diff first.
+[[nodiscard]] GitStops git_stops(std::string_view command, const config::Scrubber* known = nullptr);
+
 enum class CommitScope : std::uint8_t {
     none,   // no `git commit`
     staged, // `git commit …`: the index
-    all,    // `git commit -a/--all …`: index + tracked changes
+    all,    // `git commit -a/--all …`, or with paths: index + tracked changes
 };
-[[nodiscard]] CommitScope commit_scope(std::string_view command);
 
-// The commit a bash call would make, decided before it runs. No key is committed unseen: what the
-// commit takes is scanned first where nothing before it in the call can change that (`cd <dir>`,
-// commands that read, and `git add`, which `stage` runs ahead of the scan; it may run twice, and a
-// failure of it means the scan has not seen everything). After an edit, a build, or a `git add`
-// that may or may not run, what it takes is known too late: then the commit is scanned `after` it
-// is made. Refused is only what neither can check, such as one the same call may push.
-struct CommitPlan {
+// One such command as it is about to run, by its words, which the shell has expanded.
+struct GitAsk {
+    std::vector<std::string> git{}; // `git` and its own options: `git -C sub`; empty: neither
     CommitScope scope = CommitScope::none;
-    std::filesystem::path dir{}; // where it commits: the cwd after `cd <dir>` and `git -C`
-    std::string stage{};         // shell to run in the cwd before the scan; empty = nothing
-    bool after = false;          // scan what the call committed, once it ran
-    std::string refusal{};       // non-empty: refused, saying exactly how to run it instead
+    std::string message{};                      // of a commit: its -m texts
+    std::vector<std::filesystem::path> files{}; // and what -F names
+    bool reads_input = false;                   // -F -
+    std::vector<std::string> revs{};            // what a push sends; empty: no commit
 };
 
-[[nodiscard]] CommitPlan commit_plan(std::string_view command,
-                                     const std::filesystem::path& cwd,
-                                     const config::Scrubber* known = nullptr);
+[[nodiscard]] GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd);
 
 struct SecretHit {
     std::string file{};
@@ -143,12 +146,16 @@ private:
     char marker_ = ' ';     // that line's first character (+, -, space)
 };
 
+// A file that holds a machine's secrets by its name: `.env`, `.env.local`; not `.env.example`.
+[[nodiscard]] bool env_file(std::string_view path);
+
 // Refuses a commit whose diff has hits, naming file:line and the .gitignore fix.
 [[nodiscard]] Verdict secrets_verdict(const std::vector<SecretHit>& hits);
 
-// The same for commits that are made already. `way_back`: how to get at them, up to the advice.
-[[nodiscard]] std::string secrets_committed(const std::vector<SecretHit>& hits,
-                                            std::string_view way_back);
+// The same for a push of commits that are made already. `way_back`: how to get at them, up to the
+// advice.
+[[nodiscard]] std::string secrets_pushed(const std::vector<SecretHit>& hits,
+                                         std::string_view way_back);
 [[nodiscard]] Verdict check_commit_diff(std::string_view unified_diff);
 
 // Text about to leave the machine (a PR body, a thread reply, a commit message): a secret shape,
@@ -180,7 +187,26 @@ struct Loosening {
     std::string text{}; // the line itself, trimmed: which test, which rule
 };
 
+// Ends the `what` of a skip that stands in a test the same diff adds to a file that was there:
+// nothing checked before is off.
+inline constexpr std::string_view kInNewTest = ", in a new test";
+
 [[nodiscard]] std::vector<Loosening> loosened(std::string_view unified_diff);
+
+// A coverage floor that a diff moves, up or down: `fail_under` 80 → 90. Unset: there was none under
+// that key where the new one stands, or none is left where the old one stood.
+struct FloorMove {
+    std::string file{};
+    std::string key{};
+    std::uint64_t line = 0;
+    std::optional<double> was{};
+    std::optional<double> now{};
+
+    bool operator==(const FloorMove&) const = default;
+};
+
+// The tests a diff brings into test files, by name, in order; one that only moved is none.
+[[nodiscard]] std::vector<std::string> tests_added(std::string_view unified_diff);
 
 // loosened over a diff that comes in pieces, whole lines with their file's header before them (a
 // hunk at a time, say): an assertion one hunk takes out may stand in the next.
@@ -196,6 +222,8 @@ public:
     void feed(std::string_view piece);
     // What the pieces held; the next piece starts a new diff.
     [[nodiscard]] std::vector<Loosening> finish();
+    // The coverage floors those pieces moved: of the diff finish() ended, until the next piece.
+    [[nodiscard]] std::vector<FloorMove> floors() const;
 
 private:
     class Impl;

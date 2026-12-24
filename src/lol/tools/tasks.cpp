@@ -1,7 +1,5 @@
 #include "lol/tools/tasks.hpp"
 
-#include <signal.h>
-
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -10,14 +8,15 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/regex.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <csignal>
 #include <format>
 #include <future>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -36,6 +35,8 @@ constexpr std::size_t kKeepSettled = 64;
 constexpr std::size_t kReminderLines = 20;
 constexpr std::size_t kReminderBytes = 3000;
 constexpr milliseconds kClaimWait{100}; // kill_sync: for the strand to pick the ladder up
+// Printed between two looks with nothing new in it, it is a loop gone wild, not a sign of work.
+constexpr std::uint64_t kFlood = 1U << 20U;
 
 // A timer in a waiter list for as long as it lives, however the frame that owns it ends.
 class Registered {
@@ -59,6 +60,20 @@ private:
 
 milliseconds watch_period(milliseconds silence) {
     return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
+}
+
+// CI=1 alone ends no `jest --watch`: it keeps a script such as react-scripts from adding the flag.
+constexpr std::string_view kWatchMode =
+    ". It looks like a watch mode, which ends only when it is stopped: run it once, without its "
+    "--watch flag, or as `CI=1 <command>` where a script adds the flag itself (react-scripts)";
+
+// A command, or what it printed: a watch flag, react-scripts' test runner, or a program's own word
+// that it waits for an edit.
+bool watches(std::string_view text) {
+    static const boost::regex kSigns(R"(--watch(?:All)?(?:=true)?(?![\w=-])|\breact-scripts test\b)"
+                                     R"(|\b(?:watching|waiting) for (?:file )?changes\b)",
+                                     boost::regex::perl | boost::regex::icase);
+    return boost::regex_search(text.begin(), text.end(), kSigns);
 }
 
 } // namespace
@@ -141,6 +156,16 @@ asio::awaitable<void> Job::watch_silence() {
     if (spec_.silence.count() <= 0) {
         co_return;
     }
+
+    // A look at what the command has used so far, half a window into its silence, then every half
+    // window: one that prints costs no look at all.
+    struct Look {
+        steady_clock::time_point at;
+        Used used;
+        std::uint64_t printed = 0;
+    };
+
+    std::optional<Look> before;
     const auto period = watch_period(spec_.silence);
     while (!settled_ && !killing_) {
         watch_timer_.expires_after(period);
@@ -151,10 +176,41 @@ asio::awaitable<void> Job::watch_silence() {
         if (spec_.silence.count() <= 0) {
             break; // `until` matched: no silence kill from here on
         }
-        if (spec_.clock() - last_output_ >= spec_.silence) {
-            co_await do_kill(std::format("silence {} s without new output",
-                                         std::chrono::duration<double>(spec_.silence).count()));
+        const auto now = spec_.clock();
+        const auto quiet = now - last_output_;
+        if (quiet < spec_.silence / 2) {
+            continue;
         }
+        if (child_->reaped()) {
+            break; // its number may be another's now; supervise() ends what it left
+        }
+        if (!before || before->at <= last_output_) {
+            before = Look{.at = now, .used = used_by(pgid_), .printed = output_.raw_bytes()};
+            continue;
+        }
+        const auto apart = duration_cast<milliseconds>(now - before->at);
+        if (quiet < spec_.silence || apart < spec_.silence / 2) {
+            continue;
+        }
+        const Look look{.at = now, .used = used_by(pgid_), .printed = output_.raw_bytes()};
+        const bool works =
+            look.printed - before->printed < kFlood && worked(before->used, look.used, apart);
+        if (works && quiet < spec_.silence * kWorkingSilences) {
+            before = look;
+            continue;
+        }
+        const auto seconds = [](auto time) { return std::chrono::duration<double>(time).count(); };
+        auto reason =
+            works ? std::format("silence {} s without new output, at work all along: a loop that "
+                                "never ends, or a larger silence_ms is needed",
+                                seconds(spec_.silence * kWorkingSilences))
+                  : std::format("silence {} s without new output, and idle: stuck, or waiting "
+                                "longer than silence_ms allows",
+                                seconds(spec_.silence));
+        if (watches(spec_.command) || watches(output_.render())) {
+            reason += kWatchMode;
+        }
+        co_await do_kill(std::move(reason));
     }
 }
 
@@ -163,10 +219,9 @@ asio::awaitable<void> Job::supervise() {
     asio::co_spawn(strand_, read_loop(), asio::detached);
     asio::co_spawn(strand_, watch_silence(), asio::detached);
     (void)co_await child_->wait();
-    // The leader is gone; anything still in its group is a leftover (`cmd &`). It dies with it:
-    // a run leaves nothing behind. Servers belong in background:true.
-    // kill(0) first: a command that left nothing (the common case) costs no /proc scan
-    if ((::kill(-pgid_, 0) == 0 || errno == EPERM) && !group_members(pgid_).empty()) {
+    // The leader is gone; anything still in its session is a leftover (`cmd &`, `timeout 60 cmd
+    // &`). It dies with it: a run leaves nothing behind. Servers belong in background:true.
+    if (!child_->gone()) {
         const auto outcome = co_await child_->kill_tree(spec_.grace);
         if (outcome == KillOutcome::survived) {
             result_.output_note = "[processes of this command's group survived SIGKILL]";
@@ -393,7 +448,10 @@ std::expected<void, std::string> TaskTable::adopt(std::string id,
     }
     job->keep_log();                              // before the reminder below names the log
     auto held = Reminders::expect(notify, false); // let go with the callback, after its push
-    job->on_settled([id, description, notify, held = std::move(held)](const Job& j) {
+    job->on_settled([id, description, notify, held = std::move(held), told = told_](const Job& j) {
+        if (told) {
+            told(id, j);
+        }
         const auto& r = j.result();
         std::string text = std::format("task {}{} exited={} ({} ms)",
                                        id,

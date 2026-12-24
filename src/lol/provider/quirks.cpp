@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <string>
 #include <utility>
@@ -20,7 +21,8 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 16> kBoolFields{{
+constexpr std::array<BoolField, 18> kBoolFields{{
+    {"effort_none", &Quirks::effort_none},
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -33,6 +35,7 @@ constexpr std::array<BoolField, 16> kBoolFields{{
     {"reasoning_details", &Quirks::reasoning_details},
     {"keep_thinking", &Quirks::keep_thinking},
     {"prompt_cache_key", &Quirks::prompt_cache_key},
+    {"cache_options", &Quirks::cache_options},
     {"cache_marks", &Quirks::cache_marks},
     {"require_parameters", &Quirks::require_parameters},
     {"billed_cost", &Quirks::billed_cost},
@@ -55,10 +58,11 @@ struct Vendor {
     bool cache_marks = false;
 };
 
-constexpr std::array<Vendor, 7> kVendors{{
+constexpr std::array<Vendor, 8> kVendors{{
     {.word = "claude", .cache_marks = true},
     // Reasoning is part of the cached prefix: left out, the cache misses from that turn on.
     {.word = "glm", .efforts = Efforts::low_high, .replay_reasoning = true},
+    {.word = "zai", .efforts = Efforts::low_high, .replay_reasoning = true}, // GLM's seller
     // "reasoning_content must be fully passed back in all subsequent requests", else a 400.
     {.word = "deepseek",
      .efforts = Efforts::low_high,
@@ -198,9 +202,33 @@ bool sent_param(const boost::json::value& v, std::string_view param) {
 
 } // namespace
 
+bool says_vendor(std::string_view model) {
+    return vendor_of(model) != nullptr;
+}
+
 bool cached_by_mark(std::string_view model) {
     const auto* vendor = vendor_of(model);
     return vendor != nullptr && vendor->cache_marks;
+}
+
+bool pays_to_cache(std::string_view model) {
+    constexpr std::string_view kFamily = "gpt-";
+    const auto at = model.find(kFamily);
+    if (at == std::string_view::npos) {
+        return false;
+    }
+    auto version = model.substr(at + kFamily.size());
+    const auto number = [&version] { // at its start, and past it; none: 0
+        int n = 0;
+        const auto [end, ec] = std::from_chars(version.data(), version.data() + version.size(), n);
+        version.remove_prefix(static_cast<std::size_t>(end - version.data()));
+        return ec == std::errc{} ? n : 0;
+    };
+    const auto generation = number(); // "gpt-oss-120b" has none
+    const bool more = version.starts_with('.');
+    version.remove_prefix(more ? 1 : 0);
+    const auto release = more ? number() : 0;
+    return std::pair{generation, release} >= std::pair{5, 6};
 }
 
 ThinkingForm thinking_form_for(std::string_view model) {
@@ -283,10 +311,14 @@ Quirks quirks_for_host(std::string_view host) {
     Quirks q{};
     if (host_is(host, "api.openai.com")) {
         q.max_tokens_field = MaxTokensField::max_completion_tokens;
+        q.effort_none = true;
         q.developer_role = true;
         q.prompt_cache_key = true;
+        q.cache_options = true;
     } else if (host_is(host, "openrouter.ai")) {
+        q.cache_options = true;
         q.thinking = ThinkingFormat::openrouter;
+        q.effort_none = true;
         q.replay_reasoning = true;
         q.reasoning_details = true;
         q.cache_marks = true;
@@ -372,6 +404,14 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
         quirks.cache_marks = false;
         return quirks != before;
     }
+    // "Reasoning is mandatory for this endpoint and cannot be disabled." (OpenRouter), "Unsupported
+    // value: 'none' is not supported with …" (OpenAI): the model always thinks, the parameter is
+    // fine.
+    if (quirks.effort_none && !ec && sent_effort(request) == "none" &&
+        (mentions(body, "reasoning") || mentions(body, "effort"))) {
+        quirks.effort_none = false;
+        return true;
+    }
     if (!names_a_bad_parameter(body)) {
         return false;
     }
@@ -402,8 +442,12 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (refused("developer")) {
         quirks.developer_role = false;
     }
+    if (refused("prompt_cache_options")) {
+        quirks.cache_options = false; // the key of its older models is another parameter
+    }
     if (refused("prompt_cache_key")) {
         quirks.prompt_cache_key = false;
+        quirks.cache_options = false; // which sends one too
     }
     if (refused("reasoning_details")) {
         quirks.reasoning_details = false;

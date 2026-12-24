@@ -3,6 +3,7 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -102,7 +103,126 @@ std::size_t group_body(std::string_view p, std::size_t i) {
     return j < p.size() && p[j] == ':' ? j + 1 : j;
 }
 
+// p[i] == '[': the index after the class.
+std::size_t class_end(std::string_view p, std::size_t i) {
+    ++i;
+    if (i < p.size() && p[i] == '^') {
+        ++i;
+    }
+    if (i < p.size() && p[i] == ']') {
+        ++i;
+    }
+    while (i < p.size() && p[i] != ']') {
+        if (p.substr(i).starts_with("[:")) { // `[[:alpha:]]`: its first `]` ends the name alone
+            const auto end = p.find(":]", i + 2);
+            i = end == std::string_view::npos ? i + 1 : end + 2;
+        } else {
+            i += p[i] == '\\' ? 2U : 1U;
+        }
+    }
+    return i + 1;
+}
+
+// p[i] == '(': the index after its ')', or npos when it has none.
+std::size_t group_end(std::string_view p, std::size_t i) {
+    std::size_t depth = 0;
+    while (i < p.size()) {
+        switch (p[i]) {
+        case '\\':
+            i += 2;
+            continue;
+        case '[':
+            i = class_end(p, i);
+            continue;
+        case '(':
+            ++depth;
+            break;
+        case ')':
+            if (--depth == 0) {
+                return i + 1;
+            }
+            break;
+        default:
+            break;
+        }
+        ++i;
+    }
+    return std::string_view::npos;
+}
+
 } // namespace
+
+std::string required_literal(std::string_view p) {
+    std::string best;
+    std::string run;
+    const auto end_run = [&] {
+        if (run.size() > best.size()) {
+            best = run;
+        }
+        run.clear();
+    };
+    for (std::size_t i = 0; i < p.size();) {
+        std::optional<char> literal;
+        switch (p[i]) {
+        case '|': // one side or the other
+        case ')':
+        case '*':
+        case '+':
+        case '?':
+        case '{': // with nothing before it to repeat, engines differ
+            return {};
+        case '(':
+            if (p.substr(i).starts_with("(?") && !p.substr(i).starts_with("(?:")) {
+                return {}; // flags change what follows, a look-ahead may ask for the opposite
+            }
+            i = group_end(p, i);
+            if (i == std::string_view::npos) {
+                return {};
+            }
+            break;
+        case '[':
+            i = class_end(p, i);
+            break;
+        case '.':
+        case '^':
+        case '$':
+            ++i;
+            break;
+        case '\\': {
+            if (i + 1 >= p.size()) {
+                return {};
+            }
+            const char c = p[i + 1];
+            if (std::string_view("wWsSdDbBAzZtrfvae<>`'").find(c) == std::string_view::npos) {
+                if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+                    return {}; // `\Q`, `\x41`, a back-reference
+                }
+                literal = c;
+            }
+            i += 2;
+            break;
+        }
+        default:
+            literal = p[i++];
+        }
+        bool repeats = false;
+        bool unbounded = false;
+        const auto quantified = i < p.size() ? quantifier(p, i, repeats, unbounded) : 0;
+        const bool once = quantified == 0 || p[i] == '+'; // else it may be there no time at all
+        if (literal && once) {
+            run += *literal;
+        }
+        if (!literal || quantified > 0) {
+            end_run();
+        }
+        i += quantified;
+        if (quantified > 0 && i < p.size() && (p[i] == '?' || p[i] == '+')) {
+            ++i; // lazy / possessive
+        }
+    }
+    end_run();
+    return best;
+}
 
 std::expected<void, std::string> check_regex(std::string_view p) {
     std::vector<Frame> frames{Frame{}};
@@ -137,22 +257,10 @@ std::expected<void, std::string> check_regex(std::string_view p) {
             last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};
             i += 2;
             continue;
-        case '[': {
-            const auto start = i;
-            ++i;
-            if (i < p.size() && p[i] == '^') {
-                ++i;
-            }
-            if (i < p.size() && p[i] == ']') {
-                ++i;
-            }
-            while (i < p.size() && p[i] != ']') {
-                i += p[i] == '\\' ? 2U : 1U;
-            }
-            ++i;
-            last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = start};
+        case '[':
+            last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};
+            i = class_end(p, i);
             continue;
-        }
         case '(':
             frames.push_back(Frame{.open = i, .unbounded = false});
             i = group_body(p, i);

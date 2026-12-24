@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <optional>
 
 namespace lol::agent {
 
@@ -57,6 +58,12 @@ bool ToolSet::visible(std::string_view name) const {
     return allow_.empty() || allow_.contains(key);
 }
 
+bool ToolSet::offers(std::string_view name) const {
+    const auto is = [name](const provider::ToolDef& def) { return def.name == name; };
+    return visible(name) && (std::ranges::any_of(base_defs_, is) ||
+                             std::ranges::any_of(local_, is, &LocalTool::def));
+}
+
 const LocalTool* ToolSet::local(std::string_view name) const {
     const auto key = fold(name);
     auto it =
@@ -91,24 +98,48 @@ bool ToolSet::own_bound(const provider::ToolCall& call) const {
     return t != nullptr ? t->own_bound : base_.own_bound(call);
 }
 
-boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& call,
-                                                  const CallContext& ctx) {
-    if (auto why = refused_.find(fold(call.name)); why != refused_.end()) {
-        co_return CallOutcome{provider::ToolResult{call.id, why->second, true}};
-    }
-    if (!visible(call.name)) {
+// The base's reason when it has one (no forge here), else what the agent does have.
+CallOutcome ToolSet::refusal(const provider::ToolCall& call,
+                             std::span<const std::string> callable) const {
+    auto why = base_.why_not(call.name);
+    if (why.empty()) {
         std::string names;
-        for (const auto& d : defs()) {
-            names += names.empty() ? d.name : ", " + d.name;
+        for (const auto& name : callable) {
+            names += names.empty() ? name : ", " + name;
         }
-        co_return CallOutcome{
-            provider::ToolResult{
-                call.id,
-                std::format(
-                    "tool {} is not available to this agent; available: {}", call.name, names),
-                true},
-            true};
+        why =
+            std::format("tool {} is not available to this agent; available: {}", call.name, names);
     }
+    return CallOutcome{provider::ToolResult{call.id, std::move(why), true}, true};
+}
+
+boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& asked,
+                                                  const CallContext& ctx) {
+    if (auto why = refused_.find(fold(asked.name)); why != refused_.end()) {
+        co_return CallOutcome{provider::ToolResult{asked.id, why->second, true}};
+    }
+    std::optional<provider::ToolCall> renamed;
+    if (!offers(asked.name)) {
+        std::vector<std::string> callable;
+        for (auto& d : defs()) {
+            callable.push_back(std::move(d.name));
+        }
+        // What the base came to offer since (the first MCP server, added during the run) is called
+        // by name at once: the list the model sees stays as it is until the next run.
+        for (auto& d : base_.defs()) {
+            if (visible(d.name) &&
+                !std::ranges::contains(base_defs_, d.name, &provider::ToolDef::name)) {
+                callable.push_back(std::move(d.name));
+            }
+        }
+        const auto meant = tools::meant_name(callable, asked.name);
+        if (!meant) {
+            co_return refusal(asked, callable);
+        }
+        renamed = asked;
+        renamed->name = *meant;
+    }
+    const auto& call = renamed ? *renamed : asked;
     if (const auto* t = local(call.name); t != nullptr) {
         // The same repair as every registry tool: aliases (`subagent_type` → `role`), coercion,
         // validation with a `Try:` that teaches the fix.

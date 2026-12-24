@@ -1,5 +1,6 @@
 #include "lol/ui/repl.hpp"
 
+#include "lol/ui/terminal.hpp"
 #include "lol/ui/text.hpp"
 
 #include <isocline.h>
@@ -11,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -34,6 +37,15 @@ constexpr long kLeft = IC_KEY_UP + 2;
 constexpr long kRight = IC_KEY_UP + 3;
 constexpr long kCtrlL = 12;
 constexpr long kF1 = IC_KEY_UP + 11; // isocline's tty.h: KEY_F1 = KEY_VIRT + 11
+
+constexpr long kHistoryKept = 200; // isocline takes no more
+
+// Until it is told so, isocline's history has room for no line at all, and told again it forgets
+// those it has. Without a file: what was typed stays in this process.
+void open_history() {
+    static std::once_flag once;
+    std::call_once(once, [] { ic_set_history(nullptr, kHistoryKept); });
+}
 
 std::string_view trim_left(std::string_view s) noexcept {
     const auto b = s.find_first_not_of(" \t");
@@ -134,6 +146,16 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
     return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{text}};
 }
 
+std::vector<std::string> asked_rows(std::string_view line, const Style& style) {
+    std::vector<std::string> out(1);
+    const auto shown = text::sanitize(line); // outlives the views lines() returns
+    for (const auto l : text::lines(shown)) {
+        out.push_back(style.paint(Tone::dim, out.size() == 1 ? "❯ " : "  ") +
+                      style.paint(Tone::bold, l));
+    }
+    return out;
+}
+
 bool can_edit(const char* term) noexcept {
     // isocline's own rule (term_is_interactive), an empty TERM included.
     return term == nullptr ||
@@ -215,8 +237,20 @@ void complete_hook(ic_completion_env_t* cenv, const char* prefix) {
     }
 }
 
-void highlight_hook(ic_highlight_env_t* /*henv*/, const char* input, void* arg) {
-    static_cast<Repl*>(arg)->on_input(input);
+// Before it draws, with `row` -1, and after.
+long rows_hook(const char* input, long rows, long row, long col, void* arg) {
+    auto* repl = static_cast<Repl*>(arg);
+    const auto count = static_cast<std::size_t>(rows);
+    if (row < 0) {
+        return static_cast<long>(repl->on_draw(input, count));
+    }
+    repl->on_drawn(count,
+                   {.row = static_cast<std::size_t>(row), .col = static_cast<std::size_t>(col)});
+    return rows;
+}
+
+void cursor_hook(long row, long /*col*/, void* arg) {
+    static_cast<Repl*>(arg)->on_cursor(static_cast<std::size_t>(row));
 }
 
 ic_key_action_t key_hook(long key, const char* input, void* arg) {
@@ -259,18 +293,21 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_enable_brace_matching(false);
     ic_enable_brace_insertion(false); // a prompt is prose: `(` must not grow a `)`
     ic_enable_beep(false);
+    // What Tab's menu has marked and Ctrl-R found: isocline's near-white cannot be read on a light
+    // window.
+    ic_style_def("ic-emphasis", "b");
+    ic_style_def("ic-diminish", "");
     ic_enable_multiline(true);
     // Once it has begun, a key or a paste mark may come in pieces, over a slow line: a paste whose
     // mark is given up on is keys, and its first line break sends it. isocline takes no wait over
     // 1 s. Only a lone Esc is told by the short wait.
     ic_set_tty_esc_delay(100, 1000);
-    if (!repl->options_.history.empty()) {
-        ic_set_history(repl->options_.history.c_str(), repl->options_.history_max);
-    }
+    open_history();
     ic_set_default_completer(&complete_hook, repl.get());
-    ic_set_default_highlighter(&highlight_hook, repl.get());
     ic_set_key_handler(&key_hook, repl.get());
     ic_set_paste_handler(&paste_hook, repl.get());
+    ic_set_rows_handler(&rows_hook, repl.get());
+    ic_set_cursor_handler(&cursor_hook, repl.get());
     if (const auto& typed = repl->options_.typed;
         !typed.empty() && !ic_add_typed(typed.data(), static_cast<long>(typed.size()))) {
         repl->note("what you typed before the prompt was there is too long: type it again");
@@ -279,9 +316,10 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
 }
 
 Repl::~Repl() {
+    ic_set_cursor_handler(nullptr, nullptr);
+    ic_set_rows_handler(nullptr, nullptr);
     ic_set_paste_handler(nullptr, nullptr);
     ic_set_key_handler(nullptr, nullptr);
-    ic_set_default_highlighter(nullptr, nullptr);
     ic_set_default_completer(nullptr, nullptr);
     g_repl_live.store(false);
 }
@@ -296,15 +334,28 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
     return complete(before_cursor, source_);
 }
 
-void Repl::on_input(std::string_view input) {
+std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
     if (input != typed_) { // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
     }
-    if (auto r = screen_.input_changed(input); !r) {
+    const auto room = screen_.editor_draws(input, rows);
+    if (!room) {
+        const std::scoped_lock lock{mutex_};
+        screen_error_ = room.error();
+    }
+    return room.value_or(rows);
+}
+
+void Repl::on_drawn(std::size_t rows, Cell cursor) {
+    if (auto r = screen_.editor_drew(rows, cursor); !r) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
     }
+}
+
+void Repl::on_cursor(std::size_t row) {
+    screen_.cursor_at(row);
 }
 
 const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {
@@ -313,6 +364,17 @@ const std::string& Repl::on_paste(std::string_view bytes, std::string_view input
         pasted_ = pastes_.keep(std::move(pasted_));
     }
     return pasted_;
+}
+
+void Repl::remember(std::string_view line) {
+    auto text = clean_paste(line);
+    if (!shows_whole(text)) {
+        if (classify(text, {}).kind != Input::Kind::prompt) {
+            return; // behind a mark it would be a command no more
+        }
+        text = pastes_.keep(std::move(text));
+    }
+    ic_history_add(text.c_str());
 }
 
 void Repl::note(std::string_view text) {
@@ -360,7 +422,7 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
                 return KeyAction::replace;
             }
         }
-        return KeyAction::pass; // the editor walks the history
+        return KeyAction::pass; // the editor moves in the text, then walks the history
     case kCtrlO:
         handler_.key(ReplKey::expand_tool);
         return KeyAction::handled;
@@ -396,7 +458,12 @@ std::expected<void, Error> Repl::run() {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
+        std::optional<EditorMode> mode;
+        if (editing) {
+            mode.emplace();
+        }
         char* raw = ic_readline("");
+        mode.reset();
         // Without its editor isocline has no text for an empty line either.
         const bool closed =
             raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
@@ -430,12 +497,7 @@ std::expected<void, Error> Repl::run() {
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }
-        std::vector<std::string> echo;
-        const auto shown = text::sanitize(line); // outlives the views lines() returns
-        for (const auto l : text::lines(shown)) {
-            echo.push_back(style.paint(Tone::dim, echo.empty() ? "❯ " : "  ") + std::string{l});
-        }
-        if (auto r = screen_.print(echo); !r) {
+        if (auto r = screen_.print(asked_rows(line, style)); !r) {
             return r;
         }
         handler_.submit(std::move(input));

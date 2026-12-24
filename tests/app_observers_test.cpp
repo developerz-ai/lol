@@ -1,4 +1,5 @@
 #include "lol/app/observers.hpp"
+#include "lol/os/process.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
@@ -12,9 +13,11 @@
 #include <array>
 #include <chrono>
 #include <ctime>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace lol;
 using namespace lol::app;
@@ -93,6 +96,31 @@ TEST_CASE("app ledger: an estimated cost marks the total, it does not blank it",
     CHECK_FALSE(ledger.totals().cost_usd);
 }
 
+TEST_CASE("app ledger: a run that goes on has its models from before, the cap has not", "[app]") {
+    Ledger ledger(10.0, {}, {});
+    store::UsageTotal a;
+    a.model = "p/a";
+    a.cost_usd = 4.0;
+    store::UsageTotal c;
+    c.model = "p/c";
+    c.tokens.in = 20;
+    const std::vector<store::UsageTotal> before{a, c};
+    ledger.begin_run(before);
+    CHECK_FALSE(ledger.run_estimated());
+    ledger.on_usage(spent("p/a", 1.0, false));
+    CHECK(ledger.by_model() == "models: a $5.00 · c 20 tok");
+    CHECK(ledger.totals().cost_usd == 1.0);
+    CHECK(ledger.left_usd() == 9.0);
+
+    ledger.on_usage(spent("p/b", 0.5, true));
+    CHECK(ledger.run_estimated());
+    ledger.begin_run(); // the next one is not
+    CHECK_FALSE(ledger.run_estimated());
+    CHECK(ledger.totals().estimated);
+    ledger.begin_run(before, true);
+    CHECK(ledger.run_estimated());
+}
+
 namespace {
 
 struct Pipe {
@@ -101,11 +129,34 @@ struct Pipe {
 
     explicit Pipe(int flags) {
         std::array<int, 2> fds{-1, -1};
-        REQUIRE(::pipe2(fds.data(), O_CLOEXEC | flags) == 0);
+        REQUIRE(lol::os::pipe2(fds.data(), O_CLOEXEC | flags) == 0);
         out = tools::UniqueFd{fds[0]};
         in = tools::UniqueFd{fds[1]};
     }
 };
+
+// How many bytes an empty pipe takes before a writer waits.
+int capacity_of(const Pipe& pipe) {
+#if defined(__APPLE__)
+    // It grows from 512 bytes as it is written to, and has no call that says how far.
+    const int flags = ::fcntl(pipe.in.get(), F_GETFL);
+    REQUIRE(::fcntl(pipe.in.get(), F_SETFL, flags | O_NONBLOCK) == 0);
+    std::array<char, 512> some{};
+    int holds = 0;
+    while (::write(pipe.in.get(), some.data(), some.size()) == std::ssize(some)) {
+        holds += static_cast<int>(some.size());
+    }
+    for (int left = holds; left > 0;) {
+        const auto n = ::read(pipe.out.get(), some.data(), some.size());
+        REQUIRE(n > 0);
+        left -= static_cast<int>(n);
+    }
+    REQUIRE(::fcntl(pipe.in.get(), F_SETFL, flags) == 0);
+    return holds;
+#else
+    return ::fcntl(pipe.in.get(), F_SETPIPE_SZ, 4096); // a page, whatever its size
+#endif
+}
 
 } // namespace
 
@@ -140,7 +191,7 @@ TEST_CASE("app: stdout and stderr take turns on one pipe, and do not wait for ea
     CAPTURE(merged);
     Pipe out{0};
     Pipe err{0};
-    const int holds = ::fcntl(out.in.get(), F_SETPIPE_SZ, 4096); // a page, whatever its size
+    const int holds = capacity_of(out);
     REQUIRE(holds > 0);
     const std::string first(5UZ * static_cast<std::size_t>(holds), 'a');
     const std::string second(merged ? first.size() : 1, 'b');

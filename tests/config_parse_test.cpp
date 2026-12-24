@@ -25,6 +25,7 @@ std::string error_of(std::string_view text) {
     auto parsed = parse(text, "config.toml");
     REQUIRE_FALSE(parsed.has_value());
     CHECK(parsed.error().code == Code::invalid);
+    CHECK_FALSE(parsed.error().fix.empty()); // what to do next, whatever is wrong
     return parsed.error().message;
 }
 

@@ -176,6 +176,23 @@ void each_object(const boost::json::object& o, std::string_view key, Each each) 
     }
 }
 
+// Who answers for a gateway's model, and in which format to ask (multi-ai-router's rows:
+// `resolved_model` on an alias, `owned_by` = the provider of an account behind it,
+// `preferred_dialect`).
+void read_gateway_row(const boost::json::object& m, ModelInfo& info) {
+    const auto owner = json::string_at(m, "owned_by");
+    info.stands_for = json::string_at(m, "resolved_model");
+    if (info.stands_for.empty() && !says_vendor(info.id) && says_vendor(owner)) {
+        info.stands_for = owner;
+    }
+    info.dialect = dialect_from_string(json::string_at(m, "preferred_dialect"));
+    if (!info.dialect && (owner == "openai-oauth" || owner == "openai-api")) {
+        // Before it said so itself (2.97): an OpenAI account's sealed reasoning comes back, and
+        // with it the prompt cache of a tool loop, only in Anthropic's format.
+        info.dialect = Dialect::anthropic;
+    }
+}
+
 std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
     ModelInfo info{.id = std::string{json::string_at(m, "id")}};
     if (info.id.empty()) {
@@ -215,6 +232,9 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
         }
     }
     info.billing = json::string_at(m, "billing_class");
+    if (!info.billing.empty()) {
+        read_gateway_row(m, info);
+    }
     if (const auto* p = json::object_at(m, "pricing")) { // OpenRouter
         info.pricing = read_prices(*p, kOpenRouterPrices);
         info.price_varies = std::min(json::number_at(*p, kOpenRouterPrices.in).value_or(0),
@@ -773,6 +793,12 @@ boost::json::value to_json(const ModelInfo& m) {
     if (!m.billing.empty()) {
         o["billing"] = m.billing;
     }
+    if (!m.stands_for.empty()) {
+        o["stands_for"] = m.stands_for;
+    }
+    if (m.dialect) {
+        o["dialect"] = to_string(*m.dialect);
+    }
     if (m.thinking_form) {
         o["thinking_form"] = *m.thinking_form == ThinkingForm::adaptive ? "adaptive" : "budget";
     }
@@ -793,7 +819,9 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .max_output = json::int_at(*o, "max_output").value_or(0),
                 .created = json::int_at(*o, "created").value_or(0),
                 .unfit = std::string{json::string_at(*o, "unfit")},
-                .billing = std::string{json::string_at(*o, "billing")}};
+                .billing = std::string{json::string_at(*o, "billing")},
+                .stands_for = std::string{json::string_at(*o, "stands_for")},
+                .dialect = dialect_from_string(json::string_at(*o, "dialect"))};
     if (const auto* p = json::object_at(*o, "pricing")) {
         m.pricing = read_prices(*p, kStoredPrices);
         if (m.pricing) {

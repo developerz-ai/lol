@@ -15,6 +15,7 @@ namespace {
 constexpr std::string_view kHead = "[unchanged: the same ";
 constexpr std::string_view kBytes = " bytes as this call brought ";
 constexpr std::string_view kStep = " step"; // or steps
+constexpr std::string_view kInReply = " bytes as the same call above in this reply]";
 constexpr std::string_view kAbove = " above, still there: read them there]";
 constexpr std::string_view kGone =
     "[unchanged then, and gone since with the older messages: call it again if you need it]";
@@ -71,7 +72,7 @@ struct Line {
     std::size_t from = 0; // in the text it is in
     std::size_t size = 0;
     std::size_t bytes = 0;
-    std::size_t steps = 0;
+    std::size_t steps = 0; // 0: in the same message
 };
 
 // The next line at `from` or later. Only one that starts a line of its own counts: a file that
@@ -93,8 +94,9 @@ std::optional<Line> next_line(std::string_view text, std::size_t from) {
             rest.remove_prefix(there ? expected.size() : 0);
             return there;
         };
-        if (number(line.bytes) && word(kBytes) && number(line.steps) && word(kStep) &&
-            (word("s") || true) && word(kAbove)) {
+        if (number(line.bytes) &&
+            (word(kInReply) || (word(kBytes) && number(line.steps) && word(kStep) &&
+                                (word("s") || true) && word(kAbove)))) {
             line.size = text.size() - at - rest.size();
             return line;
         }
@@ -102,9 +104,13 @@ std::optional<Line> next_line(std::string_view text, std::size_t from) {
     return std::nullopt;
 }
 
-// The message `steps` steps above the results in message `at`; nullopt = it is no longer there.
+// The message `steps` steps above the results in message `at`, itself for none; nullopt = it is no
+// longer there.
 std::optional<std::size_t>
 steps_above(const provider::Messages& history, std::size_t at, std::size_t steps) {
+    if (steps == 0) {
+        return at;
+    }
     for (auto i = at; i-- > 0;) {
         if (history[i].role == provider::Role::tool && steps == 0) {
             return i;
@@ -165,15 +171,16 @@ std::optional<std::size_t> Brought::steps_to(const provider::Messages& history,
 
 std::string repeat_line(std::size_t bytes, std::size_t steps) {
     if (steps == 0) {
-        return std::format("{}{} bytes as the same call above in this reply]", kHead, bytes);
+        return std::format("{}{}{}", kHead, bytes, kInReply);
     }
     return std::format(
         "{}{}{}{}{}{}{}", kHead, bytes, kBytes, steps, kStep, steps == 1 ? "" : "s", kAbove);
 }
 
-std::vector<Repeated> repeated_in(const provider::Messages& history, std::size_t from) {
+std::vector<Repeated>
+repeated_in(const provider::Messages& history, std::size_t from, std::size_t to) {
     std::vector<Repeated> out;
-    for (auto i = from; i < history.size(); ++i) {
+    for (auto i = from; i < to; ++i) {
         for (const auto& part : history[i].parts) {
             const auto* r = std::get_if<provider::ToolResult>(&part);
             if (r == nullptr) {

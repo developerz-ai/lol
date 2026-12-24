@@ -1,5 +1,6 @@
 // What a run shows while it works and when it ends: the status line, the flight map, the agent
 // rows, the pulse, the title, the done report; in the REPL and for -p.
+#include "../support/platform.hpp"
 #include "support/repl.hpp"
 
 #include <boost/json/parse.hpp>
@@ -75,10 +76,10 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     CHECK(repl.shows("● main"));
 
     repl.mark();
-    repl.press("\x13"); // Ctrl-S: a pulse, and its estimate is the status line's from now on
+    repl.press("\x13"); // Ctrl-S: a pulse
     REQUIRE(repl.shows("now     worker:1 at the gate"));
-    CHECK(repl.shows("(±15)"));
-    CHECK(repl.shows("m–1h")); // 45 ± 15 minutes, on the status line
+    CHECK(repl.shows("ETA     ?")); // without a pace the model's 45 minutes are a guess
+    CHECK_FALSE(repl.out().contains("(±15)"));
     CHECK(repl.asked_with("Write a progress pulse") == 1);
     CHECK(repl.asked_with("in_progress: two") == 1); // from the run's state
 
@@ -167,19 +168,20 @@ TEST_CASE("e2e: -p writes its pulses to stderr, and stdout stays the report", "[
     const Gate gate{"", "step"};
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("REPORT-TEXT")}}});
     model.judge({ScriptedModel::met()});
-    model.pulse("done PULSE-DONE\nnow b\nnext c\nETA ~10 min (±5)");
+    model.pulse("done nothing finished yet\nnow PULSE-NOW\nnext c\nETA ~10 min (±5)");
     Repl world{model};
     world.world().set("LOL_TEST_PULSE_S=1");
     const Gate here{world.root(), "step"};
     auto child = world.world().start(world.root(), {"-p", "go"}, /*pty=*/false);
     REQUIRE(child.has_value());
-    const bool pulsed = child->read_until(60s, [&] { return child->err().contains("PULSE-DONE"); });
+    const bool pulsed = child->read_until(60s, [&] { return child->err().contains("PULSE-NOW"); });
     here.open();
     const auto exit = child->wait(60s);
     INFO(child->err());
     CHECK(pulsed);
     CHECK(exit.transform([](const auto& e) { return e.code; }) == 0);
-    CHECK_FALSE(child->out().contains("PULSE-DONE"));
+    CHECK_FALSE(child->err().contains("nothing finished yet")); // no item ticked off: not known
+    CHECK_FALSE(child->out().contains("PULSE-NOW"));
     CHECK(child->out().contains("REPORT-TEXT"));
 }
 
@@ -192,11 +194,13 @@ TEST_CASE("e2e: -p goes on when its stderr takes nothing", "[e2e]") {
     Repl world{model};
     world.world().set("LOL_TEST_PULSE_S=1");
     const Gate here{world.root(), "step"};
-    auto child = Child::spawn(
-        {.argv = {"/bin/sh", "-c", R"(exec "$0" -p go 2>/dev/full)", lol_binary().string()},
-         .cwd = world.root(),
-         .env = world.world().env(),
-         .stdin_data = {}});
+    auto child = Child::spawn({.argv = {"/bin/sh",
+                                        "-c",
+                                        std::format(R"(exec "$0" -p go 2{})", lol::test::kFullDisk),
+                                        lol_binary().string()},
+                               .cwd = world.root(),
+                               .env = world.world().env(),
+                               .stdin_data = {}});
     REQUIRE(child.has_value());
     CHECK(child->read_until(60s, [&] { return world.asked_with("Write a progress pulse") > 0; }));
     (void)child->wait_for_output("\x01never\x01", 1s); // the pulse is written meanwhile

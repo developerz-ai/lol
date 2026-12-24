@@ -3,6 +3,8 @@
 // A fresh directory per test, removed with everything in it when the object dies. Shared by every
 // module's tests; module-specific doubles live next to it as tests/support/<module>_fakes.hpp.
 
+#include <unistd.h>
+
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
@@ -16,7 +18,9 @@ public:
     // Creates <system temp>/lol-test-XXXXXX; throws std::filesystem::filesystem_error on failure,
     // which fails the calling test with the path and the errno.
     TempDir() {
-        std::string pattern = (std::filesystem::temp_directory_path() / "lol-test-XXXXXX").string();
+        std::string pattern =
+            (std::filesystem::canonical(std::filesystem::temp_directory_path()) / "lol-test-XXXXXX")
+                .string(); // canonical: macOS's lies below a symlink, and lol gives real paths back
         if (::mkdtemp(pattern.data()) == nullptr) {
             throw std::filesystem::filesystem_error(
                 "mkdtemp", pattern, std::error_code(errno, std::generic_category()));

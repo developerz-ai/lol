@@ -21,6 +21,13 @@ std::int64_t ns_of(const timespec& t) {
     return (static_cast<std::int64_t>(t.tv_sec) * kNs) + t.tv_nsec;
 }
 
+std::string lowered(std::string text) {
+    for (char& c : text) {
+        c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return text;
+}
+
 std::string file_stamp(const struct stat& st) {
     return std::format("f {} {} {} {} {}",
                        static_cast<std::uint64_t>(st.st_dev),
@@ -114,12 +121,17 @@ FileWatch::FileWatch(std::vector<Watched> paths) : paths_(std::move(paths)) {
 
 std::vector<fs::path> FileWatch::changed() {
     std::vector<fs::path> out;
-    std::unordered_set<std::string> told; // a path watched twice is reported once
+    // A path watched twice is reported once. So is one file under two names that differ in case
+    // only, where the file system ignores that (a Mac's): what was there and is there is the same.
+    std::unordered_set<std::string> told;
     for (std::size_t i = 0; i < paths_.size(); ++i) {
         auto now = stamp_of(paths_[i]);
         if (now != stamps_[i]) {
+            auto path = paths_[i].path.string();
+            auto file = lowered(path) + '\0' + stamps_[i] + '\0' + now;
             stamps_[i] = std::move(now);
-            if (told.insert(paths_[i].path.string()).second) {
+            const bool again = !told.insert(std::move(path)).second;
+            if (told.insert(std::move(file)).second && !again) {
                 out.push_back(paths_[i].path);
             }
         }

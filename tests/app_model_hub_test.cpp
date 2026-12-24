@@ -2,15 +2,18 @@
 // where prices come from, and that --max-cost still refuses what has none.
 
 #include "lol/app/list_refresher.hpp"
+#include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/refs.hpp"
+#include "lol/config/scrub.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/ui/format.hpp"
 
 #include "support/agent_fakes.hpp"
 #include "support/provider_fakes.hpp"
+#include "support/temp_dir.hpp"
 
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
@@ -21,6 +24,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
@@ -35,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -90,6 +95,9 @@ public:
         if (url.contains("models.dev")) {
             co_return response(503, "down"); // every price below is the router's own
         }
+        if (url.ends_with("/key")) {
+            co_return response(200, R"({"data":{"limit":50,"limit_remaining":41.7}})");
+        }
         if (url.contains("/providers")) {
             if (pool_hangs) {
                 boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
@@ -119,7 +127,7 @@ public:
     }
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+    stream(net::Request request, net::OnChunk on_chunk) override {
         const bool anthropic = has(request, "anthropic-version");
         requests.push_back(std::move(request));
         if (auto hook = std::exchange(on_stream, nullptr)) {
@@ -167,19 +175,19 @@ struct Rig {
     provider::Catalog catalog{net, kv, clock};
     Usage usage;
     agent::test::RecordingObserver seen;
+    std::string base{kBase};
     std::string key = "not-a-key";
     std::string printed = "token-1"; // by a `!command` key
     int renewed = 0;
     std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
-    std::chrono::milliseconds pool_wait = std::chrono::minutes{1};
+    std::function<void(const std::string&)> on_stale;
     config::KeyResolver keys{
         [](std::string_view) -> std::optional<std::string> { return {}; },
         [this](std::string_view) -> std::expected<std::string, config::Error> { return printed; }};
 
     app::ModelHub hub(bool priced_only) {
         return app::ModelHub{
-            {config::Provider{
-                .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = key}},
+            {config::Provider{.name = "openrouter", .profile = "", .url = base, .key = key}},
             keys,
             app::HubDeps{.transport = net,
                          .cache = kv,
@@ -190,9 +198,9 @@ struct Rig {
                          .priced_only = priced_only,
                          .observer = &seen,
                          .on_new_key = [this] { ++renewed; },
+                         .on_stale = on_stale,
                          .roll = [] { return 0.0; },
-                         .list_wait = list_wait,
-                         .pool_wait = pool_wait}};
+                         .list_wait = list_wait}};
     }
 };
 
@@ -235,28 +243,298 @@ TEST_CASE("hub: a router that speaks both lists plain ids with prices", "[app][p
     CHECK(claude_at->dialect == provider::Dialect::anthropic);
 }
 
-TEST_CASE("hub: a gateway's slow pool status does not hold up its model list", "[app][provider]") {
-    // Proves: the status is asked for, given up after the hub's pool wait, and the list comes.
+TEST_CASE("hub: a gateway's pool status holds up no list and no request, its owner reads it later",
+          "[app][provider]") {
+    // Failure first: the first request of every run waited up to 2 s for a line of the status bar.
     Rig r;
-    r.pool_wait = std::chrono::milliseconds{50};
+    r.base = "https://router.example.com/v1";
     r.net.gateway = true;
-    r.net.pool_hangs = true;
+    r.net.pool_hangs = true; // for a minute: a wait for it would show
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& provider) { told.push_back(provider); };
     auto hub = r.hub(false);
     const auto asked_pool = [&r] {
         return std::ranges::count_if(
             r.net.requests, [](const net::Request& q) { return q.url.contains("/providers"); });
     };
-    for (int warm = 0; warm < 2; ++warm) {
-        INFO(warm);
-        const auto before = asked_pool();
-        const auto start = std::chrono::steady_clock::now();
-        const auto models = run(hub.models("openrouter"));
-        REQUIRE(models.has_value());
-        CHECK_FALSE(models->empty());
-        // Between the wait given here and the product's 2 s: it is this one that ended.
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds{1500});
-        CHECK(asked_pool() == before + 1); // the status that hangs was asked, and not waited out
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(asked_pool() == 0);
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+    CHECK_FALSE(told.empty());
+    told.clear();
+
+    r.net.pool_hangs = false;
+    // What its owner does in the background; models.dev is down here, the pool is read all the
+    // same.
+    std::ignore = run(hub.refresh("openrouter"));
+    CHECK(asked_pool() == 1);
+    CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    std::ignore = run(hub.refresh("openrouter"));
+    CHECK(asked_pool() == 1); // just read; an outage reads it again
+    CHECK(told.empty());
+
+    // It changes as it is spent: a reply minutes later has it read again.
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(told.empty());
+    r.clock.advance(std::chrono::minutes{5});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK_FALSE(told.empty());
+    CHECK(asked_pool() == 1); // by its owner, never on the way of a request
+    std::ignore = run(hub.refresh("openrouter"));
+    CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: OpenRouter is asked what is left of the key's credit, and nobody else is",
+          "[app][provider]") {
+    for (const bool openrouter : {true, false}) {
+        Rig r;
+        if (!openrouter) {
+            r.base = "https://llm.example.com/v1"; // no gateway either: it has nothing to say
+        }
+        std::vector<std::string> told;
+        r.on_stale = [&](const std::string& provider) { told.push_back(provider); };
+        auto hub = r.hub(false);
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+        CHECK(told.empty() != openrouter);
+        std::ignore = run(hub.refresh("openrouter"));
+        const auto account = std::ranges::count_if(r.net.requests, [](const net::Request& q) {
+            return q.url.ends_with("/key") || q.url.ends_with("/providers");
+        });
+        CHECK(account == (openrouter ? 1 : 0));
+        const auto left = r.gauge.reading("openrouter");
+        REQUIRE(left.has_value() == openrouter);
+        if (openrouter) {
+            CHECK(r.net.requests.back().url == "https://openrouter.ai/api/v1/key");
+            CHECK(must(left).label == "$41.70 of $50 left");
+        }
     }
+}
+
+namespace {
+
+// multi-ai-router: many vendors behind one address, one row per model, no word of its own on
+// models.dev. Rows as routes/v1/models.ts writes them for a Bearer key.
+constexpr std::string_view kGatewayRows = R"json({"object":"list","data":[
+  {"id":"gpt-6.2-sol","object":"model","created":1765000000,"owned_by":"openai-oauth",
+   "reasoning":{"supported":true,"effort":["low","medium","high"]},
+   "billing_class":"subscription","billing_classes":["subscription"]},
+  {"id":"glm-5.4","object":"model","created":1765000000,"owned_by":"zai",
+   "billing_class":"metered","billing_classes":["metered"]},
+  {"id":"glm-plan","object":"model","created":1765000000,"owned_by":"zai",
+   "preferred_dialect":"anthropic","billing_class":"subscription"},
+  {"id":"gpt-chat","object":"model","created":1765000000,"owned_by":"openai-oauth",
+   "preferred_dialect":"openai-chat","billing_class":"subscription"},
+  {"id":"sonnet","object":"model","created":1765000000,"owned_by":"anthropic-oauth",
+   "resolved_model":"claude-sonnet-5-5","billing_class":"subscription"},
+  {"id":"coder","object":"model","created":1765000000,"owned_by":"openai-compatible",
+   "resolved_model":"deepseek-flash","billing_class":"metered"},
+  {"id":"flash-x","object":"model","created":1765000000,"owned_by":"zai",
+   "billing_class":"metered"},
+  {"id":"house-model","object":"model","created":1765000000,"owned_by":"openai-compatible",
+   "billing_class":"metered"}]})json";
+
+struct Gateway final : provider::Transport {
+    std::vector<net::Request> calls; // to a model
+    std::vector<std::string> asked;  // every other path
+    std::vector<net::Header> says;   // on each reply
+    std::string anthropic = "router/sealed_tool_call.sse";
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request request) override {
+        asked.push_back(request.url);
+        const bool list = request.url.ends_with("/v1/models");
+        co_return list ? response(200, std::string{kGatewayRows}) : response(503, "none");
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request request, net::OnChunk on_chunk) override {
+        const bool messages = request.url.ends_with("/messages");
+        calls.push_back(std::move(request));
+        auto reply = fixture(messages ? std::string_view{anthropic} : "zai/tool_call.sse");
+        (void)on_chunk(std::span<const char>(reply.body.data(), reply.body.size()));
+        reply.body.clear();
+        reply.headers.insert(reply.headers.end(), says.begin(), says.end());
+        co_return reply;
+    }
+};
+
+struct GatewayRig {
+    Gateway net;
+    MemoryKv kv;
+    FakeClock clock;
+    provider::FuelGauge gauge;
+    provider::Catalog catalog{net, kv, clock};
+    config::KeyResolver keys{
+        [](std::string_view) -> std::optional<std::string> { return {}; },
+        [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
+    app::ModelHub hub{
+        {config::Provider{
+            .name = "mar", .profile = "", .url = "https://router.example.com", .key = "k"}},
+        keys,
+        app::HubDeps{.transport = net,
+                     .cache = kv,
+                     .clock = clock,
+                     .gauge = gauge,
+                     .catalog = catalog,
+                     .roll = [] { return 0.0; }}};
+
+    // One more step of a tool loop: the reply and its result join the history.
+    void step(provider::Request& request) {
+        RecordingSink sink;
+        auto reply = run(hub.stream(request, sink));
+        REQUIRE(reply.has_value());
+        provider::Message results{.role = provider::Role::tool};
+        for (const auto& part : reply->parts) {
+            if (const auto* call = std::get_if<provider::ToolCall>(&part)) {
+                results.parts.emplace_back(
+                    provider::ToolResult{.call_id = call->id, .content = "ok"});
+            }
+        }
+        request.messages.push_back(std::move(*reply));
+        request.messages.push_back(std::move(results));
+    }
+};
+
+provider::Request first_step(std::string model) {
+    return {.model = std::move(model),
+            .system = "You are lol.",
+            .messages = {provider::Message{.parts = {provider::Text{"fix the bug"}}}},
+            .tools = {provider::ToolDef{.name = "read", .schema = {{"type", "object"}}}},
+            .agent = "main",
+            .session_secret = "s3cret"};
+}
+
+} // namespace
+
+TEST_CASE("hub: behind a router each model is asked in the format the router says",
+          "[app][provider]") {
+    struct Case {
+        const char* model;
+        const char* path;
+        const char* why;
+    };
+
+    const auto c = GENERATE(
+        Case{"gpt-6.2-sol", "/v1/messages", "an OpenAI account, before the router said formats"},
+        Case{"glm-5.4", "/v1/chat/completions", "nothing said: by the name"},
+        Case{"glm-plan", "/v1/messages", "its word beats the name"},
+        Case{"gpt-chat", "/v1/chat/completions", "its word beats the account"},
+        Case{"sonnet", "/v1/messages", "an alias, by what it stands for"},
+        Case{"coder", "/v1/chat/completions", "an alias of another vendor's"});
+    CAPTURE(c.model, c.why);
+    GatewayRig r;
+    auto request = first_step(std::string{"mar/"} + c.model);
+    r.step(request);
+    REQUIRE(r.net.calls.size() == 1);
+    CHECK(r.net.calls[0].url == std::string{"https://router.example.com"} + c.path);
+    CHECK(boost::json::parse(r.net.calls[0].body).at("model").as_string() == c.model);
+    // It says how it bills, so it speaks both formats: no test message to find out.
+    CHECK(
+        std::ranges::none_of(r.net.asked, [](const auto& u) { return u.ends_with("/messages"); }));
+}
+
+TEST_CASE("hub: a GPT model on a router's OpenAI account keeps its sealed reasoning",
+          "[app][provider]") {
+    // The router seals each reasoning item to its account and takes it back in this format alone;
+    // without it the vendor's cache ends at the last reply, at every step.
+    GatewayRig r;
+    auto request = first_step("mar/gpt-6.2-sol");
+    for (int i = 0; i < 3; ++i) {
+        r.step(request);
+    }
+    REQUIRE(r.net.calls.size() == 3);
+    const auto sealed = [&](std::size_t call) {
+        const auto body = boost::json::parse(r.net.calls[call].body);
+        std::size_t n = 0;
+        for (const auto& m : body.at("messages").as_array()) {
+            for (const auto& block : m.at("content").as_array()) {
+                n += block.at("type") == "redacted_thinking" &&
+                     block.at("data") == "mrs1.c2VhbGVk.bWFj";
+                n += block.at("type") == "thinking" &&
+                     block.at("signature") == "mrs1.c2VhbGVkLTI.bWFjMg";
+            }
+        }
+        return n;
+    };
+    CHECK(sealed(0) == 0);
+    CHECK(sealed(1) == 2);
+    CHECK(sealed(2) == 4);
+    // As the catalog says it can reason, it is told how much: the router makes "low" of it.
+    CHECK(boost::json::parse(r.net.calls[0].body).at("thinking").at("budget_tokens") == 2048);
+}
+
+TEST_CASE("hub: what an alias stands for decides its quirks", "[app][provider]") {
+    struct Case {
+        const char* model;
+        const char* what;
+    };
+
+    const auto c = GENERATE(Case{"coder", "resolved_model says deepseek"},
+                            Case{"flash-x", "no name says a vendor, but its seller is one"});
+    CAPTURE(c.model, c.what);
+    GatewayRig r;
+    auto request = first_step(std::string{"mar/"} + c.model);
+    r.step(request);
+    auto& parts = request.messages.edit(1).parts; // each edit() is a new copy of the message
+    parts.insert(parts.begin(), provider::Thinking{.text = "look first"});
+    r.step(request);
+    CHECK(r.net.calls[1].body.contains(R"("reasoning_content":"look first")"));
+}
+
+TEST_CASE("hub: the prompt size a price jumps at, where it is worth a compaction",
+          "[app][provider]") {
+    using provider::Pricing;
+    const auto model = [](Pricing pricing, std::string billing = {}) {
+        return provider::ModelInfo{
+            .id = "m", .pricing = std::move(pricing), .billing = std::move(billing)};
+    };
+    // As models.dev lists them on 2026-12-23.
+    const Pricing haiku{.in = 0.1, .out = 0.5, .steps = {{.from = 100'000, .in = 0.5, .out = 2.5}}};
+    const Pricing gpt{.in = 2, .out = 10, .steps = {{.from = 272'000, .in = 4, .out = 15}}};
+    const Pricing qwen{.in = 0.03,
+                       .out = 0.13,
+                       .steps = {{.from = 32'000, .in = 0.1, .out = 0.4},
+                                 {.from = 256'000, .in = 0.2, .out = 0.8}}};
+    const Pricing mild{.in = 0.4, .out = 2.4, .steps = {{.from = 256'000, .in = 0.5, .out = 3}}};
+    CHECK(app::dear_from(model(haiku)) == 100'000);
+    CHECK(app::dear_from(model(gpt)) == 272'000);
+    CHECK(app::dear_from(model(qwen)) == 256'000); // at 32k there is no room to work in
+    CHECK(app::dear_from(model(mild)) == 0);       // a quarter more is no reason to forget
+    CHECK(app::dear_from(model(Pricing{.in = 1, .out = 2})) == 0);
+    CHECK(app::dear_from(provider::ModelInfo{.id = "m"}) == 0);
+    CHECK(app::dear_from(model(haiku, "subscription")) == 0); // no price per token
+    CHECK(app::dear_from(model(haiku, "metered")) == 100'000);
+}
+
+TEST_CASE("hub: a name that says no vendor is learned from the reply, once", "[app][provider]") {
+    GatewayRig r;
+    auto request = first_step("mar/house-model");
+    r.step(request);                              // nothing is known: the generic set
+    auto& parts = request.messages.edit(1).parts; // each edit() is a new copy of the message
+    parts.insert(parts.begin(), provider::Thinking{.text = "look first"});
+    r.step(request);
+    CHECK_FALSE(r.net.calls[1].body.contains("reasoning_content"));
+
+    r.net.says = {{"x-router-served-model", "kimi-k3"}, {"x-router-provider", "kimi"}};
+    r.step(request);
+    r.net.says.clear();
+    r.step(request);
+    CHECK(r.net.calls[3].body.contains(R"("reasoning_content":"look first")"));
+
+    // The next lol knows it from its first request on.
+    GatewayRig next;
+    next.kv.values = r.kv.values;
+    auto again = first_step("mar/house-model");
+    again.messages = request.messages;
+    next.step(again);
+    CHECK(next.net.calls[0].body.contains(R"("reasoning_content":"look first")"));
+
+    // The alias is moved to a model that wants no reasoning back: known from its first reply on.
+    next.net.says = {{"x-router-served-model", "gpt-6.2-sol"}};
+    next.step(again);
+    next.step(again);
+    CHECK_FALSE(next.net.calls[2].body.contains("reasoning_content"));
 }
 
 TEST_CASE("hub: an answer cached by a version that probed wrongly is not used", "[app][provider]") {
@@ -842,6 +1120,8 @@ public:
     OpenRouter& router;
     std::size_t dead_calls = 0;
     std::function<void()> on_dead; // runs once, at the next call to the dead host
+    bool hangs = false;            // it takes the connection and answers nothing, for 5 s
+    bool waited_out = false;       // and somebody waited that long
 
     explicit DeadThenRouter(OpenRouter& r) : router(r) {}
 
@@ -852,13 +1132,19 @@ public:
             if (auto hook = std::exchange(on_dead, nullptr)) {
                 hook();
             }
+            if (hangs) {
+                boost::asio::steady_timer silence(co_await boost::asio::this_coro::executor,
+                                                  std::chrono::seconds{5});
+                co_await silence.async_wait(boost::asio::use_awaitable);
+                waited_out = true;
+            }
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
         }
         co_return co_await router.request(std::move(request));
     }
 
     boost::asio::awaitable<std::expected<net::Response, net::Error>>
-    stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+    stream(net::Request request, net::OnChunk on_chunk) override {
         if (request.url.contains("127.0.0.1:9")) {
             ++dead_calls;
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));
@@ -882,6 +1168,9 @@ struct FailoverRig {
         [](std::string_view) -> std::optional<std::string> { return {}; },
         [](std::string_view) -> std::expected<std::string, config::Error> { return "k"; }};
 
+    bool priced_only = false;
+    std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
+
     app::ModelHub hub(std::vector<config::Fallback> fallbacks,
                       std::string dead_profile = "",
                       provider::RouterListener* listener = nullptr) {
@@ -900,9 +1189,11 @@ struct FailoverRig {
                          .gauge = gauge,
                          .catalog = catalog,
                          .listener = listener != nullptr ? listener : &usage,
+                         .priced_only = priced_only,
                          .observer = &seen,
                          .fallbacks = std::move(fallbacks),
-                         .roll = [] { return 0.0; }}};
+                         .roll = [] { return 0.0; },
+                         .list_wait = list_wait}};
     }
 
     [[nodiscard]] std::vector<std::string> failovers() const {
@@ -1000,7 +1291,7 @@ TEST_CASE("hub: a 401 from an endpoint a reload retired is never sent there agai
         }
 
         boost::asio::awaitable<std::expected<net::Response, net::Error>>
-        stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+        stream(net::Request request, net::OnChunk on_chunk) override {
             streamed.push_back(request.url);
             if (auto hook = std::exchange(on_stream, nullptr)) {
                 hook();
@@ -1120,7 +1411,7 @@ TEST_CASE("hub: a retry after a key renewal takes the chain the config has now",
         }
 
         boost::asio::awaitable<std::expected<net::Response, net::Error>>
-        stream(net::Request request, std::function<bool(std::span<const char>)> on_chunk) override {
+        stream(net::Request request, net::OnChunk on_chunk) override {
             streamed.push_back(request.url);
             if (request.url.contains("alt.example")) {
                 if (auto hook = std::exchange(on_alt, nullptr)) {
@@ -1190,6 +1481,126 @@ TEST_CASE("hub: a renewed key reaches every dialect of the provider", "[app][pro
     CHECK(r.renewed == 1); // before: Anthropic still sent token-1
 }
 
+TEST_CASE("failover: a fallback is asked nothing before a call needs it",
+          "[app][provider][failover]") {
+    // Failure first: its list was read before the first request, so a host that hangs held up a
+    // run that never needed it.
+    FailoverRig r;
+    auto hub = r.hub({{.ref = "openrouter/z-ai/glm-5.3",
+                       .then = {"openrouter/anthropic/claude-test", "dead/z-ai/glm-5.3"}}});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.dead_calls == 0);
+    CHECK(r.failovers().empty());
+
+    // Nor while another before it answers.
+    r.router.script.emplace_back(response(403, "no"));
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->model == "anthropic/claude-test");
+    CHECK(r.net.dead_calls == 0);
+    CHECK(r.failovers().size() == 1);
+
+    // Needed at last, it does not answer: the call ends with the last answer there was.
+    r.router.script.emplace_back(response(403, "no"));
+    r.router.script.emplace_back(response(403, "nor here"));
+    const auto spent = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE_FALSE(spent.has_value());
+    CHECK(spent.error().body == "nor here");
+    CHECK(r.net.dead_calls > 0);
+}
+
+TEST_CASE("failover: a reload that leaves a chain alone leaves its fallbacks usable",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    const std::vector<config::Fallback> chain{
+        {.ref = "openrouter/z-ai/glm-5.3", .then = {"openrouter/anthropic/claude-test"}}};
+    auto hub = r.hub(chain);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value()); // its route is made
+    hub.reconfigure({config::Provider{.name = "openrouter",
+                                      .profile = "",
+                                      .url = std::string{kBase},
+                                      .key = "k2"}}, // `dead` is gone
+                    chain);
+    r.router.script.emplace_back(response(403, "no"));
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->model == "anthropic/claude-test");
+}
+
+TEST_CASE("failover: a reload that moves a fallback during the call sends it to the new place",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    const std::vector<config::Fallback> chain{
+        {.ref = "openrouter/z-ai/glm-5.3", .then = {"dead/z-ai/glm-5.3"}}};
+    auto hub = r.hub(chain);
+    r.router.script.emplace_back(response(403, "no"));
+    r.router.script.emplace_back(response(403, "no"));
+    r.router.on_stream = [&] { // while the first ref refuses, `dead` gets a URL that answers
+        hub.reconfigure(
+            {config::Provider{.name = "dead", .profile = "", .url = std::string{kBase}, .key = "k"},
+             config::Provider{
+                 .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k2"}},
+            chain);
+    };
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "dead");
+    CHECK(r.net.dead_calls == 0); // the old URL is asked nothing
+}
+
+TEST_CASE("failover: a primary known to be out of quota is told once a run, until when",
+          "[app][provider][failover]") {
+    // Failure first: a call that skipped it said nothing, so the run went on with another model
+    // and nobody knew.
+    FailoverRig r;
+    auto hub =
+        r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"openrouter/anthropic/claude-test"}}});
+    const auto runs_on = [&hub](std::string_view model) {
+        const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->model == model);
+    };
+    const auto line = [](std::string_view why) {
+        return std::format("▶ failover: openrouter/z-ai/glm-5.3 → openrouter/anthropic/claude-test "
+                           "({})",
+                           why);
+    };
+    const auto until = [&r](provider::SystemTime at) {
+        return "out of quota until " + app::until_text(at, r.clock.now());
+    };
+    const auto back = r.clock.now() + std::chrono::hours{2};
+    r.gauge.mark_exhausted("openrouter", "z-ai/glm-5.3", back); // another agent's call found it
+    std::vector<std::string> told{line(until(back))};
+    runs_on("anthropic/claude-test");
+    runs_on("anthropic/claude-test");
+    CHECK(r.failovers() == told);
+
+    // The next run is told again, once.
+    hub.begin_run();
+    told.push_back(told.front());
+    runs_on("anthropic/claude-test");
+    runs_on("anthropic/claude-test");
+    CHECK(r.failovers() == told);
+
+    // Its quota is back, then spent again: the call that finds out says so, and no other.
+    r.clock.advance(std::chrono::hours{3});
+    runs_on("z-ai/glm-5.3");
+    r.router.script.emplace_back(response(429, "usage limit reached", {{"retry-after", "7200"}}));
+    told.push_back(line("429"));
+    runs_on("anthropic/claude-test");
+    runs_on("anthropic/claude-test");
+    CHECK(r.failovers() == told);
+
+    // Out once more, found by a call that had begun to answer: the next one says it.
+    r.clock.advance(std::chrono::hours{3});
+    runs_on("z-ai/glm-5.3");
+    const auto again = r.clock.now() + std::chrono::hours{1};
+    r.gauge.mark_exhausted("openrouter", "z-ai/glm-5.3", again);
+    told.push_back(line(until(again)));
+    runs_on("anthropic/claude-test");
+    CHECK(r.failovers() == told);
+}
+
 TEST_CASE("failover: a host that never answered hands the call to the next ref, and says so",
           "[app][provider][failover]") {
     FailoverRig r;
@@ -1210,6 +1621,21 @@ TEST_CASE("failover: a host that never answered hands the call to the next ref, 
     const auto dead_before = r.net.dead_calls;
     REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
     CHECK(r.net.dead_calls > dead_before);
+}
+
+TEST_CASE("failover: a run its fallback has carried waits out an outage of that fallback",
+          "[app][provider][failover]") {
+    // Failure first: the first ref never answered, so the outage of the one that did was taken
+    // for a wrong URL, and the run ended.
+    FailoverRig r;
+    auto hub = r.hub(kChain);
+    REQUIRE(ask(hub, "dead/z-ai/glm-5.3").has_value());
+    for (int i = 0; i < 7; ++i) { // the first try, its four quick retries, and two of the next
+        r.router.script.emplace_back(response(503, "busy"));
+    }
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
 }
 
 TEST_CASE("failover: a host that answered before is retried, then the router fails over",
@@ -1262,6 +1688,8 @@ TEST_CASE("failover: a fallback never crosses profiles, nor names an unknown pro
     const auto unknown = hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"nowhere/x"});
     REQUIRE_FALSE(unknown.has_value());
     CHECK(unknown.error().message.contains("nowhere/x"));
+    CHECK(r.router.requests.empty()); // refused as it is set: no list, no key and no call needed
+    CHECK(r.net.dead_calls == 0);
     // Words replace a list; none clears it.
     REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/anthropic/claude-test"})
                 .has_value());
@@ -1327,9 +1755,9 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "main") == "medium");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge") == "high");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3:free", "judge").empty());
-    // A spawner's choice always wins, off included.
+    // A spawner's choice always wins, off included: said, since left out it would think anyway.
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "worker:1", provider::Reasoning::low) == "low");
-    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off).empty());
+    CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off) == "none");
 }
 
 TEST_CASE("failover: words set from one thread while agents read their chains on others",
@@ -1383,6 +1811,135 @@ TEST_CASE("failover: under --max-cost a fallback without a price stands in for n
     for (const auto& sent : r.net.requests) {
         CHECK_FALSE(sent.body.contains("glm-unlisted")); // the cap could not have counted it
     }
+}
+
+TEST_CASE("failover: --max-cost learns a fallback's price as it is needed, and uses none without",
+          "[app][provider][failover]") {
+    // `alt` answers like the router; its list has been read by nobody before the switch.
+    Rig r;
+    constexpr std::string_view kAlt = "https://alt.example/api/v1";
+    const lol::test::TempDir dir;
+    REQUIRE(app::log::open(dir.path(), config::Scrubber{std::vector<std::string>{"k-unused"}}));
+    app::ModelHub hub{
+        {config::Provider{
+             .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k1"},
+         config::Provider{.name = "alt", .profile = "", .url = std::string{kAlt}, .key = "k2"}},
+        r.keys,
+        app::HubDeps{.transport = r.net,
+                     .cache = r.kv,
+                     .clock = r.clock,
+                     .gauge = r.gauge,
+                     .catalog = r.catalog,
+                     .listener = &r.usage,
+                     .priced_only = true,
+                     .observer = &r.seen,
+                     .fallbacks = {{.ref = "openrouter/z-ai/glm-5.3",
+                                    .then = {"alt/z-ai/glm-unlisted", "alt/z-ai/glm-5.3"}}},
+                     .roll = [] { return 0.0; }}};
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(std::ranges::none_of(r.net.requests,
+                               [](const auto& q) { return q.url.contains("alt.example"); }));
+
+    r.net.script.emplace_back(response(403, "no"));
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    app::log::close();
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "alt");
+    CHECK(reply->model == "z-ai/glm-5.3");
+    REQUIRE(r.usage.records.size() == 2);
+    CHECK(r.usage.records[1].ceiling_usd.has_value()); // the cap counts it
+    for (const auto& sent : r.net.requests) {
+        CHECK_FALSE(sent.body.contains("glm-unlisted"));
+    }
+    const auto logged = read_file(dir / "lol.log");
+    CHECK(logged.contains("alt/z-ai/glm-unlisted left out of this call"));
+    CHECK(logged.contains("--max-cost"));
+    REQUIRE(r.seen.notices.size() == 1);
+    CHECK(r.seen.notices[0] == "▶ failover: openrouter/z-ai/glm-5.3 → alt/z-ai/glm-5.3 (403)");
+}
+
+TEST_CASE("failover: under --max-cost a dead first ref hands over to a fallback with a price",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    r.priced_only = true;
+    auto hub = r.hub(kChain);
+    const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+    REQUIRE(reply.has_value()); // before: the first ref's list was asked for, and that ended it
+    CHECK(reply->provider == "openrouter");
+    CHECK(r.failovers().size() == 1);
+}
+
+TEST_CASE("failover: under --max-cost a list that hangs is given up once, and the chain goes on",
+          "[app][provider][failover]") {
+    // Failure first: the price was asked for without a limit, and of the first ref twice, before
+    // any fallback was tried.
+    FailoverRig r;
+    r.priced_only = true;
+    r.list_wait = std::chrono::milliseconds{50};
+    r.net.hangs = true;
+    SECTION("the first ref's") {
+        auto hub = r.hub(kChain);
+        const auto reply = ask(hub, "dead/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->provider == "openrouter");
+        CHECK(r.failovers() ==
+              std::vector<std::string>{"▶ failover: dead/z-ai/glm-5.3 → openrouter/z-ai/glm-5.3 "
+                                       "(no model list within 0.05 s)"});
+    }
+    SECTION("a fallback's") {
+        auto hub = r.hub({{.ref = "openrouter/z-ai/glm-5.3",
+                           .then = {"dead/z-ai/glm-5.3", "openrouter/anthropic/claude-test"}}});
+        r.router.script.emplace_back(response(403, "no"));
+        const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+        REQUIRE(reply.has_value());
+        CHECK(reply->model == "anthropic/claude-test");
+        CHECK(r.failovers().size() == 1);
+    }
+    CHECK_FALSE(r.net.waited_out);
+    CHECK(r.net.dead_calls == 1);
+}
+
+TEST_CASE("failover: under --max-cost a slow list is waited for when no other model can answer",
+          "[app][provider][failover]") {
+    // Failure first: a first run on a slow line ended with "no model list within 5 s".
+    FailoverRig r;
+    r.priced_only = true;
+    r.list_wait = std::chrono::milliseconds{1};
+    r.router.slow = std::chrono::milliseconds{60};
+    auto hub = r.hub({});
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a fallback nothing is known of is not asked for reasoning",
+          "[app][provider][failover][reasoning]") {
+    Rig r;
+    r.kv.put(provider::probe_cache_key("alt", "https://alt.example/api/v1"),
+             R"({"anthropic":false,"openai_chat":true,"openai_responses":false})");
+    app::ModelHub hub{
+        {config::Provider{
+             .name = "openrouter", .profile = "", .url = std::string{kBase}, .key = "k1"},
+         config::Provider{
+             .name = "alt", .profile = "", .url = "https://alt.example/api/v1", .key = "k2"}},
+        r.keys,
+        app::HubDeps{
+            .transport = r.net,
+            .cache = r.kv,
+            .clock = r.clock,
+            .gauge = r.gauge,
+            .catalog = r.catalog,
+            .listener = &r.usage,
+            .fallbacks = {{.ref = "openrouter/z-ai/glm-5.3", .then = {"alt/z-ai/glm-5.3"}}}}};
+    r.net.script.emplace_back(response(403, "no"));
+    r.net.on_stream = [&r] { r.net.lists = false; }; // alt's list cannot be read when it is needed
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    REQUIRE(r.usage.records.size() == 1);
+    CHECK(r.usage.records[0].provider == "alt");
+    CHECK_FALSE(r.usage.records[0].cost_usd.has_value()); // unknown, never $0
+    const auto& sent = r.net.requests.back();
+    REQUIRE(sent.url.contains("alt.example"));
+    CHECK_FALSE(boost::json::parse(sent.body).as_object().contains("reasoning"));
 }
 
 TEST_CASE("failover: a then b, each asked for reasoning only if it can reason",

@@ -140,7 +140,7 @@ bool scoping_name(std::string_view name) {
 
 // The response headers fuel.cpp reads (retry_after, rate-limit windows, the server's clock), by
 // exact name.
-constexpr std::array<std::string_view, 21> kDecisionHeaders{
+constexpr std::array<std::string_view, 25> kDecisionHeaders{
     "date",
     "retry-after",
     "retry-after-ms",
@@ -162,6 +162,10 @@ constexpr std::array<std::string_view, 21> kDecisionHeaders{
     "x-ratelimit-limit-tokens",
     "x-ratelimit-remaining-tokens",
     "x-ratelimit-reset-tokens",
+    "x-ratelimit-limit", // OpenRouter's free models
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+    "x-should-retry",
 };
 
 bool is_decision_header(std::string_view name) {
@@ -177,7 +181,7 @@ constexpr std::size_t kTokenLike = 8;
 constexpr std::size_t kRedactFrom = 4;
 
 // The value of a decision header in its own format: a number; a duration ("1s", "6m0s",
-// "120ms"); an RFC 3339 date for a reset; an HTTP date for Retry-After and Date.
+// "120ms"); an RFC 3339 date for a reset; an HTTP date for Retry-After and Date; a yes or no.
 bool well_formed_decision_value(std::string_view name, std::string_view value) {
     constexpr std::size_t kMaxValue = 40;
     if (value.empty() || value.size() > kMaxValue) {
@@ -192,6 +196,9 @@ bool well_formed_decision_value(std::string_view name, std::string_view value) {
     }
     if (iequals(name, "retry-after") || iequals(name, "date")) { // "Wed, 21 Oct 2015 07:28:00 GMT"
         return value.ends_with(" GMT") && only("0123456789 :,ADFJMNOSTWabcdeghilnoprstuvyGM");
+    }
+    if (iequals(name, "x-should-retry")) {
+        return value == "true" || value == "false";
     }
     std::string lowered(name);
     std::ranges::transform(lowered, lowered.begin(), [](unsigned char c) {

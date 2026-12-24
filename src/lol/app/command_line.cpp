@@ -1,10 +1,13 @@
 #include "lol/app/command_line.hpp"
 
+#include "lol/agent/history.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <set>
 #include <utility>
@@ -336,6 +339,66 @@ std::span<const std::string> program_of(std::span<const std::string> words) {
         words = words.subspan(std::min(skip, words.size()));
     }
     return words;
+}
+
+std::span<const std::string> told(std::span<const std::string> words, std::string_view program) {
+    words = program_of(words);
+    if (words.empty() || std::string_view{words[0]}.substr(words[0].rfind('/') + 1) != program) {
+        return {};
+    }
+    words = words.subspan(1);
+    while (!words.empty() && words.front().starts_with('-')) {
+        const std::string_view option = words.front();
+        const bool takes_value =
+            option == "-C" || option == "-c" || option == "-R" || option == "--repo";
+        words = words.subspan(std::min<std::size_t>(takes_value ? 2 : 1, words.size()));
+    }
+    return words;
+}
+
+bool starts(std::span<const std::string> words, std::initializer_list<std::string_view> with) {
+    return words.size() >= with.size() &&
+           std::ranges::equal(words.first(with.size()), with, std::equal_to<std::string_view>{});
+}
+
+std::string_view printed_by(std::string_view result) {
+    const auto row = result.find('\n');
+    return row == result.npos ? std::string_view{} : result.substr(row + 1);
+}
+
+std::string as_written(std::span<const Command> commands, std::size_t first, std::size_t last) {
+    constexpr std::size_t kShown = 60; // of each
+    std::string out;
+    for (auto i = first; i <= last; ++i) {
+        auto text = one_line(commands[i].text);
+        // one_line() leaves the end of `url=$(gh pr create)` out, as it does that of `(cd a; b)`.
+        const auto open = std::ranges::count(text, '(') - std::ranges::count(text, ')');
+        if (text.size() > kShown) {
+            text = std::string{agent::first_line(text, kShown)} + "…";
+        } else if (open > 0 && text.contains("$(")) {
+            text += ')';
+        }
+        out += text;
+        if (i < last) {
+            const auto then = commands[i].then;
+            out += then == Then::if_ok        ? " && "
+                   : then == Then::if_failed  ? " || "
+                   : then == Then::pipe       ? " | "
+                   : then == Then::background ? " & "
+                                              : "; ";
+        }
+    }
+    return out;
+}
+
+std::string
+with_what_hides(std::span<const Command> commands, std::size_t first, std::size_t last) {
+    if (last + 1 < commands.size()) {
+        ++last;
+    } else if (first > 0) { // the line may have been over before it: `exit 0; make test`
+        --first;
+    }
+    return as_written(commands, first, last);
 }
 
 std::string one_line(std::string_view command) {

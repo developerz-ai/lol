@@ -35,7 +35,7 @@ std::string errno_text(int err) {
 Error invalid(std::string_view source,
               const toml::source_region& at,
               std::string_view what,
-              std::string fix = {}) {
+              std::string fix = "correct that line, or move the file away and run: lol init") {
     return Error{.code = Code::invalid,
                  .message =
                      std::format("{}:{}:{}: {}", source, at.begin.line, at.begin.column, what),
@@ -497,7 +497,8 @@ std::expected<std::string, Error> load_text(const fs::path& file) {
         return std::unexpected(
             Error{.code = Code::io,
                   .message = std::format("cannot read {}: {}", file.string(), why),
-                  .fix = {}});
+                  .fix = std::format("ls -l {}: it must be a file that you own and can read",
+                                     file.string())});
     };
     std::error_code ec;
     const auto status = fs::status(file, ec);

@@ -2,6 +2,7 @@
 
 #include "lol/provider/messages.hpp"
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,7 +44,7 @@ public:
 
     // The model was asked for one report in the place of all of it. Only a report takes that place,
     // and what it no longer names is said below it.
-    void rewrite(std::string said);
+    void rewrite(std::string said, std::span<const std::string> gaps);
 
     [[nodiscard]] const std::string& text() const { return text_; }
 

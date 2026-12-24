@@ -145,6 +145,19 @@ TEST_CASE("ask: earlier picks stay with a run that goes on", "[agent]") {
     CHECK(call(resumed, kOne).result.content.contains("1. Size?: big (chosen by the user)"));
 }
 
+TEST_CASE("ask: the user's own answers count as their words, a default does not", "[agent]") {
+    FakeAsker asker;
+    std::vector<std::string> heard;
+    const std::vector<Decision> earlier{
+        {.question = "Workers?", .answer = "glm 5.1", .by_user = true},
+        {.question = "Judge?", .answer = "gpt 6", .by_user = false}};
+    Asking asking{&asker, AskMode::screen, earlier, not_yet, same, [&](std::string_view text) {
+                      heard.emplace_back(text);
+                  }};
+    (void)call(asking, kOne);
+    CHECK(heard == std::vector<std::string>{"glm 5.1", "red"});
+}
+
 TEST_CASE("ask: questions read without the screen", "[agent]") {
     CHECK(questions_text({{.text = "Host?", .options = {"pages", "netlify"}, .why = "deploy"},
                           {.text = "Tone?", .options = {"plain", "bold"}, .why = {}}}) ==

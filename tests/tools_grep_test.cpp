@@ -814,3 +814,179 @@ TEST_CASE("grep and glob: a glob from the cwd under a path, a directory, a list"
     CHECK(glob("src", "src/**/*.ts") == "src/api/a.ts");
     CHECK(glob(".", "src/api/") == "src/api/a.ts");
 }
+
+TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does",
+          "[tools][grep]") {
+    // rg ends with 2 for it: "no matches" was the error "rg failed", every match had a note.
+    ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    (void)put(h.dir, ".gitignore", "foo/[a-\n*.log\n");
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "src/a.log", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        for (const auto* path : {"src", "."}) {
+            const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}});
+            CHECK(r.content == "src/a.ts\n1:needle");
+            const auto none = h.call(grep_tool(), {{"pattern", "nothing"}, {"path", path}});
+            CHECK_FALSE(none.is_error);
+            CHECK(none.content == "no matches");
+        }
+    });
+}
+
+TEST_CASE("grep: outside a repo the cwd's .gitignore holds below a glob's directory too",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "*.log\n");
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    (void)put(h.dir, "src/a.log", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        for (const auto* glob : {"src/**", "{src,lib}/**", "**"}) {
+            CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", glob}}).content ==
+                  "src/a.ts\n1:needle");
+        }
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"path", "src"}}).content ==
+              "src/a.ts\n1:needle");
+    });
+}
+
+TEST_CASE("grep: outside a repo a .gitignore between the cwd and the path holds, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "src/.gitignore", "*.log\n/deep/gen.ts\n");
+    (void)put(h.dir, "src/deep/a.log", "needle\n");
+    (void)put(h.dir, "src/deep/gen.ts", "needle\n");
+    (void)put(h.dir, "src/deep/a.ts", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"path", "src/deep"}}).content ==
+              "src/deep/a.ts\n1:needle");
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "src/deep/**"}}).content ==
+              "src/deep/a.ts\n1:needle");
+    });
+}
+
+TEST_CASE("grep: two definitions on one line are that line, once", "[tools][grep]") {
+    ToolHarness h;
+    const auto file = put(h.dir, "a.js", "x\nfunction f() {} function f() {}\ny\n");
+    CHECK(h.call(grep_tool(), {{"def", "f"}}).content == "a.js\n2:function f() {} function f() {}");
+    const std::vector<search::Site> sites{
+        {.path = file, .line = 2}, {.path = file, .line = 2}, {.path = file, .line = 3}};
+    for (const int context : {0, 1}) {
+        CAPTURE(context);
+        search::GrepQuery q;
+        q.context = context;
+        q.cwd = h.dir.path();
+        const auto found = search::findings_at(sites, q);
+        REQUIRE(found.files.size() == 1);
+        std::vector<std::uint64_t> matches;
+        for (const auto& line : found.files[0].lines) {
+            if (line.match) {
+                matches.push_back(line.number);
+            }
+        }
+        CHECK(matches == std::vector<std::uint64_t>{2, 3});
+    }
+}
+
+TEST_CASE("grep: a directory named as the path is searched, whatever hides it, by either engine",
+          "[tools][grep]") {
+    // `grep Error in log/` of a Rails app (`/log/*` is ignored) said "no matches".
+    ToolHarness h;
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    (void)put(h.dir, ".gitignore", "/log/*\n!/log/.keep\ndist/\n*.map\n");
+    (void)put(h.dir, "log/.keep", "");
+    (void)put(h.dir, "log/dev.log", "needle\n");
+    (void)put(h.dir, "dist/a.map", "needle\n");
+    (void)put(h.dir, "src/a.map", "needle\n");
+    (void)put(h.dir, "src/a.ts", "needle\n");
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        const auto in = [&](const char* path) {
+            return h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}}).content;
+        };
+        CHECK(in("log") == "log/dev.log\n1:needle");
+        CHECK(in("dist") == "dist/a.map\n1:needle");
+        CHECK(in("src") == "src/a.ts\n1:needle"); // git does not ignore it: its rules hold
+        CHECK(in(".") == "src/a.ts\n1:needle");
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"glob", "log/*.log"}}).content ==
+              "no matches\n[log is not searched, .gitignore hides it: name it as the path]");
+    });
+}
+
+TEST_CASE("grep: an ignore file above a directory that is no repository has no say, by either "
+          "engine",
+          "[tools][grep]") {
+    // `*` in ~/.gitignore (dotfiles kept with a bare repository) hid every project under it.
+    ToolHarness h;
+    (void)put(h.dir, ".gitignore", "*\n");
+    (void)put(h.dir, "project/.gitignore", "*.log\n");
+    (void)put(h.dir, "project/src/a.ts", "needle\n");
+    (void)put(h.dir, "project/src/a.log", "needle\n");
+    h.cwd = h.dir / "project";
+    with_each_engine([&](bool with_rg) {
+        INFO(with_rg);
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}}).content == "src/a.ts\n1:needle");
+        CHECK(h.call(grep_tool(), {{"pattern", "needle"}, {"path", "src"}}).content ==
+              "src/a.ts\n1:needle");
+    });
+}
+
+TEST_CASE("grep: build output that git tracks from now on is searched from now on",
+          "[tools][grep]") {
+    // What git tracks is kept between calls while its index stands still.
+    ToolHarness h;
+    (void)put(h.dir, "build/a.txt", "needle\n");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+    CHECK(h.call(grep_tool(), {{"pattern", "needle"}}).content.starts_with("no matches\n[1 dirs"));
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git add build"}}).is_error);
+    CHECK(h.call(grep_tool(), {{"pattern", "needle"}}).content == "build/a.txt\n1:needle");
+    REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git rm -q --cached build/a.txt"}}).is_error);
+    CHECK(h.call(grep_tool(), {{"pattern", "needle"}}).content.starts_with("no matches\n[1 dirs"));
+}
+
+TEST_CASE("grep: past max, the first matches in path order are shown, by either engine",
+          "[tools][grep]") {
+    ToolHarness h;
+    for (int i = 0; i < 40; ++i) {
+        (void)put(h.dir, std::format("f{:02}.txt", i), "needle\nneedle\n");
+    }
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"max", 3}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.starts_with(
+            "f00.txt\n1:needle\n2:needle\n\nf01.txt\n1:needle\n\n3+ matches: "));
+    });
+}
+
+TEST_CASE("required_literal: what every match holds, or nothing it is not sure of",
+          "[tools][grep]") {
+    const std::vector<std::pair<std::string, std::string>> rows{
+        {"foo|bar", ""},
+        {"(?i)foo", ""},
+        {"(?!foo)bar", ""},
+        {"[abc]", ""},
+        {"\\w+", ""},
+        {"\\Qa.b\\E", ""},
+        {"fo?", "f"},
+        {"foo{0,2}x", "fo"},
+        {"foo", "foo"},
+        {"^foo$", "foo"},
+        {"a\\.b\\(", "a.b("},
+        {"foo+bar", "foo"},
+        {"x*foo.*bars", "bars"},
+        {"(a|b)cde", "cde"},
+        {"[[:alpha:]]foo", "foo"},
+        {"[]x]foo", "foo"},
+        {"\\bfoo\\b", "foo"},
+        {"foo{2}", "fo"},
+        {"a{b", ""},
+        {"((a)b)", ""},
+    };
+    for (const auto& [pattern, want] : rows) {
+        INFO(pattern);
+        CHECK(search::required_literal(pattern) == want);
+    }
+}

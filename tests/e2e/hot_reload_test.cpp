@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -24,11 +25,13 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
 using namespace lol;
 using namespace lol::e2e;
+using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 namespace {
@@ -465,6 +468,11 @@ TEST_CASE("hot reload: /mcp names a server file that broke since, and its server
     const std::string one = R"({"mcpServers":{"SERVER-ONE":{"command":"true"}}})";
     write(r.file(".mcp.json"), one);
     const auto session = open_session(r.repo.root());
+    // Listed by a thread of the session's own, a moment after the start.
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    while (session->mcp_status().empty() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
     REQUIRE(session->mcp_status().size() == 1);
     write(r.file(".mcp.json"), one.substr(0, one.size() - 1)); // saved half-way
     const auto lines = session->mcp_status();

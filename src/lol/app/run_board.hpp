@@ -4,6 +4,7 @@
 #include "lol/app/eta.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/tools/state.hpp"
@@ -48,8 +49,12 @@ public:
         });
 
     // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
-    // goal. `spent` is the session's total before it.
-    void begin(std::string goal, std::string_view command, const Ledger::Totals& spent);
+    // goal. `spent` is the session's total before it. One that goes on after a stop used `earlier`:
+    // its report counts that in, while view() and rows() are of what this lol sees of it.
+    void begin(std::string goal,
+               std::string_view command,
+               const Ledger::Totals& spent,
+               Earlier earlier = {});
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
     // A round of picks at the start of the run, added to the earlier ones, for the report.
@@ -115,11 +120,6 @@ private:
         std::optional<TimePoint> streaming;
     };
 
-    struct File {
-        int added = 0;
-        int removed = 0;
-    };
-
     // All of one run; begin() starts over with a fresh one.
     struct Run {
         std::vector<std::string> decided;
@@ -128,6 +128,8 @@ private:
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
         std::vector<tools::TodoItem> todo;
+        TimePoint todo_at{}; // when main last sent it, and what it called since
+        int calls_since = 0;
         bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
         Eta eta;
@@ -135,21 +137,25 @@ private:
         std::vector<std::string> done_when;
         std::vector<std::string> gaps;
         bool met = false;
-        std::vector<std::pair<std::string, File>> files; // in the order first changed
-        bool spec = false;                               // wrote docs/idea/
-        std::int64_t main_context = 0;                   // tokens main's last request carried
+        Earlier earlier;
+        bool spec = false;             // wrote docs/idea/
+        std::int64_t main_context = 0; // tokens main's last request carried
     };
 
     [[nodiscard]] std::chrono::seconds elapsed_locked() const;
     [[nodiscard]] std::optional<std::chrono::system_clock::time_point> parked_locked() const;
     [[nodiscard]] std::vector<ui::Stage> stages_locked() const;
+    // Done and all of them; {0, 0} of a list that is old.
     [[nodiscard]] std::pair<int, int> progress_locked() const;
+    [[nodiscard]] std::pair<int, int> counted_locked() const; // as the list says
     [[nodiscard]] std::uint64_t subs_tokens_locked() const;
     Agent& agent_locked(std::string_view name);
     void set_todo_locked(const provider::ToolCall& call);
+    // main worked on for long without a word on its list: nobody knows what of it is done. Not
+    // so while it waits for its workers, or for one long command.
+    [[nodiscard]] bool todo_is_old_locked() const;
     [[nodiscard]] std::vector<ui::PrState> prs() const;
     void forget_calls_locked(std::string_view agent);
-    void note_file_locked(std::string path, int added, int removed);
 
     std::shared_ptr<const RunFacts> facts_;
     Price price_;
@@ -164,5 +170,10 @@ private:
     std::optional<std::chrono::system_clock::time_point> parked_;
     std::map<std::string, std::string, std::less<>> down_; // provider → "openrouter since 14:05"
 };
+
+// `report` with every text in it scrubbed. Before it is drawn: a row that ends in the middle of a
+// key leaves two halves that nobody knows for one.
+[[nodiscard]] ui::Report scrubbed(ui::Report report,
+                                  const std::function<std::string(std::string_view)>& scrub);
 
 } // namespace lol::app

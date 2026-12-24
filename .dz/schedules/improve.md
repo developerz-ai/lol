@@ -7,14 +7,14 @@ Every Monday. Make lol measurably better in at most three small, finished pull r
 2. Speed and size: the last `bench/run.sh` numbers against `bench/budgets.json` and `bench/baseline.json`; CI durations of the last 20 runs on main.
 3. Long runs: the last `bin/soak` figures (RSS, fds, lol.db early → late).
 4. Open issues labelled bug, newest first.
-5. Dependency drift: the vcpkg `builtin-baseline` in `vcpkg.json` against upstream, the pinned toolchain (`scripts/lib/llvm.ts`, the compilers in `.github/workflows/ci.yml`, the Bun version), `bun.lock`.
+5. Dependency drift: the vcpkg `builtin-baseline` in `vcpkg.json` against upstream, the pinned toolchain (`scripts/lib/llvm.ts`, the compilers in `.github/workflows/ci.yml`, the Bun version), the linters in `scripts/lib/pinned-tools.ts`. Dependabot bumps `bun.lock`.
 6. `docs/idea/00-thesis.md` § Limits.
 
 ## Rows
 
 - `main-red`: main's CI is red, or a test is flaky on it (signal 1, pick 1).
 - `bug-repro`: an open issue labelled bug has a repro this run can turn into a failing test (signal 4, pick 1).
-- `dep-drift`: the vcpkg baseline, the pinned toolchain or `bun.lock` is behind upstream and one bump lands green (signal 5, pick 2).
+- `dep-drift`: the vcpkg baseline, the pinned toolchain or a pinned linter is behind upstream and one bump lands green (signal 5, pick 2).
 - `speed-or-size`: a CI minute, a build second or a bench metric can be won, with before and after numbers (signals 2 and 3, pick 3).
 - `limits-gap`: a gap named in `docs/idea/00-thesis.md` § Limits small enough to finish this week (signal 6, pick 4).
 

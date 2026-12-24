@@ -19,9 +19,9 @@
 #include <vector>
 
 // The prompt: isocline line editing with Tab completion for `/commands`, `@path` and `@<agent>`
-// (01-cli § Keys, 10-ui § Layout). Its history lives as long as the process: lol writes nothing
-// typed to disk, as a prompt can hold a key, and isocline's own file is never scrubbed. The input
-// is always live: what is typed while the agent works is handed over at once and the app queues it.
+// (01-cli § Keys, 10-ui § Layout). Its history, up to 200 lines, lives as long as the process, over
+// all its sessions: isocline's own file is never written, as a prompt can hold a key. The input is
+// always live: what is typed while the agent works is handed over at once and the app queues it.
 namespace lol::ui {
 
 // One submitted line, classified.
@@ -118,14 +118,16 @@ public:
     [[nodiscard]] virtual bool leaving() const { return false; }
 };
 
+// What the user entered, as the scrollback keeps it: a blank row, then the text in bold behind the
+// prompt's mark, so a reader who scrolls back finds where each ask begins.
+[[nodiscard]] std::vector<std::string> asked_rows(std::string_view line, const Style& style);
+
 // Whether the line editor works on a terminal of this kind (the raw getenv("TERM")). Where it does
 // not, it reads plain lines, which the terminal itself echoes and edits.
 [[nodiscard]] bool can_edit(const char* term) noexcept;
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ReplOptions {
-    std::filesystem::path history{}; // ~/.lol/history; empty = no history file
-    long history_max = 1000;
     bool color = true;
     std::chrono::milliseconds quit_window{2000}; // Ctrl-C twice this close quits
     std::string typed{}; // read from the terminal before the prompt was there: taken first
@@ -149,11 +151,15 @@ public:
     // Replaces what Tab completes (commands imported, agents started, catalog refreshed).
     void set_completions(CompletionSource source);
 
+    // Puts a line that was not entered here (`lol "<prompt>"`) into the history, as the newest.
+    void remember(std::string_view line);
+
     // Reads lines on this thread until Ctrl-D on an empty prompt, Ctrl-C twice within the quit
     // window, `/exit`, or a handler that is leaving(). Keys: Esc on an empty prompt interrupts a
     // running turn (on text it clears it); Ctrl-C clears text, else interrupts and arms quit; Enter
-    // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message;
-    // Ctrl-O, Ctrl-T, Ctrl-S go to the handler.
+    // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message, else ↑
+    // in the first row walks to the older lines entered and ↓ in the last one back; Ctrl-O, Ctrl-T,
+    // Ctrl-S go to the handler.
     [[nodiscard]] std::expected<void, Error> run();
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does
@@ -172,7 +178,11 @@ public:
 
     // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
     [[nodiscard]] std::vector<Completion> completions_for(std::string_view before_cursor) const;
-    void on_input(std::string_view input);
+    // It draws (Screen::editor_draws, with what that returns), and it has drawn.
+    [[nodiscard]] std::size_t on_draw(std::string_view input, std::size_t rows);
+    void on_drawn(std::size_t rows, Cell cursor);
+    // The terminal's answer to where the cursor is.
+    void on_cursor(std::size_t row);
     // What a paste (its raw bytes) puts on the prompt that now holds `input`: the text or its mark.
     [[nodiscard]] const std::string& on_paste(std::string_view bytes, std::string_view input);
 

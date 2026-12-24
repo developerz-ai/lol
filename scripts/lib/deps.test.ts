@@ -32,6 +32,18 @@ describe('violations', () => {
     expect(got[0]).toContain('may include only');
   });
 
+  test('the command line reaches tools only through near.hpp', () => {
+    const tree = new Map([
+      ['src/lol/tools/near.hpp', '#pragma once\n'],
+      ['src/lol/tools/bash.hpp', '#pragma once\n'],
+      ['src/lol/cli.cpp', '#include "lol/tools/near.hpp"\n#include "lol/tools/bash.hpp"\n'],
+    ]);
+    const got = violations(tree);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toContain('cli.cpp:2: cli → tools');
+    expect(got[0]).toContain('may include only src/lol/tools/near.hpp');
+  });
+
   test('a module the rule does not name is refused, not waved through', () => {
     const tree = new Map([['src/lol/newmod/x.cpp', '#include "lol/net/http.hpp"\n']]);
     expect(violations(tree)[0]).toContain('module newmod is not in the dependency rule');
@@ -58,9 +70,10 @@ describe('violations', () => {
 });
 
 describe('the rule', () => {
-  test('leaves use nothing; nothing below agent reaches ui or app', () => {
+  test('leaves use nothing but os; nothing below agent reaches ui or app', () => {
     expect(RULE['simd']).toEqual([]);
-    expect(RULE['proc']).toEqual([]);
+    expect(RULE['os']).toEqual([]);
+    expect(RULE['proc']).toEqual(['os']);
     for (const [m, deps] of Object.entries(RULE)) {
       if (m !== 'app') expect(deps).not.toContain('ui');
       expect(deps).not.toContain('app');

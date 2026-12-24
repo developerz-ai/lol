@@ -1,7 +1,6 @@
 // What a change asks the gate to check: the clang-tidy scope (and its CI shards) and the tests
 // `bin/test --changed` runs. Pure: the callers read git and the tree.
 
-import { createHash } from 'node:crypto';
 import { includers, isTooling, moduleOf } from './includes';
 
 /** A change here reaches every translation unit's checks or flags: tidy everything. */
@@ -19,6 +18,10 @@ export interface TidyInputs {
   readonly deleted: readonly string[];
   readonly sources: ReadonlyMap<string, string>;
 }
+
+/** CI's nightly or a run by hand (`gh workflow run ci.yml`): the [nightly] test cases run too. */
+export const isNightly = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  ['schedule', 'workflow_dispatch'].includes(env['GITHUB_EVENT_NAME'] ?? '');
 
 /**
  * How much clang-tidy checks: LOL_TIDY=all|changed wins; CI's nightly (schedule) run checks
@@ -38,9 +41,10 @@ export function tidyScopeKind(
 }
 
 /**
- * The .cpp files clang-tidy checks: every one for 'all'; on a branch the changed .cpp files plus
- * every .cpp that includes a changed header (through other headers too); every one again when a
- * global input changed or was deleted, or when there is no base to diff against.
+ * The .cpp files a change puts in question: every one for 'all'; on a branch the changed .cpp files
+ * plus every .cpp that includes a changed header (through other headers too); every one again when a
+ * global input changed or was deleted, or when there is no base to diff against. The caller drops
+ * those clang-tidy does not check (isLinted).
  */
 export function tidyScope(i: TidyInputs): string[] {
   const all = [...i.sources.keys()].filter((f) => f.endsWith('.cpp')).sort();
@@ -49,6 +53,10 @@ export function tidyScope(i: TidyInputs): string[] {
   const cxx = i.changed.filter((f) => /^(src|tests|bench)\/.*\.[ch]pp$/.test(f));
   return includers(cxx, i.sources);
 }
+
+/** A source clang-tidy checks: not boost_impl.cpp, which only compiles Boost's own implementation. */
+export const isLinted = (file: string): boolean =>
+  file.endsWith('.cpp') && file !== 'src/boost_impl.cpp';
 
 /** "k/n" → [k, n], or undefined unless 1 <= k <= n. */
 export function parseShard(text: string): [number, number] | undefined {
@@ -60,12 +68,30 @@ export function parseShard(text: string): [number, number] | undefined {
 }
 
 /**
- * The k-th of n slices, by a hash of the path: every file is in exactly one, and stays in it when
- * others come and go. By position in the list, one new file moved nearly all of them to another
- * leg, whose clang-tidy cache had never seen them.
+ * What clang-tidy takes for a file, in no unit: measured, about a fixed part for the headers and the
+ * rest by size, four times as much for lol's own code, which the path analyzer walks, as for its
+ * tests, which it does not (tests/.clang-tidy).
  */
-export const shardOf = (files: readonly string[], k: number, n: number): string[] =>
-  files.filter((f) => createHash('sha256').update(f).digest().readUInt32BE() % n === k - 1);
+export const tidyWeight = (file: string, bytes: number): number =>
+  20_000 + bytes * (file.startsWith('tests/') ? 1 : 4);
+
+/**
+ * The k-th of n slices of about one weight: the heaviest file first, each to the slice that has the
+ * least so far. Every CI leg works out all slices from the same tree, so each file is in exactly
+ * one; nothing that differs between two legs (a cache, a clock) may go into it. A file may be
+ * another leg's in the next run: each leg restores the clean results of all of them (ci.yml).
+ */
+export function shardOf(weights: ReadonlyMap<string, number>, k: number, n: number): string[] {
+  const load = Array.from({ length: n }, () => 0);
+  const mine: string[] = [];
+  const heaviest = [...weights].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1));
+  for (const [file, weight] of heaviest) {
+    const least = load.indexOf(Math.min(...load));
+    load[least] = (load[least] ?? 0) + weight;
+    if (least === k - 1) mine.push(file);
+  }
+  return mine.sort();
+}
 
 export type TestScope =
   | { readonly kind: 'none' }

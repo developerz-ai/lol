@@ -1,6 +1,8 @@
 #include "lol/tools/fs.hpp"
 
+#include "lol/os/file.hpp"
 #include "lol/simd/simd.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/lru.hpp"
 #include "lol/tools/state.hpp"
 
@@ -8,9 +10,6 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/utsname.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -140,7 +139,11 @@ std::string temp_name(const std::filesystem::path& target) {
         c = kHex[bits & 0xfU];
         bits >>= 4U;
     }
-    return std::format(".{}.lol-{}", target.filename().string(), suffix);
+    // No longer than a name may be: a target's own may be that long.
+    constexpr std::size_t kMaxName = 255;
+    const auto name = target.filename().string();
+    return std::format(
+        ".{}.lol-{}", name.substr(0, simd::utf8_floor(name, kMaxName - 6 - suffix.size())), suffix);
 }
 
 } // namespace
@@ -150,7 +153,7 @@ int sync_file_system(int fd) noexcept {
         ::sync();
         return 0;
     }
-    return ::syncfs(fd);
+    return os::sync_file_system(fd);
 }
 
 UniqueFd& UniqueFd::operator=(UniqueFd&& other) noexcept {
@@ -349,20 +352,7 @@ void keep_owner_and_xattrs(const std::filesystem::path& old, const struct stat& 
             // Best effort: a file lol may not hand over stays the caller's.
         }
     }
-    std::array<char, 4096> names{};
-    const auto listed = ::llistxattr(old.c_str(), names.data(), names.size());
-    if (listed <= 0) {
-        return;
-    }
-    std::array<char, 4096> value{};
-    for (std::size_t at = 0; at < static_cast<std::size_t>(listed);) {
-        const char* name = names.data() + at;
-        at += std::strlen(name) + 1;
-        const auto n = ::lgetxattr(old.c_str(), name, value.data(), value.size());
-        if (n >= 0) {
-            static_cast<void>(::fsetxattr(fd, name, value.data(), static_cast<std::size_t>(n), 0));
-        }
-    }
+    os::copy_attributes(old, fd);
 }
 
 // The new content of `p` in a temp file beside where it lands (O_EXCL, the old mode or `only`,
@@ -606,13 +596,6 @@ std::string version_of(const std::filesystem::path& p) {
     return now ? version_of(now->stamp, now->hash) : std::string();
 }
 
-// Each of the two names gets the other's file, in one step; false: errno says why not. The system
-// call itself: not every libc has a function for it.
-bool swap_files(const std::filesystem::path& a, const std::filesystem::path& b) {
-    constexpr unsigned kExchange = 1U << 1; // RENAME_EXCHANGE
-    return ::syscall(SYS_renameat2, AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), kExchange) == 0;
-}
-
 enum class PutBack : std::uint8_t {
     done,
     kept,   // the target is not as the batch left it, or cannot be swapped: both files stay
@@ -627,7 +610,7 @@ PutBack finish_swap(const std::filesystem::path& out,
     if (version_of(out) == by) {
         return ::unlink(out.c_str()) == 0 ? PutBack::done : PutBack::failed;
     }
-    return swap_files(out, target) ? PutBack::kept : PutBack::failed;
+    return os::swap_files(out, target) ? PutBack::kept : PutBack::failed;
 }
 
 // Gives a target its old content back. A rename over it would lose a save made since it was looked
@@ -638,7 +621,7 @@ PutBack put_back(const std::filesystem::path& backup,
     if (version_of(target) != by) {
         return PutBack::kept;
     }
-    if (!swap_files(backup, target)) {
+    if (!os::swap_files(backup, target)) {
         // The file system (or a kernel or a sandbox) knows no swap: no later try will do better.
         return errno == EINVAL || errno == ENOSYS ? PutBack::kept : PutBack::failed;
     }
@@ -709,27 +692,6 @@ std::string journal_mark(int fd) {
                                  : std::string();
 }
 
-// syncfs tells of a failed write since Linux 5.8: before it, only an fsync per file does.
-bool syncfs_reports_errors() {
-    static const bool reports = [] {
-        struct utsname u{};
-        if (::uname(&u) != 0) {
-            return false;
-        }
-        const char* const release = u.release;
-        const char* const end = release + std::strlen(release);
-        int major = 0;
-        int minor = 0;
-        const auto [dot, bad] = std::from_chars(release, end, major);
-        if (bad != std::errc{} || dot == end || *dot != '.' ||
-            std::from_chars(dot + 1, end, minor).ec != std::errc{}) {
-            return false;
-        }
-        return major > 5 || (major == 5 && minor >= 8);
-    }();
-    return reports;
-}
-
 std::expected<UniqueFd, std::string> open_to_sync(const std::filesystem::path& p) {
     UniqueFd fd(::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (!fd && (errno == EACCES || errno == EPERM)) { // a write-only file
@@ -745,7 +707,7 @@ std::expected<UniqueFd, std::string> open_to_sync(const std::filesystem::path& p
 // writes what others left unwritten there), and can be trusted to report a failed write.
 bool one_sync_for(std::size_t count) {
     constexpr std::size_t kSyncfsFrom = 16;
-    return count >= kSyncfsFrom && syncfs_reports_errors();
+    return count >= kSyncfsFrom && os::sync_file_system_reports_errors();
 }
 
 // One syncfs for each file system that holds any of the files.
@@ -763,7 +725,7 @@ std::expected<void, std::string> sync_file_systems(std::span<const std::filesyst
         if (!fd) {
             return std::unexpected(fd.error());
         }
-        if (::syncfs(fd->get()) != 0) {
+        if (os::sync_file_system(fd->get()) != 0) {
             return std::unexpected(sys_error(f, "syncfs"));
         }
     }
@@ -1132,7 +1094,7 @@ std::expected<MappedFile, std::string> MappedFile::open(const std::filesystem::p
     if (m.size_ == 0) {
         return m;
     }
-    void* at = ::mmap(nullptr, m.size_, PROT_READ, MAP_PRIVATE, m.fd_.get(), 0);
+    void* at = ::mmap(nullptr, m.size_, PROT_READ, os::kMapToRead, m.fd_.get(), 0);
     if (at == MAP_FAILED) {
         return std::unexpected(sys_error(p, "mmap"));
     }

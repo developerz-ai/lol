@@ -27,7 +27,7 @@ namespace {
 // Connected TCP socket to 127.0.0.1:port; closed on destruction.
 class Conn {
 public:
-    explicit Conn(std::uint16_t port) : fd_(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+    explicit Conn(std::uint16_t port) : fd_(::socket(AF_INET, SOCK_STREAM, 0)) {
         REQUIRE(fd_ >= 0);
         sockaddr_in addr{};
         addr.sin_family = AF_INET;

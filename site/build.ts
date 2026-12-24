@@ -1,10 +1,11 @@
-// Renders the lol site to site/dist/: landing, docs/guide/*.md, docs/idea/*.md, changelog,
-// search index, install.sh.
+// Renders the lol site to site/dist/: landing, measurements, docs/guide/*.md, docs/idea/*.md,
+// changelog, search index, install.sh.
 // Usage: bun site/build.ts [--offline]   (--offline skips the GitHub releases fetch)
 // Why a script and not a framework: docs/decisions/006-site-generator.md
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { esc, foreignMd, isSafeLink, unesc } from "./html";
+import { latestRows, measuredPage, readHistory } from "./measured";
 import { type Recording, screenHtml } from "./run";
 
 export const SITE = "https://developerz-ai.github.io/lol/";
@@ -22,7 +23,7 @@ export type Release = { tag_name: string; name: string | null; published_at: str
 export function loadDocs(dir = join(ROOT, IDEA.dir)): Doc[] {
   const files = readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
   if (!files.includes("README.md")) throw new Error(`${dir}: no README.md to use as the docs index`);
-  return files.map((file) => {
+  return ["README.md", ...files.filter((f) => f !== "README.md")].map((file) => {
     const md = readFileSync(join(dir, file), "utf8");
     const h1 = md.match(/^# (.+)$/m)?.[1];
     if (!h1) throw new Error(`${dir}/${file}: no '# title' line`);
@@ -80,12 +81,16 @@ const terminal = (text: string) =>
     .replace(/^(\s*)✗/gm, '$1<span class="bad">✗</span>');
 
 export const renderMd = (md: string, section = IDEA, pages: Pages = new Map()) => {
-  const html = Bun.markdown.html(md, { autolinks: true });
+  const html = Bun.markdown.html(md, { autolinks: true, noHtmlBlocks: true, noHtmlSpans: true });
   const fences = html.replace(/<pre><code>([\s\S]*?)<\/code><\/pre>/g, (_, text: string) => `<pre><code>${terminal(text)}</code></pre>`);
   // A wide table or code block scrolls by itself: the keyboard must be able to reach it.
-  const reachable = fences.replaceAll("<pre>", '<pre tabindex="0">').replaceAll("<table>", '<div class="wide" tabindex="0"><table>').replaceAll("</table>", "</table></div>");
+  const reachable = fences.replace(/<pre><code class=[\s\S]*?<\/pre>/g, '<div class="code">$&</div>').replaceAll("<pre>", '<pre tabindex="0">').replaceAll("<table>", '<div class="wide" tabindex="0"><table>').replaceAll("</table>", "</table></div>");
   return rewriteLinks(githubIds(reachable), section.dir, section.out, pages);
 };
+
+// Each heading of a page links to itself, so a reader can take the address of what they read.
+export const withAnchors = (html: string) =>
+  html.replace(/<(h[2-4]) id="([^"]*)">(.*?)<\/\1>/gs, (_, tag: string, id: string, inner: string) => `<${tag} id="${id}">${inner}<a class="anchor" href="#${id}" aria-label="Link to this section">#</a></${tag}>`);
 
 const plain = (html: string) =>
   unesc(html.replace(/<\/(?:td|th|li|p|pre|h[1-6])>/g, " ").replace(/<[^>]*>/g, ""))
@@ -119,14 +124,22 @@ export function readStatus(readme: string): string {
   return line.slice(2);
 }
 
-const DESCRIPTION = "A coding agent for the terminal that works without you: from one line to merged pull requests, no permission prompts. One Linux binary, any OpenAI- or Anthropic-compatible provider.";
+const DESCRIPTION = "A coding agent for the terminal that works without you: from one line to merged pull requests, no permission prompts. One signed binary for Linux and macOS, any OpenAI- or Anthropic-compatible provider.";
+
+// docs/assets/logo-dark.svg in the colours of the page: its bars are the text's, its smile a
+// variable's.
+export function inlineLogo(svg: string): string {
+  const out = svg.trim().replace(/<title>.*?<\/title>/, "").replace(' role="img" aria-label="lol"', ' class="logo" aria-hidden="true"').replace('fill="#ececf1"', 'fill="currentColor"').replace('fill="#ffe14a"', 'class="smile"');
+  for (const part of ['class="logo"', "currentColor", 'class="smile"']) if (!out.includes(part)) throw new Error(`docs/assets/logo-dark.svg is not drawn as the site expects: no ${part}`);
+  return out;
+}
 
 type Page = { path: string; title: string; description: string; body: string; nav: "home" | "guide" | "docs" | "changelog" | "" };
 
 // `lol --max-cost 5` must not break after its first dash.
 const wholeCode = (html: string) => html.replace(/(?<!<pre[^>]*>)<code>([^<]{1,24})<\/code>/g, '<code class="whole">$1</code>');
 
-export function layout(p: Page, css: string): string {
+export function layout(p: Page, css: string, logo = ""): string {
   // 404.html is served at any depth, so it links absolutely.
   const up = p.path === "404.html" ? SITE : "../".repeat(p.path.split("/").length - 1);
   const cur = (n: Page["nav"]) => (p.nav === n ? ' aria-current="page"' : "");
@@ -140,16 +153,19 @@ export function layout(p: Page, css: string): string {
 <meta name="description" content="${esc(p.description)}">
 <meta name="color-scheme" content="dark light">
 <link rel="canonical" href="${canonical}">
-<meta property="og:type" content="website"><meta property="og:title" content="${esc(p.title)}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="lol"><meta property="og:title" content="${esc(p.title)}">
 <meta property="og:description" content="${esc(p.description)}"><meta property="og:url" content="${canonical}">
-<link rel="icon" href="${up}favicon.svg" type="image/svg+xml">
+<meta property="og:image" content="${SITE}og.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="lol: one line in, merged pull requests out"><meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="${up}favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="${up}apple-touch-icon.png">
 <script>try{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>${css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ")}</style>
+<noscript><style>.search{display:none}</style></noscript>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><nav aria-label="Site">
-<a class="brand" href="${up || "./"}"${cur("home")}>lol</a>
+<a class="brand" href="${up || "./"}"${cur("home")} aria-label="lol">${logo}</a>
 <a href="${up}guide/"${cur("guide")}>Guide</a>
 <a href="${up}docs/"${cur("docs")}>Design</a>
 <a href="${up}changelog.html"${cur("changelog")}>Changelog</a>
@@ -159,36 +175,10 @@ export function layout(p: Page, css: string): string {
 <main id="main">
 ${wholeCode(p.body)}
 </main>
-<footer class="foot"><p>MIT · <a href="${REPO}">developerz-ai/lol</a> · built from <a href="${REPO}/tree/main/docs">docs</a></p></footer>
+<footer class="foot"><p>MIT · <a href="${REPO}">developerz-ai/lol</a> · <a href="${up}measured.html">Measured</a> · built from <a href="${REPO}/tree/main/docs">docs</a></p></footer>
 </body>
 </html>
 `;
-}
-
-const METRICS: [string, string, string][] = [
-  ["startup_ms", "ms", "<code>lol -v</code>, from start to exit"],
-  ["idle_rss_mb", "MiB", "memory, waiting for you"],
-  ["stream_rss_mb", "MiB", "memory, six agents streaming, with what lol starts"],
-  ["binary_mb", "MiB", "the one file to install"],
-  ["first_token_ms", "ms", "from start to the first streamed text"],
-];
-
-// bench/baseline.json beside bench/budgets.json, a missed budget as visibly as the others.
-export function measuredRows(baseline: Record<string, number>, budgets: Record<string, { budget: number }>): string {
-  return METRICS.filter(([key]) => key in baseline)
-    .map(([key, unit, what]) => {
-      const [value, limit] = [baseline[key] as number, budgets[key]?.budget as number];
-      const over = value > limit ? ' <strong class="over">missed</strong>' : "";
-      return `<tr><th scope="row">${what}</th><td>${value.toFixed(1)} ${unit}</td><td>${limit} ${unit}${over}</td></tr>`;
-    })
-    .join("\n");
-}
-
-// bench/baseline.json says how much, the README which release and when.
-export function measuredOn(readme: string): { version: string; date: string } {
-  const found = readme.match(/bench\/run\.sh`[^\n]*?\b(v\d+\.\d+\.\d+)\b[^\n]*?(\d{4}-\d\d-\d\d)/);
-  if (!found) throw new Error("README.md: no 'Measured by `bench/run.sh` on … vX.Y.Z …, YYYY-MM-DD' line for the landing page");
-  return { version: found[1] as string, date: found[2] as string };
 }
 
 // site/landing.html holds the copy; every {{name}} in it is filled here.
@@ -235,13 +225,19 @@ export function build(out: string, releases: Release[] | null): string[] {
   const links: Pages = new Map(parts.flatMap(({ section, docs }) => pagesOf(section, docs)));
   const readme = read("README.md");
   const run = JSON.parse(read("site/run.json")) as Recording;
+  const logo = inlineLogo(read("docs/assets/logo-dark.svg"));
+  const budgets = JSON.parse(read("bench/budgets.json"));
+  const history = readHistory(read("bench/history.json"), budgets);
+  const latest = history.at(-1) as (typeof history)[number];
   const home = landing(read("site/landing.html"), readStatus(readme), {
     wide: screenHtml(run.wide, "wide"),
     narrow: screenHtml(run.narrow, "narrow"),
     recorded: `lol ${esc(run.version)}, <time>${esc(run.date)}</time>`,
     player: read("site/player.js").replace(/^\/\/.*\n/gm, "").replace(/\n\s*/g, "\n").trim(),
-    measured: measuredRows(JSON.parse(read("bench/baseline.json")), JSON.parse(read("bench/budgets.json"))),
-    ...measuredOn(readme),
+    measured: latestRows(history, budgets),
+    version: esc(latest.release),
+    date: latest.date,
+    source: esc(latest.source),
   }, links);
   const index: Found[] = [];
   const docPage = (section: Section, docs: Doc[], d: Doc): Page => {
@@ -254,24 +250,26 @@ export function build(out: string, releases: Release[] | null): string[] {
       path, title: `${d.title} · lol ${section.label}`, description: `lol ${section.label}: ${d.title}.`, nav: section.out,
       body: `<div class="docs">
 <div class="side">
-<form class="search" role="search" data-root="../" hidden><input type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false"><p role="status"></p><ol></ol></form>
+<form class="search" role="search" data-root="../"><input type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false"><p role="status"></p><ol></ol></form>
 <details class="toc"><summary>All pages: ${esc(section.label)}</summary><nav aria-label="Pages"><ol>${tocOf(docs, d, html)}</ol></nav></details><script>if(matchMedia("(min-width:60rem)").matches)document.currentScript.previousElementSibling.open=true</script>
 </div>
-<article class="prose">${html}<nav class="step" aria-label="Previous and next page">${step(docs[at - 1], "prev")}${step(docs[at + 1], "next")}</nav><p class="muted"><a href="${REPO}/edit/main/${section.dir}/${d.file}">Edit this page</a></p></article>
+<article class="prose">${withAnchors(html)}<nav class="step" aria-label="Previous and next page">${step(docs[at - 1], "prev")}${step(docs[at + 1], "next")}</nav><p class="muted"><a href="${REPO}/edit/main/${section.dir}/${d.file}">Edit this page</a></p></article>
 </div>
-<script type="module" src="../search.js"></script>`,
+<script type="module" src="../docs.js"></script>`,
     };
   };
   const pages: Page[] = [
     { path: "index.html", title: "lol: the coding agent CLI you don't have to watch", description: DESCRIPTION, nav: "home", body: home },
+    { path: "measured.html", title: "Measured · lol", description: "Startup, first token, memory and size of every lol release, with the budget and the run each number is from.", nav: "", body: measuredPage(history, budgets) },
     { path: "changelog.html", title: "Changelog · lol", description: "What changed in each lol release.", nav: "changelog", body: `<div class="prose">${changelog(releases)}</div>` },
     { path: "404.html", title: "Not found · lol", description: DESCRIPTION, nav: "", body: `<h1>Not found</h1><p>No page here. Try <a href="${SITE}guide/">the guide</a>.</p>` },
     ...parts.flatMap(({ section, docs }) => docs.map((d) => docPage(section, docs, d))),
   ];
   rmSync(out, { recursive: true, force: true });
   for (const { section } of parts) mkdirSync(join(out, section.out), { recursive: true });
-  for (const p of pages) writeFileSync(join(out, p.path), layout(p, css));
-  for (const f of ["favicon.svg", "search.js"]) copyFileSync(join(import.meta.dir, f), join(out, f));
+  for (const p of pages) writeFileSync(join(out, p.path), layout(p, css, logo));
+  for (const f of ["docs.js", "og.png", "apple-touch-icon.png"]) copyFileSync(join(import.meta.dir, f), join(out, f));
+  copyFileSync(join(ROOT, "docs/assets/mark.svg"), join(out, "favicon.svg"));
   copyFileSync(join(ROOT, "install.sh"), join(out, "install.sh"));
   writeFileSync(join(out, "search.json"), JSON.stringify(index));
   writeFileSync(join(out, ".nojekyll"), "");

@@ -21,6 +21,8 @@ constexpr std::string_view kRestore = "\x1b"
 constexpr std::string_view kEraseBelow = "\x1b[J";
 constexpr std::string_view kEraseLine = "\x1b[2K";
 constexpr std::string_view kUnder = "\r\n";
+constexpr std::string_view kAskCursor = "\x1b[6n";
+constexpr std::string_view kMarkPastes = "\x1b[?2004h";
 
 std::string cup(std::size_t row, std::size_t col) {
     return std::format("\x1b[{};{}H", row, col);
@@ -38,6 +40,16 @@ std::string erase_from(std::size_t row) {
         return cup(row, 1) + std::string{kEraseBelow};
     }
     return cup(1, 1) + std::string{kEraseLine} + cup(2, 1) + std::string{kEraseBelow} + cup(1, 1);
+}
+
+// The same from the row `up` over the cursor's on, wherever that is; nothing is under the cursor's
+// row when `up` is 0.
+std::string erase_up(std::size_t up) {
+    auto out = move_rows(-static_cast<std::ptrdiff_t>(up)) + "\r" + std::string{kEraseLine};
+    if (up > 0) {
+        out += move_rows(1) + std::string{kEraseBelow} + move_rows(-1);
+    }
+    return out;
 }
 
 // Lines for the scrollback and how many rows they take. The terminal wraps the long ones itself:
@@ -102,8 +114,11 @@ std::string Screen::fit_row(std::string_view row) const {
 // As the line editor lays it out in `laid` columns, each row then wrapped by a terminal that is
 // narrower now, and counted as the editor counts them: its wrap mark takes two columns, and the
 // cursor behind the input one.
-std::vector<std::string> Screen::input_rows(std::string_view input, std::size_t laid) const {
+Screen::Input Screen::input_rows(std::string_view input, std::size_t laid) const {
     std::vector<std::string> rows;
+    const auto cols = options_.size.cols;
+    Cell cursor = editor_;
+    std::size_t row_laid = 0;
     const auto marker_cols = text::width(options_.prompt_marker);
     const auto marker = options_.style.paint(Tone::green, options_.prompt_marker);
     const auto cont = std::string(marker_cols, ' ');
@@ -120,12 +135,16 @@ std::vector<std::string> Screen::input_rows(std::string_view input, std::size_t 
             rest.remove_prefix(part.size());
             auto row = text::split_cols((rows.empty() ? marker : cont) + std::string{part} +
                                             (rest.empty() ? " " : wraps),
-                                        options_.size.cols);
+                                        cols);
+            if (laid != cols && row_laid++ == editor_.row) {
+                cursor = {.row = rows.size() + std::min(editor_.col / cols, row.size() - 1),
+                          .col = editor_.col % cols};
+            }
             row.back().pop_back(); // the blank only counts
             std::ranges::move(row, std::back_inserter(rows));
         } while (!rest.empty());
     }
-    return rows;
+    return {.rows = std::move(rows), .cursor = cursor};
 }
 
 std::size_t Screen::max_block_rows() const {
@@ -165,11 +184,13 @@ std::vector<std::string> Screen::live_rows(std::span<const std::string> preview,
     const auto rule = st.paint(Tone::dim, text::repeat("─", options_.size.cols));
     std::vector<std::string> in;
     if (input_active_) {
-        in = input_rows(input_, input_cols_);
-        if (in.size() > block) { // the end of a long input, where the cursor usually is
-            in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(in.size() - block));
+        auto input = input_rows(input_, input_cols_);
+        in = std::move(input.rows);
+        if (input.cursor.row >= block) { // of a long one the rows down to the cursor, as the editor
+            const auto above = std::min(input.cursor.row + 1 - block, in.size());
+            in.erase(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(above));
         }
-        in.resize(block);
+        in.resize(block); // a menu has the rows after the input
     }
     std::vector<std::string> rows;
     rows.reserve(preview.size() + 1 + in.size() + 1 + frame.size());
@@ -190,30 +211,27 @@ std::vector<std::string> Screen::live_rows(std::span<const std::string> preview,
 std::expected<void, Error> Screen::redraw(std::span<const std::string> committed, Cursor cursor) {
     const auto shown = fit();
     const auto rows = options_.size.rows;
-    // Where the live area begins; above the screen when a narrower one wrapped it to more rows.
-    const auto begins = static_cast<std::ptrdiff_t>(rows + 1) -
-                        static_cast<std::ptrdiff_t>(blank_below_ + drawn_height_);
-    const auto top = static_cast<std::size_t>(std::max<std::ptrdiff_t>(begins, 1));
+    const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_); // when placed
+    const auto down = std::exchange(cursor_down_, std::nullopt).value_or(cursor_down());
+    const auto input_was = top + drawn_block_top_;
 
     std::string out;
     if (options_.sync) {
         out += kSyncOn;
     }
-    if (cursor == Cursor::keep) {
+    if (placed_ && cursor == Cursor::keep) {
         out += kSave;
     }
-    const auto up = std::exchange(cursor_down_, std::nullopt);
-    if (up) { // from where the cursor went: the only sure mark after a resize
-        out += move_rows(-static_cast<std::ptrdiff_t>(*up));
-        out += "\r";
-        out += kEraseLine;
-        out += move_rows(1);
-        out += kEraseBelow;
+    if (std::exchange(over_other_, false)) {
+        out += "\r" + std::string{kSave} + std::string{kEraseLine} + move_rows(1) +
+               std::string{kEraseBelow} + std::string{kRestore};
+        out += options_.asks ? kMarkPastes : ""; // a shell turns them off
+    } else {
+        out += placed_ ? erase_from(top) : erase_up(down);
     }
-    out += erase_from(top);
     const auto lines = lines_of(committed, options_.size.cols);
     for (const auto& [line, _] : lines.all) {
-        out += line;
+        out += options_.links.linked(line);
         out += kUnder;
     }
     auto frame = shown_frame(shown);
@@ -228,31 +246,37 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
     const auto last = top + lines.rows + live.size() - 1;
     blank_below_ = last <= rows ? rows - last : 0;
     const auto used = blank_below_ + live.size();
-    const auto new_top = used <= rows ? rows + 1 - used : 1;
-    const auto block_top = new_top + shown.preview;
+    const auto input = (used <= rows ? rows + 1 - used : 1) + shown.preview;
+    drawn_height_ = live.size();
+    drawn_block_top_ = shown.preview;
     drawn_block_ = shown.block;
+    drawn_frame_ = std::move(frame);
+    drawn_preview_ = std::move(preview);
+    layout_dirty_ = false;
 
-    switch (cursor) {
-    case Cursor::keep:
+    const auto at = cursor == Cursor::keep ? input_cursor() : Cell{};
+    const auto to = shown.preview + 1 + at.row; // where the cursor goes in the live area
+    if (cursor != Cursor::end && !placed_) {
+        out += "\r" + move_rows(static_cast<std::ptrdiff_t>(to) -
+                                static_cast<std::ptrdiff_t>(live.size() - 1));
+        out += at.col > 0 ? std::format("\x1b[{}C", at.col) : "";
+    } else if (cursor == Cursor::keep) {
         out += kRestore;
-        out += up ? std::format("\x1b[{}d", block_top + cursor_row()) // this row, the same column
-                  : move_rows(static_cast<std::ptrdiff_t>(block_top) -
-                              (begins + static_cast<std::ptrdiff_t>(drawn_block_top_)));
-        break;
-    case Cursor::input_home:
-        out += cup(block_top + 1, 1);
-        break;
-    case Cursor::end:
-        break;
+        out +=
+            move_rows(static_cast<std::ptrdiff_t>(input) - static_cast<std::ptrdiff_t>(input_was));
+    } else if (cursor == Cursor::input_home) {
+        out += cup(input + 1, 1);
     }
     if (options_.sync) {
         out += kSyncOff;
     }
-    drawn_height_ = live.size();
-    drawn_block_top_ = shown.preview;
-    drawn_frame_ = std::move(frame);
-    drawn_preview_ = std::move(preview);
-    layout_dirty_ = false;
+    // An open menu is the editor's: the answer has it drawn again.
+    const bool menu = !drawing_ && shown.block > input_rows(input_, input_cols_).rows.size();
+    if (options_.asks && cursor != Cursor::end && (!placed_ || menu)) {
+        ++asked_;
+        asked_down_ = to;
+        out += kAskCursor;
+    }
     return emit(out);
 }
 
@@ -264,8 +288,8 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
     const auto was = drawn_preview_.size();
     const auto above = lines.rows + shown.preview;
     const auto under = drawn_height_ - was;
-    if (layout_dirty_ || shown.frame != drawn_frame_.size() || shown.block != drawn_block_ ||
-        above + under > rows) {
+    if (!placed_ || layout_dirty_ || shown.frame != drawn_frame_.size() ||
+        shown.block != drawn_block_ || above + under > rows) {
         return redraw(committed, input_active_ ? Cursor::keep : Cursor::end);
     }
     const auto grows = above > was ? above - was : 0;
@@ -292,7 +316,7 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
             out += erase(at + i);
         }
         out += cup(top + at, 1);
-        out += line;
+        out += options_.links.linked(line);
         at += height;
     }
     auto preview = shown_preview(shown);
@@ -328,11 +352,13 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
     return emit(out);
 }
 
-std::expected<void, Error> Screen::open(std::size_t cursor_row) {
+std::expected<void, Error> Screen::open(std::optional<std::size_t> cursor_row) {
     const std::scoped_lock lock{mutex_};
+    resized();
     const auto rows = options_.size.rows;
-    cursor_row = std::clamp<std::size_t>(cursor_row, 1, rows);
-    blank_below_ = rows - cursor_row + 1;
+    placed_ = cursor_row.has_value();
+    asked_ = placed_ ? 0 : 1;
+    blank_below_ = rows - std::clamp<std::size_t>(cursor_row.value_or(rows), 1, rows) + 1;
     drawn_height_ = 0;
     drawn_block_top_ = 0;
     open_ = true;
@@ -345,17 +371,19 @@ std::expected<void, Error> Screen::close() {
     if (!open_) {
         return {};
     }
+    resized();
     open_ = false;
     closed_ = true;
     const auto rows = options_.size.rows;
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
+    const auto erase = placed_ ? erase_from(top) : erase_up(cursor_down_.value_or(cursor_down()));
     blank_below_ += drawn_height_;
     drawn_height_ = 0;
     // The title from before lol, or none where the terminal keeps no stack of them.
     const std::string title = drawn_title_.empty() ? "" : "\x1b]2;\x07\x1b[23;2t";
     drawn_title_.clear();
     TerminalGuard::title_pushed(false);
-    return emit(title + erase_from(top) + "\x1b[?25h");
+    return emit(title + erase + "\x1b[?25h");
 }
 
 std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
@@ -370,7 +398,13 @@ std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
     if (!open_ || safe.empty()) {
         return {};
     }
+    resized();
     return update(safe);
+}
+
+void Screen::learn_link(std::string name, std::string url) {
+    const std::scoped_lock lock{mutex_};
+    options_.links.learn(std::move(name), std::move(url));
 }
 
 void Screen::set_preview(std::span<const std::string> lines) {
@@ -378,7 +412,7 @@ void Screen::set_preview(std::span<const std::string> lines) {
     std::vector<std::string> rows;
     for (const auto& l : lines) {
         if (!l.empty()) { // nothing open: no preview row
-            append_rows(rows, text::sanitize(l), options_.size.cols);
+            append_rows(rows, text::sanitize(l), window().cols);
         }
     }
     if (rows.size() > kPreviewMaxRows) {
@@ -418,6 +452,7 @@ std::expected<void, Error> Screen::paint_locked() {
         title_moved_ = false;
     }
     ++frames_;
+    resized();
     return update({});
 }
 
@@ -426,9 +461,12 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
     if (!open_) {
         return false;
     }
+    const bool moved = resized();
     const bool pending = layout_dirty_ || shown_frame(fit()) != drawn_frame_ ||
-                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_;
-    if (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame)) {
+                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_ ||
+                         title_moved_;
+    // A new size is drawn at once: the next one is told from what is on the screen by then.
+    if (!moved && (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame))) {
         return false;
     }
     last_paint_ = now;
@@ -453,9 +491,12 @@ std::expected<void, Error> Screen::bell() {
 
 std::expected<void, Error> Screen::begin_input() {
     const std::scoped_lock lock{mutex_};
+    resized();
+    cursor_down_ = cursor_down_.value_or(cursor_down());
     input_active_ = true;
     input_.clear();
     input_cols_ = options_.size.cols;
+    editor_ = {.row = 0, .col = text::width(options_.prompt_marker)}; // once it drew that
     block_rows_ = 1;
     if (!open_) {
         return {};
@@ -463,20 +504,40 @@ std::expected<void, Error> Screen::begin_input() {
     return redraw({}, Cursor::input_home);
 }
 
-std::expected<void, Error> Screen::input_changed(std::string_view input) {
+std::expected<std::size_t, Error> Screen::editor_draws(std::string_view input, std::size_t rows) {
     const std::scoped_lock lock{mutex_};
-    input_ = input;
-    input_cols_ = options_.size.cols;
-    const auto needed = std::min(input_rows(input_, input_cols_).size(), max_block_rows());
-    if (!open_ || !input_active_ || needed <= block_rows_) {
-        return {}; // the editor draws it; the room is already there
+    resized();
+    if (input_cols_ != options_.size.cols) { // it lays it out anew, from where its cursor went
+        editor_ = input_rows(input_, input_cols_).cursor;
+        input_cols_ = options_.size.cols;
     }
-    block_rows_ = needed;
-    return redraw({}, Cursor::keep);
+    input_ = input;
+    drawing_ = true;
+    if (auto r = give_rows(rows); !r) {
+        return std::unexpected(std::move(r.error()));
+    }
+    return max_block_rows();
+}
+
+std::expected<void, Error> Screen::editor_drew(std::size_t rows, Cell cursor) {
+    const std::scoped_lock lock{mutex_};
+    editor_ = cursor;
+    drawing_ = false;
+    resized();
+    return give_rows(rows);
+}
+
+std::expected<void, Error> Screen::give_rows(std::size_t rows) {
+    block_rows_ = std::max(rows, 1UZ);
+    const bool same = !layout_dirty_ && fit().block == drawn_block_;
+    return !open_ || !input_active_ || same ? std::expected<void, Error>{}
+                                            : redraw({}, Cursor::keep);
 }
 
 std::expected<void, Error> Screen::end_input() {
     const std::scoped_lock lock{mutex_};
+    resized();
+    cursor_down_ = cursor_down_.value_or(cursor_down()) + 1; // the editor ended its last row
     input_active_ = false;
     input_.clear();
     block_rows_ = 0;
@@ -488,71 +549,101 @@ std::expected<void, Error> Screen::end_input() {
 
 bool Screen::fits_input(std::string_view input) const {
     const std::scoped_lock lock{mutex_};
-    return input_rows(input, options_.size.cols).size() <= max_block_rows();
+    return input_rows(input, options_.size.cols).rows.size() <= max_block_rows();
 }
 
-std::expected<void, Error> Screen::resize(Size size) {
+void Screen::cursor_at(std::size_t row) {
     const std::scoped_lock lock{mutex_};
-    if (open_) {
-        after_resize(options_.size, size);
+    if (asked_ == 0) {
+        return;
+    }
+    --asked_;
+    if (asked_ > 0 || placed_ || !open_) {
+        return; // only the last answer is about what is on the screen now
+    }
+    if (row > asked_down_ && row - asked_down_ + drawn_height_ <= options_.size.rows + 1) {
+        blank_below_ = options_.size.rows + 1 - (row - asked_down_) - drawn_height_;
+        placed_ = true;
+    }
+}
+
+// lol was stopped, and a shell wrote where its cursor is now: what lol drew stays above that, and
+// the live area is drawn anew from there, as on a terminal lol just came to.
+bool Screen::taken() {
+    const auto times = sink_.taken();
+    if (times == std::exchange(taken_, times) || !open_) {
+        return false;
+    }
+    drawn_height_ = 0;
+    drawn_block_top_ = 0;
+    drawn_frame_.clear();
+    drawn_preview_.clear();
+    cursor_down_ = 0;
+    asked_ = 0; // an answer still owed went to the shell
+    placed_ = false;
+    over_other_ = true;
+    layout_dirty_ = true;
+    title_moved_ = true; // the shell has its own
+    return true;
+}
+
+bool Screen::resized() {
+    const bool anew = taken();
+    const auto size = window();
+    if (size == options_.size) {
+        return anew;
+    }
+    if (open_ && !anew) {
+        cursor_down_ = cursor_down_at(size.cols);
+        placed_ = false;
+        layout_dirty_ = true;
     }
     options_.size = size;
     if (input_active_) { // a narrower row holds less of it
-        block_rows_ = std::max(block_rows_, input_rows(input_, input_cols_).size());
+        block_rows_ = std::max(block_rows_, input_rows(input_, input_cols_).rows.size());
     }
-    return relayout_locked();
+    return open_;
 }
 
 std::expected<void, Error> Screen::relayout() {
     const std::scoped_lock lock{mutex_};
-    return relayout_locked();
-}
-
-std::expected<void, Error> Screen::relayout_locked() {
+    resized();
     return open_ ? redraw({}, input_active_ ? Cursor::keep : Cursor::end)
                  : std::expected<void, Error>{};
 }
 
-// What the terminal made of the rows on screen, as tmux and most others do it: a lower window
-// drops the rows under the cursor first and scrolls for the rest; a narrower one wraps the rows
-// that are too long, and what no longer fits scrolls off; a higher one gets back what had scrolled
-// off, as far as there is any, which lol cannot know: it takes the lowest place the live area can
-// be at, so that no text is under it, and leaves blank rows over it when it was higher.
-void Screen::after_resize(Size old, Size size) {
-    auto drawn = live_rows(drawn_preview_, drawn_block_, drawn_frame_);
-    const auto input = drawn_preview_.size() + 1; // its first row, with an editor
-    const auto cursor =
-        std::min(input_active_ ? drawn_block_top_ + cursor_row() : drawn.size(), drawn.size() - 1);
-    if (size.rows < old.rows) {
-        const auto under = blank_below_ + drawn.size() - 1 - cursor;
-        const auto dropped = std::min(old.rows - size.rows, under);
-        const auto blank = std::min(blank_below_, dropped);
-        blank_below_ -= blank;
-        drawn.resize(drawn.size() - (dropped - blank));
-    }
-    drawn_height_ = 0;
-    drawn_block_top_ = 0;
-    for (std::size_t i = 0; i < drawn.size(); ++i) {
-        drawn_height_ += text::split_cols(drawn[i], size.cols).size();
-        if (i + 1 == input) {
-            drawn_block_top_ = drawn_height_ - 1; // the last row of the rule over the input
-        }
-        if (i == cursor) {
-            cursor_down_ = drawn_height_ - 1;
-        }
-    }
+// The editor's cursor in the input's rows on screen, as the terminal wrapped them.
+Cell Screen::input_cursor() const {
+    auto at = input_rows(input_, input_cols_).cursor;
+    at.row = std::min(at.row, std::max(drawn_block_, 1UZ) - 1);
+    return at;
 }
 
-// The cursor's row in the prompt block, counted from its rule: the editor's business, which is
-// where the input ends unless the user went back into a long one.
-std::size_t Screen::cursor_row() const {
-    return std::clamp<std::size_t>(
-        input_rows(input_, input_cols_).size(), 1, std::max(drawn_block_, 1UZ));
+std::size_t Screen::cursor_down() const {
+    return input_active_ ? drawn_block_top_ + 1 + input_cursor().row
+                         : std::max(drawn_height_, 1UZ) - 1;
+}
+
+// cursor_down() once the window is `cols` wide: a terminal wraps the rows that are too long for it
+// and keeps the cursor on its character.
+std::size_t Screen::cursor_down_at(std::size_t cols) const {
+    const auto drawn = live_rows(drawn_preview_, drawn_block_, drawn_frame_);
+    const auto at = std::min(cursor_down(), drawn.size() - 1);
+    std::size_t down = 0;
+    for (std::size_t i = 0; i < at; ++i) {
+        down += text::split_cols(drawn[i], cols).size();
+    }
+    const auto own = text::split_cols(drawn[at], cols).size() - 1;
+    return down + (input_active_ ? std::min(input_cursor().col / cols, own) : own);
 }
 
 Size Screen::size() const {
     const std::scoped_lock lock{mutex_};
-    return options_.size;
+    return window();
+}
+
+Size Screen::window() const {
+    return sink_.size().value_or(options_.size);
 }
 
 std::size_t Screen::frames() const {

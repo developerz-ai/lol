@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScriptExit } from './exit';
 import { fakeRunner } from './fake-runner';
-import { ccFor, jobs, needCxx, needVcpkg, pickCxx } from './toolchain';
+import {
+  candidates,
+  ccFor,
+  configureLine,
+  installCxx,
+  jobs,
+  needCxx,
+  needVcpkg,
+  pickCxx,
+} from './toolchain';
 
 test('a $CXX that cannot build the probe is refused with 75, not replaced', async () => {
   const fake = fakeRunner(() => ({ code: 1, stderr: 'fatal error: print: No such file' }));
@@ -25,7 +34,29 @@ test('a capable $CXX is kept, with its C twin', async () => {
   expect(fake.calls[0]).toContain('-fsyntax-only');
 });
 
+test('a proven compiler is not probed again; another one, or none proven, is', async () => {
+  const here = Bun.which('sh') ?? ''; // any program that is there
+  const picked = { cxx: 'sh', cc: 'sh' };
+  const fake = fakeRunner(() => ({}));
+  expect(await pickCxx(fake.run, { CXX: 'sh' }, here)).toEqual(picked);
+  expect(fake.calls).toEqual([]);
+  for (const proven of [undefined, '/opt/other/sh']) {
+    expect(await pickCxx(fake.run, { CXX: 'sh' }, proven)).toEqual(picked);
+    expect(fake.calls.splice(0)).toHaveLength(1);
+  }
+});
+
+test('on macOS only Homebrew LLVM is looked for, and named when it is missing', () => {
+  for (const cxx of candidates('darwin')) expect(cxx).toMatch(/^\/opt\/homebrew\/opt\/llvm/);
+  expect(installCxx('darwin')).toBe('brew install llvm@22');
+  expect(candidates('linux')).toContain('g++-14');
+  expect(installCxx('linux')).toContain('apt-get');
+});
+
 test('C twins', () => {
+  expect(ccFor('/opt/homebrew/opt/llvm@22/bin/clang++')).toBe(
+    '/opt/homebrew/opt/llvm@22/bin/clang',
+  );
   expect(ccFor('g++-14')).toBe('gcc-14');
   expect(ccFor('clang++')).toBe('clang');
 });
@@ -72,4 +103,30 @@ test('the C twin of a compiler given as a path is in the same directory, not the
   expect(ccFor('/usr/bin/g++-16')).toBe('/usr/bin/gcc-16');
   expect(ccFor('/usr/lib/llvm-19/bin/clang++')).toBe('/usr/lib/llvm-19/bin/clang');
   expect(ccFor('/opt/g++/bin/clang++-19')).toBe('/opt/g++/bin/clang-19');
+});
+
+test('configureLine: needVcpkg() adds VCPKG_ROOT for the children, the line is for the shell', () => {
+  const code = `import { configureLine, needVcpkg } from ${JSON.stringify(join(import.meta.dir, 'toolchain.ts'))};
+needVcpkg('x'); console.log(process.env.VCPKG_ROOT, configureLine('debug'));`;
+  const home = mkdtempSync(join(tmpdir(), 'lol home-'));
+  try {
+    mkdirSync(join(home, '.cache/lol-vcpkg'), { recursive: true });
+    writeFileSync(join(home, '.cache/lol-vcpkg/vcpkg'), '');
+    const env = { PATH: process.env['PATH'] ?? '', HOME: home };
+    const at = `${home}/.cache/lol-vcpkg`;
+    const { stdout } = Bun.spawnSync([process.execPath, '-e', code], { env });
+    expect(stdout.toString()).toBe(`${at} VCPKG_ROOT="${at}" cmake --preset debug\n`); // a blank in it
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('configureLine: works in a shell without VCPKG_ROOT, and for a seat', () => {
+  expect(configureLine('asan', { VCPKG_ROOT: '/v' })).toBe('cmake --preset asan');
+  expect(configureLine('debug', { HOME: '/h' })).toBe(
+    'VCPKG_ROOT=/h/.cache/lol-vcpkg cmake --preset debug',
+  );
+  expect(configureLine('debug@web', { VCPKG_ROOT: '/v' })).toBe(
+    'LOL_BUILD_SUFFIX=@web cmake --preset debug',
+  );
 });

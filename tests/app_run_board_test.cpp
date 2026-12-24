@@ -1,14 +1,18 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/run_board.hpp"
 
+#include "support/app_fakes.hpp"
+
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <format>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 using namespace lol;
@@ -19,7 +23,8 @@ namespace {
 
 struct Rig {
     std::chrono::steady_clock::time_point now{};
-    std::shared_ptr<RunFacts> facts = std::make_shared<RunFacts>("/repo");
+    app::test::FactsRig files{};
+    std::shared_ptr<RunFacts> facts = files.facts;
     RunBoard board{facts,
                    [](std::string_view model, const provider::Usage&) {
                        return model == "p/priced" ? std::optional{0.5} : std::nullopt;
@@ -28,23 +33,18 @@ struct Rig {
                        return model == "work.router/openai/gpt-6.2-sol" ? 400'000 : 0;
                    },
                    [this] { return now; }};
-    int next_id = 0;
 
     void tool(std::string_view agent,
               std::string name,
               std::string_view args,
               std::string text,
               bool error = false) {
-        provider::ToolCall c;
-        c.id = std::to_string(++next_id);
-        c.name = std::move(name);
-        c.args = boost::json::parse(args).as_object();
-        const provider::ToolResult result{
-            .call_id = c.id, .content = std::move(text), .is_error = error};
-        facts->on_tool(agent, c);
-        facts->on_tool_result(agent, result);
+        const auto c = files.start(agent, std::move(name), boost::json::parse(args).as_object());
         board.on_tool(agent, c);
-        board.on_tool_result(agent, result);
+        files.end(agent, c, text, error);
+        board.on_tool_result(agent,
+                             {.call_id = c.id, .content = std::move(text), .is_error = error});
+        facts->look({}); // as the session does when a run ends
     }
 
     void todo(std::string_view items) {
@@ -153,6 +153,34 @@ TEST_CASE("app board: a PR that GitHub merges later is merged once a look says s
     REQUIRE(prs.size() == 1);
     CHECK(prs[0].number == 7);
     CHECK(prs[0].state == "merged");
+}
+
+TEST_CASE("app board: a merge that a line hides is listed, never missed", "[app]") {
+    using Rows = std::vector<std::string>;
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash("gh pr merge $PR --squash", "exit=0 (9 ms)");
+    r.bash("gh pr merge 7 --squash | cat", "exit=0 (9 ms)");
+    const auto report = r.board.report("done", {});
+    CHECK(report.prs.empty());
+    CHECK(report.unknown == Rows{"which PR was asked to merge: gh pr merge $PR --squash",
+                                 "whether #7 was merged: gh pr merge 7 --squash | cat"});
+}
+
+TEST_CASE("app board: a PR of another repo is told with its repo", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash("gh pr create --fill -R team/other",
+           "exit=0 (9 ms)\nhttps://github.com/team/other/pull/9");
+    r.bash("gh pr merge https://github.com/team/lib/pull/3 -s", "exit=0 (9 ms)");
+    const auto prs = r.board.report("done", {}).prs;
+    REQUIRE(prs.size() == 2);
+    CHECK(prs[0].repo == "team/other");
+    CHECK(prs[0].number == 9);
+    CHECK(prs[0].state == "open");
+    CHECK(prs[1].repo == "team/lib");
+    CHECK(prs[1].number == 3);
+    CHECK(prs[1].state == "asked to merge");
 }
 
 TEST_CASE("app board: pace, ETA and the projected cost come from finished items", "[app]") {
@@ -285,12 +313,16 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     r.bash("make test", "exit=0 (3 ms)");
     r.edit("src/a.cpp");
     // It checked an older tree: said, but never as if it had checked this one.
-    CHECK(r.board.report("done", {}).verified ==
-          std::vector<std::string>{"make test (exit 0), before the last change"});
+    CHECK(r.board.report("done", {}).verified.empty());
+    CHECK(r.board.report("done", {}).unknown ==
+          std::vector<std::string>{"make test (exit 0), before the last change: src/a.cpp"});
     r.edit("src/a.cpp");
     r.edit("src/b.cpp");
     r.bash("make test", "exit=2 (3 ms)");
+    CHECK(r.board.report("done", {}).failed == std::vector<std::string>{"make test (exit 2)"});
+    CHECK(r.board.report("done", {}).verified.empty());
     r.bash("make test", "exit=0 (3 ms)");
+    CHECK(r.board.report("done", {}).failed.empty());
     agent::Verdict no;
     no.gaps = {"the docs"};
     r.board.on_judge(no);
@@ -298,12 +330,131 @@ TEST_CASE("app board: the report says what was measured, and checks of an older 
     CHECK(report.tokens == 300);
     CHECK(report.cost.usd == 0.5);
     CHECK(report.changed == std::vector<std::string>{"src/a.cpp, src/b.cpp (+6 −3, 2 files)"});
-    CHECK(report.verified == std::vector<std::string>{"make test (exit 0)"});
+    CHECK(report.verified == std::vector<std::string>{"make test"});
+    CHECK(report.unknown.empty());
     CHECK(report.deferred == std::vector<std::string>{"the docs"});
     agent::Verdict yes;
     yes.met = true;
     r.board.on_judge(yes);
     CHECK(r.board.report("done", {}).deferred.empty());
+}
+
+TEST_CASE("app board: a check whose line hides its result is said to be unknown", "[app]") {
+    using Rows = std::vector<std::string>;
+    Rig r;
+    r.board.begin("g", "", {});
+    r.edit("src/a.cpp");
+    r.bash("make test || true", "exit=0 (3 ms)");
+    auto report = r.board.report("done", {});
+    CHECK(report.verified.empty());
+    CHECK(report.unknown == Rows{"make test (result hidden: make test || true)"});
+    // Somebody ran it again so that it tells.
+    r.bash("make test", "exit=0 (3 ms)");
+    report = r.board.report("done", {});
+    CHECK(report.verified == Rows{"make test"});
+    CHECK(report.unknown.empty());
+    // A line that hides it proves nothing against that, and is told beside it.
+    r.bash("make lint; ls", "exit=0 (3 ms)");
+    report = r.board.report("done", {});
+    CHECK(report.verified == Rows{"make test"});
+    CHECK(report.unknown == Rows{"make lint (result hidden: make lint; ls)"});
+}
+
+TEST_CASE("app board: a red gate that nobody ran again is told, a red test is not", "[app]") {
+    using Rows = std::vector<std::string>;
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash("make lint", "exit=2 (3 ms)");
+    r.bash("pytest tests/test_a.py", "exit=1 (3 ms)"); // written first, to fail
+    r.bash("pytest tests/test_b.py || true", "exit=0 (3 ms)");
+    r.edit("src/a.py");
+    r.bash("make test", "exit=0 (3 ms)");
+    auto report = r.board.report("done", {});
+    CHECK(report.verified == Rows{"make test"});
+    CHECK(report.failed.empty());
+    CHECK(report.unknown == Rows{"make lint (exit 2), before the last change: src/a.py"});
+    // Two whose names are the same where a row cuts them are two all the same.
+    const std::string in =
+        "make -C services/billing/adapters/internal/payments/providers/european ";
+    Rig two;
+    two.board.begin("g", "", {});
+    two.bash(in + "STRICT=1 lint", "exit=2 (3 ms)");
+    two.edit("src/a.py");
+    two.bash(in + "STRICT=1 test", "exit=0 (3 ms)");
+    report = two.board.report("done", {});
+    CHECK(report.verified.size() == 1);
+    REQUIRE(report.unknown.size() == 1);
+    CHECK(report.unknown[0].contains("(exit 2), before the last change: src/a.py"));
+    // Of many the last few, and how many came before them.
+    for (int i = 0; i < 7; ++i) {
+        r.bash(std::format("make part{}", i), "exit=0 (3 ms)");
+    }
+    CHECK(r.board.report("done", {}).verified == Rows{"3 earlier checks",
+                                                      "make part2",
+                                                      "make part3",
+                                                      "make part4",
+                                                      "make part5",
+                                                      "make part6"});
+}
+
+TEST_CASE("app board: a check whose program is not there has not failed", "[app]") {
+    using Rows = std::vector<std::string>;
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash("python -m pytest -q", "exit=127 (3 ms)");
+    auto report = r.board.report("done", {});
+    CHECK(report.failed.empty());
+    CHECK(report.unknown ==
+          Rows{"python -m pytest -q did not run (exit 127)"}); // it is all there is
+    r.bash("python3 -m pytest -q", "exit=0 (3 ms)");
+    report = r.board.report("done", {});
+    CHECK(report.verified == Rows{"python3 -m pytest -q"});
+    CHECK(report.failed.empty());
+    CHECK(report.unknown.empty());
+}
+
+TEST_CASE("app board: only a green run of all of it answers for a suite", "[app]") {
+    using Rows = std::vector<std::string>;
+    const auto [first, again, answered] =
+        GENERATE(std::tuple{"pytest -x || true", "pytest -q", true},
+                 std::tuple{"go test ./... || true", "go test -count=1 ./...", true},
+                 std::tuple{"go test ./... || true", "go test -run=TestFee ./...", false},
+                 std::tuple{"pytest || true", "pytest --lf", false},
+                 std::tuple{"pytest || true", "pytest tests/test_a.py", false});
+    CAPTURE(first, again);
+    Rig r;
+    r.board.begin("g", "", {});
+    r.bash(first, "exit=0 (3 ms)");
+    r.bash(again, "exit=0 (3 ms)");
+    const auto report = r.board.report("done", {});
+    CHECK(report.verified == Rows{again});
+    CHECK(report.unknown.empty() == answered);
+}
+
+TEST_CASE("app board: a key in a report is masked before a narrow screen can break it", "[app]") {
+    const std::string key =
+        std::string("sk") +
+        "-0123456789abcdefghijklmnopqrstuvwxyz"; // in two pieces: no key-shaped literal in the tree
+    const auto mask = [&key](std::string_view text) {
+        std::string out{text};
+        if (const auto at = out.find(key); at != std::string::npos) {
+            out.replace(at, key.size(), "«redacted»");
+        }
+        return out;
+    };
+    const auto shown = [](const ui::Report& report) {
+        std::string out;
+        for (const auto& row : ui::render_report(report, 24, {})) {
+            out += row + "\n";
+        }
+        return out;
+    };
+    const ui::Report report{.verified = {"KEY=" + key + " make test"},
+                            .failed = {"KEY=" + key + " make lint (exit 2)"},
+                            .timings = {"KEY=" + key + " make bench 34 s → 0.2 s"},
+                            .unknown = {"KEY=" + key + " make e2e (result hidden: x)"}};
+    CHECK(mask(shown(report)).contains("sk-0123")); // too late: it is in two rows by now
+    CHECK_FALSE(shown(scrubbed(report, mask)).contains("sk-0123"));
 }
 
 TEST_CASE("app board: a scratch file is no change, and makes no check older", "[app]") {
@@ -315,11 +466,17 @@ TEST_CASE("app board: a scratch file is no change, and makes no check older", "[
     r.write("tmp/lol/notes.md");
     r.write("/repo/tmp/lol/notes.md");
     auto report = r.board.report("done", {});
-    CHECK(report.verified == std::vector<std::string>{"make test (exit 0)"});
+    CHECK(report.verified == std::vector<std::string>{"make test"});
     CHECK(report.changed == std::vector<std::string>{"src/a.cpp (+2 −1, 1 file)"});
-    r.write("../other/a.cpp"); // another checkout: the check may have been of that one
-    CHECK(r.board.report("done", {}).verified ==
-          std::vector<std::string>{"make test (exit 0), before the last change"});
+    r.files.trees->disk["/other"];
+    r.write("../other/a.cpp"); // another checkout, which the check was not of
+    CHECK(r.board.report("done", {}).verified == std::vector<std::string>{"make test"});
+    r.files.trees->fails = "git is not installed";
+    r.bash("make lint", "exit=0 (3 ms)");
+    CHECK(r.board.report("done", {}).unknown ==
+          std::vector<std::string>{
+              "make test (exit 0), not known whether it still holds: git is not installed",
+              "make lint (exit 0), not known whether it still holds: git is not installed"});
 }
 
 TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
@@ -369,8 +526,54 @@ TEST_CASE("app board: the checklist by PR follows the todo tool's rule, needs an
     r.todo(R"([{"text":"schema","status":"done","pr":"db"},)"
            R"({"text":"page","status":"done","pr":"ui","needs":["db"]}])");
     const auto report = r.board.report("done", {});
-    CHECK(report.plan == std::vector<std::string>{"2 of 2 done", "✗ csv: no reason given"});
+    CHECK(report.plan == std::vector<std::string>{"2 done, 1 dropped", "✗ csv: no reason given"});
     CHECK(r.board.view({}, std::nullopt).total == 2); // what was dropped does not count
+}
+
+TEST_CASE("app board: what was given up is counted beside what is done", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"dropped","why":"the cap"},)"
+           R"({"text":"c","status":"dropped","why":"the cap"},{"text":"d","status":"pending"}])");
+    CHECK(r.board.report("stopped", {}).plan.at(0) == "1 of 2 done, 2 dropped");
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b","status":"dropped","why":"the cap"},)"
+           R"({"text":"c","status":"dropped","why":"the cap"},{"text":"d","status":"dropped"}])");
+    CHECK(r.board.report("stopped", {}).plan ==
+          std::vector<std::string>{
+              "1 done, 3 dropped", "✗ b: the cap", "✗ c: the cap", "✗ d: no reason given"});
+}
+
+TEST_CASE("app board: a list nobody kept up is not taken for how far the run is", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"code","status":"in_progress"},{"text":"docs","status":"pending"}])");
+    const auto work = [&r](int calls) {
+        for (int i = 0; i < calls; ++i) {
+            r.bash("ls", "exit=0 (3 ms)");
+        }
+    };
+    work(29); // much work in little time
+    CHECK(r.board.view({}, std::nullopt).total == 2);
+    r.now += 25min; // it waited for its workers
+    CHECK(r.board.view({}, std::nullopt).total == 2);
+    CHECK(r.board.pulse_state().todo.size() == 2);
+    work(1);
+    CHECK(r.board.view({}, std::nullopt).total == 0);
+    CHECK(r.board.pulse_state().todo.empty());
+    CHECK(r.board.report("stopped", {}).plan ==
+          std::vector<std::string>{"0 of 2 done 25m ago, not updated since", "○ code", "○ docs"});
+    r.todo(R"([{"text":"code","status":"done"},{"text":"docs","status":"pending"}])");
+    CHECK(r.board.view({}, std::nullopt).done == 1);
+    CHECK(r.board.report("stopped", {}).plan == std::vector<std::string>{"1 of 2 done", "○ docs"});
+}
+
+TEST_CASE("app board: a list that is done whole is no news in the report", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.todo(R"([{"text":"code","status":"done"},{"text":"docs","status":"in_progress"}])");
+    CHECK(r.board.report("stopped", {}).plan == std::vector<std::string>{"1 of 2 done", "○ docs"});
+    r.todo(R"([{"text":"code","status":"done"},{"text":"docs","status":"done"}])");
+    CHECK(r.board.report("done", {}).plan.empty());
 }
 
 TEST_CASE("app board: an item's need inside its own PR shows on the item", "[app]") {
@@ -448,4 +651,79 @@ TEST_CASE("app board: an item left unticked is no open work once the judge said 
     CHECK(r.board.report("done", {}).plan == std::vector<std::string>{"✗ csv: no reason given"});
     r.board.on_judge({}); // sent back
     CHECK(r.board.report("stopped", {}).plan.size() == 3);
+}
+
+TEST_CASE("app board: a run taken up again is reported whole", "[app]") {
+    Rig r;
+    r.facts->begin({},
+                   {},
+                   {.files = {{.path = "src/a.cpp", .added = 10, .removed = 1},
+                              {.path = "docs/b.md", .added = 4}},
+                    .checks = {{.command = "make test", .exit = 2}, {.command = "make lint"}}});
+    r.board.begin("g",
+                  "",
+                  {.tokens = 100, .cost_usd = 1.0},
+                  {.worked = 90min,
+                   .tokens = 5000,
+                   .tokens_subs = 4000,
+                   .cost_usd = 2.0,
+                   .unknown = {"the first part"}});
+    r.now += 5min;
+    // Before it did anything: what it had is not zero.
+    auto report = r.board.report("stopped", {.tokens = 100, .cost_usd = 1.0});
+    CHECK(report.elapsed == 95min);
+    CHECK(report.tokens == 5000);
+    CHECK(report.tokens_subs == 4000);
+    CHECK(report.cost.usd == 2.0);
+    CHECK_FALSE(report.cost.estimated);
+    CHECK(report.unknown ==
+          std::vector<std::string>{
+              "the first part",
+              "make test (exit 2), not known whether it still holds: the run was stopped after it",
+              "make lint (exit 0), not known whether it still holds: the run was stopped after "
+              "it"});
+
+    r.edit("src/a.cpp");
+    r.edit("src/c.cpp");
+    r.bash("make test", "exit=0 (3 ms)");
+    report = r.board.report("done", {.tokens = 400, .cost_usd = 1.5, .estimated = true});
+    CHECK(report.tokens == 5300);
+    CHECK(report.cost.usd == 2.5);
+    CHECK(report.cost.estimated);
+    CHECK(report.changed ==
+          std::vector<std::string>{"src/a.cpp, docs/b.md, src/c.cpp (+18 −3, 3 files)"});
+    CHECK(report.verified == std::vector<std::string>{"make test"});
+    CHECK(
+        report.unknown ==
+        std::vector<std::string>{
+            "the first part",
+            "make lint (exit 0), not known whether it still holds: the run was stopped after it"});
+    CHECK(r.board.view({.tokens = 400, .cost_usd = {}}, std::nullopt).tokens == 400); // of this lol
+
+    // The next run has none of it.
+    r.facts->begin({});
+    r.board.begin("h", "", {.tokens = 400, .cost_usd = 1.5});
+    report = r.board.report("done", {.tokens = 410, .cost_usd = 1.75});
+    CHECK(report.elapsed == 0s);
+    CHECK(report.tokens == 10);
+    CHECK(report.cost.usd == 0.25);
+    CHECK(report.changed.empty());
+    CHECK(report.verified.empty());
+    CHECK(report.unknown.empty());
+}
+
+TEST_CASE("app board: a cost of which a part is unknown is left out, before or after a stop",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {}, {.tokens = 5000}); // no price was known
+    auto report = r.board.report("done", {.tokens = 100, .cost_usd = 1.0});
+    CHECK(report.tokens == 5100);
+    CHECK_FALSE(report.cost.usd);
+
+    r.board.begin("g", "", {}, {.tokens = 5000, .cost_usd = 2.0});
+    CHECK(r.board.report("done", {}).cost.usd == 2.0);
+    report =
+        r.board.report("done", {.tokens = 100, .cost_usd = {}}); // this lol's model has no price
+    CHECK(report.tokens == 5100);
+    CHECK_FALSE(report.cost.usd);
 }

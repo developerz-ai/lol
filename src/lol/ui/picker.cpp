@@ -212,6 +212,7 @@ FormState Picker::key(const Key& key) {
         return FormState::cancelled;
     case KeyKind::left:
     case KeyKind::right:
+    case KeyKind::cursor:
     case KeyKind::other:
         return FormState::open;
     }
@@ -321,6 +322,10 @@ pick_one(Screen& screen, PendingKeys& keys, Picker& picker, const Style& style) 
             return std::unexpected(std::move(got.error()));
         }
         for (std::size_t i = 0; i < got->size(); ++i) {
+            if ((*got)[i].kind == KeyKind::cursor) {
+                screen.cursor_at((*got)[i].ch);
+                continue;
+            }
             switch (picker.key((*got)[i])) {
             case FormState::open:
                 break;

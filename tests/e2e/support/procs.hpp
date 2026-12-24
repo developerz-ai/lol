@@ -7,7 +7,7 @@
 
 namespace lol::e2e {
 
-// One row of /proc/<pid>/stat.
+// A process, as /proc/<pid>/stat has it.
 struct ProcInfo {
     pid_t pid = 0;
     pid_t ppid = 0;
@@ -17,7 +17,7 @@ struct ProcInfo {
     std::string comm;
 };
 
-// Every process visible in /proc. Processes that exit mid-scan are skipped.
+// Every process this user may see. Processes that exit mid-scan are skipped.
 [[nodiscard]] std::vector<ProcInfo> list_processes();
 
 // Processes of session `sid`, except `except` (usually the session leader itself).
@@ -30,7 +30,8 @@ struct ProcInfo {
 [[nodiscard]] std::string describe(const std::vector<ProcInfo>& procs);
 
 // While alive, orphaned descendants of this process are reparented to it (not to init), so a
-// test can see and reap what a killed child left behind. The destructor turns the flag off.
+// test can see and reap what a killed child left behind. macOS has no such thing: launchd takes
+// and reaps them, and what is left is seen by its session alone. The destructor turns the flag off.
 class SubreaperScope {
 public:
     SubreaperScope();

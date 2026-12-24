@@ -2,6 +2,7 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 #include <fcntl.h>
@@ -135,10 +136,8 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
     REQUIRE(lol->write("run the slow thing\r"));
     // The bash runs until the note is in the queue: no timing decides which side of the tool
     // boundary it lands on.
-    for (int i = 0; i < 300 && !std::filesystem::exists(repo->root() / "started"); ++i) {
-        std::this_thread::sleep_for(100ms);
-    }
-    REQUIRE(std::filesystem::exists(repo->root() / "started"));
+    REQUIRE(
+        lol->read_until(30s, [&] { return std::filesystem::exists(repo->root() / "started"); }));
     REQUIRE(lol->write("QUEUED-NOTE also check the readme\r"));
     REQUIRE(lol->wait_for_output("queued", 30s));
     // Non-blocking: with no bash reading any more, the open fails instead of hanging the test.
@@ -201,6 +200,23 @@ TEST_CASE("e2e: lol \"<prompt>\" runs the prompt at once, with no keystroke", "[
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
 }
 
+TEST_CASE("e2e: up brings back what was sent, the prompt of `lol \"<prompt>\"` too", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{report("one")}}, {Say{report("two")}}, {Say{report("three")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start({"ARGV-PROMPT say hello"});
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("something else");
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.press("\x1b[A\x1b[A twice\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("ARGV-PROMPT say hello twice") > 0);
+    CHECK(repl.quit());
+}
+
 TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply", "[e2e]") {
     const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
     ScriptedModel model{"claude-e2e-1"};
@@ -249,15 +265,10 @@ TEST_CASE("e2e: Esc while a line is still being prepared starts no turn", "[e2e]
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("/held\r"));
-    const auto within = [](std::chrono::seconds limit, const auto& done) {
-        const auto deadline = std::chrono::steady_clock::now() + limit;
-        while (!done() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(50ms);
-        }
-        return done();
-    };
+    const bool prepares =
+        lol->read_until(30s, [&] { return std::filesystem::exists(repo->root() / "started"); });
     INFO(lol->out());
-    REQUIRE(within(30s, [&] { return std::filesystem::exists(repo->root() / "started"); }));
+    REQUIRE(prepares);
     REQUIRE(lol->write("\x1b"));
     const auto log_has = [&](std::string_view text) {
         for (const auto& e : std::filesystem::directory_iterator(world.home() / ".lol" / "logs")) {
@@ -268,10 +279,10 @@ TEST_CASE("e2e: Esc while a line is still being prepared starts no turn", "[e2e]
         }
         return false;
     };
-    const bool heard = within(10s, [&] { return log_has("repl: interrupt"); });
+    const bool heard = lol->read_until(10s, [&] { return log_has("repl: interrupt"); });
     std::ofstream(repo->root() / "release") << "go";
     CHECK(heard);
-    CHECK(within(30s, [&] { return log_has("repl: run ended"); }));
+    CHECK(lol->read_until(30s, [&] { return log_has("repl: run ended"); }));
     REQUIRE(quit(*lol).has_value());
     CHECK_FALSE(lol->out().contains("answered anyway"));
     for (const auto& r : (*provider)->requests()) {

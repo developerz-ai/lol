@@ -13,4 +13,5 @@ done    <what finished since the start, most important first; PR numbers>
 now     <what is running right now, who on what>
 next    <what remains, in order>
 ETA     ~<minutes> min (±<minutes>) · PRs <merged> merged / <opened> opened
-Base the ETA on what remains and the pace so far; with nothing finished yet, estimate from the remaining work's size and widen the ±.
+The recent tool lines are newer than the todo list, which is often forgotten: a commit or a green check in them is done, whatever the list says.
+Base the ETA on what remains and the pace so far; with nothing finished yet, write `ETA ?`: a guess without a pace was far off.

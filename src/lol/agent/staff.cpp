@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <format>
 
 namespace lol::agent {
@@ -127,6 +128,24 @@ auto& role_of(S& staff, std::string_view key) {
         return staff.plan;
     }
     return staff.worker;
+}
+
+// The first number in a model's name: 5 of "z-ai/glm-5.4", 0 without one.
+int generation(std::string_view ref) {
+    ref.remove_prefix(ref.rfind('/') + 1); // npos + 1 == 0
+    const auto at = ref.find_first_of("0123456789");
+    int number = 0;
+    if (at != std::string_view::npos) {
+        std::from_chars(ref.data() + at, ref.data() + ref.size(), number);
+    }
+    return number;
+}
+
+// The same model, whoever serves it.
+bool same_model(std::string_view a, std::string_view b) {
+    a.remove_prefix(a.rfind('/') + 1);
+    b.remove_prefix(b.rfind('/') + 1);
+    return a == b;
 }
 
 // What the answer must not claim: a running command keeps its main agent, its judge and its
@@ -427,10 +446,79 @@ std::string StaffBoard::summary() const {
 std::string StaffBoard::brief() const {
     const std::scoped_lock lock(mu_);
     const auto s = filled(base_);
-    if (!picks_hold(base_) || !picks_.any() || base_.said.size() == kRoles.size()) {
+    if (!picks_hold(base_) || !picks_.worth_telling() || base_.said.size() == kRoles.size()) {
         return s.line();
     }
     return staff_brief(s, picks_, base_.said.contains("judge"));
+}
+
+void StaffBoard::heard(std::string_view text) {
+    const std::scoped_lock lock(mu_);
+    words_.heard(text);
+}
+
+void StaffBoard::instructed(std::string text) {
+    const std::scoped_lock lock(mu_);
+    words_.instructed(std::move(text));
+}
+
+void StaffBoard::main_step() {
+    const std::scoped_lock lock(mu_);
+    std::ranges::move(guesses_, std::back_inserter(answered_));
+    guesses_.clear();
+}
+
+bool StaffBoard::told(std::string_view name) const {
+    const auto is = [&](std::string_view ref) { return same_model(ref, name); };
+    const auto on = [&](const Staff& staff) {
+        return is(staff.main) || std::ranges::any_of(kRoles, [&](std::string_view role) {
+                   return std::ranges::any_of(role_of(staff, role).all(), is);
+               });
+    };
+    return on(filled(base_)) || on(running_) || (command_ && on(command_->staff)) ||
+           std::ranges::any_of(answered_, is) ||
+           std::ranges::any_of(picks_.choices, is, &Pick::ref);
+}
+
+std::optional<UserWords::Reading> StaffBoard::without_guess(std::string_view name) const {
+    const std::scoped_lock lock(mu_);
+    return told(name) ? std::nullopt : words_.without_guess(name);
+}
+
+std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view name) {
+    if (const auto reading = without_guess(name)) {
+        const auto look_up = [&](const std::string& words) {
+            auto id =
+                resolver_.resolve(reading->from.empty() ? words : words + " from " + reading->from);
+            return id || reading->from.empty() ? id : resolver_.resolve(words);
+        };
+        const auto family = look_up(reading->family);
+        const auto kind = look_up(reading->kind);
+        // "glm air" may be served, a generation ago: the family is what the user asked for.
+        const bool as_main_chose = kind && (!family || generation(*kind) >= generation(*family));
+        if (const auto& found = as_main_chose ? kind : family; found && !same_model(*found, name)) {
+            const std::scoped_lock lock(mu_);
+            guesses_.emplace_back(name);
+            return Named{.ref = *found,
+                         .how = std::format("{} is no version the user named: {} → {} (name it "
+                                            "again to keep it)",
+                                            name,
+                                            as_main_chose ? reading->kind : reading->family,
+                                            *found),
+                         .guessed = true};
+        }
+    }
+    return resolver_.resolve(name).transform([&](const std::string& ref) {
+        return Named{.ref = ref, .how = std::format("{} → {}", name, ref)};
+    });
+}
+
+boost::asio::awaitable<void> StaffBoard::read_lists_for(std::string names) const {
+    for (const auto& name : model_refs(names)) {
+        if (const auto reading = without_guess(name)) {
+            (void)co_await resolver_.find(reading->family); // it reads them on a miss
+        }
+    }
 }
 
 void StaffBoard::put(Words& words, std::string_view role, const Lineup& lineup) {
@@ -485,15 +573,18 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
     std::optional<std::string> refused;
     const auto resolve = [&](const std::vector<std::string>& from, std::vector<std::string>& to) {
         for (const auto& name : from) {
-            auto id = resolver_.resolve(name);
-            if (!id) {
-                refused = refused.value_or(id.error());
-                unmatched += std::format("{}{}", unmatched.empty() ? "" : "; ", id.error());
+            auto found = named(name);
+            if (!found) {
+                refused = refused.value_or(found.error());
+                unmatched += std::format("{}{}", unmatched.empty() ? "" : "; ", found.error());
                 to.emplace_back(); // main's, filled below
                 continue;
             }
-            resolved += std::format("{}{} → {}", resolved.empty() ? "" : "; ", name, *id);
-            to.push_back(std::move(*id));
+            resolved += std::format("{}{}", resolved.empty() ? "" : "; ", found->how);
+            // Two guesses of one family are one model, not two seats for it.
+            if (!found->guessed || !std::ranges::contains(refs.all(), found->ref)) {
+                to.push_back(std::move(found->ref));
+            }
         }
     };
     resolve(names.mix, refs.mix);
@@ -533,6 +624,7 @@ std::expected<std::string, std::string> StaffBoard::apply(const boost::json::obj
         }
         words = passing && command_ ? *command_ : base_;
         put(words, role, refs);
+        std::ranges::copy(refs.all(), std::back_inserter(answered_));
         running = running_;
         if (words.said.contains("compact") &&
             pick_compacts({.staff = running_, .said = running_said_})) {
@@ -594,11 +686,16 @@ LocalTool StaffBoard::tool() {
         "written; tell the user what was not found.";
     t.def.schema = set_models_schema();
     t.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
-        auto r = apply(call.args);
-        return ready(r ? CallOutcome{provider::ToolResult{call.id, *r}}
-                       : CallOutcome{provider::ToolResult{call.id, r.error(), true}});
+        return answer(call);
     };
     return t;
+}
+
+boost::asio::awaitable<CallOutcome> StaffBoard::answer(provider::ToolCall call) {
+    co_await read_lists_for(std::string{text_at(call.args, "model")});
+    auto r = apply(call.args);
+    co_return r ? CallOutcome{provider::ToolResult{call.id, *r}}
+                : CallOutcome{provider::ToolResult{call.id, r.error(), true}};
 }
 
 } // namespace lol::agent

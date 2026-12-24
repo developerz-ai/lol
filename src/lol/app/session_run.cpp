@@ -1,3 +1,4 @@
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/user_work.hpp"
 #include "lol/app/log.hpp"
@@ -7,19 +8,29 @@
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/uncommitted_proof.hpp"
+#include "lol/app/unpushed.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/tools/todo_list.hpp"
+#include "lol/ui/format.hpp"
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <format>
 #include <functional>
+#include <map>
+#include <memory>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -33,6 +44,12 @@ namespace fs = std::filesystem;
 namespace asio = boost::asio;
 
 namespace {
+
+asio::awaitable<std::vector<agent::CheckFact>>
+judge_checks(asio::awaitable<std::vector<CheckList::Check>> checks) {
+    const auto now = co_await std::move(checks);
+    co_return for_judge(now);
+}
 
 constexpr std::size_t kNamed = 5; // of what a run leaves, in a line under its question
 
@@ -130,6 +147,23 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     co_return r && r->exit_code == 0;
 }
 
+// Where the copy of a database lies, by its path.
+std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
+    std::map<std::string, std::string> out;
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            out.emplace(one.path, one.copy.string());
+        }
+    }
+    return out;
+}
+
+// data_rows() of the databases as they were `before` the run; empty when nobody looked.
+asio::awaitable<std::string>
+data_rows_since(std::optional<DataFiles> before, std::vector<DataCopy> copies, fs::path root) {
+    co_return before ? data_rows(*before, root, by_path(copies)) : std::string{};
+}
+
 // "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
 std::string named(std::string_view fact, std::span<const std::string> names) {
     constexpr std::size_t kColumns = 80;
@@ -166,6 +200,10 @@ std::string in_columns(std::string_view line) {
         column += piece.size();
     }
     return out;
+}
+
+asio::awaitable<std::string> nothing() {
+    co_return std::string{};
 }
 
 // The commits a run that stops to ask leaves, for a line under its question: they stand on what
@@ -207,25 +245,33 @@ asio::awaitable<std::string> commits_left(agent::Shell& shell,
 
 // The files a run changed and did not commit, for a line under its report. Not what the user `had`
 // uncommitted and the run left as it was. Empty: none. When git does not say, only a run that
-// `asks` tells that: under every report outside a repository it would be noise.
-asio::awaitable<std::string>
-changes_left(agent::Shell& shell, fs::path cwd, guards::UserWork had, bool asks) {
+// `asks` tells that: under every report outside a repository it would be noise. What `data` names
+// has a line of its own.
+asio::awaitable<std::string> changes_left(agent::Shell& shell,
+                                          fs::path cwd,
+                                          guards::UserWork had,
+                                          bool asks,
+                                          std::vector<DataChange> data) {
     constexpr std::string_view kFact = "Changed, not committed";
-    const auto now = co_await agent::record_user_work(shell, std::move(cwd));
-    if (const auto& why = had.incomplete.empty() ? now.incomplete : had.incomplete; !why.empty()) {
-        co_return asks ? std::format("{}: unknown ({}).", kFact, why) : std::string{};
+    auto files = co_await uncommitted_since(shell, std::move(cwd), std::move(had));
+    if (!files) {
+        co_return asks ? std::format("{}: unknown ({}).", kFact, files.error()) : std::string{};
     }
-    const agent::OwnOutput own; // `lol -p … > out.txt`
+    std::erase_if(*files, [&data](const std::string& file) {
+        return std::ranges::contains(data, file, &DataChange::path);
+    });
+    co_return files->empty() ? std::string{} : named(kFact, *files);
+}
+
+// The databases that are not as they were before the run, for a line under its report.
+std::string data_left(const std::vector<DataChange>& data) {
     std::vector<std::string> files;
-    for (const auto& file : now.files) {
-        const auto* before = had.find(file.path);
-        const bool as_it_was =
-            before != nullptr && (!before->hash || !file.hash || before->hash == file.hash);
-        if (!as_it_was && !own.holds(now.root / file.path)) {
-            files.push_back(file.path);
-        }
+    files.reserve(data.size());
+    for (const auto& [path, how] : data) {
+        files.push_back(how == "changed" ? path : std::format("{} ({})", path, how));
     }
-    co_return files.empty() ? std::string{} : named(kFact, files);
+    return files.empty() ? std::string{}
+                         : named("Database files changed since this run began", files);
 }
 
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
@@ -255,6 +301,7 @@ void Session::queue(std::string text, std::string_view typed) {
         const std::scoped_lock lock(agent_mutex_);
         asked_to_remove_.typed(typed);
     }
+    staff_board_->heard(text);
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
 }
 
@@ -291,14 +338,31 @@ agent::Pins Session::pins_between_runs() {
     return pins;
 }
 
+void Session::note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable) {
+    if (!main.heard()) {
+        return; // no request of its own went out: what the last run sent holds
+    }
+    const auto& tail = main.system_tail();
+    sent_ = Sent{.model = model,
+                 .stable = stable,
+                 .tail = tail,
+                 .told = tail == sent_.tail ? sent_.told : std::string{},
+                 .prefix = main.prefix(),
+                 .at = agent::wall_clock_ns()};
+}
+
 asio::awaitable<std::expected<void, std::string>>
 Session::compact_history(Session& s, provider::Messages& history) {
     try {
-        auto summarised = co_await s.compactors_.back()->summarise(
-            history,
-            s.system_,
-            s.pins_between_runs(),
-            agent::verbatim_budget(s.hub_->known_limits(s.model()).window));
+        const auto keep = agent::verbatim_budget(s.hub_->known_limits(s.model()).window);
+        auto& compactor = *s.compactors_.back();
+        // Asked as main last asked, tools and all, the summary reads the conversation from the
+        // vendor's cache.
+        auto summarised =
+            s.last_request_
+                ? co_await compactor.summarise(
+                      history, *s.last_request_, s.pins_between_runs(), keep)
+                : co_await compactor.summarise(history, s.system_, s.pins_between_runs(), keep);
         co_return std::move(summarised).transform_error([](agent::Failure why) {
             return std::move(why.message);
         });
@@ -354,9 +418,11 @@ std::expected<void, std::string> Session::compact_now() {
     }
     std::swap(history_, history);
     const bool rewrite = compacted_.exchange(true);
+    const auto sent = std::exchange(sent_, {}); // nothing is cached of what it is now
     if (!save_history()) {
         history_ = std::move(history);
         compacted_ = rewrite;
+        sent_ = sent;
         return std::unexpected(std::string{"the summary could not be saved, so the conversation "
                                            "stays as it was (see ~/.lol/logs/)"});
     }
@@ -431,6 +497,17 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
             ? !run.start_commit.empty() && co_await builds_on(git, cwd_, run.start_commit)
             : run.stop_commit == commit;
 
+    // The last wait, before anything is noted in `run`: an Esc while lol copies leaves it as it
+    // was. A run that goes on keeps what stood there before its first change.
+    std::optional<DataBefore> data;
+    if (run.so_far.data) {
+        keep_copies(data_copies_dir(paths_.lol_dir()), run.so_far.copies);
+    } else {
+        data = co_await data_before(blocking_.get_executor(),
+                                    data_copies_dir(paths_.lol_dir()),
+                                    repo_root_.empty() ? cwd_ : repo_root_);
+    }
+
     // A run that goes on keeps its own record, or its changes so far would pass for the user's; so
     // does news about one. What the user changed while it stood still is added.
     if (run.user_work) {
@@ -445,7 +522,8 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
             return had.find(what.file) == nullptr;
         };
         if (found.loosened) {
-            std::erase_if(*found.loosened, own);
+            std::erase_if(found.loosened->rows, own);
+            std::erase_if(found.loosened->floors, own);
         }
         if (found.hosts) {
             std::erase_if(*found.hosts, own);
@@ -457,6 +535,10 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     }
     run.stop_commit.clear();
     before = std::move(found);
+    if (data) {
+        run.so_far.data = std::move(data->files);
+        run.so_far.copies = std::move(data->copies);
+    }
     share_user_work(*run.user_work);
     co_return agent::EvidenceCollector::Start{.commit = run.start_commit,
                                               .user_work = *run.user_work};
@@ -501,13 +583,12 @@ Outcome Session::run_input(const std::string& line,
         return std::move(*refused);
     }
     const auto root = repo_root_.empty() ? cwd_ : repo_root_;
-    // `/goal x` is a new goal; the same words without it are part of the one that is open.
-    if (auto open = unfinished();
-        open && invocation.kind == agent::Invocation::Kind::goal && invocation.name.empty()) {
+    if (auto open = unfinished(); open && adds_to_open_run(invocation)) {
         const auto said = agent::attach_files(line, root);
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
+        staff_board_->heard(*said);
         auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
@@ -525,6 +606,7 @@ Outcome Session::run_input(const std::string& line,
         return Outcome{
             .exit = Exit::stopped, .report = prepared.error(), .blocked = prepared.error()};
     }
+    staff_board_->heard(prepared->prompt);
     main_tools_.toolbox->state("main")
         .todo.clear(); // the last goal's: compactions would carry it on
     return run({.prompt = std::move(prepared->prompt),
@@ -608,8 +690,24 @@ std::string Session::command_model(const std::string& named) {
 
 Outcome Session::run(Work work) {
     const auto began = std::chrono::system_clock::now();
+    const auto at_work_since = std::chrono::steady_clock::now();
     reload_at_run_start();
     const auto before_run = unfinished();
+    auto& before_now = work.run.so_far; // of a run that goes on
+    const auto earlier = earlier_of(before_now);
+    ledger_->begin_run(earlier.by_model, earlier.estimated);
+    if (resumed_ && launch_.run.max_cost_usd && (earlier.tokens > 0 || before_now.older)) {
+        const bool known = earlier.cost_usd && !before_now.older;
+        fanout_.on_notice(
+            std::format("{} before now; --max-cost counts only what this lol spends",
+                        known ? std::format("This run cost {}{}",
+                                            earlier.estimated ? "~" : "",
+                                            ui::show::money(earlier.cost_usd.value_or(0)))
+                              : "Nobody knows what this run cost"));
+    }
+    if (!before_now.usage_after) {
+        begin_bill(before_now);
+    }
     catalog_->begin_run();
     staff_board_->begin_run();
     staffed_->begin_run();
@@ -618,7 +716,7 @@ Outcome Session::run(Work work) {
         looked_for_others_ = false;
         told_of_.clear();
     }
-    ledger_->begin_run();
+    hub_->begin_run();
     for (const auto& p : providers_) { // lol can stay open for days
         if (catalog_->stale(p.name)) {
             refresh_list(p.name);
@@ -627,7 +725,15 @@ Outcome Session::run(Work work) {
     agent::Goal goal(work.run.goal);
     goal.set_done_when(work.run.done_when);
     goal.set_gaps(work.run.gaps);
-    facts_->begin(work.run.plan, work.run.prs); // a run that goes on keeps the PRs it had
+    // A run that goes on keeps the PRs it had and what it did.
+    facts_->begin(work.run.plan, work.run.prs, before_now);
+    const auto so_far = [&] {
+        auto out = facts_->so_far(before_now);
+        out.worked += std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - at_work_since);
+        out.estimated = ledger_->run_estimated();
+        return out;
+    };
     const bool judged = work.run.judged;
     const auto model = command_model(work.run.model);
     // Its own model goes with the run until it is done, however often it stops.
@@ -637,12 +743,13 @@ Outcome Session::run(Work work) {
     // main's first change ends the start phase, also one made before the run last stopped.
     const auto begun = [this, &work] { return work.run.begun || facts_->work_begun(); };
     // On the screen while someone is at the keyboard; otherwise a question ends the run (017).
-    agent::Asking asking(asker_,
-                         asker_ != nullptr && !work.wake ? agent::AskMode::screen
-                                                         : agent::AskMode::stop,
-                         work.run.decided,
-                         begun,
-                         [this](std::string_view text) { return scrub_text(*scrubber_, text); });
+    agent::Asking asking(
+        asker_,
+        asker_ != nullptr && !work.wake ? agent::AskMode::screen : agent::AskMode::stop,
+        work.run.decided,
+        begun,
+        [this](std::string_view text) { return scrub_text(*scrubber_, text); },
+        [this](std::string_view text) { staff_board_->heard(text); });
     const auto decided = [&asking] { return asking.decisions(); };
     // The user's picks are no pin: the summary must not be all that keeps them.
     PlanHandover hand_over(
@@ -662,6 +769,8 @@ Outcome Session::run(Work work) {
         [this](const std::string& line) { fanout_.on_notice(line); },
         &facts_->ledger());                // a hand-over at every merge of the run's PRs
     const agent::Agent* working = nullptr; // once there is one
+    auto system = agent::split_volatile(system_);
+    const auto stable = agent::fnv1a(system.stable);
     // The goal as it stands: what the user typed while the run worked is part of it, and an agent
     // knows only the lines of its own run.
     const auto pinned = [&goal, &working] {
@@ -692,7 +801,8 @@ Outcome Session::run(Work work) {
                                   .stop_commit = work.run.stop_commit,
                                   .decided = decided(),
                                   .prs = facts_->ledger().entries(),
-                                  .begun = begun()});
+                                  .begun = begun(),
+                                  .so_far = so_far()});
     };
     std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
                                         hive_->send_tool("main")};
@@ -725,7 +835,10 @@ Outcome Session::run(Work work) {
         fanout_,
         [&](const provider::Messages& history) {
             mark(goal.pins().gaps);
-            (void)save_messages(history, work_json()); // logged; the next one saves it too
+            if (working != nullptr) {
+                note_sent(*working, model, stable);
+            }
+            (void)save_messages(history, work_state()); // logged; the next one saves it too
             if (auto prs = facts_->ledger().entries(); prs != ledger_seen) {
                 ledger_seen = std::move(prs);
                 keep_plan_status();
@@ -746,38 +859,66 @@ Outcome Session::run(Work work) {
     agent::AgentSpec spec;
     spec.models = {model};
     spec.session = session_secret_; // the session key's secret (RT1)
-    // The stable part is cached on its own; the environment (date, git, staff) follows it, so a
-    // resume or a staff change keeps the long prefix warm.
-    auto system = agent::split_volatile(system_);
     spec.system = std::move(system.stable);
     spec.system_tail = std::move(system.tail);
+    // The conversation is cached behind the environment it was sent with: a new one (a resume's
+    // scratchpad, a staff change) is told at its end, and takes its place at the next summary.
+    if (sent_.warm(model, stable, agent::wall_clock_ns())) {
+        if (const auto& known = sent_.told.empty() ? sent_.tail : sent_.told;
+            known != spec.system_tail) {
+            if (auto news = environment_news(known, spec.system_tail); !news.empty()) {
+                main_tools_.toolbox->reminders("main")->push(std::move(news));
+            }
+            sent_.told = spec.system_tail;
+        }
+        if (sent_.tail != spec.system_tail) {
+            spec.next_tail = std::exchange(spec.system_tail, sent_.tail);
+        }
+    }
     spec.instructions = project()->instructions;
+    staff_board_->instructed(project()->instructions.render());
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
-    agent::Agent agent(io_.get_executor(),
-                       std::move(spec),
-                       agent::Services{.model = *staffed_,
-                                       .tools = tools,
-                                       .observer = observer,
-                                       .cwd = cwd_,
-                                       .scratch_dir = scratch_dir_,
-                                       .inbox = inbox_,
-                                       .commands = &commands_,
-                                       .compactor = compactors_.back().get(),
-                                       .pins =
-                                           [this, &goal, &decided] {
-                                               auto pins = goal.pins();
-                                               pins.todo = todo();
-                                               pins.decisions = decision_lines(decided());
-                                               return pins;
-                                           },
-                                       .hand_over = &hand_over,
-                                       .progress = &progress});
+    UncommittedProof proof(facts_, run_shell(), blocking_.get_executor(), repo_root_);
+    agent::Agent agent(
+        io_.get_executor(),
+        std::move(spec),
+        agent::Services{.model = *staffed_,
+                        .tools = tools,
+                        .observer = observer,
+                        .cwd = cwd_,
+                        .scratch_dir = scratch_dir_,
+                        .inbox = inbox_,
+                        .commands = &commands_,
+                        .compactor = compactors_.back().get(),
+                        .pins =
+                            [this, &goal, &decided] {
+                                auto pins = goal.pins();
+                                pins.todo = todo();
+                                pins.decisions = decision_lines(decided());
+                                return pins;
+                            },
+                        .hand_over = &hand_over,
+                        .progress = &progress,
+                        .cap = [this]() -> std::optional<agent::Services::Cap> {
+                            const auto left = ledger_->left_usd();
+                            return left.transform([this](double usd) {
+                                return agent::Services::Cap{
+                                    .of = launch_.run.max_cost_usd.value_or(0), .left = usd};
+                            });
+                        },
+                        .proven = [&proof, &work] { return proof.holds(work.run.user_work); }});
     agent.on_cancel([this] { hive_->cancel_all(); });
+    // For the record, when it has to come before main's first turn.
+    const auto recording = asio::make_strand(io_);
+    const auto esc = std::make_shared<asio::cancellation_signal>();
+    agent.on_cancel([recording, esc] {
+        asio::post(recording, [esc] { esc->emit(asio::cancellation_type::terminal); });
+    });
     working = &agent;
-    if (auto ok = agent.restore(history_); !ok) {
+    if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
         listen_for_news(); // the agent had taken it over
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
@@ -829,16 +970,47 @@ Outcome Session::run(Work work) {
     mark(work.run.gaps);
     // News about a run that stopped does not end that run: its status stays what it was.
     const bool aside = work.wake && before_run;
+    if (aside) { // nor would it say that lol was killed in the middle of the news
+        auto open = *before_run;
+        open.so_far.killed = true;
+        set_unfinished(std::move(open));
+    }
     save_work(aside ? "" : "active");
 
     if (work.wake) {
         const std::scoped_lock lock(agent_mutex_);
+        if (before_run) {
+            work.run.so_far.data = before_run->so_far.data;
+            work.run.so_far.copies = before_run->so_far.copies;
+        }
         work.run.user_work = before_run && before_run->user_work ? before_run->user_work
                              : user_work_                        ? std::optional(*user_work_)
                                                                  : std::nullopt;
     }
     if (work.wake || others_may_write()) {
-        block_on(tools.ensure());
+        // Begun on the strand that an Esc is told on: one that came before is seen, a later one
+        // finds the slot filled.
+        auto recorded = asio::co_spawn(
+            recording,
+            [](RecordGate& record,
+               const agent::Agent& main,
+               std::shared_ptr<asio::cancellation_signal> stop) -> asio::awaitable<void> {
+                if (!main.cancelled()) {
+                    const auto here = co_await asio::this_coro::executor;
+                    co_await asio::co_spawn(
+                        here,
+                        record.ensure(),
+                        asio::bind_cancellation_slot(stop->slot(), asio::use_awaitable));
+                }
+            }(tools, agent, esc),
+            asio::use_future);
+        try {
+            recorded.get();
+        } catch (const boost::system::system_error&) { // each wait has its own code for an Esc
+            if (!agent.cancelled()) {
+                throw;
+            } // else the agent ends before its first request
+        }
     }
 
     // The checks the run loosened so far (09 § No gate loosening): the judge weighs them, and the
@@ -865,6 +1037,27 @@ Outcome Session::run(Work work) {
     const std::function<asio::awaitable<std::string>()> hosts = [this, &before, run_start] {
         return new_hosts(*shell_, cwd_, run_start(), before.hosts);
     };
+    // The commits it made and did not push, unless the user wants them to stay here.
+    const std::function<asio::awaitable<std::string>()> unpushed =
+        [this, &goal, &agent, run_start] {
+            auto pins = goal.pins();
+            pins.user_lines = agent.user_lines();
+            return repo_root_.empty() || says_not_to_push(pins.goal_with_user_lines())
+                       ? nothing()
+                       : not_pushed(*shell_, cwd_, run_start());
+        };
+    // The databases that are not as they were: git ignores most, so no diff shows them.
+    const auto data_now = [this, &work] {
+        const auto& run = work.run.so_far;
+        return run.data ? data_changed(*run.data,
+                                       repo_root_.empty() ? cwd_ : repo_root_,
+                                       by_path(run.copies))
+                        : std::vector<DataChange>{};
+    };
+    const std::function<asio::awaitable<std::string>()> data = [this, &work] {
+        const auto& run = work.run.so_far;
+        return data_rows_since(run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
+    };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
                               agent::Agent& a,
@@ -875,7 +1068,9 @@ Outcome Session::run(Work work) {
                               RecordGate& record,
                               const agent::EvidenceCollector::Start& from,
                               std::function<asio::awaitable<std::string>()> loose,
-                              std::function<asio::awaitable<std::string>()> named_hosts)
+                              std::function<asio::awaitable<std::string>()> named_hosts,
+                              std::function<asio::awaitable<std::string>()> changed_data,
+                              std::function<asio::awaitable<std::string>()> kept_commits)
                                -> asio::awaitable<agent::RunResult> {
         if (!with_judge) {
             co_return co_await agent::drive(a, g, std::move(prompt), nullptr, o);
@@ -892,6 +1087,10 @@ Outcome Session::run(Work work) {
             .running = [&s] { return s.background_work(); },
             .loosened = std::move(loose),
             .hosts = std::move(named_hosts),
+            .data = std::move(changed_data),
+            .unpushed = std::move(kept_commits),
+            .checks =
+                [&s] { return judge_checks(checks_now(s.facts_, s.blocking_.get_executor())); },
             // Ladder rung 3: the planner's model, the strongest auto staff picks. One that is
             // main's already has had its tries.
             .strongest =
@@ -913,13 +1112,16 @@ Outcome Session::run(Work work) {
                                tools,
                                started,
                                loosened,
-                               hosts));
+                               hosts,
+                               data,
+                               unpushed));
 
     bool closing = false;
     {
         const std::scoped_lock lock(agent_mutex_);
         agent_ = nullptr;
         closing = closing_;
+        stop_look_ = {}; // an Esc from here on is for it
     }
     // Else it ended before it could change anything.
     const bool recorded = tools.recorded() && work.run.user_work.has_value();
@@ -928,6 +1130,10 @@ Outcome Session::run(Work work) {
     }
     fanout_.finish_text("main");
     history_ = agent.history();
+    note_sent(agent, model, stable);
+    if (agent.heard()) {
+        last_request_ = agent.request_shape();
+    }
     if (recorded) {
         auto kept = std::make_shared<const guards::UserWork>(work.run.user_work.value());
         const std::scoped_lock lock(agent_mutex_);
@@ -945,6 +1151,11 @@ Outcome Session::run(Work work) {
 
     using S = agent::RunResult::Status;
     using Cause = agent::Failure::Cause;
+    // Before the run is stored, which keeps what it learns of its PRs. Nothing is asked when its
+    // tools have told how each of them stands.
+    if (forge_ && !closing && result.status != S::cancelled) {
+        block_on(look_at_prs(facts_, *probe_shell_, repo_root_.empty() ? cwd_ : repo_root_));
+    }
     Outcome out{.exit = Exit::stopped, .report = std::move(result.report)};
     const bool turns_cap =
         result.status == S::failed && out.report.starts_with("stopped: --max-turns");
@@ -964,12 +1175,14 @@ Outcome Session::run(Work work) {
     if (needs_input) {
         out.exit = Exit::input;
         out.asked = asking.pending();
+        const auto said = std::move(out.report); // before it asked
         out.report =
-            std::format("Needs input: lol stopped to ask.\n{}{}",
+            std::format("Needs input: lol stopped to ask.\n{}{}{}",
                         agent::questions_text(out.asked),
                         asker_ == nullptr ? "Answer and go on: " +
                                                 cli::next_command(launch_.run, true, session_id_)
-                                          : "Your next line answers them and goes on.");
+                                          : "Your next line answers them and goes on.",
+                        said.empty() ? "" : "\n\nReported before that:\n" + said);
     }
 
     std::string status = "done";
@@ -1003,7 +1216,9 @@ Outcome Session::run(Work work) {
                         .decided = decided(),
                         .prs = facts_->ledger().entries(),
                         .begun = begun(),
-                        .asked = needs_input};
+                        .asked = needs_input,
+                        // What news did is added below, to the run it is of.
+                        .so_far = work.wake ? before_now : so_far()};
         if (work.wake && needs_input) {
             // A woken run that stopped to ask is what the next line answers (017). An older run
             // it woke beside goes on inside it: its goal, items and record stand.
@@ -1021,6 +1236,7 @@ Outcome Session::run(Work work) {
                 left.start_commit = older->start_commit;
                 left.started_at = older->started_at;
                 left.begun = left.begun || older->begun;
+                left.so_far = older->so_far;
                 left.decided.insert(
                     left.decided.begin(), older->decided.begin(), older->decided.end());
             }
@@ -1036,6 +1252,8 @@ Outcome Session::run(Work work) {
         open->prs = facts_->ledger().entries(); // what news did to its PRs is the run's, too
         if (work.wake) {
             open->user_work = work.run.user_work; // what this one changed is not the user's
+            add(open->so_far, so_far());
+            open->so_far.killed = before_run && before_run->so_far.killed; // it was not
             if (!open->stop_commit.empty() && open->stop_commit != before.commit) {
                 open->start_commit = before.commit; // the user committed before the news came
                 open->started_at = work.run.started_at;
@@ -1062,10 +1280,28 @@ Outcome Session::run(Work work) {
             const auto start = run_start(); // of the run, also when it stopped since
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
-        if (!out.report.empty()) { // cut short: headless's own account names them
-            lines.push_back(
-                block_on(changes_left(run_shell(), cwd_, work.run.user_work.value(), needs_input)));
+        const auto changed_data = data_now();
+        const bool cut_short = out.paused || out.exit == Exit::budget;
+        // Without git there is nothing to commit to; `changed` names the files.
+        if (!repo_root_.empty() && (!out.report.empty() || cut_short)) {
+            lines.push_back(block_on(changes_left(
+                run_shell(), cwd_, work.run.user_work.value(), needs_input, changed_data)));
         }
+        if (!needs_input) { // else commits_left() has told them
+            lines.push_back(block_on(unpushed()));
+        }
+        std::vector<std::string> changed_paths;
+        for (const auto& change : changed_data) {
+            changed_paths.push_back(change.path);
+        }
+        // A command that is still at work in the background may change one yet.
+        const bool over =
+            !unfinished() &&
+            std::ranges::none_of(tasks_.list(), [](const auto& task) { return task.running; });
+        lines.push_back(
+            data_left(changed_data) +
+            copies_text(settle(
+                data_copies_dir(paths_.lol_dir()), work.run.so_far.copies, changed_paths, over)));
         lines.push_back(in_columns(block_on(hosts())));
         std::string below;
         for (const auto& line : lines) {
@@ -1073,16 +1309,33 @@ Outcome Session::run(Work work) {
                 below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
-        if (const auto rows = block_on(
-                loosened_rows(*shell_, cwd_, run_start(), before.loosened, kLoosenedShown));
+        if (const auto rows =
+                block_on(loosened_rows(*shell_,
+                                       cwd_,
+                                       run_start(),
+                                       before.loosened,
+                                       cut_short ? kLoosenedWhenCut : kLoosenedShown));
             !rows.empty()) {
             below += "\n\nGate loosened by this run:\n" + rows;
         }
         if (!below.empty()) {
-            out.report += out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
+            if (cut_short) {
+                out.below = below.substr(below.find_first_not_of('\n'));
+            } else {
+                out.report +=
+                    out.report.empty() ? below.substr(below.find_first_not_of('\n')) : below;
+            }
             fanout_.on_text("main", below);
             fanout_.finish_text("main");
         }
+    }
+    if (!closing) {
+        std::stop_token stop;
+        {
+            const std::scoped_lock lock(agent_mutex_);
+            stop = stop_look_.get_token();
+        }
+        facts_->look(stop); // the report tells how its checks stand
     }
     listen_for_news();
     return out;

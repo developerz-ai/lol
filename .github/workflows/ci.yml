@@ -9,6 +9,10 @@ on:
     - cron: "17 3 * * *"
   # The nightly by hand (`gh workflow run ci.yml`): every leg, tidy over every file.
   workflow_dispatch:
+  # warm.yml, on a push to main: the legs whose verdict the merge took from its PR, for their caches.
+  workflow_call:
+    inputs:
+      warm: { type: boolean, required: true }
 
 concurrency:
   # A PR gets one group: a newer push cancels the superseded run.
@@ -20,11 +24,38 @@ permissions:
   contents: read
 
 jobs:
+  # Prose, scripts, formatting and the workflows, on every change, docs-only ones too. No compiler, no
+  # vcpkg, no wait for `changes`: the verdict in under a minute. Formatting is here and not before
+  # asan, where one unformatted line once cost the leg its whole verdict.
+  lint:
+    if: ${{ !inputs.warm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 2, persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      # clang-format, actionlint and zizmor, by checksum; shellcheck is part of the runner's image.
+      - name: Cache the linters
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/lol-tools
+          key: lint-tools-${{ hashFiles('scripts/lib/pinned-tools.ts') }}
+      - name: Install the linters
+        run: bun scripts/pinned-tools.ts
+      - run: bin/check --only public-tree,format,scripts
+        env:
+          # Private words the public-tree step must never find (a login, a client): a secret, so
+          # the list itself is never in the tree. Empty on a fork's PR; the other rules still run.
+          PUBLIC_TREE_PRIVATE_WORDS: ${{ secrets.PUBLIC_TREE_PRIVATE_WORDS }}
+
   # Which legs this change can break: scripts/ci-scope.ts, the module `bin/test --changed` and
   # `bin/ci --list` use too, so laptop and CI answer the same. It fails closed: a path it does not
   # know, or an error of its own, runs every leg; the nightly and a run by hand run every leg.
-  # A push to main whose tree is the one its PR's green run graded takes that verdict (`taken`)
-  # for the build legs; lint still runs (the private-word list a fork PR's run never gets).
+  # A push to main whose tree is the one its PR's green run graded takes that verdict (`taken`) for
+  # the legs; lint still runs (the private-word list a fork PR's run never gets).
   # If this job itself dies, `check` is red: nothing is ever skipped on a guess.
   changes:
     runs-on: ubuntu-24.04
@@ -42,23 +73,25 @@ jobs:
       # exactly (scripts/lib/workflow.ts reads the lines). Together they run every bin/check stage
       # once; asan, whose verdict depends on the compiler, on both. The end-to-end suite runs under
       # ASan on Clang alone (GCC's is 1.75x slower on it, and tsan runs the suite too); the release
-      # compiler grades it every night. lint needs no compiler and no vcpkg: it grades prose,
-      # scripts and formatting on every change, docs-only ones too; format is here and not before
-      # asan, where one unformatted line once cost the leg its whole verdict.
+      # compiler grades it every night. The three stages that compile nothing are the lint job.
       LEGS: |
-        - { name: lint, cc: clang-19, cxx: clang++-19, args: "--only public-tree,format,scripts" }
         - { name: gcc-14, cc: gcc-14, cxx: g++-14, args: "--only asan" }
         - { name: gcc-14-e2e, cc: gcc-14, cxx: g++-14, args: "--only e2e", nightly: true }
         - { name: clang-19, cc: clang-19, cxx: clang++-19, args: "--only asan,e2e" }
         - { name: bench, cc: clang-19, cxx: clang++-19, args: "--only bench" }
         - { name: tsan, cc: clang-19, cxx: clang++-19, args: "--only tsan" }
-        - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/4 }
-        - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/4 }
-        - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/4 }
-        - { name: tidy-4, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 4/4 }
+        - { name: tidy-1, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 1/8 }
+        - { name: tidy-2, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 2/8 }
+        - { name: tidy-3, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 3/8 }
+        - { name: tidy-4, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 4/8 }
+        - { name: tidy-5, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 5/8 }
+        - { name: tidy-6, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 6/8 }
+        - { name: tidy-7, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 7/8 }
+        - { name: tidy-8, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 8/8 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 2 } # a pull_request checkout is the merge commit; HEAD^1 is the base
+        # A pull_request checkout is the merge commit; HEAD^1 is the base.
+        with: { fetch-depth: 2, persist-credentials: false }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -66,6 +99,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LOL_PUSH_BEFORE: ${{ github.event.before }}
+          LOL_WARM: ${{ inputs.warm }}
         run: |
           set -euo pipefail
           bun scripts/ci-scope.ts | tee -a "$GITHUB_OUTPUT"
@@ -89,7 +123,9 @@ jobs:
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.legs != '[]'
     name: bin/check (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60 # a cold vcpkg cache builds Boost and OpenSSL; warm runs take minutes
+    # Warm runs take minutes. GCC with a cold ccache (16% hits) built for 48 minutes and was green after
+    # 59 min 25 s, in the second the limit of 60 ended the job (run 51379445477).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -102,30 +138,29 @@ jobs:
       # an older tip is not in the clone, and then everything is linted (scripts/lib/git.ts).
       LOL_PUSH_BEFORE: ${{ github.event.before }}
       # The asan stage runs lol_tests as Catch2 shards, 4 at a time (a runner's cores), not one
-      # ctest process per test case: scripts/lib/shards.ts. 12 of the [slow] cases first, then 12 of
-      # the others: small shards end together where 4 fixed ones ended at 21, 49, 68 and 68 s. The
+      # ctest process per test case: scripts/lib/shards.ts. 24 of the [slow] cases first, then 24 of
+      # the others: small shards end together. With 12 the longest, 154 s with GCC, ended alone. The
       # rest (canaries, corpora) still goes through ctest.
-      LOL_TEST_SHARDS: 12
+      LOL_TEST_SHARDS: 24
       # vcpkg's clone (bin/setup), its binary archives and ccache all live in their defaults under
       # ~/.cache; actions/cache paths may not contain "..", so nothing sits beside the workspace.
       CCACHE_MAXSIZE: 800M # one leg's sanitizer objects, with room to grow
-      # lint builds nothing: no vcpkg, no ccache, no bin/setup.
-      VCPKG_LEG: ${{ matrix.name != 'lint' }}
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
-      COMPILES: ${{ matrix.name != 'lint' && !startsWith(matrix.name, 'tidy') }}
+      COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
       TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
       # The nightly and a run by hand restore no clang-tidy result: they check every file and save
       # what they find as main's newest, so a result that was wrongly stored lives a day at most.
-      # Not a flag of bin/tidy: each leg holds all four legs' results, and one that only read none
-      # would save the others' again. The price: tidy legs of 17-25 min.
+      # Not a flag of bin/tidy: each leg holds all eight legs' results, and one that only read none
+      # would save the others' again. The price: tidy legs of 3-7 min.
       TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
       # gcc-14-e2e builds a part of what gcc-14 builds: it reads that leg's ccache and saves none.
       CCACHE_LEG: ${{ matrix.name == 'gcc-14-e2e' && 'gcc-14' || matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 2 } # the tidy scope diffs the PR merge commit against its first parent
-      # ccache-<leg>-<vcpkg.json>-<pr N or branch> and tidy-<k>-<pr N or branch>: one lineage per PR
-      # and leg.
+        # The tidy scope diffs the PR merge commit against its first parent.
+        with: { fetch-depth: 2, persist-credentials: false }
+      # ccache-<leg>-<vcpkg.json>-<owner> and tidy-<k>-<owner>, the owner pr<N> or the branch: one
+      # lineage per PR and leg.
       - name: Cache keys
         id: keys
         env:
@@ -135,31 +170,41 @@ jobs:
           echo "deps=$DEPS" >> "$GITHUB_OUTPUT"
           echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
           echo "CCACHE_KEY=ccache-$CCACHE_LEG-$DEPS-${OWNER//\//-}" >> "$GITHUB_ENV"
-          echo "TIDY_KEY=${{ matrix.name }}-${OWNER//\//-}" >> "$GITHUB_ENV"
+          echo "TIDY_OWNER=${OWNER//\//-}" >> "$GITHUB_ENV"
       # The bin/ scripts are Bun TypeScript (scripts/); bun.lock pins their dev tools.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
-      # Only what the leg uses: each package is a download and an unpack on every run.
-      - name: Install tools
+      # Only what the leg uses. The packages are cached by what is asked for, how, and the image
+      # they go into: a warm leg asks no mirror (ci/apt-tools.sh says why, and makes the key).
+      - name: Choose tools
+        id: tools
         env:
           LEG: ${{ matrix.name }}
         run: |
           build="ninja-build ccache mold"
           case "$LEG" in
-            lint) packages="clang-format-19 shellcheck" ;;
             gcc-14*) packages="$build" ;;
-            tidy-*) packages="$build clang-19 clang-tidy-19" ;;
-            tsan) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
-            # clang-19: asan and e2e; bench: the kernel bench's LTO link needs llvm-19.
+            tidy-*) packages="$build clang-19 clang-tidy-22" ;;
+            # clang-19: asan and e2e; tsan; bench: the kernel bench's LTO link needs llvm-19.
             *) packages="$build clang-19 libclang-rt-19-dev llvm-19" ;;
           esac
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2086 # a word list
-          ci/apt-tools.sh $packages
+          echo "key=$(ci/apt-tools.sh --key $packages)" >> "$GITHUB_OUTPUT"
+      - name: Cache tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-apt, key: "${{ steps.tools.outputs.key }}" }
+      - name: Install tools
+        env:
+          PACKAGES: ${{ steps.tools.outputs.packages }}
+        run: |
+          # shellcheck disable=SC2086 # a word list
+          LOL_APT_DEBS=~/.cache/lol-apt ci/apt-tools.sh $PACKAGES
           # llvm-symbolizer too: without it sanitizer frames are <null> and no suppression matches.
-          for tool in clang-format clang-tidy llvm-symbolizer; do
-            if [[ -x /usr/bin/$tool-19 ]]; then sudo ln -sf "/usr/bin/$tool-19" "/usr/local/bin/$tool"; fi
-          done
+          if [[ -x /usr/bin/llvm-symbolizer-19 ]]; then
+            sudo ln -sf /usr/bin/llvm-symbolizer-19 /usr/local/bin/llvm-symbolizer
+          fi
           # TSan maps fixed shadow ranges; the runner's 32-bit mmap ASLR entropy breaks older runtimes.
           sudo sysctl -q vm.mmap_rnd_bits=28
       # vcpkg's git clone, by the baseline vcpkg.json pins (issue #127): configure reads the
@@ -168,7 +213,6 @@ jobs:
       # packages and source downloads are not part of it: the binary archives below hold the result.
       - name: Restore vcpkg clone
         id: vcpkg-clone
-        if: env.VCPKG_LEG == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -183,7 +227,6 @@ jobs:
       # Keyed on the compiler (cc), not the leg: the tidy and bench legs share clang-19's packages.
       - name: Restore vcpkg packages
         id: vcpkg-cache
-        if: env.VCPKG_LEG == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
@@ -202,8 +245,9 @@ jobs:
             ccache-${{ env.CCACHE_LEG }}-${{ steps.keys.outputs.deps }}-main-
             ccache-${{ env.CCACHE_LEG }}-
       # clang-tidy's clean results (bin/tidy): files named by the hash of all they depend on, so
-      # any number of restores merge into one directory and only the hash decides a hit. All four of
-      # main's, whichever leg this is: a small PR's one leg has files from each. Then this PR's own.
+      # any number of restores merge into one directory and only the hash decides a hit. All eight of
+      # main's and all eight of this PR's, whichever leg this is: which leg checks a file follows the
+      # weight of all of them (scripts/lib/scope.ts). A restore takes a quarter of a second.
       - name: Restore main's clang-tidy results (1)
         if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -220,31 +264,65 @@ jobs:
         if: env.TIDY_READS == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/lol-tidy, key: tidy-4-main-newest, restore-keys: tidy-4-main- }
-      - name: Restore this branch's clang-tidy results
+      - name: Restore main's clang-tidy results (5)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-5-main-newest, restore-keys: tidy-5-main- }
+      - name: Restore main's clang-tidy results (6)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-6-main-newest, restore-keys: tidy-6-main- }
+      - name: Restore main's clang-tidy results (7)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-7-main-newest, restore-keys: tidy-7-main- }
+      - name: Restore main's clang-tidy results (8)
+        if: env.TIDY_READS == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: tidy-8-main-newest, restore-keys: tidy-8-main- }
+      - name: Restore this branch's clang-tidy results (1)
         if: env.TIDY_READS == 'true' && github.ref_name != 'main'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/lol-tidy
-          key: ${{ env.TIDY_KEY }}-newest
-          restore-keys: ${{ env.TIDY_KEY }}-
+        with: { path: ~/.cache/lol-tidy, key: "tidy-1-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-1-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (2)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-2-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-2-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (3)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-3-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-3-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (4)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-4-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-4-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (5)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-5-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-5-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (6)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-6-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-6-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (7)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-7-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-7-${{ env.TIDY_OWNER }}-" }
+      - name: Restore this branch's clang-tidy results (8)
+        if: env.TIDY_READS == 'true' && github.ref_name != 'main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-tidy, key: "tidy-8-${{ env.TIDY_OWNER }}-newest", restore-keys: "tidy-8-${{ env.TIDY_OWNER }}-" }
       - name: List the clang-tidy results restored
         if: env.TIDY_LEG == 'true'
         run: |
           mkdir -p ~/.cache/lol-tidy
           find ~/.cache/lol-tidy -type f | sort > "$RUNNER_TEMP/tidy-restored"
-      - if: env.VCPKG_LEG == 'true'
-        run: bin/setup
+      - run: bin/setup
       - if: env.COMPILES == 'true'
         run: |
           ccache --zero-stats
           echo "CCACHE_START=$(date +%s)" >> "$GITHUB_ENV"
-      - name: Job summary header
-        run: printf '### bin/check (%s) %s\n\n| stage | result | time |\n| --- | --- | --- |\n' "${{ matrix.name }}" "${{ matrix.args }}" >> "$GITHUB_STEP_SUMMARY"
       - run: bin/check ${{ matrix.args }}
-        env:
-          # Private words the public-tree step must never find (a login, a client): a secret, so
-          # the list itself is never in the tree. Empty on a fork's PR; the other rules still run.
-          PUBLIC_TREE_PRIVATE_WORDS: ${{ secrets.PUBLIC_TREE_PRIVATE_WORDS }}
       # The SIMD kernel budgets (docs/idea/16-systems-tricks.md § SIMD) on a shared runner: red
       # only for a clear regression (a kernel under 1.2x its scalar reference, or the scalar path
       # dispatched); under a bench/kernels.json budget but over the floor is a warning in the job
@@ -265,10 +343,8 @@ jobs:
         run: |
           {
             echo
-            if [[ $VCPKG_LEG == true ]]; then
-              echo "- vcpkg clone restored from: \`${CLONE_HIT:-nothing (cloned)}\`"
-              echo "- vcpkg packages: $([[ $VCPKG_HIT == true ]] && echo 'exact cache hit' || echo 'restored from an older key or built')"
-            fi
+            echo "- vcpkg clone restored from: \`${CLONE_HIT:-nothing (cloned)}\`"
+            echo "- vcpkg packages: $([[ $VCPKG_HIT == true ]] && echo 'exact cache hit' || echo 'restored from an older key or built')"
             if [[ $COMPILES == true ]]; then
               echo "- ccache restored from: \`${CCACHE_HIT:-nothing (cold)}\`"
               ccache --print-stats | awk '
@@ -291,16 +367,17 @@ jobs:
               sed 's/^ */  - /' tmp/lol/check/last/reruns.txt
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # A key is written once: what a red or cancelled leg has, perhaps nothing, gets one of its own.
       - name: Save vcpkg packages
-        if: always() && env.VCPKG_LEG == 'true' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
       # Only from a green leg: it configured, so the clone holds every file configure reads.
       # Every leg on a cold key tries; the first one to finish wins, the rest are told it exists.
       - name: Save vcpkg clone
-        if: success() && env.VCPKG_LEG == 'true' && steps.vcpkg-clone.outputs.cache-hit != 'true'
+        if: success() && steps.vcpkg-clone.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -323,7 +400,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/lol-tidy
-          key: ${{ env.TIDY_KEY }}-${{ github.sha }}${{ github.run_id }}${{ github.run_attempt }}
+          key: ${{ matrix.name }}-${{ env.TIDY_OWNER }}-${{ github.sha }}${{ github.run_id }}${{ github.run_attempt }}
       # Saved only when this run compiled something new: a rerun or a docs-only change saves nothing.
       - name: Count ccache misses
         id: ccache-misses
@@ -343,70 +420,257 @@ jobs:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
 
+  # macOS on Apple silicon (docs/decisions/022-macos-arm64.md): the debug build and the fast tests
+  # whenever a leg runs, every other test at night and by hand. No sanitizer, tidy or bench: those
+  # grade code the Linux legs share, and this runner has 3 cores.
+  macos:
+    needs: changes
+    if: >-
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.legs != '[]'
+    runs-on: macos-15 # the oldest macOS lol runs on
+    timeout-minutes: 90 # a cold vcpkg cache builds Boost and OpenSSL; warm runs take minutes
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      CCACHE_MAXSIZE: 800M
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Cache keys
+        id: keys
+        env:
+          DEPS: ${{ hashFiles('vcpkg.json') }}
+          OWNER: ${{ github.event.pull_request.number && format('pr{0}', github.event.pull_request.number) || github.ref_name }}
+        run: |
+          {
+            echo "deps=$DEPS"
+            echo "ccache=ccache-macos-$DEPS-${OWNER//\//-}"
+            echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      # The compiler's major is fixed, its patch release is Homebrew's of the day: 35 s. vcpkg keys
+      # each package by the compiler, so its version (22.1.8_1) is in the packages' cache key.
+      - name: Install tools
+        id: tools
+        run: |
+          tools() { brew install --quiet ccache llvm@22 ripgrep; }
+          tools || { sleep 10 && tools; } || { sleep 30 && tools; }
+          llvm=$(brew list --versions llvm@22)
+          echo "llvm=${llvm##* }" >> "$GITHUB_OUTPUT"
+      - name: Restore vcpkg clone
+        id: vcpkg-clone
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/lol-vcpkg
+            !~/.cache/lol-vcpkg/buildtrees
+            !~/.cache/lol-vcpkg/packages
+            !~/.cache/lol-vcpkg/downloads
+          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-macos-
+      - name: Restore vcpkg packages
+        id: vcpkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
+          restore-keys: |
+            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
+            vcpkg-macos-
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
+          restore-keys: |
+            ${{ steps.keys.outputs.ccache }}-
+            ccache-macos-${{ steps.keys.outputs.deps }}-main-
+            ccache-macos-
+      - run: bin/setup
+      - run: ccache --zero-stats
+      - run: bin/test
+      - name: Every other test
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        run: bin/test -L 'slow|e2e|fuzz'
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            ccache --show-stats | sed -n 's/^ *Hits: */- ccache hits: /p' | head -1
+            grep -hoE '[0-9]+% tests passed.*' tmp/lol/test/last/*tests.log | sed 's/^/- /' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Save vcpkg packages
+        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}${{ job.status != 'success' && format('-partial-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Save vcpkg clone
+        if: success() && steps.vcpkg-clone.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/lol-vcpkg
+            !~/.cache/lol-vcpkg/buildtrees
+            !~/.cache/lol-vcpkg/packages
+            !~/.cache/lol-vcpkg/downloads
+          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
+      - name: Drop objects this run did not use
+        if: success()
+        run: ccache --evict-older-than 7200s
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
+
   # A PR must not delete lines main added after it forked (a stale-base squash once reverted two
-  # merged PRs). Docs too, so it runs whatever the scope says. Full history for blame.
+  # merged PRs). Docs too, so it runs whatever the scope says. Full history for blame; it asks GitHub
+  # nothing: the same commits get the same verdict on every re-run (issue #48).
   revert-guard:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read # the PR body, for a revert-ok override
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, persist-credentials: false }
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
-      - run: bin/revert-guard ${{ github.event.pull_request.number }}
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: bin/revert-guard
 
+  # action.yml as somebody's workflow uses it, on a real runner: its steps, checkout, env and outputs,
+  # and install.sh. lol is a fake in a release signed with a throwaway key
+  # (scripts/lib/action-fixture.ts); every case is in scripts/action.test.ts. Not for a fork's pull
+  # request: the action starts nothing there, which is its point.
+  action:
+    if: >-
+      !inputs.warm && (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      FIXTURE: ${{ github.workspace }}/../fixture # out of reach of the action's own checkout
+      LOL_RELEASES_URL: file://${{ github.workspace }}/../fixture/releases
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: A fake release, and a checkout that looks like the last job's
+        run: |
+          bun scripts/lib/action-fixture.ts "$FIXTURE"
+          touch -d 2020-01-01 .git left-behind
+      - name: A task that gets done
+        id: done
+        uses: ./../fixture/action
+        with:
+          task: say "hi" $(touch pwned) `touch pwned`
+          model: some-model
+        env:
+          FAKE_LOL: ${{ github.workspace }}/../fixture/exit-0
+          OPENROUTER_API_KEY: from-the-step
+      - name: A task with a question
+        id: asks
+        continue-on-error: true
+        uses: ./../fixture/action
+        with:
+          task: x
+        env:
+          FAKE_LOL: ${{ github.workspace }}/../fixture/exit-4
+      - name: Both went as they should
+        env:
+          DONE: ${{ toJSON(steps.done.outputs) }}
+          ASKS: ${{ toJSON(steps.asks.outputs) }}
+          ASKS_OUTCOME: ${{ steps.asks.outcome }}
+        run: |
+          set -x
+          jq -e '."exit-code" == "0" and .cost == "0.0878" and ."pr-url" == "https://github.com/me/shop/pull/12"' <<< "$DONE"
+          jq -e '."exit-code" == "4" and ."pr-url" == ""' <<< "$ASKS"
+          test "$ASKS_OUTCOME" = failure
+          # shellcheck disable=SC2016 # the task, as it was given
+          printf '%s\n' -p --json --max-cost 5 -m some-model -- 'say "hi" $(touch pwned) `touch pwned`' | cmp - <(tr '\0' '\n' < "$FIXTURE/exit-0/args")
+          test ! -e pwned && test ! -e left-behind # nothing ran it; the checkout was made anew
+          grep -qx 'OPENROUTER_API_KEY=from-the-step' "$FIXTURE/exit-0/env"
+          grep -q '^GIT_CONFIG_VALUE_.*=github-actions\[bot\]$' "$FIXTURE/exit-0/env" # the job's token commits
   # The one required check (.dz/maintainer/maintainer.yml pr.required_checks). It always reports,
   # and grades every job in `needs`: no build passes only when the scope chose no leg.
   check:
     if: always()
-    needs: [changes, build, revert-guard]
+    needs: [lint, changes, build, macos, revert-guard, action]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
+          LINT: ${{ needs.lint.result }}
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.build.result }}
+          MACOS: ${{ needs.macos.result }}
           LEGS: ${{ needs.changes.outputs.legs }}
           WHY: ${{ needs.changes.outputs.why }}
           TAKEN: ${{ needs.changes.outputs.taken }}
           GUARD: ${{ needs.revert-guard.result }}
+          ACTION: ${{ needs.action.result }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          WARM: ${{ inputs.warm == true }}
         run: |
-          echo "changes=$CHANGES build=$BUILD revert-guard=$GUARD legs=$LEGS"
+          echo "lint=$LINT changes=$CHANGES build=$BUILD macos=$MACOS revert-guard=$GUARD action=$ACTION legs=$LEGS"
           echo "why: $WHY"
           [[ -z $TAKEN ]] || echo "verdict taken from $TAKEN"
+          [[ $LINT == success || ($LINT == skipped && $WARM == true) ]] || exit 1
+          [[ $ACTION == success || ($ACTION == skipped && ($FORK == true || $WARM == true)) ]] || exit 1
           [[ $CHANGES == success ]] || { echo "changes failed: which legs to run is unknown; rerun the workflow" >&2; exit 1; }
           [[ $GUARD == success || ($GUARD == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
+          [[ $MACOS == success || ($MACOS == skipped && $LEGS == '[]') ]] || exit 1
           [[ $BUILD == success ]] && exit 0
           [[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0
           exit 1
 
-  # The nightly fuzz run: every libFuzzer target in tests/fuzz/ for 5 minutes, 4 at a time, on a
-  # Clang ASan+UBSan build (ci/fuzz.sh). Not a PR gate: every build replays each seed corpus once
-  # (ctest label fuzz). A crash's input is kept as an artifact; its verdict reaches `nightly`.
+  # The nightly fuzz run: every libFuzzer target in tests/fuzz/ for 5 minutes, on a Clang ASan+UBSan
+  # build (ci/fuzz.sh). A target fills a core, so four machines take a quarter of them each: on one
+  # they took 20 minutes, after a build of 15 that no cache helped. Not a PR gate: every build replays
+  # each seed corpus once (ctest label fuzz). A crash's input is kept as an artifact; its verdict
+  # reaches `nightly`.
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1, 2, 3, 4] }
     env:
       CC: clang-19
       CXX: clang++-19
+      CCACHE_MAXSIZE: 800M
+      PACKAGES: ninja-build ccache mold clang-19 libclang-rt-19-dev llvm-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - name: Cache keys
         id: keys
-        run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
+        env:
+          DEPS: ${{ hashFiles('vcpkg.json') }}
+        run: |
+          {
+            echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)"
+            echo "ccache=ccache-fuzz-$DEPS-${GITHUB_REF_NAME//\//-}"
+            # shellcheck disable=SC2086 # a word list
+            echo "apt=$(ci/apt-tools.sh --key $PACKAGES)"
+          } >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+      - name: Cache tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/lol-apt, key: "${{ steps.keys.outputs.apt }}" }
       - name: Install tools
-        run: ci/apt-tools.sh ninja-build ccache mold clang-19 libclang-rt-19-dev llvm-19
+        run: |
+          # shellcheck disable=SC2086 # a word list
+          LOL_APT_DEBS=~/.cache/lol-apt ci/apt-tools.sh $PACKAGES
       # Restored only: the build legs save these (same keys as theirs).
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -422,12 +686,29 @@ jobs:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-clang-19-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
           restore-keys: vcpkg-clang-19-
-      - run: ci/fuzz.sh --seconds 300
+      # Its own objects: fuzzing instruments all of lol for coverage. One part saves them for all.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
+          restore-keys: |
+            ${{ steps.keys.outputs.ccache }}-
+            ccache-fuzz-
+      - run: ci/fuzz.sh --seconds 300 --shard "$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      - if: always() && matrix.shard == 1
+        run: ccache --evict-older-than 3600s
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && matrix.shard == 1
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
       - name: Keep the crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crashes
+          name: fuzz-crashes-${{ matrix.shard }}
           path: build/fuzz/crashes
           retention-days: 30
 
@@ -436,7 +717,7 @@ jobs:
   # verdict (the gate and the fuzz run); a push to main notices a nightly that has not run for
   # 36 h. Grades nothing.
   nightly:
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !inputs.warm
     needs: [check, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -446,6 +727,7 @@ jobs:
       issues: write # the issue that reaches someone
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: ci/nightly-watch.sh
         env:
           GH_TOKEN: ${{ github.token }}

@@ -8,6 +8,7 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <format>
@@ -46,6 +47,7 @@ struct Rig {
     std::function<std::vector<std::string>()> running{};
     std::function<asio::awaitable<std::string>()> loosened{};
     std::function<asio::awaitable<std::string>()> hosts{};
+    std::function<asio::awaitable<std::string>()> data{};
     std::vector<std::string> models_after{};
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
@@ -98,6 +100,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             judging.running = r.running;
             judging.loosened = r.loosened;
             judging.hosts = r.hosts;
+            judging.data = r.data;
             auto result = co_await drive(agent, r.goal, std::move(p), &judging, r.observer);
             r.models_after = agent.spec().models;
             r.history_after = agent.history();
@@ -148,11 +151,31 @@ TEST_CASE("run: a judge cut at its limit is asked again without thinking and wit
     }
     const auto asked = rig.judge_model.requests();
     REQUIRE(asked.size() == calls_to_judge);
-    CHECK(asked[0].max_tokens == 8'192);
+    CHECK(asked[0].max_tokens == 16'384);
     CHECK_FALSE(asked[0].reasoning_chosen);
-    CHECK(asked[1].max_tokens == 16'384);
+    CHECK(asked[1].max_tokens == 32'768);
     CHECK(asked[2].reasoning_chosen);
     CHECK(asked[2].reasoning == lol::provider::Reasoning::off);
+}
+
+TEST_CASE("run: the calls a gap names are no pull requests of the report", "[agent][run]") {
+    Rig rig;
+    rig.model.push(say(std::string(kReport)));
+    rig.model.push(say("Put back the rows of #25 and #26; #31 has it.\nChanged: a.cpp\n"
+                       "Verified: make test → 0\nDeferred: none"));
+    const std::string whole = "Done.\nChanged: a.cpp\nVerified: make test → 0\nDeferred: none";
+    rig.model.push(say(std::string(whole)));
+    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
+        if (++judged > 1) {
+            return FakeProvider::Reply(say(verdict(true)));
+        }
+        rig.ledger.upsert({.number = 31, .state = "open"});
+        return FakeProvider::Reply(
+            say(verdict(false, {"the user's data: the calls (#25, #26) wrote into it"})));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == whole + "\nAlso named earlier in the run: #31");
 }
 
 TEST_CASE("run: a round that only answers a gap adds to the report, never replaces it",
@@ -396,6 +419,95 @@ TEST_CASE("run: a provider that fails in the round after the report leaves the r
     CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
 }
 
+TEST_CASE("run: a report beside a last call outlives the provider that fails after it",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(calls({call("p", "bash", {{"command", "git push"}})}, std::string(kReport)));
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(402, "no credit"))));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.report.starts_with("provider error: 402"));
+    // Failure first: the user read of the credit, and not that the work was done.
+    CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
+}
+
+TEST_CASE("run: a report beside a last call outlives a stop for steps that ran nothing",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.push(calls({call("p", "bash", {{"command", "git push"}})}, std::string(kReport)));
+    for (int i = 0; i < 20; ++i) { // the same call again and again: refused, and nothing runs
+        rig.model.push(calls({call(std::format("l{}", i), "bash", {{"command", "git log"}})}));
+    }
+    SECTION("nobody judges: the run ends there") {
+        const auto result = run_async([&](auto ex) {
+            return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+                AgentSpec spec;
+                spec.models = {"main-model"};
+                Agent agent(ex2, spec, r.services());
+                co_return co_await drive(agent, r.goal, "go", nullptr, r.observer);
+            }(ex, rig);
+        });
+        CHECK(result.status == RunResult::Status::failed);
+        CHECK(result.report.starts_with("stopped: no call ran"));
+        CHECK(result.report.ends_with(std::format("Reported before that:\n{}", kReport)));
+    }
+    SECTION("the judge reads the report, not the stop") {
+        rig.judge_model.push(say(verdict(true)));
+        const auto result = drive_rig(rig, "go");
+        CHECK(result.status == RunResult::Status::met);
+        CHECK(result.report == kReport);
+    }
+}
+
+TEST_CASE("run: what the judge asked for and nobody owes is named under the report",
+          "[agent][run]") {
+    Rig rig;
+    rig.goal.set_done_when({"it opens on a phone"});
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.push(say(R"({"items": [{"item": 1, "asked": "", "call": 0}],
+        "gaps": ["item 1: nobody opened it on a phone"], "verdict": "not_met", "progress": true})"));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == std::format("{}\n\nNot checked: nobody opened it on a phone", kReport));
+}
+
+TEST_CASE("run: what any round let go is named, by words the user can read", "[agent][run]") {
+    Rig rig;
+    // Failure first: the whole item stood there, `npm test passes` too, of which one part was open;
+    // and an item that comes up in two rounds is one line.
+    rig.goal.set_done_when({"npm test passes, and it opens on a phone", "it adds"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([judged = 0](const auto&) mutable {
+        const std::string_view open =
+            ++judged == 1
+                ? R"j("item 1: nobody opened it on a phone (#31)", "item 2: 2 and 2 is 5")j"
+                : R"j("\"it opens on a phone\": nobody has opened it on a phone")j";
+        return FakeProvider::Reply(
+            say(std::format(R"({{"items": [{{"item": 1, "asked": "", "call": 0}}],
+                "gaps": [{}], "verdict": "not_met", "progress": true}})",
+                            open)));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == std::format("{}\n\nNot checked: nobody opened it on a phone", kReport));
+    CHECK(not_checked({"the report: the calls (#31, #32) and #7 prove less"}) ==
+          "\n\nNot checked: the report: the calls and prove less");
+}
+
+TEST_CASE("run: a judge that waits for nothing sends nobody back with an empty list",
+          "[agent][run]") {
+    Rig rig;
+    rig.goal.set_done_when({"it opens on a phone"});
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.respond([](const auto&) {
+        return FakeProvider::Reply(say(R"({"items": [{"item": 1, "asked": "", "call": 0}],
+            "gaps": ["item 1: open it"], "verdict": "not_met", "progress": true, "wait": true})"));
+    });
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(rig.model.requests().size() == 1);
+}
+
 TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));
@@ -559,6 +671,28 @@ TEST_CASE("run: a piece out of rungs runs once on the strongest model before it 
     CHECK(rig.observer.notices.size() == 1);
 }
 
+TEST_CASE("run: a strongest model that cannot be reached leaves what the run did and tried",
+          "[agent][run][ladder]") {
+    Rig rig;
+    rig.strongest = [] { return std::string("strong-model"); };
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"bug"}, false))); });
+    for (int i = 0; i < 5; ++i) {
+        rig.model.push(calls(
+            {call(std::format("b{}", i), "bash", {{"command", std::format("echo idea {}", i)}})}));
+        rig.model.push(say(std::format("Tried {}.\nChanged: none\nVerified: none", i)));
+    }
+    rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(402, "no credit"))));
+    const auto result = drive_rig(rig, "fix the bug");
+    REQUIRE(rig.model.requests().back().model == "strong-model");
+    // Failure first: a failed run, "provider error: 402", and no word of the four rungs before it.
+    CHECK(result.status == RunResult::Status::deferred);
+    INFO(result.report);
+    CHECK(result.report.contains("Deferred: no progress after all 4 escalation rungs."));
+    CHECK(result.report.contains("- once more on strong-model: provider error: 402"));
+    CHECK(rig.models_after == std::vector<std::string>{"main-model"});
+}
+
 TEST_CASE("run: with no stronger model the ladder defers as before", "[agent][run][ladder]") {
     Rig rig;
     rig.strongest = [] { return std::string("main-model"); };
@@ -704,7 +838,11 @@ TEST_CASE("run: met with a test bent to fit is asked about once more, once a fil
         const auto told = last_text(rig.model.requests()[1]);
         CHECK(told.contains("- \"tests/fee_test.py\": this run changed what it checks (line 4: 1 "
                             "existing assertion changed or removed)"));
-        CHECK(told.contains("First put back"));
+        // Never an order to change it: the user's words may have replaced what it tested, and a
+        // run that put such tests back ended red, with a question instead of a report.
+        CHECK(told.contains("Leave the test as it is now and say in the report what it expected"));
+        CHECK(told.contains("the code is wrong: fix the code"));
+        CHECK_FALSE(told.contains("`ask`"));
         CHECK_FALSE(result.verdicts.at(0).met);
     }
 }
@@ -846,6 +984,13 @@ TEST_CASE("run: a question is sent back once, without a rung, and its answer sta
         (void)drive_rig(rig, "how does lol decide a run is done?");
         CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
     }
+    SECTION("only a data file, which git ignores: work too, and the judge is told") {
+        std::string rows = "rows-of-app.db";
+        rig.data = [&rows] { return said(rows); };
+        (void)drive_rig(rig, "how does lol decide a run is done?");
+        CHECK(last_text(rig.model.requests()[1]).contains("Your last report is kept"));
+        CHECK(last_text(rig.judge_model.requests()[0]).contains(rows));
+    }
 }
 
 TEST_CASE("run: a model that only says it is done is replaced once by the strongest one",
@@ -982,6 +1127,19 @@ TEST_CASE("watchdog: an item far slower than the run's median escalates, once pe
     CHECK(spend.value_or("").contains("median spend"));
 }
 
+TEST_CASE("watchdog: an item that took a hundred times the median climbs once, not at every look",
+          "[agent][run]") {
+    // Two quick items, then a slow one: each round after it climbed a rung, until the ladder was
+    // out and a run that got on was given up.
+    const auto t0 = std::chrono::steady_clock::time_point{};
+    Watchdog dog({.at = t0, .spent = 0});
+    dog.close({.at = t0 + 10s, .spent = 1}, 2);
+    CHECK(dog.overdue({.at = t0 + 510s, .spent = 1.5})); // 100x of 5 s
+    CHECK_FALSE(dog.overdue({.at = t0 + 520s, .spent = 1.5}));
+    CHECK_FALSE(dog.overdue({.at = t0 + 900s, .spent = 1.5}));
+    CHECK(dog.overdue({.at = t0 + 1100s, .spent = 1.5})); // more than twice as long as then
+}
+
 TEST_CASE("run: a server that restarts every round holds the run for a while only",
           "[agent][run]") {
     Rig rig;
@@ -1083,4 +1241,87 @@ TEST_CASE("run: an ask with nobody at the keyboard ends the run after its step, 
     const auto said = last_text(history);
     CHECK(said.contains("the run stops after this step"));
     CHECK(said.contains("exit=0 (1 ms)\nls"));
+}
+
+TEST_CASE("run: a turn that ended without an answer goes to the ladder, not to its end",
+          "[agent][run]") {
+    // Failure first: two empty replies in a row, as cheap models send them now and then, or three
+    // that filled their limit, ended the run of a night with most of the work open.
+    Rig rig;
+    if (GENERATE(true, false)) {
+        rig.model.push(say(""));
+        rig.model.push(say(""));
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            rig.model.push(cut(say("on and on")));
+        }
+    }
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond([](const auto&) { return FakeProvider::Reply(say(verdict(true))); });
+    const auto result = drive_rig(rig, "fix it");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report.starts_with(kReport));
+}
+
+TEST_CASE("run: a model that never gives one whole answer: the run failed, with that reason",
+          "[agent][run]") {
+    // Failure first: it ended as work that only lacks its proof, and `next:` said 'prove it'.
+    const bool empty = GENERATE(true, false);
+    Rig rig;
+    rig.model.respond([empty](const auto&) {
+        return FakeProvider::Reply(empty ? say("") : cut(say("on and on")));
+    });
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"nothing is done"}))); });
+    const auto result = drive_rig(rig, "fix it");
+    INFO(result.report);
+    CHECK(result.status == RunResult::Status::failed);
+    CHECK(result.cause == Failure::Cause::provider); // exit 2, and no resume by itself
+    CHECK(result.report.starts_with(empty ? "the model answered with an empty reply twice"
+                                          : "the model's reply was cut at max_tokens"));
+    CHECK_FALSE(result.report.contains("Not proven"));
+    CHECK(rig.model.requests().size() == (empty ? 4 : 6)); // asked again once
+}
+
+TEST_CASE("run: work without a last word is not lost to a provider error", "[agent][run]") {
+    // Seen in review: sixty good steps, then empty replies, and the run ended as "provider error"
+    // with the judge's open points dropped.
+    Rig rig;
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say("")); });
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say(verdict(false, {"no test for b"}))); });
+    rig.shell.on("git diff --numstat", 0, std::string("3\t0\ta.cpp\0", 10));
+    const auto result = drive_rig(rig, "fix it");
+    INFO(result.report);
+    CHECK(result.status == RunResult::Status::deferred);
+    CHECK(result.report.contains("no test for b"));
+}
+
+TEST_CASE("run: an unjudged run that lol had to stop has failed", "[agent][run]") {
+    Rig rig;
+    int n = 0;
+    rig.model.respond([&n](const auto&) {
+        return FakeProvider::Reply(
+            calls({call(std::format("n{}", ++n), "no_such_tool", {{"n", n}})}));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            Agent agent(ex2, spec, r.services());
+            co_return co_await drive(agent, r.goal, "plan it", nullptr, r.observer);
+        }(ex, rig);
+    });
+    CHECK(result.status == RunResult::Status::failed); // not done, with "stopped: …" for a report
+    CHECK(result.report.starts_with("stopped: no call ran"));
+}
+
+TEST_CASE("run: a report stands though the round after it was stopped halfway", "[agent][run]") {
+    auto half = cut(say("And now the d"));
+    const Messages history{
+        user_message("fix it"), say(std::string(kReport)), user_message("Not done yet"), half};
+    CHECK(report_before_stop(history, "fix it").text() == kReport);
+    CHECK_FALSE(report_before_stop(Messages{user_message("fix it"), say(std::string(kReport))},
+                                   "fix it")
+                    .kept()); // that run ended with it
 }

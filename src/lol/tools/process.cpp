@@ -1,12 +1,11 @@
 #include "lol/tools/process.hpp"
 
+#include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <fcntl.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,7 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -85,9 +85,9 @@ struct ChildPlan {
     if (::setsid() < 0) {
         fail();
     }
-    // lol dying (even kill -9) takes the child with it. Re-check the parent after prctl: it may
+    // lol dying (even kill -9) takes the child with it. Re-check the parent after that: it may
     // have died between fork and here.
-    if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+    if (!os::tether()) {
         fail();
     }
     if (::getppid() != plan.parent) {
@@ -100,7 +100,7 @@ struct ChildPlan {
         }
     }
     sigset_t none;
-    ::sigemptyset(&none);
+    sigemptyset(&none);
     // NOLINTNEXTLINE(concurrency-mt-unsafe): the forked child has one thread
     (void)::sigprocmask(SIG_SETMASK, &none, nullptr);
     if (plan.nice != 0) {
@@ -137,8 +137,7 @@ struct ChildPlan {
     const unsigned first = plan.cwd_fd >= 0 ? 4U : 3U;
     // The report pipe (CLOEXEC, >= 10 > first) stays open until exec closes it.
     const auto keep = static_cast<unsigned>(report);
-    if (::syscall(SYS_close_range, first, keep - 1U, 0U) != 0 ||
-        ::syscall(SYS_close_range, keep + 1U, ~0U, 0U) != 0) {
+    if (os::close_range(first, keep - 1U) != 0 || os::close_range(keep + 1U, ~0U) != 0) {
         // A kernel before 5.9 has no close_range: close one by one up to the descriptor limit.
         rlimit lim{};
         if (::getrlimit(RLIMIT_NOFILE, &lim) != 0) {
@@ -151,6 +150,7 @@ struct ChildPlan {
             }
         }
     }
+    proc::limit_open_files(); // after the closing above, which goes by lol's own limit
     ::execve(plan.exe, plan.argv, plan.envp);
     fail();
     ::_exit(127); // not reached: fail() exits, but the compiler cannot see through the lambda
@@ -163,7 +163,7 @@ struct Pipe {
 
 std::expected<Pipe, std::string> make_pipe() {
     std::array<int, 2> fds{-1, -1};
-    if (::pipe2(fds.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(fds.data(), O_CLOEXEC) != 0) {
         return std::unexpected(std::format("pipe: {}", std::generic_category().message(errno)));
     }
     return Pipe{.read = UniqueFd(fds[0]), .write = UniqueFd(fds[1])};
@@ -171,7 +171,8 @@ std::expected<Pipe, std::string> make_pipe() {
 
 // A live (non-zombie) member: a zombie is dead, and in a container whose PID 1 never reaps
 // orphans it stays forever, so it must not read as a survivor. kill(0) answers for nothing left
-// at once; the /proc scan (about 20 ms on a busy box) only when `scan` and something answered.
+// at once; the scan of every process (about 20 ms on a busy box) only when `scan` and something
+// answered.
 bool group_alive(pid_t pgid, bool scan = true) noexcept {
     if (::kill(-pgid, 0) != 0 && errno != EPERM) {
         return false;
@@ -179,17 +180,27 @@ bool group_alive(pid_t pgid, bool scan = true) noexcept {
     return !scan || !group_members(pgid).empty();
 }
 
-// The kill ladders poll every kPoll / 5; a /proc scan every kScanEvery polls is enough to tell a
+// The kill ladders poll every kPoll / 5; a scan every kScanEvery polls is enough to tell a
 // group of zombies from a live one.
 constexpr int kScanEvery = 10;
+
+// The other process groups of the session `leader` leads: `timeout` and a shell with job control
+// make them, and a signal to the leader's never gets there.
+std::vector<pid_t> other_groups(pid_t leader);
+
+bool any_alive(std::span<const pid_t> groups, bool scan) noexcept {
+    return std::ranges::any_of(groups, [scan](pid_t g) { return group_alive(g, scan); });
+}
+
+void signal_all(std::span<const pid_t> groups, int sig) noexcept {
+    for (const auto g : groups) {
+        (void)::kill(-g, sig);
+    }
+}
 
 void signal_group(pid_t pid, int sig) noexcept {
     (void)::kill(-pid, sig); // ESRCH: already gone, which is the goal
     (void)::kill(pid, sig);  // the leader, in case it had not yet moved into its group
-}
-
-int open_pidfd(pid_t pid) noexcept {
-    return static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
 }
 
 } // namespace
@@ -283,6 +294,10 @@ Child::spawn(const asio::any_io_executor& executor, const SpawnSpec& spec) {
         .cwd_fd = cwd ? cwd->write.get() : -1,
         .report_fd = report->write.get(),
     };
+    if (!os::prepare_tether()) {
+        return std::unexpected(std::format(
+            "{}: tether: {}", spec.argv.front(), std::generic_category().message(errno)));
+    }
     // Every signal blocked across fork: until the child resets its handlers, one of lol's (asio's
     // signal pipe, shared with the child) must not run in it and answer for lol. The child clears
     // the mask before exec.
@@ -359,6 +374,13 @@ bool Child::try_reap() noexcept {
     if (exit_code_) {
         return true;
     }
+    siginfo_t info{};
+    if (::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT) == 0) {
+        if (info.si_signo == 0) {
+            return false; // it runs
+        }
+        others_ = other_groups(pid_); // until the leader is reaped, its number is nobody else's
+    }
     int status = 0;
     const pid_t r = ::waitpid(pid_, &status, WNOHANG);
     if (r == pid_) {
@@ -384,6 +406,9 @@ bool Child::group_gone(bool scan) noexcept {
     for (int i = 0; i < 100 && !try_reap(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    if (any_alive(others_, scan)) { // known since the leader was found to have exited
+        return false;
+    }
     group_done_ = exit_code_.has_value();
     if (exit_code_ && token_) {
         const auto token = *token_;
@@ -400,17 +425,18 @@ asio::awaitable<int> Child::wait() {
         (void)group_gone();
         co_return exit_code_.value_or(128); // try_reap() set it (128: status lost)
     }
-    const int pidfd = open_pidfd(pid_);
-    if (pidfd >= 0) {
-        asio::posix::stream_descriptor d(executor_, pidfd);
+    const int ended = os::exit_fd(pid_);
+    if (ended >= 0) {
+        asio::posix::stream_descriptor d(executor_, ended);
         auto [ec] = co_await d.async_wait(asio::posix::stream_descriptor::wait_read,
                                           asio::as_tuple(asio::use_awaitable));
         if (ec) {
             throw boost::system::system_error(ec); // cancelled: the owner's destructor kills
         }
     }
-    // Polled without a pidfd, and when the wait above ended before the child did: on a busy machine
-    // the reactor can hand a new descriptor an event of the one that had its slot before.
+    // Polled without such a descriptor, and when the wait above ended before the child did: on a
+    // busy machine the reactor can hand a new descriptor an event of the one that had its slot
+    // before.
     asio::steady_timer t(executor_);
     while (!try_reap()) {
         t.expires_after(kPoll);
@@ -453,7 +479,9 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
         co_return KillOutcome::gone;
     }
     killed_by_us_ = true;
+    others_ = other_groups(pid_); // not gone: the number is the session's own
     signal_group(pid_, SIGTERM);
+    signal_all(others_, SIGTERM);
     asio::steady_timer t(executor_);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -464,7 +492,9 @@ asio::awaitable<KillOutcome> Child::kill_tree(std::chrono::milliseconds grace) {
             co_return KillOutcome::killed;
         }
     }
+    others_ = other_groups(pid_); // anew: it may have made more
     signal_group(pid_, SIGKILL);
+    signal_all(others_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
@@ -483,7 +513,9 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
         return KillOutcome::gone;
     }
     killed_by_us_ = true;
+    others_ = other_groups(pid_); // not gone: the number is the session's own
     signal_group(pid_, SIGTERM);
+    signal_all(others_, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
@@ -492,7 +524,9 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
             return KillOutcome::killed;
         }
     }
+    others_ = other_groups(pid_); // anew: it may have made more
     signal_group(pid_, SIGKILL);
+    signal_all(others_, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
         try_reap();
@@ -505,21 +539,25 @@ KillOutcome Child::kill_tree_sync(std::chrono::milliseconds grace) noexcept {
 }
 
 KillOutcome Child::signal_tree_sync(std::chrono::milliseconds grace) const noexcept {
-    if (!group_alive(pid_)) {
+    auto others = other_groups(pid_);
+    if (!group_alive(pid_) && others.empty()) {
         return KillOutcome::gone;
     }
     signal_group(pid_, SIGTERM);
+    signal_all(others, SIGTERM);
     const auto deadline = std::chrono::steady_clock::now() + grace;
     for (int n = 1; std::chrono::steady_clock::now() < deadline; ++n) {
         std::this_thread::sleep_for(kPoll / 5);
-        if (!group_alive(pid_, n % kScanEvery == 0)) {
+        if (!group_alive(pid_, n % kScanEvery == 0) && !any_alive(others, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
     }
+    others = other_groups(pid_); // looked up anew: a number may be another's by now
     signal_group(pid_, SIGKILL);
+    signal_all(others, SIGKILL);
     const auto hard = std::chrono::steady_clock::now() + kAfterKill;
     for (int n = 0; std::chrono::steady_clock::now() < hard; ++n) {
-        if (!group_alive(pid_, n % kScanEvery == 0)) {
+        if (!group_alive(pid_, n % kScanEvery == 0) && !any_alive(others, n % kScanEvery == 0)) {
             return KillOutcome::killed;
         }
         std::this_thread::sleep_for(kPoll / 5);
@@ -612,19 +650,33 @@ asio::awaitable<void> feed(std::shared_ptr<Child> child, std::shared_ptr<std::st
 
 // Past the timer: the ladder, then both read ends closed, so a reader blocked on a pipe that a
 // process outside the group still holds returns too. A silence timer is pushed back by every read
-// (which cancels this wait): it only fires once its expiry has really passed. Every coroutine of
-// one run_command runs on the same executor, so closing here does not race the reads.
+// (which cancels this wait): it only fires once its expiry has really passed, and `silence` (zero:
+// a deadline) starts again for a command that worked meanwhile. Every coroutine of one run_command
+// runs on the same executor, so closing here does not race the reads.
 asio::awaitable<void> deadline_kill(std::weak_ptr<Child> weak,
                                     std::shared_ptr<asio::steady_timer> timer,
-                                    std::shared_ptr<bool> done) {
-    for (;;) {
+                                    std::shared_ptr<bool> done,
+                                    std::chrono::milliseconds silence) {
+    Used before;
+    for (int windows = 1;;) {
         (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
         if (*done) {
             co_return; // the command finished first
         }
-        if (std::chrono::steady_clock::now() >= timer->expiry()) {
+        if (std::chrono::steady_clock::now() < timer->expiry()) {
+            windows = 1; // it said something
+            continue;
+        }
+        const auto live = weak.lock();
+        if (silence.count() == 0 || !live || live->reaped() || windows++ == kWorkingSilences) {
             break;
         }
+        const auto now = used_by(live->pid());
+        if (!worked(before, now, silence)) {
+            break;
+        }
+        before = now;
+        timer->expires_after(silence);
     }
     auto child = weak.lock();
     if (!child) {
@@ -666,7 +718,11 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
     auto err = std::make_shared<ErrTail>(ex);
     asio::co_spawn(
         ex, drain_tail(guard.child, err, idle ? guard.deadline : nullptr, limit), asio::detached);
-    asio::co_spawn(ex, deadline_kill(guard.child, guard.deadline, guard.done), asio::detached);
+    asio::co_spawn(
+        ex,
+        deadline_kill(
+            guard.child, guard.deadline, guard.done, idle ? limit : std::chrono::milliseconds(0)),
+        asio::detached);
     if (spec.stdin_pipe) {
         asio::co_spawn(
             ex, feed(guard.child, std::make_shared<std::string>(std::move(input))), asio::detached);
@@ -694,7 +750,7 @@ asio::awaitable<std::expected<Ran, std::string>> run_on_strand(
         co_return ran;
     }
     const auto timed_out = [&] {
-        return idle ? std::format("{}: killed after {} ms without output (silence)",
+        return idle ? std::format("{}: killed after {} ms without output or work (silence)",
                                   spec.argv.front(),
                                   limit.count())
                     : std::format(
@@ -765,69 +821,72 @@ stream_command(SpawnSpec spec,
 
 namespace {
 
-// /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may contain spaces and parens.
-struct Stat {
-    char state = '?';
-    pid_t ppid = 0;
-    pid_t pgrp = 0;
-};
-
-std::optional<Stat> read_stat(pid_t pid) {
-    std::ifstream f(std::format("/proc/{}/stat", pid));
-    std::string line;
-    if (!std::getline(f, line)) {
-        return std::nullopt;
-    }
-    const auto close = line.rfind(')');
-    if (close == std::string::npos || close + 2 >= line.size()) {
-        return std::nullopt;
-    }
-    Stat s;
-    s.state = line[close + 2];
-    std::string_view rest(line);
-    rest.remove_prefix(close + 4);
-    auto next_int = [&rest]() {
-        pid_t v = 0;
-        const auto r = std::from_chars(rest.data(), rest.data() + rest.size(), v);
-        rest.remove_prefix(static_cast<std::size_t>(r.ptr - rest.data()));
-        if (!rest.empty()) {
-            rest.remove_prefix(1);
-        }
-        return v;
-    };
-    s.ppid = next_int();
-    s.pgrp = next_int();
-    return s;
-}
-
 template <typename Pred>
-std::vector<pid_t> scan_proc(Pred pred) {
+std::vector<pid_t> pids_where(Pred pred) {
     std::vector<pid_t> out;
-    std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc", ec)) {
-        const auto name = e.path().filename().string();
-        pid_t pid = 0;
-        const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
-        if (r.ec != std::errc{} || r.ptr != name.data() + name.size()) {
-            continue;
-        }
-        if (const auto s = read_stat(pid); s && pred(*s)) {
+    for (const auto& [pid, process] : os::processes()) {
+        if (pred(process)) {
             out.push_back(pid);
         }
     }
     return out;
 }
 
+std::vector<pid_t> other_groups(pid_t leader) {
+    std::set<pid_t> out;
+    for (const auto& [pid, process] : os::processes()) {
+        if (process.session == leader && process.pgrp != leader && !process.zombie) {
+            out.insert(process.pgrp);
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
 } // namespace
+
+Used used_by(pid_t leader) {
+    const auto all = os::processes();
+    // The session, not the group: `timeout` runs its command in a group of its own.
+    std::set<pid_t> ours;
+    for (std::size_t before = 1; before != ours.size();) {
+        before = ours.size();
+        for (const auto& [pid, process] : all) {
+            if (process.session == leader || ours.contains(process.ppid)) {
+                ours.insert(pid);
+            }
+        }
+    }
+    std::chrono::nanoseconds cpu{};
+    Used out;
+    for (const auto pid : ours) {
+        if (const auto used = os::usage_of(pid, all.at(pid).started)) {
+            cpu += used->cpu;
+            out.written += used->written;
+        }
+    }
+    out.cpu = std::chrono::duration_cast<std::chrono::milliseconds>(cpu);
+    return out;
+}
+
+bool worked(const Used& before, const Used& now, std::chrono::milliseconds apart) noexcept {
+    // Less than before is work too: a process nobody waited for has ended and took its numbers
+    // along. A group that only waits changes neither way.
+    const auto cpu = std::max(now.cpu, before.cpu) - std::min(now.cpu, before.cpu);
+    const auto written =
+        std::max(now.written, before.written) - std::min(now.written, before.written);
+    // A twentieth of a core (a loop that asks `curl` every second takes a fiftieth), or 16 KB
+    // written a second (a slow download).
+    return cpu * 20 >= apart || written >= 16 * static_cast<std::uint64_t>(apart.count());
+}
 
 std::vector<pid_t> group_members(pid_t pgid) {
     // zombies are dead: whoever parents them reaps them (zombie_children() checks ours)
-    return scan_proc([pgid](const Stat& s) { return s.pgrp == pgid && s.state != 'Z'; });
+    return pids_where([pgid](const os::Process& p) { return p.pgrp == pgid && !p.zombie; });
 }
 
 std::vector<pid_t> zombie_children() {
     const pid_t self = ::getpid();
-    return scan_proc([self](const Stat& s) { return s.ppid == self && s.state == 'Z'; });
+    return pids_where([self](const os::Process& p) { return p.ppid == self && p.zombie; });
 }
 
 namespace {
@@ -845,9 +904,11 @@ constexpr std::array<std::string_view, 10> kAlwaysStripped{
     "GPG_TTY", // pinentry opens it even when the command has no terminal
 };
 
-// Applied last, so neither the user's env nor lol's turns prompts, pagers or colour back on.
-constexpr std::array<std::string_view, 20> kForced{
-    "CI=1",
+// Applied last, so neither the user's env nor lol's turns prompts or pagers back on. Not NO_COLOR
+// or CI: a project's own tests read them, and a green suite was red under lol alone (its colour
+// tests; new snapshots, which Bun, Jest and Vitest do not write in CI). Output loses its colours in
+// OutputCapture instead.
+constexpr std::array<std::string_view, 18> kForced{
     "GIT_TERMINAL_PROMPT=0",
     "GIT_PAGER=cat",
     "GH_PAGER=cat",
@@ -860,7 +921,6 @@ constexpr std::array<std::string_view, 20> kForced{
     "GCM_INTERACTIVE=never",
     "GH_PROMPT_DISABLED=1",
     "DEBIAN_FRONTEND=noninteractive",
-    "NO_COLOR=1",
     "TERM=dumb",
     "PIP_NO_INPUT=1",
     // Into a pipe Python holds its lines back until 8 KiB: a server's ready line never came, and

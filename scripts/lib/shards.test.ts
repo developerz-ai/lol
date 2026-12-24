@@ -14,6 +14,9 @@ import {
   splitCtest,
 } from './shards';
 
+/** Which shard an argv is for. */
+const indexOf = (argv: readonly string[]): string => argv[argv.indexOf('--shard-index') + 1] ?? '';
+
 const plain = (n: number): Shard[] =>
   Array.from({ length: n }, (_, k) => ({ spec: '~[slow]', k, n }));
 
@@ -51,6 +54,18 @@ describe('splitCtest', () => {
       others: [4, 5],
     });
   });
+  test('a [nightly] case is counted in the nightly run alone', () => {
+    const labels = (...value: string[]) => [{ name: 'LABELS', value }];
+    const json = JSON.stringify({
+      tests: [
+        { name: 'a', command: ['/b/lol_tests', 'a'], properties: labels('net', 'slow') },
+        { name: 'b', command: ['/b/lol_tests', 'b'], properties: labels('net', 'nightly', 'slow') },
+        { name: 'c', command: ['/b/lol_tests', 'c'] },
+      ],
+    });
+    expect(splitCtest(json)).toMatchObject({ unitCases: 2, slowCases: 1, others: [] });
+    expect(splitCtest(json, true)).toMatchObject({ unitCases: 3, slowCases: 2, others: [] });
+  });
   test('no unit case at all is reported as such', () => {
     expect(splitCtest('{"tests":[]}').binary).toBeUndefined();
   });
@@ -59,28 +74,32 @@ describe('splitCtest', () => {
 test('the [slow] cases are sliced apart and start first; every case is in one slice', () => {
   const shards = shardsOf(3, 10, 2);
   expect(shards.map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
-    '[slow] 0/2',
-    '[slow] 1/2',
-    '~[slow] 0/3',
-    '~[slow] 1/3',
-    '~[slow] 2/3',
+    '[slow]~[nightly] 0/2',
+    '[slow]~[nightly] 1/2',
+    '~[slow]~[nightly] 0/3',
+    '~[slow]~[nightly] 1/3',
+    '~[slow]~[nightly] 2/3',
   ]);
-  expect(shardsOf(4, 2, 0).map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
+  expect(shardsOf(4, 2, 0, true).map((s) => `${s.spec} ${s.k}/${s.n}`)).toEqual([
     '~[slow] 0/2',
     '~[slow] 1/2',
   ]);
 });
 
-test('a shard runs the cases in declaration order, as ctest does', () => {
+test('a shard is a slice of one shuffled order, the same in every run', () => {
   expect(shardArgv('/b/lol_tests', { spec: '~[slow]', k: 2, n: 8 })).toEqual([
     '/b/lol_tests',
     '~[slow]',
     '--order',
-    'decl',
+    'rand',
+    '--rng-seed',
+    '1',
     '--shard-count',
     '8',
     '--shard-index',
     '2',
+    '--min-duration',
+    '5',
   ]);
 });
 
@@ -101,7 +120,7 @@ describe('runShards', () => {
     const seen: (number | undefined)[] = [];
     const { run } = fakeRunner((argv, options) => {
       seen.push(options.timeoutMs);
-      return argv.at(-1) === '1'
+      return indexOf(argv) === '1'
         ? { code: 124, timedOut: true, stdout: 'in case X\n' }
         : { stdout: 'All tests passed (3 assertions in 2 test cases)\n' };
     });
@@ -110,6 +129,38 @@ describe('runShards', () => {
     expect(v.failed).toEqual([2]);
     expect(v.report).toContain('shard 2/2 (~[slow]): timed out after 5s');
     expect(v.report).toContain('in case X');
+  });
+
+  test('a hung shard ends the run at once: the one beside it is stopped, none starts', async () => {
+    const started: string[] = [];
+    const result = { code: 0, stdout: '', stderr: '', timedOut: false, ms: 0 };
+    const run: Runner = (argv, options) => {
+      started.push(indexOf(argv));
+      if (indexOf(argv) === '0')
+        return Promise.resolve({ ...result, code: 124, timedOut: true, stdout: 'in case X\n' });
+      // Runs until it is stopped: were it waited for, this test would never end.
+      return new Promise((resolve) => {
+        options?.signal?.addEventListener('abort', () => resolve({ ...result, code: 130 }));
+      });
+    };
+    const v = await runShards(run, '/b/lol_tests', plain(3), 5000, 2);
+    expect(started).toEqual(['0', '1']);
+    expect(v.failed).toEqual([1]);
+    expect(v.report).toContain('in case X');
+    expect(v.report).toContain('shard 2/3: stopped or not started, as shard 1 timed out');
+    expect(v.report).toContain('shard 3/3: stopped or not started, as shard 1 timed out');
+  });
+
+  test('a green shard is its summary, and the cases that took long', async () => {
+    const stdout =
+      'noise\n12.345 s: a long case\nmore\n\nAll tests passed (1 assertion in 1 test case)\n';
+    const { run } = fakeRunner(() => ({ stdout }));
+    const v = await runShards(run, '/b/lol_tests', plain(1));
+    expect(v.report.split('\n').slice(1)).toEqual([
+      '12.345 s: a long case',
+      'All tests passed (1 assertion in 1 test case)',
+      '',
+    ]);
   });
 
   test('a shard whose cases all skipped passes; cases add up', async () => {
@@ -123,7 +174,7 @@ describe('runShards', () => {
 test('shards that ran fewer cases than ctest lists are red: a case was lost, not passed', async () => {
   // A binary that runs 3 of the 4 listed cases (one shard died before its summary counted).
   const { run } = fakeRunner((argv) =>
-    argv.at(-1) === '0'
+    indexOf(argv) === '0'
       ? { stdout: 'All tests passed (5 assertions in 3 test cases)\n' }
       : { stdout: 'All tests passed (0 assertions in 0 test cases)\n' },
   );
@@ -140,7 +191,7 @@ test('more shards than slots: at most `slots` run at once, every shard runs once
   const run: Runner = async (argv) => {
     live += 1;
     peak = Math.max(peak, live);
-    seen.push(argv.at(-1) ?? '');
+    seen.push(indexOf(argv));
     await Bun.sleep(1);
     live -= 1;
     return {

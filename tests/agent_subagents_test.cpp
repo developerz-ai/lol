@@ -82,7 +82,9 @@ struct Hive_ {
     RecordingObserver observer;
     TempDir dir;
     Resolver resolver;
-    const ModelResolver* models = nullptr; // what a spawn's names are matched by; null = resolver
+    const ModelResolver* models =
+        nullptr;                 // what a role file's names are matched by; null = resolver
+    StaffBoard* board = nullptr; // null = staff
     imports::RoleCatalog roles;
     PostOffice post{observer};
     Ownership ownership{dir.path()};
@@ -120,7 +122,7 @@ struct Hive_ {
                                      git != nullptr ? *git : shell,
                                      post,
                                      ownership,
-                                     staff,
+                                     board != nullptr ? *board : staff,
                                      models != nullptr ? *models : resolver,
                                      roles,
                                      dir.path(),
@@ -1133,6 +1135,40 @@ TEST_CASE("task: a role file's loosely written model is matched as /model does, 
     CHECK(names.listed() == 2); // the lists are not read again for a name already told about
 }
 
+TEST_CASE("task: a model version main made up is the family the user named, and the answer says so",
+          "[agent][subagents][staff]") {
+    class Listed final : public ModelResolver {
+    public:
+        std::expected<std::string, std::string> resolve(std::string_view ref) const override {
+            return ref == "glm" ? "or/glm-5.4" : std::string(ref);
+        }
+    };
+
+    const Listed names;
+    Hive_ h;
+    // The board resolves them: it alone knows the user's words.
+    StaffBoard staff{Staff::all("main-m"), names, [](const Staff&, bool) {
+                         return std::expected<void, std::string>{};
+                     }};
+    h.board = &staff;
+    staff.heard("use glm for it");
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto spawn = [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::string> {
+        const auto guessed = co_await task(hive, {{"prompt", "a"}, {"model", "or/glm-4.6"}});
+        const auto named = co_await task(hive, {{"prompt", "b"}, {"model", "or/kimi-k3"}});
+        co_return guessed.result.content + "\n--\n" + named.result.content;
+    };
+    const auto out = with_hive(h, spawn);
+    INFO(out);
+    const auto asked = h.provider.requests();
+    REQUIRE(asked.size() == 2);
+    CHECK(asked[0].model == "or/glm-5.4"); // failure first: it ran on the version made up
+    CHECK(asked[1].model == "or/kimi-k3");
+    CHECK(out.starts_with("or/glm-4.6 is no version the user named: glm → or/glm-5.4 "
+                          "(name it again to keep it)\n"));
+    CHECK_FALSE(out.substr(out.find("\n--\n")).contains("no version"));
+}
+
 TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][subagents]") {
     TempDir dir;
     const auto err = dir.path() / "err.txt";
@@ -1594,6 +1630,39 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("mail: what was delivered is there for the last look, however close the end",
+          "[agent][subagents][concurrency]") {
+    // Seen by the hive's walk on four threads: main was told "delivered", and the agent had looked
+    // into its box for the last time between finding that box and putting the word into it.
+    Observer observer;
+    PostOffice post{observer};
+    for (int round = 0; round < 300; ++round) {
+        const auto box = post.join("worker");
+        std::atomic<std::size_t> delivered = 0;
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 4; ++i) {
+            senders.emplace_back([&post, &delivered] {
+                while (post.send("main", "worker", "use b")) {
+                    ++delivered;
+                }
+            });
+        }
+        while (box->empty()) {
+            std::this_thread::yield();
+        }
+        post.leave("worker");
+        const auto read = box->drain().size();
+        for (auto& sender : senders) {
+            sender.join();
+        }
+        REQUIRE(read == delivered.load());
+        CHECK_FALSE(box->post({.from = "main", .text = "too late"}));
+        post.attach("worker", box); // back for a follow-up
+        CHECK(post.send("main", "worker", "more"));
+        post.leave("worker");
+    }
+}
 
 TEST_CASE("task: mail to a worker that stopped is refused, never \"delivered\" and lost",
           "[agent][subagents]") {

@@ -116,28 +116,16 @@ std::string describe_markers(const std::filesystem::path& dir) {
 
 // The deadline bounds the wait only for diagnostics; readiness itself is the monotonic marker
 // event, never a snapshot of the process table.
-bool wait_until_busy(const std::filesystem::path& ready_dir, std::chrono::seconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (busy_from_markers(ready_markers(ready_dir))) {
-            return true;
-        }
-        std::this_thread::sleep_for(20ms);
-    }
-    return false;
+bool wait_until_busy(Child& lol,
+                     const std::filesystem::path& ready_dir,
+                     std::chrono::seconds timeout) {
+    return lol.read_until(timeout, [&] { return busy_from_markers(ready_markers(ready_dir)); });
 }
 
 // Polls until `done` holds for the run's live processes; false at the timeout.
 template <class Pred>
-bool wait_for_procs(pid_t lol, std::chrono::seconds timeout, Pred done) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (done(alive_in(lol))) {
-            return true;
-        }
-        std::this_thread::sleep_for(20ms);
-    }
-    return false;
+bool wait_for_procs(Child& lol, std::chrono::seconds timeout, Pred done) {
+    return lol.read_until(timeout, [&] { return done(alive_in(lol.pid())); });
 }
 
 std::vector<std::filesystem::path> lock_files(const std::filesystem::path& dir) {
@@ -251,7 +239,7 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("start everything\r"));
-    const bool busy = wait_until_busy(ready_dir, 60s);
+    const bool busy = wait_until_busy(*lol, ready_dir, 60s);
     INFO("ready markers: " << describe_markers(ready_dir));
     INFO("output so far:\n" << lol->out());
     INFO(model.misses_text());
@@ -268,10 +256,9 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     REQUIRE(lol->write("\x1b"));
     // Esc interrupts main's step: its foreground command stops, while the background dev
     // server (a task that outlives the step) keeps running until /exit.
-    const bool interrupted =
-        wait_for_procs(lol->pid(), 10s, [](const std::vector<ProcInfo>& procs) {
-            return count_comm(procs, "long.sh") < 3;
-        });
+    const bool interrupted = wait_for_procs(*lol, 10s, [](const std::vector<ProcInfo>& procs) {
+        return count_comm(procs, "long.sh") < 3;
+    });
     const auto after_esc = alive_in(lol->pid());
     INFO("after Esc:\n" << describe(after_esc));
     CHECK(interrupted);
@@ -316,7 +303,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
 
     auto lol = world.start(repo->root(), {"-p", "start everything"}, /*pty=*/false);
     REQUIRE(lol.has_value());
-    const bool busy = wait_until_busy(ready_dir, 60s);
+    const bool busy = wait_until_busy(*lol, ready_dir, 60s);
     INFO("ready markers: " << describe_markers(ready_dir));
     INFO("stderr so far:\n" << lol->err());
     INFO(model.misses_text());
@@ -368,7 +355,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     CHECK(next->exit.code == 0);
     // The second lol's guard outlives it by a moment and is orphaned to this test, the
     // subreaper: give it the same 3 s, reaping as init would, before counting what is left.
-    (void)wait_for_procs(lol->pid(), 3s, [&](const std::vector<ProcInfo>& alive) {
+    (void)wait_for_procs(*lol, 3s, [&](const std::vector<ProcInfo>& alive) {
         reaper.reap_orphans(lol->pid());
         return alive.empty();
     });

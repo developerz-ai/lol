@@ -1,218 +1,52 @@
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
+#include "lol/app/worktree_evidence.hpp"
 #include "lol/app/worktree_git.hpp"
+#include "lol/app/worktree_trash.hpp"
 
 #include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <expected>
 #include <format>
-#include <fstream>
 #include <iterator>
-#include <map>
 #include <optional>
 #include <ranges>
-#include <set>
 #include <sstream>
 #include <system_error>
-#include <unordered_set>
 
 // Merged worktrees moved out of the way (07-storage.md § worktrees): what one would lose, and the
-// trash. Nothing here deletes a worktree or a branch.
+// move to the trash, which worktree_trash.cpp empties. Nothing here deletes a file or a branch.
 namespace lol::app {
 
 namespace fs = std::filesystem;
 
-using worktrees::git;
+using worktrees::Evidence;
 using worktrees::git_ok;
 using worktrees::Listed;
 using worktrees::main_checkout;
-using worktrees::read_if_exists;
 using worktrees::trim;
 
 namespace {
 
-constexpr std::string_view kTrash = ".trash";
-
-// Every process's working directory that this user may see: a shell or an editor left inside a
-// worktree can save there at any moment.
-std::vector<fs::path> process_cwds() {
-    std::vector<fs::path> out;
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator("/proc", ec)) {
-        const auto name = entry.path().filename().string();
-        if (name.empty() ||
-            !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
-            continue;
+// The first file in the ignored `rel` (a dir ends with '/') that nothing proves is no only copy;
+// nullopt when every file in it is proven.
+std::optional<std::string>
+lost_ignored(const fs::path& tree, std::string_view rel, Evidence& evidence) {
+    std::optional<std::string> lost;
+    const auto look = [&](const fs::path& file) {
+        if (!evidence.again(file)) {
+            lost = file.generic_string();
         }
-        std::error_code link_ec;
-        auto cwd = fs::read_symlink(entry.path() / "cwd", link_ec);
-        if (!link_ec) { // else gone, or another user's: not ours to see
-            out.push_back(std::move(cwd));
-        }
-    }
-    return out;
-}
-
-bool any_inside(const std::vector<fs::path>& cwds, const fs::path& dir) {
-    std::error_code ec;
-    const auto real = fs::weakly_canonical(dir, ec);
-    return !ec && std::ranges::any_of(cwds, [&](const fs::path& cwd) {
-        const auto rel = cwd.lexically_relative(real);
-        return !rel.empty() && *rel.begin() != ".."; // `..cache` is a name inside it
-    });
-}
-
-bool same_bytes(const fs::path& a, const fs::path& b) {
-    auto x = read_if_exists(a);
-    auto y = read_if_exists(b);
-    std::error_code ec;
-    return x && y && fs::exists(b, ec) && *x == *y;
-}
-
-// CMake's and Ninja's own files at the top of a build tree: a configure or a build writes each.
-constexpr std::array<std::string_view, 7> kBuildFiles{"CMakeCache.txt",
-                                                      "build.ninja",
-                                                      ".ninja_deps",
-                                                      ".ninja_log",
-                                                      "cmake_install.cmake",
-                                                      "compile_commands.json",
-                                                      "CTestTestfile.cmake"};
-
-// What the build trees of one worktree make again, each tree's .ninja_log read once. A build tree
-// is a directory holding CMakeCache.txt or build.ninja; a file outside one is made by nothing.
-class BuildProducts {
-public:
-    explicit BuildProducts(fs::path tree) : tree_(std::move(tree)) {}
-
-    // Is there evidence the worktree's file `rel` is made again by the nearest build tree above
-    // it: an output its .ninja_log lists, or one of CMake's or Ninja's own files at its root? A
-    // directory's name is no evidence: `Testing/notes.txt` may be someone's.
-    bool made(const fs::path& rel) {
-        std::error_code ec;
-        for (auto dir = rel.parent_path();; dir = dir.parent_path()) {
-            const auto at = tree_ / dir;
-            if (fs::is_regular_file(at / "CMakeCache.txt", ec) ||
-                fs::is_regular_file(at / "build.ninja", ec)) {
-                const auto inside = dir.empty() ? rel : rel.lexically_relative(dir);
-                const auto name = inside.generic_string();
-                return std::ranges::find(kBuildFiles, name) != kBuildFiles.end() ||
-                       outputs(dir).contains(name);
-            }
-            if (dir.empty()) {
-                return false;
-            }
-        }
-    }
-
-private:
-    // The outputs .ninja_log names (its 4th tab-separated field), relative to the build tree.
-    const std::unordered_set<std::string>& outputs(const fs::path& dir) {
-        auto [it, fresh] = logs_.try_emplace(dir);
-        if (!fresh) {
-            return it->second;
-        }
-        std::ifstream log(tree_ / dir / ".ninja_log");
-        for (std::string line; std::getline(log, line);) {
-            if (line.starts_with('#')) {
-                continue;
-            }
-            std::string_view rest = line;
-            for (int field = 0; field < 3 && rest.contains('\t'); ++field) {
-                rest.remove_prefix(rest.find('\t') + 1);
-            }
-            const auto output = rest.substr(0, rest.find('\t'));
-            if (!output.empty() && output.size() < rest.size()) { // a 5th field: a whole line
-                it->second.insert(fs::path{output}.lexically_normal().generic_string());
-            }
-        }
-        return it->second;
-    }
-
-    fs::path tree_;
-    std::map<fs::path, std::unordered_set<std::string>> logs_;
-};
-
-// lol's own scratch (decision 004): its logs and leftovers, made again by the next run. Not what
-// the guards moved to `kept/` so that it would not be lost.
-bool lol_scratch(std::string_view rel) {
-    return rel.starts_with("tmp/lol/") && !rel.starts_with("tmp/lol/kept/");
-}
-
-// Never let go, wherever it sits, scratch or build tree: a secret (`.env*`) or what the guards
-// kept.
-bool never_disposable(const fs::path& rel) {
-    // Any component: a file under `.env.d/` is as secret as `.env` itself.
-    return std::ranges::any_of(
-               rel, [](const fs::path& part) { return part.string().starts_with(".env"); }) ||
-           rel.generic_string().starts_with("tmp/lol/kept/");
-}
-
-bool proven(const fs::path& rel, BuildProducts& products) {
-    return lol_scratch(rel.generic_string()) || products.made(rel);
-}
-
-// The first file in the ignored `rel` (a dir ends with '/') that nothing proves made again, or that
-// must never go (an `.env*`, a kept file); `rel` itself when the walk fails part way; nullopt when
-// every file in it is proven. Links are not followed. The one `.env*` that may go: the top-level
-// one lol -w copied in, while the main checkout still has the same bytes.
-std::optional<std::string> lost_ignored(const fs::path& tree,
-                                        const fs::path& repo_root,
-                                        std::string_view rel,
-                                        BuildProducts& products) {
-    if (!rel.contains('/') && rel.starts_with(".env") && tree != repo_root &&
-        same_bytes(tree / std::string{rel}, repo_root / std::string{rel})) {
-        return std::nullopt;
-    }
-    const auto lost = [&](const fs::path& file) {
-        return never_disposable(file) || !proven(file, products);
+        return !lost;
     };
-    if (!rel.ends_with('/')) {
-        return lost(fs::path{rel}) ? std::optional<std::string>{rel} : std::nullopt;
+    if (rel.ends_with('/')) {
+        worktrees::each_file(tree, fs::path{rel}, look);
+    } else {
+        (void)look(fs::path{rel});
     }
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(tree / std::string{rel}, ec), end; !ec && it != end;
-         it.increment(ec)) {
-        const bool dir = it->is_directory(ec) && !it->is_symlink(ec);
-        if (ec) {
-            break;
-        }
-        if (const auto file = it->path().lexically_relative(tree); !dir && lost(file)) {
-            return file.generic_string();
-        }
-    }
-    return ec ? std::optional<std::string>{rel} : std::nullopt;
-}
-
-bool is_merged_head(const PruneOptions& options, std::string_view head) {
-    return std::ranges::any_of(options.merged_heads, [&](const std::string& h) {
-        return h.size() >= 7 && head.starts_with(h);
-    });
-}
-
-// The exclusive flock of a worktree's directory, when no live agent holds its shared one (the
-// Worktrees lease): held while the worktree is moved, so no agent opens it meanwhile. nullopt =
-// a live agent holds it. A directory that cannot be locked (NFS) counts as free: the other checks
-// still apply.
-std::optional<tools::UniqueFd> lock_unless_live(const fs::path& dir) {
-    tools::UniqueFd fd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (fd.get() < 0) {
-        return fd;
-    }
-    int locked = ::flock(fd.get(), LOCK_EX | LOCK_NB);
-    while (locked != 0 && errno == EINTR) {
-        locked = ::flock(fd.get(), LOCK_EX | LOCK_NB);
-    }
-    if (locked != 0 && errno == EWOULDBLOCK) {
-        return std::nullopt;
-    }
-    return fd;
+    return lost;
 }
 
 // The tracked files of `tree` whose changes no status shows: assume-unchanged or skip-worktree.
@@ -244,7 +78,7 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
     if (!status) {
         return std::unexpected(status.error());
     }
-    BuildProducts products{tree};
+    std::optional<Evidence> evidence; // asked for only when git ignores something here
     std::string_view rest = *status;
     while (!rest.empty()) {
         const auto record = rest.substr(0, rest.find('\0'));
@@ -258,7 +92,15 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
             rest.remove_prefix(std::min(rest.size(), rest.find('\0') + 1)); // the old side
         }
         if (code == "!!") {
-            if (const auto lost = lost_ignored(tree, repo_root, rel, products)) {
+            if (!evidence) {
+                auto committed = worktrees::files_of(tree, "HEAD", run);
+                if (!committed) {
+                    return std::unexpected(Error{
+                        .exit = Exit::stopped, .message = std::move(committed.error()), .fix = {}});
+                }
+                evidence.emplace(tree, repo_root, std::move(*committed));
+            }
+            if (const auto lost = lost_ignored(tree, rel, *evidence)) {
                 return std::optional<std::string>{std::format("ignored {} would be lost", *lost)};
             }
             continue;
@@ -280,50 +122,6 @@ lost_with(const fs::path& repo_root, const fs::path& tree, const RunCommand& run
     return std::optional<std::string>{};
 }
 
-// A commit made on no branch: in this worktree's own history of HEAD (its reflog, which goes with
-// it), in no ref's and not in its branch's. What a rebase made on its way is not one.
-std::expected<std::optional<std::string>, Error>
-stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& run) {
-    auto head = git_ok(run, tree, {"reflog", "show", "--format=%H %gs", "HEAD"});
-    auto own = git_ok(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
-    if (!head || !own) {
-        return std::unexpected(!head ? head.error() : own.error());
-    }
-    std::set<std::string, std::less<>> known;
-    for (const auto line : std::views::split(std::string_view{*own}, '\n')) {
-        known.emplace(std::string_view{line});
-    }
-    std::set<std::string, std::less<>> unknown;
-    for (const auto part : std::views::split(std::string_view{*head}, '\n')) {
-        const std::string_view line{part};
-        const auto sha = line.substr(0, line.find(' '));
-        if (!sha.empty() && !line.substr(sha.size()).starts_with(" rebase") &&
-            !known.contains(sha)) {
-            unknown.emplace(sha);
-        }
-    }
-    if (unknown.empty()) {
-        return std::optional<std::string>{};
-    }
-    std::vector<std::string> args{"rev-list", "--max-count=1", "--ignore-missing"};
-    args.insert(args.end(), unknown.begin(), unknown.end());
-    args.insert(args.end(), {"--not", "--all"});
-    std::ranges::copy_if(known, std::back_inserter(args), [](const auto& k) { return !k.empty(); });
-    auto stray = git(run, tree, args);
-    if (!stray) {
-        return std::unexpected(stray.error());
-    }
-    const auto sha = trim(stray->out);
-    if (stray->exit != 0) {
-        return std::optional<std::string>{
-            std::format("its commits on no branch cannot be listed: {}", trim(stray->err))};
-    }
-    return sha.empty() ? std::optional<std::string>{}
-                       : std::optional<std::string>{std::format(
-                             "commit {} is on no branch: only this worktree's history has it",
-                             sha.substr(0, 12))};
-}
-
 // Why `wt` must stay; nullopt = it may go to the trash.
 std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& repo_root,
                                                              const Listed& wt,
@@ -336,24 +134,23 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     if (options.in_use && options.in_use(wt.path)) {
         return std::optional<std::string>{"a live session holds it"};
     }
-    bool ancestor = false;
-    if (base) {
-        auto merged = worktrees::is_ancestor(run, repo_root, wt.head, *base);
-        if (!merged) {
-            return std::unexpected(merged.error());
-        }
-        ancestor = *merged;
+    if (!base) {
+        return std::optional<std::string>{std::format("{} is not merged", wt.branch)};
     }
-    const bool forge = is_merged_head(options, wt.head);
-    if (!ancestor && !forge) {
+    const auto merged = worktrees::landed(run, repo_root, wt.head, *base);
+    if (!merged) {
+        return std::unexpected(merged.error());
+    }
+    if (!*merged) {
         return std::optional<std::string>{
-            std::format("{} is not merged{}", wt.branch, base ? " into " + *base : "")};
+            std::format("{} is not merged into {}", wt.branch, *base)};
     }
-    if (!forge && !worktrees::has_own_commits(wt.path, wt.branch, run)) {
+    if (!worktrees::has_own_commits(wt.path, wt.branch, run)) {
         return std::optional<std::string>{std::format(
             "{} has no commits of its own yet: work not started is not merged", wt.branch)};
     }
-    if (auto stray = stray_commit(wt.path, wt.branch, run); !stray || stray->has_value()) {
+    if (auto stray = worktrees::stray_commit(wt.path, wt.branch, run);
+        !stray || stray->has_value()) {
         return stray;
     }
     return lost_with(repo_root, wt.path, run);
@@ -390,38 +187,10 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// What began in `wt` while it was looked at, or shows in none of those looks: asked right before
-// it is moved. nullopt = nothing.
-std::optional<std::string> in_use_now(const Listed& wt, const RunCommand& run) {
-    if (worktrees::merge_head(wt.path, run)) {
-        return "a merge is open in it";
-    }
-    if (const auto head = git_ok(run, wt.path, {"rev-parse", "HEAD"});
-        !head || trim(*head) != wt.head) {
-        return "a commit was made in it just now";
-    }
-    if (any_inside(process_cwds(), wt.path)) {
-        return "a process is running inside it";
-    }
-    return std::nullopt;
-}
-
-// The name of the worktree at `path` in the trash is free again: a new `lol -w <name>` starts a
-// fresh lol/<name>, while this one keeps its work, and its reflog, on lol/trash/<secs>-<name>.
-void free_name(const PruneScope& at, const fs::path& path, const std::string& branch) {
-    const auto trashed = path.filename().string(); // <secs>-<name>
-    if (branch != "lol/" + trashed.substr(trashed.find('-') + 1)) {
-        return; // done, or a branch of the user's
-    }
-    if (auto renamed = git_ok(at.run, at.root, {"branch", "-m", branch, "lol/trash/" + trashed});
-        !renamed) {
-        log::warn("worktrees: {}", renamed.error().message);
-    }
-}
-
 // Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
 std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt) {
-    const auto held = lock_unless_live(wt.path);
+    const auto held = worktrees::lock_unless_live(
+        tools::UniqueFd(::open(wt.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
     if (!held) {
         return std::unexpected("a live agent holds it");
     }
@@ -453,11 +222,17 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
         return std::unexpected(
             std::format("cannot create {}: {}", at.trash.string(), ec.message()));
     }
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+    const auto secs =
+        std::chrono::duration_cast<std::chrono::seconds>(at.options.now.time_since_epoch()).count();
     const auto to = at.trash / std::format("{}-{}", secs, wt.path.filename().string());
-    if (auto reason = in_use_now(wt, at.run)) {
+    // Under the lock of whoever opens one: it would look for this one's directory, or its branch,
+    // in the middle of the move.
+    const auto opening = worktrees::lock_unless_live(tools::UniqueFd(
+        ::open(at.trash.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+    if (!opening) {
+        return std::unexpected("another lol opens a worktree right now");
+    }
+    if (auto reason = worktrees::in_use_now(wt.path, wt.head, at.run)) {
         return std::unexpected(std::move(*reason));
     }
     // `worktree move` keeps git's record of it: `git worktree move` back restores it whole.
@@ -465,7 +240,7 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
         !moved) {
         return std::unexpected(moved.error().message); // another prune may have moved it first
     }
-    free_name(at, to, wt.branch);
+    worktrees::free_name(at.root, to, wt.branch, at.run);
     return to;
 }
 
@@ -484,7 +259,7 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
     }
     const auto home = root / ".claude" / "worktrees";
     const PruneScope at{.root = root,
-                        .trash = home / std::string{kTrash},
+                        .trash = home / std::string{worktrees::kTrash},
                         .base = worktrees::base_ref(root, options.base, run),
                         .options = options,
                         .run = run};
@@ -497,10 +272,14 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
     };
     for (const auto& wt : *listed) {
         if (wt.path.parent_path() == at.trash) {
-            free_name(at, wt.path, wt.branch); // a kill may have come between the move and this
-            keep(wt.path,
-                 "it is in the trash; lol deletes no worktree. Look through it, then remove it "
-                 "yourself");
+            // A kill may have come between the move and this.
+            worktrees::free_name(root, wt.path, wt.branch, run);
+            if (auto done = worktrees::empty_trashed(root, wt.path, options, run)) {
+                log::info("worktrees: {} is gone from the trash: {}", wt.path.string(), *done);
+                report.emptied.push_back(wt.path);
+            } else {
+                keep(wt.path, std::move(done.error()));
+            }
             continue;
         }
         const auto rel = wt.path.lexically_relative(home);
@@ -512,6 +291,14 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
             report.quarantined.push_back(std::move(*moved));
         } else {
             keep(wt.path, std::move(moved.error()));
+        }
+    }
+    for (fs::directory_iterator it(at.trash, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto known = [&](const auto& paths) {
+            return std::ranges::contains(paths, it->path());
+        };
+        if (!known(*listed | std::views::transform(&Listed::path)) && !known(report.quarantined)) {
+            keep(it->path(), "git has no worktree there");
         }
     }
     return report;

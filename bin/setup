@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One-time setup: check the toolchain, bootstrap vcpkg at the baseline vcpkg.json pins, and install
-# the bin/ scripts' pinned dev tools (bun install).
+# the bin/ scripts' pinned dev tools (bun install) and linters (scripts/pinned-tools.ts).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
-# Exit codes: 0 ready (a missing clang-format or clang-tidy of CI's major is a note: bin/check
-#             refuses without them) · 75 a tool is missing or too old (the message says which and
-#             how to fix it) · other: vcpkg could not be cloned or bootstrapped
+# Exit codes: 0 ready (a missing clang-tidy of CI's major, or a linter that could not be fetched, is
+#             a note: bin/check refuses without it) · 75 a tool is missing or too old (the message
+#             says which and how to fix it) · other: vcpkg could not be cloned or bootstrapped
 set -euo pipefail
 case ${1:-} in -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;; esac
 cd "$(dirname "$0")/.."
@@ -27,21 +27,19 @@ if command -v cmake >/dev/null; then
   have=$(cmake --version | sed -n 's/^cmake version \([0-9.]*\).*/\1/p')
   version_ge "$have" 3.28 || missing+=("cmake >= 3.28 (have $have)")
 fi
+if command -v bun >/dev/null; then
+  want=$(sed -n 's/.*"bun": *">=\([0-9.]*\)".*/\1/p' package.json)
+  version_ge "$(bun --version)" "$want" || missing+=("bun >= $want (have $(bun --version): bun upgrade)")
+fi
 
 source bin/lib.sh
 pick_cxx || missing+=("g++ 14+ or clang++ 19+${CXX:+ (CXX=$CXX is too old)}")
-# The gate grades format and lint with CI's LLVM major (scripts/lib/llvm.ts), never another one.
-# Without them everything else still builds and tests; bin/check refuses (75) until they exist.
-llvm=19
-linters=()
-for tool in clang-format clang-tidy; do
-  if ! command -v "$tool-$llvm" >/dev/null &&
-    ! { command -v "$tool" >/dev/null && "$tool" --version | grep -q "version $llvm\."; }; then
-    linters+=("$tool-$llvm")
-  fi
-done
 if [[ ${#missing[@]} -gt 0 ]]; then
   echo "bin/setup: missing: ${missing[*]}" >&2
+  if [[ $OSTYPE == darwin* ]]; then
+    echo "bin/setup: brew install cmake ninja llvm@22 ccache pkgconf; and bun: brew install oven-sh/bun/bun" >&2
+    exit 75
+  fi
   echo "bin/setup: on Debian/Ubuntu: sudo apt-get install -y cmake ninja-build g++-14 git curl zip unzip tar pkg-config" >&2
   echo "bin/setup: bun (the bin/ scripts' runtime): curl -fsSL https://bun.sh/install | bash" >&2
   exit 75
@@ -51,12 +49,13 @@ fi
 # leg) for ever, and one dropped connection must not fail it. Before each try $retry_clean, a path
 # a cut try left behind, is removed.
 retry_clean=
+limit=$(command -v timeout || echo tests/support/macos-bin/timeout) # a Mac has none
 tries() {
   local what=$1 n
   shift
   for n in 1 2 3; do
     if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
-    timeout 300 "$@" && return 0
+    "$limit" 300 "$@" && return 0
     echo "bin/setup: $what failed (try $n of 3)" >&2
   done
   if [[ -n $retry_clean ]]; then rm -rf "$retry_clean"; fi
@@ -80,8 +79,9 @@ if [[ ! -d $vcpkg_root/.git ]]; then
   retry_clean=$stage/vcpkg
   tries "cloning vcpkg" git clone --quiet https://github.com/microsoft/vcpkg "$stage/vcpkg"
   retry_clean=
-  if [[ -d $vcpkg_root ]]; then rmdir "$vcpkg_root"; fi
-  mv -T "$stage/vcpkg" "$vcpkg_root"
+  # rename(2) itself, over an empty directory: mv would move into one another setup just made, and
+  # its -T is GNU's.
+  bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$stage/vcpkg" "$vcpkg_root"
 fi
 # The manifest's builtin-baseline must be reachable in the vcpkg clone.
 if ! git -C "$vcpkg_root" cat-file -e "$baseline^{commit}" 2>/dev/null; then
@@ -97,8 +97,13 @@ bun install --frozen-lockfile >&2
 for tool in ccache mold; do
   command -v "$tool" >/dev/null || echo "bin/setup: optional $tool not found: builds work, slower" >&2
 done
-if [[ ${#linters[@]} -gt 0 ]]; then
-  echo "bin/setup: note: no ${linters[*]}: bin/test works; bin/check refuses until: sudo apt-get install -y ${linters[*]}" >&2
+# The gate lints with CI's versions, never another one. Without them everything else still builds and
+# tests; bin/check refuses (75) until they are there. CI's legs take only what they use.
+if [[ -z ${GITHUB_ACTIONS:-} ]]; then
+  bun scripts/pinned-tools.ts >&2 || echo "bin/setup: note: bin/check refuses until bin/setup has fetched them" >&2
+  if ! command -v clang-tidy-22 >/dev/null && ! clang-tidy --version 2>/dev/null | grep -q "version 22\."; then
+    echo "bin/setup: note: no clang-tidy 22: bin/test works; bin/check refuses until: ci/llvm-apt.sh 22 && sudo apt-get update && sudo apt-get install -y clang-tidy-22" >&2
+  fi
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
   echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2

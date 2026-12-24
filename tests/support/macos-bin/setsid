@@ -1,0 +1,6 @@
+#!/usr/bin/perl
+# util-linux's setsid: the command in a session of its own.
+use POSIX;
+if (getpgrp() == $$ && fork()) { exit 0 }
+POSIX::setsid();
+exec @ARGV or exit 127;

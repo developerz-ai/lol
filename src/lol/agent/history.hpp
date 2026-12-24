@@ -57,10 +57,14 @@ bool drop_images(provider::Messages& messages, std::string_view note);
 // reminders channel). Returns false when the message has no tool result.
 bool append_to_last_result(provider::Message& message, std::string_view text);
 
-// Drops every Thinking part from message `from` on (0 = all). Signed thinking is valid only
-// behind the exact bytes it was produced after: once lol rewrites message i (an elision, a
-// summary) or the system prompt or tools (from = 0), replaying it is refused with a 400.
+// Drops the thinking that is bound to its prefix (provider::bound_to_prefix) from message `from` on
+// (0 = all). It is valid only behind the exact bytes it was produced after: once lol rewrites
+// message i (an elision, a summary) or the system prompt or tools (from = 0), replaying it is
+// refused with a 400. Every other model's stays: it is its train of thought.
 // Returns how many parts were dropped.
 std::size_t strip_thinking_from(provider::Messages& history, std::size_t from);
+
+// Drops every Thinking part, whoever made it: a provider refused them.
+std::size_t strip_all_thinking(provider::Messages& history);
 
 } // namespace lol::agent

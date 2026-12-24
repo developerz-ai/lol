@@ -1,16 +1,24 @@
+#include "lol/app/command.hpp"
 #include "lol/app/startup.hpp"
 #include "lol/net/https_client.hpp"
+#include "lol/proc/spawn.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/tools/process.hpp"
 
 #include "support/net_fakes.hpp"
 #include "support/process_state.hpp"
 #include "support/store_fakes.hpp"
-#include <sched.h>
+#include "support/tools_fakes.hpp"
 #include <sys/resource.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#else
+#include <sched.h>
+#endif
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -133,6 +141,47 @@ TEST_CASE("app: harden_process ignores SIGPIPE and raises the fd limit", "[app]"
     CHECK(limit.rlim_cur == limit.rlim_max);
 }
 
+TEST_CASE("app: a program starts with the open-file limit lol was started with", "[app]") {
+    // lol raises its own; a program that walks all its descriptors took seconds over a million.
+    const lol::test::ScopedRlimit nofile(RLIMIT_NOFILE, 300);
+    REQUIRE(nofile.ok());
+    rlimit limit{};
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    REQUIRE(limit.rlim_max > 300);
+
+    const struct Own {
+        Own() = default;
+        Own(const Own&) = delete;
+        Own& operator=(const Own&) = delete;
+        Own(Own&&) = delete;
+        Own& operator=(Own&&) = delete;
+
+        ~Own() { lol::proc::set_open_files(0); } // the other cases of this process
+    } own;
+
+    lol::app::harden_process();
+    lol::app::harden_process(); // a second call remembers the first one's
+    const auto hard =
+        limit.rlim_max == RLIM_INFINITY ? "unlimited" : std::to_string(limit.rlim_max);
+    const auto wanted = std::format("300 {}\n", hard);
+    const std::vector<std::string> argv{"/bin/sh", "-c", "echo $(ulimit -Sn) $(ulimit -Hn)"};
+
+    const auto own_command = lol::app::run_command(argv, "/", 10s); // key commands, git, gh
+    REQUIRE(own_command);
+    CHECK(own_command->out == wanted);
+
+    boost::asio::io_context io; // the tools, MCP servers, the browser
+    const auto tool = lol::test::run(
+        io,
+        lol::tools::run_command(
+            {.argv = argv, .cwd = "/", .env = lol::tools::child_environment({})}, 4096, 10s));
+    REQUIRE(tool);
+    CHECK(tool->out == wanted);
+
+    REQUIRE(::getrlimit(RLIMIT_NOFILE, &limit) == 0); // lol keeps what it raised
+    CHECK(limit.rlim_cur == limit.rlim_max);
+}
+
 TEST_CASE("app: a periodic task runs again every period until join stops it",
           "[app][concurrency]") {
     std::atomic<int> rounds{0};
@@ -198,6 +247,16 @@ TEST_CASE("app: a periodic task that waits before its first round has not run wh
 }
 
 TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
+#if defined(__APPLE__)
+    qos_class_t lowered = QOS_CLASS_UNSPECIFIED;
+    const auto before = ::qos_class_self();
+    std::jthread([&] {
+        CHECK(lol::app::run_at_low_priority());
+        lowered = ::qos_class_self();
+    }).join();
+    CHECK(lowered == QOS_CLASS_UTILITY);
+    CHECK(::qos_class_self() == before); // the caller's own thread is untouched
+#else
     int policy = -1;
     int nice = 0;
     std::jthread([&] {
@@ -209,6 +268,7 @@ TEST_CASE("app: run_at_low_priority lowers the thread, and only it", "[app]") {
     CHECK(policy == SCHED_BATCH);
     CHECK(nice == lol::app::kLowestNice);
     CHECK(::sched_getscheduler(0) == SCHED_OTHER); // the caller's own thread is untouched
+#endif
 }
 
 TEST_CASE("app: maintenance runs at start and again 24 h later in the same process",

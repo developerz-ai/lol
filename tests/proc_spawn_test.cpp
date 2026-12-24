@@ -1,3 +1,4 @@
+#include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 
 #include <fcntl.h>
@@ -17,7 +18,7 @@ namespace {
 struct TestPipe {
     std::array<int, 2> fds{-1, -1};
 
-    TestPipe() { REQUIRE(::pipe2(fds.data(), O_CLOEXEC) == 0); }
+    TestPipe() { REQUIRE(lol::os::pipe2(fds.data(), O_CLOEXEC) == 0); }
 
     TestPipe(const TestPipe&) = delete;
     TestPipe& operator=(const TestPipe&) = delete;

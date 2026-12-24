@@ -94,6 +94,15 @@ struct Judging {
     std::function<boost::asio::awaitable<std::string>()> loosened{};
     // The hosts it put into the code so far (Evidence::hosts), asked for beside that.
     std::function<boost::asio::awaitable<std::string>()> hosts{};
+    // The data files in the checkout that changed since the run began, a row each
+    // (Evidence::data). Asked before every verdict: one that git ignores is in no diff.
+    std::function<boost::asio::awaitable<std::string>()> data{};
+    // The run's commits that no remote has (Evidence::unpushed). Asked before every verdict: what
+    // was only committed is in the diff all the same.
+    std::function<boost::asio::awaitable<std::string>()> unpushed{};
+    // The run's checks, held against the files as they are now, whoever changed them
+    // (Evidence::checks). Asked before each verdict.
+    std::function<boost::asio::awaitable<std::vector<CheckFact>>()> checks{};
     // How long the first wait for what still runs lasts, each one after it twice as long: one that
     // keeps printing and never reports (a server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};

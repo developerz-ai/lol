@@ -1,15 +1,18 @@
 #include "lol/config/project.hpp"
 #include "lol/config/scratchpad.hpp"
+#include "lol/os/places.hpp"
 
 #include "support/mount_ids.hpp"
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
-#include <sched.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/mount.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -71,7 +74,7 @@ TEST_CASE("scratchpad: a session's name holds its lol home, so two homes never s
 
 TEST_CASE("scratchpad: /tmp/lol-<uid>/scratchpad/<name>-XXXXXX, 0700 whatever the umask",
           "[config]") {
-    CHECK(scratchpads_root() == fs::path("/tmp") / user_dir() / "scratchpad");
+    CHECK(scratchpads_root() == fs::path(lol::os::kTmp) / user_dir() / "scratchpad");
 
     // 0777 masks the owner's bits too: a first run must still enter what it made.
     for (const mode_t umask : {mode_t{0077}, mode_t{0777}}) {
@@ -261,6 +264,7 @@ TEST_CASE("scratchpad: a directory is entered only on positive proof of the same
     }
 }
 
+#if defined(__linux__)
 namespace {
 
 // In a forked child, in its own user and mount namespace (no root needed where the kernel allows
@@ -298,8 +302,13 @@ int bind_mounted_pads(const fs::path& dir) {
 }
 
 } // namespace
+#endif
 
-TEST_CASE("scratchpad: a bind mount inside a pad, or over one, keeps its files", "[config]") {
+TEST_CASE("scratchpad: a bind mount inside a pad, or over one, keeps its files",
+          "[config][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no bind mount");
+#else
     const lol::test::TempDir dir;
     fs::create_directories(dir / "pads/pad/sub");
     fs::create_directories(dir / "pads/pad2");
@@ -320,4 +329,5 @@ TEST_CASE("scratchpad: a bind mount inside a pad, or over one, keeps its files",
     CHECK(WEXITSTATUS(status) == 0);
     CHECK(fs::exists(dir / "mine/keep.txt"));
     CHECK_FALSE(fs::exists(dir / "pads/pad/x.txt"));
+#endif
 }

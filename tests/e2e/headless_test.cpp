@@ -1,8 +1,10 @@
 // `lol -p` end to end: the real binary, a fixture repo, a recorded provider on 127.0.0.1.
 #include "lol/store/db.hpp"
+#include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
 
+#include "../support/platform.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/held_git.hpp"
@@ -10,8 +12,7 @@
 #include "support/procs.hpp"
 #include "support/scripted_model.hpp"
 #include <fcntl.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
@@ -20,17 +21,22 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -144,8 +150,9 @@ TEST_CASE("e2e: lol models onto a full disk exits 1 and says so, long list or sh
         auto r = rig(std::move(model));
         const auto result = run_capture({"bash",
                                          "-c",
-                                         "\"$0\" models >/dev/full 2>err.txt; echo \"status=$?\"; "
-                                         "cat err.txt",
+                                         std::format("\"$0\" models 1{} 2>err.txt; "
+                                                     "echo \"status=$?\"; cat err.txt",
+                                                     lol::test::kFullDisk),
                                          lol_binary().string()},
                                         r.repo.root(),
                                         r.world.env());
@@ -359,9 +366,10 @@ TEST_CASE("e2e: a report that cannot be written is not a success", "[e2e]") {
                      "nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
-    const auto result = run_capture({"sh", "-c", R"("$0" -p hi >/dev/full)", lol_binary().string()},
-                                    r.repo.root(),
-                                    r.world.env());
+    const auto result = run_capture(
+        {"sh", "-c", std::format(R"("$0" -p hi 1{})", lol::test::kFullDisk), lol_binary().string()},
+        r.repo.root(),
+        r.world.env());
     REQUIRE(result.has_value());
     INFO(show(*result));
     CHECK(result->exit.code == 1);
@@ -378,6 +386,20 @@ TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[
     CHECK(result->exit.code == 0); // a sanitizer report would make it fail
     CHECK(result->out.contains("env.anthropic/claude-e2e-1\n"));
     CHECK(result->out.contains("env.anthropic/claude-e2e-2\n"));
+}
+
+TEST_CASE("e2e: lol use names the profiles and makes one the default", "[e2e]") {
+    auto r = rig(ScriptedModel{kModel});
+    const auto use = [&r](std::vector<std::string> args) {
+        args.insert(args.begin(), "use");
+        const auto result = r.world.run(r.repo.root(), args);
+        REQUIRE(result.has_value());
+        return std::format("{} {}{}", result->exit.code, result->out, result->err);
+    };
+    CHECK(use({"work"}) == "2 lol: no profile work: there are env\nfix: lol use\n");
+    CHECK(use({}) == "0 env is the only profile: its strongest coding model\n");
+    CHECK(use({"env"}) == "0 using env: env.anthropic/claude-e2e-1\n");
+    CHECK(use({}) == "0 env is the only profile: env.anthropic/claude-e2e-1\n");
 }
 
 TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]") {
@@ -542,7 +564,7 @@ TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for a
     REQUIRE(ran.has_value());
     INFO(show(*ran));
     REQUIRE(ran->exit.code == 0);
-    int priced = 0;
+    std::vector<std::string> priced; // who spent it
     std::istringstream lines(ran->out);
     for (std::string line; std::getline(lines, line);) {
         const auto event = boost::json::parse(line).as_object();
@@ -554,9 +576,49 @@ TEST_CASE("e2e: --json usage has the cost when the provider lists a price, for a
         REQUIRE(event.at("cost_usd").is_double());
         // 120 in at $10 and 42 out at $50 a million (support/anthropic_sse.cpp).
         CHECK(std::abs(event.at("cost_usd").as_double() - 0.0033) < 1e-9);
-        ++priced;
+        priced.emplace_back(event.at("agent").as_string());
     }
-    CHECK(priced == 1);
+    CHECK(priced == std::vector<std::string>{"main", "judge"});
+}
+
+TEST_CASE("e2e: the --json usage events add up to what the run spent, the judge's too", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}},
+                {Say{"Ran it.\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "
+                     "nothing.\nNext: nothing."}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10).cached(1000); // a price lol has to estimate: none is listed for the cache
+    const auto r = rig(std::move(model));
+    const auto ran = r.world.run(r.repo.root(), {"-p", "--json", "run one command"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    REQUIRE(ran->exit.code == 0);
+
+    double cost = 0;
+    std::int64_t tokens = 0;
+    std::map<std::string, int> replies; // by who spent it
+    boost::json::object status;
+    std::istringstream lines(ran->out);
+    for (std::string line; std::getline(lines, line);) {
+        const auto event = boost::json::parse(line).as_object();
+        if (event.at("t").as_string() == "status") {
+            status = event;
+        }
+        if (event.at("t").as_string() != "usage") {
+            continue;
+        }
+        REQUIRE(event.at("cost_usd").is_double());
+        cost += event.at("cost_usd").as_double();
+        for (const auto* kind : {"in", "out", "cache_read", "cache_write"}) {
+            tokens += event.at(kind).as_int64();
+        }
+        CHECK(event.at("cost_estimated").as_bool());
+        CHECK(event.at("model").as_string() == "env.anthropic/claude-e2e-1");
+        ++replies[std::string{event.at("agent").as_string()}];
+    }
+    CHECK(replies == std::map<std::string, int>{{"main", 2}, {"judge", 1}});
+    CHECK(status.at("tokens").as_int64() == tokens);
+    CHECK(std::abs(status.at("cost_usd").as_double() - cost) < 1e-9);
 }
 
 TEST_CASE("e2e: --max-cost counts cached tokens whose price the provider does not list", "[e2e]") {
@@ -754,11 +816,14 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
 
 namespace {
 
-// A model whose main replies are cut at max_tokens for the first `cuts` requests, then sets a
-// done-when and reports; the judge says met. Counts main's requests.
-class CutModel {
+// A model whose context is full for main's first `refusals` requests, then sets a done-when and
+// reports; the judge says met. With /autocompact off that ends the run, with its work left. Counts
+// main's requests.
+class FullModel {
 public:
-    explicit CutModel(int cuts) : state_(std::make_shared<State>()) { state_->cuts = cuts; }
+    explicit FullModel(int refusals) : state_(std::make_shared<State>()) {
+        state_->refusals = refusals;
+    }
 
     [[nodiscard]] Responder responder() const {
         return [state = state_](const HttpRequest& q) {
@@ -779,13 +844,11 @@ public:
                 q.body.contains("Summarise this session so an agent")) {
                 return sse({Say{"## Goal\ng\n## Next step\ngo on"}});
             }
-            if (state->main++ < state->cuts) {
-                auto cut = sse({Say{"A long answer that"}});
-                const std::string_view kEnd = R"("stop_reason":"end_turn")";
-                if (const auto at = cut.body.find(kEnd); at != std::string::npos) {
-                    cut.body.replace(at, kEnd.size(), R"("stop_reason":"max_tokens")");
-                }
-                return cut;
+            if (state->main++ < state->refusals) {
+                return HttpResponse{
+                    .status = 400,
+                    .body = R"({"type":"error","error":{"type":"invalid_request_error",)"
+                            R"("message":"prompt is too long: 250000 tokens > 200000 maximum"}})"};
             }
             if (!q.body.contains(R"("tool_use_id":"d0")")) {
                 return sse({Call{"d0", "done_when", R"({"items":["the answer is given"]})"}});
@@ -803,39 +866,59 @@ public:
 private:
     struct State {
         std::mutex mutex;
-        int cuts = 0;
+        int refusals = 0;
         int main = 0;
     };
 
     std::shared_ptr<State> state_;
 };
 
+// `/autocompact off`, as an earlier lol of this world left it.
+void never_compacts(const LolWorld& world) {
+    std::filesystem::create_directories(world.home() / ".lol");
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    REQUIRE(lol::store::kv::set(*db, "autocompact", "off").has_value());
+}
+
+// The daily maintenance is done for today: it asks git for the worktrees, too.
+void maintained_today(const LolWorld& world) {
+    std::filesystem::create_directories(world.home() / ".lol");
+    auto db = lol::store::Db::open(world.home() / ".lol" / "lol.db");
+    REQUIRE(db.has_value());
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    REQUIRE(lol::store::kv::set(*db, "maintenance_at", std::to_string(now)).has_value());
+}
+
 } // namespace
 
 TEST_CASE("e2e: lol -p that keeps failing gives up after 3 resumes with exit 1", "[e2e]") {
-    const CutModel model{1000};
+    const FullModel model{1000};
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
     const LolWorld world{(*provider)->base_url()};
+    never_compacts(world);
     const auto result = world.run(repo->root(), {"-p", "answer it"});
     REQUIRE(result.has_value());
     INFO(show(*result));
     CHECK(result->exit.code == 1);
     CHECK(result->err.contains("resuming it (3 of 3)"));
     CHECK_FALSE(result->err.contains("(4 of 3)"));
-    // Each run asks once and twice more for the rest of a cut reply: four runs.
-    CHECK(model.main_requests() == 4 * 3);
+    CHECK(model.main_requests() == 4); // each run asks once
 }
 
 TEST_CASE("e2e: lol -p resumes a failed run by itself and finishes it", "[e2e]") {
-    const CutModel model{3}; // the first run fails: its reply is cut three times in a row
+    const FullModel model{1};
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
     const LolWorld world{(*provider)->base_url()};
+    never_compacts(world);
     const auto result = world.run(repo->root(), {"-p", "--json", "answer it"});
     REQUIRE(result.has_value());
     INFO(show(*result));
@@ -843,6 +926,44 @@ TEST_CASE("e2e: lol -p resumes a failed run by itself and finishes it", "[e2e]")
     CHECK(result->err.contains("resuming it (1 of 3)"));
     CHECK_FALSE(result->err.contains("(2 of 3)"));
     CHECK(result->out.contains(R"("t":"done")"));
+}
+
+TEST_CASE("e2e: lol -p on a model that never gives one whole reply fails, and says how to go on",
+          "[e2e]") {
+    // Failure first: it ended as "Not proven", and what to run next ended in 'prove it'.
+    const auto mains = std::make_shared<std::atomic<int>>(0);
+    auto provider = FakeProvider::start([mains](const HttpRequest& q) {
+        if (q.method == "GET") {
+            const std::vector<std::string> ids{kModel};
+            return HttpResponse{.body = models_json(ids)};
+        }
+        const bool judge = q.body.contains("You are the judge of an autonomous engineering run");
+        const bool main = !judge && !q.body.contains("Write a progress pulse");
+        const std::vector<Block> said{
+            Say{judge ? ScriptedModel::met() : std::string{"A long answer that"}}};
+        auto body = anthropic_sse(said, kModel);
+        constexpr std::string_view kEnd = R"("stop_reason":"end_turn")";
+        if (const auto at = body.find(kEnd); main && at != std::string::npos) {
+            body.replace(at, kEnd.size(), R"("stop_reason":"max_tokens")");
+        }
+        *mains += main ? 1 : 0;
+        return HttpResponse{
+            .status = 200, .content_type = "text/event-stream", .body = std::move(body)};
+    });
+    REQUIRE(provider.has_value());
+    auto repo = FixtureRepo::create("calc", {.with_origin = false});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto result = world.run(repo->root(), {"-p", "answer it"});
+    REQUIRE(result.has_value());
+    INFO(show(*result));
+    CHECK(result->exit.code == 2);
+    CHECK((result->out + result->err).contains("the model's reply was cut at max_tokens"));
+    CHECK_FALSE((result->out + result->err).contains("Not proven"));
+    CHECK_FALSE(result->err.contains("prove it"));
+    CHECK_FALSE(result->err.contains("resuming it"));
+    CHECK(result->err.contains("lol -p --resume=id:"));
+    CHECK(mains->load() == 6); // three, and three more on the ladder's word
 }
 
 TEST_CASE("e2e: Latin-1 on stdin is made UTF-8 and said, and lol -c goes on afterwards", "[e2e]") {
@@ -995,6 +1116,7 @@ TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was don
               "Next: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
+    maintained_today(r.world);
     const HeldGit git{r.world, "worktree list"};
     std::vector<std::string> args{"-p", "open a worktree"};
     if (json) {
@@ -1023,24 +1145,26 @@ TEST_CASE("e2e: one SIGTERM ends lol when nobody reads what it prints", "[e2e]")
                                                  "Deferred: nothing.\nNext: nothing."}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
-    const auto pipe = r.world.home() / "stdout";
-    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
-    const lol::tools::UniqueFd reader{::open(pipe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
-    REQUIRE(reader.get() >= 0);
+    // An ordinary pipe, as a shell's `|` makes it: macOS says that a named one has room when a
+    // whole write has not (00-thesis.md § Limits).
+    std::array<int, 2> pipe{-1, -1};
+    REQUIRE(::pipe(pipe.data()) == 0);
+    const lol::tools::UniqueFd reader{pipe[0]};
+    lol::tools::UniqueFd writer{pipe[1]}; // the child's
+    REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
     auto child =
         Child::spawn({.argv = {"/bin/sh",
                                "-c",
                                std::format("exec \"$0\" -p hi </dev/null >\"$1\" {}", flags),
                                lol_binary().string(),
-                               pipe.string()},
+                               std::format("/dev/fd/{}", writer.get())},
                       .cwd = r.repo.root(),
                       .env = r.world.env(),
                       .stdin_data = {}});
     REQUIRE(child.has_value());
-    const int room = ::fcntl(reader.get(), F_GETPIPE_SZ);
-    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // full: lol waits for the reader
-        int waiting = 0;
-        return ::ioctl(reader.get(), FIONREAD, &waiting) == 0 && waiting > room - 4096;
+    writer = {};
+    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // lol waits for the reader
+        return lol::test::full(reader.get());
     }));
     child->signal(SIGTERM);
     const auto exit = child->wait(std::chrono::seconds{30});
@@ -1149,7 +1273,8 @@ TEST_CASE("e2e: lol --version onto a full disk exits 1 and says so", "[e2e]") {
     const auto result =
         run_capture({"bash",
                      "-c",
-                     "\"$0\" --version >/dev/full 2>err.txt; echo \"status=$?\"; cat err.txt",
+                     std::format("\"$0\" --version 1{} 2>err.txt; echo \"status=$?\"; cat err.txt",
+                                 lol::test::kFullDisk),
                      lol_binary().string()},
                     dir.path(),
                     {"PATH=/usr/bin:/bin"});
@@ -1169,13 +1294,14 @@ TEST_CASE("e2e: lol with stdout and stderr both full exits, never aborts", "[e2e
     for (const auto& c :
          {Case{.flag = "-h", .status = 1}, Case{.flag = "--no-such", .status = 2}}) {
         INFO(c.flag);
-        const auto result = run_capture({"bash",
-                                         "-c",
-                                         "\"$0\" \"$1\" >/dev/full 2>/dev/full; echo \"status=$?\"",
-                                         lol_binary().string(),
-                                         c.flag},
-                                        dir.path(),
-                                        {"PATH=/usr/bin:/bin"});
+        const auto result = run_capture(
+            {"bash",
+             "-c",
+             std::format("\"$0\" \"$1\" 1{0} 2{0}; echo \"status=$?\"", lol::test::kFullDisk),
+             lol_binary().string(),
+             c.flag},
+            dir.path(),
+            {"PATH=/usr/bin:/bin"});
         REQUIRE(result.has_value());
         INFO(show(*result));
         CHECK(result->out.starts_with(std::format("status={}\n", c.status)));

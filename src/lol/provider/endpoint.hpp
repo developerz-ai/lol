@@ -36,6 +36,9 @@ struct Endpoint {
     // The thinking form a 400 asked for (Anthropic format), for the model this copy is sent to:
     // it wins over the list and the name.
     std::optional<ThinkingForm> thinking{};
+    // The model this copy is sent to, by the name that says what it is: behind a gateway an id can
+    // be an alias (Request::stands_for). Empty: the id.
+    std::string stands_for{};
 };
 
 // Host of a URL, lower-cased, without port: "https://API.z.ai:443/x" → "api.z.ai".

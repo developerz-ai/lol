@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
-import { outputLines, scopeHere, takenVerdict } from './ci-scope';
+import { gradedBefore, outputLines, scopeHere, takenVerdict } from './ci-scope';
 import { everyLeg } from './lib/ci-scope';
 import { fakeRunner, line } from './lib/fake-runner';
 import type { Leg } from './lib/workflow';
@@ -92,12 +92,119 @@ describe('a merge takes its PR verdict only for the very tree the PR graded', ()
   });
 });
 
+const prEnv = {
+  GITHUB_EVENT_NAME: 'pull_request',
+  GITHUB_REF: 'refs/pull/7/merge',
+  GITHUB_BASE_REF: 'main',
+  GITHUB_HEAD_REF: 'feat/x',
+  GITHUB_REPOSITORY: 'o/r',
+};
+const greenRuns =
+  'repos/o/r/actions/workflows/ci.yml/runs?branch=feat%2Fx&event=pull_request&status=success&per_page=5';
+const greenRun = (head: string, over: Record<string, unknown> = {}) => ({
+  head_sha: sha(head),
+  html_url: `https://run/${head}`,
+  conclusion: 'success',
+  head_repository: { full_name: 'o/r' },
+  ...over,
+});
+
+/** A push to PR 7: base b, head e, and an earlier head d with a green run; git and gh overridable. */
+function push(gh: Record<string, unknown> = {}, changed: readonly string[] = []) {
+  const answers: Record<string, unknown> = {
+    [greenRuns]: { workflow_runs: [greenRun('d')] },
+    [`repos/o/r/compare/${sha('b')}...${sha('d')}`]: { status: 'ahead' },
+    [`repos/o/r/compare/${sha('d')}...${sha('e')}`]: { status: 'ahead' },
+    [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 7 }],
+    'repos/o/r/issues/7/events?per_page=100': [{ event: 'labeled' }],
+    ...gh,
+  };
+  return fakeRunner((argv) => {
+    const l = line(argv);
+    if (argv[0] === 'gh') {
+      const answer = answers[argv[2] ?? ''];
+      return answer === undefined
+        ? { code: 1, stderr: 'HTTP 404' }
+        : { stdout: JSON.stringify(answer) };
+    }
+    if (l.endsWith(' HEAD^1')) return { stdout: `${sha('b')}\n` };
+    if (l.endsWith(' HEAD^2')) return { stdout: `${sha('e')}\n` };
+    if (l.startsWith('git fetch ')) return {};
+    // Against the earlier head only what came after it differs; against the base, the C++ too.
+    if (l.includes('--diff-filter=d'))
+      return { stdout: [...changed, ...(l.endsWith(sha('d')) ? [] : ['src/a.cpp'])].join('\0') };
+    return l.startsWith('git ') ? { stdout: '' } : undefined;
+  });
+}
+
+describe('a later push to a PR grades what came after its last green run', () => {
+  test('an earlier head of this PR on this main, green: the change is against it', async () => {
+    const p = push();
+    expect(await gradedBefore(p.run, '.', prEnv)).toEqual({ head: sha('d'), url: 'https://run/d' });
+    expect(p.calls.map(line)).toContain(`git fetch --quiet --depth=1 origin ${sha('d')}`);
+  });
+
+  const no = async (gh: Record<string, unknown>, env = {}) =>
+    expect(await gradedBefore(push(gh).run, '.', { ...prEnv, ...env })).toBeUndefined();
+
+  test('main moved on, or the branch was pushed over: not that run', async () => {
+    await no({ [`repos/o/r/compare/${sha('b')}...${sha('d')}`]: { status: 'diverged' } });
+    await no({ [`repos/o/r/compare/${sha('d')}...${sha('e')}`]: { status: 'diverged' } });
+  });
+
+  test('no green run, a fork that calls its branch the same, an answer gh does not give', async () => {
+    await no({ [greenRuns]: { workflow_runs: [] } });
+    await no({ [greenRuns]: { workflow_runs: [greenRun('d', { conclusion: 'failure' })] } });
+    await no({
+      [greenRuns]: { workflow_runs: [greenRun('d', { head_repository: { full_name: 'x/r' } })] },
+    });
+    await no({ [greenRuns]: undefined });
+  });
+
+  test('a head of two PRs, and a PR that had another base: that run graded another tree', async () => {
+    await no({ [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 7 }, { number: 8 }] });
+    await no({ [`repos/o/r/commits/${sha('d')}/pulls`]: [{ number: 8 }] });
+    await no({ 'repos/o/r/issues/7/events?per_page=100': [{ event: 'base_ref_changed' }] });
+    await no({ 'repos/o/r/issues/7/events?per_page=100': undefined });
+  });
+
+  test('a push to main, a stacked PR: never asked', async () => {
+    await no({}, { GITHUB_EVENT_NAME: 'push' });
+    await no({}, { GITHUB_BASE_REF: 'feat/y' });
+  });
+
+  test('the newest run is of before main was merged in, the one below it too: none', async () => {
+    const runs = { [greenRuns]: { workflow_runs: [greenRun('f'), greenRun('d')] } };
+    expect((await gradedBefore(push(runs).run, '.', prEnv))?.url).toBe('https://run/d');
+  });
+
+  const running = async (gh: Record<string, unknown>, changed: readonly string[]) => {
+    const { run } = push(gh, changed);
+    const scope = await scopeHere(run, join(import.meta.dir, '..'), legs, prEnv);
+    return { legs: scope.legs.filter((c) => c.runs).map((c) => c.leg.name), why: scope.why };
+  };
+
+  test('a script or prose after it: no leg; code or the gate itself: the build legs', async () => {
+    const script = await running({}, ['scripts/pr-wait.ts', 'docs/idea/x.md']);
+    expect(script.legs).toEqual([]);
+    expect(script.why).toContain('; since https://run/d');
+    expect((await running({}, ['src/b.cpp'])).legs).toEqual(['clang-19', 'gcc-14']);
+    expect((await running({}, ['scripts/check.ts'])).legs).toEqual(['clang-19', 'gcc-14']);
+  });
+
+  test('without it the whole PR counts', async () => {
+    const all = await running({ [greenRuns]: { workflow_runs: [] } }, ['docs/idea/x.md']);
+    expect(all.legs).toEqual(['clang-19', 'gcc-14']);
+    expect(all.why).not.toContain('since');
+  });
+});
+
 const legs: Leg[] = [
   {
-    name: 'lint',
+    name: 'clang-19',
     cc: 'c',
     cxx: 'c++',
-    args: ['--only', 'public-tree,scripts'],
+    args: ['--only', 'asan,e2e'],
     shard: '1/1',
     nightly: false,
   },
@@ -117,13 +224,22 @@ test('an error of its own runs every leg (fails closed), and says so', async () 
 
 test('stdout is exactly the three output lines', () => {
   expect(outputLines(everyLeg(legs, 'x'), undefined)).toBe(
-    'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"},' +
+    'legs=[{"name":"clang-19","cc":"c","cxx":"c++","args":"--only asan,e2e","shard":"1/1"},' +
       '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\nwhy=x: every leg\ntaken=\n',
   );
-  // Taken: the build legs' verdict, never the lint leg's (main's public-tree scan has the
-  // private-word list a fork PR's run lacks).
+  // Taken: every leg's verdict. The lint job is none of them and runs again.
   expect(outputLines(everyLeg(legs, 'x'), 'https://run/1')).toBe(
-    'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"}]\n' +
-      "why=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
+    "legs=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
   );
+});
+
+test('warm: the legs with a cache that a taken verdict left out, else none', () => {
+  const every = everyLeg(
+    ['clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
+    'x',
+  );
+  const names = (out: string) =>
+    (JSON.parse(/^legs=(.*)$/m.exec(out)?.[1] ?? '') as { name: string }[]).map((l) => l.name);
+  expect(names(outputLines(every, 'https://run/1', true))).toEqual(['clang-19', 'tidy-1']);
+  expect(names(outputLines(every, undefined, true))).toEqual([]); // ci.yml builds on main itself
 });

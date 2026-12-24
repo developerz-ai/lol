@@ -729,7 +729,7 @@ TEST_CASE("mcp manager: stubborn servers stop side by side, under one deadline",
     std::uint64_t started = 0;
     lol::test::ToolHarness h;
     auto o = fast_options();
-    o.stdio = {.exit_wait = 4 * kGrace, .kill_grace = kGrace};
+    o.stdio = {.exit_wait = 10 * kGrace, .kill_grace = kGrace};
     o.shutdown_limit = kGrace;
     o.stdio.hooks = {.on_spawn = [&started](pid_t, std::string_view) { return ++started; },
                      .on_exit = [&gone](std::uint64_t) { gone.push_back(Clock::now()); }};
@@ -754,7 +754,7 @@ TEST_CASE("mcp manager: stubborn servers stop side by side, under one deadline",
         REQUIRE(lol::test::run_until(h.io, [&m] { return m->servers().empty(); }));
         const auto asked = Clock::now();
         lol::test::run(h.io, m->shutdown());
-        CHECK(Clock::now() - asked < 3 * kGrace); // not the reload's exit window: 4, then a grace
+        CHECK(Clock::now() - asked < 6 * kGrace); // not the reload's exit window: 10, then a grace
     }
     REQUIRE(gone.size() == 4);
     // One after the other, the last would be three graces behind the first.

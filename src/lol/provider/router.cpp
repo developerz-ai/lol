@@ -93,7 +93,7 @@ std::expected<Router, Error> Router::create(std::vector<Target> targets, RouterD
                                                     "\"; failover never crosses profiles"});
         }
     }
-    return Router(std::move(targets), deps);
+    return Router(std::move(targets), std::move(deps));
 }
 
 std::chrono::milliseconds Router::backoff(std::chrono::milliseconds step,
@@ -176,7 +176,7 @@ bool Router::waits_long(std::string_view agent) {
         return false;
     }
     auto& known = it->second;
-    known.long_waits = known.long_waits || deps_.clock.now() - known.ended > kLongGap;
+    known.long_waits = known.long_waits || deps_.clock.now() - known.started > kLongGap;
     return known.long_waits;
 }
 
@@ -185,7 +185,7 @@ std::size_t Router::remembered_agents() const {
     return gaps_->by_agent.size();
 }
 
-void Router::call_ended(std::string_view agent, const Message* reply) {
+void Router::call_ended(std::string_view agent, SystemTime started, const Message* reply) {
     const std::scoped_lock lock(gaps_->mutex);
     const auto now = deps_.clock.now();
     auto it = gaps_->by_agent.find(agent);
@@ -193,11 +193,11 @@ void Router::call_ended(std::string_view agent, const Message* reply) {
         // An agent idle past an hour-long mark's life has nothing cached left to keep: forgotten,
         // so a run that spawns worker after worker keeps only the recent ones.
         std::erase_if(gaps_->by_agent,
-                      [&](const auto& entry) { return now - entry.second.ended > kForgetAfter; });
+                      [&](const auto& entry) { return now - entry.second.started > kForgetAfter; });
         it = gaps_->by_agent.try_emplace(std::string{agent}).first;
     }
     auto& known = it->second;
-    known.ended = now;
+    known.started = started;
     if (reply != nullptr) {
         const auto& u = reply->usage;
         known.provider = reply->provider;
@@ -210,10 +210,11 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
                                                                      EventSink& sink) {
     // One-shot requests (cache off) have no next call to keep a cache for.
     const auto agent = request.cache ? agent_key(request) : std::string{};
+    const auto started = deps_.clock.now();
     request.cache_hour = request.cache_hour || (!agent.empty() && waits_long(agent));
     auto result = co_await stream_targets(std::move(request), sink);
     if (!agent.empty()) {
-        call_ended(agent, result ? &*result : nullptr);
+        call_ended(agent, started, result ? &*result : nullptr);
     }
     co_return result;
 }
@@ -221,8 +222,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream(Request req
 boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Request request,
                                                                              EventSink& sink) {
     const auto wanted = request.reasoning;
-    std::vector<Target> fallbacks{}; // RouterDeps::fallbacks, once this call needed them
-    bool looked_up = !deps_.fallbacks;
+    std::vector<Target> stand_ins{};    // RouterDeps::fallback, as far as this call needed them
+    stand_ins.reserve(deps_.fallbacks); // `pass` and `skipped` point into it
+    std::size_t looked_up = 0;
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
@@ -234,9 +236,10 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
             }
         };
         add(targets_);
-        add(fallbacks);
+        add(stand_ins);
 
         std::vector<const Target*> skipped{};
+        std::optional<std::pair<const Target*, SystemTime>> passed_over{}; // the first not asked
         while (!pass.empty()) {
             for (const auto* target : pass) {
                 const auto& name = target->provider->name();
@@ -244,14 +247,23 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         deps_.gauge.exhausted_until(name, target->model, deps_.clock.now())) {
                     keep_earliest(earliest_reset, *until);
                     skipped.push_back(target);
+                    if (!passed_over) {
+                        passed_over.emplace(target, *until);
+                    }
                     continue;
                 }
-                if (last && deps_.listener != nullptr) {
-                    deps_.listener->on_failover(*last, *target);
+                if (deps_.listener != nullptr) {
+                    if (last) {
+                        deps_.listener->on_failover(*last, *target);
+                    } else if (passed_over) {
+                        deps_.listener->on_skip(*passed_over->first, passed_over->second, *target);
+                    }
                 }
                 request.model = target->model;
                 request.reasoning = target->reasons ? wanted : Reasoning::off;
+                request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
+                request.stands_for = target->stands_for;
 
                 bool out_of_fuel = false;
                 for (std::size_t attempt = 0;; ++attempt) {
@@ -315,16 +327,15 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 }
             }
             pass.clear();
-            if (!std::exchange(looked_up, true)) {
-                fallbacks = co_await deps_.fallbacks();
-                std::erase_if(fallbacks, [&](const Target& t) {
-                    return t.provider == nullptr ||
-                           t.provider->profile() != targets_.front().provider->profile();
-                });
-                add(fallbacks);
-                if (!pass.empty()) {
-                    continue;
+            while (pass.empty() && looked_up < deps_.fallbacks) {
+                auto found = co_await deps_.fallback(looked_up++);
+                if (found && found->provider != nullptr &&
+                    found->provider->profile() == targets_.front().provider->profile()) {
+                    pass.push_back(&stand_ins.emplace_back(std::move(*found)));
                 }
+            }
+            if (!pass.empty()) {
+                continue;
             }
             // The backoffs took time: a target skipped for fuel may have its quota back. Give
             // those one more try before giving up.

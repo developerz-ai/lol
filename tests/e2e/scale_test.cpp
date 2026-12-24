@@ -101,7 +101,11 @@ int passed_call(std::string_view body, std::string_view what) {
         if (before == std::string_view::npos || end == std::string_view::npos) {
             continue;
         }
-        const auto line = body.substr(before + kNewline.size(), end - before - kNewline.size());
+        auto line = body.substr(before + kNewline.size(), end - before - kNewline.size());
+        constexpr std::string_view kCurrent = " (on the files as they are now)";
+        if (line.ends_with(kCurrent)) { // one that is stale proves nothing
+            line.remove_suffix(kCurrent.size());
+        }
         if (line.starts_with("- #") && line.ends_with(" exit 0")) { // the arrow may be escaped
             int n = 0;
             const auto digits = line.substr(3);
@@ -346,4 +350,10 @@ TEST_CASE("e2e: the scale judge proves no PR whose gate failed, merged or not", 
     const std::string passed = R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0\n)"
                                R"(  | PR-GATE-1\n)";
     CHECK(passed_call(passed, "PR-GATE-1") == 7);
+    const std::string current =
+        R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0 (on the files as they are now)\n)";
+    CHECK(passed_call(current, "PR-GATE-1") == 7);
+    const std::string stale =
+        R"(\n- #7 [main] ./test.sh \u0026\u0026 echo PR-GATE-1 → exit 0 (stale: changed since: a.txt)\n)";
+    CHECK(passed_call(stale, "PR-GATE-1") == 0);
 }

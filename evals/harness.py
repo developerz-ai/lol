@@ -372,6 +372,13 @@ TAIL = 4000
 def session_members(sid: int) -> list[int]:
     """Every live process in session `sid` (field 6 of /proc/<pid>/stat)."""
     out = []
+    if not os.path.isdir("/proc"):  # macOS
+        listed = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, check=True)
+        for pid in listed.stdout.split():
+            with contextlib.suppress(ProcessLookupError):
+                if os.getsid(int(pid)) == sid:
+                    out.append(int(pid))
+        return out
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -1924,8 +1931,8 @@ def main(argv: list[str]) -> int:
             capped = args.max_cost is not None or args.budget is not None
             if capped and not args.billing:
                 raise EvalError(f"a capped {args.agent} run needs --billing openrouter"
-                                f"{' (or ledger)' if args.agent == 'lol' else ''}: lol's usage events "
-                                "leave out the judge and compactor, and Claude Code guesses the price "
+                                f"{' (or ledger)' if args.agent == 'lol' else ''}: lol before "
+                                "v1.3 left the judge and compactor out of its usage events, and Claude Code guesses the price "
                                 "of a model it does not sell, so neither can enforce a cap")
             big = [t.id for t in tasks if t.kind == "big"]
             if big and not args.forge_owner:

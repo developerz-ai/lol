@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -31,7 +32,11 @@ enum class ListShape : std::uint8_t { anthropic, openai, unknown };
 // `"object": "list"` / `"object": "model"`.
 [[nodiscard]] ListShape model_list_shape(std::string_view body);
 
-[[nodiscard]] Dialect pick_dialect(const Capabilities& caps, std::string_view model);
+// `said`: the format a gateway names for the model (ModelInfo::dialect), its own word on what it
+// speaks; it beats the name.
+[[nodiscard]] Dialect pick_dialect(const Capabilities& caps,
+                                   std::string_view model,
+                                   std::optional<Dialect> said = std::nullopt);
 
 [[nodiscard]] std::string probe_cache_key(std::string_view name, std::string_view base_url);
 

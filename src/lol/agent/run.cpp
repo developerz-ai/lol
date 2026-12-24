@@ -126,7 +126,7 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
 // Ends each gap turn. The judge does not always see what the user meant. A whole report again is
 // paid for only when the work changed (Report joins anything else to the one it gave).
 constexpr std::string_view kUserWins =
-    "\n\nA gap that goes against the user's own words is wrong: leave it and say so. ";
+    "\n\nA gap that goes against the user's own words is wrong: leave it. ";
 // For a gap that comes back: some have no way out but the user.
 constexpr std::string_view kCannotBeMet =
     "If it cannot be met at all (two things the user wants rule each other out), show that once "
@@ -138,8 +138,8 @@ constexpr std::string_view kMainWayIn =
     "After the fix, use the main way in again as the user would: a round that breaks it is worse "
     "than the gap. ";
 constexpr std::string_view kReportKept =
-    "Your last report is kept: end with what is new since, in a few lines. If the work changed, "
-    "lol asks for the whole report once, at the end.";
+    "Your last report is kept: end with what is new since for the user, who never saw these gaps, "
+    "in a few lines. If the work changed, lol asks for the whole report once, at the end.";
 constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was missing.";
 
 constexpr std::string_view kOneReport =
@@ -150,15 +150,17 @@ constexpr std::string_view kOneReport =
 // ladder's rungs are about work.
 constexpr int kAnswerRounds = 1;
 
-// Did this request change a file? Not its PRs: they are the session's, so a question after a run
-// that opened one has some.
+// Did this request change a file, a data file that git ignores included? Not its PRs: they are the
+// session's, so a question after a run that opened one has some.
 bool changed_something(const Evidence& evidence) {
-    return !evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: ");
+    return !evidence.data.empty() ||
+           (!evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: "));
 }
 
 // The change and the run's PRs: what a report tells of.
 std::uint64_t what_stands(const Evidence& evidence) {
-    return fnv1a(std::to_string(evidence.diff_hash), fnv1a(evidence.diff_stat + evidence.ledger));
+    return fnv1a(std::to_string(evidence.diff_hash),
+                 fnv1a(evidence.diff_stat + evidence.ledger + evidence.data));
 }
 
 // Are these the gaps of the round before? A judge words one gap anew each time.
@@ -366,9 +368,10 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     }
     std::vector<std::string> gaps;
     for (const auto& file : unasked(**answer, files, goal, sources)) {
-        // Without its diff nobody sees what the test was before.
-        gaps.push_back(
-            put_back(file, rows_of(evidence.loosened, {file}), !part_about(diff, file).empty()));
+        gaps.push_back(name_change(file,
+                                   rows_of(evidence.loosened, {file}),
+                                   !part_about(diff, file).empty(),
+                                   gaps.empty()));
     }
     co_return gaps;
 }
@@ -413,19 +416,20 @@ std::optional<std::string> Watchdog::overdue(Sample now) {
     const auto spend = now.spent - open_since_.spent;
     const auto wall_median = median(walls_);
     const auto spend_median = median(spends_);
-    const auto bound = kFactor * scale_;
-    std::string why;
-    if (wall_median > 0 && wall > bound * wall_median) {
-        why = std::format("{:.0f}x the median wall time", wall / wall_median);
-    } else if (spend_median > 0 && spend > bound * spend_median) {
-        why = std::format("{:.0f}x the median spend", spend / spend_median);
-    } else {
+    const auto walls = wall_median > 0 ? wall / wall_median : 0;
+    const auto spends = spend_median > 0 ? spend / spend_median : 0;
+    const bool by_wall = walls > kFactor * scale_;
+    const auto times = by_wall ? walls : spends;
+    if (times <= kFactor * scale_) {
         return std::nullopt;
     }
-    scale_ *= 2;
-    return std::format("Watchdog: the open done-when items have taken {} of the {} items closed so "
-                       "far. Stop and change approach.",
-                       why,
+    while (kFactor * scale_ < times) { // however far it is by now: one rung, till it doubles
+        scale_ *= 2;
+    }
+    return std::format("Watchdog: the open done-when items have taken {:.0f}x the median {} of the "
+                       "{} items closed so far. Stop and change approach.",
+                       times,
+                       by_wall ? "wall time" : "spend",
                        walls_.size());
 }
 
@@ -448,6 +452,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
+    std::vector<std::string> dropped;     // by without_wishes(), over all rounds
     std::set<std::uint64_t> asked_about;  // change_key() of each test the run bent
     std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
@@ -488,12 +493,20 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             result.status = RunResult::Status::asked; // never judged: the answers come first
             co_return result;
         }
-        if (end.status == TurnEnd::Status::failed) {
+        if (!end.reported.empty()) {
+            report.add(std::move(end.reported));
+        }
+        // What lol had to stop is the ladder's in a judged run; in any other nobody takes over.
+        if (end.stopped ? judging == nullptr : end.status == TurnEnd::Status::failed) {
+            if (!strong_try.empty() && end.cause != Failure::Cause::other) {
+                // The one more try did not come about: what was done and tried before it stands.
+                result.status = RunResult::Status::deferred;
+                result.report = reported(
+                    std::format("{}\n- once more on {}: {}", strong_try, agent.model(), end.text));
+                co_return result;
+            }
             result.status = RunResult::Status::failed;
             result.report = std::move(end.text);
-            if (!report.kept()) { // written in this very turn, with more to do after it
-                report = report_before_stop(agent.history(), goal.pins().goal);
-            }
             if (report.kept()) {
                 result.report += "\n\nReported before that:\n" + report.text();
             }
@@ -541,6 +554,28 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             }
             collected->hosts = std::move(line).value_or(""); // the callback logs why
         }
+        if (judging->data) {
+            auto rows = co_await on_behalf(agent, judging->data());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->data = std::move(rows).value_or(""); // the same
+        }
+        if (judging->unpushed) {
+            auto line = co_await on_behalf(agent, judging->unpushed());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            collected->unpushed = std::move(line).value_or(""); // the same
+        }
+        if (judging->checks) {
+            auto checks = co_await on_behalf(agent, judging->checks());
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+            // Without them the change epoch says what is current, as far as it knows.
+            collected->checks = std::move(checks).value_or(std::vector<CheckFact>{});
+        }
         const auto& evidence = *collected;
         auto judged = co_await verdict_of(agent, *judging, pins, evidence, observer);
         if (!judged) {
@@ -556,6 +591,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             co_return result;
         }
         auto verdict = std::move(**judged);
+        std::ranges::copy_if(verdict.dropped, std::back_inserter(dropped), [&](const auto& gap) {
+            return std::ranges::none_of(dropped, [words = words_of(gap)](const auto& before) {
+                return said_in(words, words_of(before)) >= 60; // the same, of another round
+            });
+        });
+        if (verdict.gaps.empty() && !agent.awaits(Agent::Since::session)) {
+            verdict.met = true; // it would wait, and nothing runs that could still bring anything
+        }
         if (verdict.met) {
             auto gaps = co_await bent_gaps(agent, *judging, pins, evidence, asked_about, observer);
             if (agent.cancelled()) {
@@ -586,14 +629,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                     co_return cancelled();
                 }
                 if (whole) {
-                    report.rewrite(std::move(*whole));
+                    report.rewrite(std::move(*whole), sent_back);
                 } else {
                     observer.on_notice(std::format("lol: no closing report ({}); the reports of "
                                                    "the run stand as they came",
                                                    whole.error()));
                 }
             }
-            result.report = with_all_sections(report.text());
+            result.report = with_all_sections(report.text()) + not_checked(dropped);
             result.status = RunResult::Status::met;
             co_return result;
         }
@@ -617,21 +660,24 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             // For a while, longer each time it is still at work: a judge that took a server for a
             // suite would wait for ever.
             const auto longest = judging->end_wait * (1 << std::clamp(idle_waits - 1, 0, 3));
-            prompt = co_await agent.news(Agent::Since::session, longest);
+            if (co_await agent.news(Agent::Since::session, longest)) {
+                prompt.clear();
+                continue;
+            }
             if (agent.cancelled()) {
-                agent.keep_unread(std::move(prompt));
                 co_return cancelled();
             }
-            if (prompt.empty() && agent.awaits(Agent::Since::session)) {
+            if (agent.awaits(Agent::Since::session)) {
                 // No reason to change approach, which is what a gap turn would ask for.
                 prompt = kStillAtWork;
-            }
-            if (!prompt.empty()) {
                 continue;
             }
         }
         if (!end.stopped) {
             report.stands(); // the judge sends it back for more: what comes now adds to it
+        }
+        if (verdict.gaps.empty()) {
+            verdict.gaps.emplace_back(kStillAtWork);
         }
         keep_owed(verdict.gaps, pins);
         ++round;
@@ -724,14 +770,22 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             // The judge did not say that nothing is needed from a command that still runs. Ending
             // would stop it in `lol -p`, so what it brings comes first; for a while, as a server
             // that keeps printing never reports.
-            prompt = co_await agent.news(Agent::Since::run, judging->end_wait);
-            if (agent.cancelled()) {
-                agent.keep_unread(std::move(prompt));
-                co_return cancelled();
-            }
-            if (!prompt.empty()) {
+            if (co_await agent.news(Agent::Since::run, judging->end_wait)) {
+                prompt.clear();
                 continue;
             }
+            if (agent.cancelled()) {
+                co_return cancelled();
+            }
+        }
+        if (end.stopped && !report.kept() && !changed_something(evidence)) {
+            // Not one whole answer came and nothing was done. The ladder made the second
+            // try: the same model on the same history would only cost the same once more.
+            result.status = RunResult::Status::failed;
+            result.cause = Failure::Cause::provider;
+            result.report =
+                end.text + "\nIt was asked again and got no further; another model may.";
+            co_return result;
         }
         result.status = RunResult::Status::deferred;
         result.report = reported(why);

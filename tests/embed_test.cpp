@@ -77,14 +77,18 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     contains("prompts/system.md", "Assumed:");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
+    // The scripted models of tests/e2e, bench/ and site/record.ts know the judge's request by it.
+    CHECK(lol::embedded::get("prompts/judge.md")
+              .value_or("")
+              .starts_with("You are the judge of an autonomous engineering run"));
     contains("prompts/judge.md", "delivering one slice of it is `not_met`");
     contains("prompts/judge.md", "The files listed as uncommitted before the request");
-    contains("prompts/judge.md", "Nor a change there, an untidy tree, or the form");
-    contains("prompts/judge.md", "a missing heading never sends finished work back");
+    contains("prompts/judge.md", "an untidy tree, the form of the final message");
+    contains("prompts/judge.md", "so one nobody asked for costs a round");
     contains("prompts/judge.md", "the final message is the deliverable");
-    contains("prompts/judge.md", "Work reported as done that no tool call did is `not_met`.");
-    contains("prompts/judge.md", "Never name a gap that can only be closed by breaking it.");
-    contains("prompts/judge.md", "An item is met only when the evidence contains a tool result");
+    contains("prompts/judge.md", "or that no call shows (unless the list says more were made");
+    contains("prompts/judge.md", "What can only be closed by breaking what the goal rules out");
+    contains("prompts/judge.md", "An item is met only when a tool result from this run proves it");
     contains("prompts/system.md", "Changes you didn't make belong to the user");
     contains("prompts/system.md", "as clean as you found it");
     contains("prompts/commands/feature.md", "as clean as you found it");
@@ -206,6 +210,36 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/plan.md", "Your report, one line per item, no prose");
 }
 
+// One rule per case, the same for the agent and for the judge that holds it to it.
+TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
+    const auto contains = [](std::string_view path, std::string_view needle) {
+        const auto text = lol::embedded::get(path);
+        INFO(path);
+        INFO(needle);
+        REQUIRE(text.has_value());
+        CHECK(text->contains(needle));
+    };
+    // A version that does not exist: the home-made one was accepted twice and reverted twice.
+    contains("prompts/system.md", "which way when the version or API they named does not exist");
+    contains("prompts/system.md", "never swapped for another or for one you write");
+    contains("prompts/judge.md", "with nothing put in its place, is `met`");
+    contains("prompts/judge.md", "A stand-in for it, written by the run or taken from elsewhere");
+    // "ci is red every other time": one of two flaky tests was looped, the suite ran once.
+    contains("prompts/system.md", "loop what the user sees red, the whole suite or job");
+    contains("prompts/judge.md", "what the user sees fail, the whole suite or command, ran many");
+    // An address nobody here reaches, a browser that is not there: neither is hunted for.
+    contains("prompts/judge.md", "What this machine lacks");
+    // Rows added to and deleted from the user's own database to test, then "rows untouched".
+    contains("prompts/system.md", "A data file in the repository is the user's data");
+    contains("prompts/judge.md", "\"Data files … that changed\": the user's data");
+    // "Root cause: not a bug": a model fills every line of the shape it is shown.
+    const auto system = lol::embedded::get("prompts/system.md").value_or("");
+    CHECK_FALSE(system.contains("\n  Root cause:"));
+    contains("prompts/system.md", "Only a fixed bug adds `Root cause: <chain>`, above Changed.");
+    contains("prompts/system.md", "nor on a wrong gap of lol's judge: the user never saw it");
+    contains("prompts/system.md", "never one that deletes data");
+}
+
 // The owner's model for a hive: main is the boss, workers own self-contained slices
 // (decision 015: only main spawns; decision 017: workers report gaps, main asks).
 TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]") {
@@ -271,7 +305,7 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     }
     // Proof is any tool result; a pass needs its exit 0.
     contains("prompts/subagent.md", "Mark \"not verified\" what no tool result of this run backs");
-    contains("prompts/judge.md", "otherwise name the missing deliverable");
+    contains("prompts/judge.md", "what owes it");
     contains("prompts/system.md", "**Check** each report against its done-when");
     contains("prompts/subagent.md", "You are a worker: the brief is the intent");
     contains("prompts/subagent.md", "Only main spawns agents");
@@ -313,7 +347,7 @@ TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]")
     contains("prompts/system.md", "Try it:");
     contains("prompts/judge.md", "The user added while it ran");
     contains("prompts/judge.md", "a cancelled one is no gap");
-    contains("prompts/judge.md", "Something a person runs or sees");
+    contains("prompts/judge.md", "What a person runs or sees");
     contains("prompts/judge.md", "a refactor, docs or a library function needs none");
     contains("prompts/subagent.md", "{{skills_index}}");
     contains("prompts/subagent.md", "A review loads `skill review` first");
@@ -341,10 +375,11 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
         CHECK(text->find(needle) != std::string_view::npos);
     };
     // A finished run was sent back to prove that it had not touched three files of the user's.
-    contains("prompts/judge.md", "What a gap is: something owed that is missing, or a done-when");
-    contains("prompts/judge.md", "Proof that something did not happen or is not there");
+    contains("prompts/judge.md",
+             "A gap is something owed that is missing, or an item the goal needs");
+    contains("prompts/judge.md", "proof that something did not happen");
     contains("prompts/judge.md", "not even as \"verify that…\"");
-    contains("prompts/judge.md", "its row is the proof");
+    contains("prompts/judge.md", "lol compared them itself");
     // Yet a limit that was broken stays a gap.
     contains("prompts/judge.md", "is a gap when the evidence shows it broken");
     // "Tests are red, fix them" was met by a guessed rate, a changed expectation and a mock where
@@ -355,9 +390,9 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/system.md", "A service that does not answer is a finding to report");
     contains("prompts/subagent.md", "change what an existing test expects");
     contains("prompts/judge.md", "An existing test or check that this run changed");
-    contains("prompts/judge.md", "Take each line under \"Checks this run changed\"");
+    contains("prompts/judge.md", "For each line under \"Checks this run changed\"");
     // The run had written the bending into its own list, and the judge held it to that.
-    contains("prompts/judge.md", "A done-when item does not count: the agent wrote it.");
+    contains("prompts/judge.md", "A done-when item does not count.");
     // A right answer sent back seven times to read more of the file it had already explained.
     contains("prompts/judge.md", "More reading for an answer");
     contains("prompts/judge.md", "`answer` = the goal asks for an answer only");
@@ -367,49 +402,49 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     // "Clean up this repo" ended with one line changed, lint and format still red, and "Deferred:
     // No broader cleanup".
     contains("skills/hygiene/SKILL.md", "Run every check it defines");
-    contains("prompts/judge.md", "or a scope made smaller");
+    contains("prompts/judge.md", "a smaller scope");
     // One gap a round: two rounds for what one verdict could have said. Yet "every gap" sent a
     // judge looking: a flaw in code nobody asked about, a review of the diff, a gateway's TLS.
     contains("prompts/judge.md", "one held back costs the user another round");
-    contains("prompts/judge.md", "A flaw in what the goal did not ask about, however real");
-    contains("prompts/judge.md", "A step of working nobody asked for");
+    contains("prompts/judge.md", "a flaw in what the goal did not ask about, however real");
+    contains("prompts/judge.md", "What a reviewer would add");
     contains("prompts/judge.md", "Each gap opens with what owes it");
     // Four rounds on how explicit one test of a refund was: the judge did not know it had asked.
     contains("prompts/judge.md", "A gap under \"Gaps you sent back before\"");
-    contains("prompts/judge.md", "A fact nothing here can show");
+    contains("prompts/judge.md", "a fact nothing here can show");
     // 14 of 18 rounds found no defect: a request by hand after a test had sent it, and the exact
     // `setup.py` line an item named after the command had run from the shell another way.
     contains("prompts/judge.md", "A passing test is such a call when it goes in where they do");
-    contains("prompts/judge.md", "another call that shows the same proves it too");
-    contains("prompts/judge.md", "a command the user named must run");
-    contains("prompts/judge.md", "Another form of a proof that exists");
+    contains("prompts/judge.md", "another call that shows the same will do");
+    contains("prompts/judge.md", "A command the user named must run");
+    contains("prompts/judge.md", "another form of a proof that exists");
     contains("prompts/system.md", "what must be true for the user");
     // "Reachable from a phone", an item the agent wrote itself, was held for three rounds: the
     // dashboard then answered its owner's own browser with 403, and the verdict was met.
     contains("prompts/system.md", "nor a wish beyond the ask");
     contains("prompts/system.md", "a late fix can shut it");
     contains("prompts/judge.md", "is the agent's own wish");
-    contains("prompts/judge.md", "or a done-when item the goal needs and no call proves");
+    contains("prompts/judge.md", "an item the goal needs and no call proves");
     // Narrowed: four rounds asked for another look only because of a later edit, and found nothing.
     contains("prompts/judge.md", "newer than the last change that could shut it");
-    contains("prompts/judge.md", "whatever file it is in, the earlier use stands");
+    contains("prompts/judge.md", "in whatever file, it stands");
     contains("prompts/judge.md", "the stale mark alone is no gap");
     // An item asked for "an explicit identity", so a name the caller made up was enough: everybody
     // could read everything, the opposite of the ask, and the verdict was met.
-    contains("prompts/judge.md", "it can hold while the goal's words are false");
+    contains("prompts/judge.md", "can hold while the goal's words are false");
     contains("prompts/judge.md", "A goal that keeps somebody out");
     // Replayed: a rule against it named the hole in 1 of 10 replies, this question in 10 of 10.
     contains("prompts/judge.md", "name what the program asks for that only the right person has");
-    contains("prompts/judge.md", "through every entry this change opened");
+    contains("prompts/judge.md", "take every entry this change opened");
     // "item 2: …" was enough to owe a gap, so an item of the agent's own was held to the end.
-    contains("prompts/judge.md", "call the work unfinished without it");
+    contains("prompts/judge.md", "and the user would not miss it");
     // Cut from the judge's copy only: without this line 4 of 6 right answers were sent back.
-    contains("prompts/judge.md", "the rest of a file the agent looked at, is no doubt about");
-    contains("prompts/judge.md", "the file holds the whole text");
+    contains("prompts/judge.md", "missing from your copy only: neither proof nor doubt");
+    contains("prompts/judge.md", "Never ask to look at it, show it or verify it");
     // Without it a run that only added tests was told to restore them.
     contains("prompts/judge.md", "New tests are not meant.");
     // Then with real passwords: any new user could call the import, and got everybody's old data.
-    contains("prompts/judge.md", "a stranger who has just signed up");
+    contains("prompts/judge.md", "a stranger get who has just signed up and comes first");
     contains("prompts/judge.md", "that only its owner can use");
     contains("prompts/judge.md", "unless the evidence or the goal's words contradict them");
     // "Register the command", twice, where the file had it before the run: it was not in the
@@ -421,25 +456,31 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/system.md", "They still see all of it, or the report opens with");
     contains("prompts/judge.md", "or kept where the user cannot reach it");
     // Put as two things to name: 7 of 10 replays asked for the look at old data, before it 6 of 20.
-    contains("prompts/judge.md", "name how the new version reads what the old one saved");
-    contains("prompts/judge.md", "ran the new version on data the old one wrote");
+    contains("prompts/judge.md", "Name how the new version reads it");
+    contains("prompts/judge.md", "the call that ran it on data the old one wrote");
     // 4 of 7 runs swapped the company's service that did not answer for a public one, and no
     // report said so. The line is what lol prints in the evidence (agent/judge.cpp).
     contains("prompts/judge.md", "Which service the code talks to is the user's choice");
     contains("prompts/judge.md", "\"New hosts in the code: … removed: …\"");
     contains("prompts/judge.md", "and report that it does not answer");
     // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
-    contains("prompts/system.md", "Either is the last item of your done-when list");
+    contains("prompts/system.md", "This is your done-when list's last item");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
     const auto judge = lol::embedded::get("prompts/judge.md").value_or("");
     CHECK(judge.find("The user added while it ran") < judge.find("- **An answer**"));
-    contains("prompts/judge.md", "over the done-when list, which may be older");
+    contains("prompts/judge.md", "wins over the rest, a later line over an earlier one");
     contains("prompts/judge.md", "a question or a remark is no item");
-    // A commit after a build in one call is refused (guards/commit.cpp); this form runs.
-    contains("prompts/system.md", "`git add <paths> && git commit -m '…' -- <paths> && git push`");
+    // The stop at a commit lets the branch and the checks run first (guards/commit.cpp), so one
+    // call does it all; tools_bash_test.cpp runs this very line.
+    contains("prompts/system.md",
+             "`git switch -c <branch> && git add <paths> && git commit -m '…' "
+             "-- <paths> && git push`");
     // Without a remote, three finished runs of three left their work uncommitted, though the
     // README and the guide promise a commit.
-    contains("prompts/system.md", "Without one, done = committed on the branch you were on");
+    contains("prompts/system.md", "none → committed on the branch you were on");
+    // Beside a remote that is no GitHub, 4 runs of 14 looked for a login, and 3 told the user to
+    // fix one; others left the work unpushed (plan 2026/12/23/104).
+    contains("prompts/system.md", "a remote without PRs → pushed, with no hunt for a login");
     contains("prompts/commands/feature.md", "ends at a verified commit on the branch you were on");
     // 19 of 92 turns held nothing but a `todo` call, the last one before the report among them.
     contains("prompts/system.md", "a `todo` update always goes with another call");

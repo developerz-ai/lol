@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <format>
-#include <tuple>
+#include <mutex>
+#include <set>
+#include <string>
 #include <utility>
 
 namespace lol::store::heavy {
@@ -54,10 +56,45 @@ int machine_small_slots() {
 
 namespace {
 
+// Rows this process could not delete when it let go of them: the disk was full, or a lock outlasted
+// the wait. The process lives on, so to every sweep they look held; its own next one frees them.
+class LetGo {
+public:
+    void add(const Db& db, std::string_view table, std::int64_t id) {
+        const std::scoped_lock lock(mutex_);
+        rows_.insert(key(db, table, id));
+    }
+
+    // SQLite gives a deleted row's id to a later one: that one is held. Whether it was here.
+    bool taken(const Db& db, std::string_view table, std::int64_t id) {
+        const std::scoped_lock lock(mutex_);
+        return rows_.erase(key(db, table, id)) > 0;
+    }
+
+    [[nodiscard]] bool has(const Db& db, std::string_view table, std::int64_t id) {
+        const std::scoped_lock lock(mutex_);
+        return rows_.contains(key(db, table, id));
+    }
+
+private:
+    static std::string key(const Db& db, std::string_view table, std::int64_t id) {
+        return std::format("{}|{}|{}", db.path().string(), table, id);
+    }
+
+    std::mutex mutex_;
+    std::set<std::string> rows_;
+};
+
+LetGo& let_go() {
+    static LetGo rows;
+    return rows;
+}
+
 // Runs inside the caller's transaction. Only this host's rows: a home shared over NFS must not
 // let one machine sweep another's live pids.
 int sweep_in_txn(Db& db, const std::string& host) {
     int swept = 0;
+    const pid_t me = ::getpid();
     for (const std::string_view table : {"heavy_slots", "heavy_queue"}) {
         std::vector<std::int64_t> dead;
         {
@@ -69,8 +106,9 @@ int sweep_in_txn(Db& db, const std::string& host) {
                 const ProcessId owner{.pid = static_cast<pid_t>(q->getColumn(1).getInt64()),
                                       .start =
                                           static_cast<std::uint64_t>(q->getColumn(2).getInt64())};
-                if (!alive(owner)) {
-                    dead.push_back(q->getColumn(0).getInt64());
+                const auto id = q->getColumn(0).getInt64();
+                if (!alive(owner) || (owner.pid == me && let_go().has(db, table, id))) {
+                    dead.push_back(id);
                 }
             }
         }
@@ -96,13 +134,14 @@ Slot::~Slot() {
     if (db_ == nullptr) {
         return;
     }
-    // If this delete fails (the DB is locked past busy_timeout), the row names this pid and the
-    // next sweep after exit frees it: the ledger stays correct, only later.
-    std::ignore = guard([&] {
+    const auto deleted = guard([&] {
         auto q = db_->stmt("DELETE FROM heavy_slots WHERE id = ?");
         q->bind(1, id_);
         q->exec();
     });
+    if (!deleted) {
+        let_go().add(*db_, "heavy_slots", id_);
+    }
 }
 
 Ticket::Ticket(Db& db, std::int64_t id, int slots, Request request)
@@ -120,12 +159,14 @@ Ticket::~Ticket() {
     if (db_ == nullptr || id_ == 0) {
         return;
     }
-    // Same backstop as Slot: a row left behind names a dead pid once this process exits.
-    std::ignore = guard([&] {
+    const auto deleted = guard([&] {
         auto q = db_->stmt("DELETE FROM heavy_queue WHERE id = ?");
         q->bind(1, id_);
         q->exec();
     });
+    if (!deleted) {
+        let_go().add(*db_, "heavy_queue", id_);
+    }
 }
 
 Result<Ticket> Ticket::enqueue(Db& db, const Request& request, int slots, TimePoint now) {
@@ -195,11 +236,15 @@ Result<std::optional<Slot>> Ticket::try_take(TimePoint now) {
     if (!taken) {
         return std::unexpected(taken.error());
     }
+    const std::optional<std::int64_t> slot_id = *taken;
+    const bool reused = slot_id && let_go().taken(*db_, "heavy_slots", *slot_id);
     if (auto committed = txn->commit(); !committed) {
+        if (reused) {
+            let_go().add(*db_, "heavy_slots", *slot_id); // the row it was is back
+        }
         return std::unexpected(committed.error());
     }
-    const std::optional<std::int64_t> slot_id = *taken;
-    if (!slot_id.has_value()) {
+    if (!slot_id) {
         return std::nullopt;
     }
     id_ = 0;

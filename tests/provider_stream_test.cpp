@@ -98,7 +98,7 @@ TEST_CASE("stream: an HTTP error keeps status, body and headers", "[provider][st
     CHECK(lol::net::find_header(r.error().headers, "retry-after") == "3");
     CHECK(is_retryable(r.error()));
     const auto said = describe(r.error());
-    CHECK(said.starts_with("anthropic/m: 429 http — "));
+    CHECK(said.starts_with("anthropic/m: 429 — "));
     CHECK(said.ends_with(" (rate_limit_error)"));
     CHECK_FALSE(said.contains('{'));
 }
@@ -346,7 +346,22 @@ TEST_CASE("describe: the provider's own message and code, not its JSON", "[provi
         Case{R"({"unknown":true})", R"({"unknown":true})"}, // nothing recognised: as it is
         Case{R"({"error":{"message":"a\u001b[2J\u0007b\u009bc\r\nd"}})", "a [2J b c d"});
     const Error e{.kind = ErrorKind::http, .status = 402, .body = c.body};
-    CHECK(describe(e) == std::string{"402 http — "} + c.want);
+    CHECK(describe(e) == std::string{"402 — "} + c.want);
+}
+
+TEST_CASE("describe: no slash without a model, no kind where the server says more",
+          "[provider][error]") {
+    CHECK(describe(Error{.kind = ErrorKind::http,
+                         .status = 401,
+                         .message = "the key was refused",
+                         .provider = "env.anthropic"}) == "env.anthropic: 401 the key was refused");
+    CHECK(describe(Error{.kind = ErrorKind::http,
+                         .status = 402,
+                         .body = R"({"error":{"message":"Your credit balance is too low"}})",
+                         .provider = "work",
+                         .model = "m"}) == "work/m: 402 — Your credit balance is too low");
+    CHECK(describe(Error{.kind = ErrorKind::http, .status = 503}) == "503 http");
+    CHECK(describe(Error{.kind = ErrorKind::truncated}) == "truncated");
 }
 
 TEST_CASE("describe: a long message is cut at a character, its code kept", "[provider][error]") {
@@ -556,7 +571,8 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         std::string name;
         std::string head;
         std::function<std::string(int)> next;
-        std::size_t most; // events passed on, at the most
+        std::size_t most;       // events passed on, at the most
+        std::string left = ","; // how what is kept of a call's arguments ends
     };
 
     const std::vector<Case> cases{
@@ -564,6 +580,11 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
          .head = args(R"({"path":"README.md",)"),
          .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
          .most = 2100},
+        {.name = "blanks alone", // failure first: none was left, and the call ran without arguments
+         .head = args(" "),
+         .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
+         .most = 2100,
+         .left = " "},
         {.name = "blanks after a string that ends in a backslash",
          .head = args(R"({"path":"C:\\\\","content":"say \"hi\"",)"),
          .next = [&](int i) { return args(i % 2 == 0 ? " " : "\n"); },
@@ -596,7 +617,11 @@ TEST_CASE("stream: a reply that would not end is ended, as at max_tokens", "[pro
         REQUIRE(r.has_value());
         CHECK(r->stop == StopReason::max_tokens);
         CHECK(r->usage == Usage{}); // for the router to estimate
-        CHECK_FALSE(r->parts.empty());
+        REQUIRE_FALSE(r->parts.empty());
+        if (const auto* call = std::get_if<ToolCall>(&r->parts.back())) {
+            CHECK(call->raw_args.ends_with(c.left)); // not all blanks, sent back on every request
+            CHECK(call->raw_args.size() < 100);
+        }
         CHECK(sink.lines.size() < c.most);
         CHECK(sink.lines.back() == "stop:max_tokens");
     }
@@ -925,8 +950,7 @@ public:
     }
 
     boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
-    stream(lol::net::Request /*request*/,
-           std::function<bool(std::span<const char>)> on_chunk) override {
+    stream(lol::net::Request /*request*/, lol::net::OnChunk on_chunk) override {
         ++calls;
         on_chunk(std::span<const char>(body_.data(), body_.size()));
         co_return std::unexpected(net_error(lol::net::Code::timeout, "idle timeout"));

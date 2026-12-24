@@ -1,16 +1,17 @@
 #!/bin/sh
 # Installs lol, the coding agent CLI: curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 #
-# Downloads the static binary for this machine from GitHub Releases, verifies the Ed25519
-# signature on SHA256SUMS (this needs OpenSSL 3; without it nothing is installed) and the
-# binary's SHA-256, then installs it to ~/.local/bin/lol and runs `lol init` when on a terminal.
+# Downloads the binary for this machine (Linux, or macOS on Apple silicon) from GitHub Releases,
+# verifies the Ed25519 signature on SHA256SUMS (with OpenSSL 3, else with the ssh-keygen every Mac
+# has; without either nothing is installed) and the binary's SHA-256, then installs it to
+# ~/.local/bin/lol and runs `lol init` when on a terminal.
 #
 # Environment:
 #   LOL_VERSION       tag to install, e.g. v0.1.0 (default: the latest release)
 #   LOL_INSTALL_DIR   where lol goes (default: ~/.local/bin)
 #   LOL_RELEASES_URL  releases base URL (default: https://github.com/developerz-ai/lol/releases)
-#   LOL_SKIP_SIGNATURE=1  install without OpenSSL 3, on the SHA-256 alone: that proves the download
-#                     arrived intact, not who made it. Ignored where OpenSSL 3 is installed.
+#   LOL_SKIP_SIGNATURE=1  install where neither can check it, on the SHA-256 alone: that proves the
+#                     download arrived intact, not who made it. Ignored where one of them can.
 set -eu
 
 # Everything runs from main, called on the last line: `curl | sh` cut mid-way runs nothing.
@@ -27,6 +28,8 @@ install_dir=${LOL_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
 pubkey='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAlruTZqiTsySDGMDEEJe+Kaj2BYSsi4YO3ptSHvfnD2I=
 -----END PUBLIC KEY-----'
+# The same key as ssh-keygen reads it.
+ssh_pubkey='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJa7k2aok7MkgxjAxBCXvimo9gWErIuGDt6bUh735w9i'
 
 say() { printf 'lol install: %s\n' "$*" >&2; }
 die() {
@@ -34,16 +37,19 @@ die() {
     exit 1
 }
 
-case $(uname -s) in
-Linux) ;;
-*) die "lol ships for Linux only for now (x86_64, aarch64); macOS comes after v1. Build from source: https://github.com/developerz-ai/lol" ;;
+os=$(uname -s) arch=$(uname -m)
+# A shell under Rosetta calls Apple silicon x86_64.
+[ "$os" != Darwin ] || [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || arch=arm64
+case $os/$arch in
+Linux/x86_64 | Linux/amd64) asset=lol-linux-x86_64.gz ;;
+Linux/aarch64 | Linux/arm64) asset=lol-linux-aarch64.gz ;;
+Darwin/arm64)
+    asset=lol-macos-aarch64.gz
+    macos=$(sw_vers -productVersion)
+    [ "${macos%%.*}" -ge 15 ] || die "lol needs macOS 15 or newer (this is $macos); nothing was installed"
+    ;;
+*) die "no lol build for $os on $arch: there is one for Linux (x86_64, aarch64) and for macOS on Apple silicon; build from source: https://github.com/developerz-ai/lol" ;;
 esac
-case $(uname -m) in
-x86_64 | amd64) target=linux-x86_64 ;;
-aarch64 | arm64) target=linux-aarch64 ;;
-*) die "no lol build for $(uname -m); build from source: https://github.com/developerz-ai/lol" ;;
-esac
-asset="lol-$target.gz"
 
 if [ "$version" = latest ]; then
     base="$releases/latest/download"
@@ -51,10 +57,22 @@ else
     base="$releases/download/$version"
 fi
 
+# fetch URL FILE [curl's progress]: 22 where there is no such file, 1 for any other failure.
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" "$1"; }
+    # Told by the status: at a 404 a Mac's curl exits 56, as it does for a connection that broke.
+    fetch() {
+        http=$(curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" -w '%{http_code}' "$1") && return 0
+        case $?/$http in
+        */404 | 37/*) return 22 ;; # 37: a file:// that is not there
+        *) return 1 ;;
+        esac
+    }
 elif command -v wget >/dev/null 2>&1; then
-    fetch() { wget -q -O "$2" "$1"; }
+    fetch() {
+        wget -q -O "$2" "$1" && return 0
+        [ $? != 8 ] || return 22 # GNU wget's: the server answered with an error
+        return 1
+    }
 else
     die "needs curl or wget"
 fi
@@ -67,34 +85,67 @@ else
     die "needs sha256sum or shasum"
 fi
 command -v gzip >/dev/null 2>&1 || die "needs gzip"
-command -v timeout >/dev/null 2>&1 || die "needs timeout (coreutils or busybox)"
 
-# Ed25519 over a file needs OpenSSL 3: 1.1.1 has no command that checks it, nor has LibreSSL.
+# Runs a command for 10 seconds at most: macOS has no timeout(1). What waits holds no pipe of ours,
+# so a $(...) around it ends with the command.
+briefly() {
+    "$@" &
+    ran=$!
+    (
+        trap 'kill -9 "$!" 2>/dev/null; exit' TERM # or it would sleep on after the command
+        sleep 10 &
+        wait "$!" && kill -9 "$ran"
+    ) >/dev/null 2>&1 &
+    waits=$!
+    code=0
+    wait "$ran" || code=$?
+    kill "$waits" 2>/dev/null || :
+    return "$code"
+}
+
+# Ed25519 over a file: OpenSSL 3 checks it (1.1.1 has no command for it, nor has LibreSSL, which is
+# a Mac's openssl), and so does OpenSSH 8.1 and newer, over a signature of its own kind.
 openssl_version=$(openssl version 2>/dev/null) || openssl_version="no openssl command"
 case $openssl_version in
-"OpenSSL "[3-9]*) verify=yes ;;
+"OpenSSL "[3-9]*) verify=openssl ;;
 *)
-    verify=no
-    if [ "${LOL_SKIP_SIGNATURE:-}" != 1 ]; then
-        if command -v apk >/dev/null 2>&1; then
-            get="apk add openssl"
-        elif command -v apt-get >/dev/null 2>&1; then
-            get="apt-get update && apt-get install -y openssl"
-        elif command -v dnf >/dev/null 2>&1; then
-            get="dnf install -y openssl"
-        else
-            get="install OpenSSL 3 or newer with your package manager"
-        fi
-        say "needs OpenSSL 3 to verify who signed the release (found: $openssl_version)"
-        say "as root: $get"
-        case $openssl_version in
-        "OpenSSL "*) say "where that package is older than 3 as well, the distro has to be upgraded first" ;;
-        esac
-        say "then run this again. Only where OpenSSL 3 cannot be had: LOL_SKIP_SIGNATURE=1 installs unverified"
-        die "nothing was installed"
-    fi
+    case $(ssh-keygen -Y verify 2>&1 </dev/null) in
+    *namespace*) verify=ssh ;; # what it misses first; an older one does not know -Y
+    *) verify=no ;;
+    esac
     ;;
 esac
+# Nothing here can check the signature: says how to get what can, unless the user goes without.
+unverifiable() {
+    verify=no
+    [ "${LOL_SKIP_SIGNATURE:-}" != 1 ] || return 0
+    if command -v apk >/dev/null 2>&1; then
+        how="apk add openssl"
+    elif command -v apt-get >/dev/null 2>&1; then
+        how="apt-get update && apt-get install -y openssl"
+    elif command -v dnf >/dev/null 2>&1; then
+        how="dnf install -y openssl"
+    elif command -v brew >/dev/null 2>&1; then
+        how="brew install openssl"
+    else
+        how="install OpenSSL 3 or newer with your package manager"
+    fi
+    say "needs OpenSSL 3 to verify who signed the release (found: $openssl_version)"
+    case $how in
+    brew* | install*) say "$how" ;;
+    *) if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then
+        say "run: sudo sh -c '$how'"
+    else
+        say "as root: $how"
+    fi ;;
+    esac
+    case $openssl_version in
+    "OpenSSL "*) say "where that package is older than 3 as well, the distro has to be upgraded first" ;;
+    esac
+    say "then run this again. Only where OpenSSL 3 cannot be had: LOL_SKIP_SIGNATURE=1 installs unverified"
+    die "nothing was installed"
+}
+[ "$verify" != no ] || unverifiable
 
 # $1 as one word of a command we print: quoted when sh would take it apart.
 word() {
@@ -115,8 +166,14 @@ word() {
 
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
 # without the sticky bit) could swap the verified bytes before they run or land. A group's members
-# cannot be known for sure (NSS may list only some accounts), so group-writable counts too.
+# cannot be known for sure (NSS may list only some accounts), so group-writable counts too, but for
+# one case: below $HOME, the group that Debian, Ubuntu and Fedora make for each user alone. It has
+# the user's name and no other member, and with it a umask of 002 leaves ~/.local at 0775.
 uid=$(id -u)
+own_group=''
+if [ "$(id -gn 2>/dev/null)" = "$(id -un)" ] && group=$(getent group "$(id -g)" 2>/dev/null); then
+    case ${group##*:} in '' | "$(id -un)") own_group=$(id -g) ;; esac
+fi
 home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
@@ -131,12 +188,14 @@ trusted_dir() {
     }
     dir=$real open=''
     while :; do
-        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
+        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, gid, ...
         set -- $(ls -ldn "$dir")
         writable=no
         case $1 in
         ?????????[tT]*) ;;
-        ?????w* | ????????w*) writable=yes ;;
+        ????????w*) writable=yes ;;
+        ?????w*+) writable=yes ;; # an ACL: it may name anybody
+        ?????w*) [ "$3/$4" = "$uid/$own_group" ] && in_home "$dir" || writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then
             [ "$writable" = no ] || open=$dir
@@ -171,14 +230,16 @@ refuse() {
 }
 staging=$(trusted_dir "${TMPDIR:-/tmp}") || refuse $? "$staging" TMPDIR "\$HOME"
 # Made by us, made ours alone: a umask of 002 would leave it group-writable.
-[ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") || die "cannot create $install_dir"
+elsewhere="set LOL_INSTALL_DIR to a directory of yours: curl -fsSL https://developerz-ai.github.io/lol/install.sh | LOL_INSTALL_DIR=\$HOME/bin sh"
+[ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") 2>/dev/null ||
+    die "cannot create $install_dir; fix: $elsewhere"
 target=$(trusted_dir "$install_dir") ||
     refuse $? "$target" LOL_INSTALL_DIR "\$HOME/.local/bin"
 # Before the download, not after it: sudo leaves a ~/.local/bin of root's behind.
 [ -w "$target" ] || {
     fix="run this as root"
     ! in_home "$target" || fix="sudo chown $uid $(word "$target") && chmod u+w $(word "$target")"
-    die "cannot write $target; fix: $fix, or set LOL_INSTALL_DIR to a directory of yours"
+    die "cannot write $target; fix: $fix, or $elsewhere"
 }
 
 tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
@@ -188,16 +249,36 @@ trap 'exit 130' INT TERM
 say "downloading $asset ($version)"
 bar=-s
 [ ! -t 2 ] || bar=-# # 8 MB on a slow line: show that it moves
-fetch "$base/$asset" "$tmp/$asset" "$bar" || die "download failed: $base/$asset"
-fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "download failed: $base/SHA256SUMS"
+failed() { die "download failed: $base/$1; check the network, or your proxy (https_proxy), then run this again"; }
+code=0
+fetch "$base/$asset" "$tmp/$asset" "$bar" || code=$?
+[ "$os/$code" != Darwin/22 ] ||
+    die "this release ($version) has no build for macOS: v1.4.0 is the first that has one; nothing was installed"
+[ $code = 0 ] || failed "$asset"
+fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || failed SHA256SUMS
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
-if [ "$verify" = yes ]; then
-    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || die "download failed: $base/SHA256SUMS.sig"
+if [ "$verify" = ssh ]; then
+    code=0
+    fetch "$base/SHA256SUMS.sshsig" "$tmp/SHA256SUMS.sshsig" || code=$?
+    case $code in
+    0) ;;
+    22) unverifiable ;; # a release before v1.4 has none
+    *) failed SHA256SUMS.sshsig ;;
+    esac
+fi
+unsigned="SHA256SUMS is not signed by the lol release key; nothing was installed"
+if [ "$verify" = openssl ]; then
+    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || failed SHA256SUMS.sig
     printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
     openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
         -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
-        die "SHA256SUMS is not signed by the lol release key; nothing was installed"
+        die "$unsigned"
+    say "signature ok"
+elif [ "$verify" = ssh ]; then
+    printf 'lol namespaces="lol-release" %s\n' "$ssh_pubkey" >"$tmp/signers"
+    ssh-keygen -Y verify -f "$tmp/signers" -I lol -n lol-release -s "$tmp/SHA256SUMS.sshsig" \
+        <"$tmp/SHA256SUMS" >/dev/null 2>&1 || die "$unsigned"
     say "signature ok"
 else
     say "WARNING: the release signature was NOT verified (LOL_SKIP_SIGNATURE=1): checking SHA-256 only"
@@ -220,8 +301,8 @@ done <"$tmp/SHA256SUMS"
 staged="$tmp/lol"
 gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
 chmod 0755 "$staged"
-# A binary that hangs must not hang the installer: TERM after 10 s, KILL 2 s later.
-installed=$(timeout -k 2 10 "$staged" --version) ||
+# A binary that hangs must not hang the installer.
+installed=$(briefly "$staged" --version) ||
     die "the downloaded binary does not run on this machine (a TMPDIR mounted noexec stops it: set TMPDIR to a directory of yours)"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
@@ -239,7 +320,7 @@ copy=$(mktemp "$target/.lol.XXXXXX") || die "cannot write $install_dir"
 todo='' # what is left for the user to do: said last, also after a Ctrl-C in lol init
 trap 'rm -rf "$tmp"; rm -f "$copy"; [ -z "$todo" ] || say "$todo"' EXIT
 { cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$target/lol"; } ||
-    die "cannot write $install_dir/lol"
+    die "cannot write $install_dir/lol: is the disk full? it needs 20 MB there, and as much in $staging"
 say "installed $installed to $install_dir/lol"
 
 # PATH gets the checked real dir, never the name it was given: a link to it in a dir others can
@@ -249,7 +330,14 @@ case ":$PATH:" in
 *)
     case ${SHELL:-} in
     */zsh) rc="$HOME/.zshrc" line="export PATH=\"$target:\$PATH\"" ;;
-    */bash) rc="$HOME/.bashrc" line="export PATH=\"$target:\$PATH\"" ;;
+    */bash)
+        rc="$HOME/.bashrc"
+        # Terminal opens login shells: the first of these there is, and no other, is read.
+        [ "$os" != Darwin ] || for rc in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+            [ ! -e "$rc" ] || break
+        done
+        line="export PATH=\"$target:\$PATH\""
+        ;;
     */fish) rc="$HOME/.config/fish/config.fish" line="fish_add_path \"$target\"" ;;
     *) rc="$HOME/.profile" line="export PATH=\"$target:\$PATH\"" ;;
     esac
@@ -275,7 +363,9 @@ esac
 
 # `curl | sh` keeps stdin on the pipe, so ask the terminal directly.
 if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$staged" init </dev/tty || say "lol init did not finish; run it any time: lol init"
+    "$staged" init </dev/tty || say "lol init did not finish; run it any time: $(word "$target/lol") init"
+else
+    say "next: export a key (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or ZAI_API_KEY) or run: $(word "$target/lol") init; then, in a repo: lol"
 fi
 }
 

@@ -16,7 +16,10 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <tuple>
 
@@ -64,6 +67,51 @@ std::vector<const lol::provider::ToolResult*> results_of(const Message& m) {
     return out;
 }
 
+// Refuses a call without a `path` as the executor refuses one that misses a required argument.
+class MalformedWithoutPath final : public Toolbox {
+public:
+    explicit MalformedWithoutPath(FakeTools& tools) : tools_(tools) {}
+
+    [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+        return tools_.defs();
+    }
+
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& c) const override {
+        return tools_.parallel_safe(c);
+    }
+
+    asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                      const CallContext& ctx) override {
+        if (!c.args.contains("path")) {
+            co_return CallOutcome{lol::provider::ToolResult{c.id, "write needs path", true}, true};
+        }
+        co_return co_await tools_.call(c, ctx);
+    }
+
+private:
+    FakeTools& tools_;
+};
+
+// Says once that a new phase begins.
+class OneHandOver final : public HandOver {
+public:
+    explicit OneHandOver(int before) : left_(before) {}
+
+    asio::awaitable<std::optional<std::string>> due() override {
+        co_return left_-- == 0 ? std::optional<std::string>("The plan has landed.\n")
+                               : std::nullopt;
+    }
+
+    void done(std::int64_t /*before*/, std::expected<std::int64_t, Failure> after) override {
+        handed_over = after.has_value();
+    }
+
+    bool handed_over = false;
+
+private:
+    int left_; // requests before the one it is due at
+};
+
 } // namespace
 
 TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]") {
@@ -78,7 +126,7 @@ TEST_CASE("loop: a provider error ends the run with the reason", "[agent][loop]"
         }(ex, rig);
     });
     CHECK(end.status == TurnEnd::Status::failed);
-    CHECK(end.text == "provider error: 503 http — upstream down");
+    CHECK(end.text == "provider error: 503 — upstream down");
 }
 
 TEST_CASE("loop: a 503 before output lets the next model of the list answer that call only",
@@ -848,6 +896,40 @@ TEST_CASE("loop: touching a subdir injects its instructions once", "[agent][loop
     REQUIRE(reqs.size() == 3);
     CHECK(last_text(reqs[1]).find("Use the pool, not a new client.") != std::string::npos);
     CHECK(last_text(reqs[2]).find("Use the pool") == std::string::npos);
+}
+
+TEST_CASE("loop: a subdir's instructions come again once a compaction took them away",
+          "[agent][loop][compact]") {
+    Rig rig;
+    fs::create_directories(rig.dir.path() / ".git");
+    rig.dir.write("src/net/AGENTS.md", "Use the pool, not a new client.");
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: code"); }, true);
+    rig.provider.push(calls({call("r1", "read", {{"path", "src/net/client.cpp"}})}));
+    rig.provider.push(say("read"));
+    rig.provider.push(say("long"));
+    rig.provider.push(calls({call("r2", "read", {{"path", "src/net/pool.cpp"}})}));
+    rig.provider.push(say("read too"));
+    FakeProvider summary;
+    summary.push(say("It read the client."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.instructions =
+                imports::InstructionSet::discover(imports::find_roots(r.dir.path(), {}));
+            auto services = r.services();
+            services.compactor = &c;
+            Agent agent(ex2, std::move(spec), services);
+            (void)co_await agent.run("go");
+            // More than a compaction keeps word for word.
+            (void)co_await agent.run(std::string(100'000, 'x'));
+            const auto compacted = co_await agent.compact_now();
+            CHECK(compacted.has_value());
+            CHECK_FALSE(all_text(agent.history()).contains("Use the pool"));
+            (void)co_await agent.run("now the pool");
+        }(ex, rig, compactor);
+    });
+    CHECK(last_text(rig.provider.requests().back()).contains("Use the pool, not a new client."));
 }
 
 TEST_CASE("loop: a text reply cut at max_tokens is never a finished turn", "[agent][loop]") {
@@ -1830,6 +1912,8 @@ TEST_CASE("toolset: a local tool's args are repaired like every tool's: `subagen
 
 TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed",
           "[agent][loop]") {
+    const std::string raw = GENERATE(R"({"path":"big.cpp","content":"int main() {\n  return)", " ");
+    CAPTURE(raw);
     Rig rig;
     int writes = 0;
     rig.tools.add("write", [&](const auto& c, const auto&) {
@@ -1841,7 +1925,7 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
         lol::provider::ToolCall c;
         c.id = std::format("w{}", i);
         c.name = "write";
-        c.raw_args = R"({"path":"big.cpp","content":"int main() {\n  return)";
+        c.raw_args = raw; // blanks alone too: a tool that needs no arguments would run
         cut.parts.emplace_back(std::move(c));
         cut.stop = lol::provider::StopReason::max_tokens;
         rig.provider.push(std::move(cut));
@@ -1864,9 +1948,67 @@ TEST_CASE("loop: a call cut at max_tokens is told so, never counted as malformed
     }
     const auto told = results_of(history[2]);
     REQUIRE(told.size() == 1);
-    CHECK(told[0]->content.starts_with("your reply was cut at the output limit"));
+    CHECK(told[0]->content.starts_with("your reply was cut inside this call"));
+    CHECK(told[0]->content.contains("or because it ran on in blanks")); // a short call, whole again
     CHECK(told[0]->content.contains("nothing ran"));
     CHECK_FALSE(told[0]->content.contains("not JSON"));
+}
+
+TEST_CASE("loop: a call cut before its arguments began is no mistake of the model's",
+          "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("write", [&](const auto& c, const auto&) { return ok(c, "written"); });
+    // What the toolbox says to `write {}`: a schema mismatch, which counts as malformed.
+    MalformedWithoutPath tools{rig.tools};
+    for (int i = 0; i < 3; ++i) {
+        auto cut = calls({call(std::format("w{}", i), "write", {})}, "Now the file.");
+        cut.stop = lol::provider::StopReason::max_tokens;
+        rig.provider.push(std::move(cut));
+    }
+    rig.provider.push(say("done"));
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Toolbox& t) -> asio::awaitable<Messages> {
+            const auto s = r.services();
+            Agent agent(
+                ex2,
+                r.spec(),
+                Services{s.model, t, s.observer, s.cwd, s.scratch_dir, nullptr, s.commands});
+            (void)co_await agent.run("write big.cpp");
+            co_return agent.history();
+        }(ex, rig, tools);
+    });
+    for (const auto& r : rig.provider.requests()) {
+        CHECK(r.model == "model-a");
+    }
+    const auto told = results_of(history[2]);
+    REQUIRE(told.size() == 1);
+    CHECK(told[0]->content.starts_with("your reply was cut inside this call"));
+}
+
+TEST_CASE("loop: a call cut before its arguments began never runs without them", "[agent][loop]") {
+    // Failure first: `deploy` requires no arguments, so it ran, on what it does by default.
+    Rig rig;
+    std::vector<std::string> ran;
+    rig.tools.add("deploy", [&](const auto& c, const auto&) {
+        ran.push_back(c.id);
+        return ok(c, "deployed");
+    });
+    auto cut = calls({call("whole", "deploy", {}), call("cut", "deploy", {})});
+    cut.stop = lol::provider::StopReason::max_tokens;
+    rig.provider.push(std::move(cut));
+    rig.provider.push(calls({call("again", "deploy", {})})); // not cut: it takes none
+    rig.provider.push(say("done"));
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<Messages> {
+            Agent agent(ex2, r.spec(), r.services());
+            (void)co_await agent.run("deploy it");
+            co_return agent.history();
+        }(ex, rig);
+    });
+    CHECK(ran == std::vector<std::string>{"whole", "again"}); // another part came after "whole"
+    const auto told = results_of(history[2]);
+    REQUIRE(told.size() == 2);
+    CHECK(told[1]->content.starts_with("your reply was cut inside this call"));
 }
 
 TEST_CASE("loop: a spilled bash result keeps its head and its tail, where the verdict is",
@@ -2168,6 +2310,70 @@ TEST_CASE("loop: a third look at the tree since their last mail waits for the ag
         run({"git status --short", "git diff", "edit a.cpp", "git diff", "make test"}, 1h);
         CHECK(unread.size() == 4);
     }
+}
+
+TEST_CASE("loop: a look at the tree is not held back when there is news already", "[agent][loop]") {
+    using namespace std::chrono_literals;
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    const auto inbox = std::make_shared<Mailbox>();
+    const auto worker = Mailbox::expect(inbox); // at work all the time
+    rig.provider.respond([&rig, asked = 0](const auto&) mutable {
+        if (++asked == 3) { // the build ends while the model writes its third look
+            rig.tools.news->push("task b1 exited 0");
+        }
+        return FakeProvider::Reply(
+            calls({call(std::format("b{}", asked), "bash", {{"command", "git status"}})}));
+    });
+    const auto began = std::chrono::steady_clock::now();
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::shared_ptr<Mailbox> box) -> asio::awaitable<void> {
+            auto spec = r.spec();
+            spec.look_hold = 20s;
+            spec.max_turns = 3;
+            Agent agent(ex2, spec, r.services(std::move(box)));
+            (void)co_await agent.run("watch them");
+        }(ex, rig, inbox);
+    });
+    CHECK(std::chrono::steady_clock::now() - began < 10s);
+}
+
+TEST_CASE("loop: after a hand-over, reading again what the summary took is no loop",
+          "[agent][loop][compact]") {
+    // The hand-over tells the model to read the plan again. It had read it twice before.
+    Rig rig;
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: the plan"); }, true);
+    FakeProvider summary;
+    summary.push(say("The plan is written."));
+    Compactor compactor(summary, "cheap", "SUMMARISE");
+    OneHandOver hand_over{2};
+    auto read = [n = 0]() mutable {
+        return calls({call(std::format("r{}", ++n), "read", {{"path", "overview.md"}})});
+    };
+    for (int i = 0; i < 3; ++i) {
+        rig.provider.push(read());
+    }
+    rig.provider.push(say("read"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Compactor& c, OneHandOver& h) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.compactor = &c;
+            services.hand_over = &h;
+            Agent agent(ex2, r.spec(), services);
+            Messages before; // enough of a conversation to be worth a hand-over
+            before.push_back(user_message("plan it"));
+            before.push_back(say(std::string(300'000, 'x')));
+            const bool restored = agent.restore(std::move(before)).has_value();
+            CHECK(restored);
+            auto end = co_await agent.run("go on");
+            CHECK(end.status == TurnEnd::Status::end_turn);
+        }(ex, rig, compactor, hand_over);
+    });
+    REQUIRE(hand_over.handed_over);
+    const auto told = last_text(rig.provider.requests().back());
+    CHECK(told.contains("1: the plan"));
+    CHECK_FALSE(told.contains("this exact call has run"));
 }
 
 TEST_CASE("loop: a call written as text is asked for once, and never delivered", "[agent][loop]") {
@@ -2484,4 +2690,460 @@ TEST_CASE("loop: reads in rotation that bring nothing new get one reminder, neve
         }
     }
     CHECK(reminded == 1);
+}
+
+namespace {
+
+// A reply that was cut off after `tokens`, as often as the provider layer asks again.
+FakeProvider::Reply cut_off(std::int64_t tokens) {
+    auto error = fake_error(0, "");
+    error.message = "the reply was cut off 6 times in a row: connection reset";
+    error.output_started = true;
+    error.likely.out = tokens;
+    return std::unexpected(std::move(error));
+}
+
+// Calls `then` on each notice.
+class OnNotice final : public Observer {
+public:
+    std::vector<std::string> notices{};
+    std::function<void(std::string_view)> then{};
+
+    void on_notice(std::string_view text) override {
+        notices.emplace_back(text);
+        if (then) {
+            then(text);
+        }
+    }
+};
+
+struct AfterCuts {
+    TurnEnd end;
+    std::vector<Recorded> requests;
+    std::string notices;
+    std::size_t unread = 0;
+};
+
+// One run on `replies`; `then`, on each notice, has the agent and its inbox.
+AfterCuts after_cuts(std::vector<FakeProvider::Reply> replies,
+                     std::array<std::chrono::milliseconds, 3> waits,
+                     std::function<void(Agent&, Mailbox&)> then = {},
+                     std::vector<std::string> models = {"model-a", "model-b"}) {
+    Rig rig;
+    OnNotice observer;
+    for (auto& reply : replies) {
+        rig.provider.push(std::move(reply));
+    }
+    auto box = std::make_shared<Mailbox>();
+    auto spec = rig.spec();
+    spec.models = std::move(models);
+    spec.cut_waits = waits;
+    AfterCuts out;
+    out.end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, OnNotice& seen, AgentSpec s, auto inbox, auto told)
+                   -> asio::awaitable<TurnEnd> {
+            auto services = r.services(inbox);
+            Agent agent(ex2,
+                        std::move(s),
+                        Services{services.model,
+                                 services.tools,
+                                 seen,
+                                 services.cwd,
+                                 services.scratch_dir,
+                                 services.inbox,
+                                 services.commands,
+                                 nullptr,
+                                 nullptr});
+            seen.then = [&](std::string_view text) {
+                if (told && text.contains("asking again in")) {
+                    told(agent, *inbox);
+                }
+            };
+            auto end = co_await agent.run("write the parser");
+            seen.then = {};
+            co_return end;
+        }(ex, rig, observer, std::move(spec), box, std::move(then));
+    });
+    out.requests = rig.provider.requests();
+    for (const auto& notice : observer.notices) {
+        out.notices += notice + "\n";
+    }
+    out.unread = box->count();
+    return out;
+}
+
+constexpr std::array<std::chrono::milliseconds, 3> kNoWait{};
+constexpr std::array<std::chrono::milliseconds, 3> kLongWait{
+    std::chrono::hours{1}, std::chrono::hours{1}, std::chrono::hours{1}};
+
+} // namespace
+
+TEST_CASE("loop: long replies that are cut off again and again: shorter ones are asked for",
+          "[agent][loop]") {
+    // Failure first: the sixth cut in a row ended the run, with a way on that was never tried.
+    const auto out = after_cuts({cut_off(9000), say("done")}, kLongWait);
+    CHECK(out.end.status == TurnEnd::Status::end_turn);
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(out.requests[0].max_tokens == 32000);
+    CHECK(out.requests[1].max_tokens == 4500);
+    CHECK(out.requests[1].model == "model-a");
+    CHECK(last_text(out.requests[1]).contains("Keep each reply short from here on"));
+    CHECK(out.notices.contains("asking for shorter replies"));
+}
+
+TEST_CASE("loop: replies cut off as they begin are no matter of length: the next model is asked",
+          "[agent][loop]") {
+    const auto out = after_cuts({cut_off(20), say("done")}, kLongWait);
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(out.requests[1].model == "model-b");
+    CHECK(out.requests[1].max_tokens == 32000);
+    CHECK_FALSE(last_text(out.requests[1]).contains("cut off"));
+    CHECK(out.notices.contains("▶ failover: model-a → model-b (the reply was cut off 6 times"));
+}
+
+TEST_CASE("loop: when nothing helps against cut replies, the end says what was tried",
+          "[agent][loop]") {
+    std::vector<FakeProvider::Reply> all;
+    for (int i = 0; i < 20; ++i) {
+        all.push_back(cut_off(9000));
+    }
+    const auto out = after_cuts(std::move(all), kNoWait);
+    CHECK(out.requests.size() == 6); // as it was, shorter, the other model, three waits: bounded
+    CHECK(out.end.status == TurnEnd::Status::failed);
+    CHECK(out.end.cause == Failure::Cause::provider);
+    INFO(out.end.text);
+    CHECK(out.end.text.contains("cut off 6 times in a row: connection reset"));
+    CHECK(out.end.text.contains("also for shorter replies"));
+    CHECK(out.end.text.contains("`lol -c` goes on from here"));
+}
+
+TEST_CASE("loop: a complete reply between cuts: the waits count again", "[agent][loop]") {
+    std::vector<FakeProvider::Reply> replies;
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 0; i < 3; ++i) {
+            replies.push_back(cut_off(20));
+        }
+        replies.emplace_back(calls({call(std::format("c{}", round), "none", {{"n", round}})}));
+    }
+    replies.emplace_back(say("done"));
+    const auto out = after_cuts(std::move(replies), kNoWait, {}, {"model-a"});
+    CHECK(out.end.text == "done");
+}
+
+TEST_CASE("loop: a line typed while it waits after cut replies is asked with at once",
+          "[agent][loop]") {
+    const auto out =
+        after_cuts({cut_off(20), say("done")},
+                   kLongWait,
+                   [](Agent&, Mailbox& box) { box.post(Mail{"user", "the proxy is back"}); },
+                   {"model-a"});
+    CHECK(out.end.text == "done");
+    REQUIRE(out.requests.size() == 2);
+    CHECK(last_text(out.requests[1]).contains("✉ from user: the proxy is back"));
+    CHECK(out.unread == 0);
+}
+
+TEST_CASE("loop: an Esc ends the wait after cut replies", "[agent][loop]") {
+    const auto out = after_cuts(
+        {cut_off(20)}, kLongWait, [](Agent& agent, Mailbox&) { agent.cancel(); }, {"model-a"});
+    CHECK(out.end.status == TurnEnd::Status::cancelled);
+    CHECK(out.requests.size() == 1);
+}
+
+namespace {
+
+// Streams half an answer, then hangs until the Esc that `streamed` brings.
+class HalfAnswer final : public Model {
+public:
+    std::function<void()> streamed{};
+
+    asio::awaitable<std::expected<Message, lol::provider::Error>>
+    stream(const lol::provider::Request&, lol::provider::EventSink& sink) override {
+        sink.on_event(lol::provider::TextDelta{"void"});
+        sink.on_restart(); // that reply was cut off, and asked again
+        sink.on_event(lol::provider::TextDelta{"Chapter one. "});
+        sink.on_event(lol::provider::TextDelta{"It was"});
+        streamed();
+        asio::steady_timer never(co_await asio::this_coro::executor, std::chrono::hours{1});
+        co_await never.async_wait(asio::use_awaitable);
+        co_return say("never");
+    }
+};
+
+} // namespace
+
+namespace {
+
+asio::awaitable<bool> yes_or_no(bool answer) {
+    co_return answer;
+}
+
+// A git that hangs, and an Esc right after it was asked.
+asio::awaitable<bool> hangs(Agent*& asking, bool& to_its_end) {
+    const auto strand = co_await asio::this_coro::executor;
+    asio::post(strand, [&asking] { asking->cancel(); });
+    asio::steady_timer git(strand, std::chrono::seconds(2));
+    co_await git.async_wait(asio::use_awaitable);
+    to_its_end = true;
+    co_return false;
+}
+
+} // namespace
+
+TEST_CASE("loop: proven and not committed is said once, and never of a part", "[agent][loop]") {
+    // Seen in 32 runs: $0.76 of $2.44 went by between the last proof and the commit.
+    Rig rig;
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    rig.tools.add("todo", [](const auto& c, const auto&) { return ok(c, "ok"); });
+    int asked = 0;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    const auto edit = [&asked] {
+        return call(std::format("e{}", ++asked), "edit", {{"path", "a.cpp"}, {"n", asked}});
+    };
+    const auto look = [&asked] {
+        const auto n = ++asked;
+        return call(std::format("b{}", n), "bash", {{"command", std::format("look {}", n)}});
+    };
+    const auto list = [&asked](int open) {
+        boost::json::array items{boost::json::object{{"text", "part 1"}, {"status", "done"}}};
+        for (int i = 0; i < open; ++i) {
+            items.push_back(boost::json::object{{"text", std::format("part {}", i + 2)},
+                                                {"status", i == 0 ? "in_progress" : "pending"}});
+        }
+        return call(std::format("l{}", ++asked), "todo", {{"items", std::move(items)}});
+    };
+    std::vector<std::vector<lol::provider::ToolCall>> steps;
+    const auto looks = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            steps.push_back({look()});
+        }
+    };
+    bool holds = true;               // what the app says of the checks and the commit
+    std::vector<std::size_t> told{}; // before which requests
+    const auto inbox = std::make_shared<Mailbox>();
+    std::shared_ptr<void> agent_at_work;
+    SECTION("item 1 of 5 is proven: the run is not finished, and nothing is said") {
+        steps = {{edit()}, {list(4)}};
+        looks(8);
+    }
+    SECTION("all of it is proven: once") {
+        steps = {{edit()}, {list(1)}}; // the one that is open is the commit
+        looks(8);
+        told = {5}; // the edit, then four steps without one
+    }
+    SECTION("a list from before the first edit is a plan, not where the work stands") {
+        steps = {{list(4)}, {edit()}};
+        looks(8);
+        told = {6};
+    }
+    SECTION("changed and proven again: once more") {
+        steps = {{edit()}};
+        looks(5);
+        steps.push_back({edit()});
+        looks(5);
+        told = {5, 11};
+    }
+    SECTION("an agent is still at work") {
+        agent_at_work = Mailbox::expect(inbox);
+        steps = {{edit()}};
+        looks(8);
+    }
+    SECTION("the checks fail, or a commit holds it") {
+        holds = false;
+        steps = {{edit()}};
+        looks(8);
+    }
+    std::size_t at = 0;
+    rig.provider.respond([&](const auto&) {
+        if (at < steps.size()) {
+            return FakeProvider::Reply(calls(steps[at++]));
+        }
+        agent_at_work.reset(); // nothing more to wait for
+        return FakeProvider::Reply(say("done"));
+    });
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  bool& proven) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.inbox = box;
+            services.proven = [&proven] { return yes_or_no(proven); };
+            Agent agent(ex2, r.spec(), services);
+            (void)co_await agent.run("build all five");
+        }(ex, rig, inbox, holds);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() > steps.size());
+    std::vector<std::size_t> found;
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        if (last_text(reqs[i]).contains("no commit holds the work yet")) {
+            found.push_back(i);
+        }
+    }
+    CHECK(found == told);
+}
+
+TEST_CASE("loop: an Esc ends the question whether the work is proven", "[agent][loop]") {
+    Rig rig;
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    rig.provider.respond([n = 0](const auto&) mutable {
+        ++n;
+        return FakeProvider::Reply(
+            calls({call(std::format("b{}", n), "bash", {{"command", std::format("look {}", n)}})}));
+    });
+    bool to_its_end = false;
+    const auto status = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, bool& whole) -> asio::awaitable<TurnEnd::Status> {
+            Agent* asking = nullptr;
+            auto services = r.services();
+            services.proven = [&asking, &whole] { return hangs(asking, whole); };
+            Agent agent(ex2, r.spec(), services);
+            asking = &agent;
+            const auto end = co_await agent.run("go");
+            co_return end.status;
+        }(ex, rig, to_its_end);
+    });
+    CHECK(status == TurnEnd::Status::cancelled);
+    CHECK_FALSE(to_its_end);
+}
+
+TEST_CASE("loop: near a cap the agent is told once to land what is proven", "[agent][loop]") {
+    // Seen: a feature built and green for $0.065, the other $0.70 of --max-cost spent on proving it
+    // once more, and nothing committed when the run was cut off.
+    Rig rig;
+    AgentSpec spec = rig.spec();
+    std::optional<Services::Cap> cap;
+    double step = 0;
+    std::optional<std::size_t> told; // before which request
+    SECTION("a fifth of --max-cost is left") {
+        cap = {.of = 1, .left = 0.5};
+        step = 0.0625;
+        told = 5; // at 0.1875
+    }
+    SECTION("earlier, when three more steps like the last would not fit") {
+        cap = {.of = 1, .left = 1};
+        step = 0.125;
+        told = 5; // at 0.375
+    }
+    SECTION("--max-turns") {
+        spec.max_turns = 10;
+        told = 7; // three are left
+    }
+    SECTION("no cap") {
+    }
+    SECTION("a worker is main's to stop") {
+        spec.role = "worker";
+        cap = {.of = 1, .left = 0.5};
+        step = 0.0625;
+    }
+    std::size_t asked = 0;
+    rig.provider.respond([&](const auto&) {
+        if (cap) {
+            cap->left -= step;
+        }
+        ++asked;
+        return FakeProvider::Reply(
+            asked < 8 ? calls({call(std::format("b{}", asked),
+                                    "bash",
+                                    {{"command", std::format("make t{}", asked)}})})
+                      : say("done"));
+    });
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "exit=0 (1 ms)"); });
+    run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  AgentSpec s,
+                  std::optional<Services::Cap>& now) -> asio::awaitable<void> {
+            auto services = r.services();
+            services.cap = [&now] { return now; };
+            Agent agent(ex2, std::move(s), services);
+            (void)co_await agent.run("build it");
+        }(ex, rig, spec, cap);
+    });
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 8);
+    const auto notes = [](const auto& req) {
+        return all_text(req.messages).contains("Commit what is proven (");
+    };
+    const auto first = std::ranges::find_if(reqs, notes);
+    CHECK((first == reqs.end()
+               ? std::nullopt
+               : std::optional(static_cast<std::size_t>(first - reqs.begin()))) == told);
+    const auto all = all_text(reqs.back().messages);
+    const auto at = all.find("Commit what is proven (");
+    CHECK((at == all.npos || all.find("Commit what is proven (", at + 1) == all.npos)); // once
+    // Seen: half a conversion committed to main, "unverified" by the agent's own words.
+    CHECK((at == all.npos || all.find("the rest stays uncommitted", at) != all.npos));
+}
+
+TEST_CASE("loop: a reply that was whole when the Esc came is counted", "[agent][loop]") {
+    Rig rig;
+    std::function<void()> esc;
+    rig.provider.respond([&esc](const auto&) {
+        esc();
+        return FakeProvider::Reply(say("The work is done.")); // 10 tokens, as each of its replies
+    });
+    const auto out = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, std::function<void()>& stop) -> asio::awaitable<std::int64_t> {
+            Agent agent(ex2, r.spec(), r.services());
+            stop = [&agent] { agent.cancel(); };
+            const auto end = co_await agent.run("go");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return agent.usage().out;
+        }(ex, rig, esc);
+    });
+    CHECK(out == 10); // failure first: 0, of a reply the vendor bills
+}
+
+TEST_CASE("loop: what the user read of a stopped reply is in the history of the next run",
+          "[agent][loop]") {
+    Rig rig;
+    HalfAnswer half;
+    const auto history = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, HalfAnswer& model) -> asio::awaitable<Messages> {
+            auto services = r.services();
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{model,
+                                 services.tools,
+                                 services.observer,
+                                 services.cwd,
+                                 services.scratch_dir,
+                                 services.inbox,
+                                 services.commands,
+                                 nullptr,
+                                 nullptr});
+            model.streamed = [&agent] { agent.cancel(); };
+            const auto end = co_await agent.run("write an essay");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return agent.history();
+        }(ex, rig, half);
+    });
+    // Failure first: "finish the essay from where it stopped" was answered with "what essay?".
+    REQUIRE(history.size() == 2);
+    CHECK(history[1].role == lol::provider::Role::assistant);
+    CHECK(text_of(history[1]) == "Chapter one. It was");
+    CHECK(history[1].stop == lol::provider::StopReason::max_tokens); // no whole answer
+}
+
+TEST_CASE("loop: thinking that is not bound to its prefix outlives new tools and a resume",
+          "[agent][loop]") {
+    auto thought = say("first");
+    thought.parts.insert(thought.parts.begin(), lol::provider::Thinking{"plain reasoning", ""});
+    Rig rig;
+    rig.provider.push(say("second"));
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Message before) -> asio::awaitable<void> {
+            Agent agent(ex2, r.spec(), r.services());
+            Messages history{user_message("one"), std::move(before)};
+            const bool restored = agent.restore(std::move(history)).has_value();
+            CHECK(restored);
+            (void)co_await agent.run("two");
+        }(ex, rig, thought);
+    });
+    // Failure first: a resumed run of any vendor's lost its train of thought.
+    CHECK(any_thinking(rig.provider.requests().at(0).messages));
 }

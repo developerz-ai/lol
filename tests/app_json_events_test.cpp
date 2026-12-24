@@ -1,12 +1,14 @@
 #include "lol/app/json_events.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/ui/report.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -175,6 +177,38 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     CHECK_FALSE(e.contains("continue")); // there is nothing to go on with
     s.events.done(1, "stopped by SIGTERM", "lol -p --resume=id:8 --json");
     CHECK(s.last().at("continue").as_string() == "lol -p --resume=id:8 --json");
+    CHECK_FALSE(s.last().contains("measured")); // it never began
+}
+
+TEST_CASE("app: the done event has what lol measured of the run, and what nobody knows", "[app]") {
+    Sink s;
+    lol::ui::Report report{
+        .elapsed = std::chrono::seconds{90},
+        .tokens = 1200,
+        .tokens_subs = 200,
+        .verified = {"TOKEN=sk-secret make test"},
+        .failed = {"make lint (exit 2)"},
+        .prs = {{.number = 7, .state = "merged", .url = "https://github.com/o/r/pull/7"},
+                {.number = 3, .state = "open", .repo = "team/lib"}},
+        .unknown = {"make e2e (result hidden: make e2e || true)"}};
+    s.events.done(0, "ok", {}, &report);
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
+    const auto done = s.last();
+    CHECK(done.at("measured") == boost::json::parse(R"j({
+        "elapsed_s": 90, "tokens": 1200, "tokens_subs": 200, "cost_usd": null,
+        "verified": ["TOKEN=«redacted» make test"], "failed": ["make lint (exit 2)"],
+        "unknown": ["make e2e (result hidden: make e2e || true)"],
+        "prs": [{"number": 7, "state": "merged", "url": "https://github.com/o/r/pull/7"},
+                {"number": 3, "state": "open", "repo": "team/lib"}]})j"));
+    report.cost = {.usd = 0.5, .estimated = true};
+    s.events.done(0, "ok", {}, &report);
+    CHECK(s.last().at("measured").at("cost_usd").as_double() == 0.5);
+    CHECK(s.last().at("measured").at("cost_estimated").as_bool());
+    CHECK_FALSE(s.last().at("measured").as_object().contains("timings"));
+    report.timings = {"KEY=sk-secret python3 report.py 34 s → 0.2 s"};
+    s.events.done(0, "ok", {}, &report);
+    CHECK(s.last().at("measured").at("timings") ==
+          boost::json::parse(R"(["KEY=«redacted» python3 report.py 34 s → 0.2 s"])"));
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
@@ -217,7 +251,7 @@ TEST_CASE("app: a character the provider splits over two deltas reaches --json w
     const lol::config::Scrubber scrubber{std::vector<std::string>{"Zq9wErTy7uIoPa5s"}};
     for (std::size_t cut = 0; cut <= text.size(); ++cut) {
         Sink s;
-        lol::app::JsonObserver json{s.events, {}};
+        lol::app::JsonObserver json{s.events};
         lol::app::Fanout fanout;
         fanout.scrub_with(scrubber);
         fanout.add(json);
@@ -230,6 +264,58 @@ TEST_CASE("app: a character the provider splits over two deltas reaches --json w
         }
         CHECK(got == text);
     }
+}
+
+TEST_CASE("app: every bill is one usage event, under the agent only when it bought its reply",
+          "[app]") {
+    Sink s;
+    lol::app::JsonObserver json{s.events};
+    lol::app::Ledger ledger(std::nullopt, {}, {});
+    ledger.tell([&json](const auto& bill) { json.on_spent(bill); });
+    const auto buy = [&ledger](std::string agent, std::string model, std::int64_t out, bool cut) {
+        ledger.on_usage({.agent = std::move(agent),
+                         .provider = "p",
+                         .model = std::move(model),
+                         .usage = {.in = 10, .out = out, .cache_read = 3, .cache_write = 2},
+                         .cost_usd = static_cast<double>(out),
+                         .estimated = cut});
+        return lol::provider::Usage{.in = 10, .out = out, .cache_read = 3, .cache_write = 2};
+    };
+    const auto bought = [&s] {
+        std::string out;
+        for (const auto& line : std::exchange(s.lines, {})) {
+            const auto e = boost::json::parse(line).as_object();
+            if (e.at("t").as_string() == "usage") {
+                out += std::format("{} {} {}{}; ",
+                                   std::string_view{e.at("agent").as_string()},
+                                   std::string_view{e.at("model").as_string()},
+                                   e.at("cost_usd").as_double(),
+                                   e.contains("cost_estimated") ? "~" : "");
+            }
+        }
+        return out;
+    };
+    (void)buy("main", "a", 1, true); // cut off: the reply is asked again
+    json.on_restart("main");
+    CHECK(bought().empty()); // a `usage` of main's here would end the text that is void
+    json.on_usage("main", "p/a", buy("main", "a", 2, false));
+    CHECK(bought() == "lol p/a 1~; main p/a 2; ");
+    (void)buy("judge", "j", 4, false);
+    (void)buy("pulse", "s", 5, false);
+    (void)buy("", "s", 6, false); // a page read for the web tool
+    CHECK(bought() == "judge p/j 4; pulse p/s 5; lol p/s 6; ");
+    (void)buy("main", "s", 7, false); // a summary
+    json.on_usage("worker:x", "p/w", buy("worker:x", "w", 8, false));
+    CHECK(bought() == "worker:x p/w 8; ");
+    (void)buy("worker:x", "w", 9, true); // stopped
+    json.on_agent("worker:x", "worker", lol::agent::AgentPhase::failed, "p/w", {});
+    CHECK(bought() == "lol p/w 9~; ");
+    (void)buy("main", "a", 10, false); // the reply that reached --max-cost
+    json.settle();
+    CHECK(bought() == "lol p/s 7; lol p/a 10; ");
+    json.settle();
+    CHECK(bought().empty());
+    CHECK(ledger.totals().cost_usd == 1 + 2 + 4 + 5 + 6 + 7 + 8 + 9 + 10);
 }
 
 TEST_CASE("app: a compaction is one --json event with the tokens before and after", "[app]") {

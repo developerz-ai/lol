@@ -1,6 +1,5 @@
 #include "lol/tools/mcp/client.hpp"
 
-#include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
@@ -31,7 +30,7 @@ std::vector<ToolDef> parse_tools(const json::array& tools, std::vector<std::stri
             d.description = std::string(desc->get_string());
         }
         const auto* schema = o.if_contains("inputSchema");
-        if (schema == nullptr) {
+        if (schema == nullptr || schema->is_null()) {
             d.input_schema = json::object{{"type", "object"}};
         } else if (schema->is_object()) {
             d.input_schema = schema->get_object();
@@ -65,14 +64,45 @@ std::string serialize_tools(const std::vector<ToolDef>& tools) {
 }
 
 std::expected<std::vector<ToolDef>, std::string> deserialize_tools(std::string_view json_text) {
-    boost::system::error_code ec;
-    const auto v = json::parse(json_text, ec);
-    if (ec || !v.is_array()) {
+    const auto v = parse_json(json_text);
+    if (!v || !v->is_array()) {
         return std::unexpected(std::string("cached tool list is not a JSON array"));
     }
     std::vector<std::string> dropped;
-    return parse_tools(v.get_array(), dropped);
+    return parse_tools(v->get_array(), dropped);
 }
+
+namespace {
+
+// `text` is `value`: the same JSON, however laid out, or a string's own characters.
+bool says(std::string_view text, const json::value& value) {
+    if (const auto* s = value.if_string(); s != nullptr && text == std::string_view(*s)) {
+        return true;
+    }
+    const auto v = parse_json(text);
+    return v && *v == value;
+}
+
+// The text parts hold all that `structured` does. FastMCP puts what is no object into one of one
+// key, `result`, and writes a list as one text per element.
+bool says_all(const std::vector<std::string_view>& texts, const json::value& structured) {
+    const auto one_says = [&texts](const json::value& v) {
+        return std::ranges::any_of(texts, [&v](std::string_view t) { return says(t, v); });
+    };
+    if (one_says(structured)) {
+        return true;
+    }
+    const auto* o = structured.if_object();
+    const auto* result = o != nullptr && o->size() == 1 ? o->if_contains("result") : nullptr;
+    if (result == nullptr) {
+        return false;
+    }
+    const auto* items = result->if_array();
+    return one_says(*result) ||
+           (items != nullptr && !items->empty() && std::ranges::equal(texts, *items, says));
+}
+
+} // namespace
 
 ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
     ToolResult r;
@@ -91,7 +121,10 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
         }
         text.append(s);
     };
-    if (const auto* content = o.if_contains("content"); content != nullptr && content->is_array()) {
+    const auto* structured = o.if_contains("structuredContent");
+    std::vector<std::string_view> texts;
+    const auto* content = o.if_contains("content");
+    if (content != nullptr && content->is_array()) {
         for (const auto& part : content->get_array()) {
             if (!part.is_object()) {
                 continue;
@@ -103,6 +136,7 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
             if (kind == "text") {
                 if (const auto* t = p.if_contains("text"); t != nullptr && t->is_string()) {
                     add(t->get_string());
+                    texts.emplace_back(t->get_string());
                 }
             } else if (kind == "image") {
                 const auto* data = p.if_contains("data");
@@ -116,6 +150,9 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
                                                      ? std::string(mime->get_string())
                                                      : std::string("image/png"),
                                    .base64 = std::string(data->get_string())};
+                if (image.media_type == "image/jpg") { // no registered type, and often written
+                    image.media_type = "image/jpeg";
+                }
                 if (!r.image) {
                     r.image = std::move(image);
                 } else if (more != nullptr) {
@@ -140,13 +177,16 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
                 if (const auto* u = p.if_contains("uri"); u != nullptr && u->is_string()) {
                     add(std::format("[resource {}]", std::string_view(u->get_string())));
                 }
+            } else {
+                add(std::format("[{} omitted]", kind.empty() ? "a part of no type" : kind));
             }
         }
     }
-    if (text.empty()) {
-        if (const auto* sc = o.if_contains("structuredContent")) {
-            text = json::serialize(*sc);
-        }
+    if (structured != nullptr && !structured->is_null() && !says_all(texts, *structured)) {
+        add(json::serialize(*structured));
+    }
+    if (content == nullptr && structured == nullptr && !o.empty()) {
+        add(json::serialize(o)); // of an older protocol, or no protocol's: as it came
     }
     r.content = std::move(text);
     return r;
@@ -207,6 +247,11 @@ Client::list_pages(Clock::time_point deadline) {
         // Always listed, even when capabilities.tools is {}: an empty object is valid and has
         // tools.
         auto page = co_await transport_->request("tools/list", std::move(params), deadline);
+        constexpr std::int64_t kNoSuchMethod = -32601;
+        if (!page && page.error().kind == RpcError::Kind::server &&
+            page.error().code == kNoSuchMethod && cursors.empty()) {
+            break;
+        }
         if (!page) {
             co_return std::unexpected(page.error());
         }

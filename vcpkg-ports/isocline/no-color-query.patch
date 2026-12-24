@@ -1,0 +1,30 @@
+isocline: nothing is asked of the terminal at the start on macOS. Applies after wcwidth.patch.
+
+Why: there alone upstream asks for the 16 colours (OSC 4) before the first prompt, and waits 0.2 s
+for the answer: the first key typed meanwhile was taken for it and lost, and the rest came late.
+isocline only mixes its own colours with them, and lol writes its colours itself.
+
+--- a/src/term.c
++++ b/src/term.c
+@@ -1028,19 +1028,8 @@
+     debug_msg("ioctl GIO_CMAP failed: entry 1: 0x%02x%02x%02x\n", cmap[3], cmap[4], cmap[5]);
+   }
+   #endif
+-  // this seems to be unreliable on some systems (Ubuntu+Gnome terminal) so only enable when known ok.
+-  #if __APPLE__
+-  // otherwise use OSC 4 escape sequence query
+-  if (tty_start_raw(term->tty)) {
+-    for(int i = 0; i < 16; i++) {
+-      uint32_t color;
+-      if (!term_esc_query_color_raw(term, i, &color)) break;
+-      debug_msg("term ansi color %d: 0x%06x\n", i, color);
+-      ansi256[i] = color;
+-    }
+-    tty_end_raw(term->tty);
+-  }
+-  #endif
++  // lol: no OSC 4 query, which upstream asks on macOS: a key typed before the answer is lost to it,
++  // and a terminal that gives none holds the first prompt up.
+ }
+ 
+ static void term_init_raw(term_t* term) {

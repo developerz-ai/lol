@@ -2,24 +2,41 @@ name: Bug
 description: Something in lol does not work
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Quickest way: run `lol bug "what went wrong"` (or type `/bug …` in lol). It fills in the title, the first field and the version, and writes a report file for the last field.
+  # `lol bug` fills in `what` and `version` by these ids (src/lol/app/bug_report.cpp, issue_link).
   - type: textarea
     id: what
     attributes:
       label: What happened
+      description: What lol did or printed. For a wrong result, what you had asked for too.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
       label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: The steps, from the start. If it happened once and you can't repeat it, say so and tell what you did just before.
+    validations:
+      required: true
   - type: input
     id: version
     attributes:
-      label: "`lol -v`"
+      label: Version and system
+      description: What `lol -v` prints, and your distribution.
+      placeholder: lol 1.4.0 · x86_64 · Ubuntu 24.04, or arm64 · macOS 26
     validations:
       required: true
   - type: textarea
     id: report
     attributes:
       label: Report file
-      description: "Run `lol bug` (or `/bug` in lol), look through the file it writes, and drop it here. Issues are public: take out anything you don't want to share."
+      description: "Drop the file `lol bug` wrote here (`~/.lol/reports/bug-….md`). It holds versions, how the last run ended and the known lines of lol's log, not your prompts or code. Issues are public: look through it first and take out what you don't want to share."

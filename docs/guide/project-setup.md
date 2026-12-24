@@ -91,7 +91,6 @@ A `config.toml` that does not parse changes nothing; lol says so once:
 ## What lol puts into your project
 - `tmp/lol/`, only if the project has a `tmp/` directory: logs and downloads. Otherwise they go to `~/.cache/lol/`. Files older than 7 days are deleted.
 - `.claude/worktrees/`, only with `lol -w` or when a run needs a second branch.
-
 - `docs/plans/`, for a big task: its plan, committed ([Big tasks](big-tasks.md#how-to-ask)).
 
 git does not see the first two: lol adds them to `.git/info/exclude`, and `/init` also writes them into your `.gitignore`, for your teammates.

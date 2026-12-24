@@ -6,6 +6,7 @@ You give lol one task, big or small, and walk away. These pages say how, and wha
 | You ask | Answer |
 |---|---|
 | Which provider and model? | Any provider you have a key for. lol starts on a strong coding model of it; `/model` changes that. [More](models-and-cost.md#which-model) |
+| I pay for several plans. Can it use them all? | Yes, behind one address: a router you host moves to the next plan when one hits its limit. [More](providers.md#pool-your-subscriptions-and-keys) |
 | What does it cost? | What your provider charges, and no limit unless you set one: `lol --max-cost 5`. Small fixes in one real test cost $0.08 to $0.73. [More](models-and-cost.md#what-a-task-costs) |
 | What happens when I walk away? | It works until a judge finds the task done, through outages and limits. It never asks once it has changed something. [More](long-runs.md) |
 | How do I steer it? | Type a line. It counts as part of the task. [More](big-tasks.md#step-in-or-stop-it) |
@@ -24,7 +25,8 @@ You give lol one task, big or small, and walk away. These pages say how, and wha
 | [Reviews and CI](reviews-and-ci.md) | know how a pull request gets merged, and when lol stops |
 | [Sessions](sessions.md) | go on later, or run several lols at once |
 | [Scripts](scripts.md) | run lol without a terminal |
-| [lol in CI](ci.md) | run lol as a GitHub Actions job |
+| [Ready-made scripts](recipes.md) | copy a nightly run, a pull request per issue, a cost report |
+| [lol in CI](ci.md) | label an issue and get a pull request, or run any task on GitHub Actions |
 | [Project setup](project-setup.md) | give lol your rules, commands, skills and MCP servers |
 | [When something goes wrong](trouble.md) | fix an error, find the log, report a bug, update, remove |
 | [Upgrading](upgrading.md) | see what a new version changes |

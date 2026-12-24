@@ -4,7 +4,7 @@
 
 int main() {
     int* block = new int[16]{}; // NOLINT(cppcoreguidelines-owning-memory)
-    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,clang-analyzer-unix.MismatchedDeallocator)
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,clang-analyzer-unix.MismatchedDeallocator,clang-diagnostic-mismatched-new-delete)
     delete block; // the planted mismatch
     return 0;
 }

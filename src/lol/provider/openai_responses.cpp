@@ -67,7 +67,11 @@ void append_assistant(boost::json::array& input, const Message& m, const Endpoin
         } else if (const auto* text = std::get_if<Text>(&part)) {
             if (!text->text.empty()) {
                 // Plain string content: an output_text item would also need its annotations.
-                led_to({{"role", "assistant"}, {"content", text->text}});
+                boost::json::object said{{"role", "assistant"}, {"content", text->text}};
+                if (replays && !text->phase.empty()) {
+                    said["phase"] = text->phase;
+                }
+                led_to(std::move(said));
             }
         } else if (const auto* call = std::get_if<ToolCall>(&part)) {
             led_to({{"type", "function_call"},
@@ -140,14 +144,12 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
         }
         body["tools"] = std::move(tools);
     }
-    if (const auto level = detail::effort(request.reasoning, endpoint.quirks.efforts);
+    if (const auto level = detail::effort(request, endpoint.quirks);
         !level.empty() && endpoint.quirks.thinking != ThinkingFormat::none) {
         body["reasoning"] = {{"effort", level}, {"summary", "auto"}};
     }
     const auto session = detail::session_of(endpoint, request);
-    if (endpoint.quirks.prompt_cache_key && !session.empty()) {
-        body["prompt_cache_key"] = session;
-    }
+    detail::add_cache_words(body, endpoint, request, session);
     detail::add_routing(body, endpoint);
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/responses"),
@@ -190,15 +192,18 @@ public:
         const auto type = json::string_at(*o, "type");
         if (type == "response.output_text.delta" || type == "response.refusal.delta") {
             refused_ = refused_ || type == "response.refusal.delta";
-            out.on_event(TextDelta{json::string_at(*o, "delta")});
+            out.on_event(TextDelta{.text = json::string_at(*o, "delta"), .phase = phase_});
         } else if (type == "response.reasoning_summary_text.delta" ||
                    type == "response.reasoning_text.delta") {
             out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta"),
                                        .block_start = !std::exchange(reasoning_open_, true)});
         } else if (type == "response.output_item.added") {
-            if (const auto* item = json::object_at(*o, "item");
-                item != nullptr && json::string_at(*item, "type") == "function_call") {
+            const auto* item = json::object_at(*o, "item");
+            const auto kind = item != nullptr ? json::string_at(*item, "type") : "";
+            if (kind == "function_call") {
                 start_call(*item, out);
+            } else if (kind == "message") {
+                phase_ = json::string_at(*item, "phase");
             }
         } else if (type == "response.function_call_arguments.delta") {
             if (auto* call = find(json::string_at(*o, "item_id"))) {
@@ -399,6 +404,7 @@ private:
 
     std::vector<Call> calls_{}; // in order, for finish()
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
+    std::string phase_{}; // of the message item that is streaming
     bool refused_ = false;
     bool done_ = false;
     bool reasoning_open_ = false; // the summary of a reasoning item is streaming

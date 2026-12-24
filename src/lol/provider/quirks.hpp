@@ -36,8 +36,9 @@ struct Quirks {
     MaxTokensField max_tokens_field = MaxTokensField::max_tokens;
     ThinkingFormat thinking = ThinkingFormat::openai;
     Efforts efforts = Efforts::low_medium_high;
-    bool developer_role = false;              // system prompt as role "developer"
-    bool usage_in_streaming = true;           // stream_options.include_usage
+    bool effort_none = false;       // effort "none" turns thinking off; else "low" is least
+    bool developer_role = false;    // system prompt as role "developer"
+    bool usage_in_streaming = true; // stream_options.include_usage
     bool non_null_assistant_content = false;  // "" instead of null on tool-call-only turns
     bool tools_with_tool_history = false;     // "tools": [] when history has tool calls
     bool tool_result_name = false;            // "name" on role "tool" messages
@@ -48,6 +49,7 @@ struct Quirks {
     bool reasoning_details = false;           // OpenRouter's signed reasoning, sent back as it came
     bool keep_thinking = false;               // thinking.clear_thinking: false (z.ai)
     bool prompt_cache_key = false;            // prompt_cache_key = the session key
+    bool cache_options = false;               // OpenAI's cache fields for a pays_to_cache() model
     bool cache_marks = false;                 // cache_control blocks for a model cached_by_mark()
     bool require_parameters = false;          // OpenRouter provider.require_parameters
     bool billed_cost = false; // usage.cost is what the call cost, in USD (OpenRouter)
@@ -78,9 +80,13 @@ enum class ThinkingForm : std::uint8_t {
 // dashscope, api.openai.com, localhost → vLLM/Ollama); anything else gets the generic set.
 [[nodiscard]] Quirks quirks_for_host(std::string_view host);
 
+// Whether a model's name says who makes it ("glm-5.4", "moonshotai/kimi-k3"), so that lol knows
+// what it needs: any of the vendors below.
+[[nodiscard]] bool says_vendor(std::string_view model);
+
 // `quirks` (the host's) as `model` needs them. A host lol does not know is a gateway: what counts
-// is the vendor that serves the model behind it, and only the model's name says who that is. A
-// known host keeps its own set.
+// is the vendor that serves the model behind it, as the model's name says it (Request::stands_for
+// where the gateway's own word is another). A known host keeps its own set.
 [[nodiscard]] Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view model);
 
 // The vendor caches this model's prompt where a `cache_control` block says so (Claude, and Qwen,
@@ -88,12 +94,17 @@ enum class ThinkingForm : std::uint8_t {
 // would buy nothing (OpenAI, z.ai, DeepSeek, Kimi, MiniMax), and Gemini pays to store each one.
 [[nodiscard]] bool cached_by_mark(std::string_view model);
 
+// GPT-5.6 and later: what is written to the cache costs a quarter more than plain input, and is
+// written unless the request says no.
+[[nodiscard]] bool pays_to_cache(std::string_view model);
+
 // Flips the flag a 400 body names as unsupported, or turns on what the body asks for:
 // reasoning_content back (and on every turn, when it was sent already), tools beside a tool
-// history, a name on tool results, an assistant turn after tool results. A refusal counts only for
-// a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions one lol
-// did not send teaches nothing. Returns true when something changed, so the caller may retry once
-// with the new set.
+// history, a name on tool results, an assistant turn after tool results. An effort of "none" that
+// is refused ("Reasoning is mandatory for this endpoint") is "low" from then on. A refusal counts
+// only for a parameter `sent` (the request body that got the 400) holds: a 400 that merely mentions
+// one lol did not send teaches nothing. Returns true when something changed, so the caller may
+// retry once with the new set.
 [[nodiscard]] bool learn_from_400(std::string_view body, std::string_view sent, Quirks& quirks);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);

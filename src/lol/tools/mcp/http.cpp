@@ -1,5 +1,6 @@
 #include "lol/tools/mcp/http.hpp"
 
+#include "lol/net/sse.hpp"
 #include "lol/tools/mcp/client.hpp"
 #include "lol/tools/web/http.hpp"
 
@@ -8,12 +9,17 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/json/parse.hpp>
+#include <boost/json/error.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <format>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <memory_resource>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -127,6 +133,39 @@ std::string header_of(const web::HttpResponse& r, std::string_view name) {
     return {};
 }
 
+// A message, or each of a batch of them, which protocol 2025-03-26 allows.
+void add_messages(json::value v, std::vector<json::value>& to) {
+    if (auto* batch = v.if_array(); batch != nullptr) {
+        std::ranges::move(*batch, std::back_inserter(to));
+    } else {
+        to.push_back(std::move(v));
+    }
+}
+
+// True of a body once one of its events answers request `id`: some servers hold the stream open
+// after it, and the call waited out its time. Each piece is read once; JSON has no event.
+std::function<bool(std::string_view)> answer_to(std::int64_t id) {
+    return [id, seen = 0UZ, events = std::make_shared<net::SseParser>()](
+               std::string_view body) mutable {
+        events->feed(body.substr(std::exchange(seen, body.size())));
+        for (auto event = events->next(); event && *event; event = events->next()) {
+            std::vector<json::value> messages;
+            if (auto v = parse_json((*event)->data)) {
+                add_messages(std::move(*v), messages);
+            } else if (id_of_deep((*event)->data) == id) {
+                return true;
+            }
+            if (std::ranges::any_of(messages, [id](const json::value& m) {
+                    const auto in = classify(m);
+                    return in && in->kind == Incoming::Kind::response && id_of(in->id) == id;
+                })) {
+                return true;
+            }
+        }
+        return false;
+    };
+}
+
 class HttpTransport final : public Transport {
 public:
     HttpTransport(web::Http& http, ServerConfig config)
@@ -145,7 +184,8 @@ public:
         bool cancelled = false;
         try {
             sent = co_await post(json::serialize(make_request(id, method, std::move(params))),
-                                 deadline);
+                                 deadline,
+                                 answer_to(id));
         } catch (const boost::system::system_error& e) {
             if (e.code() != asio::error::operation_aborted) {
                 throw;
@@ -173,29 +213,26 @@ public:
         // Responses may come as a JSON object, a batch array, or SSE events; notifications ride
         // along.
         std::vector<json::value> messages;
+        bool too_deep = false;
         if (iequals(header_of(*resp, "content-type").substr(0, 17), "text/event-stream")) {
             for (const auto& data : sse_data(resp->body)) {
-                boost::system::error_code ec;
-                auto v = json::parse(data, ec);
-                if (!ec) {
-                    messages.push_back(std::move(v));
+                if (auto v = parse_json(data)) {
+                    add_messages(std::move(*v), messages);
+                } else {
+                    too_deep = too_deep || v.error() == json::error::too_deep;
                 }
             }
         } else {
-            boost::system::error_code ec;
-            auto v = json::parse(resp->body, ec);
-            if (ec) {
+            auto v = parse_json(resp->body);
+            if (!v) {
                 co_return std::unexpected(RpcError{
                     .kind = RpcError::Kind::transport,
-                    .message = std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
+                    .message =
+                        v.error() == json::error::too_deep
+                            ? std::format("{}: {}", label_, kTooDeep)
+                            : std::format("{}: not JSON ({} bytes)", label_, resp->body.size())});
             }
-            if (v.is_array()) {
-                for (auto& m : v.get_array()) {
-                    messages.push_back(std::move(m));
-                }
-            } else {
-                messages.push_back(std::move(v));
-            }
+            add_messages(std::move(*v), messages);
         }
         std::optional<std::expected<json::value, RpcError>> answer;
         for (const auto& m : messages) {
@@ -216,6 +253,10 @@ public:
                     answer = std::move(in->result);
                 }
             }
+        }
+        if (!answer && too_deep) {
+            co_return std::unexpected(RpcError{.kind = RpcError::Kind::transport,
+                                               .message = std::format("{}: {}", label_, kTooDeep)});
         }
         if (!answer) {
             co_return std::unexpected(
@@ -322,13 +363,16 @@ private:
     // One POST, bounded by the absolute deadline (a server that trickles bytes cannot hold it past
     // the deadline: the idle timeout alone would let it).
     boost::asio::awaitable<std::expected<web::HttpResponse, RpcError>>
-    post(std::string body, Clock::time_point deadline) {
+    post(std::string body,
+         Clock::time_point deadline,
+         std::function<bool(std::string_view)> enough = {}) {
         web::HttpRequest req{.method = "POST",
                              .url = config_.url,
                              .headers = base_headers(),
                              .body = std::move(body)};
         req.idle_timeout =
             std::max(milliseconds(1), duration_cast<milliseconds>(deadline - Clock::now()));
+        req.enough = std::move(enough);
         const bool had_session = !session_.empty();
         asio::steady_timer timer(co_await asio::this_coro::executor, deadline);
         auto raced = co_await (http_.request(std::move(req)) ||
@@ -360,7 +404,7 @@ private:
         }
         if (resp->status >= 400) {
             // Another agent may have logged in to it with OAuth, which lol does not do.
-            last_error_ =
+            auto why =
                 resp->status == 401
                     ? std::format("{}: HTTP 401: it wants a login (fix: give it a token, headers: "
                                   "{{\"Authorization\": \"Bearer ${{TOKEN}}\"}} in .mcp.json)",
@@ -369,8 +413,14 @@ private:
                                   label_,
                                   resp->status,
                                   resp->body.size());
+            // Too many requests, or a gateway whose server is busy: the session, and what the
+            // server holds for it, is still there.
+            constexpr std::array kBusy{429, 502, 503, 504};
+            if (!std::ranges::contains(kBusy, resp->status)) {
+                last_error_ = why;
+            }
             co_return std::unexpected(
-                RpcError{.kind = RpcError::Kind::transport, .message = last_error_});
+                RpcError{.kind = RpcError::Kind::transport, .message = std::move(why)});
         }
         co_return std::move(*resp);
     }
@@ -392,40 +442,16 @@ private:
 } // namespace
 
 std::vector<std::string> sse_data(std::string_view body) {
+    // No event is larger than the body, so none is refused for its size.
+    net::SseParser parser(std::pmr::get_default_resource(), body.size() + 1);
     std::vector<std::string> out;
-    std::string data;
-    bool has_data = false;
-    auto flush = [&] {
-        if (has_data) {
-            out.push_back(std::move(data));
-        }
-        data.clear();
-        has_data = false;
-    };
-    while (!body.empty()) {
-        const auto nl = body.find('\n');
-        auto line = body.substr(0, nl);
-        body = nl == std::string_view::npos ? std::string_view{} : body.substr(nl + 1);
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        if (line.empty()) {
-            flush();
-            continue;
-        }
-        if (line.starts_with("data:")) {
-            auto v = line.substr(5);
-            if (!v.empty() && v.front() == ' ') {
-                v.remove_prefix(1);
-            }
-            if (has_data) {
-                data.push_back('\n');
-            }
-            data.append(v);
-            has_data = true;
-        }
+    parser.feed(body);
+    for (auto event = parser.next(); event && *event; event = parser.next()) {
+        out.emplace_back((*event)->data);
     }
-    flush();
+    if (const auto last = parser.finish(); last && *last) { // without its closing blank line
+        out.emplace_back((*last)->data);
+    }
     return out;
 }
 

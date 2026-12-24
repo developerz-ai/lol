@@ -8,7 +8,9 @@
 
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <filesystem>
@@ -18,6 +20,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <vector>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -193,6 +197,89 @@ TEST_CASE("e2e: a run that stops to ask on a terminal rings, and its title says 
     CHECK_FALSE(child->out().contains("next: ")); // the questions end with it
 }
 
+TEST_CASE("e2e: in a GitHub Actions job the questions are an annotation, and only there", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0",
+                      "ask",
+                      R"j({"questions":[{"q":"Keep 100% of the rows?\nThey cost.",)j"
+                      R"j("options":["yes","no"]},{"q":"Which host?","options":[)j"
+                      R"j("Pages","Netlify"]}]})j"}}});
+    auto r = rig(model);
+    const auto own = r.world.run(r.repo.root(), {"-p", "a bigger goal"});
+    REQUIRE(own.has_value());
+    CHECK_FALSE(own->err.contains("::error"));
+
+    r.world.set("GITHUB_ACTIONS=true");
+    for (const auto& args : {std::vector<std::string>{"-p", "a bigger goal"},
+                             std::vector<std::string>{"-p", "--json", "a bigger goal"}}) {
+        const auto job = r.world.run(r.repo.root(), args);
+        REQUIRE(job.has_value());
+        INFO(show(*job));
+        CHECK(job->exit.code == 4);
+        // On stderr, which the runner reads too: stdout is the report's or the stream's.
+        CHECK(job->err.contains("\n::error title=lol stopped to ask::1. Keep 100%25 of the rows?"));
+        CHECK(job->err.contains("%0A   options: yes (recommended) · no%0A2. Which host?%0A"));
+        CHECK(job->err.contains(" · Netlify\n"));
+        CHECK_FALSE(job->out.contains("::error"));
+    }
+
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    CHECK(done->exit.code == 0);
+    CHECK_FALSE(done->err.contains("::error"));
+}
+
+TEST_CASE("e2e: a run says on stderr what it took, once, however it ended", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10'000); // 162 tokens a call (support/anthropic_sse.cpp): $1.62
+    const auto r = rig(model);
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->err.starts_with("lol: done · "));
+    CHECK(done->err.ends_with(" · $3.24 · 324 tok\n"));
+    CHECK_FALSE(done->out.contains(" tok"));
+
+    const auto json = r.world.run(r.repo.root(), {"-p", "--json", "a goal"});
+    REQUIRE(json.has_value());
+    CHECK_FALSE(json->err.contains(" tok")); // the last `status` says it
+
+    model.main({{Call{"t0", "ask", kTwo}}});
+    const auto asks = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(asks.has_value());
+    INFO(show(*asks));
+    CHECK(asks->err.starts_with("lol: stopped · "));
+    CHECK(asks->err.contains(" · $1.62 · 162 tok\n"));
+
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    CHECK(cut->out.contains("so far · ")); // it stands in the report already
+    CHECK_FALSE(cut->err.contains(" tok"));
+}
+
+TEST_CASE("e2e: in a GitHub Actions job a refused key is an annotation too", "[e2e]") {
+    ScriptedModel model{kModel};
+    auto r = rig(model, [answer = model.responder()](const HttpRequest& request) {
+        return request.method == "GET"
+                   ? answer(request)
+                   : HttpResponse{.status = 401,
+                                  .body = R"({"type":"error","error":{"message":"KEY-IS-OFF"}})"};
+    });
+    r.world.set("GITHUB_ACTIONS=true");
+    const auto job = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(job.has_value());
+    INFO(show(*job));
+    CHECK(job->exit.code == 2);
+    CHECK(job->err.contains("\n::error title=lol needs a person::"));
+    CHECK(line_after(job->err, "::error title=lol needs a person::").contains("KEY-IS-OFF"));
+}
+
 TEST_CASE("e2e: a finished run asks for nothing: no bell and nothing to run next", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Say{report("BUILT")}}});
@@ -225,7 +312,8 @@ TEST_CASE("e2e: `timeout` signals twice: the run still reports what it did, and 
     CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
     const auto done = last(child->out(), "done");
     const std::string report{done.at("report").as_string()};
-    CHECK(report.starts_with("stopped by SIGTERM · "));
+    CHECK(report.starts_with("stopped by SIGTERM\n\n"));
+    CHECK(report.contains("\nso far · "));
     CHECK(report.contains("changed   new.txt"));
     CHECK(done.at("continue").as_string() == "lol -p --resume=id:1 --json");
     CHECK(child->err().contains("next: lol -p --resume=id:1 --json\n"));
@@ -258,7 +346,7 @@ TEST_CASE("e2e: a run stopped while its quota is out says what it was waiting fo
     child->signal(SIGTERM);
     REQUIRE(child->wait(30s).has_value());
     INFO(child->out());
-    CHECK(child->out().starts_with("stopped by SIGTERM · "));
+    CHECK(child->out().starts_with("stopped by SIGTERM\n\n"));
     CHECK(child->out().contains("waiting   out of quota until "));
 }
 
@@ -314,4 +402,204 @@ TEST_CASE("e2e: a worktree the model opened by itself is named at the end", "[e2
     CHECK(ran->exit.code == 0);
     CHECK(
         ran->out.contains("Not in this checkout: .claude/worktrees/x on feat/x: 1 commit not in "));
+}
+
+namespace {
+
+// A logged-in gh. `$PR` in the test's shell line is #7, which GitHub merges as soon as it is asked
+// to; the answer to a GraphQL call says so.
+std::filesystem::path merging_gh(const std::filesystem::path& home) {
+    const auto bin = home / "gh-bin";
+    std::filesystem::create_directories(bin);
+    std::ofstream(bin / "gh") << R"sh(#!/bin/sh
+at="$(dirname "$0")/merged"
+case "$*" in
+'auth token'*) echo not-a-token ;;
+'pr merge '*) date -u +%FT%TZ > "$at" ;;
+*graphql*) printf '{"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":"acme/calc",' &&
+    printf '"merged":{"nodes":[{"number":7,"state":"MERGED","mergedAt":"%s",' "$(cat "$at")" &&
+    printf '"url":"https://github.com/acme/calc/pull/7","headRefOid":"abc",' &&
+    printf '"mergedBy":{"login":"me"},"author":{"login":"mate"}}]}}}}' ;;
+*) exit 1 ;;
+esac
+)sh";
+    std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
+    return bin;
+}
+
+} // namespace
+
+TEST_CASE("e2e: the end of a run tells what its shell lines hid, or that nobody knows", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"printf 'test:\\n\\ttrue\\n' > Makefile"})"}},
+                {Call{"t1", "bash", R"({"command":"make test || true"})"}},
+                {Call{"t2", "bash", R"({"command":"PR=7; gh pr merge \"$PR\" --squash | cat"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    auto r = rig(std::move(model));
+    REQUIRE(r.repo.git({"remote", "add", "origin", "https://github.com/acme/calc.git"}));
+    r.world.path_first(merging_gh(r.world.home()));
+    const auto done = r.world.run(r.repo.root(), {"-p", "--json", "land it"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    const auto measured = last(done->out, "done").at("measured").as_object();
+    CHECK(measured.at("unknown") ==
+          boost::json::parse(R"j(["make test (result hidden: make test || true)"])j"));
+    CHECK(measured.at("prs") ==
+          boost::json::parse(R"([{"number":7,"state":"merged",)"
+                             R"("url":"https://github.com/acme/calc/pull/7"}])"));
+}
+
+TEST_CASE("e2e: without a login a merge nobody can follow is said to be unknown", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true || gh pr merge \"$PR\" --squash"})"}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto done = r.world.run(r.repo.root(), {"-p", "land it"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->err.starts_with(
+        "unknown   whether a PR was merged: true || gh pr merge \"$PR\" --squash\nlol: done · "));
+}
+
+TEST_CASE("e2e: a run cut short says how far it came, then what is not committed", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"for i in 1 2 3 4 5; do rm test_$i.py; done"})"}},
+                {Say{report("BUILT")}}});
+    const auto r = rig(std::move(model));
+    for (const auto* const n : {"1", "2", "3", "4", "5"}) {
+        std::ofstream(r.repo.root() / std::format("test_{}.py", n))
+            << std::format("def test_{0}():\n    assert fee({0}) == {0}\n", n);
+    }
+    REQUIRE(r.repo.git({"add", "-A"}));
+    REQUIRE(r.repo.git({"commit", "-qm", "tests"}));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    const auto at = [&cut](std::string_view text) {
+        const auto found = cut->out.find(text);
+        CHECK(found != std::string::npos);
+        return found;
+    };
+    CHECK(cut->out.starts_with("stopped: --max-turns 1 reached\n\n"));
+    CHECK(at("\nso far · ") < at("\nChanged, not committed: test_1.py"));
+    CHECK(at("\nChanged, not committed: ") < at("\nGate loosened by this run:\n"));
+    CHECK(at("… and ") > at("Gate loosened"));
+    const auto gate = cut->out.substr(at("Gate loosened"));
+    CHECK(std::ranges::count(gate, '\n') <= 5); // the head, three of them, how many more
+}
+
+TEST_CASE("e2e: in a folder without git nothing is said to be not committed", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0", "bash", R"({"command":"echo 1 > hours.csv"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    std::filesystem::remove_all(r.repo.root() / ".git");
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(std::filesystem::exists(r.repo.root() / "hours.csv"));
+    CHECK_FALSE(done->out.contains("not committed"));
+}
+
+TEST_CASE("e2e: a commit that was not pushed is told, to the judge as well", "[e2e]") {
+    const auto [prompt, then, told] =
+        GENERATE(std::tuple{"add a file", "true", true},
+                 std::tuple{"add a file", "git push -q origin HEAD", false},
+                 std::tuple{"add a file, but do not push", "true", false});
+    CAPTURE(prompt, then);
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0",
+               "bash",
+               std::format(R"({{"command":"echo x > a.txt; git add a.txt; git commit -qm a; {}"}})",
+                           then)}},
+         {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    auto provider = FakeProvider::start(model.responder());
+    REQUIRE(provider.has_value());
+    const auto repo = FixtureRepo::create("calc", {.with_origin = true});
+    REQUIRE(repo.has_value());
+    const LolWorld world{(*provider)->base_url()};
+    const auto done = world.run(repo->root(), {"-p", prompt});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(done->out.contains("\nCommitted, not pushed: ") == told);
+    CHECK(done->out.contains(", origin).") == told);
+    const auto asked = (*provider)->requests();
+    CHECK(std::ranges::any_of(asked, [](const HttpRequest& q) {
+              return q.body.contains("Committed, not pushed: ");
+          }) == told);
+}
+
+TEST_CASE("e2e: a run that --max-cost cut short says so in its report", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    model.priced(10'000); // $1.62 a call
+    const auto r = rig(std::move(model));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-cost", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    CHECK(cut->exit.code == 3);
+    CHECK(cut->out.starts_with("stopped: --max-cost reached\n\n"));
+    CHECK(cut->err.contains("lol: stopped at a budget cap (--max-cost)\n"));
+}
+
+namespace {
+
+// A checkout with a database that git ignores and that has data in it.
+Rig with_data(ScriptedModel model) {
+    auto r = rig(std::move(model));
+    std::filesystem::create_directories(r.repo.root() / ".git/info");
+    std::ofstream(r.repo.root() / ".git/info/exclude") << "*.sqlite\n";
+    std::filesystem::create_directories(r.repo.root() / "instance");
+    std::ofstream(r.repo.root() / "instance/app.sqlite") << std::string{"SQLite format 3\0", 16};
+    return r;
+}
+
+constexpr std::string_view kData = "Database files changed since this run began: ";
+
+} // namespace
+
+TEST_CASE("e2e: a database that the run changed is named, also one git ignores", "[e2e]") {
+    const auto [command, told] =
+        GENERATE(std::tuple{"printf x >> instance/app.sqlite", "instance/app.sqlite."},
+                 std::tuple{"rm instance/app.sqlite", "instance/app.sqlite (deleted)."},
+                 std::tuple{"cat instance/app.sqlite > /dev/null", ""},
+                 std::tuple{"cp instance/app.sqlite new.sqlite", ""});
+    CAPTURE(command);
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "bash", std::format(R"({{"command":"{}"}})", command)}},
+                {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = with_data(std::move(model));
+    const auto done = r.world.run(r.repo.root(), {"-p", "a goal"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    const std::string_view row{told};
+    CHECK(done->out.contains(std::string{kData} + told) == !row.empty());
+    CHECK(done->out.contains(kData) == !row.empty());
+}
+
+TEST_CASE("e2e: a database deleted before a run stopped is named when it goes on", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0", "bash", R"({"command":"rm instance/app.sqlite"})"}}, {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = with_data(std::move(model));
+    const auto cut = r.world.run(r.repo.root(), {"-p", "--max-turns", "1", "a goal"});
+    REQUIRE(cut.has_value());
+    INFO(show(*cut));
+    REQUIRE(cut->exit.code == 3);
+    const auto done = r.world.run(r.repo.root(), {"-p", "-c"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->out.contains(std::string{kData} + "instance/app.sqlite (deleted)."));
 }

@@ -27,7 +27,7 @@ A timeout, a silence window, a busy wait, a flush: production passes the real va
 | a command that must go on only when the test says so | none needed: it reads a fifo | `TalkPipe` (`tools_fakes.hpp`): `read -r _ < '<path>'` in the script, `say("\n")` in the test |
 | another thread's work | none needed | `poll_until()` (same header) on the state itself, never a fixed sleep |
 
-A case that stays long because its input is big is tagged `[slow]`: the inner loop leaves it out, and the gate starts it first.
+A case that stays long because its input is big is tagged `[slow]`: the inner loop leaves it out, and the gate starts it first. A random walk has two cases: a few seeds in a few seconds, and the long form tagged `[slow][nightly]`, which only CI's nightly and a run by hand take (`bin/test -L nightly`). What failed once becomes a fixed case: its input, not its seed, which means something else once the generator changes. One dice roll per statement, or GCC and Clang build different inputs from one seed. At most 60 s each under ASan.
 
 ## Rules
 1. A double goes behind the smallest interface the code already has. Do not add an interface only for a test when a function parameter would do.

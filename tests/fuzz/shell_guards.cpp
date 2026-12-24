@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     // NOLINTNEXTLINE(*-reinterpret-cast): libFuzzer hands bytes
@@ -15,6 +17,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // No repo root: nothing on disk is read; the parsing is what is fuzzed.
     (void)guards::inspect_command(command, guards::Where{});
     (void)guards::command_words(command);
-    (void)guards::commit_scope(command);
+    (void)guards::git_stops(command);
+    const std::vector<std::string> words{"git", "commit", std::string(command)};
+    (void)guards::read_git(words, "/");
     return 0;
 }

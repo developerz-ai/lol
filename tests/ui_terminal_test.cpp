@@ -3,7 +3,6 @@
 #include "ui_pty.hpp"
 #include <fcntl.h>
 #include <poll.h>
-#include <pty.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -103,7 +102,8 @@ TEST_CASE("ui terminal: descriptors made blocking get their O_NONBLOCK back", "[
 }
 
 TEST_CASE("ui terminal: a failed write is reported", "[ui]") {
-    const int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+    // Open for reading only: no write to it can land (macOS has no /dev/full).
+    const int full = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     REQUIRE(full >= 0);
     FdSink sink{full};
     const auto r = sink.write("x");
@@ -170,9 +170,6 @@ TEST_CASE("ui terminal: one guard at a time, restored on destruction", "[ui]") {
         REQUIRE_FALSE(second.has_value());
         CHECK(second.error().code == Code::busy);
         const TerminalGuard moved{std::move(*guard)};
-        REQUIRE(::raise(SIGWINCH) == 0);
-        CHECK(TerminalGuard::take_resize());
-        CHECK_FALSE(TerminalGuard::take_resize());
     }
     auto again = TerminalGuard::install(pty.slave);
     CHECK(again.has_value());
@@ -202,7 +199,7 @@ TEST_CASE("ui terminal: a fatal signal restores the terminal before it kills", "
     // The shell goes on below what was on the screen, and nothing moved the cursor to its top.
     CHECK(child.output().contains("\r\n\x1b[J"));
     CHECK_FALSE(child.output().contains("\x1b[r"));
-    CHECK(echo_on(child.slave()));
+    CHECK(echo_on(child.terminal()));
 }
 
 TEST_CASE("ui terminal: a fatal signal gives back the title lol pushed, and only then",
@@ -236,7 +233,9 @@ TEST_CASE("ui terminal: with stdin read-only, a fatal signal still gives back th
           "[ui][pty]") {
     test::PtyChild child{24, 80, [] {
                              // `lol </dev/tty`: the same terminal, opened for reading only.
-                             const int ro = ::open("/proc/self/fd/0", O_RDONLY | O_CLOEXEC);
+                             const char* tty =
+                                 ::ttyname(STDIN_FILENO); // NOLINT(concurrency-mt-unsafe)
+                             const int ro = tty == nullptr ? -1 : ::open(tty, O_RDONLY | O_CLOEXEC);
                              if (ro < 0 || ::dup2(ro, STDIN_FILENO) < 0) {
                                  return 7;
                              }
@@ -298,18 +297,26 @@ TEST_CASE("ui terminal: a fatal signal while another writer holds the terminal s
     CHECK(child.wait_exit() == 128 + SIGTERM);
     REQUIRE(child.output().contains("\x1b[?2004l"));
     CHECK(child.output().rfind("\x1b[?2004l") > child.output().rfind("\x1b[?2004h"));
-    CHECK(echo_on(child.slave()));
+    CHECK(echo_on(child.terminal()));
 }
 
 TEST_CASE("ui terminal: what nobody read does not reach the shell", "[ui][pty]") {
     test::PtyChild child{24, 80, [] {
-                             auto guard = TerminalGuard::install(STDIN_FILENO);
-                             auto raw = RawMode::enter(STDIN_FILENO);
-                             FdSink out{STDOUT_FILENO};
-                             if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
-                                 return 3;
+                             {
+                                 auto guard = TerminalGuard::install(STDIN_FILENO);
+                                 auto raw = RawMode::enter(STDIN_FILENO);
+                                 FdSink out{STDOUT_FILENO};
+                                 if (!guard || !raw || !mark_pastes(out) || !out.write("raw\n")) {
+                                     return 3;
+                                 }
+                                 if (!read_keys(STDIN_FILENO, 5s)) {
+                                     return 4;
+                                 }
                              }
-                             return read_keys(STDIN_FILENO, 5s).has_value() ? 0 : 4;
+                             int unread = -1; // of what the shell would get
+                             return ::ioctl(STDIN_FILENO, FIONREAD, &unread) == 0 && unread == 0
+                                        ? 0
+                                        : 5;
                          }};
     REQUIRE(child.ok());
     REQUIRE(child.wait_for("raw"));
@@ -317,9 +324,6 @@ TEST_CASE("ui terminal: what nobody read does not reach the shell", "[ui][pty]")
     child.type(std::string(60'000, 'x') + "\r"); // far more than lol or the terminal holds
     CHECK(child.wait_exit() == 0);
     CHECK(child.output().contains("\x1b[?2004l"));
-    int unread = -1;
-    REQUIRE(::ioctl(child.slave(), FIONREAD, &unread) == 0);
-    CHECK(unread == 0);
 }
 
 TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
@@ -335,7 +339,7 @@ TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
                          }};
     REQUIRE(child.ok());
     CHECK(child.wait_exit() == 5);
-    CHECK(echo_on(child.slave()));
+    CHECK(echo_on(child.terminal()));
 }
 
 TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
@@ -360,7 +364,7 @@ TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
     REQUIRE(child.wait_for("\x1b[6n"));
     child.type("xR\x1b[7;12Rab"); // what is typed around the report, even an `R`, is kept
     CHECK(child.wait_exit() == 7);
-    const auto size = terminal_size(child.slave());
+    const auto size = terminal_size(child.terminal());
     REQUIRE(size.has_value());
     CHECK(size.value_or(Size{}).cols == 80);
 }

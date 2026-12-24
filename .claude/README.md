@@ -22,7 +22,7 @@ The logic is Bun TypeScript in `scripts/` (tests beside each module); `bin/*` ar
 | after pushing | `bin/pr-wait <pr>`: one call, no `until gh pr checks; sleep` loops; prints a `pr_status` verdict (green · pending · failing · infra · threads · unmergeable · stalled) |
 | answer review threads | `bin/pr-reply <pr> --file replies.json` (`[{"thread": <id>, "body": "…"}]`): one GraphQL mutation per 10 replies, then one to resolve; backoff on GitHub's secondary rate limit. Never one REST call per reply |
 | replied to every review thread | `bin/pr-resolve <pr>` (`--list` shows the open ones), batched the same way |
-| before opening the PR | `bin/revert-guard` (also a CI job): fails when the merge would delete lines main added since your branch forked; rebase and keep them, or `revert-ok: <reason>` in the PR body |
+| before opening the PR | `bin/revert-guard` (also a CI job): fails when the merge would delete lines main added since your branch forked; rebase and keep them, or `revert-ok: <reason>` in a commit message |
 | several PRs in flight that depend on each other | `bin/integrate` (or `bin/integrate <branches>`) before merging any |
 
 `bin/pr-wait`, `bin/pr-reply`, `bin/pr-resolve` and `bin/pr-merge` speak the vocabulary of lol's own forge tools (`pr_status`, `pr_wait`, `pr_threads`, `pr_reply`, `pr_merge`; docs/idea/15-contracts.md § 3b), so an agent working on lol and lol itself read a PR the same way.

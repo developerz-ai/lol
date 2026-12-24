@@ -60,6 +60,15 @@ std::string home_dir() {
     return home == nullptr ? std::string{} : std::string{home};
 }
 
+asio::awaitable<std::vector<tools::CheckRecord>>
+receipts_now(asio::awaitable<std::vector<CheckList::Check>> checks,
+             std::vector<std::string> gates,
+             std::string home,
+             std::function<std::string(std::string_view)> scrub) {
+    const auto now = co_await std::move(checks);
+    co_return receipts(now, gates, home, scrub);
+}
+
 // A kill -9 cannot unlink its session lock file; the flock went with the process. Files no
 // live lol holds are removed so ~/.lol/locks only lists live sessions. The removal takes the
 // lock first and unlinks under it (SessionLock's own release), so a resume that locks the file
@@ -389,7 +398,8 @@ std::expected<void, Error> Session::open_config() {
     }
     if (!launch_.run.worktree.empty()) {
         if (repo_root_.empty()) {
-            return std::unexpected(setup_error("-w needs a git repository", "cd into the repo"));
+            return std::unexpected(
+                setup_error("-w needs a git repository", "cd into it, or: git init"));
         }
         if (auto ok = check_worktree_name(launch_.run.worktree, *scrubber_); !ok) {
             return std::unexpected(std::move(ok.error()));
@@ -457,18 +467,21 @@ CommandOwner Session::harness_owner() {
 // The git and gh processes the first request waits for (settle_probes), started side by side as
 // soon as the checkout is known.
 void Session::probe_repo() {
+    if (tools::find_program("git").empty()) {
+        warnings_.push_back("git is not installed: no branches, commits or pull requests until it "
+                            "is (your package manager calls it git)");
+    }
     const auto owner = harness_owner();
     shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), kCommandTimeout, owner);
     probe_shell_ = std::make_unique<ProcessShell>(blocking_.get_executor(), probe_limit(), owner);
     repo_probe_.environment = start(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
     if (!repo_root_.empty()) {
-        // gh takes 100 ms to say it is logged in: the first request goes by its answer at the last
-        // start. Logged out since, gh's own error tells the model; logged in, at_main_step() offers
-        // the pr tools.
+        // gh takes 100 ms to say it is logged in: where it was at the last start, the first request
+        // does not wait for it. Logged out since, gh's own error tells the model.
         {
             const std::scoped_lock lock(db_mutex_);
             const auto before = store::kv::get(*db_, forge_key(repo_root_));
-            if (before) { // else gh is waited for, as the first time
+            if (before) {
                 if (const auto& answer = *before; answer) {
                     forge_before_ = *answer == "1";
                 }
@@ -509,10 +522,12 @@ bool Session::settle_probes() {
         return false;
     }
     if (auto& forge = repo_probe_.forge; forge.valid()) {
-        if (!forge_before_ && !came(forge)) {
-            return false;
-        }
-        if (forge.wait_for(std::chrono::seconds{0}) == std::future_status::ready) {
+        // A no is asked again each time, and waited for: the user may have logged in since, as the
+        // last report told them to.
+        if (!forge_) {
+            if (!came(forge)) {
+                return false;
+            }
             forge_ = forge.get();
         }
     }
@@ -538,6 +553,9 @@ std::expected<void, Error> Session::open_net() {
             cancel();
         },
         [this](const provider::UsageRecord& r) {
+            if (staffed_) { // made after this, and before anything is billed
+                staffed_->on_usage(r);
+            }
             const std::scoped_lock lock(db_mutex_);
             if (session_id_ == 0) {
                 return;
@@ -645,10 +663,10 @@ std::expected<void, Error> Session::open_tools() {
         .scrubber = [this]() -> const config::Scrubber* { return scrubber_.operator->(); },
         .checks =
             [this, home = home_dir()] {
-                return receipts(facts_->checks(), // there before any agent is
-                                tool_services_->bash.gate_commands,
-                                home,
-                                [this](std::string_view s) { return scrubber_->scrub(s); });
+                return receipts_now(checks_now(facts_, blocking_.get_executor()),
+                                    tool_services_->bash.gate_commands,
+                                    home,
+                                    [this](std::string_view s) { return scrubber_->scrub(s); });
             },
         .blocking = blocking_.get_executor()});
 
@@ -701,17 +719,36 @@ std::expected<void, Error> Session::open_tools() {
                 .scratch_dir = scratch_dir_,
                 .session_id = {},
                 // Its bytes are paid on every step, so only with a server or a forge to use it on.
-                .offered =
-                    [this](std::string_view name) {
-                        if (name == "pr" || name == "pr_write") {
-                            return forge_.load();
-                        }
-                        return name != "mcp" || !mcp_->servers().empty();
-                    },
+                .withheld = [this](std::string_view name) -> std::string {
+                    if ((name == "pr" || name == "pr_write") && !forge_) {
+                        return std::format("{} is not one of your tools: PRs do not work from this "
+                                           "checkout (no GitHub remote, or gh has no login there), "
+                                           "and `gh` in bash meets the same. Commit, push when "
+                                           "there is a remote, and say so in your report",
+                                           name);
+                    }
+                    if (name == "mcp" && mcp_->servers().empty()) {
+                        return "mcp is not one of your tools: no MCP servers are configured "
+                               "(.mcp.json, ~/.lol/mcp.json)";
+                    }
+                    return {};
+                },
                 .at_step =
                     [this](std::string_view agent) {
                         if (agent == "main") {
                             at_main_step();
+                        }
+                    },
+                .around =
+                    [this](const std::string& agent,
+                           const std::string& call,
+                           const fs::path& cwd,
+                           const std::string* result,
+                           const std::stop_token& stop) {
+                        if (result == nullptr) {
+                            facts_->starts(agent, call, cwd, stop);
+                        } else {
+                            facts_->ended(agent, call, *result, stop);
                         }
                     }});
     }
@@ -726,6 +763,13 @@ std::expected<void, Error> Session::open_tools() {
 std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
     fanout_.scrub_with(*scrubber_);
     facts_ = std::make_shared<RunFacts>(repo_root_.empty() ? cwd_ : repo_root_);
+    tasks_.on_end([this](const std::string& id, const tools::Job& job) {
+        asio::post(
+            blocking_,
+            [facts = facts_, id, said = tools::render_job(job), stop = stop_commands_.get_token()] {
+                facts->task_ended(id, said, stop);
+            });
+    });
     fanout_.add(*facts_); // first: who hears after it may ask it
     if (ui != nullptr) {
         fanout_.add(*ui);
@@ -761,6 +805,8 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
         main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(cwd_moved_));
     }
     open_scratchpad();
+    facts_->read_with(std::make_unique<GitTrees>(
+        (scratchpad_ ? scratchpad() : scratch_dir_) / ".trees", harness_owner()));
     for (auto* tier : {&main_tools_, &read_only_tools_}) {
         tier->toolbox->set_session(std::to_string(session_id_), scratchpad());
         if (const auto unmet = tools::unmet_needs(tier->registry, *tool_services_);
@@ -931,6 +977,7 @@ void Session::cancel() {
             cancelled_early_ = true;
         }
         stop_compacting = stop_compacting_;
+        stop_look_.request_stop();
     }
     if (stop_compacting) {
         stop_compacting();
@@ -969,8 +1016,9 @@ std::vector<std::string> Session::agents() const {
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {
     if (!text.empty() && (to == "main" || to == "all")) {
+        staff_board_->heard(text); // main reads it like a queued line
         const std::scoped_lock lock(agent_mutex_);
-        asked_to_remove_.typed(text); // main reads it like a queued line
+        asked_to_remove_.typed(text);
     }
     return post_->send("user", to, text);
 }
@@ -1006,12 +1054,20 @@ std::optional<std::int64_t> Session::compact_at() const {
     const std::scoped_lock lock(agent_mutex_);
     return agent::compact_threshold(autocompact_,
                                     limits.window > 0 ? limits.window : spec.window,
-                                    agent::reply_room(limits, spec.max_tokens));
+                                    agent::reply_room(limits, spec.max_tokens),
+                                    limits.dear_from);
 }
 
 std::string Session::fuel() const {
     const auto reading = gauge_.reading(models_->provider_of(model()));
     return reading ? reading->label : std::string{};
+}
+
+std::string Session::account() const {
+    const auto provider = models_->provider_of(model());
+    const auto reading = gauge_.reading(provider);
+    return reading && reading->account ? std::format("{} · {}", provider, reading->label)
+                                       : std::string{};
 }
 
 void Session::on_wake(std::function<void()> waker) {

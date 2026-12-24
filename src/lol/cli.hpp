@@ -27,6 +27,10 @@ struct Models {
     std::string profile;
 };
 
+struct Use {
+    std::string profile; // or the start of its name; empty: show the profiles
+};
+
 struct Bug {
     std::string text; // what went wrong; may be empty
 };
@@ -50,7 +54,7 @@ struct Run {
     std::string notice;
 };
 
-using Command = std::variant<Help, Version, Update, Init, Models, Bug, Run>;
+using Command = std::variant<Help, Version, Update, Init, Models, Use, Bug, Run>;
 
 struct ParseError {
     std::string message;

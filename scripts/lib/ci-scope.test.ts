@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ciScope, gateFiles, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
+import { ciScope, gateFiles, kindOf, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
 import { parseLegs } from './workflow';
 
 const root = join(import.meta.dir, '..', '..');
@@ -27,17 +27,20 @@ const running = (changed: readonly string[] | undefined, event?: string): string
     .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
-const every = ['lint', 'gcc-14', 'clang-19', 'bench', 'tsan'];
-const nightly = ['lint', 'gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
-const tidy4 = ['tidy-1@1/4', 'tidy-2@2/4', 'tidy-3@3/4', 'tidy-4@4/4'];
+const every = ['gcc-14', 'clang-19', 'bench', 'tsan'];
+const nightly = ['gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
+const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
 describe('path → legs', () => {
   test('the workflow has the legs this table assumes', () => {
-    expect(legs.map((l) => l.name)).toEqual([...nightly, 'tidy-1', 'tidy-2', 'tidy-3', 'tidy-4']);
+    expect(legs.map((l) => l.name)).toEqual([
+      ...nightly,
+      ...everyTidy.map((l) => l.replace(/@.*/, '')),
+    ]);
     expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e']);
   });
 
-  test('a Markdown-only change builds nothing: lint alone', () => {
+  test('a Markdown-only change runs no leg: the lint job grades it', () => {
     for (const f of [
       'README.md',
       'CLAUDE.md',
@@ -46,7 +49,60 @@ describe('path → legs', () => {
       '.claude/agents/x.md',
       '.dz/maintainer/reviewer.md',
     ])
-      expect(running([f])).toEqual(['lint']);
+      expect(running([f])).toEqual([]);
+  });
+
+  // Failure first: a later push that broke a script of docs/guide/recipes.md, or the tool table
+  // the C++ is held against, ran no leg and was green.
+  test('what a C++ test or the build opens outside tests/ is no prose and no script', () => {
+    const files = Bun.spawnSync(['git', 'ls-files', 'tests', 'cmake', 'CMakeLists.txt'], {
+      cwd: root,
+    });
+    const opened = new Set<string>();
+    for (const f of files.stdout.toString().split('\n')) {
+      if (!/\.(cpp|hpp|cmake)$|CMakeLists\.txt$/.test(f)) continue;
+      const text = read(f) ?? '';
+      // path(LOL_SOURCE_DIR) / "docs" / "x.md", repo_root() / "docs" / "x.md"
+      for (const m of text.matchAll(/(?:LOL_SOURCE_DIR[)}]|repo_root\(\))((?:\s*\/\s*"[^"]+")+)/g))
+        opened.add([...(m[1] ?? '').matchAll(/"([^"]+)"/g)].map((p) => p[1]).join('/'));
+      // LOL_E2E_FIXTURES "/../../../docs/x.md", ${CMAKE_CURRENT_LIST_DIR}/../ci/x
+      for (const m of text.matchAll(/\/(?:\.\.\/)+((?:docs|ci|bin|scripts|site)\/[\w./-]+)/g))
+        opened.add(m[1] ?? '');
+    }
+    for (const f of [
+      'docs/tool-inventory.md',
+      'docs/idea/15-contracts.md',
+      'docs/guide/recipes.md',
+      'ci/triplets',
+    ])
+      expect([...opened]).toContain(f);
+    const isDir = (p: string): boolean => !/\.\w+$/.test(p);
+    const unseen = [...opened].filter((p) =>
+      ['prose', 'tooling'].includes(kindOf(isDir(p) ? `${p}/x` : p)),
+    );
+    expect(unseen).toEqual([]);
+    expect(running(['docs/guide/recipes.md'])).toEqual(['gcc-14', 'clang-19', 'tsan']);
+  });
+
+  test('every script a build leg starts is part of the gate', () => {
+    const { jobs } = Bun.YAML.parse(read('.github/workflows/ci.yml') ?? '') as {
+      jobs: Record<string, { steps: { run?: string }[] }>;
+    };
+    const runs = ['build', 'macos'].flatMap(
+      (job) => jobs[job]?.steps.map((s) => s.run ?? '') ?? [],
+    );
+    const started = runs.flatMap((run) =>
+      [...run.matchAll(/(?:^|[\s(])((?:bin|ci|scripts)\/[\w.-]+)/g)].map((m) => m[1] ?? ''),
+    );
+    // bin/test is a wrapper: exec bun "$(dirname "$0")/../scripts/test.ts"
+    const wrapped = started.flatMap((script) =>
+      [...(read(script) ?? '').matchAll(/^exec bun .*\/(scripts\/[\w.-]+\.ts)/gm)].map(
+        (m) => m[1] ?? '',
+      ),
+    );
+    expect(started).toContain('bin/test');
+    expect(wrapped).toContain('scripts/test.ts');
+    expect([...started, ...wrapped].filter((script) => !gate.has(script))).toEqual([]);
   });
 
   test('prompts and skills are compiled in: they stay code', () => {
@@ -54,8 +110,8 @@ describe('path → legs', () => {
     expect(running(['skills/x/SKILL.md'])).toEqual(every);
   });
 
-  test("scripts outside the gate are the lint leg's; the gate's own scripts run every leg", () => {
-    expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual(['lint']);
+  test("scripts outside the gate are the lint job's; the gate's own scripts run every leg", () => {
+    expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual([]);
     for (const f of [
       'scripts/check.ts',
       'scripts/lib/cmake.ts', // imported by check.ts
@@ -64,28 +120,28 @@ describe('path → legs', () => {
       'bin/tidy',
       'scripts/ci-scope.ts',
     ])
-      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...tidy4] });
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...everyTidy] });
   });
 
-  test('ci.yml defines every leg, so it runs every leg; another workflow, ci/ and site/ only lint', () => {
-    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...tidy4]);
-    expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
-      ['lint'],
-    );
+  test('ci.yml defines every leg, so it runs every leg; other workflows, the action, ci/, site/ none', () => {
+    expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...everyTidy]);
+    for (const f of [
+      '.github/workflows/release.yml',
+      '.github/dependabot.yml',
+      'action.yml',
+      'ci/action.sh',
+      'ci/build-musl.sh',
+      'site/build.ts',
+    ])
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [] });
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
-    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...tidy4]);
+    expect(running(['ci/apt-tools.sh'])).toEqual([...nightly, ...everyTidy]);
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
-    expect(running(['tests/net_test.cpp'])).toEqual([
-      'lint',
-      'gcc-14',
-      'clang-19',
-      'tsan',
-      'tidy-1@1/1',
-    ]);
+    expect(running(['tests/net_test.cpp'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1@1/1']);
   });
 
   test('a header: every build leg, tidy over its includers in one leg', () => {
@@ -101,9 +157,9 @@ describe('path → legs', () => {
   });
 
   test('no base, the nightly, a run by hand: every leg, tidy in four', () => {
-    expect(running(undefined)).toEqual([...nightly, ...tidy4]);
-    expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...tidy4]);
-    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...tidy4]);
+    expect(running(undefined)).toEqual([...nightly, ...everyTidy]);
+    expect(running(['README.md'], 'schedule')).toEqual([...nightly, ...everyTidy]);
+    expect(running(['README.md'], 'workflow_dispatch')).toEqual([...nightly, ...everyTidy]);
   });
 
   test('a code change leaves the nightly leg out, and --list says why', () => {
@@ -128,16 +184,16 @@ test('tidy legs grow with the files to lint: 0, 5, 200', () => {
 
 test("the matrix JSON is CI's include list: args one string, shard always set", () => {
   const json = JSON.parse(matrixJson(scope(['tests/net_test.cpp']))) as Record<string, string>[];
-  expect(json.map((l) => l['name'])).toEqual(['lint', 'gcc-14', 'clang-19', 'tsan', 'tidy-1']);
+  expect(json.map((l) => l['name'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1']);
   expect(json[0]).toEqual({
-    name: 'lint',
-    cc: 'clang-19',
-    cxx: 'clang++-19',
-    args: '--only public-tree,format,scripts',
+    name: 'gcc-14',
+    cc: 'gcc-14',
+    cxx: 'g++-14',
+    args: '--only asan',
     shard: '1/1',
   });
   expect(json.at(-1)?.['shard']).toBe('1/1');
-  expect(matrixJson(scope(['README.md']))).not.toContain('gcc-14');
+  expect(matrixJson(scope(['README.md']))).toBe('[]');
 });
 
 test('the gate closure follows imports from the entry points', () => {

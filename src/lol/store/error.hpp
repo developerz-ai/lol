@@ -12,6 +12,7 @@ enum class Code : std::uint8_t {
     io,           // a file, dir or process outside SQLite failed
     sqlite,       // SQLite reported an error (message has its text)
     busy,         // another process held the write lock past busy_timeout
+    full,         // no room left on the disk lol.db is on
     corrupt,      // the DB file is not a database or fails its integrity check
     newer_schema, // the DB was written by a newer lol: forward-only migrations refuse it
     not_found,    // the row the caller named does not exist

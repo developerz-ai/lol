@@ -71,7 +71,7 @@ TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     REQUIRE(parsed);
     const Cookie c = parsed.value_or(Cookie{});
     CHECK(c.name == "sid");
-    CHECK(c.value == "abc");
+    CHECK(c.value == "\"abc\"");          // the quotes are the value's (RFC 6265 § 5.2)
     CHECK(c.domain == "www.example.com"); // a Domain never widens a cookie past its host
     CHECK(c.path == "/app");
     CHECK(c.secure);
@@ -82,6 +82,14 @@ TEST_CASE("Set-Cookie attributes are parsed", "[tools][web][cookies]") {
     const Cookie d = parsed_d.value_or(Cookie{});
     CHECK(d.path == "/a/b");
     CHECK_FALSE(d.expires);
+}
+
+TEST_CASE("a quoted cookie goes back as it came", "[tools][web][cookies]") {
+    // How Python's http.cookies writes a session that holds a comma: without its quotes the server
+    // reads another value, and asks for a login again.
+    CookieJar jar;
+    jar.store("https://a.example/", {R"(session="a\054b.sig"; Path=/)"}, now0);
+    CHECK(jar.header_for("https://a.example/", now0) == R"(session="a\054b.sig")");
 }
 
 TEST_CASE("HTTP dates parse in the common forms", "[tools][web][cookies]") {

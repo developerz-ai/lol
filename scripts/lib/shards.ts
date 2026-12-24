@@ -36,8 +36,9 @@ export interface CtestSplit {
   readonly others: number[];
 }
 
-/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest. */
-export function splitCtest(json: string): CtestSplit {
+/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest; without `nightly`
+ * the [nightly] cases are left out. */
+export function splitCtest(json: string, nightly = false): CtestSplit {
   const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
   let binary: string | undefined;
   let unitCases = 0;
@@ -48,9 +49,11 @@ export function splitCtest(json: string): CtestSplit {
     const exe = t.command?.[0];
     if (exe !== undefined && exe.split('/').at(-1) === UNIT_BINARY) {
       binary = exe;
+      const value = t.properties?.find((p) => p.name === 'LABELS')?.value;
+      const labels: unknown[] = Array.isArray(value) ? value : [];
+      if (!nightly && labels.includes('nightly')) return;
       unitCases += 1;
-      const labels = t.properties?.find((p) => p.name === 'LABELS')?.value;
-      if (Array.isArray(labels) && labels.includes('slow')) slowCases += 1;
+      if (labels.includes('slow')) slowCases += 1;
     } else if (!e2e.test(t.name ?? '')) {
       others.push(i + 1);
     }
@@ -65,23 +68,37 @@ export interface Shard {
   readonly n: number;
 }
 
-/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each. */
-export function shardsOf(n: number, cases: number, slow: number): Shard[] {
+/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each.
+ * `cases` counts what splitCtest does, so without `nightly` no [nightly] one. */
+export function shardsOf(n: number, cases: number, slow: number, nightly = false): Shard[] {
+  const but = nightly ? '' : '~[nightly]';
   const slices = (spec: string, count: number): Shard[] =>
     Array.from({ length: Math.min(n, count) }, (_, k) => ({ spec, k, n: Math.min(n, count) }));
-  return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
+  return [...slices(`[slow]${but}`, slow), ...slices(`~[slow]${but}`, cases - slow)];
 }
 
-/** A shard's argv: the same cases ctest runs, in declaration order. */
+/** A case (or a section of one) that takes longer is named in the report, of a green shard too. */
+const LONG_CASE_S = 5;
+
+/**
+ * A shard's argv. The cases in a shuffled order, the same in every run: a shard is a slice of that
+ * order, and in the order of the files the cases that remove worktrees made one shard of 232 s,
+ * alone at the end of a run of 271 (GCC, run 51307700466). A case that is red only among others is
+ * found again with the argv that ends its shard's report.
+ */
 export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
   spec,
   '--order',
-  'decl',
+  'rand',
+  '--rng-seed',
+  '1',
   '--shard-count',
   String(n),
   '--shard-index',
   String(k),
+  '--min-duration',
+  String(LONG_CASE_S),
 ];
 
 /** How many test cases a Catch2 run's summary says ran: "All tests passed (… in N test cases)" or
@@ -97,9 +114,10 @@ const ALL_SKIPPED = 4;
 /**
  * A shard has no per-case timeout (ctest's is 120 s): a hung case would hold its shard until the
  * gate's step limit. Past this, the shard's process group is killed and the shard is red, its
- * output so far printed, the case it was in last.
+ * output so far printed, the case it was in last. The slowest one takes 154 s (GCC's ASan on a cold
+ * CI machine); a hung one is to be known soon, not after 20 minutes.
  */
-export const SHARD_TIMEOUT_MS = 20 * 60_000;
+export const SHARD_TIMEOUT_MS = 5 * 60_000;
 
 export interface ShardsVerdict {
   /** 1-based numbers of the shards that failed or timed out. */
@@ -121,31 +139,50 @@ export async function runShards(
   const n = shards.length;
   // A pool of `slots`: more, smaller shards than cores even out (one long shard no longer ends last
   // alone), and never more processes than cores at once.
-  const results: RunResult[] = new Array(n);
+  // A hung shard ends the run: it is red already, and said at once and not after the others.
+  const results: (RunResult | undefined)[] = Array.from({ length: n }, () => undefined);
   let next = 0;
+  let hung: number | undefined;
+  const others = new AbortController();
   const worker = async (): Promise<void> => {
-    for (let shard = shards[next]; shard !== undefined; shard = shards[next]) {
+    for (
+      let shard = shards[next];
+      shard !== undefined && hung === undefined;
+      shard = shards[next]
+    ) {
       const at = next;
       next += 1;
-      results[at] = await run(shardArgv(binary, shard), { timeoutMs });
+      const result = await run(shardArgv(binary, shard), { timeoutMs, signal: others.signal });
+      if (hung !== undefined && !result.timedOut) return; // stopped below
+      results[at] = result;
+      if (!result.timedOut) continue;
+      hung ??= at + 1;
+      others.abort();
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(slots, n)) }, worker));
   const failed: number[] = [];
   let report = '';
   results.forEach((r, k) => {
+    if (r === undefined) {
+      report += `--- shard ${k + 1}/${n}: stopped or not started, as shard ${hung} timed out\n`;
+      return;
+    }
     const ok = !r.timedOut && (r.code === 0 || r.code === ALL_SKIPPED);
     const how = r.timedOut ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `exit ${r.code}`;
     const { spec = '' } = shards[k] ?? {};
     report += `--- shard ${k + 1}/${n} (${spec}): ${how} in ${Math.round(r.ms / 1000)}s\n`;
     if (ok) {
-      report += `${r.stdout.trim().split('\n').at(-1) ?? ''}\n`;
+      const lines = r.stdout.trim().split('\n');
+      const long = lines.filter((l) => /^\d+\.\d+ s: /.test(l));
+      report += `${[...long, lines.at(-1) ?? ''].join('\n')}\n`;
     } else {
       failed.push(k + 1);
-      report += `${r.stdout}${r.stderr}\n`;
+      const again = shards[k] === undefined ? '' : shardArgv(binary, shards[k]).join(' ');
+      report += `${r.stdout}${r.stderr}\nagain: ${again}\n`;
     }
   });
-  const cases = results.reduce((sum, r) => sum + casesRun(r.stdout), 0);
+  const cases = results.reduce((sum, r) => sum + casesRun(r?.stdout ?? ''), 0);
   return { failed, cases, report };
 }
 

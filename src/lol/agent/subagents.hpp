@@ -116,8 +116,8 @@ struct HiveSetup {
     // Asked at each spawn: the roles read again when their files changed, else nullopt (08 § When
     // a change takes effect). Empty = the roles the hive began with, for good.
     std::function<std::optional<imports::RoleCatalog>()> fresh_roles{};
-    // A background agent at one step (a reply, a command) for this long: main hears of it, and
-    // again each time that doubled, so a run never waits without end for one that hangs.
+    // An agent at one step (a reply, a command) for this long: main hears of it, and again each
+    // time that doubled, so a run never waits without end for one that hangs.
     std::chrono::milliseconds long_step{std::chrono::minutes{15}};
     // Masks the keys lol knows in a member's system prompt (its instructions may name one).
     // Empty = as rendered.
@@ -173,7 +173,7 @@ public:
 
     // Esc on main: every member stops its model stream and tools.
     void cancel_all();
-    // Cancels everything still running and waits for background members to finish.
+    // Cancels everything still running and waits for it to finish.
     [[nodiscard]] boost::asio::awaitable<void> shutdown();
 
     [[nodiscard]] std::size_t running() const;
@@ -269,16 +269,20 @@ private:
     // A member that stops, however it got there: its files are free, its mail is refused, and its
     // agent is freed in its turn.
     void rest(const std::shared_ptr<Member>& member);
-    // One background job is over; the last one lets shutdown() go on.
+    // One job beside main is over; the last one lets shutdown() go on.
     void background_ended();
     // "still at work: a, b", for the head of a report.
     [[nodiscard]] std::string still_at_work() const;
 
-    static boost::asio::awaitable<void> run_background(std::shared_ptr<Hive> self,
-                                                       std::shared_ptr<Member> member,
-                                                       std::string brief,
-                                                       std::string parent,
-                                                       std::shared_ptr<void> held);
+    // One run of `member`, on its strand, beside main. The report answers the call that `awaits` it
+    // (a lone agent in the foreground); null, or that call went on: it goes to `parent` as mail.
+    struct Awaited;
+    static boost::asio::awaitable<void> run_beside(std::shared_ptr<Hive> self,
+                                                   std::shared_ptr<Member> member,
+                                                   std::string brief,
+                                                   std::string parent,
+                                                   std::shared_ptr<void> held,
+                                                   std::shared_ptr<Awaited> awaits);
     boost::asio::awaitable<std::expected<Unstarted, std::string>>
     spawn(const boost::json::object& args);
     // The member's tools and agent, from its role and saved fields (a spawn, or a reload).
@@ -314,6 +318,10 @@ private:
     void escalate(Member& member);
 
     boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
+    // The report of a lone agent. Unset: main is wanted (the user wrote, or lol has word of an
+    // agent that hangs) and goes on; the agent works on in the background.
+    boost::asio::awaitable<std::optional<Report>>
+    await_report(std::shared_ptr<Member> member, std::shared_ptr<Awaited> awaited, Mailbox* box);
 
     // The roles now: fresh_roles asked first, and its answer published, under roles_mutex_: two
     // spawns at once both see an edit only one of them read.
@@ -336,8 +344,8 @@ private:
     Done done_;
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<Member>, std::less<>> members_;
-    std::size_t background_ = 0; // background jobs not over yet
-    std::size_t unreported_ = 0; // background runs whose report is not posted yet
+    std::size_t background_ = 0; // jobs beside main not over yet: agents' runs, restacks
+    std::size_t unreported_ = 0; // runs whose report goes out as mail, and is not posted yet
     bool closing_ = false;       // shutdown began: no new background work runs uncancelled
     std::size_t running_ = 0;
     // Finished members whose agent is in memory, oldest first: past kWarmMembers the oldest go.

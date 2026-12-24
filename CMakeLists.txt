@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
+include(cmake/macos.cmake) # before project(): the deployment target and the triplet
 include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
 
 # The version is the last release tag's, so a dev build says what it was built after
@@ -110,6 +111,29 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_G
   target_compile_options(lol_options INTERFACE -fno-range-for-ext-temps)
 endif()
 
+# macOS: LLVM's own libc++, linked in. Apple's has no std::jthread, and what it has depends on the
+# macOS the user runs. `lol` then needs nothing but the system's libSystem and
+# libiconv, which is part of the libc elsewhere (otool -L).
+if(APPLE)
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    message(FATAL_ERROR "lol on macOS is built with Homebrew's LLVM, not ${CMAKE_CXX_COMPILER_ID}: "
+                        "brew install llvm, then CC=$(brew --prefix llvm)/bin/clang CXX=$(brew --prefix llvm)/bin/clang++")
+  endif()
+  get_filename_component(lol_llvm ${CMAKE_CXX_COMPILER} REALPATH)
+  get_filename_component(lol_llvm ${lol_llvm}/../.. ABSOLUTE)
+  find_library(LOL_LIBCXX libc++.a PATHS ${lol_llvm}/lib/c++ NO_DEFAULT_PATH REQUIRED)
+  find_library(LOL_LIBCXXABI libc++abi.a PATHS ${lol_llvm}/lib/c++ NO_DEFAULT_PATH REQUIRED)
+  # No symbol is exported: a system library's own `operator new` would else be ours, which it calls
+  # before our libc++ has set itself up (that aborts), and the two would share their weak symbols.
+  target_link_options(lol_options INTERFACE -nostdlib++ -Wl,-no_exported_symbols)
+  target_link_libraries(lol_options INTERFACE ${LOL_LIBCXX} ${LOL_LIBCXXABI} iconv)
+  # POSIX's names for the times in `struct stat`, which Apple calls otherwise.
+  target_compile_definitions(lol_options INTERFACE
+    st_atim=st_atimespec st_mtim=st_mtimespec st_ctim=st_ctimespec
+    _LIBCPP_DISABLE_AVAILABILITY) # it is linked in: what the user's macOS has does not matter
+  target_compile_options(lol_options INTERFACE -Wno-c2y-extensions) # Catch2's __COUNTER__
+endif()
+
 include(cmake/speed.cmake) # ccache across worktrees, mold or lld, split DWARF
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -135,6 +159,7 @@ file(GLOB_RECURSE LOL_CORE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/lol
 # `undefined symbol` when lol_bench_kernels links: add the file that defines it.
 file(GLOB LOL_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/lol/simd/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/proc/*.cpp
+  ${CMAKE_SOURCE_DIR}/src/lol/os/*.cpp
   ${CMAKE_SOURCE_DIR}/src/lol/config/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/guards/*.cpp)
 foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/text)
   list(APPEND LOL_KERNEL_SOURCES ${CMAKE_SOURCE_DIR}/src/lol/${name}.cpp)
@@ -160,18 +185,34 @@ add_custom_target(lol_embedded DEPENDS ${lol_embedded_sources})
 # ---- executable ---------------------------------------------------------------------
 add_executable(lol src/main.cpp)
 target_link_libraries(lol PRIVATE lol_core)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  target_sources(lol PRIVATE src/aes_gcm.cpp) # leaves OpenSSL's AVX-512 AES-GCM out, 0.66 MiB
+endif()
 if(LOL_FULLY_STATIC)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "LOL_FULLY_STATIC is Linux/musl only")
   endif()
   # A static PIE carries ~1 MB of relative relocations; RELR packs them (musl >= 1.2.4 applies it).
   target_link_options(lol PRIVATE -static -Wl,-z,pack-relative-relocs)
+  # musl gives a thread 128 KiB of stack, too little for a page of deeply nested HTML; it takes this
+  # size (8 MiB at most, glibc's default) as the default of every thread. Mapped, not touched: no RSS.
+  target_link_options(lol PRIVATE -Wl,-z,stack-size=8388608)
+  # Alpine's crtbeginS.o registers .eh_frame with the unwinder at start: a walk over all of it before
+  # main(), and a sort of it at the first throw, 16 M instructions. The unwinder needs neither, it
+  # finds the linker's sorted table (PT_GNU_EH_FRAME) by itself. The calls are weak: wrapped and with
+  # no definition of the wrapper, they are null and crtbeginS.o skips them. GNU ld only, lld refuses.
+  target_link_options(lol PRIVATE
+    -Wl,--wrap=__register_frame_info -Wl,--wrap=__deregister_frame_info)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lol PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-  target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
+  if(APPLE)
+    target_link_options(lol PRIVATE -Wl,-dead_strip)
+  else()
+    target_link_options(lol PRIVATE -Wl,--gc-sections -Wl,-O1 -Wl,--as-needed)
+  endif()
 endif()
 
 # Kernel throughput bench (bench/kernels.cpp): run by bench/run.sh and CI (release); built in every
@@ -199,9 +240,20 @@ if(LOL_BUILD_TESTS)
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
   target_compile_definitions(lol_tests PRIVATE LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  if(LOL_SANITIZE)
+    # Clang compiles a test file 2.5 times as fast at -O0 (guards_test.cpp: 21 s instead of 54), and
+    # the tests run no slower. Not GCC: at -O0 they ran 258 s instead of 182, at -O1 it takes
+    # Boost's use_future for uninitialized. lol's own code keeps -O2 with both.
+    set(LOL_TEST_OPTIMIZE $<$<CXX_COMPILER_ID:Clang>:-O0>)
+    target_compile_options(lol_tests PRIVATE ${LOL_TEST_OPTIMIZE})
+  endif()
   lol_discover_tests(lol_tests TIMEOUT 120)
 
   include(cmake/fuzz.cmake) # tests/fuzz: each target's seed corpus replayed, label fuzz
+
+  # bin/fuzz-guards builds it: what the guard on the user's work says to a command.
+  add_executable(lol_guard_probe EXCLUDE_FROM_ALL tests/probe/guards.cpp)
+  target_link_libraries(lol_guard_probe PRIVATE lol_core)
 
   # embed.cmake refuses a file that would break out of its raw string literal.
   add_test(NAME embed_rejects_delimiter

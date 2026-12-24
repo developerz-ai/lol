@@ -11,7 +11,9 @@ vcpkg_from_github(
     PATCHES
         key-handler.patch # ic_set_key_handler: lol's Esc / Ctrl-C / Ctrl-O/T/S keys
         paste.patch # ic_set_paste_handler, ic_add_typed: a paste is text, typed-ahead input is kept
+        rows.patch # ic_set_rows_handler, ic_set_cursor_handler: where it draws, told to the Screen
         wcwidth.patch # the same wide code points as lol's own width table
+        no-color-query.patch # macOS: nothing is asked of the terminal, so no key is taken for the answer
 )
 
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/lol-port")

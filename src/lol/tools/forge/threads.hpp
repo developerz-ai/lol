@@ -14,7 +14,8 @@ namespace lol::tools::forge {
 struct ThreadComment {
     std::string author;
     std::string body;
-    bool ours = false; // written by the gh login lol acts as
+    bool ours = false;     // written by the gh login lol acts as
+    bool outsider = false; // of a person with no part in the repository: anybody, on a public one
 };
 
 struct ReviewThread {
@@ -26,6 +27,7 @@ struct ReviewThread {
     std::string diff_hunk;
     std::vector<ThreadComment> comments;
     std::size_t comments_total = 0; // GitHub's count; more than `comments` when past the first 50
+    ThreadComment newest;           // the last one then, which `comments` does not reach
     bool bot = false;               // opened by a bot (an AI reviewer), not a person
     bool last_ours = false;         // the newest comment is ours: answered, nobody wrote after it
 };
@@ -35,6 +37,7 @@ struct Said {
     std::string author;
     std::string what; // "review, CHANGES_REQUESTED, of 1a2b3c4" or "comment"
     std::string body;
+    bool outsider = false; // ThreadComment::outsider
 };
 
 // The PR's conversation (the comments under the PR, not in threads), read to its last page: they
@@ -50,6 +53,7 @@ struct ConversationComment {
     bool bot = false;
     bool ours = false;
     bool insider = false;  // an owner, member or collaborator of the repository
+    bool outsider = false; // ThreadComment::outsider
     bool hidden = false;   // minimized on GitHub: dealt with
     bool answered = false; // see mark_answered
 };
@@ -96,7 +100,7 @@ parse_thread_page(const boost::json::value& response);
 
 // The reviews and comments beside the threads, from the same response; the PR author's own words
 // and empty bodies left out.
-[[nodiscard]] std::vector<Said> parse_said(const boost::json::value& response);
+[[nodiscard]] std::vector<Said> parse_said(const boost::json::array& reviews);
 
 // What they say, as a reader sees it, each cut to kSaidMax unless `all`. Empty for none.
 inline constexpr std::size_t kSaidMax = 4000;

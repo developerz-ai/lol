@@ -52,6 +52,15 @@ TEST_CASE("a message round-trips through its store JSON exactly", "[provider][me
     CHECK(*back == original);
 }
 
+TEST_CASE("a parsed message owns its tool args", "[provider][message]") {
+    // The text is parsed in an arena that is gone when parse_message() returns.
+    const auto back = parse_message(boost::json::serialize(to_json(full_message())));
+    REQUIRE(back.has_value());
+    const auto& call = std::get<ToolCall>(back->parts.at(4));
+    CHECK(*call.args.storage() == *boost::json::storage_ptr{});
+    CHECK(call.args.at("path") == "a.txt");
+}
+
 TEST_CASE("tool args at the nesting limit still round-trip through the store form",
           "[provider][message]") {
     const auto nested = [](std::size_t depth) {

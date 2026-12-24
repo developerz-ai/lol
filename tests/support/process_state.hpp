@@ -5,7 +5,7 @@
 // must put it back on every exit, a failed REQUIRE included, or the next case inherits it.
 // Each guard restores in its destructor and says through ok() whether its change took; none
 // throws. They are not thread-safe: change process state only while the test runs no thread.
-#include <sys/prctl.h>
+#include "support/platform.hpp"
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -139,9 +139,9 @@ private:
 // here, so a test can see and reap what a killed child left.
 class ScopedSubreaper {
 public:
-    ScopedSubreaper() : ok_(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0) {}
+    ScopedSubreaper() : ok_(adopt_orphans(true)) {}
 
-    ~ScopedSubreaper() { static_cast<void>(::prctl(PR_SET_CHILD_SUBREAPER, 0)); }
+    ~ScopedSubreaper() { static_cast<void>(adopt_orphans(false)); }
 
     ScopedSubreaper(const ScopedSubreaper&) = delete;
     ScopedSubreaper& operator=(const ScopedSubreaper&) = delete;

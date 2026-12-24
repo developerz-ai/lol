@@ -46,6 +46,7 @@ struct Cell {
     std::vector<Piece> pieces;
     std::size_t cols = 0; // on one line
     std::size_t word = 0; // its longest word
+    std::size_t part = 0; // the longest part of one that nothing breaks
     MD_ALIGN align = MD_ALIGN_DEFAULT;
 };
 
@@ -153,6 +154,29 @@ private:
     std::size_t cols_ = 0;
 };
 
+// A word too long for its cell breaks after a `/`, or a `-` inside it: not in `--sort`.
+bool breaks_after(std::string_view s, std::size_t at) {
+    return s[at] == '/' || (s[at] == '-' && at > 0 && s[at - 1] != '-' && s[at - 1] != ' ');
+}
+
+// The columns of the longest stretch of `s` that a cell cannot break: not at a blank, after a `/`
+// or a `-`, or at a character of two columns.
+std::size_t longest_part(std::string_view s) {
+    std::size_t longest = 0;
+    std::size_t open = 0;
+    for (std::size_t at = 0; at < s.size();) {
+        const auto one = text::first_row(s.substr(at), 1);
+        const auto cols = text::width(one);
+        open = one == " " || cols > 1 ? 0 : open + cols;
+        longest = std::max(longest, open);
+        if (breaks_after(s, at)) {
+            open = 0;
+        }
+        at += one.size();
+    }
+    return longest;
+}
+
 // Greedy word wrap over styled pieces; `\n` pieces are line breaks. A word wider than `cols` is cut
 // there when `cut` (a table's cell), else it has a line of its own, for the terminal to wrap: a URL
 // that lol cut in two cannot be clicked or copied. Text of several lines keeps the columns the
@@ -254,9 +278,19 @@ private:
                 }
                 auto n = first.size();
                 const bool goes_on = n < rest.size();
-                if (const auto at = first.find_last_of("/-");
-                    goes_on && at != std::string_view::npos && 2 * at >= n) {
-                    n = at + 1; // a path breaks between its parts
+                // Between its parts, when the next one then has room.
+                auto at = first.size();
+                while (at > 0 && !breaks_after(first, at - 1)) {
+                    --at;
+                }
+                const auto after =
+                    text::first_row(rest.substr(at), cols_); // no further: a row's cost
+                bool fits = at + after.size() == rest.size();
+                for (auto k = at; !fits && k < at + after.size(); ++k) {
+                    fits = breaks_after(rest, k);
+                }
+                if (goes_on && at > 0 && fits) {
+                    n = at;
                 }
                 line_.add(part.sgr, rest.substr(0, n));
                 rest.remove_prefix(n);
@@ -447,9 +481,12 @@ public:
                 for (const auto& line : wrapped(cell.pieces, 1, false)) {
                     cell.word = std::max(cell.word, line.cols); // a line a word
                 }
+                std::string whole; // a word can change its style on the way: `foo**bar**`
                 for (const auto& p : cell.pieces) {
                     cell.cols += text::width(p.text);
+                    whole += p.text;
                 }
+                cell.part = longest_part(whole);
                 table_.back().push_back(std::move(cell));
             }
             pieces_.clear();
@@ -666,17 +703,21 @@ private:
 
     // How wide each column gets in `room` columns: what it needs when that fits. Else the narrow
     // ones keep what they need, a column of long words, of up to `longest`, keeps those whole, and
-    // the rest share. Empty: some column would have no readable width.
+    // the rest share. Empty: some column would have no readable width, or cut a word that is no
+    // longer than `kColumnWord` in the middle.
     [[nodiscard]] std::vector<std::size_t> column_widths(std::size_t cols,
                                                          std::size_t longest) const {
         std::vector<std::size_t> need;
         std::vector<std::size_t> least;
+        std::vector<std::size_t> parts;
         for (const auto& row : table_) {
             need.resize(std::max(need.size(), row.size()), 1);
             least.resize(need.size(), 1);
+            parts.resize(need.size(), 1);
             for (std::size_t c = 0; c < row.size(); ++c) {
                 need[c] = std::max(need[c], row[c].cols);
                 least[c] = std::max(least[c], std::min(row[c].word, longest));
+                parts[c] = std::max(parts[c], std::min(row[c].part, kColumnWord));
             }
         }
         std::vector<std::size_t> widths(need.size());
@@ -702,7 +743,7 @@ private:
                 left -= widths[c];
                 --open;
             }
-            if (widths[c] < std::min(need[c], kColumnMin)) {
+            if (widths[c] < std::max(std::min(need[c], kColumnMin), parts[c])) {
                 return {};
             }
         }
@@ -744,7 +785,7 @@ private:
                             std::string(after, ' ');
                     filled = part.cols > 0;
                 }
-                emit(filled ? line : without_trailing_spaces(std::move(line)));
+                emit(filled ? line : without_trailing_spaces(line));
             }
             if (r + 1 == header_rows_) {
                 std::string rule;

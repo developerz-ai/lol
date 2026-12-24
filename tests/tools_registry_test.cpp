@@ -30,7 +30,7 @@ namespace json = boost::json;
 namespace {
 
 std::filesystem::path repo_root() {
-    return std::filesystem::path(__FILE__).parent_path().parent_path();
+    return LOL_SOURCE_DIR;
 }
 
 // The contract notation: {a: string, b?: int (note), c: [string] (1–20), d: [{x, y?: bool}], e:

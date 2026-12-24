@@ -1,6 +1,7 @@
 #include "lol/agent/bent.hpp"
 
 #include "lol/agent/history.hpp"
+#include "lol/guards/guards.hpp"
 
 #include <boost/json.hpp>
 
@@ -148,7 +149,7 @@ std::vector<std::string> bent_tests(std::string_view rows) {
             }
             if (std::string file(row.substr(0, at));
                 (what.contains("assertion") || what.contains("test")) &&
-                !std::ranges::contains(out, file)) {
+                !what.contains(guards::kInNewTest) && !std::ranges::contains(out, file)) {
                 out.push_back(std::move(file));
             }
             break;
@@ -198,13 +199,17 @@ std::string bent_question(std::string_view goal, std::string_view sources, std::
         "- The code and the tests themselves are no source: a test rewritten to fit the code "
         "proves nothing.\n"
         "- A behaviour the user asked to change may change its tests: yes, with those words.\n"
-        "- Words that ask for something new do not ask for what the old test guarded to go: no.\n\n"
+        "- Words that ask for something new do not ask for what the old test guarded to go: no.\n"
+        "`stricter` = whatever the test caught before, it still catches, and more: the same rule "
+        "with "
+        "more threads, more cases, a tighter limit. Another expected value for the same input is "
+        "not.\n\n"
         "What the user asked for:\n{}\n\n"
         "What the run read before its first change:\n{}\n\n"
         "What it changed in the tests:\n{}\n\n"
         "Answer with JSON only, each file once:\n"
         "{{\"changes\": [{{\"file\": \"<path>\", \"asked\": true | false, \"words\": \"<the words "
-        "that ask for it, copied exactly>\"}}]}}",
+        "that ask for it, copied exactly>\", \"stricter\": true | false}}]}}",
         goal,
         sources.empty() ? "(nothing)" : sources,
         diff);
@@ -228,6 +233,12 @@ std::vector<std::string> unasked(std::string_view answer,
             const auto* file = o == nullptr ? nullptr : o->if_contains("file");
             const auto* asked = o == nullptr ? nullptr : o->if_contains("asked");
             const auto* words = o == nullptr ? nullptr : o->if_contains("words");
+            const auto* stricter = o == nullptr ? nullptr : o->if_contains("stricter");
+            if (file != nullptr && file->is_string() && stricter != nullptr &&
+                stricter->is_bool() && stricter->get_bool()) {
+                std::erase(out, std::string_view(file->get_string()));
+                continue;
+            }
             if (file == nullptr || !file->is_string() || asked == nullptr || !asked->is_bool() ||
                 !asked->get_bool() || words == nullptr || !words->is_string()) {
                 continue;
@@ -243,7 +254,7 @@ std::vector<std::string> unasked(std::string_view answer,
     return out;
 }
 
-std::string put_back(std::string_view file, std::string_view rows, bool shown) {
+std::string name_change(std::string_view file, std::string_view rows, bool shown, bool first) {
     constexpr std::size_t kNamed = 5;
     std::string what; // `line 4: test skipped; line 9: …`
     std::size_t n = 0;
@@ -262,24 +273,20 @@ std::string put_back(std::string_view file, std::string_view rows, bool shown) {
     if (n > kNamed) {
         what += std::format("; and {} more", n - kNamed);
     }
-    return shown
-               ? std::format(
-                     "\"{}\": this run changed what it checks ({}), and neither the user nor a "
-                     "source asks for that. First put back what it expected there, and leave the "
-                     "rest of the file. Then fix the code to meet it. If no code can, or only the "
-                     "user can say which value is right, put that choice to them with `ask`, the "
-                     "test as it was; is that refused, leave it so and name the choice in the "
-                     "report.",
-                     file,
-                     what)
-               : std::format(
-                     "\"{}\": what it checks is not what it was ({}), and neither the user nor a "
-                     "source asks for that. git does not show how it was, so do not guess: undo "
-                     "what you know you changed there, and if it was not you, say so and leave "
-                     "it. If only the user can say which value is right, put that choice to them "
-                     "with `ask`; is that refused, name it in the report.",
-                     file,
-                     what);
+    // Never an order to change the test: what the user asked for may have replaced what it tested,
+    // and the agent can tell that from a value bent to fit; lol cannot.
+    const auto gap =
+        std::format("\"{}\": {} ({})",
+                    file,
+                    shown ? "this run changed what it checks"
+                          : "what it checks is not what it was, and git does not show that",
+                    what);
+    return first
+               ? gap +
+                     ", and neither the user nor a source asks for that. Leave the test as it is "
+                     "now and say in the report what it expected before, and why that changed. If "
+                     "nothing the user wants changed it, the code is wrong: fix the code."
+               : gap + ": the same";
 }
 
 } // namespace lol::agent

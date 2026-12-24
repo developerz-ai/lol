@@ -144,6 +144,31 @@ TEST_CASE("stream_command has no deadline, only a silence window; stderr alone i
     CHECK(zombie_children().empty());
 }
 
+TEST_CASE("stream_command lets a silent helper work: a search of a big tree with no hit yet",
+          "[tools][process]") {
+    constexpr milliseconds kWindow(500);
+    const lol::test::TempDir t;
+    boost::asio::io_context io;
+    std::string got;
+    auto busy = boost::asio::co_spawn(
+        io,
+        stream_command(
+            sh("while [ ! -e " + (t / "stop").string() + " ]; do :; done; echo found"),
+            [&got](std::string_view chunk) {
+                got += chunk;
+                return true;
+            },
+            kWindow),
+        boost::asio::use_future);
+    io.run_for(3 * kWindow);
+    lol::test::put(t, "stop", "");
+    io.run_for(std::chrono::seconds(60));
+    REQUIRE(busy.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+    const auto r = busy.get();
+    REQUIRE(r);
+    CHECK(got == "found\n");
+}
+
 TEST_CASE("run_command feeds its input to stdin, then closes it", "[tools][process]") {
     boost::asio::io_context io;
     const auto r =

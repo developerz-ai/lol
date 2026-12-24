@@ -2,16 +2,19 @@
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
+#include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__linux__)
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#endif
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -25,6 +28,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <format>
@@ -52,17 +57,6 @@ std::string numbered_lines(std::size_t from, std::size_t count, std::size_t widt
         out[((i + 1) * width) - 1] = '\n';
     }
     return out;
-}
-
-// Peak RSS (VmHWM) and current RSS of this process, in KiB.
-std::size_t status_kib(std::string_view key) {
-    std::ifstream in("/proc/self/status");
-    for (std::string line; std::getline(in, line);) {
-        if (line.starts_with(key)) {
-            return std::stoul(line.substr(key.size() + 1));
-        }
-    }
-    return 0;
 }
 
 } // namespace
@@ -159,7 +153,7 @@ TEST_CASE("replace_one writes the pieces of a rewrite together", "[tools][mmap]"
         return std::size_t{0};
     };
     if (writes() == 0) {
-        SKIP("this kernel counts no writes in /proc/self/io");
+        SKIP("macOS, or a kernel without /proc/self/io: nothing counts a process's writes");
     }
     TempDir dir;
     const auto old = numbered_lines(0, 5'000);
@@ -282,6 +276,61 @@ enum class Ran : std::uint8_t { stopped, to_its_end, untraceable };
 
 // Runs `f` in a child process that stops as it enters its `n`-th system call, so between two of
 // them whatever they are. `then(pid)` runs meanwhile, and the child goes on if it is still alive.
+#if defined(__APPLE__)
+// macOS traces no system calls: here `n` is a moment, each a little after the last, so the same
+// places are reached in turn, and none can be named.
+// The half done batch of each moment takes long to make, so they lie further apart.
+constexpr int kStride = 5;
+// So many ends in a row, and there is no later moment to try: one alone may be a slow test.
+constexpr int kEnds = 20;
+
+// The `n`-th moment. Even steps up to 5 ms, then each is a hundredth of the time gone by: a disk
+// that took 70 ms for what takes 14 made even steps to its end last two minutes.
+std::chrono::microseconds moment_after(int n) {
+    constexpr int kEven = 250;
+    constexpr double kStepUs = 20;
+    const double even = kStepUs * std::min(n, kEven);
+    return std::chrono::microseconds{std::llround(even * std::pow(1.01, std::max(n - kEven, 0)))};
+}
+
+template <class F, class Then>
+Ran stopped_at_call(int n, F&& f, Then&& then) {
+    std::array<int, 2> ready{-1, -1};
+    REQUIRE(::pipe(ready.data()) == 0);
+    const auto pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        if (::write(ready[1], "r", 1) != 1) {
+            ::_exit(1);
+        }
+        f();
+        ::_exit(0);
+    }
+    char byte = 0;
+    REQUIRE(::read(ready[0], &byte, 1) == 1);
+    const auto moment = std::chrono::steady_clock::now() + moment_after(n);
+    while (std::chrono::steady_clock::now() < moment) {
+    }
+    (void)::kill(pid, SIGSTOP);
+    ::close(ready[0]);
+    ::close(ready[1]);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, WUNTRACED) == pid);
+    if (WIFEXITED(status)) {
+        return Ran::to_its_end;
+    }
+    REQUIRE(WIFSTOPPED(status));
+    then(pid);
+    (void)::kill(pid, SIGCONT); // a killed one is gone already
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
+    return Ran::stopped;
+}
+#else
+constexpr int kPasses = 2;
+constexpr int kStride = 1;
+constexpr int kEnds = 1;
+
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
     const auto pid = ::fork();
@@ -314,6 +363,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     REQUIRE((WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
     return Ran::stopped;
 }
+#endif
 
 void kill_it(pid_t pid) {
     REQUIRE(::kill(pid, SIGKILL) == 0);
@@ -332,16 +382,14 @@ struct HalfDone {
     std::filesystem::path b = put(dir, "b.txt", "old b");
     std::filesystem::path journals = FileBatch::journals(scratch.path());
 
-    [[nodiscard]] Ran kill_batch_at(int call) const {
-        return killed_at_call(call, [this] {
-            FileBatch batch(journals);
-            for (const auto& f : {a, b}) {
-                const auto fresh = "new " + f.stem().string();
-                [[maybe_unused]] const auto staged =
-                    batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
-            }
-            [[maybe_unused]] const auto written = batch.commit();
-        });
+    void commit() const {
+        FileBatch batch(journals);
+        for (const auto& f : {a, b}) {
+            const auto fresh = "new " + f.stem().string();
+            [[maybe_unused]] const auto staged =
+                batch.stage(f, ByteSource{.bytes = fresh}, {}, stamp_of(f));
+        }
+        [[maybe_unused]] const auto written = batch.commit();
     }
 
     void sweep() const { FileBatch::sweep(journals); }
@@ -362,11 +410,38 @@ struct HalfDone {
 };
 
 // nullptr: a child process cannot be traced here.
+#if defined(__APPLE__)
+std::unique_ptr<HalfDone> half_done() {
+    for (int tries = 0; tries < 500; ++tries) {
+        auto half = std::make_unique<HalfDone>();
+        const auto pid = ::fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            half->commit();
+            ::_exit(0);
+        }
+        // Killed as soon as the first file is in: the second may be by then, too.
+        bool ended = false;
+        while (!ended && slurp(half->dir, "a.txt") != "new a") {
+            ended = ::waitpid(pid, nullptr, WNOHANG) == pid;
+        }
+        if (!ended) {
+            (void)::kill(pid, SIGKILL);
+            REQUIRE(::waitpid(pid, nullptr, 0) == pid);
+        }
+        if (slurp(half->dir, "a.txt") == "new a" && slurp(half->dir, "b.txt") == "old b") {
+            return half;
+        }
+    }
+    FAIL("no kill leaves the batch half done");
+    return nullptr;
+}
+#else
 std::unique_ptr<HalfDone> half_done() {
     static int call = 0; // the last that left it so: near the next, the heap makes a few calls too
-    for (int past = 0; past < 2;) {
+    for (int past = 0; past < kPasses;) {
         auto half = std::make_unique<HalfDone>();
-        const auto ran = half->kill_batch_at(call);
+        const auto ran = killed_at_call(call, [&half] { half->commit(); });
         if (ran == Ran::untraceable) {
             return nullptr;
         }
@@ -382,6 +457,7 @@ std::unique_ptr<HalfDone> half_done() {
     FAIL("no kill leaves the batch half done");
     return nullptr;
 }
+#endif
 
 // As an editor saves: a new file, renamed over the old one, or the old one written again.
 void save(const std::filesystem::path& p, std::string_view text, bool in_place) {
@@ -394,6 +470,9 @@ void save(const std::filesystem::path& p, std::string_view text, bool in_place) 
 
 // Ends each renameat2 of this process with EINVAL, as a file system does that cannot swap files.
 bool without_swap() {
+#if defined(__APPLE__)
+    return false; // no seccomp
+#else
     std::array<sock_filter, 4> code{
         sock_filter{
             .code = BPF_LD | BPF_W | BPF_ABS, .jt = 0, .jf = 0, .k = offsetof(seccomp_data, nr)},
@@ -403,6 +482,7 @@ bool without_swap() {
     const sock_fprog program{.len = code.size(), .filter = code.data()};
     return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+#endif
 }
 
 } // namespace
@@ -414,7 +494,7 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     const std::array<std::string, 3> names{"a.txt", "b.txt", "c.txt"};
     bool told = false; // the half-done batch whose file someone worked on
     int half = 0;
-    for (int n = 0;; ++n) {
+    for (int n = 0, ends = 0; ends < kEnds; ++n) {
         TempDir dir;
         const TempDir scratch;
         const auto journals = FileBatch::journals(scratch.path());
@@ -434,6 +514,7 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
         }
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         const auto is_new = [&dir](const std::string& name) {
             return slurp(dir, name).starts_with("new ");
         };
@@ -469,7 +550,6 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
         if (ran == Ran::to_its_end) {
             CHECK(now == 3);
             CHECK(left.empty());
-            break;
         }
     }
     CHECK(told);
@@ -511,7 +591,8 @@ TEST_CASE("FileBatch: a file rewritten after the kill keeps its bytes, whatever 
 TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the sweep ends",
           "[tools][mmap]") {
     for (const bool in_place : {false, true}) {
-        for (int call = 0;; ++call) {
+        bool stopped = false;
+        for (int call = 0, ends = 0; ends < kEnds; call += kStride) {
             const auto half = half_done();
             if (!half) {
                 SKIP("a child process cannot be traced here");
@@ -519,36 +600,36 @@ TEST_CASE("FileBatch: a save at any moment of the sweep is in the file when the 
             const auto ran = stopped_at_call(
                 call, [&half] { half->sweep(); }, [&](pid_t) { save(half->a, "mine", in_place); });
             INFO("saved at call " << call << (in_place ? ", in place" : ", by a rename"));
+            ends = ran == Ran::to_its_end ? ends + 1 : 0;
             if (ran == Ran::to_its_end) {
-                CHECK(call > 0);
                 CHECK(slurp(half->dir, "a.txt") == "old a");
                 CHECK(half->beside().empty());
-                break;
+                continue;
             }
+            stopped = true;
             REQUIRE(slurp(half->dir, "a.txt") == "mine");
             REQUIRE(slurp(half->dir, "b.txt") == "old b");
             REQUIRE((half->beside().empty() || half->only_the_old_a_beside()));
         }
+        CHECK(stopped);
     }
 }
 
 TEST_CASE("FileBatch: a sweep killed at any system call is finished by the next one",
           "[tools][mmap]") {
-    for (int call = 0;; ++call) {
+    for (int call = 0, ends = 0; ends < kEnds; call += kStride) {
         const auto half = half_done();
         if (!half) {
             SKIP("a child process cannot be traced here");
         }
         const auto ran = killed_at_call(call, [&half] { half->sweep(); });
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         half->sweep();
         INFO("killed at call " << call);
         REQUIRE(slurp(half->dir, "a.txt") == "old a");
         REQUIRE(slurp(half->dir, "b.txt") == "old b");
         REQUIRE(half->beside().empty());
         REQUIRE(names_in(half->journals).empty());
-        if (ran == Ran::to_its_end) {
-            break;
-        }
     }
 }
 
@@ -582,7 +663,7 @@ TEST_CASE(
 TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save",
           "[tools][mmap]") {
     // b.txt changed since it was staged, so the batch takes a.txt back.
-    for (int call = 0;; ++call) {
+    for (int call = 0, ends = 0; ends < kEnds; ++call) {
         TempDir dir;
         const auto a = put(dir, "a.txt", "old a");
         const auto b = put(dir, "b.txt", "old b");
@@ -607,12 +688,12 @@ TEST_CASE("FileBatch: a file saved while a failed batch is undone keeps the save
         if (ran == Ran::untraceable) {
             SKIP("a child process cannot be traced here");
         }
+        ends = ran == Ran::to_its_end ? ends + 1 : 0;
         INFO("at call " << call);
         REQUIRE(slurp(dir, "a.txt") == (saved ? "mine" : "old a"));
         if (ran == Ran::to_its_end) {
             CHECK(slurp(dir, "b.txt") == "changed");
             CHECK(names_in(dir.path()).size() == 2);
-            break;
         }
     }
 }
@@ -772,12 +853,10 @@ TEST_CASE("read: a 200 MB file pages with peak RSS under 25 MiB plus a page",
         }
     }
     REQUIRE(std::filesystem::file_size(p) == 204'800'000);
-    {
-        std::ofstream("/proc/self/clear_refs") << "5"; // VmHWM back to the current RSS
-    }
-    const auto before = status_kib("VmRSS:");
+    lol::test::peak_from_now();
+    const auto before = lol::test::resident_kb(::getpid());
     const auto r = h.call(read_tool(), {{"path", p.string()}, {"offset", 2'500'001}, {"limit", 3}});
-    const auto peak = status_kib("VmHWM:");
+    const auto peak = lol::test::peak_resident_kb();
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("2500001: 2500000xxx"));
     CHECK(r.content.find("continue with offset=2500004") != std::string::npos);

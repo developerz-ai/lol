@@ -8,20 +8,30 @@
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/mcp/manager.hpp"
 
+#include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/tools_mcp_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 using namespace lol;
+namespace asio = boost::asio;
 namespace json = boost::json;
 
 namespace {
@@ -172,6 +182,51 @@ TEST_CASE("toolbox: a read-only command without redirects runs beside other read
     }
 }
 
+TEST_CASE("toolbox: a call stopped while lol looks at the files before it does not run",
+          "[app][concurrency]") {
+    // An Esc or SIGTERM in that moment was lost, and nothing could stop the command any more.
+    test::ToolHarness h;
+    asio::thread_pool pool{1};
+    h.services.blocking = pool.get_executor();
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::bash_tool()));
+    tools::LocalExecutor executor{registry};
+    app::test::UntilStopped look;
+    app::RegistryToolbox box{registry,
+                             executor,
+                             h.services,
+                             {.repo_root = h.cwd,
+                              .scratch_dir = h.dir.path(),
+                              .session_id = "s",
+                              .around = [&look](const std::string&,
+                                                const std::string&,
+                                                const std::filesystem::path&,
+                                                const std::string* result,
+                                                const std::stop_token& stop) {
+                                  if (result == nullptr && !look.begun()) {
+                                      look(stop);
+                                  }
+                              }}};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "bash";
+    call.args = {{"command", "touch ran"}};
+    const agent::CallContext ctx{.agent = "main", .cwd = h.cwd}; // read when the call starts
+    asio::cancellation_signal esc;
+    auto over = asio::co_spawn(
+        h.io, box.call(call, ctx), asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    REQUIRE(test::run_until(h.io, [&look] { return look.begun(); }));
+    esc.emit(asio::cancellation_type::terminal);
+    REQUIRE(test::run_until(h.io, [&over] {
+        return over.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }));
+    CHECK_THROWS_AS(over.get(), boost::system::system_error); // as every call an Esc ends
+    CHECK_FALSE(std::filesystem::exists(h.cwd / "ran"));
+    const auto out = test::run(h.io, box.call(call, ctx));
+    INFO(out.result.content);
+    CHECK(std::filesystem::exists(h.cwd / "ran")); // with nobody to stop it, it does
+}
+
 TEST_CASE("toolbox: a call by another spelling is the tool it names, for parallel runs and "
           "the model switch",
           "[app]") {
@@ -219,7 +274,8 @@ TEST_CASE("toolbox: network reads are bounded by the network, not by the cores",
     CHECK_FALSE(bound("bash"));
 }
 
-TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still answers", "[app]") {
+TEST_CASE("toolbox: a tool with nothing to work on is not offered, and a call to it is refused",
+          "[app]") {
     test::ToolHarness h;
     tools::mcp::Manager none{h.io.get_executor(), {}, nullptr, nullptr};
     tools::Registry registry;
@@ -227,14 +283,17 @@ TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still ans
     REQUIRE(registry.add(tools::mcp::gateway_tool(none, tools::Tier::main)));
     tools::LocalExecutor executor{registry};
     bool configured = false;
-    app::RegistryToolbox box{
-        registry,
-        executor,
-        h.services,
-        {.repo_root = {},
-         .scratch_dir = h.dir.path(),
-         .session_id = "s",
-         .offered = [&configured](std::string_view name) { return name != "mcp" || configured; }}};
+    app::RegistryToolbox box{registry,
+                             executor,
+                             h.services,
+                             {.repo_root = {},
+                              .scratch_dir = h.dir.path(),
+                              .session_id = "s",
+                              .withheld = [&configured](std::string_view name) {
+                                  return name != "mcp" || configured
+                                             ? std::string{}
+                                             : std::string{"no servers here"};
+                              }}};
     CHECK(box.defs().size() == 1);
     provider::ToolCall call;
     call.id = "c";
@@ -242,14 +301,26 @@ TEST_CASE("toolbox: a tool with nothing to work on is not offered, but still ans
     agent::CallContext ctx;
     ctx.agent = "main";
     ctx.cwd = h.cwd;
-    CHECK(test::run(h.io, box.call(call, ctx)).result.content ==
-          "no MCP servers are configured (.mcp.json, ~/.lol/mcp.json)");
+    agent::ToolSet running(box, {});
+    const auto refused = test::run(h.io, running.call(call, ctx));
+    CHECK(refused.result.is_error);
+    CHECK(refused.malformed);
+    CHECK(refused.result.content == "no servers here");
 
-    // A run's tool set keeps the list it started with; the next run's has the new one.
-    const agent::ToolSet running(box, {});
+    // A run's tool set keeps the list it started with, and takes a call to what is offered since,
+    // unless the agent may not have it; the next run's list has it.
+    agent::ToolSet narrow(box, {});
+    narrow.deny({"mcp"});
     configured = true;
     CHECK(running.defs().size() == 1);
-    CHECK(agent::ToolSet(box, {}).defs().size() == 2);
+    CHECK(test::run(h.io, running.call(call, ctx)).result.content ==
+          "no MCP servers are configured (.mcp.json, ~/.lol/mcp.json)");
+    CHECK(test::run(h.io, narrow.call(call, ctx)).result.content ==
+          "tool mcp is not available to this agent; available: read");
+    agent::ToolSet next(box, {});
+    CHECK(next.defs().size() == 2);
+    CHECK(test::run(h.io, next.call(call, ctx)).result.content ==
+          "no MCP servers are configured (.mcp.json, ~/.lol/mcp.json)");
 }
 
 TEST_CASE("toolbox: the time a call stood in the heavy queue reaches the loop", "[app]") {
@@ -354,6 +425,7 @@ TEST_CASE("toolbox: a denied tool is denied by any spelling the repair accepts",
     agent::ToolSet reader(box, {});
     reader.deny({"write", "pr_write"});
     reader.refuse("task", "only main spawns agents");
+    // Another harness's name for `write` ran it all the same.
     const auto as = [&](std::string name) {
         provider::ToolCall call;
         call.id = "c";
@@ -364,12 +436,17 @@ TEST_CASE("toolbox: a denied tool is denied by any spelling the repair accepts",
         ctx.cwd = h.dir.path();
         return test::run(h.io, reader.call(call, ctx)).result;
     };
-    for (const auto* name : {"Write", "WRITE", "PR_Write", "pr-write", "prWrite"}) {
+    for (const auto* name :
+         {"Write", "WRITE", "write_file", "create_file", "PR_Write", "pr-write", "prWrite"}) {
         INFO(name);
         const auto r = as(name);
         CHECK(r.is_error);
         CHECK(r.content.contains("is not available to this agent"));
     }
     CHECK(as("Task").content == "only main spawns agents");
+    // What it does have answers to those names too, and an unknown one lists only that.
+    reader.allow_only({"read"});
+    CHECK_FALSE(as("read_file").content.contains("is not available"));
+    CHECK(as("launch").content == "tool launch is not available to this agent; available: read");
     CHECK_FALSE(std::filesystem::exists(h.dir.path() / "x.txt"));
 }

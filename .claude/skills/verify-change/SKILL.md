@@ -7,19 +7,19 @@ description: "Use before every commit or PR in lol: prove the change with the re
 
 | Step | Command | Notes |
 |---|---|---|
-| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`. Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
+| setup | `bin/setup`, then `bin/doctor` | toolchain and bun check, vcpkg into `${VCPKG_ROOT:-~/.cache/lol-vcpkg}`, `bun install`, CI's linters into `~/.cache/lol-tools`. Re-run after a `vcpkg.json` or `package.json` change. `bin/doctor` after a reboot or an unexplained failure |
 | inner loop | `bin/test --changed` or `bin/test -R <name>` | the touched modules only; a ccache shared by every worktree, mold, `TMPDIR` on tmpfs. One summary line; the logs are in `tmp/lol/test/last/` |
 | run | `bin/dev <args>` | debug build + run: `bin/dev -v`, `bin/dev -p "…"` |
-| scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/` and `scripts/`. A file clang-tidy found clean before, with nothing it includes changed, is not checked again: a rerun is cheap. 79 = pass |
+| scoped gate | `bin/check <paths>` | your files, the `.cpp` files including a header you touched, and the tests of every module those files belong to (a header in A included from B runs A's and B's); every fast test for a `prompts/` or `skills/` path; the `scripts` stage for `bin/`, `scripts/`, `ci/`, `action.yml` and `.github/` (actionlint and zizmor over the workflows); your files read by a second GCC, the one here nearest to CI's 14. A file clang-tidy found clean before, with nothing it includes changed, is not checked again: a rerun is cheap. 79 = pass |
 | gate | `bin/check` | stages (`bin/check -h`): public-tree, format, scripts, asan (ASan+UBSan+LSan `-Werror`, every test but the end-to-end ones), e2e (those, on the same build), tidy, tsan, bench. CI runs exactly this, split in legs: you rarely need it locally |
-| one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml`. A PR runs e2e under ASan with Clang only; `bin/ci gcc-14-e2e` is the nightly's GCC leg |
+| one CI leg | `bin/ci <leg>` | `bin/ci --list`; the leg's compiler, stages and tidy shard, read from `ci.yml`; `bin/ci lint` is the job every PR gets. A PR runs e2e under ASan with Clang only; `bin/ci gcc-14-e2e` is the nightly's GCC leg |
 | together | `bin/integrate <branches>` | when your PR depends on another open one: merges them on `origin/main` and builds after each merge |
-| before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); CI runs it too |
+| before the PR | `bin/revert-guard` | your branch, merged onto origin/main, must not delete lines main added since you forked (a stale checkout copied over a rebase); meant: `revert-ok: <why>` in a commit message, then push (a re-run alone never changes the verdict); CI runs it too |
 | after the push | `bin/pr-wait <pr>`, then what its verdict prints (`bin/ci-failures`, `bin/pr-threads`) | waits on GitHub events, not a poll; see below |
 
 On a shared box each run takes one `heavy` slot by itself and keeps it to its end; the summary's "queued Ns" is that wait, not the change's cost (`heavy bin/check` is fine too: a nested call does not queue twice).
 
-**clang-format and clang-tidy are CI's major (19)**: `bin/check` uses `clang-tidy-19`/`clang-format-19` and refuses (75, with the apt line) rather than grade with another version, because 22 flags code 19 passes. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI grades GCC 14 and Clang 19 with clang-tidy 19. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
+**The linters are CI's versions** (clang-tidy 22; clang-format, actionlint and zizmor by checksum, `scripts/lib/pinned-tools.ts`): `bin/check` refuses (75, with the line that installs them) rather than grade with another one. clang-tidy also reports Clang's own warnings as errors, so what only Clang refuses is red before the push. **For the compiler, a local pass is evidence for this machine's toolchain only.** The scripts pick the newest capable compiler on PATH (GCC 16 or Clang 22 here); CI builds with GCC 14 and Clang 19. The scoped gate's second GCC finds most of what 14 refuses and 16 accepts, by syntax alone; warnings that need the optimizer (`maybe-uninitialized`) are CI's. `bin/ci <leg>` runs a leg with its own compiler when it is installed, and says so when it is not.
 
 ## Exit codes
 | Exit | Means |
@@ -30,7 +30,7 @@ On a shared box each run takes one `heavy` slot by itself and keeps it to its en
 | other | red: the summary's error lines say what; the full log is in `tmp/lol/<script>/` |
 
 ## Waiting for CI and the review: `bin/pr-wait`
-Never write `until gh pr checks …; sleep` loops: dozens of agents doing it burn the box. `bin/pr-wait <pr> [--timeout 30m]` sleeps on `gh event listen` (check suites, reviews, pushes, close), re-reads the PR on each event, and prints one summary in the vocabulary of lol's own `pr_status` tool (docs/idea/15-contracts.md § 3b):
+Never write `until gh pr checks …; sleep` loops: dozens of agents doing it burn the box. `bin/pr-wait <pr> [--timeout 30m]` sleeps on `gh event listen` (check suites, reviews, pushes, close), reads the PR once per event, and prints one summary in the vocabulary of lol's own `pr_status` tool (docs/idea/15-contracts.md § 3b):
 
 | Verdict | Exit | Do |
 |---|---|---|
@@ -40,7 +40,7 @@ Never write `until gh pr checks …; sleep` loops: dozens of agents doing it bur
 | threads | 1 | findings or unresolved review threads: run the round below, push |
 | unmergeable | 1 | conflicts (rebase onto `origin/main`) or the PR is closed |
 | stalled | 1 | no check registered for 15 minutes, or pending for 2 hours: look at the Actions tab |
-| pending | 2 | still running at the timeout: call it again |
+| pending | 2 | still running at the timeout: call it again. Also when GitHub's hourly quota is used up and refills after the timeout (it says when); before it, it waits by itself |
 
 ## A review round: `bin/pr-threads`, `bin/pr-reply`
 One round of findings, however many threads, in four commands (`<out>` = the fresh `tmp/lol/pr-threads/<owner>/<name>/<pr>/<UTC stamp>/` the split prints, with the exact `bin/pr-reply` line; nothing there is deleted automatically):
@@ -58,7 +58,7 @@ bin/pr-wait <pr>                          # the next verdict: the reviewer's cou
 Two PRs can each pass CI alone and break `main` together when they merge minutes apart: one changes a signature, the other adds a caller, and no run saw both. `bin/pr-merge <pr> [--timeout 2h]` merges only a head that contains `main`'s current tip, so the CI that passed was built on top of `main` as it is now. When `main` moved, it runs `gh pr update-branch` (a merge commit, never a force-push), waits for green again by `bin/pr-wait`'s rule, and checks again. It merges with `--match-head-commit`, so a push in between makes GitHub refuse the merge. Exit 0 merged (it prints the merge sha), 1 not green or refused, 2 timed out.
 
 ## Several agents in one checkout or box
-Each agent sets `LOL_SEAT=<its name>`: `bin/test` and `bin/check` then build in `build/<preset>@<name>` and log in `tmp/lol/<script>@<name>/`, so no two agents share a half-linked tree (without a seat, the second run in a build dir waits for the first). Then each runs `bin/test --changed`, then `bin/check <its paths>`, never the full gate. The full `bin/check` is the whole-repo gate: CI runs it on every push; whoever owns the branch runs it locally at most once, at the end. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
+One build for all: they read the same sources, so the second run in a build dir waits for the first (its output says for whom) and compiles only what changed since. Do not take a build dir each: every header edit is then compiled once per agent. `LOL_SEAT=<name>` builds apart in `build/<preset>@<name>`, for a run nobody should wait for (a soak, other flags). Each runs `bin/test --changed`, then `bin/check <its paths>`, never the full gate. The full `bin/check` is the whole-repo gate: CI runs it on every push; whoever owns the branch runs it locally at most once, at the end. Never use a check that diffs the working tree to decide what to run: it would grade the other agents' half-written files.
 
 ## Rules
 1. Write the failing test first; a green that never went red proves nothing.

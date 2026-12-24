@@ -35,9 +35,13 @@ struct Parsed {
         expands; // per word: the shell expands something in (or after) it
     std::vector<std::vector<Redir>> redirects; // per command
     std::vector<Link> links;                   // per command: what joins it to the next one
-    std::string heredocs;                      // every here-document body, one after the other
-    bool nested = false; // a subshell or a substitution: a `cd` in it ends with it
-    std::vector<std::string_view> sources; // per command: as written, in the text parsed
+    // Per command: the lines of every `"$(…)"` in its words, and of those in a here-document of its
+    // own that the shell expands. They run before it, in a subshell. An unquoted `$(…)` stands
+    // among the commands.
+    std::vector<std::string> inside;
+    std::string heredocs; // every here-document body, one after the other
+    bool open = false;    // the last here-document has no end: whatever follows would be its text
+    bool nested = false;  // a subshell or a substitution: a `cd` in it ends with it
 
     [[nodiscard]] bool pipes(std::size_t k) const { return links[k] == Link::pipe; }
 };
@@ -98,8 +102,17 @@ cd_path(const Words& w, const std::filesystem::path& from, const std::filesystem
 // `if`, `do`, `{`: what stands behind it may run or not.
 [[nodiscard]] bool opens_block(const Words& w);
 
-// Index of the word that is the command being run (skips keywords, env assignments, wrappers).
+// Index of the word that is the command being run: past `if` and `do`, assignments, and `sudo -n`,
+// `timeout 5` or `nice -n 5` with their options.
 [[nodiscard]] std::size_t command_index(const Words& w);
+
+// Index of the word that names the program which runs, wrappers like `env` and `sudo` included:
+// past keywords and assignments.
+[[nodiscard]] std::size_t program_index(const Words& w);
+
+// The line that word `k` of command `at` has a shell run: `bash -lc '…'`, `sh <<'EOF'`, `eval …`.
+// Empty: it is no such word, or nothing here says what runs (`bash x.sh`).
+[[nodiscard]] std::string inner_line(const Parsed& parsed, std::size_t at, std::size_t k);
 
 // `NAME=value`.
 [[nodiscard]] bool is_assignment(std::string_view w);

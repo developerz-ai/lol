@@ -125,6 +125,9 @@ repair(const Registry& registry, std::string_view name, const boost::json::value
 // The arguments half of repair(), for a tool outside the registry (the agent's own `task`).
 [[nodiscard]] std::expected<RepairedArgs, std::string>
 repair_args(const Tool& tool, const boost::json::value& raw_args);
+// The one of `names` a called name means (alias, case, separators), or why there is none.
+[[nodiscard]] std::expected<std::string, std::string> meant_name(std::span<const std::string> names,
+                                                                 std::string_view called);
 // The tool a called name means (alias, case, separators), or null when none or several.
 [[nodiscard]] const Tool* resolve_tool(const Registry& registry, std::string_view name);
 

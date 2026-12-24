@@ -55,6 +55,8 @@ You can leave it alone. If you don't want to:
 |---|---|
 | type a line, Enter | add to the task: "no PR, just commit". The agent reads it after its current step. Your line is part of the goal, for the judge too, and wins where it differs |
 | `↑` on an empty prompt | take that line back, if it has not been read yet |
+| `↑` and `↓` | get back what you typed before, to edit and send again. In a text of several lines they move the cursor first; `↓` past the newest is your draft again |
+| Ctrl-R | search what you typed before: type a part of it, Enter takes it |
 | Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0" |
 | Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later |
 | `/goal <new task>` | drop a paused task and start another |
@@ -73,8 +75,10 @@ Start with three lines:
 
 1. **`Assumed:`** is where lol guessed. A wrong guess costs you one line: "percent is a fraction, not 0 to 100".
 2. **`Deferred:`** is what it did not do, and why.
-3. **`verified`**, at the very end, lists the tests and builds that ran, with their exit codes. If it is missing, lol saw nothing of that kind run, whatever the text above says; `before the last change` means that lol saw an edit since. It does not see every one: a file that a script, a formatter, `cat >` or `mv` changed can leave an older check without that mark.
+3. **`failed`, `verified` and `unknown`**, at the very end, are the tests and builds lol saw run. `verified` were green, on the files as they are now; `failed` were red. If neither is there, lol saw nothing of that kind end, whatever the text above says. `unknown` is what needs your second look: a test whose result its own command line threw away (`make test || true`), a check that is older than the last change, with the files that changed since, or a pull request that lol could not follow.
 
-Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line.
+When you asked for speed, look for `measured`: `python3 report.py 34 s → 0.2 s` is a command that lol timed before its first edit and after its last. It is missing when the difference is one that a busy machine could make too.
+
+Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line. `Database files changed since this run began` names each SQLite file that is not as it was, also one git ignores. If your own data is in it, look at that before you go on: lol cannot tell you which rows changed. The path after `As it was before:` is a copy from before the run, kept for 7 days. To put it back, stop your app, then `rm -f app.sqlite-wal app.sqlite-shm` and `cp <copy> app.sqlite`.
 
 The judge can be wrong, see [the limits](trouble.md#limits-you-will-notice). How a run decides that it is done: [the agent loop](../idea/03-agent-loop.md).

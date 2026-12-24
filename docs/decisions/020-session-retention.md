@@ -15,6 +15,7 @@
 
 **Consequences.**
 - A busy repo may hold dozens of sessions for a week: `lol.db` grows with use, then shrinks to 4 per repo. The daily maintenance enforces it, and `VACUUM` gives the space back.
+- Only the daily maintenance (since v1.4; before, every new session did it as well, on the way to its first request: a repo left for a holiday paid for dozens of deletes there). So a session can stay on the list up to a day past its week. Each goes in a transaction of its own: a run beside it saves in between, and a job cut short by the end of a `lol -p` keeps what it did.
 - The resume list can be longer than 4: the picker scrolls, `-r` takes any index (a number after `-r` is always an index, never a prompt).
 - Tests that pinned count-only pruning advance the fake clock past the week first.
 

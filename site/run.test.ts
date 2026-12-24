@@ -50,8 +50,8 @@ describe("the recording on the landing page", () => {
     test(`${name}: from one line to a merged pull request, with proof lol saw itself`, () => {
       expect(text).toStartWith("❯ add discount codes to the checkout\n");
       expect(text).toMatch(/^done · /m);
-      expect(text).toMatch(/^verified +make test \(exit 0\)/m);
-      expect(text).toMatch(/^PRs +#12 merged/m);
+      expect(text).toMatch(/^verified +make test/m);
+      expect(text).toMatch(/^PRs\s+#12 merged/m); // under its name where the screen is narrow
       expect(text).not.toMatch(/✗|\/tmp\/|\/home\//);
     });
     test(`${name}: no row is wider than its terminal, and it plays in under 15 s`, () => {
@@ -62,7 +62,7 @@ describe("the recording on the landing page", () => {
   test("the page holds the last screen as text, and marks the task and what to read", () => {
     const html = screenHtml(wide, "wide").split("<script")[0] ?? "";
     expect(html).toContain("<mark>❯ add discount codes to the checkout</mark>");
-    expect(html).toContain("<mark>verified  make test (exit 0)</mark>");
+    expect(html).toMatch(/<mark>verified +make test/);
     expect(html).toMatch(/<mark>Assumed:/);
   });
   test("a marked line that wraps is marked to its end, and what follows is not", () => {

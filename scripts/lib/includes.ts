@@ -20,11 +20,12 @@ export function moduleOf(path: string): string | undefined {
   return undefined;
 }
 
-/** True for the bin/ and scripts/ tooling: graded by the `scripts` stage, not a ctest label. */
+/** True for the bin/, scripts/ and CI tooling: graded by the `scripts` stage, not a ctest label. */
 export const isTooling = (path: string): boolean =>
-  path.startsWith('bin/') ||
-  path.startsWith('scripts/') ||
-  ['package.json', 'bun.lock', 'tsconfig.json', 'biome.json', 'bunfig.toml'].includes(path);
+  /^(bin|scripts|ci|\.github)\//.test(path) ||
+  ['action.yml', 'package.json', 'bun.lock', 'tsconfig.json', 'biome.json', 'bunfig.toml'].includes(
+    path,
+  );
 
 /** One quoted `#include "…"` per match, its name in group 1: lol's own includes are quoted. */
 export const INCLUDE = /^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/gm;

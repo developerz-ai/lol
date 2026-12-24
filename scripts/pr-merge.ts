@@ -113,11 +113,7 @@ if (import.meta.main) {
     const started = Date.now();
     const left = (): number => remaining(budget, started, Date.now());
     // The review policy comes from the base branch, never from the checkout under review.
-    const policy = await basePolicy(
-      (argv, o = {}) => run(argv, { ...o, timeoutMs: Math.max(1, left()) }),
-      root,
-      repo,
-    );
+    const policy = await basePolicy(root, left, repo);
     const env = process.env['LOL_REQUIRED_CHECKS'];
     const required =
       env === undefined ? requiredChecks(policy ?? '') : env.split(',').filter((x) => x !== '');

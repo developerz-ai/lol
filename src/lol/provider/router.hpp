@@ -22,6 +22,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <map>
@@ -41,6 +42,7 @@ struct Target {
     bool reasons = true;
     // How the model list says it takes thinking (Request::thinking_form); unset = not said.
     std::optional<ThinkingForm> thinking_form{};
+    std::string stands_for{}; // Request::stands_for, from the model list
 };
 
 struct UsageRecord {
@@ -74,6 +76,10 @@ public:
     virtual void on_park(SystemTime until) = 0;
     // A target failed and the next one takes over.
     virtual void on_failover(const Error& error, const Target& next) = 0;
+
+    // `spent` was not asked: it is known to be out of fuel until `until`, so `next` is, in its
+    // place. Every call that does so says it; to tell the user once is the listener's.
+    virtual void on_skip(const Target& /*spent*/, SystemTime /*until*/, const Target& /*next*/) {}
 };
 
 struct RouterDeps {
@@ -84,10 +90,12 @@ struct RouterDeps {
     // Uniform in [0, 1): spreads each backoff wait up to 20 % longer, so the agents of a hive that
     // failed together do not retry in step. Empty: no spread (tests).
     std::function<double()> roll{};
-    // Those that stand in for create()'s targets, in order, looked up only by a call that needs
-    // one: a fallback that does not answer must not hold up a first ref that does. Asked once a
-    // call; what it returns lives as long as the router. Same profile as the targets.
-    std::function<boost::asio::awaitable<std::vector<Target>>()> fallbacks{};
+    // How many stand in for create()'s targets, and how to look up the nth of them (from 0). Each
+    // is looked up only by a call that has nobody else to ask, at most once a call: one that does
+    // not answer holds up nothing another can do. nullopt: not usable now. What it returns lives as
+    // long as the router. Same profile as the targets.
+    std::size_t fallbacks = 0;
+    std::function<boost::asio::awaitable<std::optional<Target>>(std::size_t nth)> fallback{};
 };
 
 // Cost of one call: what the server says it charged (Usage::cost_usd), else from per-million
@@ -125,7 +133,7 @@ public:
 
 private:
     Router(std::vector<Target> targets, RouterDeps deps)
-        : targets_(std::move(targets)), deps_(deps) {}
+        : targets_(std::move(targets)), deps_(std::move(deps)) {}
 
     // The wait before the next try: the ladder's step or a longer retry-after, spread by roll.
     [[nodiscard]] std::chrono::milliseconds
@@ -139,20 +147,22 @@ private:
     stream_targets(Request request, EventSink& sink);
     // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
     [[nodiscard]] bool waits_long(std::string_view agent);
-    // `reply`: what came of the call, nullptr for an error.
-    void call_ended(std::string_view agent, const Message* reply);
+    // `reply`: what came of the call made at `started`, nullptr for an error.
+    void call_ended(std::string_view agent, SystemTime started, const Message* reply);
     // The part of an estimated prompt that was likely read from the cache: as much as this agent's
     // last request to the same model had, when that one used the cache.
     [[nodiscard]] std::int64_t likely_cached(const Target& target, const Request& request) const;
 
-    // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then.
-    static constexpr std::chrono::minutes kLongGap{4};
+    // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then. Not
+    // sooner, or the change of mark itself writes again what was still cached. Counted as the
+    // vendor does, from the start of one request to the start of the next.
+    static constexpr std::chrono::minutes kLongGap{5};
     // Past it, an hour-long mark has expired too: what the router knew of the agent is moot.
     static constexpr std::chrono::hours kForgetAfter{1};
 
     struct Gaps {
         struct Agent {
-            SystemTime ended{};      // its last call
+            SystemTime started{};    // its last call
             bool long_waits = false; // it once waited past kLongGap
             std::string provider{};  // who answered it last, with which model
             std::string model{};

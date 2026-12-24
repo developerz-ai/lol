@@ -15,7 +15,22 @@ lol is a yolo agent ([decision 002](docs/decisions/002-yolo-only.md)): it runs t
 - **The hygiene guards are not a security boundary** ([09](docs/idea/09-hygiene.md)). They catch the mistakes an honest model makes: a key staged with `git add -A`, deleting your uncommitted work, a secret in a PR body. A command crafted to get past them is out of scope; a guard missing a plausible honest mistake is a bug, and welcome as a report.
 - **Your keys.** `~/.lol/config.toml` is written with mode 0600. A configured key is scrubbed from logs, `lol.db`, the screen and `--json` ([02](docs/idea/02-providers-and-profiles.md)). Tool output goes to the model as it is: a command that prints a key shows it to the model's provider.
 
-**What leaves your machine**, and where it goes:
+## In CI
+
+A job that runs lol gives whoever writes its task the job's token and keys: lol does what the text says, and nothing in between asks. An issue, a comment or a pull request is text that strangers write. The GitHub Action, `developerz-ai/lol@v1` ([guide](docs/guide/ci.md), [decision 023](docs/decisions/023-github-action.md)), therefore
+
+- runs only when the person behind the event has write access to the repository, which it asks GitHub; no answer is a no. The triage role is not enough, and neither is a label that an issue form set;
+- takes a labelled issue's text from the event, as it was when it was labelled. A later edit is not in it, and of the comments only those of people with write access, and lol's own questions, are;
+- refuses `pull_request_target`, and starts nothing for a pull request from a fork: that would run a stranger's text or code with your secrets. Don't work around it with lol in a job of your own;
+- leaves the pull request it makes from an issue for a person to merge.
+
+What it cannot do: see through a text. A maintainer who labels an issue has approved what is in it, hidden HTML comments and the pages it links to included. lol is told not to read the issue on GitHub again, and a model can still do it. So give the job a token with only the rights the task needs, and no secret it does not need. In a public repository the job's log, its report and lol's comments are public.
+
+In scope for a report: a way for somebody without write access to start the action, or to get words of theirs into its task without a maintainer's label.
+
+## What leaves your machine
+
+What goes out, and where:
 
 | What | To |
 |---|---|
@@ -29,19 +44,24 @@ lol is a yolo agent ([decision 002](docs/decisions/002-yolo-only.md)): it runs t
 
 lol sends no telemetry. `lol bug` writes a report from an allowlist and never sends it ([decision 011](docs/decisions/011-bug-report.md)).
 
-In scope for a report: a key that escapes the scrubbing, a release or update that installs a binary not signed by the release key, a file lol writes outside the repo, `~/.lol/` and the scratch dir without being asked, and memory-safety bugs in parsing provider, MCP or web input.
+## In scope
+
+For a report, besides the action above: a key that escapes the scrubbing, a release or update that installs a binary not signed by the release key, a file lol writes outside the repo, `~/.lol/` and the scratch dir without being asked, and memory-safety bugs in parsing provider, MCP or web input.
 
 ## Release signing
 
-Every release is built from a tag on `main` by [release.yml](.github/workflows/release.yml), as static binaries for Linux x86_64 and aarch64, with:
+Every release is built from a tag on `main` by [release.yml](.github/workflows/release.yml), as static binaries for Linux x86_64 and aarch64 and a binary for macOS on Apple silicon, with:
 
 - `SHA256SUMS`: the SHA-256 of every asset and of `install.sh`;
 - `SHA256SUMS.sig`: an Ed25519 signature over `SHA256SUMS`, made by the release key, which lives only in the repository's secrets and reaches only the signing job;
+- `SHA256SUMS.sshsig`: the same key's signature in OpenSSH's format, for the purpose `lol-release`, for machines without OpenSSL 3 (every Mac);
 - a GitHub build provenance attestation for the binaries (`gh attestation verify <file> --repo developerz-ai/lol`).
 
-The public key is in the repo twice, and the release run checks they match before it signs: at the top of [install.sh](install.sh), and raw in `src/lol/update/pubkey.hpp`.
+The branch `v1`, which `uses: developerz-ai/lol@v1` takes, moves to a release after it was installed and updated on every distribution we check. It installs the binary of that release through `install.sh`, below. To trust no moving ref, pin the action to a release's commit: the binary is then that release's too.
 
-**`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where OpenSSL 3 cannot be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
+The public key is in the repo three times, and the release run checks they match before it publishes: at the top of [install.sh](install.sh) for OpenSSL and for `ssh-keygen`, and raw in `src/lol/update/pubkey.hpp`.
+
+**`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3; without it, `ssh-keygen -Y verify` over `SHA256SUMS.sshsig`), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where neither can be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
 
 **`lol update`** verifies the same signature with the key compiled into it, checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one.
 

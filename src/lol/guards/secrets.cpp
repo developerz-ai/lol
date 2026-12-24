@@ -131,6 +131,8 @@ struct PemHeader {
     }
 };
 
+} // namespace
+
 bool env_file(std::string_view path) {
     const auto name = basename(path);
     if (name == ".env") {
@@ -143,8 +145,6 @@ bool env_file(std::string_view path) {
     return suffix != "example" && suffix != "sample" && suffix != "template" && suffix != "dist" &&
            suffix != "test";
 }
-
-} // namespace
 
 // The secret checks of one diff, fed a line at a time: the hits found so far, no diff text kept.
 class SecretScanner::Impl {
@@ -329,8 +329,9 @@ Verdict secrets_verdict(const std::vector<SecretHit>& hits) {
         "refused: this commit would add secrets to git:\n{}fix: {}", listed(hits), kMoveOut)};
 }
 
-std::string secrets_committed(const std::vector<SecretHit>& hits, std::string_view way_back) {
-    return std::format("this call committed secrets:\n{}{}{}", listed(hits), way_back, kMoveOut);
+std::string secrets_pushed(const std::vector<SecretHit>& hits, std::string_view way_back) {
+    return std::format(
+        "refused: this push would publish secrets:\n{}fix: {}{}", listed(hits), way_back, kMoveOut);
 }
 
 Verdict check_commit_diff(std::string_view unified_diff) {

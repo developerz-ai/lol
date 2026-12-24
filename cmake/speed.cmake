@@ -48,7 +48,7 @@ endif()
 # ---- split DWARF ---------------------------------------------------------------------------
 # Debug info goes to .dwo files beside the objects: the linker no longer copies it, so a one-file
 # edit relinks lol_tests faster. ccache caches the .dwo too.
-if(LOL_SPLIT_DWARF)
+if(LOL_SPLIT_DWARF AND NOT APPLE) # which leaves it in the objects by itself
   target_compile_options(lol_options INTERFACE $<$<CONFIG:Debug>:-gsplit-dwarf>)
 endif()
 
@@ -56,8 +56,9 @@ endif()
 # Every build but a release one: liblol_core.a lists its objects instead of holding a copy of each
 # (230 to 310 MB in the sanitizer builds). A full archive is rewritten whole after every one-file
 # edit. mold and lld ignore an archive's symbol index, and GNU ar takes seconds to make it, so they
-# get none; the default linker needs it. Release keeps CMake's own rules: it links with LTO.
-if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+# get none; the default linker needs it. Release keeps CMake's own rules: it links with LTO. So does
+# macOS: neither its ar nor its linker knows a thin archive.
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT APPLE)
   set(lol_ar_index s)
   if(LOL_USE_MOLD AND (LOL_MOLD OR LOL_LLD))
     set(lol_ar_index S)

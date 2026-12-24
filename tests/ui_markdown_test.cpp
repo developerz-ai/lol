@@ -203,6 +203,30 @@ TEST_CASE("ui markdown: a table too wide for the row wraps its cells in their co
     test::check_golden("markdown_tables", golden);
 }
 
+TEST_CASE("ui markdown: a table cuts no name in the middle, it turns into records", "[ui]") {
+    const std::string table = "| Part | Where |\n|---|---|\n"
+                              "| Stream | `src/lol/provider/openai_chat_stream.cpp` |\n";
+    // Between its parts a path breaks, as the next one has room.
+    CHECK(render_markdown(table, 43, Style{}) == V{"Part   │ Where",
+                                                   "───────┼───────────────────────────────────",
+                                                   "Stream │ src/lol/provider/",
+                                                   "       │ openai_chat_stream.cpp"});
+    // Here that part has none.
+    CHECK(render_markdown(table, 28, Style{}) ==
+          V{"Stream", "  Where:", "  src/lol/provider/openai_chat_stream.cpp"});
+    // A name whose style changes on the way is one name.
+    for (const auto* const name : {"`stream`ReaderFactory", "stream**Reader**Factory"}) {
+        std::string shown;
+        for (const auto& row : render_markdown(
+                 std::format("| Type | Name |\n|---|---|\n| RefreshToken | {} |\n", name),
+                 29,
+                 Style{.color = true})) {
+            shown += text::strip_ansi(row) + "\n";
+        }
+        CHECK(shown == "RefreshToken\n  Name: streamReaderFactory\n");
+    }
+}
+
 TEST_CASE("ui markdown: a word cut over many rows of a cell is whole, and costs its length",
           "[ui]") {
     const auto table = [](std::string_view word) {

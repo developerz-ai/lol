@@ -33,6 +33,8 @@ struct ModelLimits {
     std::int64_t max_output = 0;   // tokens of one reply
     std::optional<bool> images;    // accepts image input
     std::optional<bool> reasons{}; // takes a reasoning request (the catalog's `reasoning`)
+    // From this prompt size on the whole request costs more (ModelHub: dear_from()); 0 = one price.
+    std::int64_t dear_from = 0;
 };
 
 // Why a run could not go on.
@@ -152,6 +154,10 @@ public:
     [[nodiscard]] virtual std::shared_ptr<tools::Reminders> reminders(std::string_view /*agent*/) {
         return nullptr;
     }
+
+    // Why a tool this toolbox has is not in defs() now, and what to do instead; empty: it has no
+    // such tool, or nothing to say about it.
+    [[nodiscard]] virtual std::string why_not(std::string_view /*name*/) const { return {}; }
 };
 
 struct ShellResult {

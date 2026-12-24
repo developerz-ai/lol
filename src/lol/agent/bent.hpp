@@ -26,7 +26,8 @@ namespace lol::agent {
 [[nodiscard]] std::string
 bent_question(std::string_view goal, std::string_view sources, std::string_view diff);
 
-// The files whose change nobody asked for: `answer` says so, leaves them out, or names words that
+// The files whose change nobody asked for and that are no stricter than before: `answer` says so,
+// leaves them out, or names words that
 // neither the goal nor `sources` holds, that only ask for green tests ("fix them") or that stand in
 // a sentence with a no in it ("leave the tests alone").
 [[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
@@ -34,8 +35,10 @@ bent_question(std::string_view goal, std::string_view sources, std::string_view 
                                                std::string_view goal,
                                                std::string_view sources);
 
-// The gap for such a file, with its `rows`: only what they name is the run's to undo. `shown`: git
-// has what the test was before. Without that, to put it back would be a guess.
-[[nodiscard]] std::string put_back(std::string_view file, std::string_view rows, bool shown);
+// The gap for such a file, with its `rows`: the report has to name the change, and code that it
+// covers up is to be fixed. `shown`: git has what the test was before. `first`: of its round, with
+// the instruction for all of them.
+[[nodiscard]] std::string
+name_change(std::string_view file, std::string_view rows, bool shown, bool first);
 
 } // namespace lol::agent

@@ -1,4 +1,5 @@
 #include "lol/agent/bent.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/guards/guards.hpp"
 
 #include "support/agent_fakes.hpp"
@@ -57,6 +58,66 @@ TEST_CASE("bent: a test the run deleted counts, alone or with its file", "[agent
                "@@ -1,3 +0,0 @@\n-from report import monthly_totals\n"
                "-def test_monthly_totals():\n"
                "-    assert monthly_totals(SALES) == [3, 4]\n") == Files{"tests/test_report.py"});
+}
+
+TEST_CASE("bent: a skip in a test the run wrote takes nothing away", "[agent][judge]") {
+    // Seen: sent back for `pytest.skip('no symlinks here')` in its own new test, a run deleted it.
+    const auto bent = [](std::string_view lines) {
+        std::string rows;
+        for (const auto& l :
+             lol::guards::loosened(std::format("diff --git a/tests/test_a.py b/tests/test_a.py\n"
+                                               "--- a/tests/test_a.py\n+++ b/tests/test_a.py\n{}",
+                                               lines))) {
+            rows += std::format("- {}:{} {}\n", l.file, l.line, l.what);
+        }
+        INFO(rows);
+        CHECK_FALSE(rows.empty()); // the report still tells it
+        return !bent_tests(rows).empty();
+    };
+    CHECK_FALSE(bent("@@ -9,0 +10,5 @@\n+def test_link(tmp_path):\n+    try:\n"
+                     "+        make_link(tmp_path)\n+    except OSError:\n"
+                     "+        pytest.skip('no symlinks here')\n"));
+    CHECK_FALSE(bent("@@ -9,0 +10,3 @@\n+"
+                     "@pytest.mark.skip(reason='later')\n"
+                     "+def test_link():\n+    pass\n"));
+    CHECK(bent_tests("- tests/a.py:9 test skipped (pytest.skip), in a new test (in a commit; put "
+                     "back in the working tree only)")
+              .empty());
+    // A file git does not know is scanned as new, and may be the user's: a skip moved in it is one.
+    const auto whole = lol::guards::loosened(
+        "diff --git a/mine.test.js b/mine.test.js\n--- /dev/null\n+++ b/mine.test.js\n"
+        "@@ -0,0 +1,2 @@\n+it('one')\n+it.skip('two')\n");
+    REQUIRE(whole.size() == 1);
+    CHECK(whole[0].what == "test skipped (.skip)");
+    // In a test that was there, or beside a new one, it does; `.only` does wherever it stands.
+    CHECK(bent("@@ -9,0 +10 @@\n+it.only('is new', f)\n"));
+    CHECK(bent("@@ -9,0 +10 @@\n+    pytest.skip('flaky')\n"));
+    CHECK(bent("@@ -9,0 +10,2 @@\n+def test_link():\n+    pass\n@@ -30,0 +33 @@\n"
+               "+    pytest.skip('flaky')\n"));
+    // So does one below a new test and no part of it: a suite that was there, or all of the file.
+    CHECK(bent("@@ -10 +10,5 @@\n-describe('billing', () => {\n+it('rounds zero', () => {\n"
+               "+  expect(round(0)).toBe(0);\n+});\n+\n+describe.skip('billing', () => {\n"));
+    CHECK(bent("@@ -9,0 +10,3 @@\n+def test_link():\n+    pass\n"
+               "+pytest.skip('later', allow_module_level=True)\n"));
+    CHECK(bent("@@ -9 +9,2 @@\n-def test_old():\n+def test_old(tmp_path):\n"
+               "+    pytest.skip('flaky')\n"));
+}
+
+TEST_CASE("bent: a stricter test is not put back", "[agent][judge]") {
+    // Seen: 2 threads made 8 against a race, and the judge had the weaker test restored.
+    const Files files{"t/a_test.py", "t/b_test.py"};
+    const auto left = [&](std::string_view stricter) {
+        return unasked(
+            std::format(R"({{"changes":[{{"file":"t/a_test.py","asked":false,"words":"",)"
+                        R"("stricter":{}}}]}})",
+                        stricter),
+            files,
+            "fix the race",
+            "");
+    };
+    CHECK(left("true") == Files{"t/b_test.py"});
+    CHECK(left("false") == files);
+    CHECK(left("\"true\"") == files);
 }
 
 TEST_CASE("bent: only the user's words or what was read before the first change ask for it",
@@ -165,6 +226,40 @@ TEST_CASE("bent: a source is what the run read before it changed anything", "[ag
     log.begin_request();
     log.note_change();
     CHECK(log.began() == 1);
+}
+
+TEST_CASE("bent: a page of the web read before the first change is a source too",
+          "[agent][judge]") {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver observer;
+    const TempDir dir;
+    CommandLog log;
+    tools.add("web", [](const auto& c, const auto&) {
+        return ok(c, std::string(c.args.at("url").as_string()) + ": the fee is 3.1 %");
+    });
+    tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    model.push(calls({call("w1", "web", {{"url", "https://bank.test/fees"}})}));
+    model.push(calls({call("e1", "edit", {{"path", "t/fee_test.py"}})}));
+    model.push(calls({call("w2", "web", {{"url", "https://bank.test/after"}})}));
+    model.push(say("done"));
+    log.begin_request();
+    run_async([&](auto ex) {
+        return [](auto ex2, Services services) -> asio::awaitable<void> {
+            AgentSpec spec;
+            spec.models = {"m"};
+            Agent agent(ex2, spec, services);
+            (void)co_await agent.run("the fee changed");
+        }(ex, Services{model, tools, observer, dir.path(), dir.path() / "tmp/lol", nullptr, &log});
+    });
+    Evidence evidence;
+    evidence.commands = log.last(10);
+    evidence.began = log.began();
+    const auto sources = read_before(evidence, {"t/fee_test.py"});
+    // Failure first: no page ever counted, and a test changed as the bank's page says was sent
+    // back.
+    CHECK(sources.contains("bank.test/fees: the fee is 3.1 %"));
+    CHECK_FALSE(sources.contains("bank.test/after"));
 }
 
 TEST_CASE("bent: a test file the run wrote itself is nobody's to ask about", "[agent][judge]") {

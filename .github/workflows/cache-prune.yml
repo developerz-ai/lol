@@ -1,22 +1,25 @@
 name: cache-prune
 
 # GitHub keeps 10 GB of caches and evicts the least recently used: main's, when PRs fill it up.
-# After each CI run this deletes what can never be restored again: every cache of a closed PR,
+# After each CI run this deletes what can never be restored again: every cache of a closed PR or a
+# deleted branch (a run by hand on a branch saves about 2 GB there, and a merge deletes the branch),
 # every cache saved under a tag (no other run can restore it), and every ccache, vcpkg and tidy
 # entry but the newest of its lineage on its ref. A lineage is the key without its trailing hash or
 # commit (and a red build's -partial-<run>-<attempt>): ccache-<leg>-<deps>-<owner>, vcpkg-<cc>,
 # vcpkg-musl-<target>, vcpkg-clone, ... Restore keys pick the newest entry of a lineage anyway.
+# Not apt-<hash>: two runner images are out side by side for days, each with its own.
 # GitHub names a tag's cache ref refs/heads/refs/tags/<tag>.
 # On workflow_run: GitHub runs it from the default branch's definition, so a PR cannot change what
 # runs with the cache-write token. It never checks out or runs any code. Not on pull_request_target
 # (closed): GitHub blocks that event on public repositories, and a run can save after the close.
 on:
-  workflow_run:
-    workflows: [ci]
+  workflow_run: # zizmor: ignore[dangerous-triggers] no code of the run it follows is fetched or run
+    workflows: [ci, warm]
     types: [completed]
 
 permissions:
   actions: write
+  contents: read # which branches are left
   pull-requests: read # which PRs are closed
 
 # One sweep at a time. A waiting one is replaced by a newer one, which sweeps everything it would.
@@ -37,10 +40,14 @@ jobs:
           caches=$(gh cache list -R "$REPO" --limit 1000 --json id,key,ref,createdAt)
           # Listed after the caches, so a PR opened meanwhile is never taken for a closed one.
           open=$(gh pr list -R "$REPO" --state open --limit 1000 --json number)
+          # After the caches too: a branch that is new meanwhile has no cache in that list.
+          branches=$(gh api --paginate "repos/$REPO/branches?per_page=100" --jq '.[] | {name}' | jq -s .)
           # By cache id, never by key: a key can name a version on another ref (main's) too.
-          ids=$(jq -r --argjson open "$open" '
+          ids=$(jq -r --argjson open "$open" --argjson branches "$branches" '
             ($open | map("refs/pull/\(.number)/merge")) as $live
+            | ($branches | map("refs/heads/\(.name)")) as $heads
             | (map(select(.ref | startswith("refs/pull/") and (IN($live[]) | not))) +
+               map(select(.ref | startswith("refs/heads/") and . != "refs/heads/main" and (IN($heads[]) | not))) +
                map(select(.ref | test("^refs/(heads/refs/)?tags/"))) +
                (map(select(.key | test("^(ccache|vcpkg|tidy)-"))
                     | . + {lineage: (.key | sub("-[0-9a-f]{40,}(-partial-[0-9]+-[0-9]+)?$"; ""))})

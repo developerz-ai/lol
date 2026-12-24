@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,20 +12,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { compileEntries } from './lib/cmake';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
+import { TIDY_MAJOR } from './lib/llvm';
+import { tryLock } from './lib/lock';
 import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
-import {
-  compileEntries,
-  filter,
-  judge,
-  type Lint,
-  type LintDeps,
-  lint,
-  report,
-  selfTest,
-  tidy,
-} from './tidy';
+import { filter, judge } from './lib/tidy-judge';
+import { type Lint, type LintDeps, lint, report, selfTest, takeTurn, tidy } from './tidy';
 
 const asio = (root: string, check = 'clang-analyzer-core.CallAndMessage'): string =>
   `${root}/build/vcpkg_installed/x64-linux/include/boost/asio/impl/awaitable.hpp:179:9: error: Called C++ object pointer is uninitialized [${check},-warnings-as-errors]\n`;
@@ -86,6 +81,17 @@ const put = (path: string, text: string): void => {
   writeFileSync(path, text);
 };
 
+/** A clang-tidy that finds the self-test's planted error unless a NOLINT hides it. */
+const honest: Handler = (argv, options) => {
+  if (argv.includes('-MF')) return { code: 1 };
+  const canary = argv.find((a) => a.endsWith('src/canary.cpp'));
+  if (canary === undefined) return {};
+  const path = resolve(options.cwd ?? '/', canary);
+  return readFileSync(path, 'utf8').includes('NOLINT')
+    ? {}
+    : { code: 1, stdout: `${path}:1:32: error: Dereference [clang-analyzer-core]\n` };
+};
+
 /** A checkout whose clang-tidy answers `reply` for a file; `during` runs while it analyses. */
 async function checkout(
   names: readonly string[],
@@ -133,7 +139,7 @@ async function checkout(
   };
   const files = new Map(names.map((n, i) => [`src/lol/${n}`, entries.slice(i, i + 1)]));
   await Bun.sleep(TICK_MS + 20); // older than a timestamp tick, as a checkout is
-  return { grade: () => lint(files, deps), tidied, source, header, deps };
+  return { grade: () => lint(files, deps), files, tidied, source, header, deps };
 }
 
 const flags = (done: readonly Lint[]) => done.map((l) => [l.clean, l.cached]);
@@ -233,6 +239,17 @@ describe('lint', () => {
     expect(JSON.parse(seen)).toEqual([entry]);
   });
 
+  test('the largest file is started first, and the answers come in the order asked', async () => {
+    const c = await checkout(['a.cpp', 'b.cpp', 'long_one.cpp'], (file) => ({
+      code: 0,
+      stdout: `${file} read\n`,
+    }));
+    put(c.source('long_one.cpp'), 'int x;\n'.repeat(500));
+    const done = await lint(c.files, { ...c.deps, jobs: 1 });
+    expect(c.tidied[0]).toBe('long_one.cpp');
+    expect(done.map((l) => l.file.slice(8))).toEqual(['a.cpp', 'b.cpp', 'long_one.cpp']);
+  });
+
   test('a runner that throws ends the run and leaves no scratch directory', async () => {
     const c = await checkout(['a.cpp', 'b.cpp', 'c.cpp'], () => {
       throw new Error('no more processes');
@@ -252,16 +269,101 @@ describe('lint', () => {
   });
 });
 
+describe('the turn', () => {
+  test('all in the cache: none is asked for; one file that is not: one, before its analysis', async () => {
+    const c = await checkout(['a.cpp', 'b.cpp'], () => ({}));
+    const seen: number[] = [];
+    const turn = async (): Promise<void> => {
+      seen.push(c.tidied.length);
+    };
+    const deps = { ...c.deps, turn };
+    await lint(c.files, deps);
+    expect(seen).toEqual([0]);
+    expect(flags(await lint(c.files, deps))).toEqual([
+      [true, true],
+      [true, true],
+    ]);
+    expect(seen).toEqual([0]);
+  });
+
+  /** bin/tidy on a checkout with two files, on a box without `heavy`; `during` holds an analysis. */
+  async function command(during: () => Promise<void>) {
+    const c = await checkout(['a.cpp', 'b.cpp'], () => ({}));
+    const tool = join(root, 'llvm/clang-tidy-22');
+    put(tool, '\x7fELF');
+    let analysed = 0;
+    const said: string[] = [];
+    const runner: LintDeps['run'] = async (argv, options) => {
+      if (argv[0] === 'ldd') return { ...(await c.deps.run(argv)), stdout: 'statically linked' };
+      if (argv.some((a) => a.includes('canary'))) return fakeRunner(honest).run(argv, options);
+      if (argv[0] === tool) {
+        analysed += 1;
+        await during();
+      }
+      return c.deps.run(argv, options);
+    };
+    const start = (env: Record<string, string> = {}) =>
+      tidy(['--preset', 'debug', ...c.files.keys()], {
+        root,
+        run: runner,
+        env: { XDG_CACHE_HOME: join(root, 'xdg'), LOL_JOBS: '2', ...env },
+        which: (name) => (name === 'heavy' ? null : tool),
+        queue: { say: (text) => said.push(text) },
+      });
+    return { start, said, analysed: () => analysed };
+  }
+
+  test('two runs at once: the second says whom it waits for, then takes the results of the first', async () => {
+    let open = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const c = await command(() => gate);
+    const first = c.start();
+    while (c.analysed() < 2) await Bun.sleep(1);
+    const second = c.start();
+    while (c.said.length === 0) await Bun.sleep(1);
+    expect(c.said).toEqual([`waiting for bin/tidy (pid ${process.pid}) in ${root} to end`]);
+    expect(c.analysed()).toBe(2);
+    open();
+    expect(await Promise.all([first, second])).toEqual([0, 0]);
+    expect(c.analysed()).toBe(2);
+    // All in the cache by now: not even a held lock keeps it waiting.
+    using _held = tryLock(join(root, 'xdg/lol-tidy.lock'));
+    expect(await c.start()).toBe(0);
+    expect(c.said.length).toBe(1);
+  });
+
+  test("in bin/check's slot, or on a CI runner: no second turn", async () => {
+    using _held = tryLock(join(root, 'xdg/lol-tidy.lock'));
+    for (const env of [{ ULTIMATE_HEAVY_HOLD: '/slot' }, { GITHUB_ACTIONS: 'true' }]) {
+      rmSync(join(root, 'xdg/lol-tidy'), { recursive: true, force: true });
+      const c = await command(async () => undefined);
+      expect(await c.start(env)).toBe(0);
+      expect({ analysed: c.analysed(), said: c.said }).toEqual({ analysed: 2, said: [] });
+    }
+  });
+
+  test('on a box with heavy: its slot, held until the run ends', async () => {
+    const heavy = join(root, 'heavy');
+    put(heavy, `#!/bin/sh\nshift 2\nULTIMATE_HEAVY_HOLD=/ledger/1 "$@"\n`);
+    chmodSync(heavy, 0o755);
+    const env: Record<string, string | undefined> = { XDG_CACHE_HOME: join(root, 'xdg') };
+    const turn = await takeTurn(root, {
+      label: 'bin/tidy',
+      env,
+      say: () => undefined,
+      which: () => heavy,
+      heavy,
+    });
+    expect(env['ULTIMATE_HEAVY_HOLD']).toBe('/ledger/1');
+    expect(existsSync(join(root, 'xdg/lol-tidy.lock'))).toBe(false);
+    turn[Symbol.dispose]();
+    expect(env['ULTIMATE_HEAVY_HOLD']).toBeUndefined();
+  });
+});
+
 describe('the self-test', () => {
-  /** A clang-tidy that finds the planted error unless a NOLINT hides it. */
-  const honest: Handler = (argv, options) => {
-    if (argv.includes('-MF')) return { code: 1 };
-    const canary = argv.find((a) => a.endsWith('src/canary.cpp')) ?? '';
-    const path = resolve(options.cwd ?? '/', canary);
-    return readFileSync(path, 'utf8').includes('NOLINT')
-      ? {}
-      : { code: 1, stdout: `${path}:1:32: error: Dereference [clang-analyzer-core]\n` };
-  };
   const deps = { tool: 'clang-tidy', toolFiles: [], seen: new Files(), env: {}, jobs: 1 };
 
   test('a cache that cannot work here is said, never red', async () => {
@@ -338,10 +440,12 @@ describe('report', () => {
 });
 
 describe('the command line', () => {
-  const which = (name: string) => (name === 'clang-tidy-19' ? '/nowhere/clang-tidy-19' : null);
+  const which = (name: string) => (name === 'clang-tidy-22' ? '/nowhere/clang-tidy-22' : null);
   const exit = async (...argv: string[]): Promise<ScriptExit> => {
     const { run } = fakeRunner(() => undefined);
-    const got = await tidy(argv, { root, run, env: {}, which }).catch((e: unknown) => e);
+    const got = await tidy(argv, { root, run, env: { XDG_CACHE_HOME: root }, which }).catch(
+      (e: unknown) => e,
+    );
     return got as ScriptExit;
   };
 
@@ -357,13 +461,53 @@ describe('the command line', () => {
     expect(got.message).toContain('cmake --preset asan');
   });
 
-  test('with a database: no files, or files and --all, is 64; a file it lacks is 2', async () => {
+  test('with a database: no files, or files and --all, is 64; a file it lacks is 75', async () => {
     put(join(root, 'build/debug/compile_commands.json'), '[]');
     expect((await exit()).code).toBe(64);
     expect((await exit('--all', 'src/a.cpp')).code).toBe(64);
     const got = await exit('src/a.cpp');
-    expect(got.code).toBe(2);
+    expect(got.code).toBe(75);
     expect(got.message).toContain('src/a.cpp is not in build/debug/compile_commands.json');
+    expect(got.message).not.toContain('cmake'); // there is no such file
+    put(join(root, 'src/a.cpp'), '');
+    expect((await exit('src/a.cpp')).message).toContain('cmake --preset debug');
+  });
+
+  test('the default build files are made when they are missing or lack a file, once', async () => {
+    const at = join(root, 'src/new.cpp');
+    put(at, '');
+    let made = 0;
+    const linted: string[] = [];
+    const lintNew = (argv: string[], holds: string) => {
+      const { run } = fakeRunner((command, options) => {
+        if (command.includes('--quiet')) linted.push(command.at(-1) ?? '');
+        return command.includes('--version')
+          ? { stdout: `LLVM version ${TIDY_MAJOR}.1.0\n` }
+          : honest(command, options);
+      });
+      const configure = async (): Promise<void> => {
+        made += 1;
+        const entries = holds === '' ? [] : [{ directory: root, file: holds, command: 'g++' }];
+        put(join(root, 'build/debug/compile_commands.json'), JSON.stringify(entries));
+      };
+      return tidy(argv, { root, run, env: { XDG_CACHE_HOME: root }, which, configure }).catch(
+        (e: unknown) => e,
+      );
+    };
+    rmSync(join(root, 'build/debug'), { recursive: true, force: true });
+    const lacking = (await lintNew(['src/new.cpp'], '')) as ScriptExit;
+    expect(made).toBe(1); // it is in no build: said, not tried again
+    expect(lacking.message).toContain('src/new.cpp is not in build/debug');
+    linted.length = 0;
+    expect(await lintNew(['src/new.cpp'], at)).toBe(0);
+    expect(linted).toContain('src/new.cpp');
+    expect(made).toBe(2);
+    await lintNew(['src/new.cpp'], at); // there by now
+    expect(made).toBe(2);
+    await lintNew(['src/gone.cpp'], at); // no such file: nothing a configure would find
+    expect(made).toBe(2);
+    await lintNew(['--preset', 'asan', 'src/new.cpp'], at); // named: somebody else's
+    expect(made).toBe(2);
   });
 
   test('compileEntries: every command of a file, by its path in the repo', () => {

@@ -254,7 +254,7 @@ std::string idle_line(const RunView& run, std::size_t width, const Style& style)
     add(fields, dim(tokens_text(run)), 0);
     add(fields, dim(cost_text(run.cost, false)), 2);
     if (!run.resumes_at.empty() || !run.waits_for.empty()) {
-        add(fields, style.paint(Tone::yellow, fuel_text(run)), 0);
+        add(fields, style.paint(Tone::bold, fuel_text(run)), 0);
     }
     drop_to_fit(fields, width > 1 ? width - 1 : 0);
     auto line = " " + join(fields, style);
@@ -272,7 +272,7 @@ std::string paused_line(std::string_view goal, std::size_t width, const Style& s
     constexpr std::string_view kHead = " ⏸ paused";
     constexpr std::string_view kHint = " · your next line continues it, /clear drops it";
     const auto fixed = text::width(kHead) + text::width(kHint);
-    std::string line = style.paint(Tone::yellow, kHead);
+    std::string line = style.paint(Tone::bold, kHead);
     if (fixed + 3 + kGoalMin <= width) {
         line += " · " + text::truncate(text::sanitize(goal), width - fixed - 3);
     }

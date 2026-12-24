@@ -1,6 +1,7 @@
 #include "lol/agent/context.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/tools/process.hpp"
 
 #include <sys/utsname.h>
 
@@ -142,6 +143,83 @@ void sort_unique(std::vector<std::string>& names) {
     names.erase(first, last);
 }
 
+// The host a git URL names, never what else it holds (a login, a token); empty: a path here.
+std::string host_of(std::string_view url) {
+    const auto scheme = url.find("://");
+    std::string_view host;
+    if (scheme != std::string_view::npos) { // https://user:token@host:443/team/repo.git
+        const auto rest = url.substr(scheme + 3);
+        const auto slash = std::min(rest.find('/'), rest.size());
+        if (url.starts_with("file:")) {
+            return {};
+        }
+        if (rest.find('@', slash) != std::string_view::npos) {
+            return "a host lol cannot tell"; // a password with a `/` in it: this may be part of it
+        }
+        host = rest.substr(0, slash);
+        host = host.substr(host.rfind('@') + 1); // npos + 1: all of it
+        const auto port = host.find(':', host.starts_with('[') ? host.find(']') : 0);
+        host = host.substr(0, port);
+    } else { // git@host:team/repo.git, or a path (a colon after a slash is part of a name)
+        const auto colon = url.find(':');
+        if (colon == std::string_view::npos || url.find('/') < colon) {
+            return {};
+        }
+        host = url.substr(0, colon);
+        host = host.substr(host.rfind('@') + 1);
+    }
+    std::string out(host);
+    std::ranges::transform(
+        out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+// One line of facts; what "done" is for each is the system prompt's (§ Done means verified).
+std::string remote_line(const Remote& remote, std::optional<bool> prs) {
+    if (remote.name.empty()) {
+        return "none";
+    }
+    if (remote.host.empty()) {
+        return std::format("{}, a repository by path: no GitHub, so no PRs, and no login changes "
+                           "that",
+                           remote.name);
+    }
+    const auto where = std::format("{} on {}", remote.name, remote.host);
+    if (!prs) {
+        return where;
+    }
+    if (*prs) {
+        return where + ": PRs work";
+    }
+    // Enterprise hosts: github.<company>, <company>.ghe.com. By another name lol cannot know.
+    if (remote.host.contains("github") || remote.host.ends_with(".ghe.com")) {
+        return std::format("{}, but no PRs from here: gh is missing or not logged in (`gh auth "
+                           "login{}` is the user's to run)",
+                           where,
+                           remote.host == "github.com" || !remote.host.contains('.')
+                               ? ""
+                               : " --hostname " + remote.host);
+    }
+    return where + ": no GitHub that gh knows, so no PRs from here";
+}
+
+// Named, so that the agent knows before it tries something out: git shows no change in an ignored
+// file, and brings none back.
+std::string data_line(const std::vector<std::string>& files) {
+    constexpr std::size_t kNamed = 5;
+    std::string out;
+    for (const auto& file : files | std::views::take(kNamed)) {
+        out += out.empty() ? "" : ", ";
+        for (const char c : file) {
+            out += c == '\n' ? std::string("\\n") : std::string(1, c);
+        }
+    }
+    if (files.size() > kNamed) {
+        out += std::format(" and {} more", files.size() - kNamed);
+    }
+    return std::format("- data files (the user's: try things on a copy): {}\n", out);
+}
+
 // Today where the user is: "tomorrow" in a goal means their tomorrow. localtime_r reads TZ and
 // /etc/localtime, and needs no tz database in a static build.
 std::string local_date() {
@@ -154,6 +232,16 @@ std::string local_date() {
                            std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now()));
     }
     return out.data();
+}
+
+// What python goes by, where it has only one of its two names: a turn went to the other one.
+std::string python_name() {
+    const bool python3 = !tools::find_program("python3").empty();
+    const bool python = !tools::find_program("python").empty();
+    if (python3 == python) {
+        return {};
+    }
+    return python3 ? " (python3, no python)" : " (python, no python3)";
 }
 
 std::string os_name() {
@@ -169,6 +257,24 @@ std::string os_name() {
 
 } // namespace
 
+Remote Remote::from(std::string_view listing) {
+    Remote out;
+    for (const auto part : std::views::split(listing, '\n')) { // "<name>\t<url> (fetch)"
+        const std::string_view line{part};
+        const auto tab = line.find('\t');
+        if (tab == std::string_view::npos || tab == 0) {
+            continue;
+        }
+        const auto name = line.substr(0, tab);
+        const auto url = line.substr(tab + 1);
+        if (out.name.empty() || (name == "origin" && out.name != "origin")) {
+            out =
+                Remote{.name = std::string(name), .host = host_of(url.substr(0, url.rfind(" (")))};
+        }
+    }
+    return out;
+}
+
 std::string Environment::render() const {
     // The rule beside the path: subagents read this block too.
     const auto pad = scratchpad.empty()
@@ -178,7 +284,7 @@ std::string Environment::render() const {
                                        "keep goes in the repo or the scratch dir)\n",
                                        scratchpad);
     return std::format("- cwd: {}\n{}- OS: {}\n- date: {}\n- model: {}\n- staff: {}\n{}- git: {}\n"
-                       "- tree (2 levels):\n{}",
+                       "{}{}- tree (2 levels):\n{}",
                        cwd,
                        pad,
                        os,
@@ -187,6 +293,9 @@ std::string Environment::render() const {
                        staff,
                        user.empty() ? std::string{} : std::format("- user: {}\n", user),
                        git,
+                       remote ? std::format("- remote: {}\n", remote_line(*remote, prs))
+                              : std::string{},
+                       data_files.empty() ? std::string{} : data_line(data_files),
                        tree);
 }
 
@@ -255,16 +364,18 @@ boost::asio::awaitable<Environment>
 probe_environment(Shell& shell, fs::path cwd, std::string model, std::string staff) {
     Environment env;
     env.cwd = cwd.string();
-    env.os = os_name();
+    env.os = os_name() + python_name();
     env.date = local_date();
     env.model = std::move(model);
     env.staff = std::move(staff);
-    // One shell for the branch, the counts and the tree: the first request waits for it. The
+    // One shell for the branch, the counts, the remotes and the tree: the first request waits. The
     // paths are cut to three levels in the pipe, so a repo of 100k files sends little.
     auto status = co_await shell.run(
-        std::format("git status --porcelain=v2 --branch && echo '{}' &&"
-                    " git ls-files --cached --others --exclude-standard | cut -d/ -f1-3 | sort -u",
-                    kTreeMarker),
+        std::format(
+            "git status --porcelain=v2 --branch && echo '{}' && git remote -v && echo '{}' "
+            "&& git ls-files --cached --others --exclude-standard | cut -d/ -f1-3 | sort -u",
+            kRemotesMarker,
+            kTreeMarker),
         cwd);
     if (!status) {
         env.tree = list_tree(cwd);
@@ -282,11 +393,16 @@ probe_environment(Shell& shell, fs::path cwd, std::string model, std::string sta
     env.tree = marker == std::string_view::npos || status->truncated
                    ? list_tree(cwd)
                    : tree_of_paths(all.substr(marker + kTreeMarker.size() + 2));
+    const auto counted = all.substr(0, marker);
+    const auto remotes = counted.find(std::format("\n{}", kRemotesMarker));
+    if (remotes != std::string_view::npos && marker != std::string_view::npos) {
+        env.remote = Remote::from(counted.substr(remotes + 1 + kRemotesMarker.size()));
+    }
     constexpr std::string_view kHead = "# branch.head ";
     std::string_view branch = "HEAD";
     std::size_t modified = 0;
     std::size_t untracked = 0;
-    for (const auto part : std::views::split(all.substr(0, marker), '\n')) {
+    for (const auto part : std::views::split(counted.substr(0, remotes), '\n')) {
         const std::string_view line{part};
         if (line.starts_with(kHead)) {
             const auto name = line.substr(kHead.size());

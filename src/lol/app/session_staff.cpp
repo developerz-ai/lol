@@ -69,11 +69,14 @@ std::expected<void, Error> Session::choose_models() {
         const auto names = wanted.empty() ? std::vector<std::string>{} : std::vector{wanted};
         const auto listing = models_->list({}, names);
         const auto& listed = listing.providers;
-        if (listed.empty()) {
-            return std::unexpected(setup_error(
-                std::format("no provider answered: {}",
-                            listing.failed.empty() ? std::string{} : listing.failed.back()),
-                "check the key, or run: lol init"));
+        if (listed.empty() && !listing.failed.empty()) {
+            // One that works is enough: the fix is for the first, which lol would start on.
+            std::string why;
+            for (const auto& failed : listing.failed) {
+                why += (why.empty() ? "" : "; ") + failed.line;
+            }
+            return std::unexpected(
+                setup_error("no provider answered: " + why, listing.failed.front().fix));
         }
         if (!wanted.empty()) {
             // `-m "glm 5.1 then openrouter/z-ai/glm-5.1"`: the first, with the rest as fallbacks.
@@ -91,7 +94,9 @@ std::expected<void, Error> Session::choose_models() {
                 listed, [](const config::CatalogProvider& cp) { return !cp.models.empty(); });
             if (first == listed.end()) {
                 return std::unexpected(
-                    setup_error("no provider lists any model", "check the keys, or run: lol init"));
+                    setup_error("no provider lists any model",
+                                "load one on a server of your own (ollama pull <model>), or add "
+                                "another provider: lol init"));
             }
             std::vector<std::string> ids;
             for (const auto& m : first->models) {
@@ -129,6 +134,11 @@ void Session::open_staff() {
             }
             return {};
         });
+    for (const auto& message : history_) { // resumed: what the user said before
+        if (message.role == provider::Role::user) {
+            staff_board_->heard(provider::text_of(message));
+        }
+    }
     // Picks saved by a run with auto staff on are not taken up while it is off.
     if (auto_staff_on_ && resumed_picks_ && resumed_picks_->main &&
         resumed_picks_->main->ref == main_model_ && picks_in_profile(*resumed_picks_, providers_)) {
@@ -178,6 +188,10 @@ agent::Environment Session::environment_for(const agent::Staff& staff, std::stri
     env.model = staff.main;
     env.staff = std::move(brief);
     env.scratchpad = scratchpad().string();
+    env.prs = forge_;
+    for (const auto& file : data_files(repo_root_.empty() ? cwd_ : repo_root_).files) {
+        env.data_files.push_back(file.path);
+    }
     if (launch_.run.headless) {
         env.user = "away (`lol -p`): no answer will come, and `ask` ends the run; take what you "
                    "would recommend, ask only for what you cannot do without them";
@@ -387,16 +401,12 @@ void Session::apply_tool_settings() {
 
 void Session::at_main_step() {
     if (adopt_late_picks()) {
-        fanout_.on_notice(staff_board_->summary());
+        if (const auto summary = staff_board_->summary(); !summary.empty()) {
+            fanout_.on_notice(summary);
+        }
     }
+    staff_board_->main_step();
     const std::scoped_lock lock(step_mutex_);
-    // gh's answer, later than the first request: tools it adds are worth a cold prefix this once;
-    // those it would take away stay, and gh's error says why they fail.
-    if (auto& forge = repo_probe_.forge;
-        forge.valid() && forge.wait_for(std::chrono::seconds{0}) == std::future_status::ready &&
-        forge.get()) {
-        forge_ = true;
-    }
     tell_of_others();
     reload_mcp(); // contracts § 9: each turn boundary
     const auto reminders = main_tools_.toolbox->reminders("main");
@@ -473,7 +483,7 @@ bool Session::adopt_late_picks() {
         return false;
     }
     staff_board_->offer(std::move(*picks));
-    if (!staff_board_->picks().any()) {
+    if (!staff_board_->picks().worth_telling()) {
         return false;
     }
     main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(std::format(
@@ -487,7 +497,7 @@ std::expected<void, Error> Session::adopt_staff() {
         ask_picks();
         if (auto picks = take_picks(/*wait=*/true)) {
             staff_board_->offer(std::move(*picks));
-            picked = staff_board_->picks().any();
+            picked = staff_board_->picks().worth_telling();
         }
     }
     auto wanted = staff_board_->base();

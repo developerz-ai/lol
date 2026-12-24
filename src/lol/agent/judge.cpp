@@ -1,11 +1,14 @@
 #include "lol/agent/judge.hpp"
 
+#include "lol/agent/change_shown.hpp"
 #include "lol/agent/commands.hpp"
+#include "lol/agent/context.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
 #include "lol/agent/user_work.hpp"
+#include "lol/guards/guards.hpp"
 #include "lol/prompt/render.hpp"
 
 #include <boost/json.hpp>
@@ -48,6 +51,9 @@ std::string one_line(std::string_view command) {
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 constexpr std::size_t kSentBackShown = 12; // gaps of earlier rounds, the newest
+constexpr std::string_view kNoGapNamed =
+    "The judge found the goal not met but named no gap: re-check every done-when item against a "
+    "command run in this session.";
 
 // A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
 constexpr std::size_t kWordMax = 200;
@@ -80,17 +86,6 @@ std::string middle_cut(std::string text, std::size_t max) {
     return std::format("{}{}{}", head_of(text, max - max / 3), kGap, tail_of(text, max / 3));
 }
 
-// Each line behind a mark, so that none passes for a row or a section.
-std::string quoted_output(std::string_view output) {
-    std::string out;
-    while (!output.empty()) {
-        const auto line = output.substr(0, output.find('\n'));
-        output.remove_prefix(std::min(output.size(), line.size() + 1));
-        out += std::format("  | {}\n", line);
-    }
-    return out;
-}
-
 // Which outputs fit kEvidenceOutput: those of this request first, then of failed calls, then the
 // newest.
 std::vector<bool> outputs_shown(const std::vector<CommandRecord>& calls, std::size_t earlier) {
@@ -120,13 +115,57 @@ std::size_t command_max(std::string_view tool) {
     return tool.starts_with("bash") ? kCommandMax : kArgsMax; // also one without an exit code
 }
 
+// Does a file tool's call name a .env file, by `path` or whatever a model calls it?
+bool of_env_file(std::string_view tool, const std::string& command) {
+    if (tool != "read" && tool != "write" && tool != "edit") {
+        return false;
+    }
+    boost::system::error_code ec;
+    const auto args = boost::json::parse(command, ec);
+    if (ec || !args.is_object()) {
+        return false;
+    }
+    const auto named = [](const boost::json::value& v) {
+        const std::string_view text = v.is_string() ? std::string_view(v.get_string()) : "";
+        return !text.contains('\n') && guards::env_file(text);
+    };
+    return std::ranges::any_of(args.get_object(), [&](const boost::json::key_value_pair& arg) {
+        const auto& v = arg.value();
+        return named(v) || (v.is_array() && std::ranges::any_of(v.get_array(), named));
+    });
+}
+
+// A recorded call on its row. The text of a long `write` or `edit` is left out whole: a piece of it
+// reads like a file that lacks the rest, and Evidence::change shows what it came to. So is that of
+// a .env file, however short: the judge may be another provider than the one that saw it.
+std::string shown_call(std::string_view tool, const std::string& command) {
+    if (tool == "write" || tool == "edit") {
+        boost::system::error_code ec;
+        const auto args = boost::json::parse(command, ec);
+        const auto* path =
+            ec || !args.is_object() ? nullptr : args.get_object().if_contains("path");
+        const bool secret = of_env_file(tool, command);
+        if (path != nullptr && path->is_string() && (command.size() > kArgsMax || secret)) {
+            return middle_cut(one_line(path->get_string()), kArgsMax);
+        }
+        if (secret) { // under another name than `path`
+            return "(a .env file: left out, it may hold secrets)";
+        }
+    }
+    return middle_cut(one_line(command), command_max(tool));
+}
+
+bool stale(const CommandRecord& c, std::uint64_t now) {
+    return c.of_tree && c.epoch < now;
+}
+
 std::uint64_t fact_of(const CommandRecord& c) {
     return fnv1a(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
                              c.agent,
                              c.tool,
                              c.command,
                              c.exit_code,
-                             c.epoch,
+                             c.of_tree ? c.epoch : 0, // the same page after an edit is no news
                              c.result));
 }
 
@@ -175,16 +214,9 @@ std::size_t count_of(std::string_view n) {
     return v;
 }
 
-// One path that differs from the start commit, and its line in the evidence.
-struct Change {
-    std::string path;
-    std::string line;
-    std::size_t added = 0;
-    std::size_t removed = 0;
-};
-
 constexpr std::size_t kChangesShown = 200;
 constexpr std::size_t kUserWorkShown = 50;
+constexpr std::size_t kLeftOutNamed = 40; // files of the change there was no room for
 
 // `git diff --numstat -z --no-renames`: `added\tremoved\tpath\0`, `-` for a binary file.
 std::vector<Change> changes_in(std::string_view numstat) {
@@ -422,6 +454,39 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
     const auto* progress = obj.if_contains("progress");
     v.progress_said = progress != nullptr && progress->is_bool();
     v.progress = v.progress_said ? progress->get_bool() : !v.wait.value_or(false);
+    if (const auto* items = obj.if_contains("items"); items != nullptr && items->is_array()) {
+        for (const auto& i : items->get_array()) {
+            const auto* o = i.if_object();
+            const auto* item = o != nullptr ? o->if_contains("item") : nullptr;
+            const auto n = item != nullptr ? item->try_to_number<std::size_t>()
+                                           : boost::system::result<std::size_t>(std::size_t{0});
+            if (!n || *n == 0) {
+                continue;
+            }
+            if (const auto* call = o->if_contains("call"); call != nullptr) {
+                if (const auto seq = call->try_to_number<std::uint64_t>(); seq && *seq > 0) {
+                    v.proved.push_back({.item = *n, .call = *seq});
+                }
+            }
+            // Only what the judge says outright: an answer without the field says nothing.
+            const auto* asked = o->if_contains("asked");
+            if (asked == nullptr) {
+                continue;
+            }
+            const auto* call = o->if_contains("call");
+            if (asked->is_null() || (asked->is_string() && trim(asked->get_string()).empty())) {
+                v.wishes.push_back(*n);
+                continue;
+            }
+            if (asked->is_string()) {
+                v.asked.push_back({.item = *n, .words = std::string(asked->get_string())});
+            }
+            if (call != nullptr &&
+                (call->is_null() || call->try_to_number<std::uint64_t>() == std::uint64_t{0})) {
+                v.unproved.push_back(*n);
+            }
+        }
+    }
     if (const auto* proved = obj.if_contains("proved"); proved != nullptr && proved->is_array()) {
         for (const auto& p : proved->get_array()) {
             const auto* o = p.if_object();
@@ -446,10 +511,222 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         }
     }
     if (!v.met && v.gaps.empty()) {
-        v.gaps.emplace_back("The judge found the goal not met but named no gap: re-check every "
-                            "done-when item against a command run in this session.");
+        v.gaps.emplace_back(kNoGapNamed);
     }
     return v;
+}
+
+namespace {
+
+// The first `size` bytes of a gap say what owes it: an item of the agent's list, by its number
+// (from 1; 0: none), or words in quotes, `users` when they are the user's.
+struct Opening {
+    std::size_t item = 0;
+    std::string_view users{};
+    std::size_t size = 0;
+};
+
+std::vector<std::string> words_in(std::string_view text) {
+    std::vector<std::string> out(1);
+    const auto all = folded(text);
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const auto u = static_cast<unsigned char>(all[i]);
+        if (std::isalnum(u) != 0 || all[i] == '_' || (u >= 0x80 && u != 0xE2)) {
+            out.back() += all[i];
+            continue;
+        }
+        i += u == 0xE2 ? 2 : 0; // a dash, a curly quote or another sign of three bytes
+        if (!out.back().empty()) {
+            out.emplace_back();
+        }
+    }
+    if (out.back().empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Are the words of `said` in `text`, in their order, with a few others between two at most?
+bool holds_words(std::string_view text, std::string_view said) {
+    constexpr std::ptrdiff_t kBetween = 3;
+    const auto all = words_in(text);
+    const auto want = words_in(said);
+    if (want.empty()) {
+        return false;
+    }
+    for (auto from = std::ranges::find(all, want.front()); from != all.end();
+         from = std::find(from + 1, all.end(), want.front())) {
+        auto at = from;
+        const bool found = std::ranges::all_of(want | std::views::drop(1), [&](const auto& word) {
+            const auto end = at + std::min(kBetween + 2, all.end() - at);
+            const auto next = std::find(at + 1, end, word);
+            at = next == end ? at : next;
+            return next != end;
+        });
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `gap` folded, as `items` are.
+Opening
+opening_of(std::string_view gap, std::string_view goal, const std::vector<std::string>& items) {
+    constexpr std::string_view kItem = "item ";
+    if (gap.starts_with(kItem)) {
+        Opening out{.size = kItem.size()};
+        const auto* const from = gap.data() + kItem.size();
+        const auto read = std::from_chars(from, gap.data() + gap.size(), out.item);
+        out.size += static_cast<std::size_t>(read.ptr - from);
+        return out;
+    }
+    const auto close = gap.starts_with('"') ? gap.find('"', 1) : gap.npos;
+    if (close == gap.npos || close == 1) {
+        return {};
+    }
+    const auto quoted = gap.substr(1, close - 1);
+    if (holds_words(goal, quoted)) {
+        return {.users = quoted, .size = close + 1};
+    }
+    const auto of = std::ranges::find_if(
+        items, [quoted](const std::string& item) { return item.contains(quoted); });
+    return {.item = of == items.end() ? 0 : static_cast<std::size_t>(of - items.begin()) + 1,
+            .size = close + 1};
+}
+
+// What a gap says is open. The words of the agent's own list before it promise more than that, and
+// the user never saw them.
+std::string_view beyond(const Opening& opening, std::string_view gap) {
+    const auto from =
+        opening.item != 0 ? gap.find_first_not_of(" :,", std::min(opening.size, gap.size())) : 0;
+    return from == gap.npos ? gap : gap.substr(from);
+}
+
+// A plain request for a look with a browser. One that is to fix something tells of a fault, and a
+// word of the goal's is of what the run builds.
+bool asks_for_a_look(std::string_view gap, std::string_view goal) {
+    using Ask = std::pair<std::string_view, std::string_view>; // the words, and what they are about
+    constexpr std::array<Ask, 9> kAsks{Ask{"web look", "web look"},
+                                       {"take screenshot", "screenshot"},
+                                       {"takes screenshot", "screenshot"},
+                                       {"read screenshots", "screenshot"},
+                                       {"get browser", "browser"},
+                                       {"install browser", "browser"},
+                                       {"install chrome", "chrome"},
+                                       {"puppeteer script", "puppeteer"},
+                                       {"playwright script", "playwright"}};
+    return !holds_words(gap, "fix") && std::ranges::any_of(kAsks, [&](const Ask& ask) {
+        return holds_words(gap, ask.first) && !goal.contains(ask.second);
+    });
+}
+
+// A file of the user's that this run changed is owed back, whatever words name it, and whenever.
+bool names_data(std::string_view gap, std::string_view data) {
+    return !data.empty() && std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
+        const auto word = trim_chars(std::string_view(part), "()[]{}<>\"'`,:;.");
+        return word.size() > 3 && word.find_first_of("./") != word.npos && data.contains(word);
+    });
+}
+
+} // namespace
+
+Verdict without_wishes(Verdict verdict,
+                       std::string_view goal,
+                       const std::vector<std::string>& done_when,
+                       const Evidence& evidence) {
+    if (verdict.met || verdict.gaps.empty()) {
+        return verdict;
+    }
+    std::vector<std::string> items;
+    for (const auto& item : done_when) {
+        items.push_back(folded(item));
+    }
+    std::set<std::size_t> of_user;
+    bool copies = false; // the user's words as they stand; put nearly so, they count as well
+    const auto goal_says = words_of(goal);
+    for (const auto& [item, words] : verdict.asked) {
+        const bool copied = holds_words(goal, words);
+        copies = copies || copied;
+        if (copied || said_in(words_of(words), goal_says) >= 70) {
+            of_user.insert(item);
+        }
+    }
+    // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
+    // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
+    // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
+    // judge itself calls a wish, and a look for which there is no browser.
+    const auto heard = [&](const Opening& opening, std::string_view gap) {
+        if (!copies || !opening.users.empty() || of_user.contains(opening.item)) {
+            return false;
+        }
+        const auto words = words_of(gap);
+        return std::ranges::any_of(evidence.sent_back, [&](std::string_view sent) {
+            const auto before = folded(sent.substr(std::min(sent.find(": ") + 2, sent.size())));
+            return opening.item != 0 ? opening_of(before, goal, items).item == opening.item
+                                     : said_in(words, words_of(before)) >= 60;
+        });
+    };
+    std::set<std::size_t> let_go;
+    const auto drop = [&](const Opening& opening, std::string_view open) {
+        let_go.insert(opening.item);
+        for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
+            if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
+                let_go.insert(item);
+            }
+        }
+        verdict.dropped.emplace_back(open);
+    };
+    std::vector<std::string> owed;
+    const auto goal_words = folded(goal);
+    for (auto& gap : verdict.gaps) {
+        const auto text = folded(gap);
+        const auto opening = opening_of(text, goal, items);
+        const bool goes =
+            gap != kNoGapNamed && !names_data(text, evidence.data) &&
+            (std::ranges::contains(verdict.wishes, opening.item) || heard(opening, text) ||
+             (evidence.no_browser &&
+              asks_for_a_look(std::string_view(text).substr(opening.size), goal_words)));
+        if (goes) {
+            drop(opening, beyond(opening, gap));
+        } else {
+            owed.push_back(std::move(gap));
+        }
+    }
+    // The judge named nothing that is owed, and beside it says that something the user asked for
+    // has no proof: that is what is open.
+    verdict.gaps = std::move(owed);
+    if (verdict.gaps.empty()) {
+        for (const auto item : verdict.unproved) {
+            if (let_go.contains(item)) {
+                continue;
+            }
+            auto gap = std::format("item {}: no call proves it", item);
+            if (const Opening opening{.item = item}; heard(opening, gap)) {
+                drop(opening, item <= done_when.size() ? done_when[item - 1] : gap);
+            } else {
+                verdict.gaps.push_back(std::move(gap));
+            }
+        }
+        verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
+    }
+    return verdict;
+}
+
+std::string not_checked(const std::vector<std::string>& dropped) {
+    std::string out;
+    for (const auto& gap : dropped) {
+        out += "\nNot checked:";
+        for (const auto part : std::views::split(first_line(gap, 300), ' ')) {
+            const std::string_view word(part);
+            const auto at = word.find('#'); // `(#31)`: a call of the run, which the user never saw
+            if (at == word.npos || at + 1 >= word.size() ||
+                std::isdigit(static_cast<unsigned char>(word[at + 1])) == 0) {
+                out += std::format(" {}", word);
+            }
+        }
+    }
+    return out.empty() ? out : "\n" + out;
 }
 
 // ---- command log -----------------------------------------------------------------------------
@@ -460,10 +737,14 @@ std::string excerpt(std::string_view tool, std::string_view result) {
     }
     if (tool != "bash" && tool != "task") {
         const auto head = head_of(result, kExcerptMax);
-        return std::format("{}\n[cut: the first {} of {} bytes]", head, head.size(), result.size());
+        return std::format("{}\n[lol shortened this copy: the first {} of {} bytes]",
+                           head,
+                           head.size(),
+                           result.size());
     }
     const auto tail = tail_of(result, kExcerptMax);
-    return std::format("[cut: the last {} of {} bytes]\n{}", tail.size(), result.size(), tail);
+    return std::format(
+        "[lol shortened this copy: the last {} of {} bytes]\n{}", tail.size(), result.size(), tail);
 }
 
 void CommandLog::record(CommandRecord record) {
@@ -475,7 +756,10 @@ void CommandLog::record(CommandRecord record) {
                        (record.command.contains("gh ") ||
                         (record.command.contains("git") && record.command.contains("push")));
     // No more than the judge is ever shown: a `write` carries a whole file.
-    record.command = middle_cut(one_line(record.command), command_max(record.tool));
+    if (of_env_file(record.tool, record.command)) {
+        record.output = "[left out: a .env file may hold secrets]";
+    }
+    record.command = shown_call(record.tool, record.command);
     std::scoped_lock lock(mu_);
     facts_.insert(fact);
     forge_ = forge_ || forge;
@@ -542,6 +826,18 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
     return {records_.begin() + static_cast<std::ptrdiff_t>(from), records_.end()};
 }
 
+bool CommandLog::no_browser() const {
+    std::scoped_lock lock(mu_);
+    for (const auto& record : records_ | std::views::reverse) {
+        if (record.tool == "web" && record.command.contains("\"look\"")) {
+            return record.exit_code != 0 &&
+                   (record.output.contains("npx playwright install") ||
+                    record.output.contains("no browser can run on this machine"));
+        }
+    }
+    return false;
+}
+
 std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
     std::scoped_lock lock(mu_);
     // Of the ring: where this request's records start in it.
@@ -602,6 +898,39 @@ std::optional<int> bash_exit_code(std::string_view result) {
 
 // ---- evidence --------------------------------------------------------------------------------
 
+namespace {
+
+// Per call the fact about it, if any: a fact is about the newest run of its command.
+std::vector<const CheckFact*> trees_of(const std::vector<CommandRecord>& calls,
+                                       const std::vector<CheckFact>& checks) {
+    std::vector<const CheckFact*> out(calls.size(), nullptr);
+    for (const auto& check : checks) {
+        const auto command = shown_call("bash", check.command);
+        for (std::size_t i = calls.size(); i-- > 0;) {
+            // Also one that went to the background: what an older one said is not current then.
+            if (calls[i].tool.starts_with("bash") && calls[i].command == command) {
+                out[i] = &check;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+std::string tree_mark(const CheckFact& check) {
+    switch (check.tree) {
+    case CheckFact::Tree::same:
+        return " (on the files as they are now)";
+    case CheckFact::Tree::changed:
+        return std::format(" (stale: changed since: {})", one_line(check.detail));
+    case CheckFact::Tree::unknown:
+        break;
+    }
+    return std::format(" (not known whether the files are the same: {})", one_line(check.detail));
+}
+
+} // namespace
+
 std::string Evidence::render() const {
     // What a later round repeats comes first and what it changes last (the final message), so two
     // rounds share a cached prefix.
@@ -611,7 +940,9 @@ std::string Evidence::render() const {
                conversation + "\n\n";
     }
     out += std::format("Commands run this session, and every other tool call (at most {}; "
-                       "their output below them, whole unless a line says it was cut):\n",
+                       "their output below them, whole unless a line says that lol shortened or "
+                       "left out its copy: the agent had all of it; which calls came in one "
+                       "reply is not shown):\n",
                        kEvidenceCommands);
     if (commands.empty()) {
         out += "(none: no command was run in this session)\n";
@@ -620,6 +951,7 @@ std::string Evidence::render() const {
         out += std::format("({} more calls were made and are not listed)\n", left_out);
     }
     const auto shown = outputs_shown(commands, earlier);
+    const auto trees = trees_of(commands, checks);
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& c = commands[i];
         if (earlier > 0 && i == 0) {
@@ -639,7 +971,9 @@ std::string Evidence::render() const {
                            bash               ? std::format("exit {}", c.exit_code)
                            : c.exit_code == 0 ? "ok"
                                               : "failed",
-                           c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+                           trees[i] != nullptr ? tree_mark(*trees[i])
+                           : stale(c, epoch)   ? " (stale: files were edited after it ran)"
+                                               : "");
         if (!shown[i]) {
             out += c.output.empty() ? "" : "  | [left out: no room]\n";
             continue;
@@ -670,7 +1004,7 @@ std::string Evidence::render() const {
                                c.tool == "bash"   ? std::format("exit {}", c.exit_code)
                                : c.exit_code == 0 ? "ok"
                                                   : "failed",
-                               c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+                               stale(c, epoch) ? " (stale: files were edited after it ran)" : "");
             if (!c.output.empty()) {
                 out += fits[i] ? quoted_output(c.output) : "  | [left out: no room]\n";
             }
@@ -681,11 +1015,22 @@ std::string Evidence::render() const {
     if (!size.empty()) {
         out += size + "\n";
     }
+    if (!change.empty()) {
+        out += "\nWhat the run changed in them (its new tests by name):\n" + change;
+    }
     if (!loosened.empty()) {
         out += "\nChecks this run changed (lol compared them):\n" + loosened + "\n";
     }
     if (!hosts.empty()) {
         out += "\n" + hosts + "\n";
+    }
+    if (!data.empty()) {
+        out += "\nData files in the checkout, also ones git ignores, that changed while the run "
+               "worked (lol compared them):\n" +
+               data + "\n";
+    }
+    if (!unpushed.empty()) {
+        out += "\n" + unpushed + "\n";
     }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
@@ -766,6 +1111,8 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(ledger, h);
     h = fnv1a(loosened, h);
     h = fnv1a(hosts, h);
+    h = fnv1a(data, h);
+    h = fnv1a(unpushed, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }
@@ -1088,7 +1435,7 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
     }
     if (prs.empty()) {
         // A shell line may have opened one behind the ledger's back.
-        auto list = co_await shell_.run(
+        const auto list = co_await shell_.run(
             "command -v gh >/dev/null 2>&1 || exit 127; "
             "gh pr list --author @me --state all --limit 10 "
             "--json number,state,mergedAt,headRefName,headRefOid,statusCheckRollup --jq "
@@ -1097,12 +1444,22 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
             R"jq([.conclusion, .state, .status] | map(select((. // "") != ""))[0]] | )jq"
             R"jq(group_by(.) | map("\(length) \(.[0])") | join(", "))')jq",
             cwd_);
-        if (list && list->exit_code == 127) {
-            co_return "unavailable: gh is not installed";
-        }
         if (list && list->exit_code == 0 && !list->truncated) {
             co_return "(lol recorded no PR of this run; your newest 10)\n" +
                 std::string(trim(list->output));
+        }
+        // No forge serves a path: a judge that is not told so sends the run to look at its CI.
+        const auto remotes = co_await shell_.run("git remote -v", cwd_);
+        if (remotes && remotes->exit_code == 0) {
+            if (const auto remote = Remote::from(remotes->output); remote.host.empty()) {
+                co_return std::format("none: {}, so there is no PR and no CI",
+                                      remote.name.empty()
+                                          ? "this repository has no remote"
+                                          : remote.name + " is a repository by path");
+            }
+        }
+        if (list && list->exit_code == 127) {
+            co_return "unavailable: gh is not installed";
         }
         co_return !list ? "unavailable: " + list.error()
                         : std::format("unavailable: exit {}: {}",
@@ -1189,6 +1546,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.left_out = log.size() - ev.commands.size();
     ev.facts = log.facts();
     ev.proofs = log.proofs();
+    ev.no_browser = log.no_browser();
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
@@ -1264,7 +1622,8 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
             // Untracked, or staged as added: a repo with no commit yet has no diff to show them.
             if (record.starts_with("?? ") || (start_commit_.empty() && record.starts_with("A"))) {
                 changes.push_back({.path = std::string(record.substr(3)),
-                                   .line = "new file " + one_line(record.substr(3))});
+                                   .line = "new file " + one_line(record.substr(3)),
+                                   .untracked = record.starts_with("??")});
             }
             if (record.starts_with("?? ")) {
                 fresh.emplace_back(record.substr(3));
@@ -1311,6 +1670,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
         }
         ev.user_work = lines_of(theirs, kUserWorkShown);
     }
+    ev.change = co_await change_of(changes, top.value_or(cwd_));
     for (const auto* probe : {&diff, &raw, &untracked}) {
         if (cut(*probe)) {
             // Said, never silent: a change past the cap is neither listed nor hashed.
@@ -1369,8 +1729,93 @@ EvidenceCollector::there_before(std::vector<std::string> files) {
     co_return files;
 }
 
+boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vector<Change>& changes,
+                                                                 std::filesystem::path top) {
+    if (!user_work_.incomplete.empty()) {
+        co_return std::string{}; // whose change it is, is not known
+    }
+    // About twice what there is room for is read: first what changed in files that were there, then
+    // new ones, of each the small ones first.
+    constexpr std::size_t kLineBytes = 40;
+    constexpr std::size_t kRead = 2 * kChangeShown;
+
+    struct Mine {
+        const Change* change = nullptr;
+        std::uintmax_t bytes = 0; // of a new file; else about what its diff takes
+    };
+
+    std::vector<Mine> mine;
+    std::vector<std::string> left_out;
+    for (const auto& change : changes) {
+        if (user_work_.find(change.path) != nullptr) {
+            continue;
+        }
+        if (guards::env_file(change.path)) { // the judge may be another provider
+            left_out.push_back(
+                std::format("--- {}: left out, it may hold secrets", one_line(change.path)));
+            continue;
+        }
+        std::error_code ec;
+        const auto size = change.untracked ? fs::file_size(top / change.path, ec) : 0;
+        mine.push_back({.change = &change,
+                        .bytes = change.untracked ? (ec ? 0 : size)
+                                                  : (change.added + change.removed) * kLineBytes});
+    }
+    std::ranges::stable_sort(
+        mine, {}, [](const Mine& m) { return std::pair(m.change->untracked, m.bytes); });
+    std::string command = "git -c core.quotePath=false diff --no-color --no-ext-diff --no-renames "
+                          "--no-relative -D -U2 " +
+                          start_commit_ + " --";
+    std::string fresh;
+    bool ask = false;
+    std::uintmax_t taken = 0;
+    std::size_t files = 0;
+    for (const auto& [change, bytes] : mine) {
+        if (taken + bytes > kRead || files == kChangesShown) {
+            left_out.push_back(std::format("--- {}{}: left out, no room",
+                                           one_line(change->path),
+                                           change->untracked ? " (new)" : ""));
+            continue;
+        }
+        taken += bytes;
+        ++files;
+        if (!change->untracked) {
+            command += " " + shell_quote(":(top,literal)" + change->path);
+            ask = true;
+            continue;
+        }
+        // Read from the one descriptor that was checked: a link out of the checkout is not
+        // followed.
+        const auto head = read_head_inside(top, change->path, kChangeShown);
+        if (!head || head->size > head->text.size()) {
+            left_out.push_back(std::format("--- {} (new): left out, {}",
+                                           one_line(change->path),
+                                           head ? "no room" : "not read"));
+        } else if (head->text.contains('\0')) {
+            left_out.push_back(std::format("--- {} (new) (binary)", one_line(change->path)));
+        } else {
+            fresh += new_file_diff(one_line(change->path), head->text);
+        }
+    }
+    if (ask) {
+        const auto diff = co_await shell_.run(std::move(command), cwd_);
+        if (!diff || diff->exit_code != 0) {
+            left_out.insert(
+                left_out.begin(),
+                std::format("(git does not show the rest: {})",
+                            diff ? first_line(diff->output) : std::string_view(diff.error())));
+        } else {
+            fresh.insert(0, diff->output);
+        }
+    }
+    const auto rest = lines_of(left_out, kLeftOutNamed);
+    co_return change_shown(fresh) + rest + (rest.empty() ? "" : "\n");
+}
+
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
-    constexpr std::size_t kMost = 6000;
+    // Each file has its own share: one cut away would read as one that git does not have.
+    const auto share = std::clamp(
+        24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
     std::string command = "git diff --no-color --no-ext-diff -U1 " + start_commit_ + " --";
     for (const auto& file : files) {
         command += " " + shell_quote(":(top,literal)" + file);
@@ -1380,9 +1825,15 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
         co_return std::format("(git does not show it: {})",
                               diff ? first_line(diff->output) : std::string_view(diff.error()));
     }
-    co_return diff->output.size() <= kMost
-        ? diff->output
-        : std::format("{}\n[cut]", utf8_prefix(diff->output, kMost));
+    std::string out;
+    for (std::string_view rest = diff->output; !rest.empty();) {
+        const auto next = rest.find("\ndiff --git ");
+        const auto part = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
+        out += part.size() <= share ? std::string(part)
+                                    : std::format("{}\n[cut]\n", utf8_prefix(part, share));
+        rest.remove_prefix(part.size());
+    }
+    co_return out;
 }
 
 boost::asio::awaitable<std::expected<Verdict, Failure>>
@@ -1416,8 +1867,11 @@ Judge::judge(std::string_view goal,
     if (!reply) {
         co_return std::unexpected(std::move(reply.error()));
     }
-    co_return parse_verdict(*reply).transform_error(
-        [](std::string why) { return Failure{.message = std::move(why)}; });
+    co_return parse_verdict(*reply)
+        .transform([&](Verdict verdict) {
+            return without_wishes(std::move(verdict), goal, done_when, evidence);
+        })
+        .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
 }
 
 boost::asio::awaitable<std::expected<std::string, Failure>> Judge::ask(std::string question,

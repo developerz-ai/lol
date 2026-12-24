@@ -154,8 +154,9 @@ cat <<NOTES
 $install
 \`\`\`
 
-Static Linux binaries (x86_64, aarch64). \`SHA256SUMS\` is signed with the lol release key
-(Ed25519, \`SHA256SUMS.sig\`); \`install.sh\` and \`lol update\` verify it. Build provenance:
+Linux (x86_64 and aarch64, static) and macOS 15 or newer on Apple silicon. \`SHA256SUMS\` is signed
+with the lol release key (Ed25519: \`SHA256SUMS.sig\` for OpenSSL, \`SHA256SUMS.sshsig\` for
+ssh-keygen); \`install.sh\` and \`lol update\` verify it. Build provenance:
 \`gh attestation verify lol-linux-x86_64.gz --repo developerz-ai/lol\`.
 ${prev:+
 **Full changelog**: https://github.com/developerz-ai/lol/compare/$prev...$tag}

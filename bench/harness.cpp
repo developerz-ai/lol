@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -40,6 +41,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -1499,13 +1501,18 @@ constexpr Metric kMetrics[] = {
     {"first_token_repo_ms", measure_first_token_repo},
 };
 
-// ---------- JSON in (a flat reader: objects and numbers only, keys joined with '.') ----------
+// ---------- JSON in (a flat reader: objects, numbers and strings, keys joined with '.') ----------
+
+struct Flat {
+    std::map<std::string, double> numbers;
+    std::map<std::string, std::string> strings;
+};
 
 class FlatJson {
 public:
-    static Result<std::map<std::string, double>> parse(std::string_view text) {
+    static Result<Flat> parse(std::string_view text) {
         FlatJson p(text);
-        std::map<std::string, double> out;
+        Flat out;
         if (auto r = p.object("", out); !r) {
             return std::unexpected(r.error());
         }
@@ -1545,7 +1552,7 @@ private:
         return out;
     }
 
-    Result<void> object(const std::string& prefix, std::map<std::string, double>& out) {
+    Result<void> object(const std::string& prefix, Flat& out) {
         ws();
         if (pos_ >= s_.size() || s_[pos_] != '{') {
             return std::unexpected(where("expected '{'"));
@@ -1574,9 +1581,11 @@ private:
                     return r;
                 }
             } else if (pos_ < s_.size() && s_[pos_] == '"') {
-                if (auto r = string(); !r) { // strings (units, notes) are documentation
-                    return std::unexpected(r.error());
+                auto text = string();
+                if (!text) {
+                    return std::unexpected(text.error());
                 }
+                out.strings[full] = std::move(*text);
             } else {
                 double v = 0;
                 const auto* begin = s_.data() + pos_;
@@ -1585,7 +1594,7 @@ private:
                     return std::unexpected(where("expected a number"));
                 }
                 pos_ += static_cast<size_t>(ptr - begin);
-                out[full] = v;
+                out.numbers[full] = v;
             }
             ws();
             if (pos_ < s_.size() && s_[pos_] == ',') {
@@ -1604,7 +1613,7 @@ private:
     size_t pos_ = 0;
 };
 
-Result<std::map<std::string, double>> read_json(const std::string& path) {
+Result<Flat> read_json(const std::string& path) {
     std::ifstream f(path);
     if (!f) {
         return std::unexpected(errno_text("open " + path));
@@ -1621,6 +1630,21 @@ Result<std::map<std::string, double>> read_json(const std::string& path) {
 }
 
 // ---------- commands ----------
+
+// The number `text` is, all of it; `none` for anything else, which no flag takes.
+template <typename Number>
+Number number(const std::string& text, Number none) {
+    Number out = none;
+    const auto* const end = text.data() + text.size();
+    const auto [at, ec] = std::from_chars(text.data(), end, out);
+    if (ec != std::errc{} || at != end) {
+        return none;
+    }
+    if constexpr (std::is_floating_point_v<Number>) {
+        return std::isfinite(out) ? out : none; // "nan" and "inf" parse
+    }
+    return out;
+}
 
 int usage() {
     std::println(stderr,
@@ -1659,6 +1683,37 @@ Result<std::map<std::string, std::string>> flags(std::span<char*> args) {
     return out;
 }
 
+// The value of the first `<key><sep>…` line of a file, without quotes or backslashes: it goes into
+// a JSON string as it is. Empty: no such line.
+std::string value_in(const char* file, std::string_view key) {
+    std::ifstream in(file);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.starts_with(key)) {
+            continue;
+        }
+        line.erase(0, key.size());
+        std::erase_if(line, [](char c) { return c == '"' || c == '\\'; });
+        const auto from = line.find_first_not_of("\t :=");
+        return from == std::string::npos ? std::string{} : line.substr(from);
+    }
+    return {};
+}
+
+// What the numbers were measured on: "<cpu>, <n> cores, <system>". No host name: the results are
+// published. An arm64 kernel names no model, there it is the architecture.
+std::string machine() {
+    auto cpu = value_in("/proc/cpuinfo", "model name");
+    auto system = value_in("/etc/os-release", "PRETTY_NAME");
+    if (utsname host{}; ::uname(&host) == 0) { // a Mac has neither file: "Darwin 25.1.0"
+        cpu = cpu.empty() ? std::string(std::string_view(host.machine)) : cpu;
+        system = system.empty() ? std::format("{} {}",
+                                              std::string_view(host.sysname),
+                                              std::string_view(host.release))
+                                : system;
+    }
+    return std::format("{}, {} cores, {}", cpu, std::thread::hardware_concurrency(), system);
+}
+
 int run(std::span<char*> args) {
     auto f = flags(args);
     if (!f || !f->contains("lol")) {
@@ -1681,12 +1736,12 @@ int run(std::span<char*> args) {
         o.wrap = split(f->at("wrap"), ' ');
     }
     if (f->contains("runs")) {
-        o.runs = std::atoi(f->at("runs").c_str());
+        o.runs = number(f->at("runs"), 0);
     }
     if (f->contains("slow")) {
-        o.slow = std::atof(f->at("slow").c_str());
+        o.slow = number(f->at("slow"), 0.0);
     }
-    if (o.runs < 1 || o.slow <= 0) {
+    if (o.runs < 1 || o.slow <= 0 || o.slow > 1000) { // scaled() must fit its milliseconds
         return usage();
     }
     for (const auto& name : o.only) {
@@ -1695,7 +1750,9 @@ int run(std::span<char*> args) {
             return 2;
         }
     }
-    std::string json = "{";
+    const auto on = machine();
+    std::println(stderr, "lol-bench: on {}", on);
+    std::string json = std::format("{{\n  \"machine\": \"{}\"", on);
     bool failed = false;
     for (const auto& m : kMetrics) {
         if (!o.only.empty() && std::ranges::find(o.only, m.name) == o.only.end()) {
@@ -1708,7 +1765,7 @@ int run(std::span<char*> args) {
             continue;
         }
         std::println(stderr, "lol-bench: {:<15} {:10.3f}", m.name, *v);
-        json += std::format("{}\n  \"{}\": {:.3f}", json.size() > 1 ? "," : "", m.name, *v);
+        json += std::format(",\n  \"{}\": {:.3f}", m.name, *v);
     }
     json += "\n}\n";
     if (!o.out.empty()) {
@@ -1756,8 +1813,10 @@ int compare(std::span<char*> args) {
     if (!f || !f->contains("results") || !f->contains("baseline") || !f->contains("budgets")) {
         return usage();
     }
-    const double tolerance =
-        f->contains("tolerance") ? std::atof(f->at("tolerance").c_str()) : 0.20;
+    const double tolerance = f->contains("tolerance") ? number(f->at("tolerance"), -1.0) : 0.20;
+    if (tolerance < 0) {
+        return usage();
+    }
     auto results = read_json(f->at("results"));
     auto baseline = read_json(f->at("baseline"));
     auto budgets = read_json(f->at("budgets"));
@@ -1786,6 +1845,8 @@ int compare(std::span<char*> args) {
         }
         limits = known_limits(f->at("limits"));
     }
+    // A timing of another machine is no baseline: a slower computer is not a regression.
+    const bool elsewhere = results->strings["machine"] != baseline->strings["machine"];
     int failures = 0;
     int checked = 0;
     std::println("{:<15} {:>10} {:>10} {:>8} {:>10}  {}",
@@ -1795,15 +1856,16 @@ int compare(std::span<char*> args) {
                  "delta",
                  "budget",
                  "verdict");
-    for (const auto& [key, budget] : *budgets) {
+    for (const auto& [key, budget] : budgets->numbers) {
         if (!key.ends_with(".budget")) {
             continue;
         }
         const std::string name = key.substr(0, key.size() - 7);
-        const auto min_delta =
-            budgets->contains(name + ".min_delta") ? budgets->at(name + ".min_delta") : 0.0;
+        const auto min_delta = budgets->numbers.contains(name + ".min_delta")
+                                   ? budgets->numbers.at(name + ".min_delta")
+                                   : 0.0;
         ++checked;
-        if (!results->contains(name)) {
+        if (!results->numbers.contains(name)) {
             std::println("{:<15} {:>10} {:>10} {:>8} {:>10.3f}  FAIL: not measured",
                          name,
                          "-",
@@ -1813,8 +1875,8 @@ int compare(std::span<char*> args) {
             ++failures;
             continue;
         }
-        const double v = results->at(name);
-        if (!baseline->contains(name)) {
+        const double v = results->numbers.at(name);
+        if (!baseline->numbers.contains(name)) {
             std::println("{:<15} {:>10.3f} {:>10} {:>8} {:>10.3f}  FAIL: no baseline, could not "
                          "compare (record one: bench/run.sh --record)",
                          name,
@@ -1825,13 +1887,14 @@ int compare(std::span<char*> args) {
             ++failures;
             continue;
         }
-        const double base = baseline->at(name);
+        const double base = baseline->numbers.at(name);
         const double delta = base > 0 ? (v - base) / base : 0.0;
         // Both checks always run: a metric over its budget can still regress further.
         const bool over = v > budget;
-        const bool regressed = v > base * (1.0 + tolerance) && v - base > min_delta;
+        const bool comparable = !elsewhere || !name.ends_with("_ms");
+        const bool regressed = comparable && v > base * (1.0 + tolerance) && v - base > min_delta;
         const bool known = over && names_metric(limits, name);
-        std::string verdict = "ok";
+        std::string verdict = comparable ? "ok" : "ok: the baseline is another machine's";
         if (const auto u = ungraded.find(name); u != ungraded.end()) {
             verdict = std::format("{}, not graded", u->second);
         } else {

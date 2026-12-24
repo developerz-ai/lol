@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the release binary: fully static (musl) inside Alpine, used by .github/workflows/release.yml.
 #   docker run --rm -v "$PWD:/src" -w /src -e LOL_VERSION=0.1.0 alpine:3.23 sh ci/build-musl.sh
-# Output: build/dist-linux/lol, stripped, `lol --version` checked, and its symbols in lol.debug.
+# Output: build/dist-linux/lol, stripped, `lol --version` checked, and its symbols in lol.debug, all
+# owned by the checkout's owner, whoever runs the container.
 # vcpkg (pinned to the manifest's baseline) downloads and builds every dependency; set
 # VCPKG_BINARY_SOURCES to cache them, CCACHE_DIR to keep lol's own objects (cmake/speed.cmake uses
 # ccache when found), and VCPKG_ROOT to keep vcpkg's clone.
@@ -9,15 +10,27 @@ set -eu
 : "${LOL_VERSION:?set LOL_VERSION to the release version, e.g. 0.1.0}"
 sh ci/check-version.sh "$LOL_VERSION" # before building for ten minutes
 
-apk add --no-cache build-base cmake ninja-build git curl zip unzip tar pkgconf linux-headers \
-    perl python3 bash ccache jq file
+# Root installs the tools, then hands over to the checkout's owner, who could not delete a build of
+# root's. In a rootless container root is that owner already.
+if [ "$(id -u)" = 0 ]; then
+    apk add --no-cache build-base cmake ninja-build git curl zip unzip tar pkgconf linux-headers \
+        perl python3 bash ccache jq file su-exec
+    owner=$(stat -c %u:%g .)
+    if [ "${owner%:*}" != 0 ]; then
+        home=/tmp/build-musl
+        mkdir -p "$home" build/dist-linux
+        chown "$owner" "$home" build
+        chown -R "$owner" build/dist-linux # an earlier run left it root's
+        exec su-exec "$owner" env HOME="$home" sh "$0" # su-exec sets HOME=/ for a user it does not know
+    fi
+fi
 
 export PATH="/usr/lib/ninja-build/bin:$PATH" # where Alpine's ninja-build puts `ninja`
 export VCPKG_FORCE_SYSTEM_BINARIES=1 # vcpkg ships no musl or arm64 tool binaries
 # release.yml mounts a cached clone here (keyed by the baseline); by hand it is cloned.
-export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
+export VCPKG_ROOT="${VCPKG_ROOT:-$HOME/vcpkg}"
 baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-git config --global --add safe.directory "$VCPKG_ROOT" # the mounted clone is not root's
+git config --global --add safe.directory "$VCPKG_ROOT" # a mounted clone may be another user's
 # A whole clone, not --filter=blob:none: a partial one fetches the baseline's files from
 # github.com in the middle of configure, which once hung for 300 s (issue #127); --depth 1 lacks
 # the older port trees vcpkg's version database names. 3 tries of 5 minutes each.
@@ -59,6 +72,21 @@ file "$bin" | grep -Eq 'statically linked|static-pie linked' || {
     echo "build-musl: $bin is not fully static" >&2
     exit 1
 }
+# Nothing walks .eh_frame at start (CMakeLists.txt, LOL_FULLY_STATIC): the unwinder has the linker's
+# table, and frame_dummy, crtbeginS.o's start-up code, no longer calls __register_frame_info.
+start=$(objdump -d --disassemble=frame_dummy "$bin")
+if ! readelf -lW "$bin" | grep -q GNU_EH_FRAME || ! echo "$start" | grep -q '<frame_dummy>:' ||
+    echo "$start" | grep -q '<__register_frame_info>'; then
+    echo "build-musl: $bin registers .eh_frame at start, or has no PT_GNU_EH_FRAME" >&2
+    exit 1
+fi
+# A thread's stack is 8 MiB, as with glibc, where every test runs (CMakeLists.txt): musl's 128 KiB
+# ended lol at a page of 165 nested <div>.
+readelf -lW "$bin" | grep -Eq 'GNU_STACK.* 0x800000 ' || {
+    readelf -lW "$bin" | grep GNU_STACK >&2
+    echo "build-musl: $bin gives its threads another stack size than 8 MiB" >&2
+    exit 1
+}
 # The symbols, kept beside (release.yml keeps them as a workflow artifact): a crash report's
 # addresses map back to functions through the build id, while the shipped binary stays stripped.
 objcopy --only-keep-debug "$bin" "$bin.debug"
@@ -75,6 +103,7 @@ rc=0
     echo "build-musl: $bin -h >/dev/full exited $rc, want 1 (the unwinder is broken)" >&2
     exit 1
 }
+echo "build-musl: $(uname -m): no .eh_frame registration at start, and a throw is caught without it"
 ls -l "$bin"
 # The size budget is graded on the binary that ships.
 size=$(stat -c %s "$bin")

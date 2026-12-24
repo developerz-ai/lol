@@ -1,33 +1,39 @@
-// A `git commit` in a bash call: what it takes, whether it runs alone, what its message says.
+// `git commit` and `git push` in a bash call: where the shell has to stop and ask lol first, and,
+// once it asks, what such a command takes along (09 § What is committed was scanned).
 
 #include "lol/guards/git.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
-#include "lol/tools/fs.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
-#include <cstdint>
-#include <cstdlib>
-#include <filesystem>
 #include <format>
-#include <iterator>
 #include <optional>
+#include <ranges>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::guards {
 
 namespace {
 
+// The arguments of `git commit`, read as git reads them.
+struct CommitArgs {
+    CommitScope scope = CommitScope::staged;
+    std::vector<std::size_t> message{}; // the words that hold text of the message
+    std::string text{};
+    Words files{}; // of -F
+};
+
 // -a/--all, a pathspec, -o/--only, -i/--include and --pathspec-from-file commit working-tree
 // content, not only the index: those are `all` (the index and the working tree are both scanned).
-CommitScope scope_of(const GitCall& g) {
-    // Long options whose value is the next word when it is not attached with '='.
+CommitArgs commit_args(std::span<const std::string> args) {
     static constexpr std::array<std::string_view, 11> kLongValue{"--author",
                                                                  "--date",
                                                                  "--message",
@@ -39,112 +45,198 @@ CommitScope scope_of(const GitCall& g) {
                                                                  "--squash",
                                                                  "--trailer",
                                                                  "--cleanup"};
-    auto scope = CommitScope::staged;
-    for (std::size_t k = 0; k < g.args.size(); ++k) {
-        const std::string_view a = g.args[k];
+    CommitArgs out;
+    const auto take = [&out](char option, std::string_view value, std::size_t word) {
+        if (option == 'm') {
+            out.message.push_back(word);
+            out.text.append(value).push_back('\n');
+        } else if (option == 'F') {
+            out.files.emplace_back(value);
+        }
+    };
+    // The value of the option at `k`: the rest of its word, or the next one.
+    const auto value = [&](char option, std::string_view rest, std::size_t& k) {
+        if (!rest.empty() || k + 1 >= args.size()) {
+            take(option, rest, k);
+        } else {
+            ++k;
+            take(option, args[k], k);
+        }
+    };
+    for (std::size_t k = 0; k < args.size(); ++k) {
+        const std::string_view a = args[k];
         if (a == "--") {
-            if (k + 1 < g.args.size()) {
-                scope = CommitScope::all; // pathspecs follow
-            }
+            out.scope = k + 1 < args.size() ? CommitScope::all : out.scope; // pathspecs follow
             break;
         }
-        // options that commit named paths count like a pathspec (the final branch)
-        const bool names_paths = a == "--all" || a == "--only" || a == "--include" ||
-                                 a.starts_with("--pathspec-from-file");
-        if (!names_paths && std::ranges::find(kLongValue, a) != kLongValue.end()) {
-            ++k; // its value
-        } else if (!names_paths && a.starts_with("--")) {
-            continue;
-        } else if (!names_paths && a.starts_with("-") && a.size() > 1) {
-            const auto letters = a.substr(1);
-            for (std::size_t j = 0; j < letters.size(); ++j) {
-                const char c = letters[j];
-                if (c == 'a' || c == 'o' || c == 'i') {
-                    scope = CommitScope::all;
-                }
-                if (std::string_view("mFCct").contains(c)) {
-                    if (j + 1 == letters.size()) {
-                        ++k; // `-m msg`: the value is the next word
-                    }
-                    break; // `-mmsg`: the rest is this option's value
-                }
-                if (c == 'u' || c == 'S') {
+        const auto name = a.substr(0, a.find('='));
+        if (std::ranges::contains(kLongValue, name)) {
+            const char option = name == "--message" || name == "--trailer" ? 'm'
+                                : name == "--file"                         ? 'F'
+                                                                           : ' ';
+            if (name.size() < a.size()) {
+                take(option, a.substr(name.size() + 1), k);
+            } else {
+                value(option, {}, k);
+            }
+        } else if (a.starts_with("--")) {
+            if (name == "--all" || name == "--only" || name == "--include" ||
+                name == "--pathspec-from-file") {
+                out.scope = CommitScope::all;
+            }
+        } else if (a.starts_with('-') && a.size() > 1) {
+            for (std::size_t j = 1; j < a.size(); ++j) { // a cluster: -am, -m<text>
+                if (std::string_view("aoi").contains(a[j])) {
+                    out.scope = CommitScope::all;
+                } else if (std::string_view("mFCct").contains(a[j])) {
+                    value(a[j], a.substr(j + 1), k);
+                    break;
+                } else if (a[j] == 'u' || a[j] == 'S') {
                     break; // -u[mode], -S[key]: only an attached value
                 }
             }
         } else {
-            scope = CommitScope::all; // a pathspec, or an option that names paths
+            out.scope = CommitScope::all; // a pathspec
         }
     }
-    return scope;
+    return out;
 }
 
-// A word the shell expands, given back so it still does: in double quotes.
-std::string expanding_word(std::string_view w) {
-    std::string out = "\"";
-    for (const char c : w) {
-        if (c == '"' || c == '\\' || c == '`') {
-            out += '\\';
-        }
-        out += c;
-    }
-    return out + "\"";
-}
-
-// Command `k` of `parsed` as one line of shell: its words, then its redirections.
-std::string shell_line(const Parsed& parsed, std::size_t k) {
-    std::string line;
-    const auto& w = parsed.commands[k];
-    for (std::size_t i = 0; i < w.size(); ++i) {
-        line += line.empty() ? "" : " ";
-        line += parsed.expands[k][i] ? expanding_word(w[i]) : shell_word(w[i]);
-    }
-    for (const auto& r : parsed.redirects[k]) {
-        line += line.empty() ? "" : " ";
-        line += r.fd >= 0 ? std::to_string(r.fd) : std::string();
-        line += r.op;
-        if (r.op == "<<" || r.op == "<<-") {
-            line += (r.literal ? "'" + r.target + "'" : r.target) + "\n" + r.body;
-        } else if (r.op == ">&" || r.op == "<&") {
-            line += r.target; // a descriptor: `2>&1`
-        } else {
-            line += r.expands ? expanding_word(r.target) : shell_word(r.target);
+// What `git push` sends, as revisions; none for one that sends no commit.
+std::vector<std::string> pushed_revs(std::span<const std::string> args) {
+    static constexpr std::array<std::string_view, 5> kWithValue{
+        "-o", "--push-option", "--repo", "--receive-pack", "--exec"};
+    const std::vector<std::string> everything{"--branches", "--tags"};
+    std::vector<std::string> revs;
+    Words named; // the remote, then what to push
+    for (std::size_t k = 0; k < args.size(); ++k) {
+        const std::string_view a = args[k];
+        if (std::ranges::contains(kWithValue, a)) {
+            ++k;
+        } else if (a == "-d" || a == "--delete" || a == "-n" || a == "--dry-run") {
+            return {};
+        } else if (a == "--all" || a == "--branches" || a == "--mirror") {
+            return everything;
+        } else if (a == "--tags") {
+            revs.emplace_back(a);
+        } else if (!a.starts_with('-')) {
+            named.emplace_back(a);
         }
     }
-    return line;
+    if (named.size() < 2) {
+        revs.emplace_back("HEAD");
+    }
+    for (const std::string_view spec : named | std::views::drop(1)) {
+        const auto from = spec.substr(spec.starts_with('+') ? 1 : 0);
+        const auto rev = from.substr(0, from.find(':'));
+        if (rev.contains('*')) {
+            return everything;
+        }
+        if (!rev.empty() && rev != "tag") { // `:gone` deletes; `tag v1` is a word for refs/tags/
+            revs.emplace_back(rev);
+        }
+    }
+    return revs;
 }
 
-bool contains_commit(std::string_view text, int depth);
-
-// A `git commit` the simple-command split cannot see as one: run through a shell (`bash -c`),
-// `eval`, or another program (`xargs git commit`, `find … -exec git commit`).
-bool hides_commit(const Words& w, int depth) {
-    const auto i = command_index(w);
-    if (i >= w.size()) {
-        return false;
+// Is there a `git commit` or a `git push` in `w` from word `from` on? Its words, `git` first.
+std::span<const std::string> stop_in(std::span<const std::string> w, std::size_t from) {
+    for (auto k = from; k < w.size(); ++k) {
+        if (basename(w[k]) != "git") {
+            continue;
+        }
+        const Words called(w.begin() + static_cast<std::ptrdiff_t>(k), w.end());
+        const auto g = git_call(called, {});
+        if (g && (g->sub == "commit" || g->sub == "push")) {
+            return w.subspan(k);
+        }
     }
-    const auto cmd = basename(w[i]);
-    if (cmd == "bash" || cmd == "sh" || cmd == "zsh") {
-        for (auto k = i + 1; k + 1 < w.size(); ++k) {
-            if (w[k] == "-c") {
-                return contains_commit(w[k + 1], depth + 1);
+    return {};
+}
+
+using Names = std::set<std::string, std::less<>>;
+
+// The names that the line itself gives a value: `V=1`, `export V=1`, `for V in`, `read V`.
+Names names_set(const Parsed& parsed) {
+    Names out;
+    for (const auto& w : parsed.commands) {
+        const auto i = command_index(w);
+        const bool names = i < w.size() && (w[i] == "for" || w[i] == "read");
+        for (std::size_t k = 0; k < w.size(); ++k) {
+            if (is_assignment(w[k])) {
+                out.insert(w[k].substr(0, w[k].find('=')));
+            } else if (names && k > i) {
+                out.insert(w[k]);
             }
         }
     }
-    if (cmd == "eval") {
-        std::string joined;
-        for (auto k = i + 1; k < w.size(); ++k) {
-            joined += joined.empty() ? "" : " ";
-            joined += w[k];
-        }
-        return contains_commit(joined, depth + 1);
+    return out;
+}
+
+// Does the shell put anything into `text` but the variables that the line itself sets? `$(…)` and
+// backticks paste what a program prints, or, more often, were meant as they stand: "fix `f()`".
+bool pastes(std::string_view text, const Names& names) {
+    if (text.contains('`') || text.contains("$(")) {
+        return true;
     }
-    // Programs that run the words they are given; `grep git commit` only reads them.
-    static constexpr std::array<std::string_view, 15> kRunners{"xargs",
+    for (auto at = text.find('$'); at != text.npos; at = text.find('$', at + 1)) {
+        auto name = text.substr(at + 1);
+        const bool braces = name.starts_with('{');
+        name.remove_prefix(braces ? 1 : 0);
+        const auto end = std::ranges::find_if_not(name, [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+        });
+        const auto past = static_cast<std::size_t>(end - name.begin());
+        if ((past > 0 && !names.contains(name.substr(0, past))) ||
+            (braces && !name.substr(past).starts_with('}'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Why a commit must not have the message the line gives it: the shell fills it in, or it says what
+// must not get out. Before the line runs, since a test suite may stand ahead of the commit; what
+// only running it tells is read at the stop. Empty: none.
+std::string message_refusal(const Parsed& parsed,
+                            std::size_t at,
+                            std::size_t first,
+                            const Names& names,
+                            const config::Scrubber* known) {
+    const std::span words(parsed.commands[at]);
+    const auto said = commit_args(words.subspan(first));
+    for (const auto k : said.message) {
+        const auto& word = words[first + k];
+        if (parsed.expands[at][first + k] && pastes(word, names)) {
+            constexpr std::size_t kShort = 200;
+            const auto literal =
+                word.size() > kShort || word.contains('\n') ? std::string("'…'") : shell_word(word);
+            return std::format(
+                "not run: the shell would fill in this commit message (`$(…)`, backticks, `${{…}}` "
+                "or `$NAME`), so it would say something else, or local output, for good. In single "
+                "quotes it stays as it is: {}. Many lines: `git commit -F - <<'EOF'`.",
+                literal);
+        }
+    }
+    const auto* const here = said.files.empty() ? nullptr : here_document(parsed, at);
+    if (here != nullptr && here->expands && pastes(here->body, names)) {
+        return "not run: the shell would fill in this commit message (`$(…)`, backticks, `${…}` or "
+               "`$NAME`). With a quoted delimiter it stays as it is: `git commit -F - <<'EOF'`.";
+    }
+    const auto bad = scan_public_text(here == nullptr ? said.text : said.text + here->body, known);
+    return bad ? std::format("not run: the commit message is public text; {}", *bad)
+               : std::string();
+}
+
+// Programs that run the words they are given; `grep git commit` only reads them.
+bool runs_its_words(std::string_view program) {
+    static constexpr std::array<std::string_view, 19> kRunners{"xargs",
+                                                               "heavy",
                                                                "find",
                                                                "nice",
                                                                "ionice",
                                                                "timeout",
+                                                               "gtimeout",
                                                                "stdbuf",
                                                                "setsid",
                                                                "flock",
@@ -153,566 +245,132 @@ bool hides_commit(const Words& w, int depth) {
                                                                "unbuffer",
                                                                "strace",
                                                                "doas",
-                                                               "chroot",
-                                                               "watch"};
-    if (std::ranges::find(kRunners, cmd) == kRunners.end()) {
-        return false;
-    }
-    for (auto k = i + 1; k < w.size(); ++k) {
-        if (basename(w[k]) == "git" &&
-            std::ranges::find(w.begin() + static_cast<std::ptrdiff_t>(k) + 1, w.end(), "commit") !=
-                w.end()) {
-            return true;
-        }
-    }
-    return false;
+                                                               "watch",
+                                                               "env",
+                                                               "nohup",
+                                                               "sudo"};
+    return std::ranges::contains(kRunners, program);
 }
 
-bool contains_commit(std::string_view text, int depth) {
-    if (depth > 3) {
-        return true; // nested this deep: never assumed harmless
-    }
-    return std::ranges::any_of(simple_commands(text), [depth](const Words& w) {
-        const auto g = git_call(w, {});
-        return (g && g->sub == "commit") || hides_commit(w, depth);
+// As a shell function's name, which it becomes: `git`, `/usr/bin/git`, `timeout`.
+bool can_name(std::string_view word) {
+    return !word.empty() && !word.starts_with('-') && std::ranges::all_of(word, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view("_./-").contains(c);
     });
 }
 
-// Does this step leave what the commit takes as it is? `git add` does not, and says so apart.
-// `reads` can run twice with the same answer; what is only harmless (a branch made, a sleep) not.
-enum class Step : std::uint8_t { reads, harmless, stages, unknown };
-
-// Writes a file of its own beside what it does: `>`, `&>`, but not `>/dev/null` or `2>&1`.
-bool writes_a_file(const std::vector<Redir>& redirects) {
-    return std::ranges::any_of(redirects, [](const Redir& r) {
-        return r.op.contains('>') && r.op != ">&" && (r.expands || r.target != "/dev/null");
-    });
-}
-
-// A step before a commit: one that only reads, one that stages, or anything else (a build, a
-// formatter, a script: they may write what the commit then takes). `ahead`: false for a step after
-// it, whose own `>` changes nothing in it.
-Step step_of(const Parsed& parsed, std::size_t k, bool ahead = true) {
-    static constexpr std::array<std::string_view, 18> kReads{"echo",
-                                                             "printf",
-                                                             "true",
-                                                             ":",
-                                                             "test",
-                                                             "[",
-                                                             "[[",
-                                                             "ls",
-                                                             "pwd",
-                                                             "date",
-                                                             "head",
-                                                             "tail",
-                                                             "grep",
-                                                             "rg",
-                                                             "wc",
-                                                             "which",
-                                                             "diff",
-                                                             "false"};
-    static constexpr std::array<std::string_view, 6> kHarmless{
-        "set", "export", "cat", "sleep", "exit", "]]"};
-    static constexpr std::array<std::string_view, 15> kGitReads{"status",
-                                                                "diff",
-                                                                "log",
-                                                                "show",
-                                                                "rev-parse",
-                                                                "ls-files",
-                                                                "describe",
-                                                                "blame",
-                                                                "cat-file",
-                                                                "merge-base",
-                                                                "grep",
-                                                                "shortlog",
-                                                                "reflog",
-                                                                "check-ignore",
-                                                                "ls-tree"};
-    static constexpr std::array<std::string_view, 6> kGitKeeps{
-        "branch", "fetch", "remote", "config", "rm", "ls-remote"};
-    Words w = parsed.commands[k];
-    const bool condition = !w.empty() && w.front() == "if";
-    if (condition) {
-        w.erase(w.begin());
-    }
-    const auto i = command_index(w);
-    if (ahead && writes_a_file(parsed.redirects[k])) {
-        return Step::unknown;
-    }
-    // Run ahead of the scan as written, a step must stand by itself (not behind `if`, `then`, nor
-    // be fed by a pipe or a here-document) and hold nothing the shell still has to work out.
-    const bool fed = std::ranges::any_of(parsed.redirects[k],
-                                         [](const Redir& r) { return r.op.starts_with("<<"); });
-    const bool stands = !condition && !fed && (i == 0 || (i == 1 && w[0] == "!")) &&
-                        (k == 0 || !parsed.pipes(k - 1)) && parsed.links[k] != Link::background &&
-                        !std::ranges::contains(parsed.expands[k], true);
-    const auto read = stands && !parsed.pipes(k) ? Step::reads : Step::harmless;
-    const bool reads = i < w.size() && std::ranges::contains(kReads, std::string_view(w[i]));
-    if (i >= w.size() || reads || std::ranges::contains(kHarmless, std::string_view(w[i]))) {
-        return std::ranges::any_of(w, points_git_elsewhere) ? Step::unknown
-               : reads                                      ? read
-                                                            : Step::harmless;
-    }
-    const auto g = git_call(w, {});
-    if (!g) {
-        return Step::unknown;
-    }
-    const auto staged = i == 0 && stands ? Step::stages : Step::unknown;
-    const auto has = [&g](std::string_view option) {
-        return std::ranges::contains(g->args, option);
-    };
-    if (g->sub == "add") {
-        const bool asks = has("-p") || has("--patch") || has("-i") || has("--interactive") ||
-                          has("-e") || has("--edit");
-        return asks ? Step::unknown : staged;
-    }
-    if (std::ranges::contains(kGitReads, std::string_view(g->sub))) {
-        return read;
-    }
-    if (std::ranges::contains(kGitKeeps, std::string_view(g->sub))) {
-        return Step::harmless;
-    }
-    // Unstages: part of what is committed, so run ahead of the scan too (`git add -A && git reset
-    // .env`).
-    if (g->sub == "reset") {
-        if (has("--hard") || has("--merge") || has("--keep") || has("-p") || has("--patch")) {
-            return Step::unknown;
-        }
-        return staged == Step::stages ? staged : Step::harmless;
-    }
-    if (g->sub == "restore") {
-        const bool index_only =
-            (has("--staged") || has("-S")) && !has("--worktree") && !has("-W") && !has("-p");
-        return index_only ? staged : Step::unknown;
-    }
-    // A new branch at HEAD takes the index along.
-    const bool branches = (g->sub == "switch" && (has("-c") || has("--create"))) ||
-                          (g->sub == "checkout" && has("-b"));
-    return branches && g->args.size() == 2 ? Step::harmless : Step::unknown;
-}
-
-// `git reset main` moves the branch, `git reset .env` only takes a file out of the index: a word
-// alone that names no file is a commit, and so is one with nothing behind its `--`.
-bool moves_head(const GitCall& g) {
-    Words named;
-    std::ranges::copy_if(g.args, std::back_inserter(named), [](const std::string& a) {
-        return !a.starts_with('-') || a == "--";
-    });
-    if (named.size() == 2 && named[1] == "--") {
-        return g.sub == "reset" && named[0] != "HEAD";
-    }
-    std::error_code ec;
-    return g.sub == "reset" && named.size() == 1 && named[0] != "HEAD" && named[0] != "--" &&
-           !std::filesystem::exists(g.dir / named[0], ec);
-}
-
-// What must run before the scan, so that the index holds what the commit takes.
-struct Lead {
-    std::string stage{}; // the `git add` steps with the `cd`s and the conditions before them
-    std::filesystem::path dir{};
-    bool known = true;     // false: a step may change what is committed, or may not run at all
-    bool dir_known = true; // false: nobody can say where the commit runs
-    bool removes = false;  // `git rm`: the commit takes less than the index holds now
-};
-
-// The steps before command `at`. One that stages (or moves) must run whenever the commit does:
-// `git diff --quiet && git add -A; git commit` stages or not, and run ahead it would stage what
-// the shell leaves out.
-Lead lead_of(const Parsed& parsed, std::size_t at, const std::filesystem::path& cwd) {
-    Lead out{.dir = cwd};
-    std::string conditions;   // reads whose success the next step hangs on
-    bool conditional = false; // something before it in its list decides whether a step runs
-    bool either = false;      // `||` stands before it in its list
-    bool stages = false;
-    for (std::size_t k = 0; k < at; ++k) {
-        const auto before = k == 0 ? Link::next : parsed.links[k - 1];
-        if (before == Link::next || before == Link::background) {
-            conditions.clear();
-            conditional = either = false;
-        }
-        either = either || before == Link::or_else;
-        const auto& w = parsed.commands[k];
-        const auto to = cd_to(w, out.dir);
-        const bool moves = to.has_value();
-        const auto g = git_call(w, out.dir);
-        auto step = moves ? Step::harmless : step_of(parsed, k);
-        if (g && moves_head(*g)) {
-            step = Step::unknown; // the commit is measured against another one than HEAD
-        }
-        const std::string source(parsed.sources[k]);
-        out.known = out.known && step != Step::unknown;
-        out.dir_known = out.dir_known && (moves || (w.front() != "cd" && w.front() != "pushd"));
-        out.removes = out.removes || (g && g->sub == "rm");
-        if (!moves && step != Step::stages) {
-            conditional = true;
-            if (step == Step::reads && parsed.links[k] == Link::and_then) {
-                conditions += source + " && ";
-            }
-            continue;
-        }
-        const bool with_the_commit =
-            std::all_of(parsed.links.begin() + static_cast<std::ptrdiff_t>(k),
-                        parsed.links.begin() + static_cast<std::ptrdiff_t>(at),
-                        [](Link l) { return l == Link::and_then || l == Link::pipe; });
-        if (either || (conditional && !with_the_commit) ||
-            (moves && (parsed.pipes(k) || cd_may_be_left_out(parsed, k) ||
-                       (!with_the_commit && cd_may_not_last(parsed, k))))) {
-            out.known = false;
-            out.dir_known = out.dir_known && !moves;
-        }
-        out.dir = to.value_or(out.dir);
-        // `&&` whatever stood there: a step that fails must not pass for one that staged nothing.
-        out.stage += (out.stage.empty() ? "" : " && ") + std::exchange(conditions, {}) + source;
-        stages = stages || !moves;
-    }
-    if (!stages) {
-        out.stage.clear();
-    }
-    return out;
-}
-
-// May command `k` send a commit away, or leave it where a look at HEAD does not find it? Only what
-// is known to do neither says no.
-bool may_publish(const Parsed& parsed, std::size_t k) {
-    static constexpr std::array<std::string_view, 9> kGitStays{
-        "add", "pull", "merge", "tag", "restore", "stash", "mv", "notes", "gc"};
-    const auto& w = parsed.commands[k];
-    const auto i = command_index(w);
-    if (i >= w.size() || cd_to(w, {})) {
-        return false;
-    }
-    static constexpr std::array<std::string_view, 5> kEnds{"done", "fi", "}", "esac", "for"};
-    if (std::ranges::contains(kEnds, std::string_view(w[i]))) {
-        return false;
-    }
-    const auto g = git_call(w, {});
-    if (g && std::ranges::contains(kGitStays, std::string_view(g->sub))) {
-        return false;
-    }
-    const auto step = step_of(parsed, k, false);
-    return step != Step::reads && step != Step::harmless;
-}
-
-// Could lol look at the commit once it is made? Where it lands must be known, and nothing in the
-// call may take it away first: a program lol does not know may push.
-struct Look {
-    bool can = false;
-    bool but_for_the_rest = false; // it could, without what follows the commit
-};
-
-Look look_after(const Parsed& parsed, std::size_t at, const Lead& lead, bool looped) {
-    static constexpr std::array<std::string_view, 11> kElsewhere{
-        "cd", "pushd", "popd", "source", ".", "eval", "exec", "trap", "alias", "sudo", "su"};
-    const auto& commands = parsed.commands;
-    bool known = lead.dir_known &&
-                 std::ranges::none_of(parsed.links, [](Link l) { return l == Link::background; });
-    for (std::size_t k = 0; k < commands.size() && known; ++k) {
-        const auto& w = commands[k];
-        const auto i = command_index(w);
-        const bool moves = i < w.size() && std::ranges::contains(kElsewhere, basename(w[i]));
-        known = (!moves || (cd_to(w, {}) && !parsed.nested && !looped)) &&
-                std::ranges::none_of(w, [](const std::string& word) {
-                    return points_git_elsewhere(word) || word.starts_with("GIT_COMMITTER_DATE=");
-                });
-    }
-    Look out;
-    bool rest = false;
-    for (std::size_t k = 0; k < commands.size(); ++k) {
-        if (k != at && (k > at || looped) && may_publish(parsed, k)) {
-            rest = true;
-        }
-    }
-    out.can = known && !rest;
-    out.but_for_the_rest = known && rest && !looped && !parsed.nested;
-    return out;
-}
-
-// Loops, conditionals, pipes and subshells make a split unreliable.
-bool plain_sequence(std::string_view command,
-                    const Parsed& parsed,
-                    std::span<const std::size_t> steps) {
-    if (command.find_first_of("`(") != std::string_view::npos) {
-        return false;
-    }
-    return std::ranges::none_of(steps, [&parsed](std::size_t k) {
-        const auto& w = parsed.commands[k];
-        return parsed.pipes(k) || (k > 0 && parsed.pipes(k - 1)) || opens_block(w);
-    });
-}
-
-} // namespace
-
-CommitScope commit_scope(std::string_view command) {
-    auto scope = CommitScope::none;
-    for (const auto& w : simple_commands(command)) {
-        const auto g = git_call(w, {});
-        if (!g || g->sub != "commit") {
-            continue;
-        }
-        const auto this_scope = scope_of(*g);
-        if (this_scope == CommitScope::all || scope == CommitScope::none) {
-            scope = this_scope;
-        }
-    }
-    return scope;
-}
-
-namespace {
-
-struct CommitMessage {
-    std::string text;
-    bool expands = false; // the shell would expand something in it
-    bool reused = false;  // another commit's: -C, -c
-    std::string unread;   // a -F file that could not be read, and why
-};
-
-// The message command `at` would record: its -m texts, its trailers and what -F names (a file, or
-// `-` fed by a here-document). Paths and other arguments are not public text.
-CommitMessage commit_message(const GitCall& g, const Parsed& parsed, std::size_t at) {
-    CommitMessage out;
-    const auto& flags = parsed.expands[at];
-    const auto first = flags.size() - g.args.size(); // the args are the command's last words
-    const auto add_file = [&](std::string_view name, bool expands) {
-        if (name == "-") {
-            const auto* const here = here_document(parsed, at);
-            if (here == nullptr) {
-                out.unread = "`-` is standard input, which lol can read only as a here-document";
-                return;
-            }
-            out.text += here->body;
-            out.expands = out.expands || here->expands;
-            return;
-        }
-        const auto now = written_before(parsed, at, name);
-        out.text += now.text;
-        if (now.sure && !now.unseen) {
-            return;
-        }
-        if (now.unseen || !now.text.empty()) {
-            out.unread = std::format("the call writes {} first", name); // not the one there now
-            return;
-        }
-        if (expands) {
-            out.unread = std::format("{} is expanded by the shell", name);
-            return;
-        }
-        auto text = tools::read_file(g.dir / home_path(name));
-        if (!text) {
-            out.unread = text.error();
-            return;
-        }
-        out.text += *text + "\n";
-    };
-    for (std::size_t i = 0; i < g.args.size(); ++i) {
-        const std::string_view a = g.args[i];
-        if (a == "--") {
-            break; // paths from here on
-        }
-        char option = 0;
-        std::string_view value;
-        bool next = false; // the value is the next word
-        if (a.starts_with("--message=") || a.starts_with("--trailer=") ||
-            a.starts_with("--file=")) {
-            option = a[2] == 'f' ? 'F' : 'm';
-            value = a.substr(a.find('=') + 1);
-        } else if (a == "--message" || a == "--trailer" || a == "--file") {
-            option = a[2] == 'f' ? 'F' : 'm';
-            next = true;
-        } else if (a.starts_with("--reuse-message") || a.starts_with("--reedit-message")) {
-            out.reused = true;
-        } else if (a.starts_with('-') && !a.starts_with("--")) {
-            // A cluster (-am, -m<text>): the first option that takes a value ends it.
-            const auto k = a.find_first_of("mFCctuS", 1);
-            if (k != std::string_view::npos && (a[k] == 'm' || a[k] == 'F')) {
-                option = a[k];
-                value = a.substr(k + 1);
-                next = value.empty();
-            }
-            out.reused =
-                out.reused || (k != std::string_view::npos && (a[k] == 'C' || a[k] == 'c'));
-        }
-        bool expands = flags[first + i];
-        if (next && i + 1 < g.args.size()) {
-            value = g.args[++i];
-            expands = expands || flags[first + i];
-        }
-        if (option == 'm') {
-            out.text += value;
-            out.text += '\n';
-            out.expands = out.expands || expands;
-        } else if (option == 'F') {
-            add_file(value, expands);
-        }
-    }
-    return out;
-}
-
-} // namespace
-
-CommitPlan commit_plan(std::string_view command,
-                       const std::filesystem::path& cwd,
-                       const config::Scrubber* known) {
-    static constexpr std::string_view kWhy =
-        "not run: lol checks for secrets what `git commit` takes, and here it cannot tell where it "
-        "runs or what may take it away before the check.";
-    CommitPlan plan;
+// `outer`: the variables of the line that `command` is a `"$(…)"` of.
+void find_stops(std::string_view command,
+                int depth,
+                const Names& outer,
+                const config::Scrubber* known,
+                GitStops& out) {
+    constexpr int kDeepest = 3;
     const auto parsed = parse_commands(command);
-    const auto& commands = parsed.commands;
-    std::vector<std::size_t> commits;
-    bool hidden = false;
-    for (std::size_t k = 0; k < commands.size(); ++k) {
-        const auto g = git_call(commands[k], {});
+    auto names = names_set(parsed);
+    names.insert(outer.begin(), outer.end());
+    for (std::size_t at = 0; at < parsed.commands.size() && out.refusal.empty(); ++at) {
+        const auto& w = parsed.commands[at];
+        if (!parsed.inside[at].empty() && depth < kDeepest) { // in a subshell, functions and all
+            find_stops(parsed.inside[at], depth + 1, names, known, out);
+        }
+        const auto i = program_index(w);
+        if (i >= w.size() || !out.refusal.empty()) {
+            continue;
+        }
+        const std::span words(w);
+        const auto program = basename(w[i]);
+        if (program == "eval" && depth < kDeepest) { // in this very shell
+            find_stops(inner_line(parsed, at, i), depth + 1, {}, known, out);
+            continue;
+        }
+        const bool passes = program == "command" || program == "builtin" || program == "exec";
+        const bool runner = passes || runs_its_words(program);
+        for (auto k = i; k < (runner ? w.size() : i + 1); ++k) {
+            const auto line = inner_line(parsed, at, k);
+            if (line.empty() || depth == kDeepest) {
+                continue;
+            }
+            GitStops inner;
+            find_stops(line, depth + 1, {}, known, inner);
+            if (inner.programs.empty() && inner.refusal.empty()) {
+                continue;
+            }
+            const bool stops = basename(w[k]) == "bash" && program != "sudo" &&
+                               std::ranges::none_of(inner.programs, [](const std::string& name) {
+                                   return name.contains('/'); // no function to export
+                               });
+            if (inner.refusal.empty() && !stops) {
+                inner.refusal = std::format(
+                    "not run: lol reads what `git commit` takes and `git push` sends right before "
+                    "they run, and it cannot stop them inside another `{}`. Run that line itself, "
+                    "without the shell around it.",
+                    basename(w[k]));
+            }
+            out.refusal = std::move(inner.refusal);
+            out.in_shells = true;
+            std::ranges::move(inner.programs, std::back_inserter(out.programs));
+        }
+        const auto stop = program == "git" || runner ? stop_in(words, i) : words.first(0);
+        if (stop.empty() || !out.refusal.empty()) {
+            continue;
+        }
+        if (passes || !can_name(w[i])) {
+            out.refusal = std::format("not run: lol reads what `git commit` takes and `git push` "
+                                      "sends right before they run, and `{}` hides them from it. "
+                                      "Run plain `git …`.",
+                                      w[i]);
+            continue;
+        }
+        out.programs.push_back(w[i]);
+        const auto g = git_call(Words(stop.begin(), stop.end()), {});
         if (g && g->sub == "commit") {
-            commits.push_back(k);
-        } else if (hides_commit(commands[k], 0)) {
-            hidden = true;
+            out.refusal = message_refusal(parsed, at, w.size() - g->args.size(), names, known);
         }
     }
-    if (commits.empty() && !hidden) {
-        return plan;
+}
+
+} // namespace
+
+GitStops git_stops(std::string_view command, const config::Scrubber* known) {
+    GitStops out;
+    find_stops(command, 0, {}, known, out);
+    std::ranges::sort(out.programs);
+    const auto same = std::ranges::unique(out.programs);
+    out.programs.erase(same.begin(), same.end());
+    return out;
+}
+
+GitAsk read_git(std::span<const std::string> words, const std::filesystem::path& cwd) {
+    GitAsk out;
+    const auto stop = stop_in(words, 0);
+    const auto g = git_call(Words(stop.begin(), stop.end()), cwd);
+    if (!g) {
+        return out;
     }
-    plan.scope = CommitScope::staged;
-    if (hidden) {
-        plan.refusal = std::format(
-            "{} A commit run through another command (`bash -c`, `eval`, `xargs`, `-exec`) "
-            "cannot be checked first: run `git commit …` directly, alone in its own bash call.",
-            kWhy);
-        return plan;
+    out.git.assign(stop.begin(), stop.end() - static_cast<std::ptrdiff_t>(g->args.size()) - 1);
+    // These add words, or fill in theirs, that nobody sees here: paths, or what is pushed.
+    const bool added =
+        std::ranges::any_of(words.first(words.size() - stop.size()), [](const std::string& word) {
+            const auto name = basename(word);
+            return name == "xargs" || name == "find" || name == "parallel";
+        });
+    if (g->sub == "push") {
+        out.revs = added ? Words{"--branches", "--tags"} : pushed_revs(g->args);
+        return out;
     }
-    if (commits.size() > 1) {
-        plan.refusal = std::format("{} Run each `git commit` in its own bash call.", kWhy);
-        return plan;
-    }
-    const auto at = commits.front();
-    const auto& commit = commands[at];
-    // Best checked before it is made. What pipes into it, or comes before it in the call, may
-    // change what it takes (an edit, a build): then it is checked right after, unless something in
-    // the call could have pushed it by then.
-    const bool looped = std::ranges::any_of(commands, [](const Words& w) {
-        return !w.empty() && (w[0] == "for" || w[0] == "while" || w[0] == "until");
-    });
-    const bool fed = at > 0 && parsed.pipes(at - 1);
-    auto lead = lead_of(parsed, at, cwd);
-    const auto& dir = lead.dir;
-    bool plain = lead.known && !looped && !fed && !parsed.nested;
-    const auto i = command_index(commit);
-    const bool redirected = std::ranges::any_of(commit.begin(),
-                                                commit.begin() + static_cast<std::ptrdiff_t>(i),
-                                                points_git_elsewhere) ||
-                            std::ranges::any_of(commit, [](const std::string& a) {
-                                return a == "--git-dir" || a == "--work-tree" ||
-                                       a.starts_with("--git-dir=") || a.starts_with("--work-tree=");
-                            });
-    if (redirected) {
-        plan.refusal = std::format(
-            "not run: this commit points git at another repository (--git-dir, --work-tree, "
-            "GIT_DIR or GIT_INDEX_FILE), so lol cannot check it for secrets first. `cd` to that "
-            "repository in one bash call, then run plain `git commit …` alone in the next.");
-        return plan;
-    }
-    const auto g = git_call(commit, dir);
-    if (!g) { // the commit was found as a git call above; fail closed if it no longer parses
-        plan.refusal = "not run: lol could not read this git commit to check it for secrets. Run "
-                       "`git commit …` alone in its own bash call.";
-        return plan;
-    }
-    if (!g->dir_known) {
-        plan.refusal = "not run: only the shell knows which repository this `git -C` means, so lol "
-                       "cannot check the commit for secrets. `cd` to it in one bash call, then run "
-                       "plain `git commit …` in the next.";
-        return plan;
-    }
-    plan.scope = scope_of(*g);
-    plan.dir = g->dir;
-    // The message is public text: a substitution in it pastes command output (local paths, env
-    // values) into the history, and lol only sees the literal words before the shell runs.
-    const auto message = commit_message(*g, parsed, at);
-    if (message.expands) {
-        plan.refusal = std::string(
-            "not run: this commit has a shell substitution (`$(…)`, backticks, `${…}` or `$NAME`), "
-            "which pastes local output into a public commit message. Write it literally in single "
-            "quotes, `git commit -m '…'`, or for many lines `git commit -F - <<'EOF'`.");
-        return plan;
-    }
-    plain = plain && !message.reused; // read from the commit made
-    const auto look = look_after(parsed, at, lead, looped);
-    if (!message.unread.empty() && (plain || !look.can)) { // else it is read from the commit made
-        plan.refusal =
-            std::format("not run: the commit message is public text, and lol cannot check it: {}. "
-                        "Pass `git commit -F` a literal path to a readable file.",
-                        message.unread);
-        return plan;
-    }
-    if (auto bad = scan_public_text(message.text, known)) {
-        plan.refusal = std::format("not run: the commit message is public text; {}", *bad);
-        return plan;
-    }
-    // Read before it is made, a new .env that `git rm --cached` takes out would be held against it.
-    if (plain && !(lead.removes && look.can)) {
-        plan.stage = std::move(lead.stage);
-        return plan;
-    }
-    if (look.can) {
-        plan.after = true;
-        return plan;
-    }
-    // The rest as written, but for what joined it to the commit.
-    const auto written = [](const char* from, const char* to) {
-        constexpr std::string_view kJoins = " \t\n;&|";
-        std::string_view part(from, static_cast<std::size_t>(to - from));
-        part.remove_prefix(std::min(part.find_first_not_of(kJoins), part.size()));
-        return std::string(part.substr(0, part.find_last_not_of(kJoins) + 1));
-    };
-    auto last = at; // of the commit's own pipeline: `git commit … | tail`
-    while (last + 1 < commands.size() && parsed.pipes(last)) {
-        ++last;
-    }
-    const auto end_of = [&parsed](std::size_t k) {
-        return parsed.sources[k].data() + parsed.sources[k].size();
-    };
-    auto after = written(end_of(last), command.data() + command.size());
-    if (!after.empty() && parsed.links[last] == Link::or_else) {
-        after.insert(0, "only if that fails: ");
-    }
-    if (look.but_for_the_rest && !after.empty() && parsed.heredocs.empty() &&
-        std::ranges::none_of(commands, opens_block)) {
-        plan.refusal = std::format(
-            "not run: what this `git commit` takes is known only once the call ran, and the rest "
-            "of the call may push it before lol has checked it for secrets. Run these as two bash "
-            "calls (the cwd carries over):\n  1. {}\n  2. {}",
-            written(command.data(), end_of(last)),
-            after);
-        return plan;
-    }
-    const auto commit_line = shell_line(parsed, at);
-    std::vector<std::size_t> steps;
-    for (std::size_t k = 0; k < commands.size(); ++k) {
-        if (k != at) {
-            steps.push_back(k);
+    auto args = commit_args(g->args);
+    out.scope = added ? CommitScope::all : args.scope;
+    out.message = std::move(args.text);
+    for (const auto& file : args.files) {
+        if (file == "-" || file == "/dev/stdin") {
+            out.reads_input = true;
+        } else {
+            out.files.push_back(g->dir / file);
         }
     }
-    if (!plain_sequence(command, parsed, steps)) {
-        plan.refusal = std::format(
-            "{} Run the other commands in separate bash calls (the cwd carries over between "
-            "calls), and this alone:\n  {}",
-            kWhy,
-            commit_line);
-        return plan;
-    }
-    const auto before = written(command.data(), parsed.sources[at].data());
-    std::string list;
-    int n = 0;
-    auto step = [&](const std::string& line) { list += std::format("\n  {}. {}", ++n, line); };
-    if (!before.empty()) {
-        step(before);
-    }
-    step(commit_line);
-    if (!after.empty()) {
-        step(after);
-    }
-    plan.refusal = std::format(
-        "{} Run these as separate bash calls, in order (the cwd carries over):{}", kWhy, list);
-    return plan;
+    return out;
 }
 
 } // namespace lol::guards

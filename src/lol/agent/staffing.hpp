@@ -17,6 +17,8 @@ namespace lol::agent {
 // Distances from the best score in the index, so the floors move with the field.
 inline constexpr double kWorkerFloor = 15;
 inline constexpr double kJudgeFloor = 10;
+// Good enough for mechanical work, on the short list.
+inline constexpr double kChoiceFloor = 20;
 // What a worker's price may be of a main that is good enough itself.
 inline constexpr double kWorthSwitching = 0.6;
 inline constexpr std::int64_t kStaffContext = 128'000;
@@ -24,6 +26,9 @@ inline constexpr std::int64_t kStaffContext = 128'000;
 // million input tokens (the catalog's cheap tier, app/model_hub.hpp kCheapInputUsdPerMtok).
 inline constexpr double kCheapWorkerInput = 1.0;
 inline constexpr std::size_t kMaxChoices = 6;
+// The short list has a step up within this many times main's price, when there is one, and ends
+// with the first beyond it.
+inline constexpr double kNearPrice = 10;
 
 // A model of the profile in use.
 struct ServedModel {
@@ -48,12 +53,16 @@ struct StaffPicks {
     std::string explore;
     std::string compact;
     std::vector<Pick> judges;  // good enough to judge, cheapest first; main may be one
-    std::vector<Pick> choices; // for `task {model}`: the strongest, the judges, the cheap ones
+    std::vector<Pick> choices; // for `task {model}`: the short list, a ladder, cheapest first
 
     bool operator==(const StaffPicks&) const = default;
 
     // Some role runs on another model than main.
     [[nodiscard]] bool any() const;
+
+    // Main has something to know of: another model for a role, or for a job.
+    [[nodiscard]] bool worth_telling() const { return any() || !choices.empty(); }
+
     // The cheapest judge of a family that did none of the work; main's ref when there is none.
     [[nodiscard]] std::string judge_of(std::span<const std::string> worked,
                                        std::string_view main_ref) const;
@@ -78,8 +87,8 @@ struct StaffPicks {
 
 struct Staff;
 
-// What the main agent is told of its staff: who does what, when to use whom, and the short list
-// for `task {model}`. Cheap in tokens, and fixed for the session, so the prompt stays cached.
+// What the main agent is told of its staff: who does what, and the short list to staff each job
+// from. Cheap in tokens, and fixed for the session, so the prompt stays cached.
 [[nodiscard]] std::string
 staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_named);
 

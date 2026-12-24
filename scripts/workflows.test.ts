@@ -3,7 +3,16 @@
 // where a wrong line would let a run pass without grading (ci-parity.test.ts holds the legs).
 
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run } from './lib/exec';
@@ -40,49 +49,191 @@ const step = (body: string, name: string): string =>
 describe('ci/apt-tools.sh (CI11)', () => {
   const script = join(root, 'ci', 'apt-tools.sh');
 
-  async function apt(updateFailures: number) {
-    const sources = mkdtempSync(join(scratch, 'sources-'));
-    writeFileSync(join(sources, 'microsoft-prod.list'), 'deb https://packages.microsoft.com/x y\n');
-    writeFileSync(join(sources, 'azure.sources'), 'URIs: https://packages.microsoft.com/repos\n');
-    writeFileSync(join(sources, 'ubuntu.sources'), 'URIs: http://archive.ubuntu.com/ubuntu\n');
-    const count = join(sources, 'count');
+  const strict = '-o APT::Update::Error-Mode=any update';
+  const get =
+    'apt-get -qq -o Dpkg::Options::=--force-unsafe-io -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
+  const install = `${get} install -y --no-install-recommends --fix-broken`;
+
+  /** `cached`: packages GitHub's cache restored; `broken`: they do not install. The offline install
+   * also fails, as apt's does, when a package asked for by name is not among them. */
+  async function apt(
+    o: { updateFailures?: number; cached?: readonly string[]; broken?: boolean } = {},
+  ) {
+    const dir = mkdtempSync(join(scratch, 'apt-'));
+    const [sources, archives, debs] = ['sources', 'archives', 'debs'].map((d) => join(dir, d));
+    for (const d of [sources, archives]) mkdirSync(d as string);
+    writeFileSync(`${sources}/microsoft-prod.list`, 'deb https://packages.microsoft.com/x y\n');
+    writeFileSync(`${sources}/other.sources`, 'URIs: https://hangs.example/repos\n');
+    writeFileSync(`${sources}/lol-llvm-22.list`, 'deb https://apt.llvm.org/noble/ x main\n');
+    writeFileSync(`${sources}/ubuntu.sources`, 'URIs: mirror+file:/etc/apt/apt-mirrors.txt\n');
+    writeFileSync(join(dir, 'mirrors'), 'http://azure.example/ubuntu\nhttps://archive.example\n');
+    if (o.cached !== undefined) {
+      mkdirSync(debs as string);
+      for (const name of o.cached) writeFileSync(`${debs}/${name}`, '');
+    }
+    const count = join(dir, 'count');
     writeFileSync(count, '');
     const f = fakes({
       sudo: 'exec "$@"',
-      'apt-get': `case "$1" in update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${updateFailures} ] ;; esac`,
+      'apt-get': `case "$*" in
+  *State::Lists*) for p in ninja-build clang-19; do [ -e '${debs}/'$p.deb ] || exit 100; done; exit ${o.broken ? 1 : 0} ;;
+  *update) echo x >> '${count}'; [ "$(wc -l < '${count}')" -gt ${o.updateFailures ?? 0} ] ;;
+  *--download-only*) [ "$(wc -l < '${count}')" -gt ${o.updateFailures ?? 0} ] || exit 100; : > '${archives}/clang-19.deb' ;;
+esac`,
       sleep: '',
     });
     const r = await run(['bash', script, 'ninja-build', 'clang-19'], {
-      env: { PATH: `${f.dir}:${process.env['PATH']}`, APT_SOURCES_DIR: sources },
+      env: {
+        PATH: `${f.dir}:${process.env['PATH']}`,
+        APT_SOURCES_DIR: sources,
+        APT_ARCHIVES: archives,
+        APT_MIRRORS: join(dir, 'mirrors'),
+        MAN_DB_TRIGGER: join(dir, 'man-db'),
+        LOL_APT_DEBS: debs,
+      },
     });
-    const left = (await run(['ls', sources])).stdout.trim().split('\n');
-    return { ...r, calls: f.calls().filter((c) => !c.startsWith('sudo ')), left };
+    return {
+      ...r,
+      calls: f.calls().filter((c) => !c.startsWith('sudo ')),
+      sources: readdirSync(sources as string).sort(),
+      debs: existsSync(debs as string) ? readdirSync(debs as string).sort() : [],
+      mirrors: readFileSync(join(dir, 'mirrors'), 'utf8'),
+    };
   }
 
-  test('a Microsoft source lol does not use is removed before the first update', async () => {
-    const r = await apt(0);
+  test('nothing cached: downloaded, kept for the next run, installed', async () => {
+    const r = await apt();
     expect(r.code).toBe(0);
-    expect(r.left).toEqual(['count', 'ubuntu.sources']);
     expect(r.calls).toEqual([
-      'apt-get update -qq',
-      'apt-get install -y -qq --no-install-recommends ninja-build clang-19',
+      `${get} ${strict}`,
+      `${install} --download-only ninja-build clang-19`,
+      `${install} ninja-build clang-19`,
     ]);
+    expect(r.debs).toEqual(['clang-19.deb']);
+    expect(r.sources).toEqual(['ubuntu.sources']); // what these packages do not come from is gone
+    expect(r.mirrors).toContain('azure');
   });
 
-  test('a failed update is retried twice, then the step fails', async () => {
-    const twice = await apt(2);
+  test('cached packages go in without a mirror', async () => {
+    const r = await apt({ cached: ['clang-19.deb', 'libz.deb', 'ninja-build.deb'] });
+    expect(r.code).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatch(
+      / -o Dir::State::Lists=\S+ \S+clang-19\.deb \S+libz\.deb \S+ninja-build\.deb ninja-build clang-19$/,
+    );
+  });
+
+  test.each([
+    { cached: ['clang-19.deb', 'ninja-build.deb'], broken: true }, // for another image, say
+    { cached: ['ninja-build.deb'] }, // one asked for is missing
+  ])('cached packages that do not install are dropped and fetched anew: %j', async (o) => {
+    const r = await apt(o);
+    expect(r.code).toBe(0);
+    expect(r.calls.at(-1)).toBe(`${install} ninja-build clang-19`);
+    expect(r.debs).toEqual(['clang-19.deb']);
+  });
+
+  test('a failed update is tried twice more, past the first mirror, then the step fails', async () => {
+    const twice = await apt({ updateFailures: 2 });
     expect(twice.code).toBe(0);
-    expect(twice.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
-    const never = await apt(9);
+    expect(twice.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
+    expect(twice.mirrors).toBe('https://archive.example\n');
+    const never = await apt({ updateFailures: 9 });
     expect(never.code).not.toBe(0);
-    expect(never.calls.filter((c) => c.startsWith('apt-get update')).length).toBe(3);
-    expect(never.calls.some((c) => c.startsWith('apt-get install'))).toBe(false);
+    expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
+    expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
+  });
+
+  test('--key names what is asked for, how, and for which image; it installs nothing', async () => {
+    const key = async (image: string, ...packages: string[]): Promise<string> => {
+      const f = fakes({ sudo: 'exit 9', 'apt-get': 'exit 9' });
+      const env = { PATH: `${f.dir}:${process.env['PATH']}`, ImageVersion: image };
+      const r = await run(['bash', script, '--key', ...packages], { env });
+      expect({ code: r.code, calls: f.calls() }).toEqual({ code: 0, calls: [] });
+      return r.stdout.trim();
+    };
+    const mold = await key('1', 'mold');
+    expect(mold).toMatch(/^apt-[0-9a-f]{64}$/);
+    expect(await key('1', 'mold')).toBe(mold);
+    expect(await key('2', 'mold')).not.toBe(mold);
+    expect(await key('1', 'mold', 'ccache')).not.toBe(mold);
   });
 
   test('the build legs install through it', () => {
     expect(step(jobBody(ci, 'build'), 'Install tools')).toContain('ci/apt-tools.sh');
     expect(ci).not.toMatch(/apt-get (update|install)/);
+  });
+});
+
+describe('ci/llvm-apt.sh', () => {
+  const script = join(root, 'ci', 'llvm-apt.sh');
+  const pinned = '6084F3CF814B57C1CF12EFD515CF4D18AF4F7421';
+  const suite = 'llvm-toolchain-noble-22';
+
+  /** `keys`: the primary keys in what apt.llvm.org sends; `sources`: files there before. */
+  async function add(keys: readonly string[], sources: Record<string, string> = {}, etc = '') {
+    const dir = etc || mkdtempSync(join(scratch, 'llvm-'));
+    mkdirSync(join(dir, 'sources.list.d'), { recursive: true });
+    for (const [name, text] of Object.entries(sources))
+      writeFileSync(join(dir, 'sources.list.d', name), text);
+    writeFileSync(join(dir, 'os-release'), 'VERSION_CODENAME=noble\n');
+    const f = fakes({
+      sudo: 'exec "$@"',
+      curl: `for to; do :; done; printf '%s\\n' ${keys.join(' ')} > "$to"`,
+      // The colon records of each key: a primary one and its subkey.
+      gpg: `for file; do :; done; while read -r k; do printf 'pub:::\\nfpr:::::::::%s:\\nsub:::\\nfpr:::::::::SUB:\\n' "$k"; done < "$file"`,
+    });
+    const env = {
+      PATH: `${f.dir}:${process.env['PATH']}`,
+      APT_ETC_DIR: dir,
+      OS_RELEASE: join(dir, 'os-release'),
+    };
+    const r = await run(['bash', script, '22'], { env });
+    const list = join(dir, 'sources.list.d', 'lol-llvm-22.list');
+    const fetched = f.calls().some((c) => c.startsWith('curl '));
+    return { ...r, dir, fetched, list: existsSync(list) ? readFileSync(list, 'utf8') : undefined };
+  }
+
+  test('the repository is bound to the pinned key; a second run changes nothing', async () => {
+    const first = await add([pinned]);
+    expect(first.code).toBe(0);
+    expect(first.list).toBe(
+      `deb [signed-by=${first.dir}/keyrings/lol-llvm.asc] https://apt.llvm.org/noble/ ${suite} main\n`,
+    );
+    const second = await add(['OTHER'], {}, first.dir);
+    expect({ code: second.code, fetched: second.fetched }).toEqual({ code: 0, fetched: false });
+    // Not when somebody put a second key beside it since.
+    writeFileSync(join(first.dir, 'keyrings/lol-llvm.asc'), `${pinned}\nOTHER\n`);
+    expect((await add([pinned], {}, first.dir)).fetched).toBe(true);
+  });
+
+  test('another key, or a second one beside the pinned, adds nothing', async () => {
+    for (const keys of [['OTHER'], [pinned, 'OTHER'], []]) {
+      const r = await add(keys);
+      expect({ keys, code: r.code, list: r.list }).toEqual({ keys, code: 1, list: undefined });
+      expect(r.stderr).toContain('nothing added');
+    }
+  });
+
+  test("somebody else's entry for the suite is named, not taken for checked", async () => {
+    const line = `deb https://apt.llvm.org/noble/ ${suite} main\n`;
+    const r = await add([pinned], { 'theirs.list': line });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain(`theirs.list has ${suite} already`);
+    const stanza = `Types: deb\nURIs: https://apt.llvm.org/noble/\nSuites: ${suite}\nComponents: main\n`;
+    expect((await add([pinned], { 'theirs.sources': stanza })).code).toBe(1);
+    // What apt does not read is nobody's.
+    for (const [name, text] of [
+      ['off.list', `# ${line}`],
+      ['theirs.list.save', line],
+      ['off.sources', `Types: deb\nSuites: other\n\nEnabled: no\n${stanza}`],
+      ['off2.sources', `${stanza}enabled:  Off\n`],
+    ] as const)
+      expect({ name, code: (await add([pinned], { [name]: text })).code }).toEqual({
+        name,
+        code: 0,
+      });
   });
 });
 
@@ -163,14 +314,55 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     expect(jobBody(ci, 'changes')).toContain('bun scripts/ci-scope.ts');
     const check = jobBody(ci, 'check');
     expect(check).toContain(`[[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0`);
+    expect(jobBody(ci, 'macos')).toContain("needs.changes.outputs.legs != '[]'");
     expect(check).toContain('[[ $CHANGES == success ]] ||');
   });
 
-  test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
-    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,format,scripts" \}/);
-    expect(jobIds(ci)).not.toContain('public-tree');
-    const build = jobBody(ci, 'build');
-    expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);
+  test('the lint job waits for nothing, runs on every change, and is never skipped but to warm caches', () => {
+    const lint = jobBody(ci, 'lint');
+    expect(lint).not.toMatch(/^ {4}needs:/m);
+    expect(lint).toContain(`if: ${expr('!inputs.warm')}`);
+    expect(lint).not.toMatch(/vcpkg|apt-tools|bin\/setup/);
+  });
+
+  /** The required check's exit code for these job results. */
+  async function verdict(over: Record<string, string>): Promise<number> {
+    const body = jobBody(ci, 'check').split('run: |\n')[1] ?? '';
+    const green = {
+      LINT: 'success',
+      CHANGES: 'success',
+      BUILD: 'success',
+      MACOS: 'success',
+      GUARD: 'success',
+      ACTION: 'success',
+      FORK: 'false',
+      WARM: 'false',
+      LEGS: '[{}]',
+      WHY: '',
+      TAKEN: '',
+      GITHUB_EVENT_NAME: 'pull_request',
+    };
+    return (await run(['bash', '-e', '-c', body], { env: { ...green, ...over } })).code;
+  }
+
+  test('check: red when any job is not green, whatever the others say', async () => {
+    expect(await verdict({})).toBe(0);
+    for (const job of ['LINT', 'CHANGES', 'BUILD', 'MACOS', 'GUARD', 'ACTION'])
+      for (const result of ['failure', 'cancelled', 'skipped', ''])
+        expect({ job, result, code: await verdict({ [job]: result }) }).toEqual({
+          job,
+          result,
+          code: 1,
+        });
+  });
+
+  test('check: what may be skipped, and when', async () => {
+    expect(await verdict({ BUILD: 'skipped', MACOS: 'skipped', LEGS: '[]' })).toBe(0); // no leg to run
+    expect(await verdict({ ACTION: 'skipped', FORK: 'true' })).toBe(0); // it starts nothing there
+    expect(await verdict({ GUARD: 'skipped', GITHUB_EVENT_NAME: 'push' })).toBe(0);
+    const warm = { WARM: 'true', LINT: 'skipped', ACTION: 'skipped', GUARD: 'skipped' };
+    expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push' })).toBe(0);
+    expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push', BUILD: 'failure' })).toBe(1);
   });
 });
 
@@ -211,22 +403,20 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
     const restores = build
       .split(/\n\s+- (?=name:|uses:)/)
       .filter((s) => s.includes('actions/cache/restore') && s.includes('lol-tidy'));
-    expect(restores.length).toBe(shards.length + 1);
+    expect(restores.length).toBe(2 * shards.length);
     for (const s of restores) expect(s).toContain("if: env.TIDY_READS == 'true'");
     for (const name of ['Count new clang-tidy results', 'Save clang-tidy results'])
       expect(step(build, name)).toContain("if: always() && env.TIDY_LEG == 'true'");
   });
 
-  test("each tidy leg restores every shard's results of main, then its own branch's", () => {
+  test("each tidy leg restores every shard's results of main and of its own branch", () => {
     for (const { name } of shards) {
       const k = name.replace('tidy-', '');
-      const restore = step(build, `Restore main's clang-tidy results (${k})`);
-      expect(restore).toContain(`restore-keys: ${name}-main- `);
+      const mains = step(build, `Restore main's clang-tidy results (${k})`);
+      expect(mains).toContain(`restore-keys: ${name}-main- `);
+      const own = step(build, `Restore this branch's clang-tidy results (${k})`);
+      expect(own).toContain(`restore-keys: "${name}-${expr('env.TIDY_OWNER')}-"`);
     }
-    expect(build.match(/Restore main's clang-tidy results/g)?.length).toBe(shards.length);
-    expect(step(build, "Restore this branch's clang-tidy results")).toContain(
-      `restore-keys: ${expr('env.TIDY_KEY')}-`,
-    );
   });
 
   test('a red leg saves its clean files; the key is new in every run', () => {
@@ -235,7 +425,8 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
     // cache-prune.yml's lineage: the key without a trailing run of 40 or more hex digits.
     const key = /key: (.*)$/m.exec(save)?.[1] ?? '';
     const filled = key
-      .replace(expr('env.TIDY_KEY'), 'tidy-1-pr12')
+      .replace(expr('matrix.name'), 'tidy-1')
+      .replace(expr('env.TIDY_OWNER'), 'pr12')
       .replace(expr('github.sha'), 'a'.repeat(40))
       .replace(expr('github.run_id'), '50898140719')
       .replace(expr('github.run_attempt'), '1');
@@ -271,6 +462,13 @@ test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it
   );
   expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
   expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
+});
+
+// Ubuntu 24.04's ccache takes days and seconds only: "1h" ended a fuzz job red that had found nothing.
+test('every age given to ccache is in days or seconds', () => {
+  const ages = [...ci.matchAll(/--evict-older-than ("[^\n]*"|\S+)/g)].map((m) => m[1]);
+  expect(ages.length).toBeGreaterThan(1);
+  for (const age of ages) expect(age).toMatch(/\d[ds]$|\)s"$/);
 });
 
 describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
@@ -399,8 +597,9 @@ esac`,
     ] as const) {
       const cwd = mkdtempSync(join(scratch, 'publish-'));
       mkdirSync(join(cwd, 'passed'));
-      for (const arch of ['x86_64', 'aarch64'])
-        writeFileSync(join(cwd, 'passed', `passed-linux-${arch}`), 'candidates/8\n');
+      for (const target of ['linux-x86_64', 'linux-aarch64'])
+        writeFileSync(join(cwd, 'passed', `passed-${target}`), 'candidates/9\ncandidates/8\n');
+      writeFileSync(join(cwd, 'passed', 'passed-macos-aarch64'), 'candidates/8\n'); // it decides
       mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
       writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
       writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
@@ -414,6 +613,18 @@ esac`,
       const r = await run(['bash', '-e', '-c', pick], { cwd });
       expect({ now, code: r.code }).toEqual({ now, code });
     }
+  });
+
+  test('release.yml: every target is built, signed for, tried by the old lol and verified', () => {
+    const targets = 'linux-x86_64 linux-aarch64 macos-aarch64';
+    expect(jobBody(release, 'build-macos')).toContain('sh ci/build-macos.sh');
+    const sign = jobBody(release, 'sign');
+    expect(sign).toContain(`for target in ${targets}; do`);
+    expect(sign).toContain('sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"');
+    expect(jobBody(release, 'publish')).toContain(`for target in ${targets}; do`);
+    for (const target of targets.split(' '))
+      expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
+    expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {
@@ -447,9 +658,13 @@ describe('memory budgets on a PR (CI14)', () => {
 });
 
 describe('caches (CI16)', () => {
-  const filter = prune.split('jq -r --argjson open "$open" \'')[1]?.split("' <<<")[0] ?? '';
+  const filter = prune.split('--argjson branches "$branches" \'')[1]?.split("' <<<")[0] ?? '';
 
-  async function pruned(caches: readonly object[], open: readonly number[]): Promise<number[]> {
+  async function pruned(
+    caches: readonly object[],
+    open: readonly number[],
+    branches: readonly string[] = ['main'],
+  ): Promise<number[]> {
     const file = join(scratch, `caches-${caches.length}.json`);
     writeFileSync(file, JSON.stringify(caches));
     const r = await run([
@@ -458,6 +673,9 @@ describe('caches (CI16)', () => {
       '--argjson',
       'open',
       JSON.stringify(open.map((number) => ({ number }))),
+      '--argjson',
+      'branches',
+      JSON.stringify(branches.map((name) => ({ name }))),
       filter,
       file,
     ]);
@@ -520,6 +738,20 @@ describe('caches (CI16)', () => {
     expect(await pruned(caches, [6])).toEqual([1, 4]);
   });
 
+  test("a deleted branch's caches are pruned, a live one's and main's stay", async () => {
+    const key = `ccache-gcc-14-${hash('c')}-x-${sha('a')}`;
+    const caches = [
+      { id: 1, key, ref: 'refs/heads/feat/gone', createdAt: at(1) },
+      { id: 2, key: `apt-${hash('b')}`, ref: 'refs/heads/feat/gone', createdAt: at(1) },
+      { id: 3, key, ref: 'refs/heads/feat/live', createdAt: at(1) },
+      { id: 4, key, ref: main, createdAt: at(1) },
+      { id: 5, key, ref: 'refs/pull/6/merge', createdAt: at(1) },
+    ];
+    expect(await pruned(caches, [6], ['main', 'feat/live'])).toEqual([1, 2]);
+    // main's never go, also when the list of branches came back empty.
+    expect(await pruned(caches, [6], [])).toEqual([1, 2, 3]);
+  });
+
   test('a tag run saves no cache nothing else can restore', () => {
     const notOnTag = "!startsWith(github.ref, 'refs/tags/')";
     for (const name of ['Save vcpkg packages', 'Save ccache', 'Save vcpkg clone'])
@@ -535,7 +767,11 @@ describe('ci/fuzz.sh: the nightly fuzzes every target (QA9)', () => {
   const script = join(root, 'ci', 'fuzz.sh');
 
   /** A tree with fuzz targets `names`; the fake libFuzzer binary crashes for `crashes`. */
-  async function fuzz(names: readonly string[], crashes: readonly string[]) {
+  async function fuzz(
+    names: readonly string[],
+    crashes: readonly string[],
+    more: readonly string[] = [],
+  ) {
     const tree = mkdtempSync(join(scratch, 'fuzz-tree-'));
     mkdirSync(join(tree, 'ci'));
     writeFileSync(join(tree, 'ci', 'fuzz.sh'), readFileSync(script));
@@ -573,7 +809,7 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     });
     const calls = join(f.dir, 'target-calls');
     writeFileSync(calls, '');
-    const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7'], {
+    const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7', ...more], {
       cwd: tree,
       env: { PATH: `${f.dir}:${process.env['PATH']}`, VCPKG_ROOT: vcpkg, CALLS: calls },
     });
@@ -600,12 +836,37 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     expect(readFileSync(join(r.tree, 'build/fuzz/crashes/toml-crash-1'), 'utf8')).toBe('boom\n');
   });
 
+  test('the parts together fuzz every target once, each alone builds only its own', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    const ran: string[] = [];
+    for (const part of ['1/3', '2/3', '3/3']) {
+      const r = await fuzz(names, [], ['--shard', part]);
+      expect({ part, code: r.code }).toEqual({ part, code: 0 });
+      const mine = r.ran.map((l) => l.split(' ')[0] ?? '');
+      expect(r.cmake[1]).toEndWith(`--target ${mine.map((n) => `lol_fuzz_${n}`).join(' ')}`);
+      ran.push(...mine);
+    }
+    expect(ran.sort()).toEqual(names);
+  });
+
+  test('a part that is none, or has no target, is refused', async () => {
+    for (const bad of ['0/3', '4/3', 'x', '1'])
+      expect({ bad, code: (await fuzz(['a', 'b', 'c'], [], ['--shard', bad])).code }).toEqual({
+        bad,
+        code: 64,
+      });
+    const none = await fuzz(['a'], [], ['--shard', '1/2']);
+    expect({ code: none.code, ran: none.ran }).toEqual({ code: 1, ran: [] });
+  });
+
   test('ci.yml: on the nightly only, its crashes kept, and its verdict reaches the watch', () => {
     const job = jobBody(ci, 'fuzz');
     expect(job).toContain(
       "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
     );
-    expect(job).toContain('- run: ci/fuzz.sh --seconds 300');
+    expect(job).toContain('- run: ci/fuzz.sh --seconds 300 --shard "$SHARD"');
+    expect(job).toContain(`SHARD: ${expr('matrix.shard')}/${expr('strategy.job-total')}`);
+    expect(job).toMatch(/matrix: \{ shard: \[1, 2, 3, 4\] \}/); // 1 to job-total, each once
     expect(job).toContain('path: build/fuzz/crashes');
     expect(jobBody(ci, 'nightly')).toContain('needs: [check, fuzz]');
   });

@@ -162,13 +162,13 @@ PromptVars pulse_vars(const PulseSnapshot& s) {
     vars.emplace_back("todo", joined(s.todo, " · ", "none", [](const auto& item) {
                           return item.second + ": " + item.first;
                       }));
-    vars.emplace_back("prs", joined(s.prs, " · ", "none opened yet", pr_text));
+    vars.emplace_back("prs", joined(s.prs, " · ", "unknown", pr_text));
     vars.emplace_back("agents", joined(s.agents, " · ", "none", [](const auto& a) {
                           return a.first + ": " + a.second;
                       }));
     vars.emplace_back("recent", joined(s.recent, " ; ", "none", [](const auto& r) { return r; }));
     vars.emplace_back("elapsed", minutes_text(s.elapsed));
-    vars.emplace_back("pace", joined(s.finished, ", ", "nothing finished yet", [](const auto& f) {
+    vars.emplace_back("pace", joined(s.finished, ", ", "unknown", [](const auto& f) {
                           return f.first + " " + minutes_text(f.second);
                       }));
     return vars;
@@ -223,7 +223,11 @@ std::expected<Pulse, Error> parse_pulse(std::string_view reply) {
 }
 
 Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace) {
-    if (!pace || !pulse.eta) {
+    if (!pace) {
+        pulse.eta.reset();
+        pulse.range.reset();
+    }
+    if (!pulse.eta) {
         return pulse;
     }
     const auto pace_min = static_cast<double>(pace->count()) / 60.0;
@@ -246,7 +250,9 @@ std::vector<std::string> render_pulse(const Pulse& pulse,
     out.push_back(style.paint(Tone::dim,
                               head_w < rule ? head + text::repeat("─", rule - head_w)
                                             : text::truncate(head, width)));
-    out.push_back(labelled("done", pulse.done, width, style));
+    if (!pulse.done.empty()) {
+        out.push_back(labelled("done", pulse.done, width, style));
+    }
     out.push_back(labelled("now", pulse.now, width, style));
     out.push_back(labelled("next", pulse.next, width, style));
 

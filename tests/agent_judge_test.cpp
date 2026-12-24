@@ -210,9 +210,10 @@ TEST_CASE("run: news that came with an Esc is not lost", "[agent][judge]") {
             auto services = r.services();
             services.inbox = std::move(box);
             Agent agent(ex2, spec, services);
-            auto news = co_await agent.news(Agent::Since::run);
+            const bool came = co_await agent.news(Agent::Since::run);
+            CHECK(came);
             agent.cancel();
-            agent.keep_unread(std::move(news));
+            (void)co_await agent.run({});
             co_return last_text(agent.history());
         }(ex, rig, inbox);
     });
@@ -689,7 +690,7 @@ TEST_CASE("evidence: output is bounded, failed calls and the newest keep theirs"
     }
     const auto head = excerpt("read", "a" + wide);
     CHECK(head.starts_with("a\xc3\xa9"));
-    CHECK(head.ends_with("\xa9\n[cut: the first 1199 of 3001 bytes]"));
+    CHECK(head.ends_with("\xa9\n[lol shortened this copy: the first 1199 of 3001 bytes]"));
     // And none inside a word, which may be half a key.
     const auto cut = excerpt("bash",
                              std::string(2000, 'x') + " KEY" + std::string(100, 'k') + " " +
@@ -722,14 +723,14 @@ TEST_CASE("evidence: only an output that was cut says so", "[agent][judge]") {
     CHECK(excerpt("read", lines) == lines);
     CHECK(excerpt("bash", lines) == lines);
     const std::string big(5000, 'x');
-    CHECK(excerpt("read", big).contains("[cut: the first "));
-    CHECK(excerpt("bash", big).starts_with("[cut: the last "));
+    CHECK(excerpt("read", big).contains("[lol shortened this copy: the first "));
+    CHECK(excerpt("bash", big).starts_with("[lol shortened this copy: the last "));
 
     Evidence ev;
     ev.commands = {{.agent = "main", .command = "calc.py", .tool = "read", .output = lines}};
     const auto text = ev.render();
-    CHECK(text.contains("whole unless a line says it was cut"));
-    CHECK_FALSE(text.contains("[cut"));
+    CHECK(text.contains("whole unless a line says that lol shortened"));
+    CHECK_FALSE(text.contains("[lol shortened"));
 }
 
 TEST_CASE("evidence: the proof stays listed however much was read after it", "[agent][judge]") {
@@ -788,13 +789,11 @@ TEST_CASE("evidence: a long call is kept as the judge is shown it, and all of it
     write("two");
     CHECK(log.facts() != first); // the same start and end
     const auto kept = log.last(2);
-    CHECK(kept.at(1).command.size() <= 300);
-    CHECK(kept.at(1).command.starts_with("{\"path\":\"a.html\""));
-    CHECK(kept.at(1).command.ends_with("end\"}"));
+    CHECK(kept.at(1).command == "a.html");
 
     Evidence ev;
     ev.commands = log.shown(kEvidenceCommands);
-    CHECK(ev.render().contains(kept.at(1).command)); // not cut a second time
+    CHECK(ev.render().contains("#2 [main] write a.html → ok\n"));
 }
 
 TEST_CASE("evidence: old failures do not hide what this request read", "[agent][judge]") {

@@ -1,6 +1,7 @@
 #include "lol/tools/mcp/stdio.hpp"
 
 #include "lol/tools/process.hpp"
+#include "lol/tools/result.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -9,7 +10,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
-#include <boost/json/parse.hpp>
+#include <boost/json/error.hpp>
 #include <boost/json/serialize.hpp>
 
 #include <algorithm>
@@ -185,7 +186,7 @@ public:
             in->close(ignored);
         }
         // Spec order: stdin closed → wait for a voluntary exit → the shared kill ladder.
-        co_await reap(self);
+        (void)co_await reap(self);
         child_->out().close(ignored);
         if (auto* err = child_->err()) {
             err->close(ignored);
@@ -215,6 +216,8 @@ public:
         // Redacted before it is cut: a credential spanning the cut would leave a part behind.
         if (const auto tail = last_lines(redact(stderr_tail_), 5); !tail.empty()) {
             out += "; stderr: " + tail;
+        } else if (const auto printed = last_lines(redact(printed_lines()), 5); !printed.empty()) {
+            out += "; stdout: " + printed;
         }
         return redact(std::move(out)); // a server may print its configured credential
     }
@@ -264,10 +267,21 @@ private:
         return std::clamp(left, std::chrono::milliseconds(0), most);
     }
 
-    // Waits up to exit_wait for the server to exit by itself, a third of the time there is when
-    // close_by_ is nearer, then runs the kill ladder on what is left of its group. Bounded either
-    // way.
-    static asio::awaitable<void> reap(std::shared_ptr<StdioTransport> self) {
+    // What the server printed on stdout that is no message: banners, logs, for some the reason they
+    // end.
+    [[nodiscard]] std::string printed_lines() const {
+        std::string out;
+        for (const auto& line : log_) {
+            out += line;
+            out += '\n';
+        }
+        return out;
+    }
+
+    // Waits up to exit_wait for the server to exit by itself (then true), a third of the time there
+    // is when close_by_ is nearer, then runs the kill ladder on what is left of its session.
+    // Bounded either way.
+    static asio::awaitable<bool> reap(std::shared_ptr<StdioTransport> self) {
         auto exited = std::make_shared<bool>(false);
         const auto wait =
             std::min(self->options_.exit_wait, until(self->close_by_, std::chrono::hours(1)) / 3);
@@ -276,10 +290,27 @@ private:
         asio::co_spawn(self->ex_, await_exit(self, exited, timer), asio::detached);
         (void)co_await timer->async_wait(asio::as_tuple(asio::use_awaitable));
         self->exit_timer_.reset();
-        if (!*exited || !group_members(self->child_->pid()).empty()) {
+        const bool by_itself = *exited;
+        if (!by_itself || !self->child_->gone()) {
             (void)co_await self->child_->kill_tree(
                 until(self->close_by_, self->options_.kill_grace));
         }
+        co_return by_itself;
+    }
+
+    // The server ended, or is of no more use (`what`). It is gone within a bounded time, so
+    // reconnects never pile up live servers, and its calls end then: they say how it went.
+    static asio::awaitable<void> ended(std::shared_ptr<StdioTransport> self, std::string what) {
+        if (!self->alive_) {
+            co_return;
+        }
+        self->alive_ = false;
+        self->dead_reason_ = std::move(what);
+        const bool by_itself = co_await reap(self);
+        if (const auto code = self->child_->exit_code(); by_itself && code) {
+            self->dead_reason_ = std::format("server exited ({})", *code);
+        }
+        self->fail_all(self->diagnostics());
     }
 
     void enqueue(std::string line, std::int64_t request_id = 0) {
@@ -317,9 +348,10 @@ private:
                 *in, asio::buffer(line.text), asio::as_tuple(asio::use_awaitable));
             self->in_flight_.reset();
             if (ec) {
-                self->die(std::format("write to the server failed: {}", ec.message()));
                 self->outbox_.clear();
-                break;
+                self->writing_ = false;
+                co_await ended(self, std::format("write to the server failed: {}", ec.message()));
+                co_return;
             }
         }
         self->writing_ = false;
@@ -346,16 +378,7 @@ private:
                 break;
             }
         }
-        if (self->closed_) {
-            co_return;
-        }
-        self->die("the server closed its stdout");
-        // A server that closed stdout but keeps running is useless: bounded wait, then the ladder,
-        // so reconnects never pile up live servers.
-        co_await reap(self);
-        if (const auto code = self->child_->exit_code()) {
-            self->dead_reason_ = std::format("server exited ({})", *code);
-        }
+        co_await ended(self, "the server closed its stdout");
     }
 
     static asio::awaitable<void> drain_stderr(std::shared_ptr<StdioTransport> self) {
@@ -381,53 +404,83 @@ private:
         if (line.find_first_not_of(" \t\r") == std::string_view::npos) {
             return;
         }
-        boost::system::error_code ec;
-        const auto v = json::parse(line, ec);
-        std::optional<Incoming> in;
-        if (!ec) {
-            in = classify(v);
-        }
-        if (!in) {
+        const auto v = parse_json(line);
+        const auto* batch = v ? v->if_array() : nullptr; // of protocol 2025-03-26
+        if (batch != nullptr) {
+            for (const auto& message : *batch) {
+                (void)handle_message(message);
+            }
+        } else if (!v && v.error() == json::error::too_deep) {
+            if (const auto id = id_of_deep(line)) {
+                settle(*id,
+                       std::unexpected(RpcError{.kind = RpcError::Kind::transport,
+                                                .message = std::string(kTooDeep)}));
+            }
+        } else if (!v || !handle_message(*v)) {
             // Servers print banners and logs to stdout; skipping beats killing a working server.
-            log_.emplace_back(line.substr(0, kLogLineBytes));
+            // Redacted before it is cut, as stderr is.
+            log_.emplace_back(
+                utf8_prefix(redact(std::string(line.substr(0, kReadChunk))), kLogLineBytes));
             if (log_.size() > kLogLines) {
                 log_.pop_front();
             }
-            return;
+        }
+    }
+
+    // false: no JSON-RPC message.
+    bool handle_message(const json::value& v) {
+        auto in = classify(v);
+        if (!in) {
+            auto bad = bad_reply(v);
+            if (bad) {
+                settle(bad->id,
+                       std::unexpected(RpcError{.kind = RpcError::Kind::transport,
+                                                .message = "the server's reply is malformed: " +
+                                                           bad->message}));
+            }
+            return bad.has_value();
         }
         switch (in->kind) {
-        case Incoming::Kind::response: {
-            const auto id = id_of(in->id);
-            if (!id) {
-                return;
-            }
-            const auto it = pending_.find(*id);
-            if (it == pending_.end()) {
-                return; // late answer to a request that timed out
-            }
+        case Incoming::Kind::response:
             if (in->error) {
-                auto error = *in->error;
-                error.message = redact(std::move(error.message));
-                it->second->result = std::unexpected(std::move(error));
+                settle(in->id, std::unexpected(std::move(*in->error)));
             } else {
-                it->second->result = std::move(in->result);
+                settle(in->id, std::move(in->result));
             }
-            it->second->timer.cancel();
-            return;
-        }
+            break;
         case Incoming::Kind::notification:
             if (on_notification_) {
                 on_notification_(in->method, in->params);
             }
-            return;
+            break;
         case Incoming::Kind::request:
-            if (in->method == "ping") {
-                enqueue(json::serialize(make_result(in->id, json::object{})));
-            } else {
-                enqueue(json::serialize(make_error(in->id, -32601, "method not supported by lol")));
-            }
+            enqueue(json::serialize(
+                in->method == "ping" ? make_result(in->id, json::object{})
+                                     : make_error(in->id, -32601, "method not supported by lol")));
+            break;
+        }
+        return true;
+    }
+
+    // Ends the request `id` names. Nobody waits for one that timed out; a server that could not
+    // read a request knows no id, so its parse error is the only waiting call's.
+    void settle(const json::value& id, std::expected<json::value, RpcError> answer) {
+        constexpr std::int64_t kParseError = -32700;
+        auto it = pending_.end();
+        if (const auto n = id_of(id)) {
+            it = pending_.find(*n);
+        } else if (id.is_null() && !answer && answer.error().code == kParseError &&
+                   pending_.size() == 1) {
+            it = pending_.begin();
+        }
+        if (it == pending_.end()) {
             return;
         }
+        if (!answer) {
+            answer.error().message = redact(std::move(answer.error().message));
+        }
+        it->second->result = std::move(answer);
+        it->second->timer.cancel();
     }
 
     void die(std::string reason) {

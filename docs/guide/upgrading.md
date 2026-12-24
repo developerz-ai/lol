@@ -16,6 +16,36 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.4 to 1.5
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol use work`** switches to that profile, in every repo, until the next `lol use` or `/model`; `lol use` alone lists the profiles. For whoever works for two orgs with a router each ([an example](providers.md#two-orgs-two-routers)).
+- **The main agent picks a model per job.** It knows your profile's models with their capability and price, and gives each subagent the one its job needs, the cheapest that will do first. A model you name in words ("use subagents with glm") is the newest of that name, not an old version the model remembers.
+- **`↑` and `↓` walk through what you typed before** in this lol; inside a text of several rows they move the cursor first. `Ctrl-R` searches.
+- **install.sh** no longer refuses a `~/.local` that only your own group can write, as Ubuntu makes it.
+
+## From 1.3 to 1.4
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **lol is a GitHub Action**: with `uses: developerz-ai/lol@v1`, an issue that gets the label `lol` becomes a pull request, and so does any task you give it. It replaces the 40-line job that [lol in CI](ci.md) had, which still works.
+- **A mistyped command is not a task any more.** `lol` with the one word `modles` or `help` started a run on it; now it exits 2 and names the command. After `-p` or `--`, or with a second word, it is a prompt as before.
+- **Errors at the start name the cause**: the variable of a refused key, the proxy, a URL that is no API, the model you likely meant.
+- **The closing report says what it does not know.** A check whose line threw its result away (`make test || true`), a merge by a number only the shell knew, a pull request in another repo: they were missing, now they are named, or stand under `unknown`. A red check has a line of its own, `failed`; `verified` holds only what is green on the files as they are. `lol -p` prints these lines on stderr when it is done, and `--json` has them in `done.measured`. It also names a database file that changed during the run, and which of your two caps stopped it.
+- **`lol init`** takes a provider's name as well as its number, and asks for the URL again when that is what is wrong.
+- **Worktrees of squashed and rebased pull requests are cleaned up, too.** Until now lol took only a branch whose own commits are on the default branch for merged, so one stayed behind for every pull request that was squashed, which is how lol merges. On the first day after the update many can move to `.claude/worktrees/.trash/` at once. The rules are the same: one with work or a file that is found nowhere else stays, and no branch is deleted ([Several lols at once](sessions.md#several-lols-at-once)).
+- **A checkout that was cut short** (Ctrl-C during `lol -w` in a big repository) is made anew the next time. Before, the next run worked in it with half of the files missing.
+
+## From 1.2 to 1.3
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`--json`: the `usage` events add up to the cost of the run.** The judge, summaries, progress notes and replies that were cut off have one now, under `agent` `judge`, `pulse` or `lol`. A script that counted these events to count replies should skip those three. New fields: `cache_write`, and `cost_estimated` where the number is lol's own count.
+- **The report covers the whole run**, also when it was stopped and taken up again with `lol -c`: files, tokens, cost, checks and time at work. A run that 1.2 began says that its first part is unknown.
+- **`lol -p` says what the run took** when it is over, on stderr: `lol: done · 26s · 104k tok · $0.12`.
+- **In a GitHub Actions job** a run that needs a person puts its questions on the job's page, as an error annotation ([lol in CI](ci.md#exit-3-and-4)).
+- **`verified` names what changed since**: a check is held against what the files hold now, so a file written by `cat >`, `mv`, a script or a formatter counts, and a commit of the same files does not.
+- **A silent command is stopped only when it is idle too**: after 2 minutes without output or work. One that works without printing gets 30 minutes.
+- **[Ready-made scripts](recipes.md)**: a run every night, a pull request per issue, a cost report.
+
 ## From 1.1 to 1.2
 Your config, your sessions and your repos' `.claude/` are kept. Three things can touch what you have set up:
 
@@ -34,7 +64,7 @@ What is new:
 - **The MCP servers of your other agents** work here too: Codex, opencode, Cursor, Gemini CLI and VS Code, beside Claude Code's ([Project setup](project-setup.md#mcp-servers)).
 - **Web search goes on** when DuckDuckGo refuses: other services stand in, those whose key you have first ([Project setup](project-setup.md#web-search)).
 - **`lol init`** takes a key that is already in your shell and asks only for the model. Without a choice, lol starts on the newest strong model, never on a mini one.
-- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/` and stay there until you remove them.
+- **`lol -w <name>`** refuses a name that holds a key, since the branch is named after it. Merged worktrees are moved to `.claude/worktrees/.trash/`; since 1.3 the trash empties itself a day later, and keeps any file that is found nowhere else.
 - **An answer to a question** goes back to the model once at most, so a plain question is not judged round after round.
 
 ## From 1.0 to 1.1
@@ -58,7 +88,7 @@ New parameters on the tools it had, no new tools ([decision 009](../decisions/00
 
 | Tool | New in 1.1 | Use |
 |---|---|---|
-| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install chromium` |
+| `web` | `look` (`desktop`, `phone`) | open a page in the machine's headless Chrome or Chromium: its outline, console errors, failed requests, then a screenshot ([decision 018](../decisions/018-look-on-web.md)). A page that blocks plain fetches, or builds itself with JavaScript, is read through the same browser. Without Chrome or Chromium it says how to get one: `npx playwright install --with-deps chromium`, as root. A run that has neither root nor a `sudo` without a password goes on without, and its report says nobody has seen the pages |
 | `bash` | `until` | start a server or watcher and go on once it prints the line that says it is ready; it keeps running ([decision 019](../decisions/019-until-on-bash.md)) |
 | `task` | role `advisor` | rarely: a hard question or a second opinion, to a strong model with no tools; text in, advice out |
 | `skill` | `planx`, `feature`, `init` | load lol's own workflow by name, as "use planx" does |

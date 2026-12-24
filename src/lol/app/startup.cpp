@@ -1,17 +1,19 @@
 #include "lol/app/startup.hpp"
 
 #include "lol/app/command.hpp"
+#include "lol/app/data_copies.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/worktree.hpp"
 #include "lol/net/https_client.hpp"
+#include "lol/os/process.hpp"
+#include "lol/proc/spawn.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/maintenance.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/process.hpp"
 
-#include <sched.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -41,6 +43,7 @@ void harden_process() {
     std::signal(SIGPIPE, SIG_IGN);
     rlimit limit{};
     if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        proc::set_open_files(limit.rlim_cur); // the programs it starts keep the user's
         limit.rlim_cur = limit.rlim_max;
         // Best effort by design: the soft limit stays as it was when the kernel refuses.
         (void)::setrlimit(RLIMIT_NOFILE, &limit);
@@ -158,21 +161,9 @@ void BackgroundTasks::join() {
 }
 
 bool run_at_low_priority() {
-    // 0 = the calling thread (Linux schedules threads, not processes). Not SCHED_IDLE nor the
-    // idle I/O class: on a busy box those starve the thread for seconds, with lol.db's write lock
-    // held (the session's own writes wait) and an exit waiting for it to see its stop.
-    const sched_param param{};
-    const bool cpu = ::sched_setscheduler(0, SCHED_BATCH, &param) == 0 &&
-                     ::setpriority(PRIO_PROCESS, static_cast<id_t>(::gettid()), kLowestNice) == 0;
-    // ioprio_set(IOPRIO_WHO_PROCESS, this thread, best effort, lowest level): no glibc wrapper.
-    constexpr int kWhoProcess = 1;
-    constexpr int kClassBestEffort = 2;
-    constexpr int kClassShift = 13;
-    constexpr int kLowestLevel = 7;
-    const bool io =
-        ::syscall(
-            SYS_ioprio_set, kWhoProcess, 0, (kClassBestEffort << kClassShift) | kLowestLevel) == 0;
-    return cpu && io;
+    // Last in line, never starved: that would hold lol.db's write lock for seconds (the session's
+    // own writes wait) and keep an exit waiting for this thread to see its stop.
+    return os::lower_thread_priority(kLowestNice);
 }
 
 namespace {
@@ -216,6 +207,10 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
         }
         if (!stop.stop_requested()) {
             quietly([&] { errors += prune_merged_worktrees(*db, paths, stop); }); // reads lol.db
+            quietly([&] {
+                prune_data_copies(data_copies_dir(paths.lol_dir()),
+                                  std::filesystem::file_time_type::clock::now());
+            });
         }
         if (stop.stop_requested()) {
             // Cut short (a `-p` run that ended first): the next start runs the day's jobs, not
@@ -230,6 +225,9 @@ BackgroundTasks::Task maintenance_task(store::Paths paths, store::Now now) {
 
 std::string
 prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop_token& stop) {
+    if (tools::find_program("git").empty()) {
+        return {}; // the session says so, once; here it would be a failure per project
+    }
     auto roots = store::sessions::repo_roots(db);
     if (!roots) {
         return std::format("worktrees: {}; ", roots.error().message);
@@ -246,7 +244,9 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
         };
         return std::ranges::any_of(*live, inside);
     };
-    const CommandOwner owner{.stop = stop};
+    // git's list of a big repo's files: all of it, or nothing of a worktree is touched.
+    constexpr std::size_t kListCap = 64UZ * 1024 * 1024;
+    const CommandOwner owner{.stop = stop, .out_cap = kListCap};
     const RunCommand run = [&owner](std::span<const std::string> argv, const fs::path& cwd) {
         return run_command(argv, cwd, kCommandTimeout, owner);
     };
@@ -256,7 +256,7 @@ prune_merged_worktrees(store::Db& db, const store::Paths& paths, const std::stop
         if (stop.stop_requested() || !fs::is_directory(root, ec)) {
             continue;
         }
-        auto pruned = prune_worktrees(root, PruneOptions{.in_use = in_use}, run);
+        auto pruned = prune_worktrees(root, PruneOptions{.in_use = in_use, .stop = stop}, run);
         if (!pruned) {
             errors += std::format("worktrees of {}: {}; ", root, pruned.error().message);
         }

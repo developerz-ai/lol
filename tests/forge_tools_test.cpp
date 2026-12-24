@@ -30,7 +30,6 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <optional>
@@ -74,8 +73,7 @@ std::string thread_page(int first, int n, int unresolved, const std::string& nex
     return boost::json::serialize(boost::json::object{
         {"data",
          {{"repository",
-           {{"pullRequest",
-             {{"reviewThreads", std::move(rt)}, {"comments", no_conversation()}}}}}}}});
+           {{"pullRequest", {{"reviewThreads", rt}, {"comments", no_conversation()}}}}}}}});
 }
 
 // status_green.json with its review threads replaced by these nodes (and more pages behind them).
@@ -1067,14 +1065,13 @@ std::string threads_of(const std::vector<ThreadSpec>& specs) {
              {{"nodes",
                boost::json::array{boost::json::object{{"viewerDidAuthor", t.last_ours}}}}}}});
     }
-    return boost::json::serialize(
-        boost::json::object{{"data",
-                             {{"repository",
-                               {{"pullRequest",
-                                 {{"reviewThreads",
-                                   {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}},
-                                    {"nodes", std::move(nodes)}}},
-                                  {"comments", no_conversation()}}}}}}}});
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository",
+           {{"pullRequest",
+             {{"reviewThreads",
+               {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}}, {"nodes", nodes}}},
+              {"comments", no_conversation()}}}}}}}});
 }
 
 // GitHub's answer when asked for these nodes by id; an id in `unknown` is a null beside an error.
@@ -1450,7 +1447,7 @@ boost::asio::awaitable<void> record_sleep(std::vector<std::chrono::milliseconds>
 TEST_CASE("gh calls wait out GitHub's rate limit, then go on", "[tools][forge]") {
     ForgeHarness f;
     std::vector<std::chrono::milliseconds> slept;
-    f.gh.state().sleep = std::bind_front(&record_sleep, &slept);
+    f.gh.state().sleep = [&slept](std::chrono::milliseconds d) { return record_sleep(&slept, d); };
     const lol::tools::forge::GhOutput limited{
         .exit_code = 1,
         .out = {},
@@ -1471,7 +1468,9 @@ TEST_CASE("gh calls wait out GitHub's rate limit, then go on", "[tools][forge]")
     // Retry-After is honoured; past the retries the error says so.
     ForgeHarness g;
     std::vector<std::chrono::milliseconds> waited;
-    g.gh.state().sleep = std::bind_front(&record_sleep, &waited);
+    g.gh.state().sleep = [&waited](std::chrono::milliseconds d) {
+        return record_sleep(&waited, d);
+    };
     g.gh.on({"reviewThreads"},
             {.exit_code = 1, .out = {}, .err = "HTTP 429: Too Many Requests\nRetry-After: 7\n"});
     const auto held = g.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}});
@@ -2339,7 +2338,7 @@ TEST_CASE("from the third round on only what breaks normal use is fixed", "[tool
     const auto threads = [&c](boost::json::array reviews) {
         auto v = boost::json::parse(c.json());
         auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
-        pr["reviews"] = boost::json::object{{"nodes", std::move(reviews)}};
+        pr["said"] = boost::json::object{{"nodes", std::move(reviews)}};
         pr["reviewThreads"] = boost::json::object{
             {"nodes", boost::json::array{boost::json::object{{"isResolved", false}}}}};
         return Seen(boost::json::serialize(v)).status();
@@ -2423,6 +2422,65 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
     const auto r = loop.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}});
     CHECK(r.is_error);
     CHECK(has(r.content, "conversation pagination did not advance"));
+}
+
+TEST_CASE("pr threads marks the words of somebody who is no member of the repository",
+          "[tools][forge]") {
+    // Anybody can write on a public repository's PR, and it read like a reviewer's order.
+    const auto by = [](std::string_view login, std::string_view role, std::string_view kind) {
+        auto c = comment("IC_" + std::string(login), "from " + std::string(login), login, kind);
+        c["authorAssociation"] = role;
+        c["diffHunk"] = "";
+        c["state"] = "COMMENTED";
+        c["commit"] = boost::json::object{{"oid", kHead}};
+        return c;
+    };
+    const auto threads = [&by](std::string_view role) {
+        auto v = boost::json::parse(threads_of({{.id = "PRRT_1"}}));
+        auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+        auto& thread = pr.at("reviewThreads").at("nodes").as_array().at(0).as_object();
+        auto mine = by("me", role, "User"); // ours is never tagged, whatever GitHub calls us
+        mine["viewerDidAuthor"] = true;
+        thread["comments"] = boost::json::object{
+            {"totalCount", 9},
+            {"nodes",
+             boost::json::array{by("opener", role, "User"), by("owner", "OWNER", "User")}}};
+        thread["last"] =
+            boost::json::object{{"nodes", boost::json::array{by("latest", role, "User")}}};
+        pr["reviews"] = boost::json::object{
+            {"nodes", boost::json::array{by("critic", role, "User"), by("revue", "NONE", "Bot")}}};
+        pr["comments"] = boost::json::object{{"nodes",
+                                              boost::json::array{mine,
+                                                                 by("teammate", "MEMBER", "User"),
+                                                                 by("asker", role, "User")}}};
+        ForgeHarness f;
+        f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+        const auto s = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content;
+        CHECK(f.gh.count("nodes { authorAssociation author { __typename login } viewerDidAuthor") ==
+              1); // GitHub is asked for it
+        return s;
+    };
+    for (const auto* role : {"NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"}) {
+        const auto s = threads(role);
+        CAPTURE(s);
+        CHECK(s.starts_with("PR #12\n[outsider]: no member of this repository; "));
+        for (const auto* one : {"- opener [outsider]: from opener",
+                                "- latest [outsider]: from latest",
+                                "- critic [outsider] (review, COMMENTED",
+                                "- asker [outsider] IC_asker: from asker",
+                                "last word: asker (outsider)",
+                                "- owner: from owner",
+                                "- revue (review",
+                                "- teammate IC_teammate: from teammate",
+                                "; 1 of people without an answer: do what they ask"}) {
+            CAPTURE(one);
+            CHECK(has(s, one));
+        }
+    }
+    const auto s = threads("COLLABORATOR");
+    CAPTURE(s);
+    CHECK_FALSE(has(s, "outsider"));
+    CHECK(has(s, "; 2 of people without an answer"));
 }
 
 TEST_CASE("pr status reads the repository and the login's role once per session",
@@ -2608,14 +2666,13 @@ std::string threads_on_files(int n, int files) {
                                             {"line", i + 1},
                                             {"comments", {{"nodes", boost::json::array{}}}}});
     }
-    return boost::json::serialize(
-        boost::json::object{{"data",
-                             {{"repository",
-                               {{"pullRequest",
-                                 {{"reviewThreads",
-                                   {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}},
-                                    {"nodes", std::move(nodes)}}},
-                                  {"comments", no_conversation()}}}}}}}});
+    return boost::json::serialize(boost::json::object{
+        {"data",
+         {{"repository",
+           {{"pullRequest",
+             {{"reviewThreads",
+               {{"pageInfo", {{"hasNextPage", false}, {"endCursor", ""}}}, {"nodes", nodes}}},
+              {"comments", no_conversation()}}}}}}}});
 }
 
 } // namespace
@@ -2998,6 +3055,7 @@ TEST_CASE("pr_write create on a branch with an open PR names it and what comes n
 namespace {
 
 using lol::tools::CheckRecord;
+using lol::tools::Still;
 
 // The body `gh pr create` or `gh pr edit` was given, read while the file is still there.
 class BodyGh final : public forge::GhRunner {
@@ -3074,6 +3132,11 @@ public:
 };
 
 struct ReceiptHarness {
+    static boost::asio::awaitable<std::vector<CheckRecord>>
+    recorded(std::vector<CheckRecord> record) {
+        co_return record;
+    }
+
     BodyGh gh;
     std::vector<CheckRecord> record;
     ToolHarness h;
@@ -3081,7 +3144,7 @@ struct ReceiptHarness {
     ReceiptHarness() {
         gh.state().now = gh.rest.state().now;
         h.services.gh = &gh;
-        h.services.checks = [this] { return record; };
+        h.services.checks = [this] { return recorded(record); };
         gh.rest.on_json({"nodes(ids:"}, named_of({{.id = "PRRT_1"}}));
         gh.rest.on_json({"addPullRequestReviewThreadReply"}, batch_ok('r', 1));
         gh.rest.on_json({"resolveReviewThread"}, batch_ok('s', 1));
@@ -3113,15 +3176,27 @@ TEST_CASE("a PR lol opens ends with the checks it recorded, failed and stale one
     ReceiptHarness f;
     f.record = {{.command = "bin/check", .took = std::chrono::milliseconds(252'000)},
                 {.command = "npm test | cat", .exit = 1, .took = std::chrono::milliseconds(800)},
-                {.command = "make lint", .took = std::chrono::milliseconds(3'000), .stale = true}};
+                {.command = "make lint",
+                 .took = std::chrono::milliseconds(3'000),
+                 .still = Still::changed,
+                 .files = "src/a|b.cpp and 2 more"},
+                {.command = "make fmt", .still = Still::changed},
+                {.command = "make e2e", .still = Still::unknown, .files = "src/a.cpp"},
+                {.command = "make docs", .still = Still::unknown}};
     REQUIRE_FALSE(f.create("## Why\nthe parser\n").is_error);
     CHECK(f.gh.body == "## Why\nthe parser\n\n"
                        "<!-- lol:checks -->\n"
-                       "<details><summary>Checks lol ran: 2 passed, 1 failed, 1 stale</summary>\n\n"
+                       "<details><summary>Checks lol ran: 5 passed, 1 failed, 2 stale, 2 not "
+                       "known to hold</summary>\n\n"
                        "| Check | Result | Took |\n|---|---|---|\n"
                        "| `bin/check` | passed | 4m12s |\n"
                        "| `npm test \\| cat` | **failed** (exit 1) | 1s |\n"
-                       "| `make lint` | passed, stale: files changed after it | 3s |\n\n"
+                       "| `make lint` | passed, stale: `src/a\\|b.cpp and 2 more` changed after "
+                       "it | 3s |\n"
+                       "| `make fmt` | passed, stale: files changed after it | 0s |\n"
+                       "| `make e2e` | passed, not known whether it still holds: `src/a.cpp` "
+                       "changed while it ran | 0s |\n"
+                       "| `make docs` | passed, not known whether it still holds | 0s |\n\n"
                        "Recorded by lol when each command ended.\n"
                        "</details>\n"
                        "<!-- /lol:checks -->\n");
@@ -3223,6 +3298,21 @@ TEST_CASE("the receipt stays out of other people's PRs, and never fails the call
     CHECK(has(r.content, "the checks in the PR's body were not updated: "));
 }
 
+TEST_CASE("a stop while lol looks at the checks does not lose what GitHub did before it",
+          "[tools][forge]") {
+    // Failure first: an Esc just after a merge, and the merge was told as cancelled.
+    ReceiptHarness f;
+    f.gh.body = "the body";
+    f.h.services.checks = []() -> boost::asio::awaitable<std::vector<CheckRecord>> {
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+        co_return std::vector<CheckRecord>{};
+    };
+    const auto r = f.reply();
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(has(r.content, "the checks in the PR's body were not updated: stopped"));
+}
+
 TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tools][forge]") {
     std::vector<CheckRecord> many;
     for (int i = 0; i < 11; ++i) {
@@ -3237,7 +3327,8 @@ TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tool
         {.command = std::string("/ho") + "me/alice/run.sh", .exit = 2},
         {.command = "deploy plainkeyvalue1234"},
         {.command = "a `b`\nsecond line"},
-        {.command = std::string(300, 'x')}};
+        {.command = std::string(300, 'x')},
+        {.command = "make t", .still = Still::changed, .files = "plainkeyvalue1234.txt"}};
     const std::vector<std::string> keys{"plainkeyvalue1234"};
     const lol::config::Scrubber scrubber{keys};
     const auto s = forge::render_receipt(bad, &scrubber);
@@ -3247,6 +3338,7 @@ TEST_CASE("the receipt: eight rows at most, and nothing private in them", "[tool
     CHECK(has(s, "| (not shown: it names something private) | **failed** (exit 2) |"));
     CHECK(has(s, "| `` a `b` … `` |"));
     CHECK(has(s, std::string(120, 'x') + "…`"));
+    CHECK(has(s, "| `make t` | passed, stale: files changed after it |"));
     CHECK(forge::render_receipt({}).empty());
 }
 

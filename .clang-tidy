@@ -2,15 +2,20 @@
 # -clang-analyzer-optin.core.EnumCastOutOfRange: the check flags every bit-flag enum by design (a
 # value that ORs enumerators is "out of range"), so it fires on Catch2's ResultDisposition (every
 # REQUIRE_FALSE/CHECK_FALSE) and Boost.Regex's match_flag_type, neither of which lol can change.
+# -bugprone-throwing-static-initialization: cert-err58-cpp under its new name, which stays a warning.
+# clang-diagnostic-*: Clang's own warnings, so what only Clang refuses is red here, not first in CI.
 # (Comments cannot go inside the folded list below: there they become part of the value.)
 Checks: >
   -*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   -bugprone-exception-escape,
+  -bugprone-throwing-static-initialization,
   cert-err33-c,
   cert-err58-cpp,
   clang-analyzer-*,
+  clang-diagnostic-*,
+  -clang-diagnostic-unknown-warning-option,
   -clang-analyzer-optin.core.EnumCastOutOfRange,
   concurrency-*,
   cppcoreguidelines-*,
@@ -32,7 +37,7 @@ Checks: >
   -readability-identifier-length,
   -readability-magic-numbers,
   -readability-function-cognitive-complexity
-WarningsAsErrors: 'bugprone-*,clang-analyzer-*,concurrency-*,cppcoreguidelines-avoid-capturing-lambda-coroutines,performance-move-const-arg'
+WarningsAsErrors: 'bugprone-*,clang-analyzer-*,clang-diagnostic-*,concurrency-*,cppcoreguidelines-avoid-capturing-lambda-coroutines,performance-move-const-arg'
 HeaderFilterRegex: '.*/(src/lol|tests)/.*'
 FormatStyle: file
 CheckOptions:

@@ -1,10 +1,10 @@
 #include "lol/agent/files.hpp"
 
+#include "lol/os/file.hpp"
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#include <climits>
 
 #include <algorithm>
 #include <array>
@@ -130,22 +130,14 @@ std::expected<FileHead, std::string> read_head(const std::filesystem::path& path
 
 namespace {
 
-// The real path of an open descriptor (Linux: /proc/self/fd; macOS: F_GETPATH).
+// The real path of an open descriptor.
 std::expected<std::filesystem::path, std::string> path_of(int fd) {
-#if defined(__APPLE__)
-    std::array<char, PATH_MAX> buf{};
-    if (::fcntl(fd, F_GETPATH, buf.data()) != 0) {
-        return std::unexpected(std::error_code(errno, std::generic_category()).message());
-    }
-    return std::filesystem::path(buf.data());
-#else
     std::error_code ec;
-    auto p = std::filesystem::read_symlink(std::format("/proc/self/fd/{}", fd), ec);
+    auto p = os::path_of(fd, ec);
     if (ec) {
         return std::unexpected(ec.message());
     }
     return p;
-#endif
 }
 
 } // namespace

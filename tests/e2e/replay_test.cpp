@@ -223,6 +223,11 @@ void play(const std::string& name) {
     const std::string text(std::istreambuf_iterator<char>(in), {});
     const auto replay = json::parse(text).as_object();
     INFO(name << ": " << replay.at("why").as_string());
+#if !defined(__linux__)
+    if (name.contains("branch-latin1") || name.contains("glob-bad-name")) {
+        SKIP("macOS takes no name that is not UTF-8, of a file or of a branch");
+    }
+#endif
 
     auto model = script(replay);
     auto provider = FakeProvider::start(model.responder());

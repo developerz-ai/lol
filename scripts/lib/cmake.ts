@@ -3,12 +3,13 @@
 // going past a failing file, and which files a preset builds.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { refuse, ScriptExit, shutdown, usage } from './exit';
 import { heavyWrap } from './heavy';
 import { holderOf, type Lock, tryLock } from './lock';
 import type { Steps } from './log';
+import { type CompileEntry, real } from './tidy-cache';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -110,7 +111,7 @@ export async function lockBuild(
       throw refuse(
         `${script}: ${name} is in use by ${who}, which still waits for a heavy slot, and this run already holds one: run it without \`heavy\` (it queues itself), or with LOL_SEAT=<name> for a build dir of its own`,
       );
-    if (!said) steps.say(`waiting for ${who} to leave ${name} (LOL_SEAT=<name> builds apart)`);
+    if (!said) steps.say(`waiting for ${who} to leave ${name}`);
     said = true;
     if (signal.aborted) throw new ScriptExit(130, '');
     await Bun.sleep(wait.pollMs ?? LOCK_POLL_MS);
@@ -162,13 +163,12 @@ export function dependencySet(root: string): string {
   return hash.digest('hex');
 }
 
-const real = (path: string): string => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-};
+/**
+ * The C++ compiler a build dir was configured with, when it was one of these scripts that did it
+ * (the record is theirs): they probe a compiler first. undefined for a dir configured by hand.
+ */
+export const provenCxx = (root: string, preset: string): string | undefined =>
+  existsSync(join(buildDir(root, preset), DEPS_RECORD)) ? cachedCompiler(root, preset) : undefined;
 
 /**
  * Past these a step is stuck (a stalled download), not slow. A cold configure builds every
@@ -244,19 +244,25 @@ export async function build(
   });
 }
 
-/** The repo-relative files a preset's compile database builds. */
-export function compiledFiles(root: string, preset: string): Set<string> {
-  const db = join(buildDir(root, preset), 'compile_commands.json');
-  if (!existsSync(db)) return new Set();
-  const entries = JSON.parse(readFileSync(db, 'utf8')) as { file: string }[];
-  const prefix = `${real(root)}/`;
-  return new Set(
-    entries
-      .map((e) => real(e.file))
-      .filter((f) => f.startsWith(prefix))
-      .map((f) => f.slice(prefix.length)),
-  );
+/** A build dir's compile database, by repo-relative path; undefined when it has none. */
+export function compileEntries(
+  root: string,
+  build: string,
+): Map<string, CompileEntry[]> | undefined {
+  const db = join(build, 'compile_commands.json');
+  if (!existsSync(db)) return undefined;
+  const top = real(root);
+  const byFile = new Map<string, CompileEntry[]>();
+  for (const entry of JSON.parse(readFileSync(db, 'utf8')) as CompileEntry[]) {
+    const file = relative(top, real(resolve(entry.directory, entry.file)));
+    byFile.set(file, [...(byFile.get(file) ?? []), entry]);
+  }
+  return byFile;
 }
+
+/** The repo-relative files a preset builds: those of its compile database. */
+export const compiledFiles = (root: string, preset: string): Set<string> =>
+  new Set(compileEntries(root, buildDir(root, preset))?.keys());
 
 /** The environment a CMakePresets.json test preset sets (the sanitizer options), for a test run
  * that does not go through ctest. */

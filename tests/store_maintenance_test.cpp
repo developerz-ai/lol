@@ -1,4 +1,5 @@
 #include "lol/config/scratchpad.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
@@ -6,7 +7,9 @@
 #include "lol/store/sessions.hpp"
 
 #include "support/mount_ids.hpp"
+#include "support/mounts.hpp"
 #include "support/store_fakes.hpp"
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <unistd.h>
 
@@ -223,6 +226,34 @@ TEST_CASE("maintenance: scratch deletes only old files, only inside tmp/lol and 
     CHECK(f.maintenance.scratch().value() == "removed 0 scratch files");
 }
 
+TEST_CASE("maintenance: scratch leaves what is mounted into it alone", "[store]") {
+    if (!lol::test::kernel_gives_mount_ids()) {
+        SKIP("this kernel gives no mount ids: scratch is swept only at its top");
+    }
+    const TempDir dir;
+    const auto paths = lol::store::test::paths_of(dir);
+    const auto mine = dir.path() / "mine";
+    write_file(mine / "old.txt", "x");
+    write_file(paths.cache / "abc" / "old.bin", "x");
+    fs::create_directories(paths.cache / "data");
+    FakeClock clock;
+    for (const fs::path& p : {mine / "old.txt", paths.cache / "abc" / "old.bin"}) {
+        set_mtime(p, clock.at() - std::chrono::days(8));
+    }
+    const auto ran = lol::test::with_bind_mount(mine, paths.cache / "data", [&] {
+        Db db = Db::open(paths.db()).value();
+        Maintenance maintenance{db, paths, clock.now()};
+        const auto done = maintenance.scratch();
+        return done && *done == "removed 1 scratch files" ? 0 : 1;
+    });
+    if (!ran) {
+        SKIP("the kernel refuses an unprivileged user and mount namespace or a bind mount in it");
+    }
+    CHECK(*ran == 0);
+    CHECK(fs::exists(mine / "old.txt"));
+    CHECK_FALSE(fs::exists(paths.cache / "abc" / "old.bin"));
+}
+
 namespace {
 
 // A pad as Scratchpad::open names one: `<home hash>-<session>-XXXXXX`.
@@ -332,23 +363,30 @@ TEST_CASE("maintenance: a deep orphaned scratchpad goes whole; what it cannot ta
     }
     Fixture f;
     make_root(f);
-    const auto nest = [](fs::path at, int levels) {
+    // `file` under that many directories: made and looked for one by one, as 520 are a longer path
+    // than macOS takes.
+    const auto nested = [](const fs::path& top, int levels, const char* file, int flags) {
+        fs::create_directories(top);
+        lol::os::Fd at{::open(top.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         for (int i = 0; i < levels; ++i) {
-            at /= "d";
+            if ((flags & O_CREAT) != 0) {
+                (void)::mkdirat(at.get(), "d", 0755);
+            }
+            at = lol::os::Fd{::openat(at.get(), "d", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
         }
-        return at;
+        return static_cast<bool>(lol::os::Fd{::openat(at.get(), file, flags | O_CLOEXEC, 0644)});
     };
     const auto deep = pad_of(f, 4);
     const auto deeper =
         f.paths.scratchpads / (lol::config::scratchpad_name(5, f.paths.lol_dir()) + "-xyz789");
-    write_file(nest(deep, 100) / "x.txt", "x");   // past the exit's 16 levels
-    write_file(nest(deeper, 520) / "y.txt", "y"); // past the sweep's 512
+    REQUIRE(nested(deep, 100, "x.txt", O_CREAT | O_WRONLY));   // past the exit's 16 levels
+    REQUIRE(nested(deeper, 520, "y.txt", O_CREAT | O_WRONLY)); // past the sweep's 512
     for (const fs::path& dir : {deep, deeper}) {
         set_mtime(dir, f.clock.at() - std::chrono::days(2));
     }
     const auto said = f.maintenance.scratchpads().value();
     CHECK_FALSE(fs::exists(deep));
-    CHECK(fs::exists(nest(deeper, 520) / "y.txt"));
+    CHECK(nested(deeper, 520, "y.txt", O_RDONLY));
     CHECK(
         said.starts_with("removed 1 scratchpads; scratchpad " + deeper.filename().string() + ": "));
     CHECK(said.ends_with(" entries left"));
@@ -726,6 +764,65 @@ TEST_CASE("maintenance: a repo dir that is gone keeps its sessions for 7 days, w
     f.clock.advance(std::chrono::days(2));
     REQUIRE(f.maintenance.sessions());
     CHECK(sessions::get(f.db, id).error().code == Code::not_found);
+}
+
+TEST_CASE("maintenance: retention cut short keeps what it did, and the next start goes on",
+          "[store]") {
+    // `lol -p` ends while the job runs: with one transaction for all of it, every start would begin
+    // again and none would end it.
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    std::vector<std::int64_t> ids;
+    for (int i = 0; i < 7; ++i) {
+        ids.push_back(f.session_in(repo));
+        f.clock.advance(std::chrono::seconds(1));
+    }
+    f.clock.advance(std::chrono::days(8));
+
+    struct Cut {
+        std::stop_source stop;
+        int begun = 0;
+    } cut;
+
+    REQUIRE(f.maintenance.claim().value());
+
+    sqlite3_trace_v2(
+        f.db.raw().getHandle(),
+        SQLITE_TRACE_STMT,
+        [](unsigned, void* context, void*, void* sql) -> int {
+            auto& at = *static_cast<Cut*>(context);
+            if (std::string_view{static_cast<const char*>(sql)} == "BEGIN IMMEDIATE" &&
+                ++at.begun == 2) {
+                at.stop.request_stop(); // lol exits as the second one's turn begins
+            }
+            return 0;
+        },
+        &cut);
+    const auto report = f.maintenance.run(cut.stop.get_token());
+    sqlite3_trace_v2(f.db.raw().getHandle(), 0, nullptr, nullptr);
+    REQUIRE(report.size() == 1);
+    CHECK(report[0].error.transform([](const Error& e) { return e.code; }) == Code::interrupted);
+    CHECK(sessions::latest(f.db, repo.string()).value().size() == 6);
+    REQUIRE(f.maintenance.unclaim().value());
+
+    Maintenance next{f.db, f.paths, f.clock.now()};
+    REQUIRE(next.claim().value());
+    CHECK(next.run().front().summary == "pruned 2 sessions, dropped 0 of deleted dirs");
+    const auto left = sessions::latest(f.db, repo.string()).value();
+    REQUIRE(left.size() == 4);
+    CHECK(left.back().id == ids[3]);
+}
+
+TEST_CASE("maintenance: the empty session a killed lol left goes, an open one's stays", "[store]") {
+    Fixture f;
+    const auto repo = make_repo(f.dir.path() / "repo");
+    const NewSession empty{.cwd = repo.string(), .repo_root = repo.string()};
+    const auto open =
+        sessions::create(f.db, empty, f.clock.at(), f.paths.locks()).value(); // holds its lock
+    const auto killed = sessions::create(f.db, empty, f.clock.at()).value().id;
+    REQUIRE(f.maintenance.sessions());
+    CHECK(sessions::get(f.db, killed).error().code == Code::not_found);
+    CHECK(sessions::get(f.db, open.id));
 }
 
 TEST_CASE("maintenance: a repo whose whole mount is missing keeps its sessions", "[store]") {

@@ -176,7 +176,7 @@ struct Dropped {
 constexpr std::array kDroppedArgs{
     Dropped{"timeout",
             "silence_ms",
-            "no wall-clock limit: a command is killed only after silence_ms without output"},
+            "no wall-clock limit: a command is killed only when silent and idle for silence_ms"},
     Dropped{"output_mode", "case_insensitive", "the matching lines are always given, by file"},
     Dropped{"-n", "case_insensitive", "lines are always numbered"},
     Dropped{"multiline", "case_insensitive", "a match never crosses a line break"},
@@ -194,9 +194,9 @@ std::string fold(std::string_view s, bool drop_separators) {
     return out;
 }
 
-std::string available(const Registry& registry) {
+std::string listed(std::span<const std::string> names) {
     std::string out;
-    for (const auto& n : registry.names()) {
+    for (const auto& n : names) {
         out += out.empty() ? "" : ", ";
         out += n;
     }
@@ -208,32 +208,9 @@ std::expected<const Tool*, std::string> resolve_name(const Registry& registry,
     if (const auto* t = registry.find(name)) {
         return t;
     }
-    for (const auto& a : kToolAliases) {
-        if (fold(a.from, true) == fold(name, true)) {
-            if (const auto* t = registry.find(a.to)) {
-                return t;
-            }
-        }
-    }
-    for (const bool drop : {false, true}) {
-        const Tool* hit = nullptr;
-        int hits = 0;
-        for (const auto& t : registry.all()) {
-            if (fold(t.name, drop) == fold(name, drop)) {
-                hit = &t;
-                ++hits;
-            }
-        }
-        if (hits == 1) {
-            return hit;
-        }
-        if (hits > 1) {
-            return std::unexpected(
-                std::format("tool name {} is ambiguous; available: {}", name, available(registry)));
-        }
-    }
-    return std::unexpected(
-        std::format("unknown tool {}; available: {}", name, available(registry)));
+    return meant_name(registry.names(), name).transform([&registry](const std::string& meant) {
+        return registry.find(meant);
+    });
 }
 
 std::string_view type_of(const json::object& schema) {
@@ -512,6 +489,33 @@ check(const json::value& v, const json::value& schema_value, const std::string& 
 }
 
 } // namespace
+
+std::expected<std::string, std::string> meant_name(std::span<const std::string> names,
+                                                   std::string_view called) {
+    const auto is_one = [names](std::string_view name) {
+        return std::ranges::contains(names, name);
+    };
+    if (is_one(called)) {
+        return std::string(called);
+    }
+    for (const auto& a : kToolAliases) {
+        if (fold(a.from, true) == fold(called, true) && is_one(a.to)) {
+            return std::string(a.to);
+        }
+    }
+    for (const bool drop : {false, true}) {
+        const auto same = [&](const std::string& n) { return fold(n, drop) == fold(called, drop); };
+        const auto hits = std::ranges::count_if(names, same);
+        if (hits == 1) {
+            return *std::ranges::find_if(names, same);
+        }
+        if (hits > 1) {
+            return std::unexpected(
+                std::format("tool name {} is ambiguous; available: {}", called, listed(names)));
+        }
+    }
+    return std::unexpected(std::format("unknown tool {}; available: {}", called, listed(names)));
+}
 
 std::vector<std::string_view> allowed_actions(std::span<const Action> actions, Tier tier) {
     std::vector<std::string_view> out;
