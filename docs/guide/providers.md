@@ -85,4 +85,27 @@ key = "$VLLM_API_KEY"   # only if the server was started with --api-key
 Start the server with tool calling on (`vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`), or the model can't use lol's tools. On `localhost` lol starts from the settings local servers need; on another host it learns them from the first request the server refuses.
 
 ## Several providers at once
-Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key. Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
+Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key ([switch between them](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
+
+## Two orgs, two routers
+You work for two orgs, and each pools its accounts behind [a router of its own](#pool-your-subscriptions-and-keys). Give each router a profile in `~/.lol/config.toml`:
+```toml
+[work.router]
+url = "https://router.work.example.com"
+key = "$WORK_ROUTER_KEY"
+
+[personal.router]
+url = "https://router.example.com"
+key = "$PERSONAL_ROUTER_KEY"
+```
+Then say which one you are on:
+```
+$ lol use personal
+using personal: personal.router/claude-opus-5-5
+$ lol use
+  work      work.router/glm-5.4
+* personal  personal.router/claude-opus-5-5
+```
+It holds for every repo until the next `lol use` or `/model`. lol does not look at whose repo it is in, so switch before you start in the other org's: its code goes to the router in use. The first line of a session names it: `lol · personal.router/claude-opus-5-5 · ~/src/app`.
+
+Going back to a profile brings back the model it had when you left it with `lol use`. A profile new to `lol use` starts on its strongest coding model. `lol use p` is enough when only one profile starts with `p`. A session that is open keeps its model, and so does one you go on with (`lol -c`). For one run, name the model: `lol -m work.router/glm-5.4`.

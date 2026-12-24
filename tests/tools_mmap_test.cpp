@@ -28,6 +28,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <format>
@@ -282,9 +284,17 @@ constexpr int kStride = 5;
 // So many ends in a row, and there is no later moment to try: one alone may be a slow test.
 constexpr int kEnds = 20;
 
+// The `n`-th moment. Even steps up to 5 ms, then each is a hundredth of the time gone by: a disk
+// that took 70 ms for what takes 14 made even steps to its end last two minutes.
+std::chrono::microseconds moment_after(int n) {
+    constexpr int kEven = 250;
+    constexpr double kStepUs = 20;
+    const double even = kStepUs * std::min(n, kEven);
+    return std::chrono::microseconds{std::llround(even * std::pow(1.01, std::max(n - kEven, 0)))};
+}
+
 template <class F, class Then>
 Ran stopped_at_call(int n, F&& f, Then&& then) {
-    constexpr std::chrono::microseconds kStep{20};
     std::array<int, 2> ready{-1, -1};
     REQUIRE(::pipe(ready.data()) == 0);
     const auto pid = ::fork();
@@ -298,7 +308,7 @@ Ran stopped_at_call(int n, F&& f, Then&& then) {
     }
     char byte = 0;
     REQUIRE(::read(ready[0], &byte, 1) == 1);
-    const auto moment = std::chrono::steady_clock::now() + (n * kStep);
+    const auto moment = std::chrono::steady_clock::now() + moment_after(n);
     while (std::chrono::steady_clock::now() < moment) {
     }
     (void)::kill(pid, SIGSTOP);

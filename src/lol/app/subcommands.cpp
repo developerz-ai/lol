@@ -5,6 +5,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
+#include "lol/app/profiles.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
@@ -144,13 +145,17 @@ public:
 
     // For `lol init`, which checks the key: a list kept from an earlier key check is no proof.
     std::expected<std::vector<std::string>, NoList> live_ids(const config::Provider& p) {
-        auto listed = list(p);
-        if (listed && listed->stale) {
+        if (const auto listed = list(p); listed && listed->stale) {
             if (auto ok = refresh(p); !ok) {
                 return std::unexpected(std::move(ok.error()));
             }
-            listed = list(p);
         }
+        return ids(p);
+    }
+
+    // However old the list is: `lol use` works offline.
+    std::expected<std::vector<std::string>, NoList> ids(const config::Provider& p) {
+        auto listed = list(p);
         if (!listed) {
             return std::unexpected(std::move(listed.error()));
         }
@@ -258,18 +263,26 @@ std::expected<config::Config, std::pair<std::string, std::string>> load_config()
     return std::move(*cfg);
 }
 
+// The config's and the environment's. Empty: there is none, and stderr says so.
+std::vector<config::Provider> configured_providers() {
+    auto cfg = load_config();
+    if (!cfg) {
+        print_error(cfg.error().first, cfg.error().second);
+        return {};
+    }
+    auto providers = config::all_providers(*cfg, config::process_env());
+    if (providers.empty()) {
+        print_error("no provider configured", kNoProviderFix);
+    }
+    return providers;
+}
+
 } // namespace
 
 int run_models(const cli::Models& models) {
     close_home();
-    auto cfg = load_config();
-    if (!cfg) {
-        print_error(cfg.error().first, cfg.error().second);
-        return code(Exit::config);
-    }
-    const auto providers = config::all_providers(*cfg, config::process_env());
+    const auto providers = configured_providers();
     if (providers.empty()) {
-        print_error("no provider configured", kNoProviderFix);
         return code(Exit::config);
     }
     auto kit = NetKit::open();
@@ -318,6 +331,30 @@ int run_models(const cli::Models& models) {
         return code(Exit::config);
     }
     return failures == 0 ? 0 : code(Exit::stopped);
+}
+
+int run_use(const cli::Use& use) {
+    close_home();
+    const auto providers = configured_providers();
+    if (providers.empty()) {
+        return code(Exit::config);
+    }
+    auto kit = NetKit::open();
+    if (!kit) {
+        print_error(kit.error().message, kit.error().fix);
+        return code(Exit::config);
+    }
+    auto& k = **kit;
+    const auto done =
+        use.profile.empty()
+            ? show_profiles(providers, k.kv())
+            : use_profile(use.profile, providers, k.kv(), [&k](const auto& p) { return k.ids(p); });
+    if (!done) {
+        print_error(done.error().message, done.error().fix);
+        return code(done.error().exit);
+    }
+    std::println("{}", *done);
+    return 0;
 }
 
 int run_init_command() {

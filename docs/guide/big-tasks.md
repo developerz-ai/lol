@@ -55,6 +55,8 @@ You can leave it alone. If you don't want to:
 |---|---|
 | type a line, Enter | add to the task: "no PR, just commit". The agent reads it after its current step. Your line is part of the goal, for the judge too, and wins where it differs |
 | `↑` on an empty prompt | take that line back, if it has not been read yet |
+| `↑` and `↓` | get back what you typed before, to edit and send again. In a text of several lines they move the cursor first; `↓` past the newest is your draft again |
+| Ctrl-R | search what you typed before: type a part of it, Enter takes it |
 | Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0" |
 | Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later |
 | `/goal <new task>` | drop a paused task and start another |

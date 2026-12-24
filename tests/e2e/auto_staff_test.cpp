@@ -247,6 +247,33 @@ TEST_CASE("e2e: auto staff: \"just glm\" keeps every role on it", "[e2e][staff]"
     }
 }
 
+TEST_CASE("e2e: a model version nobody said is the family the user named, after a resume too",
+          "[e2e][staff]") {
+    Rig rig;
+    rig.served = {{"glm-e2e", 1}, {"kimi-k3", 1}, {"kimi-k2", 1}};
+    rig.model.main(
+        {{Call{"s0", "set_models", R"({"role":"worker","model":"env.anthropic/kimi-k2"})"}},
+         {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
+         {report("built")},
+         {Call{"t2", "task", R"({"prompt":"MORE-CODE","why":"w","model":"kimi-k2"})"}},
+         {Call{"t3", "task", R"({"prompt":"CHECK-IT","why":"w","model":"kimi-k2"})"}},
+         {report("built more")}});
+    rig.start();
+    const auto result =
+        rig.run({"-m", "env.anthropic/glm-e2e", "-p", std::string{kGoal} + ", kimi subagents"});
+    INFO(show(result));
+    INFO(rig.model.misses_text());
+    CHECK(result.exit.code == 0);
+    CHECK(rig.asked("CODE-IT") == Models{"kimi-k3"}); // failure first: kimi-k2, out of its memory
+
+    const auto from = rig.provider->requests().size();
+    const auto resumed = rig.run({"-c", "-p", "go on"});
+    INFO(show(resumed));
+    CHECK(resumed.exit.code == 0);
+    CHECK(rig.asked("MORE-CODE", from) == Models{"kimi-k3"});
+    CHECK(rig.asked("CHECK-IT", from) == Models{"kimi-k2"}); // named again, knowing better
+}
+
 TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is never picked",
           "[e2e][staff]") {
     Rig rig;

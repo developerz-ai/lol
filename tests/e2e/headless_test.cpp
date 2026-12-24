@@ -388,6 +388,20 @@ TEST_CASE("e2e: lol models lists every model and shuts its connections down", "[
     CHECK(result->out.contains("env.anthropic/claude-e2e-2\n"));
 }
 
+TEST_CASE("e2e: lol use names the profiles and makes one the default", "[e2e]") {
+    auto r = rig(ScriptedModel{kModel});
+    const auto use = [&r](std::vector<std::string> args) {
+        args.insert(args.begin(), "use");
+        const auto result = r.world.run(r.repo.root(), args);
+        REQUIRE(result.has_value());
+        return std::format("{} {}{}", result->exit.code, result->out, result->err);
+    };
+    CHECK(use({"work"}) == "2 lol: no profile work: there are env\nfix: lol use\n");
+    CHECK(use({}) == "0 env is the only profile: its strongest coding model\n");
+    CHECK(use({"env"}) == "0 using env: env.anthropic/claude-e2e-1\n");
+    CHECK(use({}) == "0 env is the only profile: env.anthropic/claude-e2e-1\n");
+}
+
 TEST_CASE("e2e: the provider key never reaches lol.db, whoever wrote it", "[e2e]") {
     const std::string key = "e2e-not-a-real-key"; // LolWorld's ANTHROPIC_API_KEY
     ScriptedModel model{kModel};

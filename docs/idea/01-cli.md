@@ -19,6 +19,7 @@ lol --width <n>             at most n subagents at once (default: sized to the m
 lol -- <prompt…>            everything after -- is the prompt, also words that start with -
 lol init                    set up lol: add providers (url + key), checks each, pick the default model
 lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr)
+lol use [profile]           new sessions start on this profile, in every repo; alone: the profiles, the one in use marked (02 § Profiles)
 lol update [--pre]          self-update from GitHub Releases (signed SHA256SUMS checked, atomic rename; --pre: pre-releases too)
 lol bug [text]              write a bug report and print the link to a new issue; sends nothing (§ Bug reports)
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
@@ -26,7 +27,7 @@ lol -h | --help             this table; lol <subcommand> -h: that subcommand's h
 ```
 Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`), with the flag or command it is a typo or two from: `unknown flag --modle: did you mean --model? (lol -h)`.
 
-One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever.
+One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever. `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came.
 
 `lol -h` starts with what a first run needs: a key or `lol init`, then one example.
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
@@ -49,6 +50,8 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Key | Does |
 |---|---|
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
+| ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, ↓ in the last one back to your draft. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
+| Ctrl-R | search the lines you entered |
 | Esc | interrupt the current step and **pause** the run: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
 | Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
 | Ctrl-D | on an empty prompt: quit |

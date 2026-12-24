@@ -91,7 +91,11 @@ command -v gzip >/dev/null 2>&1 || die "needs gzip"
 briefly() {
     "$@" &
     ran=$!
-    (sleep 10 && kill -9 "$ran") >/dev/null 2>&1 &
+    (
+        trap 'kill -9 "$!" 2>/dev/null; exit' TERM # or it would sleep on after the command
+        sleep 10 &
+        wait "$!" && kill -9 "$ran"
+    ) >/dev/null 2>&1 &
     waits=$!
     code=0
     wait "$ran" || code=$?
@@ -162,8 +166,14 @@ word() {
 
 # Another user who can rename entries in a dir on the way (it is theirs, or group/others-writable
 # without the sticky bit) could swap the verified bytes before they run or land. A group's members
-# cannot be known for sure (NSS may list only some accounts), so group-writable counts too.
+# cannot be known for sure (NSS may list only some accounts), so group-writable counts too, but for
+# one case: below $HOME, the group that Debian, Ubuntu and Fedora make for each user alone. It has
+# the user's name and no other member, and with it a umask of 002 leaves ~/.local at 0775.
 uid=$(id -u)
+own_group=''
+if [ "$(id -gn 2>/dev/null)" = "$(id -un)" ] && group=$(getent group "$(id -g)" 2>/dev/null); then
+    case ${group##*:} in '' | "$(id -un)") own_group=$(id -g) ;; esac
+fi
 home=$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || home=/nonexistent
 in_home() { case $1/ in "$home"/*) ;; *) return 1 ;; esac }
 # Prints the dir's real path (symlinks resolved) when every dir from it up to / is trusted: the
@@ -178,12 +188,14 @@ trusted_dir() {
     }
     dir=$real open=''
     while :; do
-        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, ...
+        # shellcheck disable=SC2046 # split on purpose: mode, links, uid, gid, ...
         set -- $(ls -ldn "$dir")
         writable=no
         case $1 in
         ?????????[tT]*) ;;
-        ?????w* | ????????w*) writable=yes ;;
+        ????????w*) writable=yes ;;
+        ?????w*+) writable=yes ;; # an ACL: it may name anybody
+        ?????w*) [ "$3/$4" = "$uid/$own_group" ] && in_home "$dir" || writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then
             [ "$writable" = no ] || open=$dir

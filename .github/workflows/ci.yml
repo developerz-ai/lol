@@ -123,7 +123,9 @@ jobs:
       !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.legs != '[]'
     name: bin/check (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60 # a cold vcpkg cache builds Boost and OpenSSL; warm runs take minutes
+    # Warm runs take minutes. GCC with a cold ccache (16% hits) built for 48 minutes and was green after
+    # 59 min 25 s, in the second the limit of 60 ended the job (run 51379445477).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

@@ -19,6 +19,9 @@ namespace lol::app {
 // `lol models [profile]`: every configured provider's models, one `provider/model` per line.
 [[nodiscard]] int run_models(const cli::Models& models);
 
+// `lol use [profile]`: the profile new sessions start on (app/profiles.hpp).
+[[nodiscard]] int run_use(const cli::Use& use);
+
 // `lol update [--pre]`: install the newest signed release over this binary.
 [[nodiscard]] int run_update(const cli::Update& update);
 

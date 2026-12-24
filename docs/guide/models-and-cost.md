@@ -47,6 +47,7 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | You write | Effect |
 |---|---|
 | "… using glm 5.4" | the workers use it, the main agent stays |
+| "… use subagents with glm" | the workers use the newest GLM your provider lists. A version only when you say one: a number the main agent makes up is corrected, and it has to insist to get it (`glm-4.6 is no version the user named: glm → work/glm-5.4 (name it again to keep it)`) |
 | "… workers on deepseek and gpt" | the workers take turns between the two, and each stands in when the other fails |
 | "… workers deepseek 4 then hy4 flash then sonnet" | every worker on deepseek 4; the others only stand in when it fails, in order |
 | "… workers ds 4, hy4 flash then sonnet" | workers take turns between ds 4 and hy4 flash, sonnet stands in after both |
@@ -57,6 +58,8 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | "with 4 agents" | how many helpers ([Big tasks](big-tasks.md#while-it-works)) |
 
 It holds for this task, unless you say "from now on". The main agent can't change in the middle of a task: use `/model` before you start. It is one model, never a mix: "kimi then glm orchestrates" gives it a fallback instead. `/model` shows a role with a list as its first model and how many more (`worker ds-4 +2`). More wordings: [the commands](../idea/04-commands.md#dynamic-say-it-in-words-per-command).
+
+Name none, and the main agent decides job by job. It knows your profile's models as a short list, cheapest first, each with its capability and its price against your own model: mechanical work goes to the cheapest that will do, a hard job a step up. "Use a subagent per problem and decide yourself which model each one runs on" has it do so for every one of them.
 
 ## A model that stands in when one goes down
 A model can have fallbacks, tried in order when it fails ([decision 016](../decisions/016-provider-failover-words.md)). Say it in words; the first model is the one used, the rest stand in:

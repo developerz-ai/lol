@@ -144,12 +144,23 @@ Asking::Asking(Asker* asker,
                AskMode mode,
                std::vector<Decision> earlier,
                std::function<bool()> work_begun,
-               std::function<std::string(std::string_view)> scrub)
+               std::function<std::string(std::string_view)> scrub,
+               std::function<void(std::string_view)> heard)
     : asker_(asker)
     , mode_(mode)
     , work_begun_(std::move(work_begun))
     , scrub_(std::move(scrub))
+    , heard_(std::move(heard))
     , decisions_(std::move(earlier)) {
+    tell(decisions_);
+}
+
+void Asking::tell(const std::vector<Decision>& decisions) const {
+    for (const auto& d : decisions) {
+        if (heard_ && d.by_user) {
+            heard_(d.answer);
+        }
+    }
 }
 
 std::vector<Decision> Asking::decisions() const {
@@ -204,6 +215,7 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
         d.answer = scrub_(d.answer);
     }
     asker_->decided(decided);
+    tell(decided);
     auto text = told(decided) + "Another round only if an answer raises a new question, before "
                                 "your first change; after it, decide yourself.";
     const std::scoped_lock lock(mutex_);

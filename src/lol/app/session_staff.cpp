@@ -134,6 +134,11 @@ void Session::open_staff() {
             }
             return {};
         });
+    for (const auto& message : history_) { // resumed: what the user said before
+        if (message.role == provider::Role::user) {
+            staff_board_->heard(provider::text_of(message));
+        }
+    }
     // Picks saved by a run with auto staff on are not taken up while it is off.
     if (auto_staff_on_ && resumed_picks_ && resumed_picks_->main &&
         resumed_picks_->main->ref == main_model_ && picks_in_profile(*resumed_picks_, providers_)) {
@@ -396,8 +401,11 @@ void Session::apply_tool_settings() {
 
 void Session::at_main_step() {
     if (adopt_late_picks()) {
-        fanout_.on_notice(staff_board_->summary());
+        if (const auto summary = staff_board_->summary(); !summary.empty()) {
+            fanout_.on_notice(summary);
+        }
     }
+    staff_board_->main_step();
     const std::scoped_lock lock(step_mutex_);
     tell_of_others();
     reload_mcp(); // contracts § 9: each turn boundary
@@ -475,7 +483,7 @@ bool Session::adopt_late_picks() {
         return false;
     }
     staff_board_->offer(std::move(*picks));
-    if (!staff_board_->picks().any()) {
+    if (!staff_board_->picks().worth_telling()) {
         return false;
     }
     main_tools_.toolbox->reminders("main")->push(scrubber_->scrub(std::format(
@@ -489,7 +497,7 @@ std::expected<void, Error> Session::adopt_staff() {
         ask_picks();
         if (auto picks = take_picks(/*wait=*/true)) {
             staff_board_->offer(std::move(*picks));
-            picked = staff_board_->picks().any();
+            picked = staff_board_->picks().worth_telling();
         }
     }
     auto wanted = staff_board_->base();

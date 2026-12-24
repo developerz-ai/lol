@@ -49,7 +49,8 @@ V operator+(V rows, const V& under) {
     return rows;
 }
 
-// `print N` prints N lines, anything else none.
+// `print N` prints N lines, `count …` how many bytes it was sent, `ask` has questions wait on the
+// screen until Enter, `clear` goes on in another session; anything else prints none.
 class Obeys final : public ReplHandler {
 public:
     explicit Obeys(Screen& screen) : screen_(screen) {}
@@ -57,7 +58,11 @@ public:
     void submit(Input input) override {
         constexpr std::string_view kPrint = "print ";
         V lines;
-        if (input.text.starts_with(kPrint)) {
+        asks_ = input.text == "ask";
+        leaves_ = input.text == "clear";
+        if (input.text.starts_with("count ")) {
+            lines.push_back(std::format("{} bytes", input.text.size()));
+        } else if (input.text.starts_with(kPrint)) {
             for (int i = 1; i <= std::stoi(input.text.substr(kPrint.size())); ++i) {
                 lines.push_back(std::format("line {}", i));
             }
@@ -82,6 +87,15 @@ public:
 
     [[nodiscard]] bool busy() const override { return true; }
 
+    [[nodiscard]] bool pick(PicksKey key) override {
+        if (asks_) {
+            say({std::format("[pick {}]", static_cast<int>(key))});
+        }
+        return std::exchange(asks_, asks_ && key != PicksKey::enter);
+    }
+
+    [[nodiscard]] bool leaving() const override { return leaves_; }
+
     [[nodiscard]] bool woken() const { return woken_; }
 
     void say(const V& lines) {
@@ -92,6 +106,8 @@ public:
 
 private:
     Screen& screen_;
+    bool asks_ = false;
+    bool leaves_ = false;
     std::atomic<bool> woken_{false};
 };
 
@@ -121,11 +137,6 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
     }
     Obeys handler{screen};
     Pastes pastes;
-    auto repl = Repl::create(screen, handler, pastes, {.history = {}, .color = false});
-    if (!repl) {
-        return 12;
-    }
-    (*repl)->set_completions({.commands = commands});
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
             if (how.late && handler.woken()) {
@@ -148,7 +159,17 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
             std::this_thread::sleep_for(2ms);
         }
     }};
-    return (*repl)->run() ? 0 : 13;
+    do {
+        auto repl = Repl::create(screen, handler, pastes, {.color = false});
+        if (!repl) {
+            return 12;
+        }
+        (*repl)->set_completions({.commands = commands});
+        if (!(*repl)->run()) {
+            return 13;
+        }
+    } while (handler.leaving());
+    return 0;
 }
 
 // A shell with job control and lol as its one job. When that stops it takes the terminal, as a
@@ -382,6 +403,163 @@ TEST_CASE("ui repl: the input is laid out for the new window at once", "[ui][pty
     window.type("\x0f"); // a row more in the frame, and the prompt is still where it was
     CHECK(window.shows(text +
                        V{rule(40), "❯ Xabcdefghijklmnopqrstuvwxyz", rule(40), "status", "agent"}));
+}
+
+namespace {
+
+constexpr std::string_view kUpKey = "\x1b[A";
+constexpr std::string_view kDownKey = "\x1b[B";
+
+} // namespace
+
+TEST_CASE("ui repl: up and down walk what was sent, and back to the draft", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type(kUpKey); // nothing was sent yet: nothing happens
+    window.type("one\r");
+    const V one{"", "❯ one"};
+    REQUIRE(window.shows(one + prompt({"❯"})));
+    window.type("two\r");
+    const auto sent = one + V{"", "❯ two"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type(kUpKey); // the oldest: it stays
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯"})));
+
+    // A draft of two lines (Ctrl-J): up moves in it first, and it comes back as it was.
+    window.type("a draft\nof two");
+    const V draft{"❯ a draft", "  of two"};
+    REQUIRE(window.shows(sent + prompt(draft)));
+    window.type(kUpKey);
+    window.type("X");
+    REQUIRE(window.shows(sent + prompt({"❯ a drafXt", "  of two"})));
+    window.type("\x7f");
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt(draft)));
+    window.type(kDownKey); // past the newest there is nothing
+    CHECK(window.shows(sent + prompt(draft)));
+    window.type("\r");
+    const auto all = sent + V{"", "❯ a draft", "  of two"};
+    REQUIRE(window.shows(all + prompt({"❯"})));
+
+    // It comes back whole, and the way on to older ones is one key.
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt(draft)));
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ two"})));
+    window.type(kDownKey);
+    window.type("!"); // at the end of the last row
+    CHECK(window.shows(all + prompt({"❯ a draft", "  of two!"})));
+}
+
+TEST_CASE("ui repl: up and down move over the rows of a wrapped line first", "[ui][pty]") {
+    Window window{12, 20};
+    const auto prompt = [](const V& input) { return V{rule(20)} + input + V{rule(20), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    const V sent{"", "❯ one"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("abcdefghijklmnopqrst");
+    const auto first = "❯ abcdefghijklmnop" + std::string{kGoesOn};
+    REQUIRE(window.shows(sent + prompt({first, "  qrst"})));
+    window.type(kUpKey);
+    window.type("\x7f"); // `d`, over the end of the second row
+    REQUIRE(window.shows(sent + prompt({"❯ abcefghijklmnopq" + std::string{kGoesOn}, "  rst"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ abcefghijklmnopq" + std::string{kGoesOn}, "  rst"})));
+}
+
+TEST_CASE("ui repl: the history has a message once, and a long paste as its mark", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    window.type("two\r");
+    window.type("two\r");
+    window.type("y\r"); // an answer of one letter is none to send again
+    const V sent{"", "❯ one", "", "❯ two", "", "❯ two", "", "❯ y"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type("\x1b");
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+
+    std::string log;
+    for (int i = 10; i < 30; ++i) {
+        log += std::format("row {}\n", i); // 7 bytes
+    }
+    window.type("count " + std::string{kPasteStart} + log + std::string{kPasteEnd});
+    // The spaces in a mark are no-break ones.
+    const std::string mark = "❯ count [pasted\u00a0#1:\u00a020\u00a0lines]";
+    REQUIRE(window.shows(sent + prompt({mark})));
+    window.type("\r");
+    const auto counted = sent + V{"", mark, "146 bytes"};
+    REQUIRE(window.shows(counted + prompt({"❯"})));
+    window.type(kUpKey);
+    REQUIRE(window.shows(counted + prompt({mark})));
+    window.type(" x\r");
+    const auto twice = counted + V{"", mark + " x", "148 bytes"};
+    REQUIRE(window.shows(twice + prompt({"❯"})));
+
+    // The next session of the process goes on with it, marks and all.
+    window.type("clear\r");
+    REQUIRE(window.shows(twice + V{"", "❯ clear"} + prompt({"❯"})));
+    window.type(kUpKey);
+    CHECK(window.shows(twice + V{"", "❯ clear"} + prompt({"❯ clear"})));
+    window.type(kUpKey);
+    CHECK(window.shows(twice + V{"", "❯ clear"} + prompt({mark + " x"})));
+}
+
+TEST_CASE("ui repl: Ctrl-R finds what was sent and gives its rows back", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("fix it\r");
+    window.type("ship it\r");
+    const V sent{"", "❯ fix it", "", "❯ ship it"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("\x12it");
+    REQUIRE(window.shows(sent + prompt({"history search❯ it", "1. ship it", ""})));
+    window.type("\x12");
+    REQUIRE(window.shows(sent + prompt({"history search❯ it", "2. fix it", ""})));
+    window.type("\r"); // takes it, sends nothing
+    REQUIRE(window.shows(sent + prompt({"❯ fix it"})));
+    window.type("\x12zzz\x1b"); // Esc leaves the search, with what stood there before it
+    CHECK(window.shows(sent + prompt({"❯ fix it"})));
+}
+
+TEST_CASE("ui repl: the arrows are the questions' while some are on the screen", "[ui][pty]") {
+    Window window{16, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    window.type("ask\r");
+    const V sent{"", "❯ one", "", "❯ ask"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type(kUpKey);
+    window.type(kDownKey);
+    const auto picked = sent + V{"[pick 0]", "[pick 1]"};
+    REQUIRE(window.shows(picked + prompt({"❯"})));
+    window.type("\r"); // answered
+    const auto answered = picked + V{"[pick 4]"};
+    REQUIRE(window.shows(answered + prompt({"❯"})));
+    window.type(kUpKey);
+    CHECK(window.shows(answered + prompt({"❯ ask"})));
 }
 
 TEST_CASE("ui repl: a slow terminal's answer is no key, and takes none away", "[ui][pty]") {

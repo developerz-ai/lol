@@ -2,6 +2,7 @@
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
 #include "support/lol.hpp"
+#include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
 #include <fcntl.h>
@@ -197,6 +198,23 @@ TEST_CASE("e2e: lol \"<prompt>\" runs the prompt at once, with no keystroke", "[
     const auto exit = quit(*lol);
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+}
+
+TEST_CASE("e2e: up brings back what was sent, the prompt of `lol \"<prompt>\"` too", "[e2e]") {
+    ScriptedModel model{"claude-e2e-1"};
+    model.main({{Say{report("one")}}, {Say{report("two")}}, {Say{report("three")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    repl.start({"ARGV-PROMPT say hello"});
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.type("something else");
+    REQUIRE(repl.done());
+    repl.mark();
+    repl.press("\x1b[A\x1b[A twice\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("ARGV-PROMPT say hello twice") > 0);
+    CHECK(repl.quit());
 }
 
 TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply", "[e2e]") {

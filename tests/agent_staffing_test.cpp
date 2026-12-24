@@ -198,7 +198,10 @@ TEST_CASE("auto staff: every pick is fit, scored, over its floor and within main
         for (const auto& c : picks.choices) {
             CHECK(c.ref != m.ref);
             CHECK(unfit_reason(info(c.ref)).empty());
+            CHECK((c.price < must(picks.main).price ||
+                   c.score.value > must(picks.main).score.value)); // dearer: better, too
         }
+        CHECK(std::ranges::is_sorted(picks.choices, {}, &Pick::price));
     }
 }
 
@@ -234,4 +237,110 @@ TEST_CASE("auto staff: the brief orders a review only where a slice is risky", "
     CHECK_FALSE(brief.contains("After a slice"));
     CHECK(brief.contains("A risky slice (a contract, concurrency, security, data) can get a "
                          "`task {role: \"review\"}`"));
+}
+
+namespace {
+
+ServedModel scored(std::string id, double in) {
+    auto m = priced("p/" + id, in, in);
+    m.info.id = std::move(id);
+    return m;
+}
+
+ScoreIndex some_scores() {
+    return ScoreIndex::parse("Display name,eci,eci_ci_low,eci_ci_high\nMain,157,155,159\n"
+                             "Tiny,150,148,152\nSmall,160,158,162\nSmaller twin,160,158,162\n"
+                             "Mid,161,159,163\nBig,168,165,171\nBig twin,169,166,172\n"
+                             "Huge,175,171,179\nHuge twin,175,171,179\n")
+        .value();
+}
+
+std::vector<std::string> refs_of(const std::vector<Pick>& picks) {
+    std::vector<std::string> out;
+    for (const auto& p : picks) {
+        out.push_back(p.ref);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("auto staff: the short list is a ladder: cheaper than main, near it, one step beyond",
+          "[agent][staff]") {
+    // Failure first: a cheap main saw only what costs ten times more and up, and equals twice.
+    const std::vector<ServedModel> served{scored("main", 1),
+                                          scored("tiny", 0.1),
+                                          scored("small", 0.5),
+                                          scored("smaller-twin", 0.7),
+                                          scored("mid", 3),
+                                          scored("big", 12),
+                                          scored("big-twin", 20),
+                                          scored("huge", 40),
+                                          scored("huge-twin", 80)};
+    const auto picks = pick_staff("p/main", served, some_scores());
+    CHECK(refs_of(picks.choices) ==
+          std::vector<std::string>{"p/small", "p/mid", "p/big"}); // huge plans, and rescues
+
+    // A step that the next one beats for nearly the same price is none.
+    auto near = served;
+    near[5].info.pricing = Pricing{.in = 30, .out = 30};
+    near[6].info.pricing = Pricing{.in = 31, .out = 31};
+    CHECK(refs_of(pick_staff("p/main", near, some_scores()).choices) ==
+          std::vector<std::string>{"p/small", "p/mid", "p/huge"});
+
+    // A strong main: what is cheaper for the easy jobs, and nothing dearer that is no better.
+    const auto top = pick_staff("p/huge", served, some_scores());
+    CHECK(refs_of(top.choices) == std::vector<std::string>{"p/small", "p/big"});
+}
+
+TEST_CASE("auto staff: without scores the short list goes by price; with some, by those",
+          "[agent][staff]") {
+    // Failure first: no list at all.
+    const std::vector<ServedModel> served{scored("main", 1),
+                                          scored("a", 0.1),
+                                          scored("b", 1.5),
+                                          scored("c", 4),
+                                          scored("d", 9),
+                                          scored("e", 50)};
+    const auto picks = pick_staff("p/main", served, ScoreIndex{});
+    CHECK(refs_of(picks.choices) == std::vector<std::string>{"p/a", "p/c", "p/d"});
+    const auto brief = staff_brief(Staff::all("p/main"), picks, false);
+    INFO(brief);
+    CHECK(brief.contains("Price against main:\n    - p/a: 0.1x\n    - p/c: 4x\n    - p/d: 9x"));
+    CHECK_FALSE(brief.contains("Epoch")); // nothing of theirs is shown
+
+    // Main is too new for the index; the others are in it.
+    auto others = served;
+    others.push_back(scored("small", 0.5));
+    others.push_back(scored("big", 5));
+    others[0] = scored("brand-new", 1);
+    const auto mixed = pick_staff("p/brand-new", others, some_scores());
+    CHECK(refs_of(mixed.choices) == std::vector<std::string>{"p/small", "p/big"});
+}
+
+TEST_CASE("auto staff: the brief has main staff each job, also when every role is main's",
+          "[agent][staff]") {
+    const std::vector<ServedModel> served{scored("small", 1), scored("main", 0.5)};
+    const auto picks = pick_staff("p/small", served, some_scores());
+    REQUIRE_FALSE(picks.any());
+    REQUIRE(refs_of(picks.choices) == std::vector<std::string>{"p/main"});
+    const auto brief = staff_brief(Staff::all("p/small"), picks, false);
+    INFO(brief);
+    CHECK(brief.starts_with("small\n")); // no claim of picks lol did not make
+    CHECK(brief.contains("Staff each job by what it needs, `task {model}`"));
+    CHECK(brief.contains("a step up, the top only where a miss costs more than its price"));
+    CHECK(brief.contains("(160; scores: Epoch AI, CC BY 4.0)"));
+    CHECK(brief.ends_with("- p/main: 157, 0.5x"));
+    CHECK_FALSE(brief.contains("say why")); // read as an exception that needs an excuse
+}
+
+TEST_CASE("auto staff: beside a main that costs nothing the short list says dollars",
+          "[agent][staff]") {
+    // Failure first: a paid model read `0x`, and main is told to choose by price.
+    const std::vector<ServedModel> served{scored("main", 0), scored("small", 0.5)};
+    const auto picks = pick_staff("p/main", served, some_scores());
+    const auto brief = staff_brief(Staff::all("p/main"), picks, false);
+    INFO(brief);
+    CHECK(brief.ends_with("- p/small: 160, $0.5"));
+    CHECK(brief.contains("Capability, price per million tokens, main's is $0 (157; "));
 }
