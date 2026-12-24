@@ -41,16 +41,23 @@ TEST_CASE("app: a refused key is fixed where it is set", "[app]") {
     for (const int status : {401, 403}) {
         CHECK(no_list(kEnv, http(status), {}).key);
         CHECK(fix(kEnv, http(status)) ==
-              "export ANTHROPIC_API_KEY=… (a key that works), or: lol init");
-        CHECK(fix(kWork, http(status)) == "lol init, then: r work");
+              "export ANTHROPIC_API_KEY=… (a key that works), or: lol init "
+              "https://api.anthropic.com");
+        CHECK(fix(kWork, http(status)) == "lol init https://llm.example/v1");
     }
     auto named = kWork;
     named.key = "$WORK_KEY";
     CHECK(fix(named, http(401)) ==
-          "export WORK_KEY=… (a key that works), or: lol init, then: r work");
+          "export WORK_KEY=… (a key that works), or: lol init https://llm.example/v1");
+    CHECK(fix(named, {.kind = ErrorKind::config, .message = "key $WORK_KEY is not set"}) ==
+          "export WORK_KEY=… (a key that works), or: lol init https://llm.example/v1");
     named.key = "!pass show work";
     CHECK(fix(named, {.kind = ErrorKind::config, .message = "a `!command` key exited 1"}) ==
-          "run its key command in a shell to see why, or: lol init, then: r work");
+          "run its key command in a shell to see why, or: lol init https://llm.example/v1");
+    // A url can hold a password, or a key in its query.
+    named.url = "https://me:hunter2@llm.example:443/?api-key=hunter3";
+    named.key = "k";
+    CHECK(fix(named, http(401)) == "lol init https://llm.example");
 }
 
 TEST_CASE("app: a key that cannot be sent is the key's fault, not the url's", "[app]") {

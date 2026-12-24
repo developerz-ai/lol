@@ -34,7 +34,7 @@ namespace lol::app {
 // it cannot be read.
 [[nodiscard]] int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd);
 
-// `lol init`.
-[[nodiscard]] int run_init_command();
+// `lol init [url]`.
+[[nodiscard]] int run_init_command(const cli::Init& init);
 
 } // namespace lol::app

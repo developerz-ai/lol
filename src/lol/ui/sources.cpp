@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <ctime>
 #include <format>
 #include <tuple>
 #include <utility>
@@ -47,6 +48,28 @@ std::string until(std::optional<Time> back, Time now) {
     return back && *back > now ? show::day_hm(*back, now) : std::string{};
 }
 
+// When a budget of a month starts anew: by the day once it is far, `1 Jan`.
+std::string new_budget(std::optional<Time> resets, Time now) {
+    if (!resets || *resets - now < std::chrono::days{6}) {
+        return until(resets, now);
+    }
+    const auto t = std::chrono::system_clock::to_time_t(*resets);
+    std::tm day{};
+    ::localtime_r(&t, &day);
+    std::array<char, 16> month{};
+    const auto n = std::strftime(month.data(), month.size(), "%b", &day);
+    return std::format("{} {}", day.tm_mday, std::string_view{month.data(), n});
+}
+
+bool has_money(const SourceWindow& w) noexcept {
+    return w.limit_usd && w.left_usd.value_or(0) > 0;
+}
+
+// `$185 of $200 left`.
+std::string money_left(double left, double limit) {
+    return std::format("{} of {} left", left > 0 ? show::money(left) : "$0", show::price(limit));
+}
+
 // What keeps accounts from serving: first what only the user can mend.
 std::vector<Fact> troubles(const SourceFacts& s, Time now) {
     std::vector<Fact> out;
@@ -71,12 +94,15 @@ std::vector<Fact> troubles(const SourceFacts& s, Time now) {
 }
 
 std::string window_text(const SourceWindow& w, bool first, Time now) {
-    auto out = std::format("{} {}%", window_word(show::one_line(w.name)), percent(w.used));
-    if (first) {
-        out += " used";
-    }
-    if (const auto resets = until(w.resets_at, now);
-        !resets.empty() && (first || w.used >= kNearlySpent)) {
+    const bool money = w.limit_usd && w.left_usd;
+    auto out = money ? money_left(*w.left_usd, *w.limit_usd)
+                     : std::format("{} {}%{}",
+                                   window_word(show::one_line(w.name)),
+                                   percent(w.used),
+                                   first ? " used" : "");
+    const auto resets =
+        money || w.name == "spend_limit" ? new_budget(w.resets_at, now) : until(w.resets_at, now);
+    if (!resets.empty() && (money || first || w.used >= kNearlySpent)) {
         out += ", resets " + resets;
     }
     return out;
@@ -153,6 +179,36 @@ std::string title_of(std::string_view billing) {
 
 } // namespace
 
+std::string_view source_name(std::string_view id) noexcept {
+    // multi-ai-router's ProviderId (packages/core/src/domain/provider.ts). How it is paid stands
+    // beside the name, so it is not in it.
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 20> kNames{{
+        {"anthropic-oauth", "Claude"},
+        {"anthropic-api", "Anthropic"},
+        {"openai-oauth", "ChatGPT"},
+        {"openai-api", "OpenAI"},
+        {"openrouter", "OpenRouter"},
+        {"zai", "z.ai"},
+        {"kimi", "Kimi"},
+        {"minimax", "MiniMax"},
+        {"gemini", "Gemini"},
+        {"groq", "Groq"},
+        {"deepseek", "DeepSeek"},
+        {"xai", "xAI"},
+        {"mistral", "Mistral"},
+        {"together", "Together"},
+        {"cerebras", "Cerebras"},
+        {"kilo", "Kilo"},
+        {"nvidia", "NVIDIA"},
+        {"opencode-go", "OpenCode Go"},
+        {"opencode-oauth", "OpenCode"},
+        {"ollama", "Ollama"},
+    }};
+    const auto* const known =
+        std::ranges::find(kNames, id, &std::pair<std::string_view, std::string_view>::first);
+    return known == kNames.end() ? id : known->second;
+}
+
 std::string_view billing_word(std::string_view billing) noexcept {
     return billing == "metered" ? "API" : billing;
 }
@@ -163,8 +219,14 @@ int billing_rank(std::string_view billing) noexcept {
 }
 
 std::string source_state(const SourceFacts& source, Time now) {
+    auto all = facts(source, now);
+    // What is left of its budget says that it is ready.
+    if (source.accounts == 1 && source.ready == 1 &&
+        std::ranges::any_of(source.windows, [](const auto& w) { return has_money(w); })) {
+        all.erase(all.begin());
+    }
     std::string out;
-    for (const auto& fact : facts(source, now)) {
+    for (const auto& fact : all) {
         out += (out.empty() ? "" : " · ") + fact.text;
     }
     return out;
@@ -172,29 +234,30 @@ std::string source_state(const SourceFacts& source, Time now) {
 
 std::vector<std::string>
 source_rows(std::span<const SourceFacts> sources, Time now, std::size_t width, const Style& style) {
-    constexpr std::size_t kIdMax = 24;
+    constexpr std::size_t kNameMax = 24;
     constexpr std::size_t kRestMin = 26; // `5h 38% used, resets 14:05` stays whole beside the rest
 
     struct Row {
         const SourceFacts* source;
-        std::string id;
+        std::string name;
         std::vector<Fact> facts;
     };
 
     std::vector<Row> rows;
-    std::size_t id_cols = 0;
+    std::size_t name_cols = 0;
     std::size_t state_cols = 0; // how it stands, a column of its own
     for (const auto& s : sources) {
-        rows.push_back({.source = &s, .id = show::one_line(s.id), .facts = facts(s, now)});
-        id_cols = std::max(id_cols, std::min(text::width(rows.back().id), kIdMax));
+        rows.push_back(
+            {.source = &s, .name = show::one_line(source_name(s.id)), .facts = facts(s, now)});
+        name_cols = std::max(name_cols, std::min(text::width(rows.back().name), kNameMax));
         if (!rows.back().facts.empty()) {
             state_cols = std::max(state_cols, text::width(rows.back().facts.front().text));
         }
     }
     std::ranges::stable_sort(rows, {}, [](const Row& r) {
-        return std::tuple{billing_rank(r.source->billing), title_of(r.source->billing), r.id};
+        return std::tuple{billing_rank(r.source->billing), title_of(r.source->billing), r.name};
     });
-    const auto lead = 3 + id_cols + 3;
+    const auto lead = 3 + name_cols + 3;
     const bool columns = lead + state_cols + 3 + kRestMin <= width;
 
     std::vector<std::string> out;
@@ -206,14 +269,14 @@ source_rows(std::span<const SourceFacts> sources, Time now, std::size_t width, c
             group = title;
         }
         if (row.facts.empty() || !columns) {
-            out.push_back("   " + text::truncate(row.id, width > 3 ? width - 3 : 1));
+            out.push_back("   " + text::truncate(row.name, width > 3 ? width - 3 : 1));
             for (const auto& more : in_rows(row.facts, width > 5 ? width - 5 : 1, style)) {
                 out.push_back("     " + more);
             }
             continue;
         }
         const auto& state = row.facts.front();
-        auto line = "   " + text::fit(row.id, id_cols) + "   " +
+        auto line = "   " + text::fit(row.name, name_cols) + "   " +
                     (state.trouble ? style.paint(Tone::bold, state.text) : state.text);
         const auto rest =
             in_rows(std::span{row.facts}.subspan(1), width - lead - state_cols - 3, style);

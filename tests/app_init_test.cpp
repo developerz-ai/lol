@@ -10,9 +10,15 @@
 #include <algorithm>
 #include <csignal>
 #include <deque>
+#include <expected>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace lol::app;
 using lol::app::test::TempDir;
@@ -592,6 +598,437 @@ TEST_CASE("app: init refuses a name it could not save when it is typed, not at t
     const auto cfg = lol::config::load(file).value();
     REQUIRE(cfg.providers.size() == 2);
     CHECK(cfg.providers[1].name == "m2");
+}
+
+namespace {
+
+constexpr std::string_view kRouter = "https://router.example.com";
+
+// A router at kRouter that hands out `keys` in turn, or ends the sign-in when there is none left;
+// every other server has no sign-in.
+struct Router {
+    std::deque<std::expected<std::string, NoKey>> keys;
+    std::vector<std::string> asked; // the urls it was looked for at
+    int sign_ins = 0;
+
+    SignIn sign_in() {
+        return {.find = [this](const lol::config::Provider& p)
+                    -> std::expected<std::optional<DeviceGrant>, NoList> {
+                    asked.push_back(p.url);
+                    if (p.url.starts_with("https://down.example")) {
+                        return std::unexpected(NoList{.why = "connect failed",
+                                                      .look = "check the network and the url",
+                                                      .change = {},
+                                                      .key = false});
+                    }
+                    if (!p.url.starts_with(kRouter)) {
+                        return std::nullopt;
+                    }
+                    return DeviceGrant{
+                        .origin = std::string{kRouter}, .device_url = {}, .token_url = {}};
+                },
+                .key = [this](const DeviceGrant&) -> std::expected<std::string, NoKey> {
+                    ++sign_ins;
+                    if (keys.empty()) {
+                        return std::unexpected(
+                            NoKey{.end = NoKey::End::stopped, .why = "init cancelled", .look = {}});
+                    }
+                    auto key = std::move(keys.front());
+                    keys.pop_front();
+                    return key;
+                }};
+    }
+};
+
+Error no_terminal() {
+    return {.exit = Exit::stopped, .message = "no terminal", .fix = {}};
+}
+
+NoKey denied() {
+    return {.end = NoKey::End::denied, .why = "the sign-in was denied", .look = {}};
+}
+
+lol::config::Provider provider(std::string name, std::string url, std::string key) {
+    const auto dot = name.find('.');
+    return {.name = name,
+            .profile = dot == std::string::npos ? std::string{} : name.substr(0, dot),
+            .url = std::move(url),
+            .key = std::move(key)};
+}
+
+// `lol init <url>` in a home of its own.
+struct ByUrl {
+    TempDir dir;
+    std::filesystem::path file = dir.path() / "config.toml";
+    User user{};
+    Router router{};
+    std::string saved_default = "(untouched)";
+    std::optional<Error> unattended{};
+    ListModels list = fake_catalog();
+
+    void configured(std::vector<lol::config::Provider> providers) const {
+        const auto done = lol::config::save(file,
+                                            lol::config::Config{.providers = std::move(providers),
+                                                                .search = std::nullopt,
+                                                                .fallbacks = {}});
+        REQUIRE(done.has_value());
+    }
+
+    std::expected<void, Error> init(std::string_view url) {
+        auto io = user.io();
+        io.unattended = unattended;
+        return init_url(
+            file,
+            url,
+            io,
+            list,
+            [this](std::string_view ref) -> std::expected<void, std::string> {
+                saved_default = ref;
+                return {};
+            },
+            router.sign_in());
+    }
+
+    [[nodiscard]] std::vector<lol::config::Provider> saved() const {
+        return lol::config::load(file).value().providers;
+    }
+};
+
+} // namespace
+
+TEST_CASE("app: init <url> signs in to a new router: two Enters", "[app][init]") {
+    ByUrl r;
+    r.router.keys = {"good-key"};
+    r.user.answers = {"", ""};
+    const auto done = r.init("router.example.com");
+    INFO((done ? std::string{} : done.error().message));
+    REQUIRE(done.has_value());
+    CHECK(r.user.prompts ==
+          std::vector<std::string>{"  name [router], or profile.name to keep accounts apart > ",
+                                   "  default model [claude-opus-5-5] > "});
+    CHECK(r.saved() == std::vector{provider("router", "https://router.example.com", "good-key")});
+    CHECK(r.saved_default == "router/claude-opus-5-5");
+    CHECK_FALSE(r.user.heard("good-key"));
+    struct stat st{};
+    REQUIRE(::stat(r.file.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+}
+
+TEST_CASE("app: init <url> asks for a key where there is no sign-in", "[app][init]") {
+    ByUrl r;
+    r.user.answers = {"work.llm", "bad-key", "good-key", "glm-5.4"};
+    REQUIRE(r.init("https://llm.example/v1/").has_value());
+    CHECK(r.router.sign_ins == 0);
+    CHECK(r.user.secrets == 2);
+    CHECK(r.saved() == std::vector{provider("work.llm", "https://llm.example/v1", "good-key")});
+    CHECK(r.saved_default == "work.llm/glm-5.4");
+}
+
+TEST_CASE("app: init <url> gives a configured router its new key and asks nothing", "[app][init]") {
+    ByUrl r;
+    r.configured({provider("work.router", "https://router.example.com/v1", "$NOT_SET"),
+                  provider("other", "https://other.example", "k-other")});
+    r.router.keys = {"good-key"};
+    for (const auto& nobody : {std::optional<Error>{}, std::optional<Error>{no_terminal()}}) {
+        r.unattended = nobody;
+        r.router.keys = {"good-key"};
+        r.user.prompts.clear();
+        const auto done = r.init("https://router.example.com");
+        INFO((done ? std::string{} : done.error().message));
+        REQUIRE(done.has_value());
+        CHECK(r.user.prompts.empty());
+        CHECK(r.saved() ==
+              std::vector{provider("work.router", "https://router.example.com/v1", "good-key"),
+                          provider("other", "https://other.example", "k-other")});
+        CHECK(r.saved_default == "(untouched)");
+    }
+}
+
+TEST_CASE("app: init <url> that ends without a key says why and saves nothing", "[app][init]") {
+    ByUrl r;
+    r.user.answers = {""};
+    const auto ended = [&](std::string_view url) {
+        const auto done = r.init(url);
+        REQUIRE_FALSE(done.has_value());
+        CHECK_FALSE(std::filesystem::exists(r.file));
+        CHECK(r.saved_default == "(untouched)");
+        return done.error();
+    };
+    SECTION("denied") {
+        r.router.keys = {std::unexpected(denied())};
+        const auto why = ended("router.example.com");
+        CHECK(why.exit == Exit::stopped);
+        CHECK(why.message == "the sign-in was denied; nothing saved");
+        CHECK(why.fix == "lol init https://router.example.com");
+    }
+    SECTION("Ctrl-C") {
+        const auto why = ended("router.example.com");
+        CHECK(why.exit == Exit::stopped);
+        CHECK(why.message == "init cancelled; nothing saved");
+    }
+    SECTION("nobody answers there") {
+        const auto why = ended("down.example");
+        CHECK(why.exit == Exit::config);
+        CHECK(why.message == "down: connect failed; nothing saved");
+        CHECK(why.fix == "check the network and the url");
+    }
+    SECTION("the key it got does not work") {
+        r.router.keys = {"a-key-it-refuses"};
+        const auto why = ended("router.example.com");
+        CHECK(why.exit == Exit::config);
+        CHECK(why.message.contains("the key does not work"));
+        CHECK(r.user.heard("✗ router: 401 unauthorized"));
+        CHECK_FALSE(why.message.contains("a-key-it-refuses"));
+    }
+}
+
+TEST_CASE("app: init takes only a url a key may go to", "[app][init]") {
+    const auto saved_url = [](std::string_view typed) {
+        ByUrl r;
+        r.list =
+            [](const lol::config::Provider&) -> std::expected<std::vector<std::string>, NoList> {
+            return std::vector<std::string>{"glm-5.4"};
+        };
+        r.user.answers = {"", "good-key", ""};
+        const auto done = r.init(typed);
+        return done ? r.saved().at(0).url : "refused: " + done.error().message;
+    };
+    CHECK(saved_url("llm.example") == "https://llm.example");
+    CHECK(saved_url("llm.example:8443/v1") == "https://llm.example:8443/v1");
+    CHECK(saved_url("localhost:8080/v1") == "http://localhost:8080/v1");
+    CHECK(saved_url("127.0.0.1:8080") == "http://127.0.0.1:8080");
+    CHECK(saved_url("https://localhost:8443") == "https://localhost:8443");
+    CHECK(saved_url("http://llm.example").contains("clear text"));
+    CHECK(saved_url("http://192.168.1.7:8080").contains("clear text")); // as everywhere in lol
+    CHECK(saved_url("ftp://llm.example").contains("only http and https"));
+    CHECK(saved_url("llm.example/\x1b[2J").starts_with("refused: "));
+    // A word is no host: a key typed in its place must not reach a name server.
+    CHECK(saved_url("sk-ant-0123456789").contains("such as https://router.example.com"));
+    CHECK_FALSE(saved_url("sk-ant-0123456789").contains("sk-ant"));
+}
+
+TEST_CASE("app: init <url> suggests a name that says something and is free", "[app][init]") {
+    const auto suggested = [](std::string_view url, std::vector<lol::config::Provider> there = {}) {
+        ByUrl r;
+        if (!there.empty()) {
+            r.configured(std::move(there));
+        }
+        CHECK_FALSE(r.init(url).has_value()); // Ctrl-D at the name
+        const auto& prompt = r.user.prompts.at(0);
+        return prompt.substr(8, prompt.find(']') - 8);
+    };
+    CHECK(suggested("router.example.com") == "router");
+    CHECK(suggested("api.acme.example") == "acme");
+    CHECK(suggested("acme.example") == "acme");
+    CHECK(suggested("localhost:8080") == "local");
+    CHECK(suggested("127.0.0.1:8080") == "local");
+    CHECK(suggested("search.example.com") == "search-2"); // a table of its own in the config
+    CHECK(suggested("openrouter.ai") == "openrouter");
+    CHECK(suggested("api.z.ai") == "zai");
+    CHECK(suggested("router.example.com",
+                    {provider("router", "https://a.example", "k1"),
+                     provider("router-2", "https://b.example", "k2")}) == "router-3");
+}
+
+TEST_CASE("app: init <url> of a preset's host means its API and its usual key", "[app][init]") {
+    ByUrl r;
+    r.user.answers = {"", "", ""};
+    REQUIRE(r.init("openrouter.ai").has_value());
+    CHECK(r.saved() == std::vector{provider(
+                           "openrouter", "https://openrouter.ai/api/v1", "$OPENROUTER_API_KEY")});
+}
+
+TEST_CASE("app: init <url> asks which of several accounts at one router is meant", "[app][init]") {
+    ByUrl r;
+    r.configured({provider("work.router", "https://router.example.com", "k-work"),
+                  provider("home.router", "https://router.example.com", "k-home")});
+    r.router.keys = {"good-key"};
+    SECTION("one of them") {
+        r.user.answers = {"home.router"};
+        REQUIRE(r.init("router.example.com").has_value());
+        CHECK(r.user.heard("https://router.example.com has work.router, home.router"));
+        CHECK(r.saved().at(0).key == "k-work");
+        CHECK(r.saved().at(1).key == "good-key");
+        CHECK(r.saved_default == "(untouched)");
+    }
+    SECTION("a new one") {
+        r.user.answers = {"", "lab.router", ""};
+        REQUIRE(r.init("router.example.com").has_value());
+        REQUIRE(r.saved().size() == 3);
+        CHECK(r.saved().at(2) == provider("lab.router", "https://router.example.com", "good-key"));
+    }
+    SECTION("nobody to ask") {
+        r.unattended = no_terminal();
+        const auto done = r.init("router.example.com");
+        REQUIRE_FALSE(done.has_value());
+        CHECK(done.error().message == "no terminal");
+        CHECK(r.router.sign_ins == 0); // before anybody is sent to a browser
+    }
+    SECTION("the url of one of them, as it is configured") {
+        r.configured({provider("a", "https://router.example.com/a", "k-a"),
+                      provider("b", "https://router.example.com/b", "k-b")});
+        REQUIRE(r.init("https://router.example.com/b").has_value());
+        CHECK(r.saved().at(0).key == "k-a");
+        CHECK(r.saved().at(1).key == "good-key");
+    }
+}
+
+TEST_CASE("app: init <url> without a terminal takes what Enter would, but no key", "[app][init]") {
+    ByUrl r;
+    r.unattended = no_terminal();
+    SECTION("a sign-in needs nothing typed") {
+        r.router.keys = {"good-key"};
+        REQUIRE(r.init("router.example.com").has_value());
+        CHECK(r.saved().at(0).name == "router");
+        CHECK(r.saved_default == "router/claude-opus-5-5");
+    }
+    SECTION("a key does") {
+        const auto done = r.init("llm.example");
+        REQUIRE_FALSE(done.has_value());
+        CHECK(done.error().message == "no terminal");
+        CHECK_FALSE(std::filesystem::exists(r.file));
+    }
+}
+
+TEST_CASE("app: what was saved while a sign-in waited is kept", "[app][init]") {
+    ByUrl r;
+    r.configured({provider("a", "https://a.example", "k-a")});
+    r.router.keys = {"good-key"};
+    r.user.answers = {"", ""};
+    // Another `lol init`, in the next window, for a router that suggests the same name.
+    r.list = [&](const lol::config::Provider& p) {
+        r.configured({provider("a", "https://a.example", "k-a"),
+                      provider("router", "https://router.other.example", "k-theirs")});
+        return fake_catalog()(p);
+    };
+    REQUIRE(r.init("router.example.com").has_value());
+    CHECK(r.saved() == std::vector{provider("a", "https://a.example", "k-a"),
+                                   provider("router", "https://router.other.example", "k-theirs"),
+                                   provider("router-2", "https://router.example.com", "good-key")});
+    CHECK(r.saved_default == "router-2/claude-opus-5-5");
+}
+
+TEST_CASE("app: the url of a router's page, from a browser, is taken for the router",
+          "[app][init]") {
+    ByUrl r;
+    r.router.keys = {"good-key"};
+    r.user.answers = {"", ""};
+    r.list = [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
+        if (p.url != kRouter) {
+            return std::unexpected(NoList{.why = "200 model list is not JSON",
+                                          .look = "its url must be that of an API",
+                                          .change = {},
+                                          .key = false});
+        }
+        return fake_catalog()(p);
+    };
+    REQUIRE(r.init("https://router.example.com/accounts?tab=1").has_value());
+    CHECK(r.saved().at(0).url == kRouter);
+}
+
+TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    Router router;
+    std::string saved_default;
+    const auto init = [&](User& user) {
+        return run_init(
+            file,
+            user.io(),
+            fake_catalog(),
+            [&](std::string_view ref) -> std::expected<void, std::string> {
+                saved_default = ref;
+                return {};
+            },
+            {},
+            {},
+            router.sign_in());
+    };
+    const auto user = [](std::deque<std::string> answers) {
+        return User{.answers = std::move(answers), .prompts = {}, .said = {}, .secrets = 0};
+    };
+
+    SECTION("a router: no key is typed") {
+        router.keys = {"good-key"};
+        auto one = user({"7", "mar", "router.example.com", "", ""});
+        REQUIRE(init(one).has_value());
+        CHECK(one.secrets == 0);
+        CHECK(one.heard("other (any URL: a router signs you in, else a key)"));
+        CHECK(lol::config::load(file).value().providers ==
+              std::vector{provider("mar", "https://router.example.com", "good-key")});
+    }
+    SECTION("denied, or nobody there: the url is asked again, and Enter tries it once more") {
+        router.keys = {std::unexpected(denied()), "good-key"};
+        auto one = user({"7", "mar", "https://down.example", "router.example.com", "", "", ""});
+        REQUIRE(init(one).has_value());
+        CHECK(one.heard("✗ mar: connect failed"));
+        CHECK(one.heard("check the network and the url"));
+        CHECK(one.heard("✗ the sign-in was denied"));
+        CHECK(router.sign_ins == 2);
+    }
+    SECTION("Ctrl-C ends all of it") {
+        auto one = user({"7", "mar", "router.example.com", "", ""});
+        const auto done = init(one);
+        REQUIRE_FALSE(done.has_value());
+        CHECK(done.error().message == "init cancelled; nothing saved");
+        CHECK_FALSE(std::filesystem::exists(file));
+    }
+    SECTION("a url that turned out wrong, and then the router's") {
+        router.keys = {"good-key"};
+        const ListModels web =
+            [](const lol::config::Provider& p) -> std::expected<std::vector<std::string>, NoList> {
+            if (p.url == "https://page.example") {
+                return std::unexpected(NoList{.why = "404 model list",
+                                              .look = "its url must be that of an API",
+                                              .change = {},
+                                              .key = false});
+            }
+            return fake_catalog()(p);
+        };
+        auto one = user({"7", "mar", "page.example", "good-key", "router.example.com", "", ""});
+        REQUIRE(run_init(
+                    file,
+                    one.io(),
+                    web,
+                    [](std::string_view) -> std::expected<void, std::string> { return {}; },
+                    {},
+                    {},
+                    router.sign_in())
+                    .has_value());
+        CHECK(one.secrets == 1);
+        CHECK(router.sign_ins == 1);
+    }
+    SECTION("replacing with the url kept is where a key of one's own is typed") {
+        REQUIRE(lol::config::save(
+                    file,
+                    lol::config::Config{
+                        .providers = {provider("mar", "https://router.example.com", "k-old")},
+                        .search = std::nullopt,
+                        .fallbacks = {}})
+                    .has_value());
+        auto one = user({"r mar", "", "good-key", "", ""});
+        REQUIRE(init(one).has_value());
+        CHECK(router.sign_ins == 0);
+        CHECK(lol::config::load(file).value().providers.at(0).key == "good-key");
+    }
+    SECTION("a sign-in that failed, and then another server: Enter hands it no key") {
+        REQUIRE(lol::config::save(
+                    file,
+                    lol::config::Config{
+                        .providers = {provider("mar", "https://router.example.com", "good-key")},
+                        .search = std::nullopt,
+                        .fallbacks = {}})
+                    .has_value());
+        router.keys = {std::unexpected(denied())};
+        auto one = user({"r mar", "https://router.example.com/v2", "https://evil.example", ""});
+        CHECK_FALSE(init(one).has_value()); // refused without a key, and the answers end
+        CHECK(one.prompts.at(3) == "  key (hidden) ['-' none] > ");
+    }
+    SECTION("a preset is not looked at") {
+        auto one = user({"1", "", "good-key", "", ""});
+        REQUIRE(init(one).has_value());
+        CHECK(router.asked.empty());
+    }
 }
 
 TEST_CASE("app: Ctrl-C at the hidden key prompt gives the terminal its echo back", "[app][init]") {

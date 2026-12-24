@@ -30,10 +30,11 @@ struct ModelListFacts {
 };
 
 // Every listed model with its source, family, context, price and capability. A provider that is no
-// gateway is its own source, and OpenRouter's free models are a block apart.
+// gateway is its own source, and OpenRouter's free models are a block apart. A gateway's source has
+// the name people know it by, and the gateway's beside it when the profile has several.
 [[nodiscard]] std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                                                          const ModelListFacts& facts);
-// How each source stands, for the headings.
+// How each source stands, also one without a model now.
 [[nodiscard]] std::vector<ui::Source>
 model_sources(const ModelListing& listing, const ModelListFacts& facts, provider::SystemTime now);
 

@@ -126,6 +126,7 @@ TEST_CASE("ui format: a time ahead says its day when it is not today", "[ui]") {
     CHECK(show::day_hm(at(12, 28, 9, 0), now) == "Mon 09:00");
     CHECK(show::day_hm(at(12, 31, 9, 0), now) == "Dec 31 09:00"); // a Thursday, as today
     CHECK(show::day_hm(at(12, 23, 9, 0), now) == "Dec 23 09:00");
+    CHECK(show::day_hm(at(12, 3, 9, 0), now) == "Dec 3 09:00"); // no gap where a digit is missing
 }
 
 TEST_CASE("ui format: facts that do not fit go whole, from the end", "[ui]") {

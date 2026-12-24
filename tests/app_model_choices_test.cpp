@@ -1,10 +1,19 @@
 #include "lol/app/model_choices.hpp"
 
+#include "support/config_fakes.hpp"
+#include "support/provider_fakes.hpp"
+#include "support/ui_fakes.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -42,6 +51,17 @@ provider::ModelInfo priced(double in, double out) {
     return {.context = 200'000, .pricing = provider::Pricing{.in = in, .out = out}};
 }
 
+// What a multi-ai-router answered on 2026-12-24.
+std::string router_answer(std::string_view name) {
+    const std::ifstream in{std::filesystem::path{LOL_SOURCE_DIR} / "tests" / "fixtures" / "router" /
+                               name,
+                           std::ios::binary};
+    REQUIRE(in.good());
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
 } // namespace
 
 TEST_CASE("model choices: a gateway's models keep their source and how it is billed", "[app]") {
@@ -60,12 +80,14 @@ TEST_CASE("model choices: a gateway's models keep their source and how it is bil
     const auto rows = app::model_choices(listing, facts.of("work.router/gpt-6.2-sol"));
     REQUIRE(rows.size() == 2);
     CHECK(rows[0].source == "openai-oauth");
+    CHECK(rows[0].name == "ChatGPT");
     CHECK(rows[0].billing == "subscription");
     CHECK(rows[0].family == "gpt");
     CHECK(rows[0].context == 200'000);
     CHECK(rows[0].price_in == 2.5);
     CHECK(rows[0].current);
     CHECK(rows[1].source == "router"); // nobody says whose it is: the provider's own
+    CHECK(rows[1].name.empty());
     CHECK_FALSE(rows[1].price_in);
     CHECK_FALSE(rows[1].current);
 
@@ -76,10 +98,118 @@ TEST_CASE("model choices: a gateway's models keep their source and how it is bil
                     {.id = "zai", .billing = "subscription", .accounts = 1, .needs_login = 1}}};
     const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
     REQUIRE(sources.size() == 2);
+    CHECK(sources[0].profile == "work");
     CHECK(sources[0].provider == "work.router");
     CHECK(sources[0].id == "openai-oauth");
+    CHECK(sources[0].name == "ChatGPT");
     CHECK(sources[0].state.contains("2 of 2 ready"));
+    CHECK_FALSE(sources[0].idle);
+    CHECK(sources[1].name == "z.ai");
     CHECK(sources[1].state.contains("needs login"));
+    CHECK(sources[1].idle);
+}
+
+TEST_CASE("model choices: of two gateways in a profile each source says which it is behind",
+          "[app]") {
+    Facts facts;
+    for (const auto* p : {"work.near", "work.far", "home.router"}) {
+        facts.infos[std::string{p} + "/opus"] = {.billing = "subscription",
+                                                 .source = "anthropic-oauth"};
+    }
+    facts.accounts["work.far"] = {
+        .account = true, .sources = {{.id = "anthropic-oauth", .accounts = 1, .ready = 1}}};
+    const auto listed = [](std::string name, std::string profile) {
+        return config::CatalogProvider{.name = std::move(name),
+                                       .profile = std::move(profile),
+                                       .url = "https://router.example.com",
+                                       .models = {{.id = "opus"}}};
+    };
+    const app::ModelListing listing{.providers = {listed("work.near", "work"),
+                                                  listed("work.far", "work"),
+                                                  listed("work.zai", "work"),
+                                                  listed("home.router", "home")},
+                                    .failed = {},
+                                    .without_list = {}};
+    const auto rows = app::model_choices(listing, facts.of());
+    REQUIRE(rows.size() == 4);
+    CHECK(rows[0].name == "Claude (near)");
+    CHECK(rows[1].name == "Claude (far)");
+    CHECK(rows[2].name.empty()); // no gateway: its own name says it
+    CHECK(rows[3].name == "Claude");
+    const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
+    REQUIRE(sources.size() == 1);
+    CHECK(sources[0].name == "Claude (far)");
+}
+
+TEST_CASE("model choices: what two routers answered, as /model shows it", "[app][ui]") {
+    struct Retzset {
+        Retzset() = default;
+        Retzset(const Retzset&) = delete;
+        Retzset& operator=(const Retzset&) = delete;
+        Retzset(Retzset&&) = delete;
+        Retzset& operator=(Retzset&&) = delete;
+
+        ~Retzset() { ::tzset(); }
+    } const retzset; // declared before the guard: re-reads TZ after the guard puts it back
+
+    const config::test::ScopedEnv tz{"TZ", "UTC0"};
+    ::tzset();
+
+    Facts facts;
+    const auto listed = provider::parse_model_list(router_answer("models-2026-12-24.json")).value();
+    const auto provider_of = [&](const std::string& profile, auto&& serves) {
+        config::CatalogProvider p{.name = profile + ".router",
+                                  .profile = profile,
+                                  .url = "https://router.example.com",
+                                  .models = {}};
+        for (const auto& m : listed) {
+            if (serves(m)) {
+                facts.infos[p.name + "/" + m.id] = m;
+                p.models.push_back({.id = m.id});
+            }
+        }
+        return p;
+    };
+    // One key reaches all of it, the other only the free models.
+    const app::ModelListing listing{
+        .providers = {provider_of("work", [](const auto& m) { return m.source == "kilo"; }),
+                      provider_of("home", [](const auto&) { return true; })},
+        .failed = {},
+        .without_list = {}};
+    auto pool = provider::testing::must(
+        provider::reading_from_router_providers(router_answer("providers-2026-12-24.json")));
+    facts.accounts["home.router"] = pool;
+    std::erase_if(pool.sources, [](const auto& s) { return s.id != "kilo"; });
+    facts.accounts["work.router"] = pool;
+    // A newer router says the budget in dollars too.
+    for (auto& s : facts.accounts["home.router"].sources) {
+        for (auto& w : s.windows) {
+            if (w.name == "spend_limit") {
+                w.limit_usd = 200;
+                w.left_usd = 200 * (1 - w.used);
+            }
+        }
+    }
+    const auto now = provider::testing::must(provider::parse_rfc3339("2026-12-24T18:45:00Z"));
+    const auto current = facts.of("work.router/z-ai/glm-5.3:free");
+    ui::ModelPicker picker{model_choices(listing, current), model_sources(listing, current, now)};
+    std::string out;
+    const auto show = [&](std::size_t width, std::size_t rows) {
+        out += ui::test::joined(picker.render(width, rows, ui::Style{})) + "\n";
+    };
+    for (const auto width : {150UZ, 100UZ, 60UZ}) {
+        show(width, 40);
+    }
+    show(100, 8);
+    picker.key(ui::test::key(ui::KeyKind::down)); // Claude, at home
+    picker.key(ui::test::key(ui::KeyKind::enter));
+    show(100, 20);
+    picker.key(ui::test::key(ui::KeyKind::esc));
+    for (const char c : std::string_view{"glm"}) {
+        picker.key(ui::test::text_key(static_cast<char32_t>(c)));
+    }
+    show(100, 20);
+    ui::test::check_golden("model_sources", out);
 }
 
 TEST_CASE("model choices: a key a gateway says in its own words does not show", "[app]") {
@@ -184,13 +314,16 @@ TEST_CASE("model choices: what a source used today, and its windows, reach the s
          .accounts = 1,
          .ready = 1,
          .back_at = provider::SystemTime{5min},
-         .windows = {{.name = "five_hour", .used = 0.38, .resets_at = {}}},
+         .windows = {{.name = "five_hour", .used = 0.38, .resets_at = {}},
+                     {.name = "spend_limit", .used = 0.1, .limit_usd = 200, .left_usd = 180}},
          .usage = provider::PoolUsage{.requests = 4, .tokens = 1200, .cost_usd = 3.1}}};
     const auto facts = app::source_facts(pool);
     REQUIRE(facts.size() == 1);
     CHECK(facts[0].tokens_today == 1200);
     CHECK(facts[0].cost_today == 3.1);
     CHECK(facts[0].back_at == provider::SystemTime{5min});
-    REQUIRE(facts[0].windows.size() == 1);
+    REQUIRE(facts[0].windows.size() == 2);
     CHECK(facts[0].windows[0].used == 0.38);
+    CHECK(facts[0].windows[1].limit_usd == 200.0);
+    CHECK(facts[0].windows[1].left_usd == 180.0);
 }

@@ -394,11 +394,10 @@ TEST_CASE("ui model list: it takes the room the window has", "[ui]") {
         Screen screen{sink, {.size = {.rows = height, .cols = 100}, .style = {}, .sync = false}};
         REQUIRE(screen.open(1));
         test::ScriptedKeys keys{{{}, {key(KeyKind::enter)}}};
-        const auto picked = run_model_picker(screen, keys, all, router_sources(), Style{});
+        Picker picker{"/model · model", ModelList{all, router_sources()}};
+        const auto picked = run_picker(screen, keys, picker, Style{});
         REQUIRE(picked.has_value());
-        CHECK(picked->model == "gpt-6.2-sol"); // Enter at once keeps what is in use
-        CHECK(picked->provider == "router");
-        CHECK(picked->source == "openai-oauth");
+        CHECK(all.at(*picked).model == "gpt-6.2-sol"); // Enter at once keeps what is in use
         auto rows = sink.vt().screen();
         std::erase_if(rows, [](const auto& l) { return l.empty(); });
         CHECK(line_with(rows, " ▸ ✓ ") < rows.size());
@@ -434,23 +433,6 @@ TEST_CASE("ui model list: what is cut off below is named, what is not in view fi
     // As much while searching.
     const auto found = list.find("openrouter");
     CHECK(list.render("", found, 100, 10, Style{}).back().starts_with("   ↓ "));
-}
-
-TEST_CASE("ui model list: without a source the list is plain names", "[ui]") {
-    std::vector<ModelChoice> plain{
-        {.profile = "a", .provider = "zai", .model = "glm-5", .context = 200'000},
-        {.profile = "a", .provider = "zai", .model = "glm-5.4", .intel = 157, .current = true}};
-    test::VtSink sink{12, 60};
-    Screen screen{sink, {.size = {.rows = 12, .cols = 60}, .style = {}, .sync = false}};
-    REQUIRE(screen.open(1));
-    test::ScriptedKeys keys{{{}, {key(KeyKind::enter)}}};
-    const auto picked = run_model_picker(screen, keys, plain, {}, Style{});
-    REQUIRE(picked.has_value());
-    CHECK(picked->model == "glm-5");
-    const auto rows = sink.vt().screen();
-    CHECK(rows[1] == " /model · model  ❯");
-    CHECK(rows[2] == " ▸ glm-5");
-    CHECK(rows[3] == "   glm-5.4");
 }
 
 TEST_CASE("ui model list: a plan's price never reads as the bill, unknown stays blank", "[ui]") {

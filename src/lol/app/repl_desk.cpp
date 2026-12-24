@@ -981,7 +981,13 @@ ModelListFacts ReplDesk::list_facts(const provider::ScoreIndex& scores) const {
         .current = session_.model()};
 }
 
-std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(const ModelListing& listing) {
+std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(ModelListing listing) {
+    auto& models = session_.models();
+    // The profile in use first, the others as they are configured.
+    std::ranges::stable_partition(
+        listing.providers,
+        [now = models.profile_in_use()](const auto& p) { return p.profile == now; });
+    models.read_accounts(listing);
     const auto scores = session_.scores();
     const auto facts = list_facts(scores);
     const auto choices = model_choices(listing, facts);

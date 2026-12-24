@@ -20,6 +20,8 @@ struct SourceWindow {
     std::string name{}; // the gateway's word: `five_hour`, `seven_day`
     double used = 0;    // 0..1
     std::optional<std::chrono::system_clock::time_point> resets_at{};
+    std::optional<double> limit_usd{}; // a cap on spending, with `left_usd`
+    std::optional<double> left_usd{};
 };
 
 // One vendor's accounts at the gateway (provider::PoolSource, which `ui` may not include).
@@ -40,14 +42,18 @@ struct SourceFacts {
 
 // NOLINTEND(readability-redundant-member-init)
 
+// What people call a gateway's source: `ChatGPT` for `openai-oauth`; an id nobody knows as it is.
+[[nodiscard]] std::string_view source_name(std::string_view id) noexcept;
+
 // How a billing class is called: `subscription`, `API` for metered, `free`; any other as it is.
 [[nodiscard]] std::string_view billing_word(std::string_view billing) noexcept;
 
 // Where it stands in a list: what is paid for already, then what each token costs, then free.
 [[nodiscard]] int billing_rank(std::string_view billing) noexcept;
 
-// `2 of 2 ready · 5h 38% used, resets 14:05 · week 61% · 1.2M tok today`, `cooling until 13:13`,
-// `needs login`, `out of credit`: what matters most first, and nothing about what is not known.
+// `2 of 2 ready · 5h 38% used, resets 14:05 · week 61% · 1.2M tok today`, `$185 of $200 left,
+// resets 1 Jan`, `cooling until 13:13`, `needs login`, `out of credit`: what matters most first,
+// and nothing about what is not known.
 // Tokens for a plan, as its dollars are no bill; elsewhere dollars, where they are known.
 [[nodiscard]] std::string source_state(const SourceFacts& source,
                                        std::chrono::system_clock::time_point now);

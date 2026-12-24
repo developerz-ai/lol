@@ -6,7 +6,6 @@
 #include <climits>
 
 #include <algorithm>
-#include <array>
 #include <format>
 #include <iterator>
 #include <span>
@@ -119,6 +118,19 @@ void pop_utf8(std::string& s) {
     }
 }
 
+// The most rows a list of models takes: some of what stands above stays, beside its title and rule.
+std::size_t rows_for_models(std::size_t screen_rows) noexcept {
+    constexpr std::size_t kLeft = 6;
+    return screen_rows > kPickerRows + kLeft ? screen_rows - kLeft : kPickerRows;
+}
+
+std::string
+title_row(std::string_view title, std::string_view query, std::size_t width, const Style& style) {
+    return " " + style.paint(Tone::bold, show::one_line(title)) + "  " +
+           style.paint(Tone::green, "❯") + " " +
+           text::truncate(text::sanitize(query), width > 20 ? width - 20 : 1);
+}
+
 std::optional<std::size_t> digit(const Key& key) noexcept {
     if (key.kind == KeyKind::text && key.ch >= U'1' && key.ch <= U'9') {
         return static_cast<std::size_t>(key.ch - U'1');
@@ -182,8 +194,7 @@ void Picker::refilter() {
 }
 
 std::size_t Picker::most_rows(std::size_t screen_rows) const noexcept {
-    constexpr std::size_t kLeft = 6; // its title and rule, and some of what stands above
-    return models_ && screen_rows > kPickerRows + kLeft ? screen_rows - kLeft : kPickerRows;
+    return models_ ? rows_for_models(screen_rows) : kPickerRows;
 }
 
 FormState Picker::key(const Key& key) {
@@ -233,9 +244,7 @@ FormState Picker::key(const Key& key) {
 std::vector<std::string>
 Picker::render(std::size_t width, std::size_t max_rows, const Style& style) const {
     std::vector<std::string> out;
-    out.push_back(" " + style.paint(Tone::bold, text::sanitize(title_)) + "  " +
-                  style.paint(Tone::green, "❯") + " " +
-                  text::truncate(text::sanitize(query_), width > 20 ? width - 20 : 1));
+    out.push_back(title_row(title_, query_, width, style));
     if (models_ && !found_.rows.empty()) {
         return models_->render(std::move(out.front()), found_, width, max_rows, style);
     }
@@ -279,75 +288,129 @@ std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions, s
     return out;
 }
 
-std::vector<std::string> level_options(std::span<const ModelChoice> choices,
-                                       std::size_t level,
-                                       std::string_view profile,
-                                       std::string_view provider) {
-    std::vector<std::string> out;
-    for (const auto& c : choices) {
-        if (level >= 1 && c.profile != profile) {
-            continue;
-        }
-        if (level >= 2 && c.provider != provider) {
-            continue;
-        }
-        const std::array<const std::string*, 3> by_level{&c.profile, &c.provider, &c.model};
-        const auto& v = *by_level.at(level);
-        if (std::ranges::find(out, v) == out.end()) {
-            out.push_back(v);
-        }
+ModelPicker::ModelPicker(std::vector<ModelChoice> models, std::vector<Source> sources)
+    : models_(std::move(models))
+    , states_(std::move(sources))
+    , sources_(models_, states_)
+    , marked_(sources_.current()) {
+    if (sources_.rows().size() == 1) {
+        open_marked();
     }
-    return out;
+}
+
+std::size_t ModelPicker::most_rows(std::size_t screen_rows) const noexcept {
+    return rows_for_models(screen_rows);
+}
+
+void ModelPicker::open_marked() {
+    const auto& source = sources_.rows()[marked_];
+    std::vector<ModelChoice> served;
+    std::ranges::transform(
+        source.models, std::back_inserter(served), [this](std::size_t i) { return models_[i]; });
+    const auto profile = sources_.one_profile() ? std::string{} : " · " + source.profile;
+    open_.emplace(std::format("/model{} · {}", profile, source.name), ModelList{served, states_});
+    searches_ = false;
+}
+
+FormState ModelPicker::key(const Key& key) {
+    if (open_) {
+        return key_in(*open_, key);
+    }
+    const auto count = sources_.rows().size();
+    switch (key.kind) {
+    case KeyKind::text:
+    case KeyKind::pasted:
+        searches_ = true;
+        return key_in(open_.emplace("/model", ModelList{models_, states_}), key);
+    case KeyKind::up:
+        marked_ -= marked_ > 0 ? 1UZ : 0UZ;
+        return FormState::open;
+    case KeyKind::down:
+    case KeyKind::tab:
+        marked_ += marked_ + 1 < count ? 1UZ : 0UZ;
+        return FormState::open;
+    case KeyKind::enter:
+        if (count > 0) {
+            open_marked();
+        }
+        return FormState::open;
+    case KeyKind::esc:
+    case KeyKind::ctrl_c:
+    case KeyKind::ctrl_d:
+        return FormState::cancelled;
+    case KeyKind::backspace:
+    case KeyKind::left:
+    case KeyKind::right:
+    case KeyKind::cursor:
+    case KeyKind::other:
+        return FormState::open;
+    }
+    return FormState::open;
+}
+
+FormState ModelPicker::key_in(Picker& models, const Key& key) {
+    if (key.kind == KeyKind::esc && !searches_ && sources_.rows().size() > 1) {
+        open_.reset();
+        return FormState::open;
+    }
+    const auto state = models.key(key);
+    if (state == FormState::done) {
+        const auto i = models.picked().value_or(0);
+        picked_ = searches_ ? i : sources_.rows()[marked_].models[i];
+    } else if (searches_ && models.query().empty()) {
+        open_.reset();
+    }
+    return state;
+}
+
+std::vector<std::string>
+ModelPicker::render(std::size_t width, std::size_t max_rows, const Style& style) const {
+    if (open_) {
+        auto rows = open_->render(width, max_rows, style);
+        if (!searches_ && sources_.rows()[marked_].models.empty()) {
+            const auto why = "   no models now · " + sources_.rows()[marked_].state;
+            rows.back() = style.paint(Tone::dim, text::truncate(why, width));
+        }
+        return rows;
+    }
+    auto head = title_row("/model", "", width, style);
+    const auto hint = std::format("Enter: its models · type: search all {}", models_.size());
+    if (const auto used = text::width(head); used + 2 + text::width(hint) <= width) {
+        head.append(width - used - text::width(hint), ' ');
+        head += style.paint(Tone::dim, hint);
+    }
+    return sources_.render(std::move(head), marked_, width, max_rows, style);
 }
 
 namespace {
 
-// Keys read but not used by one picker stay for the next (/model's levels share one key stream:
-// `w` Enter `g` Enter typed ahead lands in two pickers, not one).
-class PendingKeys final : public KeySource {
-public:
-    explicit PendingKeys(KeySource& source) : source_(source) {}
-
-    std::expected<std::vector<Key>, Error> read(std::chrono::milliseconds timeout) override {
-        if (!held_.empty()) {
-            return std::exchange(held_, {});
-        }
-        return source_.read(timeout);
-    }
-
-    void hold(std::span<const Key> rest) { held_.assign(rest.begin(), rest.end()); }
-
-private:
-    KeySource& source_;
-    std::vector<Key> held_;
-};
-
+// `form`: a Picker or a ModelPicker.
+template <class Form>
 std::expected<std::size_t, Error>
-pick_one(Screen& screen, PendingKeys& keys, Picker& picker, const Style& style) {
+run_form(Screen& screen, KeySource& keys, Form& form, const Style& style) {
     while (true) {
         const auto room = screen.frame_room();
         const auto size = screen.size();
         const auto list_rows =
-            std::clamp<std::size_t>(room > 1 ? room - 1 : 1, 1, picker.most_rows(size.rows));
-        screen.set_frame(picker.render(size.cols, list_rows, style));
+            std::clamp<std::size_t>(room > 1 ? room - 1 : 1, 1, form.most_rows(size.rows));
+        screen.set_frame(form.render(size.cols, list_rows, style));
         if (auto p = screen.paint_now(); !p) {
             return std::unexpected(std::move(p.error()));
         }
-        auto got = keys.read(kKeyWait);
+        const auto got = keys.read(kKeyWait);
         if (!got) {
-            return std::unexpected(std::move(got.error()));
+            return std::unexpected(got.error());
         }
-        for (std::size_t i = 0; i < got->size(); ++i) {
-            if ((*got)[i].kind == KeyKind::cursor) {
-                screen.cursor_at((*got)[i].ch);
+        for (const auto& key : *got) {
+            if (key.kind == KeyKind::cursor) {
+                screen.cursor_at(key.ch);
                 continue;
             }
-            switch (picker.key((*got)[i])) {
+            switch (form.key(key)) {
             case FormState::open:
                 break;
             case FormState::done:
-                keys.hold(std::span{*got}.subspan(i + 1));
-                if (const auto p = picker.picked()) {
+                if (const auto p = form.picked()) {
                     return *p;
                 }
                 return std::unexpected(Error{.code = Code::invalid,
@@ -365,8 +428,7 @@ pick_one(Screen& screen, PendingKeys& keys, Picker& picker, const Style& style) 
 
 std::expected<std::size_t, Error>
 run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) {
-    PendingKeys pending{keys};
-    return pick_one(screen, pending, picker, style);
+    return run_form(screen, keys, picker, style);
 }
 
 std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
@@ -374,41 +436,13 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
                                                    std::span<const ModelChoice> all,
                                                    std::span<const Source> sources,
                                                    const Style& style) {
-    if (all.empty()) {
+    ModelPicker picker{{all.begin(), all.end()}, {sources.begin(), sources.end()}};
+    if (picker.empty()) {
         return std::unexpected(Error{.code = Code::invalid,
                                      .message = "no models to pick from",
                                      .fix = "lol init (add a provider)"});
     }
-    static constexpr std::array<std::string_view, 3> kLevels{"profile", "provider", "model"};
-    std::array<std::string, 3> picked;
-    PendingKeys pending{keys};
-    for (std::size_t level = 0; level < kLevels.size(); ++level) {
-        const auto title = std::format("/model · {}", kLevels.at(level));
-        auto options = level_options(all, level, picked[0], picked[1]);
-        if (options.size() == 1) {
-            picked.at(level) = options.front();
-            continue;
-        }
-        if (level == 2) {
-            std::vector<ModelChoice> served;
-            std::ranges::copy_if(all, std::back_inserter(served), [&](const ModelChoice& c) {
-                return c.profile == picked[0] && c.provider == picked[1];
-            });
-            if (std::ranges::any_of(served, [](const auto& c) { return !c.source.empty(); })) {
-                Picker picker{title, ModelList{served, sources}};
-                return pick_one(screen, pending, picker, style).transform([&](std::size_t i) {
-                    return served.at(i);
-                });
-            }
-        }
-        Picker picker{title, options};
-        auto i = pick_one(screen, pending, picker, style);
-        if (!i) {
-            return std::unexpected(std::move(i.error()));
-        }
-        picked.at(level) = options.at(*i);
-    }
-    return ModelChoice{.profile = picked[0], .provider = picked[1], .model = picked[2]};
+    return run_form(screen, keys, picker, style).transform([&](std::size_t i) { return all[i]; });
 }
 
 } // namespace lol::ui

@@ -170,10 +170,12 @@ std::string day_hm(std::chrono::system_clock::time_point t,
     if (ahead == 1) {
         return "tomorrow " + at;
     }
-    std::array<char, 16> date{};
-    const auto n =
-        std::strftime(date.data(), date.size(), ahead > 1 && ahead < 7 ? "%a" : "%b %e", &day);
-    return std::format("{} {}", std::string_view{date.data(), n}, at);
+    const bool this_week = ahead > 1 && ahead < 7;
+    std::array<char, 16> name{};
+    const auto n = std::strftime(name.data(), name.size(), this_week ? "%a" : "%b", &day);
+    const std::string_view said{name.data(), n};
+    return this_week ? std::format("{} {}", said, at)
+                     : std::format("{} {} {}", said, day.tm_mday, at); // not %e: it pads
 }
 
 std::string one_line(std::string_view said) {

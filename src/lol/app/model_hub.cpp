@@ -495,8 +495,9 @@ ModelHub::listing(std::string_view provider_name) {
         co_return listed;
     }
     // OpenRouter says what is left of the key's credit, a gateway how many of its accounts are
-    // ready. Only the screen shows it, so no list and no request waits for it.
-    if (provider::sells_credit(ep->base_url) ||
+    // ready (one that lists nothing may be a gateway without any). Only the screen shows it, so no
+    // list and no request waits for it.
+    if (provider::sells_credit(ep->base_url) || listed->models.empty() ||
         std::ranges::any_of(listed->models, [](const auto& m) { return !m.billing.empty(); })) {
         const std::scoped_lock lock(mutex_);
         accounts_.try_emplace(std::string{provider_name});
@@ -511,21 +512,71 @@ bool ModelHub::account_due(std::string_view provider_name) const {
     constexpr std::chrono::minutes kAge{5};
     const std::scoped_lock lock(mutex_);
     const auto it = accounts_.find(provider_name);
-    return it != accounts_.end() && deps_.clock.now() - it->second >= kAge;
+    return it != accounts_.end() && deps_.clock.now() - it->second.asked >= kAge;
+}
+
+boost::asio::awaitable<bool> ModelHub::account(std::string provider_name) {
+    const auto known = [&] {
+        const auto reading = deps_.gauge.reading(provider_name);
+        return reading && reading->account;
+    };
+    const auto tells = [&] {
+        const std::scoped_lock lock(mutex_);
+        return accounts_.contains(provider_name);
+    };
+    if (account_due(provider_name) || (!known() && tells())) {
+        if (const auto ep = co_await endpoint(provider_name, "")) {
+            co_await read_account(*ep);
+        }
+    }
+    co_return known();
 }
 
 boost::asio::awaitable<void> ModelHub::read_account(const provider::Endpoint& endpoint) {
+    const auto mine = std::make_shared<Done>(co_await asio::this_coro::executor);
+    for (;;) {
+        std::shared_ptr<Done> busy;
+        {
+            const std::scoped_lock lock(mutex_);
+            auto& reading = accounts_[endpoint.name].reading;
+            busy = reading;
+            if (!busy) {
+                reading = mine;
+            }
+        }
+        if (!busy) {
+            break;
+        }
+        (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
+        if (!account_due(endpoint.name)) {
+            co_return;
+        }
+        // Whoever read it was given up on: this one asks.
+    }
+    std::exception_ptr stopped;
+    try {
+        auto reading = co_await provider::read_account(deps_.transport, endpoint);
+        if (!reading) {
+            log::warn(
+                "{}: account not read: {}", endpoint.name, provider::describe(reading.error()));
+        } else if (auto& got = *reading; got.has_value()) {
+            deps_.gauge.update(endpoint.name, std::move(got).value());
+        }
+    } catch (const std::exception&) {
+        stopped = std::current_exception();
+    }
+    const asio::cancellation_state asked = co_await asio::this_coro::cancellation_state;
     {
         const std::scoped_lock lock(mutex_);
-        accounts_[endpoint.name] = deps_.clock.now(); // asked, whatever comes of it
+        auto& account = accounts_[endpoint.name];
+        account.reading.reset();
+        if (!stopped && asked.cancelled() == asio::cancellation_type::none) {
+            account.asked = deps_.clock.now(); // whatever came of it
+        }
     }
-    auto reading = co_await provider::read_account(deps_.transport, endpoint);
-    if (!reading) {
-        log::warn("{}: account not read: {}", endpoint.name, provider::describe(reading.error()));
-        co_return;
-    }
-    if (auto& got = *reading; got.has_value()) {
-        deps_.gauge.update(endpoint.name, std::move(got).value());
+    mine->close();
+    if (stopped) {
+        std::rethrow_exception(stopped);
     }
 }
 

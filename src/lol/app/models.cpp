@@ -2,6 +2,7 @@
 
 #include "lol/app/log.hpp"
 #include "lol/app/provider_fix.hpp"
+#include "lol/app/within.hpp"
 #include "lol/net/proxy.hpp"
 #include "lol/tools/near.hpp"
 
@@ -16,6 +17,7 @@
 #include <format>
 #include <future>
 #include <iterator>
+#include <tuple>
 #include <utility>
 
 namespace lol::app {
@@ -199,6 +201,17 @@ ModelListing Models::list(std::string_view only, std::span<const std::string> wa
     }
     fresh.providers = std::move(merged);
     return fresh;
+}
+
+void Models::read_accounts(const ModelListing& listing) {
+    std::vector<std::future<std::expected<bool, std::string>>> asked;
+    asked.reserve(listing.providers.size());
+    for (const auto& p : listing.providers) {
+        asked.push_back(start(io_, within(accounts_wait_, hub_.account(p.name))));
+    }
+    for (auto& account : asked) {
+        std::ignore = account.get(); // the hub logs one that failed; a late one is its refresh's
+    }
 }
 
 // --max-cost fails closed: a cap on a model whose price lol does not know would cap nothing.

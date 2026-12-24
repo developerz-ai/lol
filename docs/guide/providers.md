@@ -7,16 +7,22 @@ lol finds the rest itself: the API format, the model names, their context size, 
 ## Pool your subscriptions and keys
 Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) is a server you run yourself: you add the accounts to it once, and it gives you one address and one key. When a plan reaches its limit, the router sends the next request to another account that has the model. The logins stay on your server. Pool accounts that are yours to use that way: each plan has its own terms.
 
-**Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), create a key in its console, and run `lol init`:
+**Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), then give lol its address:
 ```
-provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL)
-> 7
-name > router
-url > https://router.example.com
-key (hidden) ['-' none] > $ROUTER_KEY
-✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
+$ lol init router.example.com
+  name [router], or profile.name to keep accounts apart > 
+  sign in to let lol in:
+    https://router.example.com/connect?code=WDJB-MJHT
+  the page shows the code WDJB-MJHT · valid for 10 min · waiting…
+  ✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
+  default model [claude-opus-5-5] > 
+  ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
 ```
-By hand, the same in `~/.lol/config.toml`:
+Open the link in any browser, on your phone too: lol can run on a remote machine that has none. Sign in to the router, compare the code, choose what lol may use (everything, or some providers or accounts) and approve. The router makes a key for this machine, and lol saves it. You can change or revoke it in the router's console.
+
+Run the same command again when the key stops working, or to choose other accounts: the provider keeps its name and gets the new key. The old key stays valid on the router until you revoke it there.
+
+A router without this sign-in, such as an older multi-ai-router, is asked for a key instead: create one in its console. To use a key of your own on any router, for example from a variable, write it by hand in `~/.lol/config.toml`:
 ```toml
 [router]
 url = "https://router.example.com"
@@ -27,10 +33,10 @@ key = "$ROUTER_KEY"
 ```
  account  router · pool 3/5 ready, 1 needs login
  subscriptions
-   openai-oauth        2 of 2 ready          5h 38% used, resets 14:05 · week 61% · 1.2M tok today
-   zai                 1 of 2 ready          1 needs login
+   ChatGPT             2 of 2 ready          5h 38% used, resets 14:05 · week 61% · 1.2M tok today
+   z.ai                1 of 2 ready          1 needs login
  API
-   openrouter          cooling until 13:13   $3.10 today
+   OpenRouter          cooling until 13:13   $3.10 today
 ```
 How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
 
@@ -103,6 +109,8 @@ key = "$WORK_ROUTER_KEY"
 url = "https://router.example.com"
 key = "$PERSONAL_ROUTER_KEY"
 ```
+`lol init router.work.example.com` with the name `work.router` writes the first one for you, with a key in the place of the variable.
+
 Then say which one you are on:
 ```
 $ lol use personal

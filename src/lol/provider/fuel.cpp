@@ -473,6 +473,13 @@ std::string most_billed(const boost::json::object& provider) {
     return most;
 }
 
+// Money as a router writes it, a number: a string or a sum nobody has is none.
+std::optional<double> dollars_at(const boost::json::object& o, std::string_view key) {
+    const auto* v = o.if_contains(key);
+    const auto usd = v != nullptr && v->is_number() ? json::number_at(o, key) : std::nullopt;
+    return usd && *usd >= 0 && *usd <= kMaxDollars ? usd : std::nullopt;
+}
+
 std::vector<PoolWindow> windows_of(const boost::json::object& provider) {
     std::vector<PoolWindow> windows{};
     if (const auto* list = json::array_at(provider, "windows")) {
@@ -492,6 +499,12 @@ std::vector<PoolWindow> windows_of(const boost::json::object& provider) {
             windows.push_back({.name = gateway_word(name),
                                .used = std::clamp(*used, 0.0, 1.0),
                                .resets_at = parse_rfc3339(json::string_at(*window, "resets_at"))});
+            const auto limit = dollars_at(*window, "limit_usd");
+            const auto left = dollars_at(*window, "left_usd");
+            if (limit && left && *limit > 0 && *left <= *limit) {
+                windows.back().limit_usd = limit;
+                windows.back().left_usd = left;
+            }
         }
     }
     return windows;

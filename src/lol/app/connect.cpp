@@ -1,0 +1,374 @@
+#include "lol/app/connect.hpp"
+
+#include "lol/net/url.hpp"
+#include "lol/provider/endpoint.hpp"
+#include "lol/provider/error.hpp"
+#include "lol/version.hpp"
+
+#include <boost/json/object.hpp>
+#include <boost/json/parse.hpp>
+#include <boost/json/serialize.hpp>
+#include <boost/json/value.hpp>
+#include <boost/system/error_code.hpp>
+#include <boost/url/encode.hpp>
+#include <boost/url/rfc/unreserved_chars.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <format>
+#include <initializer_list>
+#include <span>
+#include <utility>
+
+namespace lol::app {
+
+namespace {
+
+namespace asio = boost::asio;
+namespace json = boost::json;
+using std::chrono::seconds;
+
+constexpr std::string_view kDeviceCode = "urn:ietf:params:oauth:grant-type:device_code";
+constexpr std::string_view kClientId = "lol";
+
+constexpr std::size_t kMaxAnswer = std::size_t{64} << 10U;
+constexpr std::size_t kMaxName = 80; // what a router shows of a client and a machine
+constexpr std::size_t kMaxLink = 512;
+constexpr std::size_t kMaxUserCode = 32;
+constexpr std::size_t kMinKey = 8; // a shorter one would not be scrubbed (config/scrub.hpp)
+constexpr std::size_t kMaxKey = 4096;
+
+constexpr seconds kUsualInterval{5}; // the RFC's, when the server names none
+constexpr seconds kMaxInterval{60};
+constexpr seconds kSlowDown{5};
+constexpr seconds kMaxLifetime{30 * 60};
+
+// One request, its answer bounded. No redirect is followed: no other host answers for the one
+// that was typed, or gets the code.
+asio::awaitable<std::expected<net::Response, net::Error>> exchange(provider::Transport& transport,
+                                                                   net::Request request) {
+    request.headers.push_back({.name = "Accept", .value = "application/json"});
+    request.follow_redirects = false;
+    request.idle_timeout = seconds{30};
+    std::string body;
+    bool whole = true;
+    auto response = co_await transport.stream(std::move(request), [&](std::span<const char> chunk) {
+        whole = body.size() + chunk.size() <= kMaxAnswer;
+        if (!whole) {
+            return net::Next::stop;
+        }
+        body.append(chunk.data(), chunk.size());
+        return net::Next::more;
+    });
+    if (!response) {
+        co_return response;
+    }
+    if (!whole || response->body.size() > kMaxAnswer) {
+        co_return std::unexpected(
+            net::make_error(net::Code::too_large, "the answer is over 64 KiB"));
+    }
+    if (response->status / 100 == 2) { // any other status has its body in the response
+        response->body = std::move(body);
+    }
+    co_return response;
+}
+
+net::Request form_post(const std::string& url,
+                       std::initializer_list<std::pair<std::string_view, std::string_view>> form) {
+    net::Request request{.method = net::Method::post, .url = url};
+    request.headers.push_back(
+        {.name = "Content-Type", .value = "application/x-www-form-urlencoded"});
+    for (const auto& [name, value] : form) {
+        request.body += std::format("{}{}={}",
+                                    request.body.empty() ? "" : "&",
+                                    name,
+                                    boost::urls::encode(value, boost::urls::unreserved_chars));
+    }
+    return request;
+}
+
+// Empty when the body is no JSON object.
+json::object object_of(std::string_view body) {
+    boost::system::error_code ec{};
+    auto value = json::parse(body, ec);
+    return !ec && value.is_object() ? std::move(value.get_object()) : json::object{};
+}
+
+std::string text_at(const json::object& object, std::string_view key) {
+    const auto* value = object.if_contains(key);
+    const auto* text = value == nullptr ? nullptr : value->if_string();
+    return text == nullptr ? std::string{} : std::string{*text};
+}
+
+// 0 when it is missing, no number or negative; `most` when it is more, as a sum of what a server
+// says could overflow.
+seconds seconds_at(const json::object& object, std::string_view key, seconds most) {
+    const auto* value = object.if_contains(key);
+    if (value == nullptr || !value->is_number()) {
+        return seconds{0};
+    }
+    boost::system::error_code ec{};
+    const auto count = value->to_number<double>(ec);
+    return ec ? seconds{0}
+              : seconds{static_cast<seconds::rep>(
+                    std::clamp(count, 0.0, static_cast<double>(most.count())))};
+}
+
+// One word of plain ASCII: nothing that moves a cursor, colours, breaks a line or reads backwards.
+bool plain(std::string_view text, std::size_t most) {
+    return !text.empty() && text.size() <= most &&
+           std::ranges::all_of(text, [](char c) { return c > ' ' && c <= '~'; });
+}
+
+// What a browser is sent to. `https://bank.example@evil.example` would show one host and open
+// another, so a link with a user in it is none.
+bool good_link(std::string_view text) {
+    const auto url = plain(text, kMaxLink)
+                         ? net::parse_url(text)
+                         : std::unexpected(net::make_error(net::Code::bad_url, ""));
+    return url && url->userinfo.empty() &&
+           provider::check_endpoint({.base_url = std::string{text}}).has_value();
+}
+
+// The characters of a bearer token (RFC 6750). `$` and `!` are none of them: in config.toml a key
+// that starts with one is a variable, or a command to run.
+bool good_key(std::string_view key) {
+    return key.size() >= kMinKey && key.size() <= kMaxKey && std::ranges::all_of(key, [](char c) {
+               return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+                      std::string_view{"-._~+/="}.contains(c);
+           });
+}
+
+// One line, with the reason an OAuth error gives in words before its code.
+std::string said(const net::Response& response) {
+    const auto body = object_of(response.body);
+    const auto words = text_at(body, "error_description");
+    return provider::describe(
+        {.kind = provider::ErrorKind::http,
+         .status = static_cast<int>(response.status),
+         .body = words.empty() ? response.body
+                               : json::serialize(json::object{{"message", words},
+                                                              {"code", text_at(body, "error")}})});
+}
+
+NoKey failed(const DeviceGrant& grant, std::string_view why) {
+    return {.end = NoKey::End::failed,
+            .why = std::format("cannot sign in at {}: {}", grant.origin, why),
+            .look = "try again, or make a key in its console and put it in ~/.lol/config.toml"};
+}
+
+NoKey ended(NoKey::End end, std::string why) {
+    return {.end = end, .why = std::move(why), .look = {}};
+}
+
+NoKey stopped() {
+    return ended(NoKey::End::stopped, "init cancelled");
+}
+
+// The answer to the start of a sign-in.
+struct Pending {
+    std::string device_code;
+    std::string user_code;
+    std::string link;
+    bool code_in_link = false;
+    seconds lifetime{};
+    seconds interval{};
+};
+
+std::expected<Pending, std::string> read_pending(const net::Response& response) {
+    const auto answer = object_of(response.body);
+    Pending out{.device_code = text_at(answer, "device_code"),
+                .user_code = text_at(answer, "user_code"),
+                .link = text_at(answer, "verification_uri_complete"),
+                .code_in_link = true,
+                .lifetime = seconds_at(answer, "expires_in", kMaxLifetime),
+                .interval = seconds_at(answer, "interval", kMaxInterval)};
+    if (out.interval < seconds{1}) {
+        out.interval = kUsualInterval;
+    }
+    if (out.link.empty()) { // optional: the code is then typed on the page
+        out.link = text_at(answer, "verification_uri");
+        out.code_in_link = false;
+    }
+    if (out.device_code.empty() || out.device_code.size() > kMaxKey) {
+        return std::unexpected("its answer has no device code");
+    }
+    if (!plain(out.user_code, kMaxUserCode)) {
+        return std::unexpected("its answer has no code to show");
+    }
+    if (out.lifetime < seconds{1}) {
+        return std::unexpected("its answer does not say how long the code is valid");
+    }
+    if (!good_link(out.link)) {
+        return std::unexpected("the page it names is no plain https:// link");
+    }
+    return out;
+}
+
+bool has_device_grant(const json::object& metadata) {
+    const auto* grants = metadata.if_contains("grant_types_supported");
+    const auto* listed = grants == nullptr ? nullptr : grants->if_array();
+    return listed != nullptr && std::ranges::any_of(*listed, [](const json::value& grant) {
+               const auto* name = grant.if_string();
+               return name != nullptr && std::string_view{*name} == kDeviceCode;
+           });
+}
+
+std::string time_of(seconds time) {
+    return time < seconds{60}
+               ? std::format("{} s", time.count())
+               : std::format("{} min", std::chrono::floor<std::chrono::minutes>(time).count());
+}
+
+} // namespace
+
+asio::awaitable<std::expected<std::optional<DeviceGrant>, NoList>>
+find_sign_in(provider::Transport& transport, config::Provider provider, net::ProxyConfig proxy) {
+    const auto url = net::parse_url(provider.url);
+    if (!url) {
+        co_return std::unexpected(
+            NoList{.why = url.error().message, .look = {}, .change = {}, .key = false});
+    }
+    auto request =
+        provider::http_get(url->origin() + "/.well-known/oauth-authorization-server", {});
+    const auto response = co_await exchange(transport, std::move(request));
+    if (!response) {
+        co_return std::unexpected(no_list(
+            provider,
+            {.kind = provider::kind_of(response.error().code), .message = response.error().message},
+            proxy));
+    }
+    // A router whose proxy answers for it while it restarts: asking for a key would send the user
+    // for one he does not need.
+    if (response->status >= 502 && response->status <= 504) {
+        co_return std::unexpected(no_list(provider,
+                                          {.kind = provider::ErrorKind::http,
+                                           .status = static_cast<int>(response->status),
+                                           .body = response->body},
+                                          proxy));
+    }
+    if (response->status != 200) {
+        co_return std::nullopt;
+    }
+    const auto metadata = object_of(response->body); // empty for a web page
+    DeviceGrant out{.origin = shown_origin(*url),
+                    .device_url = text_at(metadata, "device_authorization_endpoint"),
+                    .token_url = text_at(metadata, "token_endpoint")};
+    if (!has_device_grant(metadata) || out.device_url.empty() || out.token_url.empty()) {
+        co_return std::nullopt;
+    }
+    for (const auto* endpoint : {&out.device_url, &out.token_url}) {
+        const auto there = net::parse_url(*endpoint);
+        if (!there) {
+            co_return std::unexpected(NoList{.why = "the sign-in it offers has a broken address",
+                                             .look = {},
+                                             .change = {},
+                                             .key = false});
+        }
+        if (there->origin() != url->origin()) {
+            const auto other = shown_origin(*there);
+            co_return std::unexpected(NoList{
+                .why = std::format("its sign-in is at {}, not at {}", other, out.origin),
+                .look = std::format("if that is the router's own address: {}", init_command(other)),
+                .change = {},
+                .key = false});
+        }
+    }
+    co_return out;
+}
+
+asio::awaitable<std::expected<std::string, NoKey>>
+sign_in(provider::Transport& transport,
+        provider::Clock& clock,
+        DeviceGrant grant,
+        std::string machine,
+        std::function<void(std::string_view line)> say) {
+    const auto client = std::format("lol {}", kVersion).substr(0, kMaxName);
+    machine.resize(std::min(machine.size(), kMaxName));
+    auto start =
+        form_post(grant.device_url,
+                  {{"client_id", kClientId}, {"client_name", client}, {"device_name", machine}});
+    const auto started = co_await exchange(transport, std::move(start));
+    if (!started) {
+        co_return std::unexpected(started.error().code == net::Code::cancelled
+                                      ? stopped()
+                                      : failed(grant, started.error().message));
+    }
+    if (started->status != 200) {
+        co_return std::unexpected(failed(grant, said(*started)));
+    }
+    const auto pending = read_pending(*started);
+    if (!pending) {
+        co_return std::unexpected(failed(grant, pending.error()));
+    }
+    say("  sign in to let lol in:");
+    say("    " + pending->link);
+    say(std::format("  {} {} · valid for {} · waiting…",
+                    pending->code_in_link ? "the page shows the code" : "type this code there:",
+                    pending->user_code,
+                    time_of(pending->lifetime)));
+
+    const auto poll = form_post(grant.token_url,
+                                {{"grant_type", kDeviceCode},
+                                 {"device_code", pending->device_code},
+                                 {"client_id", kClientId}});
+    const auto until = clock.now() + pending->lifetime;
+    auto interval = pending->interval;
+    std::string trouble; // the last failure, when that is what the wait ended on
+    while (true) {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - clock.now());
+        if (!co_await clock.sleep_for(std::clamp<std::chrono::milliseconds>(
+                left, std::chrono::milliseconds{0}, interval))) {
+            co_return std::unexpected(stopped());
+        }
+        const bool last = clock.now() >= until; // approved in its last seconds, it still counts
+        const auto answer = co_await exchange(transport, poll);
+        if (!answer) {
+            const auto& error = answer.error();
+            if (error.code == net::Code::cancelled) {
+                co_return std::unexpected(stopped());
+            }
+            if (provider::kind_of(error.code) != provider::ErrorKind::transport) {
+                co_return std::unexpected(failed(grant, error.message));
+            }
+            trouble = error.message;
+        } else {
+            const auto body = object_of(answer->body);
+            const auto why = text_at(body, "error");
+            if (answer->status == 200) {
+                auto key = text_at(body, "access_token");
+                if (!good_key(key)) {
+                    co_return std::unexpected(failed(grant, "its answer holds no usable key"));
+                }
+                co_return key;
+            }
+            if (why == "access_denied") {
+                co_return std::unexpected(ended(
+                    NoKey::End::denied, std::format("the sign-in was denied at {}", grant.origin)));
+            }
+            trouble.clear();
+            if (why == "slow_down" || answer->status == 429) {
+                interval += kSlowDown;
+            } else if (answer->status >= 500 || answer->status == 408) {
+                trouble = said(*answer);
+            } else if (why != "authorization_pending" && why != "expired_token") {
+                co_return std::unexpected(failed(grant, said(*answer)));
+            }
+            if (why == "expired_token") {
+                break;
+            }
+        }
+        if (last) {
+            break;
+        }
+    }
+    co_return std::unexpected(
+        ended(NoKey::End::expired,
+              trouble.empty()
+                  ? std::string{"the code expired before anybody signed in"}
+                  : std::format("the code expired; {} last said: {}", grant.origin, trouble)));
+}
+
+} // namespace lol::app

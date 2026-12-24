@@ -6,6 +6,7 @@
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/provider/probe.hpp"
@@ -79,9 +80,10 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
-    bool hangs = false;      // the list never comes
-    bool gateway = false;    // its models have a billing class: it has a pool status too
-    bool pool_hangs = false; // that status never comes
+    bool hangs = false;        // the list never comes
+    bool gateway = false;      // its models have a billing class: it has a pool status too
+    bool pool_hangs = false;   // that status never comes
+    std::string pool_hangs_at; // the same for one of several
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error;        // what arrives before an error of the script
@@ -99,7 +101,7 @@ public:
             co_return response(200, R"({"data":{"limit":50,"limit_remaining":41.7}})");
         }
         if (url.contains("/providers")) {
-            if (pool_hangs) {
+            if (pool_hangs || (!pool_hangs_at.empty() && url.starts_with(pool_hangs_at))) {
                 boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
                                                   std::chrono::minutes{1});
                 co_await forever.async_wait(boost::asio::use_awaitable);
@@ -283,6 +285,106 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
     CHECK(asked_pool() == 1); // by its owner, never on the way of a request
     std::ignore = run(hub.refresh("openrouter"));
     CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: a screen gets how the accounts stand the first time it asks", "[app][provider]") {
+    // Failure first: /model listed a provider nobody had used yet, its account was asked in the
+    // background, and the screen was drawn without it.
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    auto hub = r.hub(false);
+    const auto asked_pool = [&r] {
+        return std::ranges::count_if(
+            r.net.requests, [](const net::Request& q) { return q.url.contains("/providers"); });
+    };
+    CHECK_FALSE(run(hub.account("openrouter"))); // not listed: nobody knows yet that it tells
+    CHECK_FALSE(run(hub.account("nobody")));
+    CHECK(asked_pool() == 0);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+
+    // Two that want it at once ask once: the owner's refresh is under way beside the screen.
+    const auto [mine, theirs, refreshed] =
+        run(hub.account("openrouter") && hub.account("openrouter") && hub.refresh("openrouter"));
+    CHECK(mine);
+    CHECK(theirs);
+    CHECK(asked_pool() == 1);
+    CHECK(run(hub.account("openrouter")));
+    CHECK(asked_pool() == 1); // just read
+    r.clock.advance(std::chrono::minutes{5});
+    CHECK(run(hub.account("openrouter")));
+    CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: a screen that gave up on a slow account leaves it to the refresh",
+          "[app][provider]") {
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    r.net.pool_hangs = true;
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    const auto gives_up =
+        [](app::ModelHub& asked,
+           bool& hangs) -> boost::asio::awaitable<std::expected<bool, std::string>> {
+        auto known =
+            co_await app::within(std::chrono::milliseconds{20}, asked.account("openrouter"));
+        hangs = false; // from here on it answers
+        co_return known;
+    };
+    const auto [known, refreshed] =
+        run(gives_up(hub, r.net.pool_hangs) && hub.refresh("openrouter"));
+    CHECK_FALSE(known.has_value());
+    CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
+    CHECK(run(hub.account("openrouter")));
+}
+
+TEST_CASE("models: one slow router holds no screen, and the others' accounts are there",
+          "[app][provider][concurrency]") {
+    Rig r;
+    r.net.gateway = true;
+    r.net.pool_hangs_at = "https://slow.example.com";
+    const auto entry = [](std::string profile, std::string url) {
+        return config::Provider{.name = profile + ".router",
+                                .profile = profile,
+                                .url = std::move(url),
+                                .key = "not-a-key"};
+    };
+    app::ModelHub hub{{entry("work", "https://slow.example.com/v1"),
+                       entry("home", "https://router.example.com/v1"),
+                       entry("lab", "https://router2.example.com/v1")},
+                      r.keys,
+                      app::HubDeps{.transport = r.net,
+                                   .cache = r.kv,
+                                   .clock = r.clock,
+                                   .gauge = r.gauge,
+                                   .catalog = r.catalog}};
+    app::LiveScrubber scrubber;
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{"home.router/x"}; },
+                                       .accounts_wait = std::chrono::milliseconds{100}}};
+    CHECK(models.profile_in_use() == "home");
+    auto work = boost::asio::make_work_guard(io);
+    std::jthread thread([&] { io.run(); });
+    const auto listing = models.list();
+    REQUIRE(listing.providers.size() == 3);
+    CHECK_FALSE(r.gauge.reading("home.router").has_value());
+    const auto start = std::chrono::steady_clock::now();
+    models.read_accounts(listing);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20}); // it hangs for 60
+    CHECK(r.gauge.reading("home.router").has_value());
+    CHECK(r.gauge.reading("lab.router").has_value());
+    CHECK_FALSE(r.gauge.reading("work.router").has_value());
+    work.reset();
+    blocking.join();
 }
 
 TEST_CASE("hub: OpenRouter is asked what is left of the key's credit, and nobody else is",
