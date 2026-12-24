@@ -187,6 +187,22 @@ bool glob_match(std::string_view pattern, std::string_view path) {
     return slash != std::string_view::npos && match_from(pattern, path.substr(slash + 1), false);
 }
 
+bool has_wildcard(std::string_view pattern) {
+    return pattern.find_first_of("*?[{") != std::string_view::npos;
+}
+
+std::string_view literal_prefix(std::string_view pattern) {
+    if (has_wildcard(pattern)) {
+        pattern = pattern.substr(0, pattern.find_first_of("*?[{"));
+        const auto slash = pattern.rfind('/');
+        pattern = pattern.substr(0, slash == std::string_view::npos ? 0 : slash);
+    }
+    while (pattern.ends_with('/')) {
+        pattern.remove_suffix(1);
+    }
+    return pattern;
+}
+
 namespace {
 
 // ---- overlap: two patterns' automata walked side by side ----------------------------------------
@@ -369,24 +385,30 @@ bool expand(std::string pattern, std::size_t cap, std::vector<std::string>& out)
 
 } // namespace
 
+std::optional<std::vector<std::string>> glob_alternatives(std::string_view pattern) {
+    std::vector<std::string> out;
+    if (!expand(std::string(strip_dot_slash(pattern)), kOverlapAlternatives, out)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
 bool glob_expands(std::string_view pattern) {
-    std::vector<std::string> spelled;
-    return expand(std::string(pattern), kOverlapAlternatives, spelled);
+    return glob_alternatives(pattern).has_value();
 }
 
 std::optional<bool> globs_overlap(std::string_view a, std::string_view b) {
-    std::vector<std::string> as;
-    std::vector<std::string> bs;
-    if (!expand(std::string(strip_dot_slash(a)), kOverlapAlternatives, as) ||
-        !expand(std::string(strip_dot_slash(b)), kOverlapAlternatives, bs)) {
+    const auto as = glob_alternatives(a);
+    const auto bs = glob_alternatives(b);
+    if (!as || !bs) {
         return std::nullopt;
     }
     std::vector<Nfa> bn;
-    bn.reserve(bs.size());
-    for (const auto& p : bs) {
+    bn.reserve(bs->size());
+    for (const auto& p : *bs) {
         bn.emplace_back(p);
     }
-    for (const auto& p : as) {
+    for (const auto& p : *as) {
         const Nfa an(p);
         for (const auto& n : bn) {
             if (nfas_meet(an, n)) {

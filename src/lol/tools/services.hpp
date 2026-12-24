@@ -49,6 +49,9 @@ struct BashOptions {
     std::function<std::chrono::steady_clock::time_point()> clock = std::chrono::steady_clock::now;
     std::chrono::milliseconds foreground_window{
         600'000}; // then moved to the background, not killed
+    // The user wrote to the agent that waits for a foreground command: one that ends within this
+    // still gives its result, then it moves to the background as at the window's end.
+    std::chrono::milliseconds line_grace{3'000};
     // A light foreground command quiet for this long that listens on a port is a server: it moves
     // to the background at once instead of being waited for until the silence kills it.
     std::chrono::milliseconds server_check{10'000};

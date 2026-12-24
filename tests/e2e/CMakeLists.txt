@@ -18,7 +18,8 @@ endif()
 target_compile_definitions(lol_e2e_tests PRIVATE
   LOL_E2E_BINARY="$<TARGET_FILE:lol>"
   LOL_E2E_FAKE_MCP="$<TARGET_FILE:lol_e2e_fake_mcp>"
-  LOL_E2E_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+  LOL_E2E_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+  LOL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_dependencies(lol_e2e_tests lol lol_e2e_fake_mcp)
 
 # The fixture repos, with their commit: made here once, copied by each test.

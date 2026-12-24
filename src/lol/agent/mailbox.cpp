@@ -85,6 +85,12 @@ std::size_t Mailbox::count(std::string_view sender) const {
     return static_cast<std::size_t>(std::ranges::count(queue_, sender, &Mail::from));
 }
 
+bool Mailbox::user_waits() const {
+    std::scoped_lock lock(mu_);
+    return std::ranges::any_of(queue_,
+                               [](const Mail& mail) { return mail.from == "user" && !mail.note; });
+}
+
 std::chrono::steady_clock::time_point Mailbox::looked_at() const {
     std::scoped_lock lock(mu_);
     return looked_at_;
@@ -192,7 +198,12 @@ PostOffice::send(std::string_view from, std::string_view to, std::string_view te
 }
 
 std::string render_mail(const Mail& mail) {
-    return std::format("<lol-reminder>✉ from {}: {}</lol-reminder>", mail.from, mail.text);
+    auto out = std::format("<lol-reminder>✉ from {}: {}</lol-reminder>", mail.from, mail.text);
+    if (mail.from == "user" && !mail.note) {
+        out += "\n<lol-reminder>The user typed that line while you worked: it is part of the goal "
+               "now, goes on your todo list and gets a one-line answer.</lol-reminder>";
+    }
+    return out;
 }
 
 } // namespace lol::agent

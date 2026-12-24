@@ -13,6 +13,10 @@ namespace {
 constexpr std::size_t kLabelCols = 10;
 constexpr std::size_t kNarrow = 60; // below it the items stand under their label, not beside it
 
+std::size_t stands_in(std::string_view line) {
+    return std::min(line.find_first_not_of(' '), line.size());
+}
+
 void section(std::vector<std::string>& out,
              std::string_view label,
              const std::vector<std::string>& items,
@@ -41,8 +45,14 @@ void section(std::vector<std::string>& out,
     }
     for (const auto& item : items) {
         const auto safe = text::sanitize(item); // outlives the views lines() returns
-        for (const auto line : text::lines(safe)) {
-            for (const auto& part : text::wrap_line(line, width - std::min(width, indent), 2)) {
+        const auto lines = text::lines(safe);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto line = lines[i];
+            const auto in = stands_in(line);
+            // The rest of a broken line stands in from it, but not as what it heads does.
+            const bool heads = i + 1 < lines.size() && stands_in(lines[i + 1]) > in;
+            for (const auto& part :
+                 text::wrap_line(line, width - std::min(width, indent), heads ? in : in + 2)) {
                 out.push_back(lead + part);
                 lead = std::string(indent, ' ');
             }

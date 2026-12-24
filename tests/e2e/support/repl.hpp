@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../support/ui_fakes.hpp"
 #include "fake_provider.hpp"
 #include "fixture_repo.hpp"
 #include "lol.hpp"
@@ -69,7 +70,8 @@ public:
     void esc();
     // A command waits at `gate`. Reads the terminal meanwhile: lol blocks once it is full.
     [[nodiscard]] bool reaches(const Gate& gate);
-    // The text showed up on the terminal after the last mark().
+    // The text showed up on the terminal after the last mark(): in the bytes, or in a row as it
+    // then stood, since of a row that changed lol writes only the columns that did.
     [[nodiscard]] bool shows(std::string_view text,
                              std::chrono::milliseconds limit = std::chrono::seconds{60});
 
@@ -84,9 +86,10 @@ public:
     [[nodiscard]] bool stopped() { return shows("\x1b]2;✗ lol"); }
 
     // Only what comes from here on counts for shows() and since().
-    void mark() { mark_ = child().out().size(); }
+    void mark();
 
-    [[nodiscard]] std::string since() { return child().out().substr(mark_); }
+    // The bytes, then the rows as each update left them.
+    [[nodiscard]] std::string since();
 
     [[nodiscard]] const std::string& out() { return child().out(); }
 
@@ -111,11 +114,17 @@ public:
 private:
     [[nodiscard]] Child& child() { return *child_; }
 
+    // The terminal reads what came.
+    void look();
+
     std::unique_ptr<FakeProvider> provider_;
     FixtureRepo repo_;
     LolWorld world_;
     std::unique_ptr<Child> child_;
     std::size_t mark_ = 0;
+    std::unique_ptr<ui::test::Vt> terminal_;
+    std::size_t read_ = 0;      // bytes of out() the terminal has
+    std::size_t seen_mark_ = 0; // of its seen()
 };
 
 } // namespace lol::e2e

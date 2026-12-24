@@ -1,5 +1,7 @@
 #include "lol/ui/format.hpp"
 
+#include "lol/ui/text.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -26,6 +28,12 @@ std::tm local_tm(std::chrono::system_clock::time_point t) {
         return std::tm{}; // out of range for the calendar: shows as 00:00, never garbage
     }
     return tm;
+}
+
+std::chrono::sys_days date_of(const std::tm& tm) {
+    return std::chrono::year{tm.tm_year + 1900} /
+           std::chrono::month{static_cast<unsigned>(tm.tm_mon) + 1} /
+           std::chrono::day{static_cast<unsigned>(tm.tm_mday)};
 }
 
 // One end of a range, no finer than such a guess is: `35m`, `1h`, `2h30m`, `1d04h`.
@@ -118,6 +126,17 @@ std::string money_short(double usd) {
     return std::format("${:.0f}", usd);
 }
 
+std::string price(double usd) {
+    if (usd > 0 && usd < 0.0005) {
+        return "<$0.001";
+    }
+    const auto cents = std::llround(usd * 100);
+    if (usd < 1 && std::llround(usd * 1000) != cents * 10) {
+        return std::format("${:.3f}", usd);
+    }
+    return cents % 100 == 0 ? std::format("${}", cents / 100) : std::format("${:.2f}", usd);
+}
+
 std::string ago(std::chrono::seconds d) {
     const auto s = d.count();
     if (s < 60) {
@@ -138,6 +157,40 @@ std::string ago(std::chrono::seconds d) {
 std::string clock_hm(std::chrono::system_clock::time_point t) {
     const auto tm = local_tm(t);
     return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+}
+
+std::string day_hm(std::chrono::system_clock::time_point t,
+                   std::chrono::system_clock::time_point now) {
+    auto at = clock_hm(t);
+    const auto day = local_tm(t);
+    const auto ahead = (date_of(day) - date_of(local_tm(now))).count();
+    if (ahead == 0) {
+        return at;
+    }
+    if (ahead == 1) {
+        return "tomorrow " + at;
+    }
+    std::array<char, 16> date{};
+    const auto n =
+        std::strftime(date.data(), date.size(), ahead > 1 && ahead < 7 ? "%a" : "%b %e", &day);
+    return std::format("{} {}", std::string_view{date.data(), n}, at);
+}
+
+std::string one_line(std::string_view said) {
+    auto out = text::sanitize(said);
+    std::ranges::replace(out, '\n', ' ');
+    return out;
+}
+
+std::string whole_facts(std::string_view facts, std::size_t cols) {
+    while (text::width(facts) > cols) {
+        const auto cut = facts.rfind(" · ");
+        if (cut == std::string_view::npos) {
+            return {};
+        }
+        facts = facts.substr(0, cut);
+    }
+    return std::string{facts};
 }
 
 std::string_view model(std::string_view ref) {

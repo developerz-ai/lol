@@ -79,8 +79,8 @@ The `✗` is not a problem: lol wrote the failing test first, then the fix.
 - `judge: met` means that a separate check compared the result with your task. If it finds something missing, lol goes on by itself.
 - The last lines, from `verified` to `done`, are measured by lol, not written by the model.
 
-A task can be longer than one line. Paste a log or a spec: it stays text until you press Enter, and a long one shows as `[pasted #1: 40 lines]` and is sent whole. Ctrl-J starts a new line, and the arrow keys move in the text. On an empty prompt `↑` brings back what you sent before, until you leave lol.
+A task can be longer than one line. Paste a log or a spec: it stays text until you press Enter. More than three lines show as `[pasted #1: 40 lines]`, so your own words stay in sight, and are sent whole. Ctrl-J starts a new line, and the arrow keys move in the text. On an empty prompt `↑` brings back what you sent before, until you leave lol.
 
-`/help` lists every command, and Tab after `/` completes them. `/exit` or Ctrl-C twice leaves. `lol -c` goes on where you stopped.
+`/help` lists every command and what it does, your project's own too; Tab completes a name you have begun. `/exit` or Ctrl-C twice leaves. `lol -c` goes on where you stopped.
 
 Next: [give it something big](big-tasks.md).

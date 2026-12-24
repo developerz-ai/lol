@@ -189,7 +189,7 @@ std::string call_summary(const provider::ToolCall& call) {
     for (const auto* key :
          {"command", "path", "pattern", "query", "action", "tool", "role", "to"}) {
         if (const auto v = arg(call, key); !v.empty()) {
-            return std::string{agent::first_line(v, 120)};
+            return agent::opening(v, 120);
         }
     }
     return {};

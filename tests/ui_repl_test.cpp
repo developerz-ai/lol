@@ -69,6 +69,13 @@ TEST_CASE("ui repl: completion for /commands, @agents and @paths", "[ui]") {
     // `@READ me.txt` would attach another file, or none: a path ends at the space.
     test::touch(dir.path(), "READ me.txt");
     CHECK(complete("@READ", source) == C{{"@README.md", "README.md", 5}});
+    // A command's own words.
+    const CompletionSource words{.arguments = {{"effort", {"auto", "low", "high"}}}};
+    CHECK(complete("/effort ", words) ==
+          C{{"auto", "auto", 0}, {"low", "low", 0}, {"high", "high", 0}});
+    CHECK(complete("/effort hi", words) == C{{"high", "high", 2}});
+    CHECK(complete("/effort high ", words).empty());
+    CHECK(complete("/feature hi", words).empty());
 }
 
 namespace {
@@ -192,7 +199,15 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     // ↑ on an empty prompt takes the queued "hello" back onto the prompt, to edit and resend.
     child.type("\x1b[A");
     REQUIRE(seen("[recall hello]"));
-    REQUIRE(seen("queued: 0"));
+    // Of a row that changed only the columns that did are written: the row as it then stands.
+    test::Vt terminal{24, 100};
+    terminal.feed(child.output());
+    for (auto read = child.output().size();
+         !terminal.seen().contains("queued: 0") && child.read_more(std::chrono::seconds{10});
+         read = child.output().size()) {
+        terminal.feed(std::string_view{child.output()}.substr(read));
+    }
+    REQUIRE(terminal.seen().contains("queued: 0"));
     child.type(" again\r");
     REQUIRE(seen("[queued 2: prompt hello again]"));
     REQUIRE(child.wait_raw());

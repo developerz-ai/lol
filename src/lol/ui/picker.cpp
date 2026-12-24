@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <iterator>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -170,9 +171,19 @@ Picker::Picker(std::string title, std::vector<std::string> items, bool numbered)
     refilter();
 }
 
+Picker::Picker(std::string title, ModelList models)
+    : title_(std::move(title)), models_(std::move(models)) {
+    refilter();
+}
+
 void Picker::refilter() {
-    matches_ = fuzzy_filter(query_, items_, items_.size());
-    cursor_ = 0;
+    found_ = models_ ? models_->find(query_)
+                     : ModelList::Found{.rows = fuzzy_filter(query_, items_, items_.size())};
+}
+
+std::size_t Picker::most_rows(std::size_t screen_rows) const noexcept {
+    constexpr std::size_t kLeft = 6; // its title and rule, and some of what stands above
+    return models_ && screen_rows > kPickerRows + kLeft ? screen_rows - kLeft : kPickerRows;
 }
 
 FormState Picker::key(const Key& key) {
@@ -192,19 +203,19 @@ FormState Picker::key(const Key& key) {
         refilter();
         return FormState::open;
     case KeyKind::up:
-        cursor_ = cursor_ > 0 ? cursor_ - 1 : 0;
+        found_.marked -= found_.marked > 0 ? 1UZ : 0UZ;
         return FormState::open;
     case KeyKind::down:
     case KeyKind::tab:
-        if (cursor_ + 1 < matches_.size()) {
-            ++cursor_;
+        if (found_.marked + 1 < found_.rows.size()) {
+            ++found_.marked;
         }
         return FormState::open;
     case KeyKind::enter:
-        if (matches_.empty()) {
+        if (found_.rows.empty()) {
             return FormState::open;
         }
-        picked_ = matches_[cursor_];
+        picked_ = found_.rows[found_.marked];
         return FormState::done;
     case KeyKind::esc:
     case KeyKind::ctrl_c:
@@ -225,19 +236,22 @@ Picker::render(std::size_t width, std::size_t max_rows, const Style& style) cons
     out.push_back(" " + style.paint(Tone::bold, text::sanitize(title_)) + "  " +
                   style.paint(Tone::green, "❯") + " " +
                   text::truncate(text::sanitize(query_), width > 20 ? width - 20 : 1));
-    if (matches_.empty()) {
+    if (models_ && !found_.rows.empty()) {
+        return models_->render(std::move(out.front()), found_, width, max_rows, style);
+    }
+    if (found_.rows.empty()) {
         out.push_back(style.paint(Tone::dim, "   no match"));
         return out;
     }
     const auto rows = std::max<std::size_t>(max_rows, 1);
-    const auto first = cursor_ >= rows ? cursor_ - rows + 1 : 0;
-    const auto last = std::min(matches_.size(), first + rows);
+    const auto first = found_.marked >= rows ? found_.marked - rows + 1 : 0;
+    const auto last = std::min(found_.rows.size(), first + rows);
     for (auto i = first; i < last; ++i) {
-        const auto idx = matches_[i];
+        const auto idx = found_.rows[i];
         const auto num = numbered_ ? std::format("{}  ", idx + 1) : std::string{};
         const auto room = width > 4 + num.size() ? width - 4 - num.size() : 1;
         const auto body = text::truncate(text::sanitize(items_[idx]), room);
-        if (i == cursor_) {
+        if (i == found_.marked) {
             std::string line = " " + style.paint(Tone::cyan, "▸");
             line += " " + num;
             line += style.paint(Tone::bold, body);
@@ -312,8 +326,10 @@ std::expected<std::size_t, Error>
 pick_one(Screen& screen, PendingKeys& keys, Picker& picker, const Style& style) {
     while (true) {
         const auto room = screen.frame_room();
-        const auto list_rows = std::clamp<std::size_t>(room > 1 ? room - 1 : 1, 1, kPickerRows);
-        screen.set_frame(picker.render(screen.size().cols, list_rows, style));
+        const auto size = screen.size();
+        const auto list_rows =
+            std::clamp<std::size_t>(room > 1 ? room - 1 : 1, 1, picker.most_rows(size.rows));
+        screen.set_frame(picker.render(size.cols, list_rows, style));
         if (auto p = screen.paint_now(); !p) {
             return std::unexpected(std::move(p.error()));
         }
@@ -356,6 +372,7 @@ run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style) 
 std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
                                                    KeySource& keys,
                                                    std::span<const ModelChoice> all,
+                                                   std::span<const Source> sources,
                                                    const Style& style) {
     if (all.empty()) {
         return std::unexpected(Error{.code = Code::invalid,
@@ -366,12 +383,25 @@ std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
     std::array<std::string, 3> picked;
     PendingKeys pending{keys};
     for (std::size_t level = 0; level < kLevels.size(); ++level) {
+        const auto title = std::format("/model · {}", kLevels.at(level));
         auto options = level_options(all, level, picked[0], picked[1]);
         if (options.size() == 1) {
             picked.at(level) = options.front();
             continue;
         }
-        Picker picker{std::format("/model · {}", kLevels.at(level)), options};
+        if (level == 2) {
+            std::vector<ModelChoice> served;
+            std::ranges::copy_if(all, std::back_inserter(served), [&](const ModelChoice& c) {
+                return c.profile == picked[0] && c.provider == picked[1];
+            });
+            if (std::ranges::any_of(served, [](const auto& c) { return !c.source.empty(); })) {
+                Picker picker{title, ModelList{served, sources}};
+                return pick_one(screen, pending, picker, style).transform([&](std::size_t i) {
+                    return served.at(i);
+                });
+            }
+        }
+        Picker picker{title, options};
         auto i = pick_one(screen, pending, picker, style);
         if (!i) {
             return std::unexpected(std::move(i.error()));

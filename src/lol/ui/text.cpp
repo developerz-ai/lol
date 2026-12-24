@@ -400,6 +400,26 @@ std::vector<std::string> wrap_line(std::string_view s, std::size_t cols, std::si
     return out;
 }
 
+std::string soft_rows(std::span<const std::string> rows, std::size_t cols) {
+    std::string out;
+    std::size_t used = 0; // columns of the window's row the last one ends in
+    for (const auto& row : rows) {
+        std::size_t lead = 0;
+        if (&row != &rows.front()) {
+            const auto left =
+                cols - std::min(cols, used); // a wide character can be wider than cols
+            lead = left == 0 && !strip_ansi(row).starts_with(' ') ? 1 : 0;
+            out.append(left + lead, ' ');
+        }
+        out += row;
+        used = lead + width(row);
+        if (used > cols) { // the terminal wraps it, and cuts no wide character in two
+            used = width(split_cols(std::string(lead, ' ') + row, cols).back());
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> split_cols(std::string_view s, std::size_t cols) {
     std::vector<std::string> rows(1);
     if (cols == 0) {

@@ -1048,11 +1048,15 @@ std::expected<std::string, std::string> Session::set_autocompact(std::string_vie
     return policy->str();
 }
 
-std::optional<std::int64_t> Session::compact_at() const {
-    const auto limits = hub_->known_limits(model());
-    agent::AgentSpec spec;
+agent::CompactPolicy Session::autocompact() const {
     const std::scoped_lock lock(agent_mutex_);
-    return agent::compact_threshold(autocompact_,
+    return autocompact_;
+}
+
+std::optional<std::int64_t> Session::compact_at(const agent::CompactPolicy& policy) const {
+    const auto limits = hub_->known_limits(model());
+    const agent::AgentSpec spec;
+    return agent::compact_threshold(policy,
                                     limits.window > 0 ? limits.window : spec.window,
                                     agent::reply_room(limits, spec.max_tokens),
                                     limits.dear_from);

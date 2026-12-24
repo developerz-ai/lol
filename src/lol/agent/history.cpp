@@ -101,6 +101,16 @@ std::string_view first_line(std::string_view text, std::size_t max) {
     return utf8_prefix(text.substr(0, text.find('\n')), max);
 }
 
+std::string opening(std::string_view text, std::size_t max) {
+    text = text.substr(0, text.find_last_not_of("\n ") + 1);
+    text = text.substr(std::min(text.find_first_not_of("\n "), text.size()));
+    const auto line = first_line(text, max);
+    const auto* const more = line.size() == text.size()  ? ""
+                             : text[line.size()] == '\n' ? " …"
+                                                         : "…";
+    return std::string{line} + more;
+}
+
 std::string folded(std::string_view text) {
     std::string out;
     for (const char c : text) {

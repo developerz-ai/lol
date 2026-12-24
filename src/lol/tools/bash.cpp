@@ -1,7 +1,8 @@
 // bash (contracts § 3): no wall-clock kill. A foreground command dies only after silence_ms without
-// new output and moves to the background when still running at the window; background commands
-// (no silence kill unless asked) are checked for an instant failure, then report back through a
-// reminder. `until` (decision 019) returns, or wakes the agent, at the first line that matches.
+// new output and moves to the background when still running at the window, or once the user writes
+// to the agent that waits for it; background commands (no silence kill unless asked) are checked
+// for an instant failure, then report back through a reminder. `until` (decision 019) returns, or
+// wakes the agent, at the first line that matches.
 
 #include "lol/guards/guards.hpp"
 #include "lol/tools/builtin.hpp"
@@ -17,12 +18,17 @@
 #include "lol/tools/workers.hpp"
 
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
+#include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/regex.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -176,6 +182,37 @@ Weight test_run(const Words& w, std::size_t args_from) {
     return targets == 1 ? Weight::small : Weight::heavy;
 }
 
+// Whether `prog` with `args` only answers a question and does none of its work: `ninja -t
+// commands`, `make -n`, `ctest -N`, `cargo --version`. It needs no slot, and nothing was checked by
+// it.
+bool only_answers(std::string_view prog, std::span<const std::string> args) {
+    const auto words = args.first(static_cast<std::size_t>(
+        std::ranges::find_if(args, [](const std::string& a) { return a.contains('>'); }) -
+        args.begin())); // up to a redirect
+    const auto asked = [words](std::initializer_list<std::string_view> options) {
+        return std::ranges::any_of(words, [&options](std::string_view a) {
+            return one_of(a.substr(0, a.find('=')), options);
+        });
+    };
+    // As the last word, and no option's value: `-h db.local` names a host, `--version 1.2` what to
+    // build, `-k --help` a test.
+    const bool helps = !words.empty() && one_of(words.back(), {"-h", "--help", "--version"}) &&
+                       (words.size() == 1 || !words[words.size() - 2].starts_with('-'));
+    return helps || (prog == "ninja" && asked({"-t", "-n"})) ||
+           (one_of(prog, {"make", "gmake"}) &&
+            asked({"-n", "--dry-run", "--just-print", "--recon"})) ||
+           (prog == "ctest" && asked({"-N", "--show-only"})) ||
+           (one_of(prog, {"pytest", "py.test"}) && asked({"--collect-only", "--co"})) ||
+           (one_of(prog, {"gradle", "gradlew"}) && asked({"-v", "--dry-run"})) ||
+           (one_of(prog, {"mvn", "mvnw"}) && asked({"-v"})) ||
+           (prog == "tsc" && words.size() == 1 && asked({"-v"})); // `tsc -b -v`: a verbose build
+}
+
+bool only_answers(const Words& w) {
+    const auto p = program_index(w);
+    return p < w.size() && only_answers(base_of(w[p]), std::span{w}.subspan(p + 1));
+}
+
 Weight weigh_one(const Words& w) {
     const auto p = program_index(w);
     if (p >= w.size()) {
@@ -266,16 +303,23 @@ Weight weigh_one(const Words& w) {
 } // namespace
 
 Weight weigh(std::string_view command, std::span<const std::string> gate_commands) {
-    if (std::ranges::any_of(gate_commands, [command](const std::string& gate) {
-            return !gate.empty() && command.find(gate) != std::string_view::npos;
-        })) {
-        return Weight::heavy;
-    }
     auto worst = Weight::light;
+    std::string questions; // the commands of the line that only answer one, a line each
+    std::string works;
     for (const auto& words : guards::command_words(command)) {
-        worst = std::max(worst, weigh_one(words));
+        const bool asks = only_answers(words);
+        for (const auto& word : words) {
+            (asks ? questions : works) += word + ' ';
+        }
+        (asks ? questions : works) += '\n';
+        worst = asks ? worst : std::max(worst, weigh_one(words));
     }
-    return worst;
+    // A gate named by questions alone (`bin/check --help | head`) does not run.
+    const bool gated = std::ranges::any_of(gate_commands, [&](const std::string& gate) {
+        return !gate.empty() && command.contains(gate) &&
+               (works.contains(gate) || !questions.contains(gate));
+    });
+    return gated ? Weight::heavy : worst;
 }
 
 namespace {
@@ -484,25 +528,43 @@ asio::awaitable<std::uint64_t> bytes_of(const std::shared_ptr<Job>& job) {
         asio::use_awaitable);
 }
 
-// The foreground wait: the command settled, `until` matched, or the window passed. With `watch`,
-// also once the command says nothing for a whole server_check and listens on a port: `serving` then
-// names the addresses. Such a command ends only when someone stops it; it was waited for until the
-// silence killed it, two minutes for a server that had been ready since the first second.
-asio::awaitable<Job::Waited> wait_unless_server(const std::shared_ptr<Job>& job,
-                                                const Services& svc,
-                                                bool watch,
-                                                std::string& serving) {
-    auto left = svc.bash.foreground_window;
-    if (!watch) {
-        co_return co_await job->wait_for(left);
-    }
+// How the foreground wait for a command ended, beside what its job says.
+struct Front {
+    Job::Waited job;
+    std::string serving{};   // the addresses a quiet command listens on: a server
+    bool user_wrote = false; // a line of the user's waits for the agent
+};
+
+// The foreground wait: the command settled, `until` matched, the window passed, or the user wrote
+// and the command did not end soon after. With `watch`, also once the command says nothing for a
+// whole server_check and listens on a port. Such a command ends only when someone stops it; it was
+// waited for until the silence killed it, two minutes for a server that had been ready since the
+// first second.
+asio::awaitable<Front> wait_in_front(std::shared_ptr<Job> job, const Ctx& ctx, bool watch) {
+    const auto& svc = ctx.services;
+    const auto& user = ctx.user;
+    // Weak: the last such call may come when the job is long gone.
+    const auto listening = user.listen ? user.listen([weak = std::weak_ptr(job)] {
+        if (const auto held = weak.lock()) {
+            held->look_again();
+        }
+    })
+                                       : nullptr;
+    const auto until = std::chrono::steady_clock::now() + svc.bash.foreground_window;
     std::uint64_t before = 0;
     for (;;) {
-        const auto step = std::min(left, svc.bash.server_check);
-        auto waited = co_await job->wait_for(step);
-        left -= step;
-        if (waited.settled || waited.matched || left.count() <= 0) {
-            co_return waited;
+        const auto left = std::chrono::ceil<milliseconds>(until - std::chrono::steady_clock::now());
+        auto waited = co_await job->wait_for(watch ? std::min(left, svc.bash.server_check) : left,
+                                             user.waiting);
+        if (waited.called_off) {
+            waited = co_await job->wait_for(svc.bash.line_grace);
+            if (!waited.settled && !waited.matched && !user.waiting()) {
+                continue; // they took it back
+            }
+            co_return Front{.job = waited, .user_wrote = true};
+        }
+        if (waited.settled || waited.matched || std::chrono::steady_clock::now() >= until) {
+            co_return Front{.job = waited};
         }
         const auto now = co_await bytes_of(job);
         if (std::exchange(before, now) != now) {
@@ -512,13 +574,50 @@ asio::awaitable<Job::Waited> wait_unless_server(const std::shared_ptr<Job>& job,
             co_await offload(svc.blocking, [pgid = job->pgid()](const std::stop_token&) {
                 return listening_on(pgid);
             });
+        std::string serving;
         for (const auto& each : addresses) {
             serving += (serving.empty() ? "" : ", ") + each;
         }
         if (!serving.empty()) {
-            co_return waited;
+            co_return Front{.job = waited, .serving = std::move(serving)};
         }
     }
+}
+
+using Leased = std::expected<std::unique_ptr<HeavyLease>, std::string>;
+
+// Returns once a line of the user's waits.
+asio::awaitable<void> line_of(const UserLines& user) {
+    using Bell = asio::experimental::concurrent_channel<void(boost::system::error_code)>;
+    // One ring is enough, and one that comes between the look and the wait is kept.
+    const auto bell = std::make_shared<Bell>(co_await asio::this_coro::executor, 1);
+    const auto listening =
+        user.listen([bell] { (void)bell->try_send(boost::system::error_code{}); });
+    while (!user.waiting()) {
+        co_await bell->async_receive(asio::use_awaitable);
+    }
+}
+
+// A slot of lol's queue, or nothing once the user has written: the place in the queue is given up.
+asio::awaitable<std::optional<Leased>> slot_or_line(asio::awaitable<Leased> pending,
+                                                    const UserLines& user) {
+    if (!user.waiting || !user.listen) {
+        co_return co_await std::move(pending);
+    }
+    const auto ex = co_await asio::this_coro::executor;
+    // Whichever ends first, also by a failure: `||` would go on waiting for the line then.
+    auto [order, no_slot, got, no_line] =
+        co_await asio::experimental::make_parallel_group(
+            asio::co_spawn(ex, std::move(pending), asio::deferred),
+            asio::co_spawn(ex, line_of(user), asio::deferred))
+            .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
+    if (!no_slot) {
+        co_return std::move(got); // a slot that came with the line is not given back
+    }
+    if (order[0] == 1 && !no_line) {
+        co_return std::nullopt;
+    }
+    std::rethrow_exception(no_slot); // the queue failed, or an Esc ended both
 }
 
 // `until` as a line matcher, or why the pattern cannot be one (a broken or runaway regex).
@@ -658,12 +757,20 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
         auto pending =
             weight == Weight::small ? svc.heavy->acquire_small("lol") : svc.heavy->acquire("lol");
         const auto queued = std::chrono::steady_clock::now();
-        auto got = co_await std::move(pending);
+        auto got = co_await slot_or_line(std::move(pending), ctx.user);
         waited_in_queue = std::chrono::steady_clock::now() - queued;
         if (!got) {
-            co_return fail(std::format("heavy queue: {}", got.error()));
+            auto gave_up = fail("not started: the user wrote to you while this waited in the heavy "
+                                "queue, and it gave up its place. Read their line now, then run it "
+                                "again if it is still needed.");
+            gave_up.waited = waited_in_queue;
+            gave_up.let_go = true;
+            co_return gave_up;
         }
-        lease = std::move(*got);
+        if (!*got) {
+            co_return fail(std::format("heavy queue: {}", got->error()));
+        }
+        lease = std::move(**got);
     }
 
     // A background command is a server or a watcher: quiet is fine unless the call says otherwise.
@@ -760,8 +867,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
                            log,
                            (*job)->pgid())));
     }
-    std::string serving; // the addresses a quiet command listens on: a server
-    const auto waited = co_await wait_unless_server(*job, svc, weight == Weight::light, serving);
+    const auto front = co_await wait_in_front(*job, ctx, weight == Weight::light);
+    const auto& waited = front.job;
     if (waited.settled) {
         auto r = finished(**job, ctx);
         if (waits_for_line && !waited.matched) {
@@ -783,7 +890,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     if (stop) {
         stop->remind(ctx.agent.reminders, bg);
     }
-    if (!serving.empty()) {
+    const std::string_view on_match = waits_for_line ? "when a line matches `until`, and " : "";
+    if (!front.serving.empty()) {
         if (!own_silence) {
             (*job)->allow_silence();
         }
@@ -791,10 +899,10 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
             ok(std::format("listening on {} and quiet: a server, left running as {} (pgid {}). A "
                            "reminder arrives {}when it exits. stop it: kill -TERM -{}\noutput so "
                            "far:\n{}",
-                           serving,
+                           front.serving,
                            bg,
                            (*job)->pgid(),
-                           waits_for_line ? "when a line matches `until`, and " : "",
+                           on_match,
                            (*job)->pgid(),
                            tail)));
     }
@@ -808,13 +916,25 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
                            (*job)->pgid(),
                            tail)));
     }
+    if (front.user_wrote) {
+        auto moved =
+            ok(std::format("the user wrote to you, so this went to the background as {} (pgid {}), "
+                           "not killed; a reminder arrives {}when it exits. Read their line now.\n"
+                           "output so far:\n{}",
+                           bg,
+                           (*job)->pgid(),
+                           on_match,
+                           tail));
+        moved.let_go = true;
+        co_return with_kept(std::move(moved));
+    }
     co_return with_kept(
         ok(std::format("still running after {} s; moved to the background as {} (pgid {}), "
                        "not killed. A reminder arrives {}when it exits.\noutput so far:\n{}",
                        svc.bash.foreground_window.count() / 1000,
                        bg,
                        (*job)->pgid(),
-                       waits_for_line ? "when a line matches `until`, and " : "",
+                       on_match,
                        tail)));
 }
 

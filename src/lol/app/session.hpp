@@ -14,6 +14,7 @@
 #include "lol/app/auto_staff.hpp"
 #include "lol/app/error.hpp"
 #include "lol/app/guard.hpp"
+#include "lol/app/help.hpp"
 #include "lol/app/io_context.hpp"
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/list_refresher.hpp"
@@ -43,7 +44,9 @@
 #include "lol/guards/guards.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/prompt/library.hpp"
+#include "lol/provider/fuel.hpp"
 #include "lol/provider/net_transport.hpp"
+#include "lol/provider/scores.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
@@ -215,8 +218,16 @@ public:
     // `/autocompact N% | auto | off`, between runs: saved in lol.db for every session. The policy
     // as it now is.
     [[nodiscard]] std::expected<std::string, std::string> set_autocompact(std::string_view arg);
+
     // The tokens at which main compacts; nullopt = never (`off`). Any thread.
-    [[nodiscard]] std::optional<std::int64_t> compact_at() const;
+    [[nodiscard]] std::optional<std::int64_t> compact_at() const {
+        return compact_at(autocompact());
+    }
+
+    // The same were `policy` set.
+    [[nodiscard]] std::optional<std::int64_t> compact_at(const agent::CompactPolicy& policy) const;
+    // The policy set. Any thread.
+    [[nodiscard]] agent::CompactPolicy autocompact() const;
 
     // One line per MCP server. Any thread.
     // `/mcp`: the servers as their files say now, not as of the last step.
@@ -229,6 +240,8 @@ public:
 
     // Repo commands and skills, for Tab; a command file added or edited since shows. Any thread.
     [[nodiscard]] std::vector<std::string> command_names();
+    // The same with what each does, for /help. Any thread.
+    [[nodiscard]] std::vector<FileCommand> file_commands();
     // The project has instruction files of its own.
     [[nodiscard]] bool has_instructions() const;
 
@@ -270,7 +283,25 @@ public:
     // The main model's ref. Any thread.
     [[nodiscard]] std::string model() const;
 
+    // `/effort`, for the model calls. Any thread.
+    [[nodiscard]] ModelHub& hub() { return *hub_; }
+
     [[nodiscard]] Models& models() { return *models_; }
+
+    // For the list of `/model`: what the catalog knows of a listed model, what the provider's
+    // account page said last, and how capable the models are (no scores when Epoch's index is not
+    // here within a second).
+    [[nodiscard]] std::optional<provider::ModelInfo> model_info(std::string_view provider,
+                                                                std::string_view model) const {
+        return catalog_->find(provider, model);
+    }
+
+    [[nodiscard]] std::optional<provider::FuelReading>
+    account_reading(std::string_view provider) const {
+        return gauge_.reading(provider);
+    }
+
+    [[nodiscard]] provider::ScoreIndex scores();
 
     // `/model`, between runs only, on the thread that calls run_line or while it is idle:
     // every role runs on `ref` from the next line on, and it becomes the default of later

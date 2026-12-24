@@ -92,6 +92,32 @@ private:
     FakeTools& tools_;
 };
 
+// Its `bash` lets go for a line of the user's: the command goes on, or never started.
+class LetsGo final : public Toolbox {
+public:
+    LetsGo(FakeTools& tools, bool started) : tools_(tools), started_(started) {}
+
+    [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+        return tools_.defs();
+    }
+
+    [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& c) const override {
+        return tools_.parallel_safe(c);
+    }
+
+    asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                      const CallContext& ctx) override {
+        auto out = co_await tools_.call(c, ctx);
+        out.let_go = c.name == "bash";
+        out.result.is_error = out.let_go && !started_;
+        co_return out;
+    }
+
+private:
+    FakeTools& tools_;
+    bool started_;
+};
+
 // Says once that a new phase begins.
 class OneHandOver final : public HandOver {
 public:
@@ -326,6 +352,161 @@ TEST_CASE("loop: a message queued while a tool runs arrives on that tool's resul
     REQUIRE(cmds.size() == 1);
     CHECK(cmds[0].command == "make");
     CHECK(cmds[0].exit_code == 0);
+}
+
+TEST_CASE("loop: a tool sees the line the user typed while it runs, and the model what it is",
+          "[agent][loop]") {
+    // Main read "also improve how it's working" at the end of a result, and never came to it.
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    rig.tools.add("bash", [&](const auto& c, const CallContext& ctx) {
+        inbox->post(Mail{"worker:a", "halfway there"});
+        CHECK((ctx.inbox && !ctx.inbox->user_waits()));
+        inbox->post(Mail{"user", "also add a test"});
+        CHECK((ctx.inbox && ctx.inbox->user_waits()));
+        return ok(c, "exit=0 (5 ms)\nbuilt");
+    });
+    auto make = call("b1", "bash", {{"command", "make"}});
+    if (GENERATE(false, true)) { // a call of a batch is a call like any other
+        rig.tools.add("batch", [](const auto& c, const auto&) { return ok(c, "never runs"); });
+        make = call("b1",
+                    "batch",
+                    {{"calls",
+                      json::array{json::object{{"tool", "bash"},
+                                               {"args", json::object{{"command", "make"}}}}}}});
+    }
+    rig.provider.push(calls({make}));
+    rig.provider.push(say("done"));
+    const auto lines = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box) -> asio::awaitable<std::vector<std::string>> {
+            Agent agent(ex2, r.spec(), r.services(box));
+            (void)co_await agent.run("build it");
+            co_return agent.user_lines();
+        }(ex, rig, inbox);
+    });
+    CHECK(lines == std::vector<std::string>{"also add a test"}); // their words alone are pinned
+    REQUIRE(rig.provider.requests().size() == 2);
+    const auto told = last_text(rig.provider.requests()[1]);
+    INFO(told);
+    CHECK(told.contains("<lol-reminder>✉ from worker:a: halfway there</lol-reminder>\n"
+                        "<lol-reminder>✉ from user: also add a test</lol-reminder>\n"
+                        "<lol-reminder>The user typed that line"));
+}
+
+TEST_CASE("loop: what stands behind a command that let go for the user's line does not run",
+          "[agent][loop]") {
+    // `npm ci` went to the background, and `npm run lint` ran on a half-installed node_modules.
+    const bool started = GENERATE(true, false);
+    const bool batched = GENERATE(false, true);
+    Rig rig;
+    LetsGo toolbox(rig.tools, started);
+    rig.tools.add("batch", [](const auto& c, const auto&) { return ok(c, "never runs"); });
+    rig.tools.add("bash", [](const auto& c, const auto&) { return ok(c, "let go"); });
+    rig.tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edit"); });
+    rig.tools.add("read", [](const auto& c, const auto&) { return ok(c, "1: a"); }, true);
+    const std::vector<lol::provider::ToolCall> step{call("c1", "read", {{"path", "a"}}),
+                                                    call("c2", "bash", {{"command", "npm ci"}}),
+                                                    call("c3", "read", {{"path", "b"}}),
+                                                    call("c4", "bash", {{"command", "npm test"}}),
+                                                    call("c5", "edit", {{"path", "c"}}),
+                                                    call("c6", "read", {{"path", "d"}})};
+    if (batched) {
+        json::array inner;
+        for (const auto& c : step) {
+            inner.push_back(json::object{{"tool", c.name}, {"args", c.args}});
+        }
+        rig.provider.push(calls({call("b", "batch", {{"calls", std::move(inner)}})}));
+    } else {
+        rig.provider.push(calls(step));
+    }
+    rig.provider.push(say("done"));
+    Messages history;
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Toolbox& tools, Messages& h) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2,
+                        r.spec(),
+                        Services{r.provider,
+                                 tools,
+                                 r.observer,
+                                 r.dir.path(),
+                                 r.dir.path() / "tmp/lol",
+                                 {},
+                                 &r.commands});
+            auto end = co_await agent.run("go");
+            h = agent.history();
+            co_return end;
+        }(ex, rig, toolbox, history);
+    });
+    const auto log = rig.tools.log();
+    INFO(json::serialize(json::value_from(log)));
+    REQUIRE(log.size() == 4); // both reads behind it still run
+    CHECK(log[1].contains("npm ci"));
+    CHECK(log[2].contains("\"b\""));
+    CHECK(log[3].contains("\"d\""));
+    const auto told = started
+                          ? "not run: the command before it still runs in the background; read the "
+                            "user's line first"
+                          : "not run: the command before it did not start; read the user's line "
+                            "first";
+    const auto results = results_of(history[2]);
+    if (batched) {
+        REQUIRE(results.size() == 1);
+        INFO(results[0]->content);
+        CHECK(results[0]->content.contains("[4 bash · skipped]\n" + std::string(told)));
+        CHECK(results[0]->content.contains("[5 edit · skipped]\n" + std::string(told)));
+        return;
+    }
+    REQUIRE(results.size() == 6);
+    CHECK(results[2]->content == "1: a");
+    CHECK(results[3]->content == told);
+    CHECK(results[3]->is_error);
+    CHECK(results[4]->content == told);
+    CHECK(results[5]->content == "1: a");
+}
+
+TEST_CASE("loop: the output of a `!cmd` is read, and is no line that wins over the goal",
+          "[agent][loop]") {
+    Rig rig;
+    auto inbox = std::make_shared<Mailbox>();
+    Agent* running = nullptr;
+    const Mail note{.from = "user", .text = "The user ran `ls` themselves", .note = true};
+    rig.tools.add("bash", [&, n = 0](const auto& c, const auto&) mutable {
+        inbox->post(note);
+        inbox->post(Mail{"user", ++n == 1 ? "keep the flag" : "and a timeout"});
+        return ok(c, "exit=0 (1 ms)");
+    });
+    // The Esc comes when the second step's mail was taken and no request carried it yet.
+    int looks = 0;
+    rig.tools.on_step = [&](std::string_view) {
+        if (++looks == 3) {
+            running->cancel();
+        }
+    };
+    rig.provider.respond([](const auto& req) {
+        return FakeProvider::Reply(
+            calls({call(std::format("b{}", req.messages.size()), "bash", {{"command", "x"}})}));
+    });
+    const auto lines = run_async([&](auto ex) {
+        return [](auto ex2,
+                  Rig& r,
+                  std::shared_ptr<Mailbox> box,
+                  Agent*& out) -> asio::awaitable<std::vector<std::string>> {
+            Agent agent(ex2, r.spec(), r.services(box));
+            out = &agent;
+            const auto end = co_await agent.run("go");
+            CHECK(end.status == TurnEnd::Status::cancelled);
+            co_return agent.user_lines();
+        }(ex, rig, inbox, running);
+    });
+    REQUIRE(rig.provider.requests().size() == 2);
+    CHECK(last_text(rig.provider.requests()[1]).contains(note.text)); // read all the same
+    CHECK(lines == std::vector<std::string>{"keep the flag"});
+    const auto back = inbox->drain();
+    REQUIRE(back.size() == 2);
+    CHECK((back[0].note && back[0].text == note.text));
+    CHECK((!back[1].note && back[1].text == "and a timeout"));
 }
 
 TEST_CASE("loop: mail at end_turn keeps the loop going", "[agent][loop]") {
@@ -1077,6 +1258,9 @@ TEST_CASE("mailbox: unknown recipients, all, @routing", "[agent][mailbox]") {
     CHECK(got[1].from == "you");
     CHECK(got[1].text == "use the pool");
     CHECK(render_mail(got[1]) == "<lol-reminder>✉ from you: use the pool</lol-reminder>");
+    // What a `!cmd` printed asks for nothing.
+    CHECK(render_mail({.from = "user", .text = "The user ran `ls`", .note = true}) ==
+          "<lol-reminder>✉ from user: The user ran `ls`</lol-reminder>");
 }
 
 TEST_CASE("loop: a run on a cancelled agent keeps nothing of its text", "[agent][loop]") {
@@ -1521,11 +1705,11 @@ TEST_CASE("loop: usage names the ref that was asked for, not the provider's own 
 
 TEST_CASE("loop: on a big window the 75 % note comes before the compaction, not after it",
           "[agent][loop]") {
-    // 1M window: compaction at 600k, so the note is due from 450k, long before 75 % of 1M.
+    // 1M window: compaction at 700k, so the note is due from 525k, long before 75 % of 1M.
     Rig rig;
     rig.provider.push(say("ok"));
     auto earlier = say("earlier");
-    earlier.usage = {460'000, 10, 0, 0};
+    earlier.usage = {530'000, 10, 0, 0};
     run_async([&](auto ex) {
         return [](auto ex2, Rig& r, Message seen) -> asio::awaitable<TurnEnd> {
             auto spec = r.spec();
@@ -1538,8 +1722,8 @@ TEST_CASE("loop: on a big window the 75 % note comes before the compaction, not 
     });
     const auto reqs = rig.provider.requests();
     REQUIRE(reqs.size() == 1);
-    CHECK(last_text(reqs[0]).contains("of where it compacts (460"));
-    CHECK(last_text(reqs[0]).contains("of 600000 tokens"));
+    CHECK(last_text(reqs[0]).contains("of where it compacts (530"));
+    CHECK(last_text(reqs[0]).contains("of 700000 tokens"));
 }
 
 TEST_CASE("loop: the step's budget is shared fairly: small results whole, the big one saved",
@@ -2195,7 +2379,8 @@ TEST_CASE("loop: a line put back by an Esc is in the next request once", "[agent
     const auto second = sent.find("and a timeout");
     CHECK((second != std::string::npos) == twice);
     CHECK((!twice || sent.find("and a timeout", second + 1) == std::string::npos));
-    CHECK(sent.contains("the pool is in") == twice); // the worker's stays
+    CHECK(sent.contains("the pool is in") == twice);        // the worker's stays
+    CHECK_FALSE(sent.contains("The user typed that line")); // nor what was said about it
 }
 
 TEST_CASE("loop: what it only waited is told apart from what it worked", "[agent][loop]") {

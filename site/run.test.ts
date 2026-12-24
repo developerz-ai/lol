@@ -36,11 +36,25 @@ describe("rowHtml", () => {
 test("a clock that ticks flies by, a pause is cut short, a change is shown", () => {
   const s = cut([
     screen(0, ["❯ fix"], " 1s"),
-    screen(1000, ["❯ fix"], " 2s"),
-    screen(2000, ["❯ fix"], " 3s working"),
+    screen(3000, ["❯ fix"], " 4s"),
+    screen(4000, ["❯ fix"], " 5s working"),
     screen(9000, ["❯ fix", "done"], " 9s"),
   ], "fix", 10);
   expect(pace(s, 260, 30)).toEqual([30, 260, 260, 260]);
+});
+
+test("a step of the spinner or a clock is a frame every few seconds only", () => {
+  const s = cut([
+    screen(0, ["❯ fix"], "⠋ 1s"),
+    screen(100, ["❯ fix"], "⠙ 1s"),
+    screen(1000, ["❯ fix"], "⠹ 2s"),
+    screen(3000, ["❯ fix"], "⠼ 4s"),
+    screen(3100, ["❯ fix", "done"], "⠴ 4s"),
+    screen(3200, ["❯ fix", "done"], "⠴ 5s"), // the last one is what stays
+  ], "fix", 10);
+  expect(s.frames.map(([at]) => at)).toEqual([0, 3000, 3100, 3200]);
+  expect(s.rows.some((row) => /[⠙⠹]/.test(row))).toBe(false); // nor a row of the page
+  expect(pace(s, 260, 30)[0]).toBe(30);
 });
 
 describe("the recording on the landing page", () => {

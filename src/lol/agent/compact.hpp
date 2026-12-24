@@ -37,7 +37,7 @@ struct CompactPolicy {
 // A window past this compacts at kBigWindowRatio of it: long contexts get slow and blurry before
 // they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
 inline constexpr std::int64_t kBigWindow = 500'000;
-inline constexpr double kBigWindowRatio = 0.60;
+inline constexpr double kBigWindowRatio = 0.70;
 // Where a longer prompt costs more, all of it (ModelLimits::dear_from), it compacts this much (in
 // %) before that: room for the summary's own request, and little to lose if the run ends here.
 inline constexpr std::int64_t kBeforeDearPercent = 3;
@@ -60,7 +60,7 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 
 // Tokens at which this window compacts; nullopt = never (`off`). `dear_from`: the prompt size from
 // which the model's price is higher for the whole request, 0 = one price. A percentage the user
-// set stands as it is.
+// set stands as it is, up to where the window is full: past that the next request does not fit.
 [[nodiscard]] std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
                                                             std::int64_t window,
                                                             std::int64_t max_output,

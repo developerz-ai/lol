@@ -277,3 +277,37 @@ TEST_CASE("ui text: a path too long for its place loses its front, not its name"
     CHECK(text::truncate_path("ls a/very/long/dir/", 8) == "ls a/ve…");
     CHECK(text::truncate_path(kEdit, 0).empty());
 }
+
+TEST_CASE("ui text: soft rows are one line for the terminal, a blank between any two words",
+          "[ui]") {
+    using V = std::vector<std::string>;
+    CHECK(text::soft_rows(V{}, 10).empty());
+    CHECK(text::soft_rows(V{"one row"}, 10) == "one row"); // the last one is not filled
+    CHECK(text::soft_rows(V{"see the", "file"}, 10) == "see the   file");
+    CHECK(text::soft_rows(V{"\x1b[1msee\x1b[0m", "日本 a", "b"}, 7) ==
+          "\x1b[1msee\x1b[0m    日本 a b");
+    // A word the terminal wraps itself: what is left of its last row is filled.
+    CHECK(text::soft_rows(V{"see", "https://x.y/abc", "ok"}, 10) ==
+          "see       https://x.y/abc     ok");
+    CHECK(text::soft_rows(V{"日本日本", "a"}, 5) == "日本日本 a"); // two rows of four columns
+    // One that ends in the last column: the blank opens the next row, unless that has its own.
+    CHECK(text::soft_rows(V{"0123456789", "ok", "z"}, 10) == "0123456789 ok       z");
+    CHECK(text::soft_rows(V{"0123456789", "  ok"}, 10) == "0123456789  ok");
+    CHECK(text::soft_rows(V{"0123456789", "012345678", "z"}, 10) == "0123456789 012345678 z");
+    // Windows narrower than a character: a blank between the words, whatever they are.
+    CHECK(text::soft_rows(V{"a", "b"}, 0) == "a b");
+    CHECK(text::soft_rows(V{"日", "b"}, 0) == "日 b");
+    CHECK(text::soft_rows(V{"日", "b"}, 1) == "日 b");
+    CHECK(text::soft_rows(V{"a", "日", "", "日本", "b"}, 1) == "a 日  日本 b");
+    CHECK(text::soft_rows(V{"日", "b", "日"}, 2) == "日 b 日");
+    // Read back at the width they were made for, the rows are the ones that went in.
+    const auto rows =
+        text::wrap_line("run `make test` now, then look at https://example.com/x", 11, 2);
+    CHECK(rows.size() > 4);
+    auto shown = text::split_cols(text::soft_rows(rows, 12), 12);
+    for (auto& row : shown) {
+        row.resize(row.find_last_not_of(' ') + 1);
+    }
+    CHECK(shown ==
+          V{"run `make", "  test`", "  now, then", "  look at", "  https://ex", "ample.com/x"});
+}

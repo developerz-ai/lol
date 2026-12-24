@@ -20,8 +20,17 @@ namespace lol::agent {
 
 // The commands that start a run.
 inline constexpr std::array<std::string_view, 4> kRunCommands{"goal", "feature", "planx", "init"};
-inline constexpr std::array<std::string_view, 10> kHousekeeping{
-    "autocompact", "bug", "clear", "compact", "exit", "mcp", "model", "resume", "status", "usage"};
+inline constexpr std::array<std::string_view, 11> kHousekeeping{"autocompact",
+                                                                "bug",
+                                                                "clear",
+                                                                "compact",
+                                                                "effort",
+                                                                "exit",
+                                                                "mcp",
+                                                                "model",
+                                                                "resume",
+                                                                "status",
+                                                                "usage"};
 
 // `text` with each `@path` at a word start followed by that file's content in <file> blocks at
 // the end (capped per file and in total). Paths are relative to `root`; one that is no file stays

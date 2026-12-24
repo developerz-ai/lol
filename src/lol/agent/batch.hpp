@@ -23,7 +23,8 @@ inline constexpr std::size_t kBatchMaxCalls = tools::kBatchMaxCalls;
 // A call the model sent by itself, not inside a batch.
 inline constexpr std::size_t kNoBatch = static_cast<std::size_t>(-1);
 
-// Whether a call ran, or was skipped because an earlier edit or write of its batch failed.
+// Whether a call ran, or was skipped: an earlier edit or write of its batch failed, or a command
+// before it let go for a line of the user's (CallOutcome::let_go).
 enum class Ran : std::uint8_t { ran, skipped };
 
 // The name, as a model may spell it (`Batch`), or the one GPT models are trained on

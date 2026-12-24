@@ -61,7 +61,7 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     CHECK_FALSE(repl.out().contains("✗ worker:1"));
     // Only what changed something is printed.
     CHECK(repl.shows("✓ write new.txt +2"));
-    CHECK_FALSE(repl.out().contains("ROUTINE-OUTPUT"));
+    CHECK_FALSE(repl.out().contains("✓ bash")); // its row alone said what it ran
     // The window title: stage, progress, money.
     CHECK(repl.shows("\x1b]2;lol · "));
     CHECK(repl.shows("build 25%"));

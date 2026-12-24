@@ -179,6 +179,18 @@ void Fanout::on_wait_over(std::string_view provider, bool answered) {
     }
 }
 
+void Fanout::on_judging() {
+    for (auto* s : sinks_) {
+        s->on_judging();
+    }
+}
+
+void Fanout::on_ask(std::string_view agent, std::string_view model) {
+    for (auto* s : sinks_) {
+        s->on_ask(agent, model);
+    }
+}
+
 void Fanout::on_restart(std::string_view agent) {
     finish_text(agent);
     for (auto* s : sinks_) {

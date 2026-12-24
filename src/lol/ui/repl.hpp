@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +58,8 @@ struct CompletionSource {
     std::vector<std::string> commands{}; // without the slash: built-in and imported
     std::vector<std::string> agents{};   // live subagents
     std::filesystem::path root{};        // `@path` is relative to this
+    // The words a command takes, by its name: `/effort ` + Tab.
+    std::map<std::string, std::vector<std::string>, std::less<>> arguments{};
 };
 
 // NOLINTEND(readability-redundant-member-init)

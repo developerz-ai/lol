@@ -4,8 +4,10 @@
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <format>
 #include <iterator>
+#include <optional>
 #include <utility>
 
 namespace lol::ui {
@@ -20,6 +22,7 @@ constexpr std::string_view kRestore = "\x1b"
                                       "8";
 constexpr std::string_view kEraseBelow = "\x1b[J";
 constexpr std::string_view kEraseLine = "\x1b[2K";
+constexpr std::string_view kEraseRight = "\x1b[K";
 constexpr std::string_view kUnder = "\r\n";
 constexpr std::string_view kAskCursor = "\x1b[6n";
 constexpr std::string_view kMarkPastes = "\x1b[?2004h";
@@ -50,6 +53,141 @@ std::string erase_up(std::size_t up) {
         out += move_rows(1) + std::string{kEraseBelow} + move_rows(-1);
     }
     return out;
+}
+
+// The attributes a character has. Only what Style paints with is told apart.
+struct Look {
+    std::size_t color = 0; // its SGR code, 0 without
+    std::size_t flags = 0; // a bit per code: bold 1, dim 2, italic 3, underline 4, strike 9
+
+    friend bool operator==(const Look&, const Look&) = default;
+
+    // Applies `ESC [ … m`; false when it is not one of Style's.
+    bool apply(std::string_view sgr) noexcept {
+        std::size_t code = 0; // `ESC [ m` is `ESC [ 0 m`
+        const auto digits = sgr.substr(2, sgr.size() - 3);
+        const auto* const first = digits.data();
+        const auto* const end = first + digits.size();
+        if (!digits.empty() && std::from_chars(first, end, code).ptr != end) {
+            return false; // several at once
+        }
+        const auto bit = [](std::size_t n) { return std::size_t{1} << n; };
+        if (code == 0) {
+            *this = {};
+        } else if ((code >= 1 && code <= 4) || code == 9) {
+            flags |= bit(code);
+        } else if (code == 22) {
+            flags &= ~(bit(1) | bit(2));
+        } else if (code == 23 || code == 24 || code == 29) {
+            flags &= ~bit(code - 20);
+        } else if (code >= 30 && code <= 37) {
+            color = code;
+        } else if (code == 39) {
+            color = 0;
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // The sequence that sets these attributes and no other.
+    [[nodiscard]] std::string sgr() const {
+        std::string out = "\x1b[0";
+        for (std::size_t code = 1; code <= 9; ++code) {
+            out += (flags >> code & 1U) != 0 ? std::format(";{}", code) : "";
+        }
+        return out + (color != 0 ? std::format(";{}m", color) : "m");
+    }
+};
+
+// A column of a row: its character, none in the second one of a wide character.
+struct Column {
+    std::string_view glyph;
+    Look look;
+
+    friend bool operator==(const Column&, const Column&) = default;
+};
+
+// `row` (escapes: only SGR) by column. nullopt when a column may not be where it is counted, as
+// terminals do not agree how wide an emoji is or a character with a mark on it, and for an SGR lol
+// does not paint with.
+std::optional<std::vector<Column>> columns_of(std::string_view row) {
+    std::vector<Column> out;
+    Look look;
+    while (!row.empty()) {
+        if (row.front() == '\x1b') {
+            const auto sgr = row.substr(0, row.find('m') + 1);
+            if (sgr.size() < 3 || !look.apply(sgr)) {
+                return std::nullopt;
+            }
+            row.remove_prefix(sgr.size());
+            continue;
+        }
+        const auto glyph = text::first_row(row.substr(0, row.find('\x1b')), 1); // its marks too
+        const auto cols = text::width(glyph);
+        const auto characters = std::ranges::count_if(
+            glyph, [](char c) { return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U; });
+        if (cols == 0 || characters != 1 || static_cast<unsigned char>(glyph.front()) >= 0xF0U) {
+            return std::nullopt;
+        }
+        out.push_back({.glyph = glyph, .look = look});
+        if (cols == 2) {
+            out.push_back({.glyph = {}, .look = look});
+        }
+        row.remove_prefix(glyph.size());
+    }
+    return out;
+}
+
+// Makes `was`, which stands on row `at`, into `now`: writes the columns that differ and no other.
+std::string changed(std::string_view was, std::string_view now, std::size_t at) {
+    if (was == now) {
+        return {};
+    }
+    const auto old = columns_of(was);
+    const auto next = columns_of(now);
+    if (!old || !next) {
+        return cup(at, 1) + std::string{kEraseLine} + std::string{now};
+    }
+    std::string out;
+    const auto same = [&](std::size_t c) { return c < old->size() && (*old)[c] == (*next)[c]; };
+    for (std::size_t c = 0; c < next->size(); ++c) {
+        if (same(c)) {
+            continue;
+        }
+        out += cup(at, c + 1);
+        Look look;
+        for (; c < next->size() && (!same(c) || (*next)[c].glyph.empty()); ++c) {
+            const auto& column = (*next)[c];
+            if (column.look != look) {
+                look = column.look;
+                out += look.sgr();
+            }
+            out += column.glyph;
+        }
+        out += look == Look{} ? "" : Look{}.sgr();
+    }
+    if (next->size() < old->size()) {
+        out += cup(at, next->size() + 1) + std::string{kEraseRight};
+    }
+    return out;
+}
+
+// `row` without the blanks it ends in, those under a colour too: a copy would have them.
+std::string without_end_blanks(std::string_view row) {
+    std::string escapes;
+    while (!row.empty()) {
+        const auto escape = std::min(row.rfind('\x1b'), row.size());
+        if (row.ends_with(' ')) {
+            row.remove_suffix(1);
+        } else if (escape < row.size() && text::width(row.substr(escape)) == 0) {
+            escapes.insert(0, row.substr(escape));
+            row = row.substr(0, escape);
+        } else {
+            break;
+        }
+    }
+    return std::string{row} + escapes;
 }
 
 // Lines for the scrollback and how many rows they take. The terminal wraps the long ones itself:
@@ -106,7 +244,7 @@ std::expected<void, Error> Screen::emit(const std::string& bytes) {
 
 std::string Screen::fit_row(std::string_view row) const {
     if (text::width(row) <= options_.size.cols) {
-        return std::string{row};
+        return without_end_blanks(row);
     }
     return text::truncate(text::strip_ansi(row), options_.size.cols);
 }
@@ -320,20 +458,18 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
         at += height;
     }
     auto preview = shown_preview(shown);
+    const auto dimmed = [&](const std::string& row) {
+        return options_.style.paint(Tone::dim, fit_row(row));
+    };
     for (const auto& row : preview) {
-        if (at >= was || row != drawn_preview_[at]) {
-            out += erase(at) + cup(top + at, 1);
-            out += options_.style.paint(Tone::dim, fit_row(row));
-        }
+        out += at < was ? changed(dimmed(drawn_preview_[at]), dimmed(row), top + at)
+                        : cup(top + at, 1) + dimmed(row);
         ++at;
     }
     auto frame = shown_frame(shown);
     for (std::size_t i = 0; i < frame.size(); ++i) {
-        if (frame[i] != drawn_frame_[i]) {
-            out += cup(top + above + under - frame.size() + i, 1);
-            out += kEraseLine;
-            out += fit_row(frame[i]);
-        }
+        out += changed(
+            fit_row(drawn_frame_[i]), fit_row(frame[i]), top + above + under - frame.size() + i);
     }
     if (out.empty()) {
         return {};

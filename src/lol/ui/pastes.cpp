@@ -107,30 +107,63 @@ std::string Pastes::keep(std::string text) {
     return mark;
 }
 
-std::string Pastes::expand(std::string_view line) const {
-    std::string out;
-    while (true) {
-        const auto at = line.find(kMarkStart);
-        out += line.substr(0, at);
-        if (at == std::string_view::npos) {
-            return out;
-        }
-        line.remove_prefix(at);
+std::optional<std::pair<std::size_t, const Pastes::Paste*>>
+Pastes::find(std::string_view line) const {
+    for (auto at = line.find(kMarkStart); at != std::string_view::npos;
+         at = line.find(kMarkStart, at + 1)) {
         const auto paste = std::ranges::find_if(
-            pastes_, [line](const Paste& p) { return line.starts_with(p.mark); });
-        if (paste == pastes_.end()) {
-            out += kMarkStart;
-            line.remove_prefix(kMarkStart.size());
-        } else {
-            out += paste->text;
-            line.remove_prefix(paste->mark.size());
+            pastes_, [rest = line.substr(at)](const Paste& p) { return rest.starts_with(p.mark); });
+        if (paste != pastes_.end()) {
+            return std::pair{at, &*paste};
         }
     }
+    return std::nullopt;
+}
+
+std::string Pastes::expand(std::string_view line) const {
+    std::string out;
+    while (const auto found = find(line)) {
+        const auto& [at, paste] = *found;
+        out += line.substr(0, at);
+        out += paste->text;
+        line.remove_prefix(at + paste->mark.size());
+    }
+    return out += line;
+}
+
+std::string Pastes::expand_marked(std::string_view line) const {
+    constexpr std::string_view kBlanks = " \n";
+    const auto first = find(line);
+    if (!first) {
+        return std::string{line};
+    }
+    const auto after = line.substr(first->first + first->second->mark.size());
+    if (line.substr(0, first->first).find_first_not_of(kBlanks) == std::string_view::npos &&
+        after.find_first_not_of(kBlanks) == std::string_view::npos) {
+        return first->second->text;
+    }
+    std::string out;
+    while (const auto found = find(line)) {
+        const auto& [at, paste] = *found;
+        const auto before = line.substr(0, at);
+        out += before.substr(0, before.find_last_not_of(' ') + 1);
+        const auto number = static_cast<std::size_t>(paste - pastes_.data()) + 1;
+        out += std::format("{}<pasted #{}>\n{}{}</pasted #{}>",
+                           out.empty() || out.ends_with('\n') ? "" : "\n",
+                           number,
+                           paste->text,
+                           paste->text.empty() || paste->text.ends_with('\n') ? "" : "\n",
+                           number);
+        line.remove_prefix(at + paste->mark.size());
+        line.remove_prefix(std::min(line.find_first_not_of(' '), line.size()));
+        out += line.empty() || line.starts_with('\n') ? "" : "\n";
+    }
+    return out += line;
 }
 
 bool shows_whole(std::string_view text) noexcept {
-    constexpr std::size_t kLines = 10;
-    constexpr std::size_t kBytes = 1000;
+    constexpr std::size_t kLines = 3;
+    constexpr std::size_t kBytes = 400;
     return text.size() <= kBytes && line_count(text) <= kLines && !text.contains('\t') &&
            !text.contains(kMarkStart) && text::find_reordering(text) == std::string_view::npos;
 }

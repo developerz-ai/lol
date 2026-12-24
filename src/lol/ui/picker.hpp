@@ -2,6 +2,7 @@
 
 #include "lol/ui/error.hpp"
 #include "lol/ui/keys.hpp"
+#include "lol/ui/model_list.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
 
@@ -39,6 +40,8 @@ class Picker {
 public:
     // `numbered`: rows show 1…9 and a digit picks that row at once (`/resume`).
     Picker(std::string title, std::vector<std::string> items, bool numbered = false);
+    // Models in blocks, searched as people type them.
+    Picker(std::string title, ModelList models);
 
     FormState key(const Key& key);
 
@@ -46,7 +49,10 @@ public:
 
     [[nodiscard]] const std::string& query() const noexcept { return query_; }
 
-    [[nodiscard]] std::span<const std::size_t> matches() const noexcept { return matches_; }
+    [[nodiscard]] std::span<const std::size_t> matches() const noexcept { return found_.rows; }
+
+    // The most rows its list takes on a screen of so many.
+    [[nodiscard]] std::size_t most_rows(std::size_t screen_rows) const noexcept;
 
     [[nodiscard]] std::vector<std::string>
     render(std::size_t width, std::size_t max_rows, const Style& style) const;
@@ -56,10 +62,10 @@ private:
 
     std::string title_;
     std::vector<std::string> items_;
-    bool numbered_;
+    std::optional<ModelList> models_; // in place of `items_`
+    bool numbered_ = false;
     std::string query_;
-    std::vector<std::size_t> matches_;
-    std::size_t cursor_ = 0;
+    ModelList::Found found_; // what of them shows, and where the mark is
     std::optional<std::size_t> picked_;
 };
 
@@ -79,16 +85,6 @@ struct SessionSummary {
 [[nodiscard]] std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions,
                                                    std::size_t width);
 
-// One model a profile can serve; `/model` walks profile → provider → model.
-// NOLINTBEGIN(readability-redundant-member-init)
-struct ModelChoice {
-    std::string profile{};
-    std::string provider{};
-    std::string model{};
-};
-
-// NOLINTEND(readability-redundant-member-init)
-
 // Distinct values at `level` (0 profile, 1 provider, 2 model) among choices matching the picks
 // made at the levels before it, in first-seen order.
 [[nodiscard]] std::vector<std::string> level_options(std::span<const ModelChoice> choices,
@@ -100,10 +96,12 @@ struct ModelChoice {
 [[nodiscard]] std::expected<std::size_t, Error>
 run_picker(Screen& screen, KeySource& keys, Picker& picker, const Style& style);
 
-// `/model`: profile → provider → model; a level with one option is skipped.
+// `/model`: profile → provider → model; a level with one option is skipped. The models of a
+// provider that says whose they are show in blocks, under how each of `sources` stands.
 [[nodiscard]] std::expected<ModelChoice, Error> run_model_picker(Screen& screen,
                                                                  KeySource& keys,
                                                                  std::span<const ModelChoice> all,
+                                                                 std::span<const Source> sources,
                                                                  const Style& style);
 
 } // namespace lol::ui

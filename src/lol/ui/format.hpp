@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -26,6 +27,10 @@ namespace lol::ui::show {
 // Whole dollars, rounded, for tight spots: `$3`, `$120`; `<$1` below a dollar.
 [[nodiscard]] std::string money_short(double usd);
 
+// What a million tokens cost: `$2.50` · `$15` · `$0.075`: to the cent, below a dollar to a tenth
+// of one.
+[[nodiscard]] std::string price(double usd);
+
 // How long ago, for pickers: `just now` · `12 min ago` · `3 h ago` · `yesterday` · `5 days ago`.
 [[nodiscard]] std::string ago(std::chrono::seconds d);
 
@@ -34,5 +39,17 @@ namespace lol::ui::show {
 
 // Wall-clock `hh:mm` of a system time, local zone.
 [[nodiscard]] std::string clock_hm(std::chrono::system_clock::time_point t);
+
+// The same for a time ahead that may be another day's: `14:05` · `tomorrow 14:05` · `Mon 14:05` ·
+// `Jan 12 14:05`.
+[[nodiscard]] std::string day_hm(std::chrono::system_clock::time_point t,
+                                 std::chrono::system_clock::time_point now);
+
+// What another program or a model said, safe to print and on one row.
+[[nodiscard]] std::string one_line(std::string_view said);
+
+// Of facts joined with ` · `, most important first, the first ones that fit `cols` columns whole:
+// half a number would be a wrong one. Empty when not even one fits.
+[[nodiscard]] std::string whole_facts(std::string_view facts, std::size_t cols);
 
 } // namespace lol::ui::show

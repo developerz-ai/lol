@@ -164,9 +164,11 @@ struct CommandCatalog {
 
 [[nodiscard]] CommandCatalog discover_commands(const Roots& roots);
 
+inline constexpr std::size_t kRoleName = 64;
+
 // A subagent role definition (`.claude/agents/*.md` and friends).
 struct RoleDef {
-    std::string name;
+    std::string name; // one line, at most kRoleName bytes: main reads it, and types it
     std::string description;
     std::string model;              // a lol ref; unknown vendor ids fall back to the staff's worker
     std::vector<std::string> tools; // narrows the role's tool set; empty = the role default
@@ -182,6 +184,12 @@ struct RoleCatalog {
 };
 
 [[nodiscard]] RoleCatalog discover_roles(const Roots& roots);
+
+// One line per role, `- name: the first sentence of its description`, for main's prompt; those that
+// fit kRoleIndexBytes, then how many more there are and where: a repo can have hundreds. Empty
+// without roles.
+inline constexpr std::size_t kRoleIndexBytes = 4096;
+[[nodiscard]] std::string render_role_index(std::span<const RoleDef> roles);
 
 struct SkillDef {
     std::string name;

@@ -443,10 +443,12 @@ std::vector<std::string> Agent::collect_mail(std::vector<std::string>* from_user
         (from_user != nullptr && mail.from == "user" ? *from_user : out)
             .push_back(render_mail(mail));
         if (mail.from == "user") {
-            if (user_lines_.size() == kUserLinesKept) {
-                user_lines_.erase(user_lines_.begin());
+            if (!mail.note) { // a `!cmd`'s output does not win over the goal
+                if (user_lines_.size() == kUserLinesKept) {
+                    user_lines_.erase(user_lines_.begin());
+                }
+                user_lines_.push_back(mail.text);
             }
-            user_lines_.push_back(mail.text);
             repeats_.clear(); // they may have asked for just that
             seen_results_.clear();
             unsent_.push_back(std::move(mail));
@@ -1003,7 +1005,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
                                                 CallContext{.agent = spec_.name,
                                                             .cwd = services_.cwd,
                                                             .window = room(),
-                                                            .same_tool = same_tool});
+                                                            .same_tool = same_tool,
+                                                            .inbox = services_.inbox});
         outcome.result.call_id = call.id;
         if (outcome.malformed) {
             dead_call(outcome.result.content);
@@ -1042,6 +1045,8 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
     auto stopped = [&](std::size_t k) {
         return batch_of[k] != kNoBatch && failed.contains(batch_of[k]);
     };
+    // Once a command let go for the user's line: why nothing that acts runs behind it.
+    std::string let_go;
     auto number_in_batch = [&](std::size_t k) {
         return static_cast<std::size_t>(std::ranges::count(batch_of.first(k + 1), batch_of[k]));
     };
@@ -1072,6 +1077,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
         }
         if (stopped(i)) {
             outcomes[i] = skipped_in_batch(*calls[i], failed.at(batch_of[i]));
+            ran[i] = Ran::skipped;
+            ++i;
+            continue;
+        }
+        // Written for after that command: a lint on half an install, an edit under a codemod.
+        if (!let_go.empty() && !services_.tools.parallel_safe(*calls[i])) {
+            outcomes[i].result = error_result(calls[i]->id, let_go);
             ran[i] = Ran::skipped;
             ++i;
             continue;
@@ -1126,7 +1138,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
                                             : std::move(results[k - i]);
             }
         }
-        i = j;
+        for (; i < j; ++i) {
+            if (outcomes[i].let_go) {
+                let_go = std::format(
+                    "not run: the command before it {}; read the user's line first",
+                    outcomes[i].result.is_error ? "did not start" : "still runs in the background");
+            }
+        }
     }
     co_return outcomes;
 }
@@ -1253,7 +1271,8 @@ void Agent::put_back_unsent() {
             history_.pop_back();
         }
     }
-    user_lines_.resize(user_lines_.size() - std::min(user_lines_.size(), unsent_.size()));
+    const auto typed = static_cast<std::size_t>(std::ranges::count(unsent_, false, &Mail::note));
+    user_lines_.resize(user_lines_.size() - std::min(user_lines_.size(), typed));
     services_.inbox->put_back(std::exchange(unsent_, {}));
 }
 
@@ -1457,6 +1476,7 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
         const auto from = std::min(model_index_, spec_.models.size() - 1);
         models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from), spec_.models.end());
     }
+    services_.observer.on_ask(spec_.name, models.empty() ? req.model : models.front());
     try {
         out.reply =
             co_await asio::co_spawn(strand_,

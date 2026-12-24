@@ -527,6 +527,13 @@ std::expected<std::string, prompt::RenderError> system_prompt(const prompt::Libr
         instructions += "\nAgent files lol could not load:\n" + problems;
     }
     auto skills = imports::render_skill_index(project.skills.skills);
+    // With its heading, so that a repo without roles pays for no word of it.
+    if (const auto roles = imports::render_role_index(project.roles.roles); !roles.empty()) {
+        skills += "\n# Roles\nAgents this repo or the user made, for `task {role}`. A slice in the "
+                  "area of one goes to it, before a plain worker, because its file holds the rules "
+                  "of that area.\n" +
+                  roles;
+    }
     std::array vars{prompt::Var{"environment", environment},
                     prompt::Var{"project_instructions", instructions},
                     prompt::Var{"skills_index", skills},

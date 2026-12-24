@@ -176,11 +176,15 @@ void each_object(const boost::json::object& o, std::string_view key, Each each) 
     }
 }
 
-// Who answers for a gateway's model, and in which format to ask (multi-ai-router's rows:
-// `resolved_model` on an alias, `owned_by` = the provider of an account behind it,
-// `preferred_dialect`).
+// Who answers for a gateway's model, how that is billed and in which format to ask
+// (multi-ai-router's rows: `resolved_model` on an alias, `owned_by` = the provider of an account
+// behind it, `billing_classes`, `preferred_dialect`).
 void read_gateway_row(const boost::json::object& m, ModelInfo& info) {
     const auto owner = json::string_at(m, "owned_by");
+    info.source = gateway_word(owner);
+    const auto* classes = json::array_at(m, "billing_classes");
+    info.also_metered = contains(classes, "metered") &&
+                        (contains(classes, "subscription") || contains(classes, "free"));
     info.stands_for = json::string_at(m, "resolved_model");
     if (info.stands_for.empty() && !says_vendor(info.id) && says_vendor(owner)) {
         info.stands_for = owner;
@@ -231,7 +235,7 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
             info.reasoning = supported->get_bool();
         }
     }
-    info.billing = json::string_at(m, "billing_class");
+    info.billing = gateway_word(json::string_at(m, "billing_class"));
     if (!info.billing.empty()) {
         read_gateway_row(m, info);
     }
@@ -298,9 +302,10 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
 }
 
-// v3: a v2 list does not say which prices vary, so it is simply not read and is fetched again.
+// v4: a v3 list does not say whose accounts serve a model (v2: which prices vary), so it is simply
+// not read and is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:v3:{}:{}:{}",
+    return std::format("catalog:v4:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));
@@ -793,6 +798,12 @@ boost::json::value to_json(const ModelInfo& m) {
     if (!m.billing.empty()) {
         o["billing"] = m.billing;
     }
+    if (!m.source.empty()) {
+        o["source"] = m.source;
+    }
+    if (m.also_metered) {
+        o["also_metered"] = true;
+    }
     if (!m.stands_for.empty()) {
         o["stands_for"] = m.stands_for;
     }
@@ -820,6 +831,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .created = json::int_at(*o, "created").value_or(0),
                 .unfit = std::string{json::string_at(*o, "unfit")},
                 .billing = std::string{json::string_at(*o, "billing")},
+                .source = std::string{json::string_at(*o, "source")},
+                .also_metered = json::bool_at(*o, "also_metered"),
                 .stands_for = std::string{json::string_at(*o, "stands_for")},
                 .dialect = dialect_from_string(json::string_at(*o, "dialect"))};
     if (const auto* p = json::object_at(*o, "pricing")) {

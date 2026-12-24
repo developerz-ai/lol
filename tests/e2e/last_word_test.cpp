@@ -445,7 +445,7 @@ TEST_CASE("e2e: the end of a run tells what its shell lines hid, or that nobody 
     CHECK(done->exit.code == 0);
     const auto measured = last(done->out, "done").at("measured").as_object();
     CHECK(measured.at("unknown") ==
-          boost::json::parse(R"j(["make test (result hidden: make test || true)"])j"));
+          boost::json::parse(R"j(["make test (result hidden: || true)"])j"));
     CHECK(measured.at("prs") ==
           boost::json::parse(R"([{"number":7,"state":"merged",)"
                              R"("url":"https://github.com/acme/calc/pull/7"}])"));

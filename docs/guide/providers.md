@@ -23,11 +23,16 @@ url = "https://router.example.com"
 key = "$ROUTER_KEY"
 ```
 
-**What lol shows of the pool.** `/usage` has a line for it:
+**What lol shows of the pool.** `/usage` has it, by how each source is paid:
 ```
  account  router · pool 3/5 ready, 1 needs login
+ subscriptions
+   openai-oauth        2 of 2 ready          5h 38% used, resets 14:05 · week 61% · 1.2M tok today
+   zai                 1 of 2 ready          1 needs login
+ API
+   openrouter          cooling until 13:13   $3.10 today
 ```
-In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
+How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
 
 **When an account can't go on:**
 

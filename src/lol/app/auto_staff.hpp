@@ -45,12 +45,13 @@ public:
     // left out: a provider's list, or the scores. With too little to choose from the answer is
     // "main does it all", and the log says why; an Esc ends in that answer at once.
     [[nodiscard]] boost::asio::awaitable<agent::StaffPicks> pick(std::string main_ref);
+    // How capable the models are; nullopt when nobody can tell now. A cached copy answers at once.
+    [[nodiscard]] boost::asio::awaitable<std::optional<provider::ScoreIndex>> scores();
 
 private:
     // One provider's models; none when it lists nothing in time.
     [[nodiscard]] boost::asio::awaitable<std::vector<provider::ModelInfo>>
     listed(std::string provider);
-    [[nodiscard]] boost::asio::awaitable<std::optional<provider::ScoreIndex>> scores();
 
     AutoStaffDeps deps_;
 };

@@ -42,6 +42,8 @@ bool drop_images(provider::Messages& messages, std::string_view note);
 
 // First line of `text`, at most `max` bytes, cut on a character boundary.
 [[nodiscard]] std::string_view first_line(std::string_view text, std::size_t max = 160);
+// The same without the blanks and empty lines before it, to show: `…` says there is more.
+[[nodiscard]] std::string opening(std::string_view text, std::size_t max = 160);
 
 // Lower case, each run of whitespace one space: to find a quote again that somebody typed anew.
 [[nodiscard]] std::string folded(std::string_view text);

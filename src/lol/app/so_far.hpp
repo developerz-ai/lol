@@ -27,7 +27,8 @@ struct FileChange {
 struct PastCheck {
     std::string command;
     int exit = 0;
-    // Not empty: its line hid how it ended (`make test || true`), and `exit` is -1.
+    // Not empty: its line hid how it ended (`make test || true`), and `exit` is -1. Or the stop cut
+    // it off (`stopped after 3m`): cut_off() makes such a one, and was_cut_off() tells it.
     std::string hidden_by{};
 
     bool operator==(const PastCheck&) const = default;

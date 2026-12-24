@@ -1,0 +1,24 @@
+#pragma once
+
+#include "lol/ui/style.hpp"
+
+#include <cstddef>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace lol::app {
+
+// A command or a skill the project (or lol itself) brings as a file.
+struct FileCommand {
+    std::string name;
+    std::string takes; // its argument hint, "" = none
+    std::string does;  // its description, whole
+};
+
+// `/help`: every command with what it does, one row each, lol's own by what they are for, then
+// `files`; the keys last. No row is wider than `width`: a description is cut, a name never is.
+[[nodiscard]] std::vector<std::string>
+help_rows(std::span<const FileCommand> files, std::size_t width, const ui::Style& style);
+
+} // namespace lol::app

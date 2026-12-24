@@ -30,7 +30,7 @@ Most errors come with a `fix:` line. Try that first.
 
 **It goes in the wrong direction.** Press Esc and write what is wrong. The run goes on from there.
 
-**It seems stuck.** Look at the agent rows: a long test run shows there with its time. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
+**It seems stuck.** Look at the agent rows: they say what each agent does and since when, `bash make test · 3m`. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
 
 **It stopped and said why.** Fix what it names, then type "go on", or `lol -c` if you have left. Nothing that was finished is lost.
 

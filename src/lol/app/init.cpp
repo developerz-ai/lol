@@ -1,6 +1,7 @@
 #include "lol/app/init.hpp"
 
 #include "lol/net/url.hpp"
+#include "lol/ui/model_list.hpp"
 #include "lol/ui/pastes.hpp"
 
 #include <termios.h>
@@ -9,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -363,30 +363,6 @@ std::span<const Preset> presets() {
 
 namespace {
 
-// A model's version as its id spells it: "claude-opus-4-8" is {4, 8}, "gpt-6.3-astra" {6, 3}. A
-// number of three digits and more is a date, with the month and day behind its year
-// ("gpt-5-2025-08-07" is {5}); one before b, k or m is a size ("120b", "32k").
-std::vector<int> version_of(std::string_view id) {
-    std::vector<int> out;
-    bool date = false;
-    for (std::size_t at = 0; at < id.size();) {
-        const auto from = id.find_first_of("0123456789", at);
-        if (from == std::string_view::npos) {
-            break;
-        }
-        const auto to = std::min(id.find_first_not_of("0123456789", from), id.size());
-        const bool size = to < id.size() && std::string_view{"bkm"}.contains(id[to]);
-        date = to - from == 4 || (date && to - from == 2 && from == at + 1);
-        int n = 0;
-        if (to - from < 3 && !size && !date) {
-            std::from_chars(id.data() + from, id.data() + to, n); // at most two digits: it parses
-            out.push_back(n);
-        }
-        at = to;
-    }
-    return out;
-}
-
 // What a model is for, as its id says it: general work, or a small one (or a rate variant of
 // one, `:free`), or another trade.
 enum class Trade : std::uint8_t { work, small, other };
@@ -419,8 +395,8 @@ std::string suggest_default(std::span<const std::string> models) {
     // The newest, then the plain id: "opus-4-8" before the dated "opus-4-8-20261101", which is the
     // same one pinned.
     const auto better = [](const std::string& a, const std::string& b) {
-        const auto left = version_of(a);
-        const auto right = version_of(b);
+        const auto left = ui::model_version(a);
+        const auto right = ui::model_version(b);
         return left != right ? left > right : std::pair{a.size(), a} < std::pair{b.size(), b};
     };
     // Families in order of coding strength as of the spec, then a model of none of them. A small

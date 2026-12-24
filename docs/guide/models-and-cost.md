@@ -15,7 +15,31 @@ You need not choose: without a choice lol starts on the newest model of the stro
 model: glm → work/glm-5.4 · saved as the default
 staff: every role on glm-5.4
 ```
-Part of a name is enough. `/model` alone opens a list, and `lol models` prints it. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+Part of a name is enough. `/model` alone opens a list. Behind a router it says whose accounts serve a model, what is left of them, and what each model holds and costs:
+```
+ /model · model  ❯                                    intel: Epoch AI, CC BY 4.0
+                model                      context   $ in / out per M      intel
+   subscription · openai-oauth · 2 of 2 ready · 5h 38% used, resets 14:05
+ ▸ ✓ gpt        gpt-6.2-sol                   400k   sub ($1.25 / $10)       168
+   subscription · zai · cooling until 13:13
+     glm        glm-5.4                       200k   sub ($0.60 / $2.20)     157
+   API · openrouter · 2 of 2 ready · $3.10 today
+     claude     …/claude-opus-5.5               1M   $5 / $25                171
+```
+`sub` means that your plan pays; the price beside it is what the API would ask. `intel` is a public capability score, higher is better. Type to search, words in any order: `glm`, `opus 5.5`, `free qwen`, `sub`, `cheap`. A provider with hundreds of models, like OpenRouter, shows the best of each family until you type.
+
+`lol models` prints the plain list. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+
+## How much it thinks
+lol picks that by model and role. For a hard bug you can ask for more, for routine edits for less, also while it works. `/effort` opens a slider; ←/→ moves it, Enter takes it:
+```
+ Effort · gpt-6.2-sol
+   Faster                       Smarter
+   ─▲──────────────────────────────────
+   auto    off    low    medium    high
+   the default: low on gpt-6.2-sol, more for judges
+```
+`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. Some vendors know fewer levels and take the nearest.
 
 ## What a task costs
 What your provider charges for the tokens. Five small tasks on real Python projects, one run each, all on GLM 5.1 (2026-12-16, an early lol):
@@ -107,6 +131,6 @@ fix: pick a model with a known price (lol models), or cap with --max-turns
 - A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
-When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. By default that is at 70 % of a window over 500k tokens, and when it is full on a smaller one. `/compact` does it now. `/autocompact` opens a slider for it, from 50 % to never, that says at how many tokens each step is; what you take holds for every session from now on, and `auto` is the default again.
 
 Vendors keep a conversation for a while and charge a tenth for what they still have. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.

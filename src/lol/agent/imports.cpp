@@ -4,6 +4,7 @@
 #include "lol/agent/files.hpp"
 #include "lol/agent/frontmatter.hpp"
 #include "lol/agent/glob.hpp"
+#include "lol/agent/history.hpp"
 #include "lol/tools/mcp/config.hpp"
 #include "lol/tools/skill.hpp"
 
@@ -1028,6 +1029,25 @@ const RoleDef* RoleCatalog::find(std::string_view name) const {
     return it == roles.end() ? nullptr : &*it;
 }
 
+namespace {
+
+// What a role file calls itself, as a list and `task {role}` can hold it: a quoted name may have
+// line breaks in it, and be of any length.
+std::string role_name(std::string_view said) {
+    std::string out;
+    for (const char c : said) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte > ' ' && byte != 0x7F) {
+            out += c;
+        } else if (!out.empty() && out.back() != ' ') {
+            out += ' ';
+        }
+    }
+    return std::string(trim(utf8_prefix(out, kRoleName)));
+}
+
+} // namespace
+
 RoleCatalog discover_roles(const Roots& roots) {
     RoleCatalog cat;
     auto& roles = cat.roles;
@@ -1040,7 +1060,10 @@ RoleCatalog discover_roles(const Roots& roots) {
             }
             auto fm = parse_frontmatter(*text);
             RoleDef role;
-            role.name = fm.get("name").value_or(without(f.stem().string(), strip));
+            role.name = role_name(fm.get("name").value_or(""));
+            if (role.name.empty()) {
+                role.name = role_name(without(f.stem().string(), strip));
+            }
             if (std::ranges::find(roles, role.name, &RoleDef::name) != roles.end()) {
                 continue; // first wins: project before user, .claude before .opencode
             }
@@ -1063,6 +1086,38 @@ RoleCatalog discover_roles(const Roots& roots) {
         }
     }
     return cat;
+}
+
+namespace {
+
+// Descriptions are written to be matched, with examples and lists of words: main's prompt takes
+// what the role is, which stands first.
+std::string first_sentence(std::string_view text) {
+    constexpr std::size_t kMost = 160;
+    text = trim(text);
+    text = text.substr(0, text.find('\n'));
+    if (const auto dot = text.find(". "); dot != std::string_view::npos) {
+        text = text.substr(0, dot + 1);
+    }
+    return text.size() <= kMost ? std::string(text) : std::string(utf8_prefix(text, kMost)) + "…";
+}
+
+} // namespace
+
+std::string render_role_index(std::span<const RoleDef> roles) {
+    std::string out;
+    std::size_t left = 0;
+    std::string where; // the first that did not fit
+    for (const auto& role : roles) {
+        const auto what = first_sentence(role.description);
+        const auto line = std::format("- {}{}{}\n", role.name, what.empty() ? "" : ": ", what);
+        if (out.size() + line.size() <= kRoleIndexBytes) {
+            out += line;
+        } else if (left++ == 0) {
+            where = fs::path(role.path).parent_path().string();
+        }
+    }
+    return left == 0 ? out : out + std::format("- +{} more, in {}\n", left, where);
 }
 
 // ---- skills ----------------------------------------------------------------------------------

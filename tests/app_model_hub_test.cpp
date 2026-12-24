@@ -1758,6 +1758,25 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     // A spawner's choice always wins, off included: said, since left out it would think anyway.
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "worker:1", provider::Reasoning::low) == "low");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off) == "none");
+
+    // `/effort`: main and the workers think that much, from the next request on.
+    const std::string glm = "openrouter/z-ai/glm-5.3";
+    hub.set_effort(R::high);
+    CHECK(sent_reasoning(glm, "main") == "high");
+    CHECK(sent_reasoning(glm, "worker:1") == "high");
+    CHECK(sent_reasoning(glm + ":free", "main").empty()); // it cannot think
+    CHECK(sent_reasoning(glm, "worker:1", R::low) == "low");
+    hub.set_effort(R::off);
+    CHECK(sent_reasoning(glm, "main") == "none");
+    CHECK(sent_reasoning(glm, "judge") == "high"); // a judge keeps at least its own
+    CHECK(sent_reasoning(glm, "review:src/net") == "high");
+    hub.set_effort(std::nullopt);
+    CHECK(sent_reasoning(glm, "main") == "medium");
+
+    const app::ModelRef ref{.provider = "openrouter", .model = "z-ai/glm-5.3"};
+    CHECK(hub.thinks(ref) == true);
+    CHECK(hub.thinks({.provider = "openrouter", .model = "z-ai/glm-5.3:free"}) == false);
+    CHECK_FALSE(hub.thinks({.provider = "openrouter", .model = "never/listed"}).has_value());
 }
 
 TEST_CASE("failover: words set from one thread while agents read their chains on others",

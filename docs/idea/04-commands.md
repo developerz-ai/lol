@@ -1,4 +1,4 @@
-# 04 — The five commands
+# 04 — Commands
 
 Prompts live in `prompts/commands/*.md`, embedded in the binary. lol's own commands are **never overridden**: `/feature`, `/planx`, `/goal` and `/init` are always the built-in. A repo's own `.claude/commands/feature.md` or `planx.md` (any command file named like one of lol's commands, housekeeping included) is reached as `/lfeature`, `/lplanx`, `l` for local, and gets lol's doctrine footer (`/lfeature` and `/lgoal` are judged). `/init` does not write them: the repo's gate goes in `CLAUDE.md`, which the built-in reads.
 
@@ -100,8 +100,20 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 - The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
 - A finished session resumes as a plain conversation with all its context.
 
+## `/effort [auto | off | low | medium | high]` — how much it thinks
+lol picks the thinking by model and role ([02](02-providers-and-profiles.md) § Reasoning). `/effort high` is for the hard part, `/effort low` for routine edits: it holds for main and the workers from their next request on, a run in flight included, until lol exits, and stands beside the model under the prompt (`gpt-6.2-sol (high)`). `auto` is lol's pick again. Alone it is a slider, ←/→ and Enter, that says which level is the default here:
+```
+ Effort · gpt-6.2-sol
+   Faster                       Smarter
+   ─▲──────────────────────────────────
+   auto    off    low    medium    high
+   the default: low on gpt-6.2-sol, more for judges
+ ←/→ choose · Enter takes it · Esc leaves it
+```
+A level goes only to a model whose provider or the public catalog says that it can think; for another one lol says that none is sent. Judge, plan and review keep at least their own level, and what main chose for one subagent wins ([decision 025](../decisions/025-effort.md)).
+
 ## `/model [ref]` — pick once, every role follows
-`/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
+`/model` opens a picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The models stand in blocks by whose accounts serve them and how that is paid (subscriptions, API, free), under how each source stands now, families together, each with its context, price and capability score; what is typed searches them ([10 § The model list](10-ui.md)). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
 **`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. By default lol picks them from the same profile, by capability and price (auto staff, below): main is the boss, the plan role gets the strongest model, workers a cheap capable one; one model in the profile, no list, or no scores → every role runs on main.
 

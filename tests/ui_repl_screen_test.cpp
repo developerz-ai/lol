@@ -60,7 +60,7 @@ public:
         V lines;
         asks_ = input.text == "ask";
         leaves_ = input.text == "clear";
-        if (input.text.starts_with("count ")) {
+        if (input.text.starts_with("count")) {
             lines.push_back(std::format("{} bytes", input.text.size()));
         } else if (input.text.starts_with(kPrint)) {
             for (int i = 1; i <= std::stoi(input.text.substr(kPrint.size())); ++i) {
@@ -508,12 +508,13 @@ TEST_CASE("ui repl: the history has a message once, and a long paste as its mark
     const std::string mark = "❯ count [pasted\u00a0#1:\u00a020\u00a0lines]";
     REQUIRE(window.shows(sent + prompt({mark})));
     window.type("\r");
-    const auto counted = sent + V{"", mark, "146 bytes"};
+    // `count`, the 140 bytes of the paste, and around it the lines `<pasted #1>`, `</pasted #1>`.
+    const auto counted = sent + V{"", mark, "170 bytes"};
     REQUIRE(window.shows(counted + prompt({"❯"})));
     window.type(kUpKey);
     REQUIRE(window.shows(counted + prompt({mark})));
     window.type(" x\r");
-    const auto twice = counted + V{"", mark + " x", "148 bytes"};
+    const auto twice = counted + V{"", mark + " x", "172 bytes"};
     REQUIRE(window.shows(twice + prompt({"❯"})));
 
     // The next session of the process goes on with it, marks and all.

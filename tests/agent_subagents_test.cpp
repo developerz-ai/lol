@@ -1,5 +1,6 @@
 #include "lol/agent/claims.hpp"
 #include "lol/agent/compact.hpp"
+#include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/subagents.hpp"
 #include "lol/agent/tree_audit.hpp"
@@ -469,6 +470,76 @@ TEST_CASE("task: overlapping file sets are refused at spawn", "[agent][subagents
     CHECK(out.result.is_error);
     CHECK(out.result.content == "files_owned src/net/** overlaps src/** held by worker:src; two "
                                 "agents never write one file");
+}
+
+TEST_CASE("task: a repo's role is its own name; the next one of it says what it holds",
+          "[agent][subagents]") {
+    Hive_ h;
+    const auto role = [](std::string name) {
+        return imports::RoleDef{.name = std::move(name),
+                                .description = "",
+                                .model = "",
+                                .tools = {},
+                                .body = "You know this area.",
+                                .path = ""};
+    };
+    // `main`: a member of that name would read main's mail. `explore`: one of lol's own.
+    h.roles.roles = {role("ui-terminal"), role("UI Expert"), role("main"), role("explore")};
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto names =
+        with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+            std::vector<std::string> v;
+            for (const auto& args : std::vector<boost::json::object>{
+                     {{"role", "ui-terminal"}, {"prompt", "x"}, {"files_owned", {"src/ui/**"}}},
+                     {{"role", "ui-terminal"}, {"prompt", "x"}, {"files_owned", {"src/app/**"}}},
+                     {{"role", "ui-terminal"}, {"prompt", "x"}, {"files_owned", {"src/app/**"}}},
+                     {{"id", "ui-terminal"}, {"prompt", "go on"}},
+                     {{"id", "ui-terminal:src/app"}, {"prompt", "go on"}},
+                     {{"role", "UI Expert"}, {"prompt", "x"}, {"files_owned", {"src/ui/**"}}},
+                     {{"role", "main"}, {"prompt", "x"}, {"files_owned", {"src/ui/**"}}},
+                     {{"role", "explore"}, {"prompt", "map auth"}}}) {
+                const auto r = co_await task(hive, args);
+                v.push_back(r.result.content.substr(6, r.result.content.find(" · ") - 6));
+            }
+            co_return v;
+        });
+    // Failure first: `ui-terminal:src/ui`, on every row of the screen.
+    CHECK(names == std::vector<std::string>{"ui-terminal",
+                                            "ui-terminal:src/app",
+                                            "ui-terminal:src/app:1",
+                                            "ui-terminal",
+                                            "ui-terminal:src/app",
+                                            "UI-Expert",
+                                            "main:src/ui",
+                                            "explore:auth"});
+}
+
+TEST_CASE("task: a role by its bare name gets mail while it works", "[agent][subagents]") {
+    Hive_ h;
+    h.roles.roles.push_back(imports::RoleDef{.name = "ui-terminal",
+                                             .description = "",
+                                             .model = "",
+                                             .tools = {},
+                                             .body = "",
+                                             .path = ""});
+    std::vector<std::string> names;
+    std::expected<std::string, std::string> sent = std::unexpected("not sent");
+    h.tools.add("bash", [&](const auto& c, const auto&) {
+        names = h.post.names(); // what the REPL knows `@name` by
+        sent = h.post.send("user", "ui-terminal", "use the pool");
+        return ok(c, "exit=0 (1 ms)");
+    });
+    h.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return req.messages.size() == 1 ? calls({call("b", "bash", {{"command", "ls"}})})
+                                        : say("Status: done, told: " + last_text(req));
+    });
+    const auto said = with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<CallOutcome> {
+        co_return co_await task(hive, {{"role", "ui-terminal"}, {"prompt", "x"}});
+    });
+    CHECK(names == std::vector<std::string>{"ui-terminal"});
+    CHECK(sent == "delivered at ui-terminal's next tool boundary");
+    INFO(said.result.content);
+    CHECK(said.result.content.contains("use the pool"));
 }
 
 TEST_CASE("task: a member's system prompt is prompts/subagent.md with its own model",
@@ -1259,6 +1330,44 @@ TEST_CASE("audit: a patch to the index alone is a change, in a checkout of any n
     CHECK(changed().empty());
 }
 
+TEST_CASE("audit: a file another agent edited and let go is theirs, and a lost edit is named",
+          "[agent][subagents]") {
+    TempDir dir;
+    FakeShell shell;
+    shell.on("git rev-parse", 1, "");
+    Ownership own(dir.path());
+    REQUIRE(own.claim("worker:src/ui", {"docs/10-ui.md", "docs/11-next.md", "docs/13-back.md"}));
+    REQUIRE(own.claim("worker:docs", {"docs/**"}));
+    for (const auto* name : {"10-ui.md", "11-next.md", "12-mine.md", "13-back.md"}) {
+        const auto path = dir.write(std::format("docs/{}", name), "new");
+        if (own.authorize("worker:src/ui", path)) {
+            own.landed("worker:src/ui", path, entry_fingerprint(path));
+        }
+    }
+    // A worktree's worker, whose worktree is gone since: nothing of the checkout.
+    REQUIRE(own.claim("worker:auth", {".claude/worktrees/auth"}));
+    REQUIRE(own.authorize("worker:auth", ".claude/worktrees/auth/a.cpp"));
+    own.landed("worker:auth", ".claude/worktrees/auth/a.cpp", 1);
+    // Commands of worker:docs: a formatter, and `git checkout`, after which git lists nothing.
+    dir.write("docs/11-next.md", "formatted");
+    dir.write("docs/13-back.md", "old");
+    own.release("worker:src/ui"); // it ends first: its paths are worker:docs' from here on
+    REQUIRE(own.owner_of("docs/11-next.md") == "worker:docs");
+    const TreeState before{
+        .top = dir.path(), .head = {}, .files = {}, .staged = {}, .unstaged = {}};
+    auto after = before;
+    after.files = {{"docs/10-ui.md", 1}, {"docs/11-next.md", 1}, {"docs/12-mine.md", 1}};
+    const auto changes = run_async(
+        [&](auto) { return changes_between(shell, own, "worker:docs", true, before, after, 0); });
+    CHECK(changes.inside == std::vector<std::string>{"docs/12-mine.md"});
+    // Failure first: `inside`, as what worker:docs left, and nobody heard that an edit was gone.
+    REQUIRE(changes.outside.size() == 2);
+    CHECK(changes.outside[0].path == "docs/11-next.md");
+    CHECK(changes.outside[0].owner == "worker:src/ui");
+    CHECK(changes.outside[1].path == "docs/13-back.md");
+    CHECK(changes.outside[1].owner == "worker:src/ui");
+}
+
 TEST_CASE("task: files a command changed outside the set are reported", "[agent][subagents]") {
     Hive_ h;
     h.provider.respond([&](const auto& req) -> FakeProvider::Reply {
@@ -1308,7 +1417,8 @@ TEST_CASE("ownership: main writes anything unclaimed, never into a claim", "[age
           "\"text\": \"need README.md changed: <the change>\"}");
     CHECK(own.roster("worker:a") == "worker:b: docs/*.md");
     CHECK_FALSE(own.claim("worker:c", {"docs/x.md"}));
-    CHECK_FALSE(own.claim("worker:d", {"src"}));
+    CHECK(own.claim("worker:d", {"src"}) == "src/a/** stays with worker:a"); // the rest is free
+    own.release("worker:d");
     CHECK(own.claim("worker:e", {"tests/**"}));
     own.release("worker:a");
     CHECK(own.check_write("main", "src/a/x.cpp"));

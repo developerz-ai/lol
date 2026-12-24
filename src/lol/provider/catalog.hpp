@@ -71,6 +71,12 @@ struct ModelInfo {
     // How a gateway bills the key for it: "subscription", "metered", "free"; empty = not said. A
     // subscription's price is what the same tokens would cost metered, not what is paid.
     std::string billing{};
+    // Whose accounts serve it behind a gateway (`owned_by`: "openai-oauth", "zai"), as the pool
+    // names them (PoolSource::id). Empty in any other list: there `owned_by` is anybody's word.
+    std::string source{};
+    // Metered accounts may serve it beside a subscription or free ones, and then it costs money;
+    // `billing` says who serves it now.
+    bool also_metered = false;
     // What a gateway says answers for the id where the id alone would mislead: the model an alias
     // stands for ("sonnet", "coder"), else the seller behind a name that says no vendor. Empty:
     // the id says it (Request::stands_for).
