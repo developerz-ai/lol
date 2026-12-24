@@ -52,9 +52,26 @@ test("a step of the spinner or a clock is a frame every few seconds only", () =>
     screen(3100, ["❯ fix", "done"], "⠴ 4s"),
     screen(3200, ["❯ fix", "done"], "⠴ 5s"), // the last one is what stays
   ], "fix", 10);
-  expect(s.frames.map(([at]) => at)).toEqual([0, 3000, 3100, 3200]);
+  expect(s.frames.map(([at]) => at)).toEqual([0, 3000, 3100]);
+  expect(s.rows[s.frames.at(-1)?.at(-1) as number]).toBe("⠴ 5s");
   expect(s.rows.some((row) => /[⠙⠹]/.test(row))).toBe(false); // nor a row of the page
   expect(pace(s, 260, 30)[0]).toBe(30);
+});
+
+test("at work, what the live rows say for a blink is no frame, nor a row of the page", () => {
+  const s = cut([
+    screen(0, [], "❯ f"), // each letter typed is one
+    screen(60, [], "❯ fi"),
+    screen(120, ["❯ fix"], "one"),
+    screen(180, ["❯ fix"], "two"),
+    screen(300, ["❯ fix"], "three"),
+    screen(420, ["❯ fix"], "four"),
+    screen(480, ["❯ fix", "done"], "five"), // a new line always is
+  ], "fix", 10);
+  expect(s.frames.map(([at, shown, ...live]) => [at, shown, s.rows[live.at(-1) as number]])).toEqual([
+    [0, 0, "❯ f"], [60, 0, "❯ fi"], [120, 1, "three"], [420, 1, "four"], [480, 2, "five"],
+  ]);
+  expect(s.rows).not.toContain("two");
 });
 
 describe("the recording on the landing page", () => {
