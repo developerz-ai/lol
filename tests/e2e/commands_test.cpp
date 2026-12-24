@@ -62,8 +62,10 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     repl.type("/effort hi");
     CHECK(repl.shows("/effort hi: it takes auto, off, low, medium or high"));
     repl.type("/effort high");
-    CHECK(repl.shows("thinking: high until you leave lol"));
-    CHECK(repl.shows("(high)")); // beside the model, under the prompt
+    // Its list does not say that it thinks, so nothing is sent, and the prompt claims nothing.
+    CHECK(
+        repl.shows("thinking: high until you leave lol · nobody says that claude-e2e-1 can think"));
+    CHECK_FALSE(repl.out().contains("(high)"));
     repl.type("/autocompact 50%");
     CHECK(repl.shows("autocompact: 50% · at "));
     repl.mark();
@@ -117,6 +119,7 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
 
 TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", "[e2e]") {
     ScriptedModel model = answers({"first answer", "second answer"});
+    model.reasons();
     Repl repl{model};
     repl.start();
     repl.type("OLD-GOAL say hello");
@@ -126,7 +129,7 @@ TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", 
     repl.mark();
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
-    CHECK(repl.shows("(high)")); // set for this lol, not for the session
+    CHECK(repl.shows("(high)")); // beside the model: set for this lol, not for the session
     repl.mark();
     repl.type("NEW-GOAL say hello");
     REQUIRE(repl.done());
