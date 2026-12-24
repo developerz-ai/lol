@@ -7,7 +7,7 @@
 
 import { join } from 'node:path';
 import { flagRepo, flagString, onlyFlags, parseArgs, parseDuration } from './lib/args';
-import { isDzReview, parseDzReview } from './lib/dz';
+import { type DzReview, isDzReview, parseDzReview, standsOn } from './lib/dz';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, shutdown, usage } from './lib/exit';
 import { actionsJob, type FailedJob, Gh, needGh, withRepo } from './lib/gh';
@@ -190,10 +190,27 @@ async function facts(deps: Deps, pr: number, watched: Watched, tries = 3): Promi
     required: deps.required,
     requireDz: deps.requireDz,
     dzBody,
-    dz: dzReview === undefined ? undefined : parseDzReview(dzReview.body, dzReview.state),
+    dz: dzReview === undefined ? undefined : await dzVerdict(deps, pr, dzReview),
     unresolvedThreads: threads.filter((t) => !t.resolved).length,
     waitedMs,
   };
+}
+
+/** The review's own verdict, or that of the earlier one it says still stands: GitHub's state too. */
+async function dzVerdict(
+  deps: Deps,
+  pr: number,
+  review: { body: string; state: string },
+  hops = 5, // main came in that often with nothing else pushed; more is nobody's branch
+): Promise<DzReview | undefined> {
+  const own = parseDzReview(review.body, review.state);
+  const before = standsOn(review);
+  if (own === undefined || before === undefined || hops === 0) return own;
+  const read = await deps.gh.latestReview(pr, DZ_LOGIN, (body) =>
+    Boolean(parseDzReview(body, 'COMMENTED')?.head.startsWith(before)),
+  );
+  const stands = read === undefined ? undefined : await dzVerdict(deps, pr, read, hops - 1);
+  return stands === undefined ? own : { ...stands, head: own.head };
 }
 
 function summary(deps: Deps, f: PrFacts, status: Status, note?: string): void {
