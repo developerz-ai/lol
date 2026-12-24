@@ -94,8 +94,15 @@ describe('path → legs', () => {
     const started = runs.flatMap((run) =>
       [...run.matchAll(/(?:^|[\s(])((?:bin|ci|scripts)\/[\w.-]+)/g)].map((m) => m[1] ?? ''),
     );
+    // bin/test is a wrapper: exec bun "$(dirname "$0")/../scripts/test.ts"
+    const wrapped = started.flatMap((script) =>
+      [...(read(script) ?? '').matchAll(/^exec bun .*\/(scripts\/[\w.-]+\.ts)/gm)].map(
+        (m) => m[1] ?? '',
+      ),
+    );
     expect(started).toContain('bin/test');
-    expect(started.filter((script) => !gate.has(script))).toEqual([]);
+    expect(wrapped).toContain('scripts/test.ts');
+    expect([...started, ...wrapped].filter((script) => !gate.has(script))).toEqual([]);
   });
 
   test('prompts and skills are compiled in: they stay code', () => {
