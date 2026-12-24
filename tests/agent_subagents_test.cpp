@@ -1164,7 +1164,8 @@ TEST_CASE("task: a model version main made up is the family the user named, and 
     REQUIRE(asked.size() == 2);
     CHECK(asked[0].model == "or/glm-5.4"); // failure first: it ran on the version made up
     CHECK(asked[1].model == "or/kimi-k3");
-    CHECK(out.starts_with("or/glm-4.6 is no version the user named: glm → or/glm-5.4\n"));
+    CHECK(out.starts_with("or/glm-4.6 is no version the user named: glm → or/glm-5.4 "
+                          "(name it again to keep it)\n"));
     CHECK_FALSE(out.substr(out.find("\n--\n")).contains("no version"));
 }
 

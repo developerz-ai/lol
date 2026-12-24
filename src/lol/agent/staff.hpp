@@ -148,6 +148,10 @@ public:
 
     // The user's words, as main reads them: every message and line of the conversation.
     void heard(std::string_view text);
+    // The project's instructions, all of them: a version named there is no guess either.
+    void instructed(std::string text);
+    // Main has read the answers to its last calls.
+    void main_step();
 
     struct Named {
         std::string ref;
@@ -156,8 +160,9 @@ public:
     };
 
     // The model main means by `name`. A version that neither the user nor lol ever said is main's
-    // guess: the family is looked up as the user said it (UserWords).
-    [[nodiscard]] std::expected<Named, std::string> named(std::string_view name) const;
+    // guess: the family is looked up as the user said it (UserWords), once. Named again after
+    // main read that, it stands: main may know better ("the cheapest glm").
+    [[nodiscard]] std::expected<Named, std::string> named(std::string_view name);
     // Reads the providers' lists when named() needs them for one of `names`: a full ref needs none.
     [[nodiscard]] boost::asio::awaitable<void> read_lists_for(std::string names) const;
 
@@ -178,7 +183,7 @@ private:
     boost::asio::awaitable<CallOutcome> answer(provider::ToolCall call);
     // How to look up `name` without main's guess of its version; nothing when it guessed none.
     [[nodiscard]] std::optional<UserWords::Reading> without_guess(std::string_view name) const;
-    // lol named this model to main: on the staff, on the short list, or as a set_models answer.
+    // Main knows of this model from lol: the staff, the short list, or an answer to a call.
     [[nodiscard]] bool told(std::string_view name) const;
 
     // Puts `lineup` in `role`, "all" for every role.
@@ -207,7 +212,8 @@ private:
     std::vector<std::string> worked_;
     std::map<std::string, std::size_t, std::less<>> next_; // per role: the mix's next seat
     UserWords words_;
-    std::vector<std::string> answered_; // the refs set_models answered with
+    std::vector<std::string> answered_; // what set_models answered with, and corrected guesses
+    std::vector<std::string> guesses_;  // corrected since main's last step
 };
 
 } // namespace lol::agent

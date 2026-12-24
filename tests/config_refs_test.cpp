@@ -173,6 +173,29 @@ TEST_CASE("refs: the exact name wins over a longer one, however the vendor is sp
     CHECK_FALSE(resolve("glm 6.4", providers, "").has_value());
 }
 
+TEST_CASE("refs: a date is no part of the version in front of it", "[config][refs]") {
+    const std::vector<CatalogProvider> providers{
+        {.name = "openrouter",
+         .profile = "",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "deepseek/deepseek-v4.1-flash-1214", .created = 90},
+                    {.id = "deepseek/deepseek-v4.1-flash-1017", .created = 80},
+                    {.id = "deepseek/deepseek-v4-pro-0813", .created = 70},
+                    {.id = "deepseek/deepseek-v4-flash-0731", .created = 60},
+                    {.id = "qwen/qwen3-235b-a22b-2507", .created = 50}}}};
+    // Failure first: "no model matches", as the id has a word between the two.
+    for (const auto& [name, id] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"deepseek v4 0731", "deepseek/deepseek-v4-flash-0731"},
+             {"deepseek v4 0813", "deepseek/deepseek-v4-pro-0813"},
+             {"deepseek v4.1 1017", "deepseek/deepseek-v4.1-flash-1017"},
+             {"qwen3 2507", "qwen/qwen3-235b-a22b-2507"}}) {
+        INFO(name);
+        const auto found = resolve(name, providers, "");
+        REQUIRE(found.has_value());
+        CHECK(found->model == id);
+    }
+}
+
 TEST_CASE("refs: a full ref that a provider lacks falls back to an exact id only",
           "[config][refs]") {
     const std::vector<CatalogProvider> providers{

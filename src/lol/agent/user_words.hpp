@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lol::agent {
 
@@ -13,6 +14,10 @@ class UserWords {
 public:
     // One message or line of the user's, as main reads it.
     void heard(std::string_view text);
+
+    // The project's instructions, in place of the ones before. A version may be said in them; what
+    // family the user means may not.
+    void instructed(std::string text) { rules_ = std::move(text); }
 
     // How to look a model up instead of by its guessed version.
     struct Reading {
@@ -27,6 +32,7 @@ public:
 
 private:
     std::string text_; // newest last
+    std::string rules_;
 };
 
 } // namespace lol::agent

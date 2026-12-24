@@ -244,9 +244,9 @@ bool all_tokens(std::string_view name, std::string_view id) {
     const auto have = tokens(id);
     const auto vendor = id_prefix_terms(id);
     const auto wanted = tokens(name);
-    // "k3.1" is k3, 1: one version. "70b" is a size, wherever it stands.
+    // "k3.1" is k3, 1: one version. "70b" is a size and "0731" a date, wherever they stand.
     const auto goes_on = [](const std::string& t) {
-        return is_digit(t.front()) && t.back() != 'b';
+        return is_digit(t.front()) && t.back() != 'b' && std::ranges::count_if(t, is_digit) < 3;
     };
     for (auto at = wanted.begin(); at != wanted.end();) {
         const bool version = std::ranges::any_of(*at, is_digit) && at->back() != 'b';

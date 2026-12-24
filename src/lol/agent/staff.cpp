@@ -457,6 +457,17 @@ void StaffBoard::heard(std::string_view text) {
     words_.heard(text);
 }
 
+void StaffBoard::instructed(std::string text) {
+    const std::scoped_lock lock(mu_);
+    words_.instructed(std::move(text));
+}
+
+void StaffBoard::main_step() {
+    const std::scoped_lock lock(mu_);
+    std::ranges::move(guesses_, std::back_inserter(answered_));
+    guesses_.clear();
+}
+
 bool StaffBoard::told(std::string_view name) const {
     const auto is = [&](std::string_view ref) { return same_model(ref, name); };
     const auto on = [&](const Staff& staff) {
@@ -474,7 +485,7 @@ std::optional<UserWords::Reading> StaffBoard::without_guess(std::string_view nam
     return told(name) ? std::nullopt : words_.without_guess(name);
 }
 
-std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view name) const {
+std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view name) {
     if (const auto reading = without_guess(name)) {
         const auto look_up = [&](const std::string& words) {
             auto id =
@@ -486,8 +497,11 @@ std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view
         // "glm air" may be served, a generation ago: the family is what the user asked for.
         const bool as_main_chose = kind && (!family || generation(*kind) >= generation(*family));
         if (const auto& found = as_main_chose ? kind : family; found && !same_model(*found, name)) {
+            const std::scoped_lock lock(mu_);
+            guesses_.emplace_back(name);
             return Named{.ref = *found,
-                         .how = std::format("{} is no version the user named: {} → {}",
+                         .how = std::format("{} is no version the user named: {} → {} (name it "
+                                            "again to keep it)",
                                             name,
                                             as_main_chose ? reading->kind : reading->family,
                                             *found),

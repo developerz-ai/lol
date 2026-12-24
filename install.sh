@@ -194,6 +194,7 @@ trusted_dir() {
         case $1 in
         ?????????[tT]*) ;;
         ????????w*) writable=yes ;;
+        ?????w*+) writable=yes ;; # an ACL: it may name anybody
         ?????w*) [ "$3/$4" = "$uid/$own_group" ] && in_home "$dir" || writable=yes ;;
         esac
         if [ "$3" = "$uid" ]; then

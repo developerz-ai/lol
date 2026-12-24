@@ -356,26 +356,29 @@ std::string staff_brief(const Staff& staff, const StaffPicks& picks, bool judge_
     }
     const auto known = [](const Pick& p) { return p.score.value > 0; };
     const bool scored = std::ranges::any_of(picks.choices, known);
+    const double main_price = picks.main ? picks.main->price : 0; // 0: a coding plan
     out += std::format(
         "\n  - Staff each job by what it needs, `task {{model}}`: mechanical → the cheapest that "
         "will do; an everyday slice → the worker; a hard one (design, concurrency, a bug that "
         "survived a try) → a step up, the top only where a miss costs more than its price. {}rice "
-        "against main{}:",
+        "{}{}:",
         scored ? "Capability, p" : "P",
+        main_price > 0 ? "against main" : "per million tokens, main's is $0",
         scored ? std::format(" ({}{})",
                              picks.main && known(*picks.main)
                                  ? std::format("{:.0f}; ", picks.main->score.value)
                                  : std::string{},
                              provider::ScoreIndex::kCredit)
                : std::string{});
-    const double main_price = picks.main ? picks.main->price : 0;
     for (const auto& c : picks.choices) {
-        const auto times = main_price > 0 ? c.price / main_price : 0;
+        const auto price = main_price > 0 ? c.price / main_price : c.price;
+        const auto number =
+            price < 10 ? std::format("{:.2g}", price) : std::format("{:.0f}", price);
         out += std::format("\n    - {}: ", c.ref);
         if (known(c)) {
             out += std::format("{:.0f}, ", c.score.value);
         }
-        out += times < 10 ? std::format("{:.2g}x", times) : std::format("{:.0f}x", times);
+        out += main_price > 0 ? number + "x" : "$" + number;
     }
     return out;
 }

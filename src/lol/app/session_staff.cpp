@@ -405,6 +405,7 @@ void Session::at_main_step() {
             fanout_.on_notice(summary);
         }
     }
+    staff_board_->main_step();
     const std::scoped_lock lock(step_mutex_);
     tell_of_others();
     reload_mcp(); // contracts § 9: each turn boundary

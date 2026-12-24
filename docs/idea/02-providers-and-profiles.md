@@ -58,7 +58,7 @@ Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches 
 - `opus` → the newest `*opus*` a provider in the current profile serves.
 - `glm 5.4` → `glm-5.4`; "glm 5.4 from z.ai" narrows to provider `zai` (or a router's `zai/…` ids).
 - "kimi k3 from the router's openrouter" → `moonshotai/kimi-k3` on `mar`.
-- The exact name wins over a longer one, also when the vendor is spelled another way: `zai/glm-4.6` → `z-ai/glm-4.6`, never `z-ai/glm-4.6v`. Numbers count in their order: `opus 5.5` is never `claude-opus-5.6`.
+- The exact name wins over a longer one, also when the vendor is spelled another way: `zai/glm-4.6` → `z-ai/glm-4.6`, never `z-ai/glm-4.6v`. Numbers count in their order: `opus 5.5` is never `claude-opus-5.6`; a date stands for itself (`deepseek v4 0731` → `deepseek-v4-flash-0731`).
 - A full ref is exact: `mar/claude-opus-5-5`, `personal.zai/glm-5.4`. The two-part `provider/model` is canonical; `profile/provider/model` is accepted as an alias (`personal/zai/glm-5.4` = `personal.zai/glm-5.4`, `default/` the unnamed profile).
 Ties → the default profile, then the newest version. The resolution is shown in one line (`opus → mar/claude-opus-5-5`).
 

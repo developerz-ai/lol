@@ -333,3 +333,14 @@ TEST_CASE("auto staff: the brief has main staff each job, also when every role i
     CHECK(brief.ends_with("- p/main: 157, 0.5x"));
     CHECK_FALSE(brief.contains("say why")); // read as an exception that needs an excuse
 }
+
+TEST_CASE("auto staff: beside a main that costs nothing the short list says dollars",
+          "[agent][staff]") {
+    // Failure first: a paid model read `0x`, and main is told to choose by price.
+    const std::vector<ServedModel> served{scored("main", 0), scored("small", 0.5)};
+    const auto picks = pick_staff("p/main", served, some_scores());
+    const auto brief = staff_brief(Staff::all("p/main"), picks, false);
+    INFO(brief);
+    CHECK(brief.ends_with("- p/small: 160, $0.5"));
+    CHECK(brief.contains("Capability, price per million tokens, main's is $0 (157; "));
+}

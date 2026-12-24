@@ -823,6 +823,15 @@ TEST_CASE("install.sh names the outermost open dir of the user's own, and change
         CHECK(f.run(group("me", "me,you"), {"LOL_SKIP_SIGNATURE=1"}) == 1);
         CHECK(f.output().contains(std::format("chmod go-w {}", local.string())));
     }
+    SECTION("nor when an ACL lets somebody else in") {
+        if (!have("setfacl") || spawn({"/usr/bin/setfacl", "-m", "u:65534:rwx", local.string()},
+                                      {"PATH=/usr/bin:/bin"},
+                                      f.tmp.path() / "acl.log") != 0) {
+            SKIP("needs setfacl, and a file system that keeps ACLs");
+        }
+        CHECK(f.run(group("me", ""), {"LOL_SKIP_SIGNATURE=1"}) == 1);
+        CHECK(f.output().contains("another user can replace files in"));
+    }
     SECTION("others may write: no group makes that good") {
         std::filesystem::permissions(local, k0775 | perms::others_write);
         CHECK(f.run(group("me", ""), {"LOL_SKIP_SIGNATURE=1"}) == 1);

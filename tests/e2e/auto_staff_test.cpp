@@ -256,6 +256,7 @@ TEST_CASE("e2e: a model version nobody said is the family the user named, after 
          {Call{"t1", "task", R"({"role":"worker","prompt":"CODE-IT","why":"w"})"}},
          {report("built")},
          {Call{"t2", "task", R"({"prompt":"MORE-CODE","why":"w","model":"kimi-k2"})"}},
+         {Call{"t3", "task", R"({"prompt":"CHECK-IT","why":"w","model":"kimi-k2"})"}},
          {report("built more")}});
     rig.start();
     const auto result =
@@ -270,6 +271,7 @@ TEST_CASE("e2e: a model version nobody said is the family the user named, after 
     INFO(show(resumed));
     CHECK(resumed.exit.code == 0);
     CHECK(rig.asked("MORE-CODE", from) == Models{"kimi-k3"});
+    CHECK(rig.asked("CHECK-IT", from) == Models{"kimi-k2"}); // named again, knowing better
 }
 
 TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is never picked",

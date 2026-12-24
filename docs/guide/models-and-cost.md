@@ -47,7 +47,7 @@ Small tasks stay on your model. With one model in the profile, or a list without
 | You write | Effect |
 |---|---|
 | "… using glm 5.4" | the workers use it, the main agent stays |
-| "… use subagents with glm" | the workers use the newest GLM your provider lists. A version only when you say one: a number the main agent makes up is not taken, and the answer says so (`glm-4.6 is no version the user named: glm → work/glm-5.4`) |
+| "… use subagents with glm" | the workers use the newest GLM your provider lists. A version only when you say one: a number the main agent makes up is corrected, and it has to insist to get it (`glm-4.6 is no version the user named: glm → work/glm-5.4 (name it again to keep it)`) |
 | "… workers on deepseek and gpt" | the workers take turns between the two, and each stands in when the other fails |
 | "… workers deepseek 4 then hy4 flash then sonnet" | every worker on deepseek 4; the others only stand in when it fails, in order |
 | "… workers ds 4, hy4 flash then sonnet" | workers take turns between ds 4 and hy4 flash, sonnet stands in after both |

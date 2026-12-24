@@ -38,8 +38,9 @@ struct Part {
     std::string version;
     std::size_t begin = 0; // in the text
     std::size_t end = 0;
-    bool joined = false; // one of " .-_" is all that parts it from the one before
-    bool spaced = false; // ... and it is the space
+    bool joined = false;  // one of " .-_" is all that parts it from the one before
+    bool spaced = false;  // ... and it is the space
+    bool follows = false; // in the sentence of the one before
 };
 
 std::vector<Part> parts_of(std::string_view text) {
@@ -65,10 +66,12 @@ std::vector<Part> parts_of(std::string_view text) {
             part.word = whole.substr(0, letters);
             part.version = whole.substr(letters);
         }
-        if (!out.empty() && part.begin == out.back().end + 1) {
-            const char gap = text[part.begin - 1];
-            part.spaced = gap == ' ';
-            part.joined = part.spaced || gap == '.' || gap == '-' || gap == '_';
+        if (!out.empty()) {
+            const auto gap = text.substr(out.back().end, part.begin - out.back().end);
+            part.spaced = gap == " ";
+            part.joined = part.spaced || gap == "." || gap == "-" || gap == "_";
+            part.follows = !gap.contains('\n') && !gap.contains(". ") && !gap.contains("! ") &&
+                           !gap.contains("? ");
         }
         out.push_back(std::move(part));
     }
@@ -76,6 +79,7 @@ std::vector<Part> parts_of(std::string_view text) {
 }
 
 // The version that begins at `parts[at]`: how many parts it has, and its numbers, "4.6" of "4.6v".
+// A date behind it ("4.1-20250805", "v4-0731") is a version of its own.
 struct Version {
     std::size_t parts = 0;
     std::string numbers;
@@ -86,7 +90,8 @@ Version version_at(std::span<const Part> parts, std::size_t at) {
     for (auto i = at; i < parts.size(); ++i) {
         const auto& p = parts[i];
         if (p.version.empty() ||
-            (i > at && (!p.word.empty() || !p.joined || p.spaced || !digit(p.version.front())))) {
+            (i > at && (!p.word.empty() || !p.joined || p.spaced || !digit(p.version.front()) ||
+                        std::ranges::count_if(p.version, digit) > 2))) {
             break;
         }
         out.numbers += out.numbers.empty() ? "" : ".";
@@ -146,6 +151,44 @@ bool counts_agents(std::span<const Part> said, std::size_t after) {
            (said[after].word.ends_with("agents") || said[after].word.ends_with("workers"));
 }
 
+// Where the versions said of the family at `said[at]` begin: "glm 5.1", "deepseek flash 1017",
+// "opus version 5", "the old sonnet, 5".
+std::vector<std::size_t> versions_of(std::span<const Part> said, std::size_t at) {
+    std::vector<std::size_t> out;
+    for (auto i = said[at].version.empty() ? at + 1 : at;
+         i < said.size() && (i == at || said[i].follows);) {
+        const auto& p = said[i];
+        if (!p.version.empty() && (i == at || p.word.empty())) {
+            const auto version = version_at(said, i);
+            if (version.numbers.size() < 3 && counts_agents(said, i + version.parts)) {
+                break;
+            }
+            out.push_back(i);
+            i += version.parts;
+        } else if (p.word == "version" || names_a_kind(p.word)) {
+            ++i;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+// One of `versions` is said of the family.
+bool says(std::span<const Part> said,
+          std::span<const std::string_view> family,
+          std::span<const std::string> versions) {
+    for (std::size_t i = 0; i < said.size(); ++i) {
+        if (std::ranges::contains(family, said[i].word) &&
+            std::ranges::any_of(versions_of(said, i), [&](std::size_t at) {
+                return std::ranges::contains(versions, version_at(said, at).numbers);
+            })) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void UserWords::heard(std::string_view text) {
@@ -168,13 +211,17 @@ std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name
         name.remove_prefix(slash + 1);
     }
     const auto named = parts_of(name);
-    const auto first =
-        std::ranges::find_if(named, [](const Part& p) { return !p.version.empty(); });
-    if (first == named.end()) {
+    std::vector<std::string> versions; // "4.1", "1017"
+    for (std::size_t i = 0; i < named.size();) {
+        const auto version = version_at(named, i);
+        if (version.parts > 0) {
+            versions.push_back(version.numbers);
+        }
+        i += std::max<std::size_t>(version.parts, 1);
+    }
+    if (versions.empty()) {
         return std::nullopt;
     }
-    const auto guess =
-        version_at(named, static_cast<std::size_t>(std::distance(named.begin(), first)));
     std::vector<std::string_view> family;
     for (const auto& p : named) {
         if (!names_a_kind(p.word)) {
@@ -186,19 +233,19 @@ std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name
     }
 
     const auto said = parts_of(text_);
+    if (says(said, family, versions) || says(parts_of(rules_), family, versions)) {
+        return std::nullopt;
+    }
     std::optional<std::size_t> last; // where the user named the family last
     for (std::size_t i = 0; i < said.size(); ++i) {
-        const bool here = std::ranges::contains(family, said[i].word);
-        last = here ? i : last;
-        if (said[i].version.empty() || version_at(said, i).numbers != guess.numbers) {
-            continue;
-        }
-        // "5.4" and "k3" are versions wherever they stand; a lone "5" is one only at its name.
-        const bool at_its_name = here || (said[i].word.empty() && said[i].joined &&
-                                          std::ranges::contains(family, said[i - 1].word));
-        if (at_its_name || guess.numbers.contains('.') ||
-            (said[i].word.empty() && letter(said[i].version.front()) &&
-             said[i].version == first->version)) {
+        last = std::ranges::contains(family, said[i].word) ? i : last;
+        // "the 5.4 one", "k3": a version wherever it stands. A lone "5" is one only at its name.
+        const auto& p = said[i];
+        const bool alone = !p.version.empty() && p.word.empty();
+        const auto numbers = alone ? version_at(said, i).numbers : std::string{};
+        if ((numbers.contains('.') && std::ranges::contains(versions, numbers)) ||
+            (alone && letter(p.version.front()) &&
+             std::ranges::contains(named, p.version, &Part::version))) {
             return std::nullopt;
         }
     }
@@ -210,17 +257,15 @@ std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name
     }
     std::string version; // the user's own, at the last mention
     if (last) {
-        const auto& at = said[*last];
-        const bool glued = !at.version.empty();
-        const auto next = *last + (glued ? 0 : 1);
-        if (glued || (next < said.size() && said[next].joined && said[next].word.empty())) {
-            const auto theirs = version_at(said, next);
-            if (theirs.numbers.contains('.') || !counts_agents(said, next + theirs.parts)) {
-                const auto begin = glued ? at.begin + at.word.size() : said[next].begin;
-                version = text_.substr(begin, said[next + theirs.parts - 1].end - begin);
+        for (const auto at : versions_of(said, *last)) {
+            if (at != *last && !said[at].joined) {
+                break; // "with glm, 3 bugs": no number to look a model up by
             }
+            const auto end = said[at + version_at(said, at).parts - 1].end;
+            const auto begin = said[at].begin + said[at].word.size();
+            version += " " + text_.substr(begin, end - begin);
         }
-        out.family = at.word;
+        out.family = said[*last].word;
     } else if (!out.from.empty()) {
         out.family = family.front();
     } else {
@@ -231,10 +276,8 @@ std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name
             out.kind += (out.kind.empty() ? "" : " ") + p.word;
         }
     }
-    if (!version.empty()) {
-        out.family += " " + version;
-        out.kind += " " + version;
-    }
+    out.family += version;
+    out.kind += version;
     return out;
 }
 

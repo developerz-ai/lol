@@ -296,7 +296,8 @@ bool drop_top(const fs::path& path) {
     if (!link || ::unlink((path / ".git").c_str()) != 0) {
         return false;
     }
-    if (::rmdir(path.c_str()) == 0) {
+    // Gone already: another lol took the empty one away in between, and leaves the telling to us.
+    if (::rmdir(path.c_str()) == 0 || errno == ENOENT) {
         return true;
     }
     std::ofstream(path / ".git") << *link; // something came into it: a worktree as before

@@ -501,11 +501,16 @@ private:
                                "z-ai/glm-5.4",
                                "moonshotai/kimi-k3",
                                "openai/gpt-6.3-astra",
+                               "deepseek/deepseek-v4.1-flash-1214",
+                               "deepseek/deepseek-v4.1-flash-1017",
+                               "anthropic/claude-sonnet-5.5",
                                "z-ai/glm-5.3-flash",
                                "z-ai/glm-5.3",
                                "anthropic/claude-haiku-5.5",
                                "openai/gpt-5.4-mini",
                                "z-ai/glm-5.1",
+                               "anthropic/claude-opus-5",
+                               "anthropic/claude-sonnet-5",
                                "z-ai/glm-4.7",
                                "z-ai/glm-4.6v",
                                "z-ai/glm-4.6",
@@ -537,7 +542,7 @@ struct Talk {
         }
     }
 
-    [[nodiscard]] std::string means(std::string_view name) const {
+    [[nodiscard]] std::string means(std::string_view name) {
         const auto found = board.named(name);
         return found ? found->ref : found.error();
     }
@@ -552,8 +557,9 @@ TEST_CASE("staff: a version main made up is the family, as the user said it", "[
     const auto r = t.board.apply({{"role", "worker"}, {"model", "zai/glm-4.6, zai/glm-4.5"}});
     REQUIRE(r);
     INFO(*r);
-    CHECK(r->contains("Resolved: zai/glm-4.6 is no version the user named: glm → or/z-ai/glm-5.4; "
-                      "zai/glm-4.5 is no version the user named: glm → or/z-ai/glm-5.4"));
+    CHECK(r->contains("Resolved: zai/glm-4.6 is no version the user named: glm → or/z-ai/glm-5.4 "
+                      "(name it again to keep it); zai/glm-4.5 is no version the user named: "
+                      "glm → or/z-ai/glm-5.4 (name it again to keep it)"));
     CHECK(t.board.current().worker == Lineup::one("or/z-ai/glm-5.4")); // one model, one seat
     CHECK(t.means("or/z-ai/glm-4.6") == "or/z-ai/glm-5.4");            // a full ref is no better
     CHECK(t.means("glm-5.3-flash") == "or/z-ai/glm-5.3-flash");        // the newest of that kind
@@ -583,6 +589,49 @@ TEST_CASE("staff: a version the user said stays, wherever they said it", "[agent
     CHECK(Talk({"kimi 3"}).means("kimi-k3") == "or/moonshotai/kimi-k3");
     // A number of something else is no version of it.
     CHECK(Talk({"fix the 4 tests with glm"}).means("glm-4") == "or/z-ai/glm-5.4");
+}
+
+TEST_CASE("staff: a version said apart from the family's name is still the user's",
+          "[agent][staff]") {
+    // Failure first: each of these ran on the newest instead.
+    CHECK(Talk({"use deepseek flash 1017"}).means("deepseek/deepseek-v4.1-flash-1017") ==
+          "or/deepseek/deepseek-v4.1-flash-1017");
+    CHECK(Talk({"opus version 5, not the newest"}).means("claude-opus-5") ==
+          "or/anthropic/claude-opus-5");
+    CHECK(Talk({"the old sonnet, 5"}).means("claude-sonnet-5") == "or/anthropic/claude-sonnet-5");
+    CHECK(Talk({"use deepseek flash 1017"}).means("deepseek-v3.2-flash") ==
+          "or/deepseek/deepseek-v4.1-flash-1017"); // and it is what a guess becomes
+    CHECK(Talk({"opus version 5"}).means("claude-opus-4.1") == "or/anthropic/claude-opus-5");
+    // A number of the task is none: "5" here counts agents, files, or belongs to a new sentence.
+    CHECK(Talk({"use opus, 5 workers"}).means("claude-opus-5") == "or/anthropic/claude-opus-5.6");
+    CHECK(Talk({"use opus. 5 tests fail"}).means("claude-opus-5") ==
+          "or/anthropic/claude-opus-5.6");
+    CHECK(Talk({"use glm, 3 bugs are left"}).means("glm-4.6") == "or/z-ai/glm-5.4");
+}
+
+TEST_CASE("staff: a guess is corrected once; named again it stands", "[agent][staff]") {
+    // Failure first: main could never say "I mean it", in set_models or in `task {model}`.
+    Talk t({"use the cheapest glm"});
+    CHECK(t.means("z-ai/glm-5.3") == "or/z-ai/glm-5.4");
+    CHECK(t.means("z-ai/glm-5.3") == "or/z-ai/glm-5.4"); // a second call of the same reply
+    t.board.main_step();                                 // main has read the answers
+    CHECK(t.means("glm-5.3") == "or/z-ai/glm-5.3");
+    CHECK(t.means("or/z-ai/glm-5.3") == "or/z-ai/glm-5.3");
+    CHECK(t.means("glm-4.6") == "or/z-ai/glm-5.4"); // another guess is another question
+    t.board.main_step();
+    const auto r = t.board.apply({{"role", "worker"}, {"model", "glm-4.6"}});
+    REQUIRE(r);
+    CHECK(r->contains("Resolved: glm-4.6 → or/z-ai/glm-4.6"));
+}
+
+TEST_CASE("staff: a version pinned in the project's instructions is no guess", "[agent][staff]") {
+    Talk t({"use glm for the workers"});
+    t.board.instructed("# Rules\nOur glm is GLM 5.1. Node 4.6 and up.\n");
+    CHECK(t.means("glm-5.1") == "or/z-ai/glm-5.1");
+    CHECK(t.means("glm-4.6") == "or/z-ai/glm-5.4"); // 4.6 is Node's, and the user said "glm"
+    Talk other({"fix the login"});
+    other.board.instructed("Workers run on glm 5.1."); // the file names no family for the user
+    CHECK(other.means("glm-4.6") == "or/z-ai/glm-4.6");
 }
 
 TEST_CASE("staff: the family's name alone, its vendor's, and what kind main chose",

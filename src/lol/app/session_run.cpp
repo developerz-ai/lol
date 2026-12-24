@@ -876,6 +876,7 @@ Outcome Session::run(Work work) {
         }
     }
     spec.instructions = project()->instructions;
+    staff_board_->instructed(project()->instructions.render());
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
