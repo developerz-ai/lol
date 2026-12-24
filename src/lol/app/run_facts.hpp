@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -168,6 +169,9 @@ private:
     // Of a copy, outside the lock: the files of each check now, beside the ones it began with.
     void look_after(Pending& pending, const std::stop_token& stop);
     [[nodiscard]] std::vector<CheckList::Check> checks_locked() const;
+    // main waits for each of its calls: once it has ended, one without a result was cut off.
+    // Without those that `known` has as red, which is not forgotten for a run that did not end.
+    [[nodiscard]] std::vector<PastCheck> cut_off_locked(std::span<const PastCheck> known) const;
 
     // What the ledger learns from one finished call; outside the lock, since a merge calls out.
     std::vector<agent::PrEntry> ledger_facts_locked(const Pending& pending,

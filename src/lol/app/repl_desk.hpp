@@ -1,12 +1,14 @@
 #pragma once
 
 #include "lol/app/error.hpp"
+#include "lol/app/model_choices.hpp"
 #include "lol/app/picks_screen.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/screen_observer.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/title.hpp"
+#include "lol/ui/choice.hpp"
 #include "lol/ui/picker.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/repl.hpp"
@@ -101,7 +103,7 @@ public:
 private:
     // lol's own; asks nobody, reads nothing.
     [[nodiscard]] static std::vector<std::string> own_commands();
-    // Every command there is, sorted: what Tab offers and /help lists.
+    // Every command there is, sorted: what Tab offers.
     [[nodiscard]] std::vector<std::string> commands() const;
 
     // A line that waits. `sent`: main's mailbox has it, for its next tool boundary.
@@ -166,9 +168,19 @@ private:
     void choose_model(const std::string& text);
     [[nodiscard]] std::string staff_text() const;
     std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing);
+    // `scores` outlives the facts.
+    [[nodiscard]] ModelListFacts list_facts(const provider::ScoreIndex& scores) const;
     void resume(const std::string& args);
     void clear();
     void switch_to(std::optional<std::int64_t> id, std::string model);
+    void effort(const std::string& typed);
+    void autocompact(const std::string& typed);
+    // One of a few words, picked with the arrows in the frame rows; nullopt: left as it is.
+    [[nodiscard]] std::optional<std::size_t> choose(std::string title,
+                                                    ui::Choice::Ends ends,
+                                                    std::vector<ui::Choice::Option> options,
+                                                    std::size_t now);
+    void help();
     void usage();
     void status();
     void mcp(const std::string& args);

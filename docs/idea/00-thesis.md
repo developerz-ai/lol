@@ -8,7 +8,7 @@
 | Ask permission per tool call, per file, per command | Never. The repo's hygiene guards are the only brakes, and they redirect, never ask |
 | Stop when the model ends its turn, done or not | `/feature` runs until a judge confirms the goal is met (built-in `/goal`) |
 | One vendor, or one provider at a time | Profiles → providers → models. Mix any two in one run: Kimi K3 via the router's OpenRouter, GLM via z.ai |
-| 40 slash commands, settings screens, modes | 5 commands: `/planx`, `/feature`, `/init`, `/resume`, `/model` |
+| 40 slash commands, settings screens, modes | 6 commands: `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort` |
 | Their own config dir; ignore yours | Reads `.claude/`, `CLAUDE.md`, `AGENTS.md`, `.opencode/`, `.codex/`, as-is |
 | Node/Python runtime, 200 MB of deps, 1 s cold start | One static C++23 binary, ms startup, `lol update` swaps it in place |
 | Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |

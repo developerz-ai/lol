@@ -499,6 +499,69 @@ TEST_CASE("imports: subagent roles with model and tools", "[agent][imports]") {
     CHECK(cat.find("docs") != nullptr);
 }
 
+TEST_CASE("imports: the roles index is a line per role, and stays small with hundreds",
+          "[agent][imports]") {
+    CHECK(imports::render_role_index({}).empty());
+    const auto role = [](std::string name, std::string description) {
+        return imports::RoleDef{.name = std::move(name),
+                                .description = std::move(description),
+                                .model = "",
+                                .tools = {},
+                                .body = "",
+                                .path = "/repo/.claude/agents/x.md"};
+    };
+    std::string umlauts = "x";
+    for (int i = 0; i < 100; ++i) {
+        umlauts += "ü";
+    }
+    const std::vector<imports::RoleDef> few{
+        role("ui-terminal", "Owns the REPL and ci/x.sh. Use for repl, panel, title."),
+        role("release", "Owns releases\n<example>tag it</example>"),
+        role("bare", ""),
+        role("long", umlauts)};
+    const auto index = imports::render_role_index(few);
+    INFO(index);
+    CHECK(index.starts_with("- ui-terminal: Owns the REPL and ci/x.sh.\n"
+                            "- release: Owns releases\n"
+                            "- bare\n"
+                            "- long: xü"));
+    CHECK(index.ends_with("ü…\n")); // cut between two characters
+    std::vector<imports::RoleDef> many;
+    for (int i = 0; i < 400; ++i) {
+        many.push_back(role(std::format("role-{}", i), "Owns a part of the shop."));
+    }
+    const auto capped = imports::render_role_index(many);
+    CHECK(capped.size() < imports::kRoleIndexBytes + 100);
+    const auto shown = static_cast<std::size_t>(std::ranges::count(capped, '\n')) - 1;
+    CHECK(shown > 50);
+    CHECK(capped.ends_with(std::format("- +{} more, in /repo/.claude/agents\n", 400 - shown)));
+}
+
+TEST_CASE("imports: a role's name is one short line, and none hides the roles behind it",
+          "[agent][imports]") {
+    Repo r;
+    r.dir.write(".claude/agents/a.md", "---\nname: \"two\\nlines\"\ndescription: First.\n---\nx");
+    r.dir.write(".claude/agents/b.md", "---\nname: " + std::string(5'000, 'b') + "\n---\nx");
+    r.dir.write(".claude/agents/c.md", "---\nname: \" \"\ndescription: Third.\n---\nx");
+    const auto cat = imports::discover_roles(r.roots());
+    // Failure first: a list torn into lines, and nothing after the long name.
+    CHECK(imports::render_role_index(cat.roles) ==
+          "- two lines: First.\n- " + std::string(64, 'b') + "\n- c: Third.\n");
+    CHECK(cat.find("two lines") != nullptr); // as the index says it, `task {role}` finds it
+
+    std::vector<imports::RoleDef> roles;
+    for (const std::size_t bytes : {4'000, 200, 10}) { // the second does not fit, the third does
+        roles.push_back({.name = std::string(bytes, 'r'),
+                         .description = "",
+                         .model = "",
+                         .tools = {},
+                         .body = "",
+                         .path = "/repo/.claude/agents/x.md"});
+    }
+    CHECK(imports::render_role_index(roles).ends_with(
+        "\n- rrrrrrrrrr\n- +1 more, in /repo/.claude/agents\n"));
+}
+
 TEST_CASE("imports: skills, project > user > built-in", "[agent][imports]") {
     Repo r;
     r.dir.write(".claude/skills/verify/SKILL.md",

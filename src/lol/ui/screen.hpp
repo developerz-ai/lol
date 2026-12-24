@@ -27,7 +27,8 @@
 //   status …              ┘
 //
 // Every update is one write() wrapped in synchronized output, so the editor's own writes never
-// interleave with it. The frame repaints at most every `min_frame` (10 Hz), diffed per row.
+// interleave with it. The frame repaints at most every `min_frame` (10 Hz), and of a row only the
+// columns that changed: a terminal drops the mouse's selection once a cell under it is written.
 namespace lol::ui {
 
 struct Size {

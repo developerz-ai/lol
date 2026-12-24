@@ -176,6 +176,19 @@ std::vector<Completion> complete(std::string_view before_cursor, const Completio
         }
         return out;
     }
+    if (lead.starts_with('/')) {
+        const auto end = lead.find_first_of(" \t"); // there is one, see above
+        const auto typed = trim_left(lead.substr(end));
+        if (const auto known = source.arguments.find(lead.substr(1, end - 1));
+            known != source.arguments.end()) {
+            for (const auto& word : known->second) {
+                if (word.starts_with(typed)) {
+                    out.push_back({word, word, typed.size()});
+                }
+            }
+            return out;
+        }
+    }
     const auto space = before_cursor.find_last_of(" \t\n");
     const auto token =
         space == std::string_view::npos ? before_cursor : before_cursor.substr(space + 1);
@@ -492,7 +505,9 @@ std::expected<void, Error> Repl::run() {
         }
         // A paste shown as its mark is never a command, whatever it starts with.
         auto input = classify(line, agents);
-        input.text = pastes_.expand(input.text);
+        // A shell runs the text itself; a model is told which of it was pasted.
+        input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
+                                                      : pastes_.expand_marked(input.text);
         input.typed = trim(line);
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};

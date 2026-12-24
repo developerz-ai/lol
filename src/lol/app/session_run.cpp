@@ -117,6 +117,12 @@ public:
         inner_.on_compact(agent, before, after);
     }
 
+    void on_judging() override { inner_.on_judging(); }
+
+    void on_ask(std::string_view agent, std::string_view model) override {
+        inner_.on_ask(agent, model);
+    }
+
     void on_restart(std::string_view agent) override { inner_.on_restart(agent); }
 
     void on_exchange(std::string_view agent, const provider::Messages& history) override {
@@ -302,7 +308,7 @@ void Session::queue(std::string text, std::string_view typed) {
         asked_to_remove_.typed(typed);
     }
     staff_board_->heard(text);
-    inbox_->post(agent::Mail{.from = "user", .text = std::move(text)});
+    inbox_->post(agent::Mail{.from = "user", .text = std::move(text), .note = typed.empty()});
 }
 
 std::optional<std::string> Session::recall() {

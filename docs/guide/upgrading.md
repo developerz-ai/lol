@@ -16,6 +16,19 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.5 to 1.6
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`/effort`** sets how much the model thinks: a slider from `off` to `high`, or `auto` for lol's own pick. It works in the middle of a run and holds until you leave lol.
+- **`/help`** says what every command does, your project's own and the skills too; `/` and Enter does the same.
+- **`/model` is a list you can read**: subscriptions, API and free models apart, by source and family, each with its context, price and capability score, and what is left of every account behind a router. Type any words of the name in any order.
+- **`/autocompact`** is a slider too. Its default is now 70 % of a window over 500k tokens (it was 60 %).
+- **Your line is read at once.** Typed while a test suite runs, it used to wait for the end of it; now the command goes on in the background and the agent reads your line.
+- **The main agent has a row**, and every row says what the agent does now and for how long.
+- **Your `.claude/agents/` are used without being asked for**, and show under their own names.
+- **Copy with the mouse gives back the text**: no line break where the window ended, no blanks before code. A paste of more than three lines is a mark on the prompt, and the agent is told what was pasted and what you wrote.
+- **Helpers whose files partly meet both start**: the first keeps the file, the second gets the rest. Before, the second was refused.
+
 ## From 1.4 to 1.5
 Your config, your sessions and your repos' `.claude/` are kept.
 

@@ -524,6 +524,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
 
         auto pins = goal.pins();
         pins.user_lines = agent.user_lines();
+        observer.on_judging();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
             agent, judging->evidence.collect(report.text(), judging->commands, pins.goal));

@@ -108,3 +108,24 @@ TEST_CASE("ui report: what nobody kept of the run has a row of its own", "[ui]")
             "deferred  the docs",
             "done · 0s · 0 tok"});
 }
+
+TEST_CASE("ui report: what stands under a row of an item stands in from it, broken too", "[ui]") {
+    Report r;
+    r.unknown = {"nobody knows of these, however long the why is:\n  make test ARGS=1 "
+                 "ARGS=2 (exit 0)\n  make lint (exit 2)",
+                 "make docs"};
+    CHECK(render_report(r, 200, Style{}) ==
+          V{"unknown   nobody knows of these, however long the why is:",
+            "            make test ARGS=1 ARGS=2 (exit 0)",
+            "            make lint (exit 2)",
+            "          make docs",
+            "done · 0s · 0 tok"});
+    CHECK(render_report(r, 34, Style{}) == V{"unknown",
+                                             "  nobody knows of these, however",
+                                             "  long the why is:",
+                                             "    make test ARGS=1 ARGS=2 (exit",
+                                             "      0)",
+                                             "    make lint (exit 2)",
+                                             "  make docs",
+                                             "done · 0s · 0 tok"});
+}

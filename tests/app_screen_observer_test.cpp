@@ -199,6 +199,59 @@ TEST_CASE("app screen: an agent's end is one row, and says what it did", "[app]"
     CHECK_FALSE(s.shows("still at work"));
 }
 
+TEST_CASE("app screen: mail is one row, and says when there is more of it", "[app]") {
+    Scrollback s;
+    const auto rows = [&s] { return s.sink.vt().transcript().size(); };
+    const auto before = rows();
+    s.out.on_mail("main",
+                  "worker:a",
+                  "Use std::chrono::steady_clock for the spinner, never the wall clock, which can "
+                  "be set back while it turns; a frame is due every 100 ms and not more often than "
+                  "that, whatever the terminal is");
+    CHECK(rows() == before + 1);
+    // 60 columns, all of them used, and the cut has its mark.
+    CHECK(s.shows("✉ main → worker:a: Use std::chrono::steady_clock for the sp…"));
+    s.out.on_mail("worker:a", "main", "\nIt turns.\nAnd more.");
+    CHECK(s.shows("✉ worker:a → main: It turns. …"));
+    s.out.on_mail("worker:a", "main", "It stands still.\n");
+    CHECK(s.shows("✉ worker:a → main: It stands still."));
+    CHECK_FALSE(s.shows("still. …")); // that was all
+}
+
+TEST_CASE("app screen: a mail whose names fill the row is still one row", "[app]") {
+    ui::test::VtSink sink{24, 24};
+    const ui::Style style{.color = true};
+    ui::Screen screen{sink, {.size = {.rows = 24, .cols = 24}, .style = style, .sync = false}};
+    app::ScreenObserver out{screen, style, 24};
+    REQUIRE(screen.open(1));
+    out.on_mail("worker:src/lol/ui/panel.cpp", "main", "It turns.");
+    out.say("next");
+    const auto rows = sink.vt().transcript();
+    REQUIRE(rows.size() >= 2);
+    CHECK(rows[0] == "✉ worker:src/lol/ui/pan…");
+    CHECK(rows[1] == "next");
+}
+
+TEST_CASE("app screen: a provider's long error shows as much as ever, with its mark", "[app]") {
+    Scrollback s;
+    const std::string why = "HTTP 429: " + std::string(140, 'x') + " tail";
+    REQUIRE(why.size() == 155);
+    const auto all = [&s] {
+        std::string out;
+        for (const auto& row : s.sink.vt().transcript()) {
+            out += row;
+        }
+        return out;
+    };
+    s.out.on_notice(why); // it fits in what lol shows of one: no mark
+    CHECK(all().contains("tail"));
+    CHECK_FALSE(all().contains("…"));
+    s.out.on_notice(why + " of a longer one");
+    CHECK(all().contains("tail of a…"));
+    s.out.on_wait("openrouter", std::chrono::system_clock::now(), "503 no server\n<html>");
+    CHECK(s.shows("(503 no server …)"));
+}
+
 TEST_CASE("app screen: a judge's gaps are read one by one, and break between words", "[app]") {
     Scrollback s;
     agent::Verdict no;
@@ -208,6 +261,10 @@ TEST_CASE("app screen: a judge's gaps are read one by one, and break between wor
     CHECK(s.shows("✗ judge: not met"));
     CHECK(s.shows("  · the server is still"));
     CHECK(s.shows("HTTPServer")); // whole, on whichever row
+    // The breaks are lol's, for this window: a copy has the sentence on one line.
+    CHECK(std::ranges::any_of(s.sink.vt().copied(), [](const auto& line) {
+        return line.contains("the server is still") && line.contains("for an async one");
+    }));
     CHECK(s.shows("  · no test covers /tags"));
     agent::Verdict one;
     one.gaps = {"no test"};

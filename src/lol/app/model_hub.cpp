@@ -159,13 +159,51 @@ Tier tier_of(const std::optional<provider::Pricing>& pricing) {
     return pricing && pricing->in < kCheapInputUsdPerMtok ? Tier::cheap : Tier::smart;
 }
 
-provider::Reasoning effort_for(std::string_view agent, Tier tier) {
+namespace {
+
+// Is a judgment this agent's work? It is named by its role.
+bool judges(std::string_view agent) {
     const auto role = agent.substr(0, agent.find(':'));
-    const bool judgment = role == "judge" || role == "plan" || role == "review";
+    return role == "judge" || role == "plan" || role == "review";
+}
+
+} // namespace
+
+provider::Reasoning effort_for(std::string_view agent, Tier tier) {
     if (tier == Tier::cheap) {
-        return judgment ? provider::Reasoning::high : provider::Reasoning::medium;
+        return judges(agent) ? provider::Reasoning::high : provider::Reasoning::medium;
     }
-    return judgment ? provider::Reasoning::medium : provider::Reasoning::low;
+    return judges(agent) ? provider::Reasoning::medium : provider::Reasoning::low;
+}
+
+void ModelHub::set_effort(std::optional<provider::Reasoning> level) {
+    const std::scoped_lock lock(mutex_);
+    effort_ = level;
+}
+
+std::optional<provider::Reasoning> ModelHub::effort() const {
+    const std::scoped_lock lock(mutex_);
+    return effort_;
+}
+
+provider::Reasoning ModelHub::default_effort(std::string_view agent, const ModelRef& ref) const {
+    const auto info = deps_.catalog.find(ref.provider, ref.model);
+    return kReasonByDefault ? effort_for(agent, tier_of(info ? info->pricing : std::nullopt))
+                            : provider::Reasoning::off;
+}
+
+provider::Reasoning ModelHub::effort_of(std::string_view agent, const ModelRef& ref) const {
+    const auto own = default_effort(agent, ref);
+    const auto set = effort();
+    if (!set) {
+        return own;
+    }
+    return judges(agent) ? std::max(*set, own) : *set;
+}
+
+std::optional<bool> ModelHub::thinks(const ModelRef& ref) const {
+    const auto info = deps_.catalog.find(ref.provider, ref.model);
+    return info ? info->reasoning : std::nullopt;
 }
 
 std::vector<std::string_view> split_chain(std::string_view text) {
@@ -822,16 +860,14 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
     if (usable && !*usable) {
         co_return std::unexpected(unpriced(ref));
     }
-    // What is sent: the request, with the reasoning its tier and role ask for, unless its agent
-    // was given one. The router passes it on
+    // What is sent: the request, with the reasoning `/effort` or its tier and role ask for, unless
+    // its agent was given one. The router passes it on
     // only to a target that reasons (Target::reasons). Built for each send, so the router's
     // by-value copy is the only one.
     const auto sent = [&] {
         provider::Request out = request;
-        if (kReasonByDefault && !out.reasoning_chosen &&
-            out.reasoning == provider::Reasoning::off) {
-            const auto info = deps_.catalog.find(ref.provider, ref.model);
-            out.reasoning = effort_for(request.agent, tier_of(info ? info->pricing : std::nullopt));
+        if (!out.reasoning_chosen && out.reasoning == provider::Reasoning::off) {
+            out.reasoning = effort_of(request.agent, ref);
         }
         return out;
     };

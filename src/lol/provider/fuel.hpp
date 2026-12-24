@@ -16,6 +16,7 @@
 #include <boost/asio/awaitable.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <map>
 #include <mutex>
@@ -24,8 +25,44 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lol::provider {
+
+// A quota window of a source's accounts ("five_hour", "seven_day_opus": the gateway's words).
+struct PoolWindow {
+    std::string name{};
+    double used = 0; // 0..1, the mean of the accounts that report it
+    std::optional<SystemTime> resets_at{};
+
+    bool operator==(const PoolWindow&) const = default;
+};
+
+// What lol's own key used of a source since the start of the UTC day.
+struct PoolUsage {
+    std::int64_t requests = 0;
+    std::int64_t tokens = 0;
+    std::optional<double> cost_usd{}; // unset: no known price; 0: a plan paid
+
+    bool operator==(const PoolUsage&) const = default;
+};
+
+// The accounts of one vendor behind a gateway.
+struct PoolSource {
+    std::string id{};      // ModelInfo::source
+    std::string billing{}; // what most of its accounts are: "subscription", "metered", "free"
+    int accounts = 0;
+    int ready = 0;
+    int cooling = 0;
+    int exhausted = 0;
+    int needs_login = 0;
+    int disabled = 0;
+    std::optional<SystemTime> back_at{}; // the first cooling account is back, when that is known
+    std::vector<PoolWindow> windows{};
+    std::optional<PoolUsage> usage{};
+
+    bool operator==(const PoolSource&) const = default;
+};
 
 struct FuelReading {
     std::string label{};                   // "pool 4/5 ready" · "$41.70 of $50 left" · "82% left"
@@ -34,6 +71,7 @@ struct FuelReading {
     bool exhausted = false;
     // The account itself, as its owner's page says it: no request window takes its place.
     bool account = false;
+    std::vector<PoolSource> sources{}; // a gateway's pool, one by one
 
     bool operator==(const FuelReading&) const = default;
 };
@@ -63,8 +101,15 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 
 // A gateway's own pool (multi-ai-router `GET /v1/providers`): {"data": [{"id", "accounts",
 // "available", "needs_reauth", "cooling": [{"cooldown_until": "<RFC 3339>" | null}]}]} →
-// "pool 4/5 ready, 1 needs login", the earliest cooldown as the reset. nullopt: no accounts.
+// "pool 4/5 ready, 1 needs login", the earliest cooldown as the reset, and each source by itself:
+// {"active", "cooling_down", "exhausted", "disabled"} and, from a newer router, {"billing":
+// {"<class>": accounts}, "windows": [{"window", "used", "resets_at"}], "usage": {"requests",
+// "tokens", "cost_usd"}}. What is missing or makes no sense stays unsaid; the label counts every
+// account, of the sources the first 64 are kept. nullopt: no accounts.
 [[nodiscard]] std::optional<FuelReading> reading_from_router_providers(std::string_view body);
+// A gateway's name for a source, a billing class or a window at the length lol keeps: it reaches
+// the screen. The model list and the pool both cut by it, so a source has one name in both.
+[[nodiscard]] std::string gateway_word(std::string_view said);
 
 // Usage limits that are waits, not failures: a 429/402/529, or OpenRouter's 403 for a spent
 // budget, whose reset (retry-after, a `resetAt`/`reset_at`/"resets at" in the body, or the

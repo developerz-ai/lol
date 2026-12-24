@@ -6,7 +6,7 @@ One record per one-way door. Format: context · decision · consequences · date
 |---|---|
 | [001](001-cpp23-single-binary.md) | C++23, one static binary |
 | [002](002-yolo-only.md) | Yolo is the only mode: no permission system |
-| [003](003-five-commands.md) | Five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`); /goal folded into /feature |
+| [003](003-five-commands.md) | Original five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), amended by 025; /goal folded into /feature |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 (superseded by [022](022-macos-arm64.md)) |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
@@ -28,3 +28,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [022](022-macos-arm64.md) | macOS on Apple silicon is a released platform: macOS 15 or newer, LLVM's libc++ linked in, one platform seam (`src/lol/os/`), the release signed for `ssh-keygen` too |
 | [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |
 | [024](024-lol-use.md) | `lol use <profile>` switches the one default model to another profile, for every repo; the repo's org decides nothing |
+| [025](025-effort.md) | Sixth command: `/effort` sets how much main and the workers think, at once and until lol exits |

@@ -6,7 +6,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <cstdint>
 #include <format>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,8 +152,12 @@ TEST_CASE("fuel gauge: a request window never hides what the account has left",
           "[provider][fuel]") {
     FuelGauge g;
     g.update("router", FuelReading{.label = "82% left"});
-    g.update("router", FuelReading{.label = "pool 4/5 ready", .account = true});
+    g.update("router",
+             FuelReading{.label = "pool 4/5 ready",
+                         .account = true,
+                         .sources = {PoolSource{.id = "zai", .accounts = 5, .ready = 4}}});
     g.update("router", FuelReading{.label = "17% left"});
+    CHECK(must(g.reading("router")).sources.size() == 1);
     CHECK(must(g.reading("router")).label == "pool 4/5 ready");
     g.update("router", FuelReading{.label = "pool 3/5 ready", .account = true});
     CHECK(must(g.reading("router")).label == "pool 3/5 ready");
@@ -206,6 +212,175 @@ TEST_CASE("a gateway's providers: accounts ready, logins needed, the earliest co
     CHECK(must(empty).exhausted);
     CHECK(must(empty).label == "pool 0/2 ready");
     CHECK(must(empty).reset_at == at("2026-12-14T14:05:00Z"));
+}
+
+TEST_CASE("a gateway's providers, one by one: what each can do, and when it is back",
+          "[provider][fuel]") {
+    // The answer of a router that says neither billing, windows nor usage.
+    const auto r = must(reading_from_router_providers(R"({"object":"list","data":[
+      {"id":"anthropic-oauth","accounts":1,"available":0,"active":0,"disabled":0,"cooling_down":0,
+       "exhausted":0,"needs_reauth":1,"cooling":[]},
+      {"id":"openai-oauth","accounts":6,"available":4,"active":2,"disabled":1,"cooling_down":2,
+       "exhausted":1,"needs_reauth":0,
+       "cooling":[{"cooldown_until":"2026-12-14T16:00:00.000Z","reason":"quota-window-spent",
+                   "window":"seven_day","reset_source":"provider-reported"},
+                  {"cooldown_until":"2026-12-14T14:05:00.000Z","reason":"cooling-down",
+                   "window":null,"reset_source":null}]},
+      {"id":"zai","accounts":1,"available":1,"active":0,"disabled":0,"cooling_down":1,
+       "exhausted":0,"needs_reauth":0,
+       "cooling":[{"cooldown_until":null,"reason":"cooling-down","window":null,
+                   "reset_source":null}]}]})"));
+    CHECK(r.label == "pool 5/8 ready, 1 needs login"); // a cooling account counts, as before
+    CHECK(r.reset_at == at("2026-12-14T14:05:00Z"));
+    REQUIRE(r.sources.size() == 3);
+    CHECK(r.sources[0] == PoolSource{.id = "anthropic-oauth", .accounts = 1, .needs_login = 1});
+    CHECK(r.sources[1] == PoolSource{.id = "openai-oauth",
+                                     .accounts = 6,
+                                     .ready = 2,
+                                     .cooling = 2,
+                                     .exhausted = 1,
+                                     .disabled = 1,
+                                     .back_at = at("2026-12-14T14:05:00Z")});
+    CHECK(r.sources[2] == PoolSource{.id = "zai", .accounts = 1, .cooling = 1}); // no end stated
+
+    // Before 2026-11-18 a router counted no states: what it calls available is ready.
+    const auto older = must(
+        reading_from_router_providers(R"({"data":[{"id":"zai","accounts":3,"available":2}]})"));
+    CHECK(older.sources == std::vector{PoolSource{.id = "zai", .accounts = 3, .ready = 2}});
+}
+
+TEST_CASE("a gateway's providers: billing, windows and what the key used today",
+          "[provider][fuel]") {
+    const auto r = must(reading_from_router_providers(R"({"object":"list","data":[
+      {"id":"anthropic-oauth","accounts":3,"available":3,"active":3,"cooling":[],
+       "billing":{"subscription":2,"metered":1,"free":0},
+       "windows":[{"window":"five_hour","accounts":2,"used":0.38,"resets_at":"2026-12-14T14:05:00Z"},
+                  {"window":"seven_day","accounts":2,"used":1,"resets_at":null},
+                  {"window":"seven_day_opus","accounts":1,"used":0,"resets_at":null}],
+       "usage":{"since":"2026-12-14T00:00:00Z","requests":41,"tokens":1240000,"cost_usd":3.1}},
+      {"id":"kilo","accounts":1,"available":1,"active":1,"cooling":[],
+       "billing":{"subscription":0,"metered":0,"free":1},"windows":[],
+       "usage":{"since":"2026-12-14T00:00:00Z","requests":0,"tokens":0,"cost_usd":null}},
+      {"id":"openrouter","accounts":2,"available":2,"active":2,"cooling":[],
+       "billing":{"subscription":1,"metered":1,"free":0},"usage":null},
+      {"id":"zai","accounts":1,"available":1,"active":1,"cooling":[],
+       "billing":{"subscription":1,"metered":0,"free":0},"windows":[],
+       "usage":{"since":"2026-12-14T00:00:00Z","requests":7,"tokens":900,"cost_usd":0}}]})"));
+    REQUIRE(r.sources.size() == 4);
+    const auto& claude = r.sources[0];
+    CHECK(claude.billing == "subscription");
+    REQUIRE(claude.windows.size() == 3); // in the router's order
+    CHECK(claude.windows[0] ==
+          PoolWindow{.name = "five_hour", .used = 0.38, .resets_at = at("2026-12-14T14:05:00Z")});
+    CHECK(claude.windows[1] == PoolWindow{.name = "seven_day", .used = 1.0});
+    CHECK(claude.windows[2] == PoolWindow{.name = "seven_day_opus"});
+    CHECK(must(claude.usage) == PoolUsage{.requests = 41, .tokens = 1'240'000, .cost_usd = 3.1});
+    CHECK_FALSE(claude.back_at.has_value()); // a window's reset is no cooldown
+
+    const auto& kilo = r.sources[1];
+    CHECK(kilo.billing == "free");
+    CHECK(kilo.windows.empty());
+    CHECK(must(kilo.usage) == PoolUsage{});        // nothing yet is a number, not an unknown
+    CHECK(r.sources[2].billing == "subscription"); // as many of each: the router's own order
+    CHECK_FALSE(r.sources[2].usage.has_value());
+    CHECK(must(r.sources[3].usage).cost_usd == 0.0); // a plan's: known, and not the null above
+}
+
+TEST_CASE("a gateway's providers: what a server may get wrong is left out, never made up",
+          "[provider][fuel]") {
+    const auto source = [](std::string_view fields) {
+        const auto r = must(reading_from_router_providers(std::format(
+            R"({{"data":[{{"id":"zai","accounts":2,"available":2,"active":2,{}}}]}})", fields)));
+        REQUIRE(r.sources.size() == 1);
+        CHECK(r.label == "pool 2/2 ready");
+        return r.sources.front();
+    };
+    const PoolSource plain{.id = "zai", .accounts = 2, .ready = 2};
+    for (const auto* fields : {R"("billing":null,"windows":null,"usage":null)",
+                               R"("billing":"metered","windows":{},"usage":[1])",
+                               R"("billing":{},"windows":[],"usage":{})",
+                               R"("billing":{"metered":"2","free":-1,"subscription":0})",
+                               R"("windows":[null,7,{},{"window":"five_hour"},{"used":0.5},
+                                  {"window":7,"used":0.5},{"window":"five_hour","used":null},
+                                  {"window":"five_hour","used":"nan"}])",
+                               R"("usage":{"requests":5})", // half of it is no reading
+                               R"("usage":{"requests":5,"tokens":null,"cost_usd":1})",
+                               R"("cooling":null)",
+                               R"("cooling":[null,{"cooldown_until":7},{"cooldown_until":"soon"}])",
+                               R"("disabled":-3,"exhausted":"1","needs_reauth":null)"}) {
+        CAPTURE(fields);
+        CHECK(source(fields) == plain);
+    }
+
+    // Out of range: `used` is a share, a count is not negative, a cost is money.
+    const auto wild = source(R"("windows":[
+        {"window":"a window of next year","used":7,"resets_at":"tomorrow"},
+        {"window":"five_hour","used":-0.2,"resets_at":12}],
+      "usage":{"requests":-4,"tokens":9223372036854775807,"cost_usd":-1},
+      "cooling_down":99999999999)");
+    REQUIRE(wild.windows.size() == 2);
+    CHECK(wild.windows[0] == PoolWindow{.name = "a window of next year", .used = 1.0});
+    CHECK(wild.windows[1] == PoolWindow{.name = "five_hour", .used = 0.0});
+    const auto usage = must(wild.usage);
+    CHECK(usage.requests == 0);
+    CHECK(usage.tokens > 0);
+    CHECK(usage.tokens < std::numeric_limits<std::int64_t>::max() / 1000); // a sum of them holds
+    CHECK_FALSE(usage.cost_usd.has_value());
+    CHECK(wild.cooling > 0);
+    CHECK_FALSE(must(source(R"("usage":{"requests":1,"tokens":1,"cost_usd":1e300})").usage)
+                    .cost_usd.has_value()); // three hundred digits are no bill
+
+    // A name is the server's word and reaches the screen: cut, at a whole character.
+    std::string name;
+    for (int i = 0; i < 100; ++i) {
+        name += "é";
+    }
+    const auto named = must(reading_from_router_providers(std::format(
+        R"({{"data":[{{"id":"{0}","accounts":1,"available":1,"billing":{{"{0}":1}},
+            "windows":[{{"window":"{0}","used":0}}]}},{{"accounts":1,"available":1}}]}})",
+        name)));
+    CHECK(named.label == "pool 2/2 ready");
+    REQUIRE(named.sources.size() == 1); // one without a name cannot be shown apart
+    const auto& cut = named.sources.front();
+    CHECK(cut.id.size() <= 64);
+    CHECK(cut.id == name.substr(0, cut.id.size()));
+    CHECK(cut.id.size() % 2 == 0);
+    CHECK(cut.id == gateway_word(name)); // as the model list names it
+    CHECK(cut.billing == cut.id);
+    CHECK(cut.windows.at(0).name == cut.id);
+}
+
+TEST_CASE("a gateway's providers: no more is kept than a pool can have, and all is counted",
+          "[provider][fuel]") {
+    // Failure first: every reading() copied as many as fit into a body.
+    std::string windows;
+    for (int i = 0; i < 1000; ++i) {
+        windows += std::format(R"({}{{"window":"w{}","used":0.5}})", i == 0 ? "" : ",", i);
+    }
+    std::string body = R"({"data":[)";
+    for (int i = 0; i < 200; ++i) {
+        body += std::format(R"({}{{"id":"p{}","accounts":2,"available":1,"windows":[{}]}})",
+                            i == 0 ? "" : ",",
+                            i,
+                            i == 0 ? windows : "");
+    }
+    const auto r = must(reading_from_router_providers(body + "]}"));
+    CHECK(r.label == "pool 200/400 ready");
+    REQUIRE(r.sources.size() == 64);
+    CHECK(r.sources.back().id == "p63");
+    REQUIRE(r.sources.front().windows.size() == 16);
+    CHECK(r.sources.front().windows.back().name == "w15");
+}
+
+TEST_CASE("a gateway's providers: a count no pool has does not overflow the sum",
+          "[provider][fuel]") {
+    // Failure first: two of these were a signed overflow.
+    const auto r = must(reading_from_router_providers(R"({"data":[
+      {"id":"a","accounts":9223372036854775807,"available":9223372036854775807},
+      {"id":"b","accounts":9223372036854775807,"available":-5}]})"));
+    CHECK(r.sources.at(0).accounts > 0);
+    CHECK(r.sources.at(1).ready == 0);
+    CHECK_FALSE(r.exhausted);
 }
 
 TEST_CASE("usage limits: a reset past eight days is no reset", "[provider][fuel]") {

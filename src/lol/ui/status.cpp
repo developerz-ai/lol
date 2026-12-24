@@ -4,6 +4,7 @@
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <format>
 
@@ -55,7 +56,9 @@ void drop_to_fit(std::vector<Field>& fields, std::size_t room) {
     }
 }
 
-std::string models_text(const std::vector<std::string>& models) {
+// `gpt-6.3-astra + glm (high)`: the models at work, and how much the run has them think.
+std::string models_text(const RunView& run) {
+    const auto& models = run.models;
     std::string out;
     for (auto it = models.begin(); it != models.end(); ++it) {
         if (std::find(models.begin(), it, *it) != it) {
@@ -66,7 +69,7 @@ std::string models_text(const std::vector<std::string>& models) {
         }
         out += *it;
     }
-    return out;
+    return out.empty() || run.effort.empty() ? out : out + " (" + run.effort + ")";
 }
 
 std::string tokens_text(const RunView& run) {
@@ -91,6 +94,11 @@ std::string cost_text(const Cost& cost, bool on_map) {
 
 std::string prs_text(const RunView& run) {
     return run.prs_opened > 0 ? std::format("PRs {}/{}", run.prs_merged, run.prs_opened) : "";
+}
+
+// Out of fuel, or its provider is down: nothing works until that is over.
+bool stands_still(const RunView& run) {
+    return !run.resumes_at.empty() || !run.waits_for.empty();
 }
 
 // Why nothing runs beats what is left.
@@ -150,7 +158,7 @@ std::string status_row(const RunView& run,
         return std::ranges::contains(told, fact, &Field::fact);
     };
     std::vector<Field> fields;
-    add(fields, models_text(run.models), 6);
+    add(fields, models_text(run), 6);
     add(fields, show::duration(run.elapsed), 4);
     add(fields, "ETA " + show::eta(run.eta, run.eta_range), 1, Fact::eta);
     add(fields, prs_text(run), 2, Fact::prs);
@@ -163,7 +171,7 @@ std::string status_row(const RunView& run,
         add(fields, "subs " + show::tokens(run.tokens_subs) + " tok", 5);
     }
     add(fields, cost_text(run.cost, false), 5, Fact::cost);
-    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
+    if (stands_still(run)) {
         add(fields, fuel_text(run), 0, Fact::fuel);
     }
     std::erase_if(fields, [&](const Field& f) { return f.fact != Fact::own && is_told(f.fact); });
@@ -236,12 +244,22 @@ std::string status_line(const RunView& run, std::size_t width, const Style& styl
     return status_row(run, {}, width, style);
 }
 
-std::vector<std::string> run_rows(const RunView& run, std::size_t width, const Style& style) {
+std::vector<std::string> run_rows(const RunView& run,
+                                  std::size_t width,
+                                  const Style& style,
+                                  std::optional<std::chrono::steady_clock::time_point> now) {
+    std::string mark;
+    if (now && width > 0 && !run.stalled) {
+        constexpr std::array kFrames{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+        const auto tick = now->time_since_epoch() / std::chrono::milliseconds{100};
+        mark = style.paint(Tone::cyan, kFrames.at(static_cast<std::size_t>(tick) % kFrames.size()));
+    }
+    const auto room = mark.empty() ? width : width - 1;
     if (run.stages.empty()) {
-        return {status_line(run, width, style)};
+        return {mark + status_line(run, room, style)};
     }
     auto [map, told] = map_row(run, width, style);
-    return {std::move(map), status_row(run, told, width, style)};
+    return {std::move(map), mark + status_row(run, told, room, style)};
 }
 
 std::string idle_line(const RunView& run, std::size_t width, const Style& style) {
@@ -250,10 +268,10 @@ std::string idle_line(const RunView& run, std::size_t width, const Style& style)
         return text.empty() ? text : style.paint(Tone::dim, text);
     };
     std::vector<Field> fields;
-    add(fields, models_text(run.models), 1);
+    add(fields, models_text(run), 1);
     add(fields, dim(tokens_text(run)), 0);
     add(fields, dim(cost_text(run.cost, false)), 2);
-    if (!run.resumes_at.empty() || !run.waits_for.empty()) {
+    if (stands_still(run)) {
         add(fields, style.paint(Tone::bold, fuel_text(run)), 0);
     }
     drop_to_fit(fields, width > 1 ? width - 1 : 0);

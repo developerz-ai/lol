@@ -282,6 +282,8 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     contains("prompts/commands/feature.md", "at the hive's default width (§ Subagents");
     contains("prompts/commands/planx.md", "Finders at the hive's default width (§ Subagents");
     contains("prompts/system.md", "While they run, write nothing they hold");
+    // A gate over files a worker still changes proves nothing.
+    contains("prompts/system.md", "once all reported, the full gate");
     contains("prompts/system.md", "two writers on one file lose an edit");
     contains("prompts/system.md", "your own diagnosis marked unverified");
     contains("prompts/system.md",

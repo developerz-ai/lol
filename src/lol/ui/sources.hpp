@@ -1,0 +1,62 @@
+#pragma once
+
+#include "lol/ui/style.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Whose accounts serve the models behind a gateway, and how they stand: the headings of `/model`
+// and the pool in `/usage`.
+namespace lol::ui {
+
+// NOLINTBEGIN(readability-redundant-member-init)
+struct SourceWindow {
+    std::string name{}; // the gateway's word: `five_hour`, `seven_day`
+    double used = 0;    // 0..1
+    std::optional<std::chrono::system_clock::time_point> resets_at{};
+};
+
+// One vendor's accounts at the gateway (provider::PoolSource, which `ui` may not include).
+struct SourceFacts {
+    std::string id{};      // `openai-oauth`
+    std::string billing{}; // `subscription`, `metered`, `free`; empty = not said
+    int accounts = 0;
+    int ready = 0;
+    int cooling = 0;
+    int exhausted = 0;
+    int needs_login = 0;
+    int disabled = 0;
+    std::optional<std::chrono::system_clock::time_point> back_at{}; // the first cooling one
+    std::vector<SourceWindow> windows{};
+    std::int64_t tokens_today = 0;
+    std::optional<double> cost_today{}; // unset = not known
+};
+
+// NOLINTEND(readability-redundant-member-init)
+
+// How a billing class is called: `subscription`, `API` for metered, `free`; any other as it is.
+[[nodiscard]] std::string_view billing_word(std::string_view billing) noexcept;
+
+// Where it stands in a list: what is paid for already, then what each token costs, then free.
+[[nodiscard]] int billing_rank(std::string_view billing) noexcept;
+
+// `2 of 2 ready · 5h 38% used, resets 14:05 · week 61% · 1.2M tok today`, `cooling until 13:13`,
+// `needs login`, `out of credit`: what matters most first, and nothing about what is not known.
+// Tokens for a plan, as its dollars are no bill; elsewhere dollars, where they are known.
+[[nodiscard]] std::string source_state(const SourceFacts& source,
+                                       std::chrono::system_clock::time_point now);
+
+// The same facts as rows under `subscriptions`, `API` and `free` (`pool` where the gateway does
+// not say how it is billed). A row too long goes on in the next: no fact is lost.
+[[nodiscard]] std::vector<std::string> source_rows(std::span<const SourceFacts> sources,
+                                                   std::chrono::system_clock::time_point now,
+                                                   std::size_t width,
+                                                   const Style& style);
+
+} // namespace lol::ui

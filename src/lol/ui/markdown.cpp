@@ -19,7 +19,6 @@ namespace lol::ui {
 
 namespace {
 
-constexpr std::string_view kCodeIndent = "  ";
 constexpr std::size_t kColumnMin = 8;   // a table's column narrower than this reads as a stripe
 constexpr std::size_t kColumnWord = 24; // a word up to this keeps its column wide enough for it
 
@@ -34,6 +33,7 @@ struct Piece {
 struct Container {
     std::string first;
     std::string cont;
+    bool quote = false;
     bool first_pending = true;
 };
 
@@ -50,10 +50,11 @@ struct Cell {
     MD_ALIGN align = MD_ALIGN_DEFAULT;
 };
 
-// One line of wrapped text.
+// One row of wrapped text.
 struct Line {
     std::string text;
     std::size_t cols = 0;
+    bool goes_on = false; // in the next one: the break between them is not the text's own
 };
 
 enum class Leaf : std::uint8_t {
@@ -141,7 +142,7 @@ public:
     }
 
     Line take() {
-        Line out{.text = {}, .cols = std::exchange(cols_, 0)};
+        Line out{.text = {}, .cols = std::exchange(cols_, 0), .goes_on = true};
         for (const auto& run : runs_) {
             out.text += paint(run.sgr, run.text);
         }
@@ -197,6 +198,7 @@ public:
                 } else {
                     end_row(0);
                 }
+                out_.back().goes_on = false;
                 spaces_ = hang_ = 0;
                 label_ = false;
                 continue;
@@ -219,6 +221,9 @@ public:
         end_word();
         if (!fresh_) {
             end_row(0);
+        }
+        if (!out_.empty()) {
+            out_.back().goes_on = false;
         }
         return std::move(out_);
     }
@@ -324,11 +329,6 @@ std::string without_trailing_spaces(std::string line) {
     return line;
 }
 
-// A line of a code block, indented. Its own trailing blanks are text to copy.
-std::string code_row(const std::string& line) {
-    return line.empty() ? line : std::string{kCodeIndent} + line;
-}
-
 std::string_view attr(const MD_ATTRIBUTE& a) {
     return a.text == nullptr ? std::string_view{} : std::string_view{a.text, a.size};
 }
@@ -346,7 +346,9 @@ public:
         case MD_BLOCK_QUOTE:
             flush_leaf();
             begin_block();
-            containers_.push_back({style_.paint(Tone::dim, "│ "), style_.paint(Tone::dim, "│ ")});
+            containers_.push_back({.first = style_.paint(Tone::dim, "│ "),
+                                   .cont = style_.paint(Tone::dim, "│ "),
+                                   .quote = true});
             break;
         case MD_BLOCK_UL:
             flush_leaf();
@@ -373,7 +375,7 @@ public:
                 marker = style_.paint(Tone::dim, "•") + " ";
             }
             const auto cols = text::width(marker);
-            containers_.push_back({std::move(marker), std::string(cols, ' ')});
+            containers_.push_back({.first = std::move(marker), .cont = std::string(cols, ' ')});
             break;
         }
         case MD_BLOCK_HR:
@@ -624,6 +626,16 @@ private:
         return width_ > used + 10 ? width_ - used : 10;
     }
 
+    // A copy of a quote's rows has the bar of each: they are lines, no filled rows of one.
+    [[nodiscard]] bool quoted() const {
+        return std::ranges::any_of(containers_, &Container::quote);
+    }
+
+    // What text wraps at, `indent` columns in: rows of one line leave the last column blank.
+    [[nodiscard]] std::size_t text_room(std::size_t indent = 0) const {
+        return room() - indent - (quoted() ? 0 : 1);
+    }
+
     void push_tone(Tone t) { tones_.push_back(t); }
 
     void pop_tone() {
@@ -660,23 +672,54 @@ private:
         }
     }
 
-    void emit_all(const std::vector<Line>& lines) {
+    // Wrapped text, `indent` columns in.
+    void emit_all(const std::vector<Line>& lines, std::size_t indent = 0) {
+        std::vector<std::string> rows; // of the open line
         for (const auto& line : lines) {
-            emit(line.text);
+            rows.push_back(prefixed(std::string(line.text.empty() ? 0 : indent, ' ') + line.text));
+            if (!line.goes_on || quoted()) {
+                push(text::soft_rows(rows, width_));
+                rows.clear();
+            }
         }
     }
 
-    void emit(const std::string& line) {
-        if (blank_pending_) {
-            out_.emplace_back();
-            blank_pending_ = false;
+    void emit(const std::string& line) { push(prefixed(line)); }
+
+    // Code at the margin, whatever holds it: what stands before a line is copied with it. The
+    // blank rows around it tell it from the text of a list, as the ones between blocks do.
+    void emit_code() {
+        Highlighter highlighter{info_, style_};
+        const auto lines = text::lines(raw_);
+        const bool bare = !lines.empty() && !containers_.empty() && !quoted();
+        if (bare) {
+            if (std::ranges::any_of(containers_, &Container::first_pending)) {
+                emit({}); // the item's mark, on a row of its own
+            }
+            blank_pending_ = true;
         }
+        for (const auto line : lines) {
+            auto row = highlighter.line(line);
+            push(bare ? std::move(row) : prefixed(row));
+        }
+        blank_pending_ = blank_pending_ || bare;
+    }
+
+    // `line` behind what the containers put before it.
+    std::string prefixed(const std::string& line) {
         std::string prefix;
         for (auto& c : containers_) {
             prefix += c.first_pending ? c.first : c.cont;
             c.first_pending = false;
         }
-        out_.push_back(line.empty() ? without_trailing_spaces(prefix) : prefix + line);
+        return line.empty() ? without_trailing_spaces(prefix) : prefix + line;
+    }
+
+    void push(std::string line) {
+        if (std::exchange(blank_pending_, false)) {
+            out_.emplace_back();
+        }
+        out_.push_back(std::move(line));
     }
 
     void flush_leaf() {
@@ -684,17 +727,13 @@ private:
         case Leaf::none:
         case Leaf::cell:
             return;
-        case Leaf::code: {
-            Highlighter highlighter{info_, style_};
-            for (const auto line : text::lines(raw_)) {
-                emit(code_row(highlighter.line(line)));
-            }
+        case Leaf::code:
+            emit_code();
             raw_.clear();
             break;
-        }
         case Leaf::paragraph:
         case Leaf::heading:
-            emit_all(wrapped(pieces_, room(), false));
+            emit_all(wrapped(pieces_, text_room(), false));
             break;
         }
         pieces_.clear();
@@ -811,11 +850,9 @@ private:
             }
             return out;
         };
-        const auto push = [&](const std::vector<Piece>& pieces) {
-            const auto lines = wrapped(pieces, room() - 2, false);
-            for (const auto& line : lines) {
-                emit("  " + line.text);
-            }
+        constexpr std::size_t kIndent = 2;
+        const auto field_rows = [&](const std::vector<Piece>& pieces) {
+            return wrapped(pieces, text_room(kIndent), false);
         };
         for (auto r = table_.size() > header_rows_ ? header_rows_ : 0; r < table_.size(); ++r) {
             const auto& row = table_[r];
@@ -837,11 +874,13 @@ private:
             for (auto& p : title) {
                 p.sgr.insert(0, style_.on(Tone::bold));
             }
-            emit_all(wrapped(title, room(), false));
-            if (wrapped(all, room() - 2, false).size() <= 1) {
-                push(all);
+            emit_all(wrapped(title, text_room(), false));
+            if (const auto one = field_rows(all); one.size() <= 1) {
+                emit_all(one, kIndent);
             } else {
-                std::ranges::for_each(fields, push);
+                for (const auto& field : fields) {
+                    emit_all(field_rows(field), kIndent);
+                }
             }
         }
     }
@@ -1076,7 +1115,7 @@ std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
         const auto line = std::string_view{buffer_}.substr(0, end);
         const auto open = fence(line).value_or(std::pair{'`', std::size_t{3}});
         code_.emplace(open, Highlighter{text::sanitize(line.substr(open.second)), style_});
-        buffer_.replace(0, end + 1, kCodeIndent);
+        buffer_.erase(0, end + 1);
         searched_ = 0;
         scanner_ = BlockScanner{};
         feed_code(out);
@@ -1085,7 +1124,7 @@ std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
 }
 
 void MarkdownStream::feed_code(std::vector<std::string>& out) {
-    auto at = kCodeIndent.size(); // the buffer's own: its open line is previewed where it will be
+    std::size_t at = 0;
     while (code_) {
         const auto nl = buffer_.find('\n', std::max(at, searched_));
         if (nl == std::string::npos) {
@@ -1104,11 +1143,9 @@ void MarkdownStream::feed_code(std::vector<std::string>& out) {
             out.emplace_back();
         }
         code_shown_ = emitted_ = true;
-        out.push_back(code_row(code_->second.line(text::sanitize(line))));
+        out.push_back(code_->second.line(text::sanitize(line)));
     }
-    if (at > kCodeIndent.size()) {
-        buffer_.replace(0, at, code_ ? kCodeIndent : std::string_view{});
-    }
+    buffer_.erase(0, at);
     searched_ = buffer_.size();
     if (!code_) {
         searched_ = 0;
@@ -1119,7 +1156,7 @@ void MarkdownStream::feed_code(std::vector<std::string>& out) {
 std::vector<std::string> MarkdownStream::finish() {
     std::vector<std::string> lines;
     if (code_) { // often the reply's last fence, without a newline after it
-        if (buffer_.size() > kCodeIndent.size()) {
+        if (!buffer_.empty()) {
             buffer_ += '\n';
             feed_code(lines);
         }

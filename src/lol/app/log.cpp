@@ -99,7 +99,7 @@ private:
     // wait the line is written without the lock; write() notices if its file was deleted meanwhile.
     class Shared {
     public:
-        explicit Shared(int fd) : fd_(fd) { take(fd, LOCK_SH); }
+        explicit Shared(int fd) : fd_(fd) { (void)take(fd, LOCK_SH); }
 
         Shared(const Shared&) = delete;
         Shared& operator=(const Shared&) = delete;
@@ -112,10 +112,14 @@ private:
         int fd_;
     };
 
-    static void take(int fd, int operation) {
-        for (int i = 0; i < 20 && ::flock(fd, operation | LOCK_NB) != 0; ++i) {
+    static bool take(int fd, int operation) {
+        for (int i = 0; i < 20; ++i) {
+            if (::flock(fd, operation | LOCK_NB) == 0) {
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds{500});
         }
+        return false;
     }
 
     explicit File(fs::path dir) : dir_(std::move(dir)) {}
@@ -136,12 +140,20 @@ private:
     // One line, in one write. The file can end inside a line (a write cut short by a full disk,
     // ours or another lol's): then a newline goes first.
     int write(std::string text) {
-        // Another lol's write in progress looks the same, so look again once no one writes.
-        if (ends_torn()) {
-            take(lock_.get(), LOCK_EX);
-            if (ends_torn()) {
-                text.insert(0, 1, '\n');
+        // Another lol's write in progress looks the same, so look again once no one writes, or,
+        // where someone always does, until a line has stopped growing. Never for long.
+        auto torn = torn_at();
+        for (int still = 0, looks = 0; torn != 0 && still < 3 && looks < 10; ++looks) {
+            const bool alone = take(lock_.get(), LOCK_EX);
+            const auto now = torn_at();
+            still = now == torn ? still + 1 : 0;
+            torn = now;
+            if (alone) {
+                break;
             }
+        }
+        if (torn != 0) {
+            text.insert(0, 1, '\n');
         }
         const int err = write_all(text);
         if (err != 0 || !deleted()) {
@@ -152,11 +164,13 @@ private:
         return reopened != 0 ? reopened : write_all(text);
     }
 
-    [[nodiscard]] bool ends_torn() const {
+    // The size of a file that ends inside a line; 0 for one that does not.
+    [[nodiscard]] off_t torn_at() const {
         struct stat mine{};
         char last = '\n';
-        return ::fstat(fd_.get(), &mine) == 0 && mine.st_size > 0 &&
-               ::pread(fd_.get(), &last, 1, mine.st_size - 1) == 1 && last != '\n';
+        const bool torn = ::fstat(fd_.get(), &mine) == 0 && mine.st_size > 0 &&
+                          ::pread(fd_.get(), &last, 1, mine.st_size - 1) == 1 && last != '\n';
+        return torn ? mine.st_size : 0;
     }
 
     [[nodiscard]] bool deleted() const {

@@ -75,10 +75,16 @@ public:
     struct Waited {
         bool settled = false;
         std::optional<std::string> matched{}; // the line `until` accepted, once it has
+        bool called_off = false;              // `call_off` said so
     };
 
-    // Resumes on the caller's executor once the job settled, `until` matched, or `limit` passed.
-    [[nodiscard]] boost::asio::awaitable<Waited> wait_for(std::chrono::milliseconds limit);
+    // Resumes on the caller's executor once the job settled, `until` matched, `limit` passed, or
+    // `call_off` says so. It is asked on the job's strand, right before each sleep: with a
+    // look_again() after its answer changed, no change is missed.
+    [[nodiscard]] boost::asio::awaitable<Waited> wait_for(std::chrono::milliseconds limit,
+                                                          std::function<bool()> call_off = {});
+    // Whoever waits asks its `call_off` again. From any thread.
+    void look_again();
     // Asks the job to die (ladder on its strand); settles normally afterwards.
     void kill(std::string reason);
     // Blocking ladder, for owners that are going away (TaskTable destructor). Callable from any
@@ -121,6 +127,7 @@ private:
     boost::asio::awaitable<void> do_kill(std::string reason);
     void stop_now(const std::string& reason) noexcept; // the ladder itself; strand or idle only
     void settle();
+    void wake_waiters(); // on the strand
 
     Strand strand_;
     std::unique_ptr<Child> child_;
@@ -135,7 +142,7 @@ private:
     JobResult result_;
     boost::asio::steady_timer drain_signal_;          // cancelled when the reader hits EOF
     boost::asio::steady_timer watch_timer_;           // the silence watchdog; cancelled on settle
-    std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled on settle
+    std::vector<boost::asio::steady_timer*> waiters_; // wait_for() timers, cancelled to wake it
     std::vector<std::function<void(const Job&)>> on_settled_;
     std::optional<std::string> matched_;
     std::vector<std::function<void(std::string_view)>> on_matched_;

@@ -12,6 +12,10 @@
 
 namespace lol::e2e {
 
+// The terminal LolWorld::start() gives lol.
+inline constexpr int kTerminalRows = 30;
+inline constexpr int kTerminalCols = 160;
+
 // The lol binary under test, from the LOL_E2E_BINARY compile definition.
 [[nodiscard]] std::filesystem::path lol_binary();
 

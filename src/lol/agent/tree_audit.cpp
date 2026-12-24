@@ -166,19 +166,25 @@ asio::awaitable<Changes> changes_between(Shell& shell,
     Changes out;
     for (const auto& p : changed) {
         const auto abs = after.top / p;
-        // The live claim decides, as it did for each write: aliases resolve the same way.
-        if (claims && ownership.check_write(agent, abs)) {
-            out.inside.push_back(p);
+        // Another agent's edit tool was the last to write it during this run. While it holds the
+        // bytes that edit left it is theirs, also when they have ended since and the path is this
+        // one's now. Changed since (a formatter, `git checkout`): whoever ran that, this one, and
+        // never as its own work, or nobody hears that the edit is gone.
+        const auto w = ownership.last_write(abs, since);
+        const bool theirs = w && w->agent != agent;
+        if (theirs && w->landed == entry_fingerprint(abs)) {
             continue;
         }
-        // Another agent's edit tool wrote it during this run and it still holds the bytes that
-        // edit left: theirs. Changed since (a formatter, a generator), or written by a command:
-        // whoever ran it, this one.
-        const auto w = ownership.last_write(abs, since);
-        if (!w || w->agent == agent || w->landed != entry_fingerprint(abs)) {
+        // The live claim decides, as it did for each write: aliases resolve the same way.
+        if (!theirs && claims && ownership.check_write(agent, abs)) {
+            out.inside.push_back(p);
+        } else {
             auto owner = ownership.owner_of(abs);
-            if (owner && *owner == agent) {
-                owner.reset();
+            if (!owner || *owner == agent) { // nobody else holds it: whose edit it was, but main's,
+                owner.reset();               // which reads the report anyway
+                if (theirs && w->agent != "main") {
+                    owner = w->agent;
+                }
             }
             out.outside.push_back({.path = p, .owner = std::move(owner)});
         }

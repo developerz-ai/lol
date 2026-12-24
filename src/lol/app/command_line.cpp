@@ -16,6 +16,8 @@ namespace lol::app {
 
 namespace {
 
+constexpr std::size_t kWritten = 60; // of each command in as_written(), then `…`
+
 // The delimiter of the here-document that `rest` opens (`<<EOF`, `<<-'EOF'`); empty for none.
 std::string_view heredoc(std::string_view rest) {
     if (!rest.starts_with("<<") || rest.starts_with("<<<")) {
@@ -367,14 +369,13 @@ std::string_view printed_by(std::string_view result) {
 }
 
 std::string as_written(std::span<const Command> commands, std::size_t first, std::size_t last) {
-    constexpr std::size_t kShown = 60; // of each
     std::string out;
     for (auto i = first; i <= last; ++i) {
         auto text = one_line(commands[i].text);
         // one_line() leaves the end of `url=$(gh pr create)` out, as it does that of `(cd a; b)`.
         const auto open = std::ranges::count(text, '(') - std::ranges::count(text, ')');
-        if (text.size() > kShown) {
-            text = std::string{agent::first_line(text, kShown)} + "…";
+        if (text.size() > kWritten) {
+            text = std::string{agent::first_line(text, kWritten)} + "…";
         } else if (open > 0 && text.contains("$(")) {
             text += ')';
         }
@@ -399,6 +400,29 @@ with_what_hides(std::span<const Command> commands, std::size_t first, std::size_
         --first;
     }
     return as_written(commands, first, last);
+}
+
+std::string_view what_hides(std::string_view written, std::string_view check) {
+    constexpr std::string_view kCut = "…";
+    if (const auto place = check.find(" && "); check.starts_with("cd ") && place != check.npos) {
+        check.remove_prefix(place + 4);
+    }
+    // A cut leaves out up to three bytes more, so as not to split a character.
+    if (check.empty() || !written.starts_with(check.substr(0, kWritten - 3))) {
+        return written;
+    }
+    // A quote that is open where the check was cut is closed by nothing: read on from there.
+    const auto cut =
+        written.rfind(kCut, written.size() - std::min(written.size(), kCut.size() + 1));
+    const auto rest = written.substr(cut == written.npos ? 0 : cut);
+    const auto commands = commands_of(rest);
+    if (commands.size() < 2) {
+        return written;
+    }
+    const auto before = commands[commands.size() - 2].text;
+    auto out = rest.substr(static_cast<std::size_t>(before.data() - rest.data()) + before.size());
+    out.remove_prefix(std::min(out.find_first_not_of(' '), out.size()));
+    return out;
 }
 
 std::string one_line(std::string_view command) {

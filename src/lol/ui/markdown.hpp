@@ -15,9 +15,11 @@
 // a top-level code block, whose lines render one by one.
 namespace lol::ui {
 
-// A whole markdown document rendered to lines of at most `width` columns, lines of code and words
-// wider than that excepted: they stay whole, for the terminal to wrap, so copy-paste gives them
-// back. Top-level blocks are separated by one blank line.
+// A whole markdown document rendered to lines for a terminal of `width` columns, made to be copied
+// from it: a sentence is one line, broken between words by filling its rows with blanks
+// (text::soft_rows), but for the rows of a quote and a table, which are lines. A line of code and a
+// word wider than the window stay whole, for the terminal to wrap. Code stands at the margin.
+// Top-level blocks, and code anywhere but in a quote, are set off by a blank line.
 [[nodiscard]] std::vector<std::string>
 render_markdown(std::string_view markdown, std::size_t width, const Style& style);
 

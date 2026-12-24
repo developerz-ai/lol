@@ -80,8 +80,8 @@ LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args,
                                      .env = env(pty),
                                      .stdin_data = {},
                                      .pty = pty,
-                                     .pty_cols = 160,
-                                     .pty_rows = 30});
+                                     .pty_cols = kTerminalCols,
+                                     .pty_rows = kTerminalRows});
 }
 
 std::optional<Exit> quit(Child& repl) {

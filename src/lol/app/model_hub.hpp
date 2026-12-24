@@ -84,6 +84,19 @@ class ModelHub final : public agent::Model {
 public:
     ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps);
 
+    // `/effort`: how much main and the workers think from the next request on, in place of the
+    // tier's default; nullopt: the default again. Any thread.
+    void set_effort(std::optional<provider::Reasoning> level);
+    [[nodiscard]] std::optional<provider::Reasoning> effort() const;
+    // What lol itself gives `agent` on this model.
+    [[nodiscard]] provider::Reasoning default_effort(std::string_view agent,
+                                                     const ModelRef& ref) const;
+    // What `agent` thinks with on this model when nobody chose for the request. Who judges (judge,
+    // plan, review) never thinks less than its default: a cheap verdict costs a round.
+    [[nodiscard]] provider::Reasoning effort_of(std::string_view agent, const ModelRef& ref) const;
+    // As its provider or the public catalog says; a level is sent only to one that does.
+    [[nodiscard]] std::optional<bool> thinks(const ModelRef& ref) const;
+
     // The configured providers now; reconfigure() replaces them. Any thread.
     [[nodiscard]] std::shared_ptr<const std::vector<config::Provider>> providers() const;
 
@@ -270,6 +283,7 @@ private:
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
+    std::optional<provider::Reasoning> effort_;                                    // under mutex_
     std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
     std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (a chain, from its first live member on) →

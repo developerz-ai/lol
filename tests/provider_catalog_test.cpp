@@ -1,4 +1,5 @@
 #include "lol/provider/catalog.hpp"
+#include "lol/provider/fuel.hpp"
 #include "lol/provider/probe.hpp"
 
 #include "support/provider_fakes.hpp"
@@ -51,6 +52,12 @@ Endpoint ep(std::string name, std::string base, Dialect d = Dialect::openai_chat
 
 lol::net::Response ok(std::string_view body) {
     return response(200, std::string{body});
+}
+
+std::vector<ModelInfo> rows_of(std::string_view list) {
+    auto rows = parse_model_list(list);
+    REQUIRE(rows.has_value());
+    return *std::move(rows);
 }
 
 } // namespace
@@ -480,7 +487,9 @@ TEST_CASE("catalog: a price that depends on who answers is not filled in from el
 }
 
 TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider][catalog]") {
-    // Failure first: it did not say that a price varies, and its made-up one let --max-cost run.
+    // Failure first: it did not say that a price varies, and its made-up one let --max-cost run;
+    // a v3 one does not say whose accounts serve a model.
+    const std::string version = GENERATE("catalog:v2", "catalog:v3");
     FakeTransport t;
     MemoryKv kv;
     FakeClock clock;
@@ -499,12 +508,12 @@ TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider
     MemoryKv old;
     for (const auto& [key, value] : kv.values) {
         const auto at = key.find("catalog:v");
-        old.put(at == std::string::npos ? key
-                                        : key.substr(0, at) + "catalog:v2" + key.substr(at + 10),
+        old.put(at == std::string::npos ? key : key.substr(0, at) + version + key.substr(at + 10),
                 value);
     }
-    REQUIRE(std::ranges::any_of(
-        old.values, [](const auto& row) { return row.first.starts_with("enriched:catalog:v2:"); }));
+    REQUIRE(std::ranges::any_of(old.values, [&](const auto& row) {
+        return row.first.starts_with("enriched:" + version + ":");
+    }));
     Catalog catalog(t, old, clock);
     t.push(list("-1"));
     REQUIRE(run(catalog.models(router)).has_value());
@@ -1194,6 +1203,90 @@ TEST_CASE("catalog: a gateway's row says what a name stands for and how to ask f
     REQUIRE(plain);
     CHECK(plain->front().stands_for.empty());
     CHECK_FALSE(plain->front().dialect);
+}
+
+TEST_CASE("catalog: a gateway's row says whose accounts serve a model, and whether metered ones do",
+          "[provider][catalog]") {
+    // multi-ai-router's GET /v1/models: `billing_class` is the class that serves the model now,
+    // `billing_classes` every one that may.
+    const auto list = rows_of(R"({"object":"list","data":[
+      {"id":"gpt-6.2-sol","owned_by":"openai-oauth","billing_class":"subscription",
+       "billing_classes":["subscription","metered"]},
+      {"id":"glm-5.4","owned_by":"zai","billing_class":"subscription",
+       "billing_classes":["subscription"]},
+      {"id":"gpt-chat","owned_by":"openai-oauth","billing_class":"metered",
+       "billing_classes":["subscription","metered"]},
+      {"id":"a/free","owned_by":"kilo","billing_class":"free","billing_classes":["metered","free"]},
+      {"id":"b/paid","owned_by":"openrouter","billing_class":"metered",
+       "billing_classes":["metered","a class of next year"]},
+      {"id":"older","owned_by":"zai","billing_class":"subscription"}]})");
+    REQUIRE(list.size() == 6);
+    CHECK(list[0].source == "openai-oauth");
+    CHECK(list[0].also_metered);
+    CHECK(list[1].source == "zai");
+    CHECK_FALSE(list[1].also_metered);
+    CHECK(list[2].billing == "metered"); // its subscriptions are out: metered ones answer now
+    CHECK(list[2].also_metered);
+    CHECK(list[3].also_metered);
+    CHECK_FALSE(list[4].also_metered); // nothing says that the other is cheaper
+    CHECK(list[5].source == "zai");
+    CHECK_FALSE(list[5].also_metered);
+    for (const auto& row : list) {
+        CHECK(must(model_from_json(to_json(row))) == row);
+    }
+
+    // Null, missing, another type: not said.
+    const auto odd = rows_of(R"({"data":[
+      {"id":"a","owned_by":null,"billing_class":"metered","billing_classes":null},
+      {"id":"b","billing_class":"metered","billing_classes":"metered"},
+      {"id":"c","owned_by":7,"billing_class":"subscription","billing_classes":[7,null,"metered"]},
+      {"id":"d","owned_by":"zai","billing_class":7,"billing_classes":["subscription","metered"]},
+      {"id":"e","owned_by":"zai","billing_class":null}]})");
+    REQUIRE(odd.size() == 5);
+    for (const auto& row : odd) {
+        CAPTURE(row.id);
+        CHECK(row.source.empty());
+        CHECK_FALSE(row.also_metered);
+    }
+
+    // Elsewhere `owned_by` is no source: OpenAI's list and local servers say "openai", "system".
+    CHECK(rows_of(kOpenAiList).at(0).source.empty());
+
+    // The server's words reach the screen: cut, as the pool's (reading_from_router_providers).
+    const std::string longest(500, 'x');
+    const auto cut = rows_of(std::format(
+        R"({{"data":[{{"id":"m","owned_by":"{0}","billing_class":"{0}"}}]}})", longest));
+    CHECK(cut.at(0).source == gateway_word(longest));
+    CHECK(cut.at(0).source.size() < 100);
+    CHECK(cut.at(0).billing == cut.at(0).source);
+}
+
+TEST_CASE("catalog: a model's source outlives the cache, models.dev and a learned window",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto router = ep("mar", "https://router.example.test");
+    t.push(ok(R"({"object":"list","data":[{"id":"gpt-test","owned_by":"openai-oauth",
+      "billing_class":"subscription","billing_classes":["subscription","metered"]}]})"));
+    t.push(ok(R"({"data":[{"id":"gpt-test","context_length":300000}]})")); // GET /v1/catalog
+    t.push(ok(kModelsDev));
+    const auto check = [&](Catalog& catalog) {
+        const auto listed = run(catalog.models(router));
+        REQUIRE(listed.has_value());
+        const auto& model = listed->models.at(0);
+        CHECK(model.name == "GPT Test"); // models.dev's
+        CHECK(model.source == "openai-oauth");
+        CHECK(model.also_metered);
+        CHECK(must(catalog.find("mar", "gpt-test")).source == "openai-oauth");
+    };
+    Catalog first(t, kv, clock);
+    check(first);
+    first.learn_context(router, "gpt-test", 200000);
+    const auto asked = t.requests.size();
+    Catalog second(t, kv, clock);
+    check(second);
+    CHECK(t.requests.size() == asked); // from lol.db
 }
 
 TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",

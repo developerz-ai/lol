@@ -54,8 +54,8 @@ only │ a header
 
 width 40
 src/net/client.cpp
-  Finding: A POST is sent twice when the
-  server closes early
+  Finding: A POST is sent twice when ↩
+  the server closes early
   Fix: Send an idempotency key
 store
   Finding: One lock · Fix: WAL mode
@@ -73,10 +73,10 @@ only │ a header
 
 width 24
 src/net/client.cpp
-  Finding: A POST is
-  sent twice when the
+  Finding: A POST is ↩
+  sent twice when the ↩
   server closes early
-  Fix: Send an
+  Fix: Send an ↩
   idempotency key
 store
   Finding: One lock

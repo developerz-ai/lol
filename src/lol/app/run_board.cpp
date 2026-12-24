@@ -22,6 +22,18 @@ std::uint64_t unsigned_of(std::int64_t n) {
     return static_cast<std::uint64_t>(std::max<std::int64_t>(n, 0));
 }
 
+// `bash make test`
+std::string text_of(const provider::ToolCall& call) {
+    const auto what = call_summary(call);
+    return call.name + (what.empty() ? "" : " " + what);
+}
+
+// It goes on in the background: a command that has no exit code yet, a `pr` that waits.
+bool left_running(const provider::ToolCall& call, const provider::ToolResult& result) {
+    return !result.is_error && ((call.name == "bash" && !agent::bash_exit_code(result.content)) ||
+                                (call.name == "pr" && result.content.starts_with("task ")));
+}
+
 int merged_of(const std::vector<ui::PrState>& prs) {
     return static_cast<int>(
         std::ranges::count_if(prs, [](const auto& pr) { return pr.state == "merged"; }));
@@ -66,6 +78,7 @@ void RunBoard::go_on() {
     const std::scoped_lock lock(mutex_);
     if (!since_) {
         since_ = clock_();
+        asks_locked(agent_locked(kMain));
     }
 }
 
@@ -129,17 +142,73 @@ std::chrono::seconds RunBoard::elapsed_locked() const {
                    : std::chrono::seconds{0});
 }
 
-RunBoard::Agent& RunBoard::agent_locked(std::string_view name) {
+RunBoard::Agent* RunBoard::find_locked(std::string_view name) {
     const auto it = std::ranges::find(
         run_.agents, name, [](const Agent& a) { return std::string_view{a.row.name}; });
-    if (it != run_.agents.end()) {
-        return *it;
+    return it == run_.agents.end() ? nullptr : &*it;
+}
+
+RunBoard::Agent& RunBoard::agent_locked(std::string_view name) {
+    if (auto* const known = find_locked(name)) {
+        return *known;
     }
     const auto now = clock_();
     return run_.agents.emplace_back(Agent{.row = {.name = std::string{name}, .action = "starting"},
                                           .started = now,
                                           .asked = now,
-                                          .streaming = std::nullopt});
+                                          .streaming = std::nullopt,
+                                          .replied = std::nullopt,
+                                          .asks = {}});
+}
+
+void RunBoard::asks_locked(Agent& agent) const {
+    agent.asked = clock_();
+    agent.streaming.reset();
+    agent.replied.reset();
+    agent.judged = false;
+}
+
+RunBoard::Doing RunBoard::doing_locked(const Agent& agent) const {
+    const Call* longest = nullptr;
+    for (const auto& [key, call] : calls_) {
+        if (key.first == agent.row.name && (longest == nullptr || call.since < longest->since)) {
+            longest = &call;
+        }
+    }
+    if (longest != nullptr) {
+        return {.what = text_of(longest->call), .since = longest->since, .calls = true};
+    }
+    if (!agent.replied) {
+        return {.what = agent.streaming ? "writing" : "thinking",
+                .since = agent.streaming.value_or(agent.asked)};
+    }
+    // Its turn is over. An agent's then ends, unless a command of its own still runs.
+    const auto since = *agent.replied;
+    if (agent.row.name != kMain) {
+        return agent.left_running
+                   ? Doing{.what = "waiting for a command", .since = since, .waits = true}
+                   : Doing{.what = "finishing", .since = since};
+    }
+    if (run_.met) {
+        return {.what = "finishing", .since = since};
+    }
+    if (agent.judged) {
+        return {.what = "judge", .since = since};
+    }
+    // Main's never ends while an agent works for it.
+    const auto at_work = [](const Agent& a) {
+        return a.row.name != kMain && a.row.state == ui::AgentState::working;
+    };
+    if (const auto n = std::ranges::count_if(run_.agents, at_work); n > 0) {
+        return {.what =
+                    "waiting for " + (n == 1 ? std::ranges::find_if(run_.agents, at_work)->row.name
+                                             : std::format("{} agents", n)),
+                .since = since,
+                .waits = true};
+    }
+    return agent.left_running
+               ? Doing{.what = "waiting for a command", .since = since, .waits = true}
+               : Doing{.what = "finishing", .since = since};
 }
 
 std::pair<int, int> RunBoard::progress_locked() const {
@@ -258,12 +327,27 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     for (const auto& [provider, since] : down_) {
         v.waits_for += (v.waits_for.empty() ? "" : ", ") + since;
     }
+    // One that asks another provider, or a command, goes on meanwhile.
+    v.stalled = std::ranges::none_of(run_.agents, [this](const Agent& a) {
+        return a.row.state == ui::AgentState::working && held_up_locked(a, doing_locked(a)).empty();
+    });
     return v;
+}
+
+std::string RunBoard::held_up_locked(const Agent& agent, const Doing& now) const {
+    if (now.calls || now.waits || agent.streaming) {
+        return {}; // none of that needs a provider, or one answers it
+    }
+    if (const auto until = parked_locked()) {
+        return "waiting: out of fuel until " + until_text(*until, std::chrono::system_clock::now());
+    }
+    const std::string_view asks = agent.asks.empty() ? agent.row.model : agent.asks;
+    const auto down = down_.find(asks.substr(0, asks.find('/')));
+    return down == down_.end() ? std::string{} : "waiting for " + down->second;
 }
 
 std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
     const std::scoped_lock lock(mutex_);
-    const auto until = parked_locked();
     std::vector<ui::AgentRow> out;
     for (const auto& a : run_.agents) {
         if (a.row.name == kMain && !main) {
@@ -275,15 +359,16 @@ std::vector<ui::AgentRow> RunBoard::rows(bool main) const {
         if (a.row.name == kMain) {
             row.elapsed = elapsed_locked();
         }
-        if (until && row.state == ui::AgentState::working) {
-            row.state = ui::AgentState::waiting;
-            row.action = "waiting: out of fuel until " +
-                         until_text(*until, std::chrono::system_clock::now());
-        }
-        if (const auto down = down_.find(row.model.substr(0, row.model.find('/')));
-            down != down_.end() && row.state == ui::AgentState::working) {
-            row.state = ui::AgentState::waiting;
-            row.action = "waiting for " + down->second;
+        if (row.state == ui::AgentState::working) {
+            auto now = doing_locked(a);
+            if (auto held_up = held_up_locked(a, now); !held_up.empty()) {
+                row.action = std::move(held_up); // since or until when is in it
+                row.state = ui::AgentState::waiting;
+            } else {
+                row.action = std::move(now.what);
+                row.step = std::chrono::duration_cast<std::chrono::seconds>(clock_() - now.since);
+                row.state = now.waits ? ui::AgentState::waiting : ui::AgentState::working;
+            }
         }
         out.push_back(std::move(row));
     }
@@ -509,22 +594,21 @@ void RunBoard::forget_calls_locked(std::string_view agent) {
 
 void RunBoard::on_tool(std::string_view agent, const provider::ToolCall& call) {
     const std::scoped_lock lock(mutex_);
-    const auto what = call_summary(call);
-    agent_locked(agent).row.action = call.name + (what.empty() ? "" : " " + what);
-    calls_.insert_or_assign({std::string{agent}, call.id}, call);
+    agent_locked(agent).row.action = text_of(call);
+    calls_.insert_or_assign({std::string{agent}, call.id}, Call{.call = call, .since = clock_()});
 }
 
 void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult& result) {
     const std::scoped_lock lock(mutex_);
     auto& who = agent_locked(agent);
-    who.asked = clock_(); // the next reply is asked for once its calls have their results
-    who.streaming.reset();
+    asks_locked(who); // the next reply is asked for once its calls have their results
     const auto it = calls_.find({std::string{agent}, result.call_id});
     if (it == calls_.end()) {
         return;
     }
-    const auto call = std::move(it->second);
+    const auto call = std::move(it->second.call);
     calls_.erase(it);
+    who.left_running = who.left_running || left_running(call, result);
     run_.calls_since += agent == kMain && call.name != "todo" ? 1 : 0;
     auto line = tool_line_of(call, result);
     line.diff = diff_of(call, result);
@@ -569,8 +653,8 @@ void RunBoard::on_agent(std::string_view name,
     a.row.model = model;
     a.row.context_window = unsigned_of(window);
     if (state == agent::AgentPhase::start) {
-        a.asked = clock_();
-        a.streaming.reset();
+        asks_locked(a);
+        a.left_running = false; // it waits for no command of an earlier brief
         a.row.state = ui::AgentState::working;
         a.row.action = "starting";
         a.row.finished_at.reset(); // back for a follow-up
@@ -598,8 +682,8 @@ void RunBoard::on_usage(std::string_view agent,
     if (usage.out > 0 && streamed.count() > 0) {
         row.out_tps = static_cast<double>(usage.out) / streamed.count();
     }
-    a.asked = now; // a reply with no calls is followed by the next one at once
-    a.streaming.reset();
+    asks_locked(a);  // a reply that was cut is followed by the next one at once
+    a.replied = now; // any other by its calls, or by none
     row.tokens_in += unsigned_of(usage.in + usage.cache_write);
     row.tokens_out += unsigned_of(usage.out);
     row.tokens_cached += unsigned_of(usage.cache_read);
@@ -616,24 +700,63 @@ void RunBoard::on_text(std::string_view agent, std::string_view /*delta*/) {
     auto& a = agent_locked(agent);
     if (!a.streaming) {
         a.streaming = clock_();
+        a.replied.reset();
+    }
+}
+
+void RunBoard::on_ask(std::string_view agent, std::string_view model) {
+    const std::scoped_lock lock(mutex_);
+    if (auto* const who = find_locked(agent)) { // the judge has no row
+        asks_locked(*who);
+        who->asks = model;
+        if (who->row.model.empty()) {
+            who->row.model = model;
+        }
     }
 }
 
 void RunBoard::on_restart(std::string_view agent) {
     const std::scoped_lock lock(mutex_);
-    auto& a = agent_locked(agent);
-    a.asked = clock_(); // asked again: the cut reply's time is no part of the next one
-    a.streaming.reset();
+    asks_locked(agent_locked(agent)); // the cut reply's time is no part of the next one
+}
+
+void RunBoard::on_judging() {
+    const std::scoped_lock lock(mutex_);
+    auto& main = agent_locked(kMain);
+    main.replied = clock_();
+    main.judged = true;
 }
 
 void RunBoard::on_judge(const agent::Verdict& verdict) {
     const std::scoped_lock lock(mutex_);
     run_.met = verdict.met;
     run_.gaps = verdict.gaps;
+    auto& main = agent_locked(kMain);
+    main.judged = false;
+    if (verdict.met || verdict.wait.value_or(false)) {
+        main.replied = clock_();
+        main.left_running = !verdict.met; // the judge saw what it waits for
+    } else {
+        asks_locked(main); // about the gaps
+    }
+}
+
+void RunBoard::on_mail(std::string_view from, std::string_view to, std::string_view /*text*/) {
+    const std::scoped_lock lock(mutex_);
+    for (auto& a : run_.agents) {
+        // It wakes who waits; anybody else reads it with the next request.
+        if (a.replied && a.row.name != from && (to == "all" || a.row.name == to) &&
+            !(a.row.name == kMain && run_.met)) {
+            asks_locked(a);
+        }
+    }
 }
 
 void RunBoard::on_compact(std::string_view agent, std::int64_t /*before*/, std::int64_t after) {
     const std::scoped_lock lock(mutex_);
+    if (auto* const who = find_locked(agent)) {
+        asks_locked(*who); // a request waited for it
+    }
     if (agent == kMain) {
         run_.main_context = after;
     }

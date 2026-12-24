@@ -140,7 +140,7 @@ TEST_CASE("ui picker: /model walks profile → provider → model, skipping sing
     // Pick "work" (second key: down from "work"? no: type it), provider is single, then "glm".
     test::ScriptedKeys keys{
         {{text_key('w'), key(KeyKind::enter)}, {text_key('g'), key(KeyKind::enter)}}};
-    const auto c = run_model_picker(screen, keys, all, Style{});
+    const auto c = run_model_picker(screen, keys, all, {}, Style{});
     REQUIRE(c.has_value());
     CHECK(c->profile == "work");
     CHECK(c->provider == "router");
@@ -149,11 +149,11 @@ TEST_CASE("ui picker: /model walks profile → provider → model, skipping sing
     // Typed ahead in one read: the keys the profile picker did not use go to the model picker.
     test::ScriptedKeys ahead{
         {{text_key('w'), key(KeyKind::enter), text_key('g'), key(KeyKind::enter)}}};
-    const auto typed = run_model_picker(screen, ahead, all, Style{});
+    const auto typed = run_model_picker(screen, ahead, all, {}, Style{});
     REQUIRE(typed.has_value());
     CHECK(typed.value_or(ModelChoice{}).model == "glm");
 
-    const auto none = run_model_picker(screen, keys, {}, Style{});
+    const auto none = run_model_picker(screen, keys, {}, {}, Style{});
     REQUIRE_FALSE(none.has_value());
     CHECK(none.error().code == Code::invalid);
 }

@@ -47,8 +47,31 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     CHECK(repl.shows("no MCP server configured"));
     repl.type("/mcp add x y");
     CHECK(repl.shows("/mcp only lists"));
+    repl.type("/effort");
+    CHECK(repl.shows("the default: ")); // the slider stands at `auto`
+    repl.press_alone("\x1b[C");
+    repl.press_alone("\x1b[C");
+    CHECK(repl.shows("a little thinking, for main and the workers"));
+    repl.press_alone("\r");
+    CHECK(repl.shows("thinking: low until you leave lol"));
+    repl.type("/effort");
+    CHECK(repl.shows("Enter takes it"));
+    repl.esc(); // leaves it as it was
+    repl.type("/effort auto");
+    CHECK(repl.shows("thinking: auto ("));
+    repl.type("/effort hi");
+    CHECK(repl.shows("/effort hi: it takes auto, off, low, medium or high"));
+    repl.type("/effort high");
+    CHECK(repl.shows("thinking: high until you leave lol"));
+    CHECK(repl.shows("(high)")); // beside the model, under the prompt
     repl.type("/autocompact 50%");
-    CHECK(repl.shows("/autocompact: "));
+    CHECK(repl.shows("autocompact: 50% · at "));
+    repl.mark();
+    repl.type("/autocompact");
+    CHECK(repl.shows("Longer memory"));
+    repl.press_alone("\x1b[D");
+    repl.press_alone("\r");
+    CHECK(repl.shows("autocompact: auto · at "));
     repl.type("/autocompact 400%");
     CHECK(repl.shows("takes a percentage"));
     repl.type("/resume");
@@ -64,10 +87,12 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     model.judge({ScriptedModel::met()});
     const Gate gate{"", "step"};
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("done at last")}}});
+    model.reasons();
     Repl repl{model};
     const Gate here{repl.root(), "step"};
     repl.start({"go"});
     REQUIRE(repl.reaches(here));
+    CHECK(repl.asked_with(R"("effort":"high")") == 0);
     repl.mark();
     repl.type("/usage");
     CHECK(repl.shows("(judge, compaction and pulses included)"));
@@ -76,10 +101,15 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
         repl.type(std::format("/{}", command));
         CHECK(repl.shows("runs between turns"));
     }
+    repl.mark();
+    repl.type("/effort high"); // the run's next request thinks more: nothing to wait for
+    CHECK(repl.shows("thinking: high until you leave lol"));
     here.open();
     CHECK(repl.shows("judge: met"));
+    CHECK(repl.asked_with(R"("effort":"high")") > 0);
     CHECK(repl.quit());
-    for (const auto* text : {"/usage", "/clear", "/resume", "/compact", "/autocompact"}) {
+    for (const auto* text :
+         {"/usage", "/clear", "/resume", "/compact", "/autocompact", "/effort"}) {
         INFO(text);
         CHECK(repl.asked_with(text) == 0);
     }
@@ -91,9 +121,12 @@ TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", 
     repl.start();
     repl.type("OLD-GOAL say hello");
     REQUIRE(repl.done());
+    repl.type("/effort high");
+    REQUIRE(repl.shows("thinking: high"));
     repl.mark();
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
+    CHECK(repl.shows("(high)")); // set for this lol, not for the session
     repl.mark();
     repl.type("NEW-GOAL say hello");
     REQUIRE(repl.done());
@@ -434,10 +467,11 @@ TEST_CASE("e2e: a run that never got to work says why, once", "[e2e]") {
     std::filesystem::permissions(repl.root() / "notes.txt", std::filesystem::perms::none);
     repl.start();
     repl.mark();
+    const auto from = repl.out().size();
     repl.type(line);
     REQUIRE(repl.shows(why));
     REQUIRE(repl.quit());
-    auto shown = repl.since();
+    auto shown = repl.out().substr(from);
     constexpr std::string_view kTitle = "\x1b]2;"; // it names the reason, too
     for (auto at = shown.find(kTitle); at != std::string::npos; at = shown.find(kTitle)) {
         shown.erase(at, shown.find('\a', at) - at + 1);

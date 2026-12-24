@@ -1,0 +1,64 @@
+ subscriptions
+   openai-oauth
+     2 of 2 ready
+     5h 38% used,
+     resets 14:05
+     week 61%
+     1.2M tok today
+   zai
+     cooling until
+     13:13
+ API
+   openai-compatible
+     1 of 3 ready
+     1 needs login
+     1 out of credit
+   openrouter
+     2 of 2 ready
+     $3.10 today
+ free
+   cerebras
+     ready
+
+ subscriptions
+   openai-oauth
+     2 of 2 ready · 5h 38% used, resets 14:05 · week 61%
+     1.2M tok today
+   zai
+     cooling until 13:13
+ API
+   openai-compatible
+     1 of 3 ready · 1 needs login · 1 out of credit
+   openrouter
+     2 of 2 ready · $3.10 today
+ free
+   cerebras
+     ready
+
+ subscriptions
+   openai-oauth        2 of 2 ready          5h 38% used, resets 14:05
+                                             week 61% · 1.2M tok today
+   zai                 cooling until 13:13
+ API
+   openai-compatible   1 of 3 ready          1 needs login · 1 out of credit
+   openrouter          2 of 2 ready          $3.10 today
+ free
+   cerebras            ready
+
+ subscriptions
+   openai-oauth        2 of 2 ready          5h 38% used, resets 14:05 · week 61% · 1.2M tok today
+   zai                 cooling until 13:13
+ API
+   openai-compatible   1 of 3 ready          1 needs login · 1 out of credit
+   openrouter          2 of 2 ready          $3.10 today
+ free
+   cerebras            ready
+
+ \e[1msubscriptions\e[22m
+   openai-oauth        2 of 2 ready          \e[2m5h 38% used, resets 14:05\e[22m\e[2m · \e[22m\e[2mweek 61%\e[22m\e[2m · \e[22m\e[2m1.2M tok today\e[22m
+   zai                 \e[1mcooling until 13:13\e[22m
+ \e[1mAPI\e[22m
+   openai-compatible   1 of 3 ready          \e[1m1 needs login\e[22m\e[2m · \e[22m\e[1m1 out of credit\e[22m
+   openrouter          2 of 2 ready          \e[2m$3.10 today\e[22m
+ \e[1mfree\e[22m
+   cerebras            ready

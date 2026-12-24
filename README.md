@@ -43,7 +43,7 @@ The script checks the release's signature, then asks which provider to use. You 
 - **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
 - **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
-Plain text is all you need. The five commands are for more control: `/planx` stops after the plan, `/feature` builds one, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
+Plain text is all you need. The six commands are for more control: `/planx` stops after the plan, `/feature` builds one, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
 
 **Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL and one key. When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 

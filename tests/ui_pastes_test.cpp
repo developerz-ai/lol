@@ -58,11 +58,37 @@ TEST_CASE("ui pastes: characters that reorder text are sent as pasted, and never
     CHECK(pastes.expand("fix " + mark) == "fix " + line);
 }
 
-TEST_CASE("ui pastes: a few lines show whole, a long one or a long line as its mark", "[ui]") {
-    CHECK(shows_whole("a\nb\nc\nd\ne\nf\ng"));
-    CHECK(shows_whole("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
-    CHECK_FALSE(shows_whole("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11"));
-    CHECK_FALSE(shows_whole(std::string(50'000, 'x')));
+TEST_CASE("ui pastes: for a model a paste stands apart from the words around it", "[ui]") {
+    Pastes pastes;
+    const auto rows = pastes.keep(" ● worker:a  edit x.cpp\n ● worker:b  bash make\n");
+    const auto log = pastes.keep("error: no");
+    // Only a paste: the text itself, however it is sent.
+    CHECK(pastes.expand_marked(rows) == pastes.expand(rows));
+    CHECK(pastes.expand_marked(" " + log + "\n") == "error: no");
+    CHECK(pastes.expand_marked("no paste") == "no paste");
+    CHECK(pastes.expand_marked("").empty());
+    CHECK(pastes.expand_marked("also in ui " + rows + " the name") ==
+          "also in ui\n<pasted #1>\n ● worker:a  edit x.cpp\n ● worker:b  bash make\n</pasted #1>\n"
+          "the name");
+    CHECK(pastes.expand_marked(log + ": why?") == "<pasted #2>\nerror: no\n</pasted #2>\n: why?");
+    // Several, on lines of their own or not, are told apart, with or without words.
+    CHECK(pastes.expand_marked("a\n" + log + "\n  b") ==
+          "a\n<pasted #2>\nerror: no\n</pasted #2>\n  b");
+    CHECK(pastes.expand_marked(log + log) ==
+          "<pasted #2>\nerror: no\n</pasted #2>\n<pasted #2>\nerror: no\n</pasted #2>");
+    // What only looks like a mark is the words it shows, also inside a paste.
+    const auto quoted = pastes.keep("about " + log);
+    CHECK(pastes.expand_marked("see " + quoted) ==
+          "see\n<pasted #3>\nabout " + log + "\n</pasted #3>");
+    CHECK(pastes.expand_marked("see [pasted #1: 2 lines]") == "see [pasted #1: 2 lines]");
+}
+
+TEST_CASE("ui pastes: a few lines show whole, more or a long line as its mark", "[ui]") {
+    CHECK(shows_whole("a\nb\nc"));
+    CHECK(shows_whole("1\n2\n3\n"));
+    CHECK_FALSE(shows_whole("1\n2\n3\n4"));
+    CHECK(shows_whole(std::string(400, 'x')));
+    CHECK_FALSE(shows_whole(std::string(401, 'x')));
     CHECK_FALSE(shows_whole("a\tb"));
     Pastes pastes;
     CHECK(pastes.keep(std::string(1200, 'x')) == "[pasted #1: 1200 characters]");

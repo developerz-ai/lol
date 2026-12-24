@@ -334,8 +334,13 @@ private:
     // it may. `self`: the member asking again (a follow-up), not counted. Under mu_.
     [[nodiscard]] std::optional<std::string> worktree_refusal_locked(std::string_view worktree,
                                                                      const Member* self) const;
-    // A name no member holds; the caller holds mu_ and inserts the member under the same lock.
-    std::string unique_name_locked(std::string_view role, std::string label);
+    // Claims the member's files; what others keep of them is in Member::shared.
+    [[nodiscard]] std::expected<void, std::string> take_files(Member& member);
+    // A name no member holds: a repo's role is its own name, `ui-terminal`; the next one of it, and
+    // every built-in role, says what it holds too (`label`). The caller holds mu_ and inserts the
+    // member under the same lock.
+    [[nodiscard]] std::string
+    unique_name_locked(std::string_view role, std::string_view label, bool of_repo) const;
 
     boost::asio::any_io_executor executor_;
     HiveDeps deps_;

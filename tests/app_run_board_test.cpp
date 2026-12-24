@@ -229,7 +229,7 @@ TEST_CASE("app board: agents, their tokens and their end", "[app]") {
     r.now += 3min;
     auto rows = r.board.rows();
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0].action == "bash make test");
+    CHECK(rows[0].action == "finishing"); // its last reply made no call
     CHECK(rows[0].tokens == 115);
     CHECK(rows[0].cost_usd == 0.5);
     CHECK(rows[0].elapsed == 3min);
@@ -247,6 +247,175 @@ TEST_CASE("app board: agents, their tokens and their end", "[app]") {
     CHECK_FALSE(rows[0].cost_usd);
     CHECK(rows[1].state == ui::AgentState::failed);
     CHECK(rows[1].elapsed == 3min); // its clock stopped
+}
+
+namespace {
+
+// `180s bash make test`: what a row says of now, and for how long.
+std::string now_of(const Rig& r, std::size_t row = 0) {
+    const auto rows = r.board.rows(true);
+    return std::format("{}s {}", rows.at(row).step.count(), rows.at(row).action);
+}
+
+provider::ToolCall call_of(std::string id, std::string name, std::string_view args) {
+    provider::ToolCall call;
+    call.id = std::move(id);
+    call.name = std::move(name);
+    call.args = boost::json::parse(args).as_object();
+    return call;
+}
+
+} // namespace
+
+TEST_CASE("app board: a row says what its agent does now, not what it did last", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.now += 2s;
+    CHECK(now_of(r) == "2s thinking"); // no word of the reply yet
+    r.board.on_text("main", "I run ");
+    r.now += 1s;
+    r.board.on_text("main", "the gate.");
+    CHECK(now_of(r) == "1s writing");
+    r.board.on_usage("main", "m", {.out = 5});
+    r.board.on_tool("main", call_of("c1", "bash", R"({"command":"heavy bin/check"})"));
+    r.now += 3min;
+    CHECK(now_of(r) == "180s bash heavy bin/check");
+    r.board.on_tool_result("main", {.call_id = "c1", .content = "exit=0 (3 min)"});
+    r.now += 4s;
+    CHECK(now_of(r) == "4s thinking");
+    r.board.on_text("main", "Half a reply");
+    r.board.on_restart("main");
+    CHECK(now_of(r) == "0s thinking");
+    r.now += 9s;
+    r.board.on_compact("main", 100, 10);
+    CHECK(now_of(r) == "0s thinking");
+    CHECK(r.board.rows(true).at(0).elapsed == r.board.view({}, std::nullopt).elapsed);
+
+    // A subagent's row tells the same.
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "m", {});
+    CHECK(now_of(r, 1) == "0s thinking");
+    r.board.on_tool("worker:1", call_of("c1", "read", R"({"path":"a.cpp"})"));
+    CHECK(now_of(r, 1) == "0s read a.cpp");
+    r.board.on_tool_result("worker:1", {.call_id = "c1", .content = "1 int a;"});
+    r.now += 30s;
+    CHECK(now_of(r, 1) == "30s thinking");
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::done, "m", {});
+    r.now += 30s;
+    CHECK(now_of(r, 1) == "0s done"); // over: nothing takes any longer
+}
+
+TEST_CASE("app board: of a batch the call shows that still runs, the longest first", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_tool("main", call_of("c1", "bash", R"({"command":"make a"})"));
+    r.now += 5s;
+    r.board.on_tool("main", call_of("c2", "bash", R"({"command":"make b"})"));
+    r.now += 5s;
+    CHECK(now_of(r) == "10s bash make a");
+    r.board.on_tool_result("main", {.call_id = "c1", .content = "exit=0 (10 s)"});
+    CHECK(now_of(r) == "5s bash make b");
+    r.board.on_tool_result("main", {.call_id = "c2", .content = "exit=0 (5 s)"});
+    CHECK(now_of(r) == "0s thinking");
+    // An Esc cut the batch off; the run that goes on asks anew.
+    r.board.on_tool("main", call_of("c3", "bash", R"({"command":"make c"})"));
+    r.board.stop();
+    r.now += 1h;
+    r.board.go_on();
+    r.now += 1s;
+    CHECK(now_of(r) == "1s thinking");
+}
+
+TEST_CASE("app board: main's row says whom it waits for once its turn ended", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    for (const auto* name : {"worker:a", "worker:b"}) {
+        r.board.on_agent(name, "worker", agent::AgentPhase::start, "m", {});
+    }
+    CHECK(now_of(r) == "0s thinking"); // they work, and so does main
+    r.board.on_usage("main", "m", {.out = 5});
+    r.now += 20s;
+    CHECK(now_of(r) == "20s waiting for 2 agents");
+    CHECK(r.board.rows(true).at(0).state == ui::AgentState::waiting);
+    r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
+    CHECK(now_of(r) == "20s waiting for worker:b");
+    r.board.on_mail("worker:a", "main", "finished (worker:b still at work):\n…");
+    r.now += 1s;
+    CHECK(now_of(r) == "1s thinking"); // the report woke it
+    CHECK(r.board.rows(true).at(0).state == ui::AgentState::working);
+    r.board.on_usage("main", "m", {.out = 5});
+    r.board.on_mail("main", "worker:b", "say when"); // its own mail wakes nobody but worker:b
+    CHECK(now_of(r) == "0s waiting for worker:b");
+    r.board.on_mail("worker:b", "all", "the port is 8080");
+    CHECK(now_of(r) == "0s thinking");
+}
+
+TEST_CASE("app board: with nobody else at work the judge has it, and then main again", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_usage("main", "m", {.out = 5});
+    CHECK(now_of(r) == "0s finishing"); // its turn is over
+    r.board.on_judging();
+    r.now += 12s;
+    CHECK(now_of(r) == "12s judge");
+    CHECK(r.board.rows(true).at(0).state == ui::AgentState::working);
+    r.board.on_judge({.met = false, .gaps = {"no test"}});
+    r.now += 1s;
+    CHECK(now_of(r) == "1s thinking"); // about the gap
+    r.board.on_usage("main", "m", {.out = 5});
+    r.board.on_judging();
+    r.board.on_judge({.met = false, .gaps = {}, .wait = true}); // for what still runs
+    CHECK(now_of(r) == "0s waiting for a command");
+    r.now += 60s;
+    r.board.on_ask("judge", "m"); // no row of the board
+    CHECK(now_of(r) == "60s waiting for a command");
+    r.board.on_ask("main", "m"); // its end, or a line of the user's, woke main
+    CHECK(now_of(r) == "0s thinking");
+    r.board.on_judge({.met = true, .gaps = {}});
+    CHECK(now_of(r) == "0s finishing");
+}
+
+TEST_CASE("app board: a command in the background may be what a finished turn waits for", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_tool("main", call_of("c1", "bash", R"({"command":"heavy bin/check"})"));
+    r.board.on_tool_result(
+        "main", {.call_id = "c1", .content = "task bg_1 started (pgid 7); a reminder arrives"});
+    CHECK(now_of(r) == "0s thinking");
+    r.board.on_usage("main", "m", {.out = 5});
+    CHECK(now_of(r) == "0s waiting for a command");
+    r.board.on_agent("worker:a", "worker", agent::AgentPhase::start, "m", {});
+    CHECK(now_of(r) == "0s waiting for worker:a");
+    r.board.on_tool("worker:a", call_of("c1", "pr", R"({"action":"wait","pr":7})"));
+    r.board.on_tool_result("worker:a", {.call_id = "c1", .content = "task pr_1 waits on PR #7; …"});
+    r.board.on_usage("worker:a", "m", {.out = 5});
+    CHECK(now_of(r, 1) == "0s waiting for a command");
+
+    r.board.begin("next", "", {}); // counts only what it starts itself
+    r.board.on_usage("main", "m", {.out = 5});
+    r.board.on_agent("worker:a", "worker", agent::AgentPhase::done, "m", {});
+    CHECK(now_of(r) == "0s finishing");
+}
+
+TEST_CASE("app board: a command goes on while the provider is away; who asks it waits", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "zai/glm", {});
+    r.board.on_agent("worker:2", "worker", agent::AgentPhase::start, "zai/glm", {});
+    r.board.on_usage("main", "zai/glm", {.out = 5});
+    r.board.on_tool("worker:1", call_of("c1", "bash", R"({"command":"make"})"));
+    r.now += 1min;
+    const auto check = [&](std::string_view why) {
+        CHECK(now_of(r) == "60s waiting for 2 agents");
+        CHECK(now_of(r, 1) == "60s bash make");
+        CHECK(r.board.rows()[0].state == ui::AgentState::working);
+        CHECK(now_of(r, 2).starts_with("0s " + std::string{why})); // its words tell since when
+        CHECK(r.board.rows()[1].state == ui::AgentState::waiting);
+    };
+    r.board.on_wait("zai", std::chrono::system_clock::now(), "503");
+    check("waiting for zai since ");
+    r.board.on_wait_over("zai", true);
+    r.board.on_park(std::chrono::system_clock::now() + 1h);
+    check("waiting: out of fuel until ");
 }
 
 TEST_CASE("app board: a background agent goes on into the next run, counted from there", "[app]") {
@@ -290,6 +459,31 @@ TEST_CASE("app board: the agents of a provider that is down wait for it, the oth
     r.board.on_wait_over("openrouter", true);
     CHECK(r.board.view({}, std::nullopt).waits_for.empty());
     CHECK(r.board.rows()[1].state == ui::AgentState::working);
+}
+
+TEST_CASE("app board: main waits for the provider it asks first, before any reply too", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_ask("main", "openrouter/x/glm");
+    CHECK(r.board.rows(true)[0].model == "openrouter/x/glm"); // known before it has answered
+    CHECK_FALSE(r.board.view({}, std::nullopt).stalled);
+    r.board.on_wait("openrouter", std::chrono::system_clock::now(), "503");
+    CHECK(r.board.rows(true)[0].state == ui::AgentState::waiting);
+    CHECK(r.board.rows(true)[0].action.starts_with("waiting for openrouter since "));
+    CHECK(r.board.view({}, std::nullopt).stalled); // nobody works: no spinner
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::start, "zai/glm", {});
+    CHECK_FALSE(r.board.view({}, std::nullopt).stalled);
+    r.board.on_agent("worker:1", "worker", agent::AgentPhase::done, "zai/glm", {});
+
+    // A stand-in answered last; what is down is still the one it asks first.
+    r.board.on_wait_over("openrouter", true);
+    r.board.on_usage("main", "zai/glm", {.out = 5});
+    r.board.on_ask("main", "openrouter/x/glm");
+    CHECK(r.board.rows(true)[0].model == "zai/glm");
+    r.board.on_wait("openrouter", std::chrono::system_clock::now(), "503");
+    CHECK(r.board.rows(true)[0].action.starts_with("waiting for openrouter since "));
+    r.board.on_text("main", "so"); // a stand-in answers after all
+    CHECK(now_of(r) == "0s writing");
 }
 
 TEST_CASE("app board: a pause stops the clock, and the run goes on with its facts", "[app]") {
@@ -347,7 +541,7 @@ TEST_CASE("app board: a check whose line hides its result is said to be unknown"
     r.bash("make test || true", "exit=0 (3 ms)");
     auto report = r.board.report("done", {});
     CHECK(report.verified.empty());
-    CHECK(report.unknown == Rows{"make test (result hidden: make test || true)"});
+    CHECK(report.unknown == Rows{"make test (result hidden: || true)"});
     // Somebody ran it again so that it tells.
     r.bash("make test", "exit=0 (3 ms)");
     report = r.board.report("done", {});
@@ -357,7 +551,7 @@ TEST_CASE("app board: a check whose line hides its result is said to be unknown"
     r.bash("make lint; ls", "exit=0 (3 ms)");
     report = r.board.report("done", {});
     CHECK(report.verified == Rows{"make test"});
-    CHECK(report.unknown == Rows{"make lint (result hidden: make lint; ls)"});
+    CHECK(report.unknown == Rows{"make lint (result hidden: ; ls)"});
 }
 
 TEST_CASE("app board: a red gate that nobody ran again is told, a red test is not", "[app]") {
@@ -389,12 +583,12 @@ TEST_CASE("app board: a red gate that nobody ran again is told, a red test is no
     for (int i = 0; i < 7; ++i) {
         r.bash(std::format("make part{}", i), "exit=0 (3 ms)");
     }
-    CHECK(r.board.report("done", {}).verified == Rows{"3 earlier checks",
-                                                      "make part2",
+    CHECK(r.board.report("done", {}).verified == Rows{"make part2",
                                                       "make part3",
                                                       "make part4",
                                                       "make part5",
-                                                      "make part6"});
+                                                      "make part6",
+                                                      "and 3 earlier checks"});
 }
 
 TEST_CASE("app board: a check whose program is not there has not failed", "[app]") {
@@ -475,8 +669,8 @@ TEST_CASE("app board: a scratch file is no change, and makes no check older", "[
     r.bash("make lint", "exit=0 (3 ms)");
     CHECK(r.board.report("done", {}).unknown ==
           std::vector<std::string>{
-              "make test (exit 0), not known whether it still holds: git is not installed",
-              "make lint (exit 0), not known whether it still holds: git is not installed"});
+              "not known whether they still hold, git is not installed:\n  make test (exit 0)\n  "
+              "make lint (exit 0)"});
 }
 
 TEST_CASE("app board: a call cut off by an Esc is forgotten, another agent's is not", "[app]") {
@@ -637,6 +831,18 @@ TEST_CASE("app board: a row's speed is its last reply's output over that reply's
     CHECK(r.board.rows()[0].out_tps == 10.0);
 }
 
+TEST_CASE("app board: what a reply of calls waited for before it was asked is not its time",
+          "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.board.on_usage("main", "m", {.out = 5});
+    r.now += 60s; // the judge
+    r.board.on_judge({.met = false, .gaps = {"no test"}});
+    r.now += 2s;
+    r.board.on_usage("main", "m", {.out = 100});
+    CHECK(r.board.rows(true).at(0).out_tps == 50.0);
+}
+
 TEST_CASE("app board: an item left unticked is no open work once the judge said met", "[app]") {
     Rig r;
     r.board.begin("g", "", {});
@@ -679,9 +885,8 @@ TEST_CASE("app board: a run taken up again is reported whole", "[app]") {
     CHECK(report.unknown ==
           std::vector<std::string>{
               "the first part",
-              "make test (exit 2), not known whether it still holds: the run was stopped after it",
-              "make lint (exit 0), not known whether it still holds: the run was stopped after "
-              "it"});
+              "not known whether they still hold, the run was stopped after them:\n  make test "
+              "(exit 2)\n  make lint (exit 0)"});
 
     r.edit("src/a.cpp");
     r.edit("src/c.cpp");

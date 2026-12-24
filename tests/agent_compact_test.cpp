@@ -1,6 +1,7 @@
 #include "lol/agent/compact.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/loop.hpp"
+#include "lol/agent/mailbox.hpp"
 
 #include "support/agent_fakes.hpp"
 
@@ -62,22 +63,27 @@ TEST_CASE("autocompact: bad arguments are rejected", "[agent][compact]") {
     CHECK(CompactPolicy::parse("auto")->str() == "auto");
 }
 
-TEST_CASE("threshold: over 500k at 60 %, up to 500k only when full, override, off",
+TEST_CASE("threshold: over 500k at 70 %, up to 500k only when full, override, off",
           "[agent][compact]") {
     CompactPolicy automatic;
-    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 600'000);
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000) == 700'000);
     CHECK(compact_threshold(automatic, 200'000, 32'000) == 200'000 - 32'000 - 10'000);
-    CHECK(compact_threshold(automatic, 800'000, 32'000) == 480'000);
+    CHECK(compact_threshold(automatic, 800'000, 32'000) == 560'000);
     // The boundary: 500k is still "when full", one token more is a big window.
     CHECK(compact_threshold(automatic, kBigWindow, 32'000) == 500'000 - 32'000 - 25'000);
-    CHECK(compact_threshold(automatic, kBigWindow + 1, 32'000) == 300'000);
+    CHECK(compact_threshold(automatic, kBigWindow + 1, 32'000) == 350'000);
     auto half = *CompactPolicy::parse("50%");
     CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
     CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
+    // Never past full, where the next request does not fit.
+    const auto all = *CompactPolicy::parse("100%");
+    CHECK(compact_threshold(all, 200'000, 32'000) == 200'000 - 32'000 - 10'000);
+    CHECK(compact_threshold(all, 1'000'000, 32'000) == 1'000'000 - 32'000 - 50'000);
+    CHECK(compact_threshold(*CompactPolicy::parse("90%"), 1'000'000, 32'000) == 900'000);
     CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 200'000, 32'000));
 
     // A prompt whose whole price jumps from 100k tokens on (Claude Haiku 5.5: five times) is
-    // compacted just before that, never at 60 % of its million; the user's own word stands.
+    // compacted just before that, never at 70 % of its million; the user's own word stands.
     CHECK(compact_threshold(automatic, 1'000'000, 32'000, 100'000) == 97'000);
     CHECK(compact_threshold(automatic, 200'000, 32'000, 272'000) == 200'000 - 32'000 - 10'000);
     CHECK(compact_threshold(half, 1'000'000, 32'000, 100'000) == 500'000);
@@ -1071,6 +1077,18 @@ TEST_CASE("elision: a line the user typed, carried on a tool result, survives it
     r.push_back(tool_turn("r2", std::string(8000, 'A')));
     REQUIRE(elide_superseded_reads(r, 1, *std::pmr::get_default_resource()) > 0);
     CHECK(std::get<lol::provider::ToolResult>(r[2].parts[0]).content.contains(kLine));
+}
+
+TEST_CASE("elision: of a line the user typed their words stay, not what lol said about it",
+          "[agent][compact]") {
+    // Said once, when the line came: from then on it is on the todo list.
+    const auto typed = GENERATE(std::string("never touch db/migrations"),
+                                std::string("two things:\n1. the docs\n2. </b> stays"));
+    const auto mail = render_mail({.from = "user", .text = typed});
+    const auto line = std::format("<lol-reminder>\u2709 from user: {}</lol-reminder>", typed);
+    REQUIRE(mail.starts_with(line + "\n"));
+    CHECK(lasting_in("exit=0 (1 ms)\n" + mail) == line);
+    CHECK(lasting_in(mail + "\n" + mail) == line + "\n" + line);
 }
 
 TEST_CASE("pins: the user's lines are pinned above the goal's items and survive a summary",

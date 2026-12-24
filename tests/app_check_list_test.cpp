@@ -1,5 +1,6 @@
 #include "lol/app/check_list.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/ui/report.hpp"
 
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
@@ -18,9 +19,11 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace lol;
@@ -298,7 +301,7 @@ TEST_CASE("app checks: a check run again with an end nobody knows is no longer t
         CHECK(r.checks() == Names{"make lint", "cd app && make test"});
         const auto told = r.facts->check_rows();
         REQUIRE(told.unknown.size() == 1);
-        CHECK(told.unknown[0].contains("(result hidden: make "));
+        CHECK(told.unknown[0].ends_with("(result hidden: || true)"));
         r.bash("make test");
         CHECK(r.checks() == Names{"make lint", "cd app && make test", "make test"});
     }
@@ -515,4 +518,231 @@ TEST_CASE("app checks: the judge gets each call by its whole line, with the wors
     CHECK(facts[1].detail == "a, b, c and 1 more");
     CHECK(facts[2].tree == Tree::unknown);
     CHECK(facts[2].detail == "a changed meanwhile");
+}
+
+namespace {
+
+// The row of a check whose line hid its end.
+std::string hidden_row(std::string command, std::string hidden_by) {
+    const std::vector<PastCheck> hidden{
+        {.command = std::move(command), .exit = -1, .hidden_by = std::move(hidden_by)}};
+    const auto rows = rows_of({}, hidden, {});
+    return rows.unknown.empty() ? std::string{} : rows.unknown.front();
+}
+
+} // namespace
+
+TEST_CASE("app checks: the end of a stopped run reads in two seconds", "[app]") {
+    // What a run left behind that an Esc stopped inside its gate, and Ctrl-C after it went on.
+    Rig r;
+    r.end(r.start("bash", {{"command", "bin/check-public-tree"}}));
+    r.bash("ninja -C build/debug -j1 CMakeFiles/lol_core.dir/src/lol/ui/status.cpp.o "
+           "CMakeFiles/lol_core.dir/src/lol/ui/panel.cpp.o; which clang-format");
+    r.end(r.start("bash", {{"command", "bun test --max-concurrency 1 scripts/lib/guide.test.ts"}}),
+          "exit=1 (3 ms)");
+    r.bash("build/debug/lol_tests 'ui status:*'");
+    r.end(r.start("bash", {{"command", "build/debug/lol_tests 'ui status: the live spinner*'"}}),
+          "exit=2 (3 ms)");
+    r.start("bash", {{"command", "heavy bin/check"}});
+    r.now += 3min + 16s;
+    r.facts->begin({}, {}, r.facts->so_far({})); // the next line went on with it
+    const auto rows = r.facts->check_rows();
+    CHECK(rows.verified.empty());
+    CHECK(rows.failed.empty());
+    const lol::ui::Report report{.outcome = "stopped", .elapsed = 9min, .unknown = rows.unknown};
+    const std::string cut =
+        "unknown   ninja -C build/debug -j1 CMakeFiles/lol_core.dir/src/lol/ui/status.cpp.o …";
+    Names wide{cut + " (result hidden: ; which clang-format)",
+               "          not known whether they still hold, the run was stopped after them:",
+               "            bun test --max-concurrency 1 scripts/lib/guide.test.ts (exit 1)",
+               "            build/debug/lol_tests 'ui status: the live spinner*' (exit 2)",
+               "            build/debug/lol_tests 'ui status:*' (exit 0)",
+               "          heavy bin/check (stopped after 3m)",
+               "          and 1 earlier check",
+               "stopped · 9m · 0 tok"};
+    CHECK(lol::ui::render_report(report, 180, {}) == wide);
+    wide.front() = cut + " (result hidden:";
+    wide.insert(wide.begin() + 1, "            ; which clang-format)");
+    CHECK(lol::ui::render_report(report, 100, {}) == wide);
+    CHECK(lol::ui::render_report(report, 60, {}) ==
+          Names{"unknown   ninja -C build/debug -j1",
+                "            CMakeFiles/lol_core.dir/src/lol/ui/status.cpp.o",
+                "            … (result hidden: ; which clang-format)",
+                "          not known whether they still hold, the run was",
+                "          stopped after them:",
+                "            bun test --max-concurrency 1",
+                "              scripts/lib/guide.test.ts (exit 1)",
+                "            build/debug/lol_tests 'ui status: the live",
+                "              spinner*' (exit 2)",
+                "            build/debug/lol_tests 'ui status:*' (exit 0)",
+                "          heavy bin/check (stopped after 3m)",
+                "          and 1 earlier check",
+                "stopped · 9m · 0 tok"});
+}
+
+TEST_CASE("app checks: of many that nobody can tell the red ones are never the ones dropped",
+          "[app]") {
+    std::vector<PastCheck> earlier{{.command = "make lint", .exit = 2}};
+    for (int i = 0; i < 6; ++i) {
+        earlier.push_back({.command = "make part" + std::to_string(i)});
+    }
+    const std::string head = "not known whether they still hold, the run was stopped after them:";
+    CHECK(rows_of({}, {}, earlier).unknown ==
+          Names{head + "\n  make lint (exit 2)\n  make part2 (exit 0)\n  make part3 (exit 0)"
+                       "\n  make part4 (exit 0)\n  make part5 (exit 0)",
+                "and 2 earlier checks"});
+    // More red ones than the report shows of the others: each is named, no green one is.
+    std::string reds = head;
+    for (auto& check : earlier) {
+        check.exit = check.command == "make part5" ? 0 : 1;
+        reds += check.exit == 0 ? "" : "\n  " + check.command + " (exit 1)";
+    }
+    CHECK(rows_of({}, {}, earlier).unknown == Names{reds, "and 1 earlier check"});
+    // One alone says it on its row, and never as if it held.
+    CHECK(rows_of({}, {}, std::span{earlier}.first(1)).unknown ==
+          Names{"make lint (exit 1), not known whether it still holds: the run was stopped after "
+                "it"});
+}
+
+TEST_CASE("app checks: one that may be red outlasts those that were green", "[app]") {
+    std::vector<PastCheck> earlier{
+        {.command = "make e2e", .exit = -1, .hidden_by = "make e2e || true"}};
+    for (int i = 0; i < 6; ++i) {
+        earlier.push_back({.command = "make part" + std::to_string(i)});
+    }
+    const auto rows = rows_of({}, {}, earlier).unknown;
+    REQUIRE(rows.size() == 3);
+    CHECK(rows.front() == "make e2e (result hidden: || true)");
+    CHECK(rows.back() == "and 2 earlier checks");
+}
+
+TEST_CASE("app checks: checks with one reason are told under it, whatever the reason", "[app]") {
+    const Standing old{.still = Still::changed, .files = {"src/a.cpp"}};
+    const Standing blind{.why = "git is not installed"};
+    const std::vector<CheckList::Check> checks{
+        {.command = "make lint", .whole = "make lint", .exit = 2, .suite = true, .standing = old},
+        {.command = "make a", .whole = "make a", .standing = blind},
+        {.command = "make docs", .whole = "make docs", .exit = 1, .suite = true, .standing = old},
+        {.command = "make b", .whole = "make b", .exit = 3, .standing = blind}};
+    const std::vector<PastCheck> hidden{
+        {.command = "make x", .exit = -1, .hidden_by = "make x | tail -1"},
+        {.command = "make y", .exit = -1, .hidden_by = "make y || true"},
+        {.command = "make z", .exit = -1, .hidden_by = "make z 2>&1 | tail -1"}};
+    CHECK(rows_of(checks, {}, {}).unknown ==
+          Names{"before the last change (src/a.cpp):\n  make lint (exit 2)\n  make docs (exit 1)",
+                "not known whether they still hold, git is not installed:\n  make b (exit 3)\n  "
+                "make a (exit 0)"});
+    CHECK(rows_of({}, hidden, {}).unknown ==
+          Names{"make y (result hidden: || true)",
+                "result hidden by | tail -1:\n  make x\n  make z"});
+}
+
+TEST_CASE("app checks: a hidden result says what hid it, not the check again", "[app]") {
+    CHECK(hidden_row("make test", "make test || true") == "make test (result hidden: || true)");
+    CHECK(hidden_row("cd app && make test", "make test; true") ==
+          "cd app && make test (result hidden: ; true)");
+    CHECK(hidden_row("make test", "make test 2>&1 | tee 'a; b'") ==
+          "make test (result hidden: | tee 'a; b')");
+    CHECK(hidden_row("make a && make b", "make a && make b || true") ==
+          "make a && make b (result hidden: || true)");
+    // Cut inside a quote, which nothing closes then.
+    CHECK(hidden_row("make test ARGS='a very long list of arguments that goes on and on and on'",
+                     "make test ARGS='a very long list of arguments that goes on a… || true")
+              .ends_with(" (result hidden: || true)"));
+    // What stands before it, or in the script it runs, is no part of it: all of that is news.
+    CHECK(hidden_row("make test", "exit 0; make test") ==
+          "make test (result hidden: exit 0; make test)");
+    CHECK(hidden_row("./ci.sh", "make test || true") ==
+          "./ci.sh (result hidden: make test || true)");
+}
+
+TEST_CASE("app checks: a name that is cut says so, at a word when it can", "[app]") {
+    const auto named_so = [](const std::string& command) {
+        Rig r;
+        r.bash(command);
+        r.facts->look({});
+        const auto told = r.facts->checks().front();
+        CHECK(told.command == command.substr(0, 80)); // what names are compared by
+        const auto row = r.facts->check_rows().verified.front();
+        // The same of a check of which only the name was kept.
+        const std::vector<PastCheck> past{{.command = told.command}};
+        CHECK(rows_of({}, {}, past).unknown.front().starts_with(row + " (exit 0)"));
+        return row;
+    };
+    CHECK(named_so("make test") == "make test");
+    CHECK(named_so("make -C services/billing/adapters/internal/payments/providers/european lint "
+                   "STRICT=1") ==
+          "make -C services/billing/adapters/internal/payments/providers/european lint …");
+    CHECK(named_so("make " + std::string(90, 'x')) == "make " + std::string(71, 'x') + "…");
+}
+
+TEST_CASE("app checks: a check the stop cut off is told once, until it has run again", "[app]") {
+    Rig r;
+    r.start("bash", {{"command", "cd app && make test > log 2>&1"}});
+    r.now += 47s;
+    CHECK(r.facts->check_rows().unknown == Names{"cd app && make test (stopped after 47s)"});
+    CHECK(r.facts->checks().empty()); // for the judge and a PR it has not run
+    const auto left = r.facts->so_far({});
+    r.now += 1h; // nobody at the keyboard
+    r.facts->begin({}, {}, left);
+    CHECK(r.facts->check_rows().unknown == Names{"cd app && make test (stopped after 47s)"});
+    SECTION("it ran again") {
+        r.bash("cd app && make test");
+        r.facts->look({});
+        CHECK(r.facts->check_rows().unknown.empty());
+        CHECK(r.facts->check_rows().verified == Names{"cd app && make test"});
+    }
+    SECTION("lol was killed: how long it ran, or whether it ended, was not kept") {
+        auto killed = left;
+        killed.killed = true;
+        r.facts->begin({}, {}, killed);
+        CHECK(r.facts->check_rows().unknown.empty());
+    }
+    SECTION("another run knows nothing of it") {
+        r.facts->begin({});
+        CHECK(r.facts->check_rows().unknown.empty());
+    }
+}
+
+TEST_CASE("app checks: of several checks on a line the stop cut off, each is gone once it ran",
+          "[app]") {
+    Rig r;
+    r.start("bash", {{"command", "make lint; make test"}});
+    r.now += 47s;
+    const auto left = r.facts->so_far({});
+    r.facts->begin({}, {}, left);
+    r.bash("make lint");
+    r.facts->look({});
+    CHECK(r.facts->check_rows().unknown == Names{"make test (stopped after 47s)"});
+    r.bash("make test");
+    r.facts->look({});
+    CHECK(r.facts->check_rows().unknown.empty());
+}
+
+TEST_CASE("app checks: a red check is not forgotten for its next run, which the stop cut off",
+          "[app]") {
+    const auto after = [](std::string ended) {
+        Rig r;
+        r.end(r.start("bash", {{"command", "make test"}}), std::move(ended));
+        r.start("bash", {{"command", "make test"}});
+        r.now += 2min;
+        r.facts->begin({}, {}, r.facts->so_far({}));
+        return r.facts->check_rows().unknown;
+    };
+    CHECK(after("exit=2 (3 ms)") ==
+          Names{"make test (exit 2), not known whether it still holds: the run was stopped after "
+                "it"});
+    CHECK(after("exit=0 (3 ms)") == Names{"make test (stopped after 2m)"});
+}
+
+TEST_CASE("app checks: a command that is no check is not told when the stop cuts it off", "[app]") {
+    Rig r;
+    r.start("bash", {{"command", "sleep 100"}});
+    r.start("read", {{"path", "src/a.cpp"}});
+    r.now += 3min;
+    CHECK(r.facts->check_rows().unknown.empty());
+    CHECK(r.facts->so_far({}).checks.empty());
+    // Another agent works on beside it: main's stop is not its own.
+    r.FactsRig::start("worker:1", "bash", {{"command", "make test"}});
+    CHECK(r.facts->check_rows().unknown.empty());
 }

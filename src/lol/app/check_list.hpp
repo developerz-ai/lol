@@ -105,12 +105,18 @@ private:
                                    const CheckList::Ran& ran,
                                    std::span<const Told<CheckList::Since>> since);
 
-// The checks as the closing report tells them, the newest last and only the last few of each. What
-// is not known of a suite is no news once the same one, however loud (`-v`, `-x`), is green.
+// A check that a stop ended, `after` it began: neither green nor red, and no result was hidden.
+[[nodiscard]] PastCheck cut_off(std::string_view command, std::chrono::milliseconds after);
+[[nodiscard]] bool was_cut_off(const PastCheck& check);
+
+// The checks as the closing report tells them, the newest last and only the last few of each, but
+// every one that is red and not known to hold. What is not known of a suite is no news once the
+// same one, however loud (`-v`, `-x`), is green.
 struct CheckRows {
     std::vector<std::string> failed;   // red on the files as they are: `make lint (exit 2)`
     std::vector<std::string> verified; // green on them: `make test`
-    std::vector<std::string> unknown;  // nobody can tell, and why
+    // Nobody can tell, and why. Several with one reason are one row, a line for each under it.
+    std::vector<std::string> unknown;
 };
 
 // `earlier`: from before the run last stopped.

@@ -4,26 +4,12 @@
 
 #include <algorithm>
 #include <format>
+#include <set>
+#include <utility>
 
 namespace lol::agent {
 
 namespace {
-
-constexpr std::string_view kWild = "*?[{";
-
-// The literal directory prefix of a glob: `src/net/**` → `src/net`.
-std::string_view literal_prefix(std::string_view glob) {
-    auto wild = glob.find_first_of(kWild);
-    auto head = glob.substr(0, wild);
-    if (wild != std::string_view::npos) {
-        auto slash = head.rfind('/');
-        head = slash == std::string_view::npos ? std::string_view{} : head.substr(0, slash);
-    }
-    while (head.ends_with('/')) {
-        head.remove_suffix(1);
-    }
-    return head;
-}
 
 // `outer` is `inner` or one of its parent directories ("" = the root).
 bool under(std::string_view outer, std::string_view inner) {
@@ -58,6 +44,117 @@ std::string normalize_claim(std::string_view glob) {
     return out;
 }
 
+// The directory a brace-free glob holds with all that is below: `src/**` → `src`, `**` → "" (the
+// root), a path → itself; nullopt = only some of a directory.
+std::optional<std::string_view> whole_dir(std::string_view glob) {
+    if (glob.ends_with("**/*")) {
+        glob.remove_suffix(2);
+    }
+    if (glob.ends_with("**")) {
+        glob.remove_suffix(2);
+        if (!glob.empty() && !glob.ends_with('/')) {
+            return std::nullopt; // `src/net**`
+        }
+        while (glob.ends_with('/')) {
+            glob.remove_suffix(1);
+        }
+    }
+    return has_wildcard(glob) ? std::nullopt : std::optional{glob};
+}
+
+// The worktree a path is in; empty = the checkout. Each is a tree of its own: `**/*.md` claimed in
+// the checkout takes no README.md from the worker of a worktree.
+std::string_view tree_of(std::string_view path) {
+    constexpr std::string_view kWorktrees = ".claude/worktrees/";
+    return path.starts_with(kWorktrees) ? path.substr(0, path.find('/', kWorktrees.size()))
+                                        : std::string_view{};
+}
+
+// Can the claim `held` match something at `path`? Before any matching: most cannot.
+bool reaches(const auto& held, std::string_view path) {
+    return under(held.dir, path) && tree_of(held.dir) == tree_of(path);
+}
+
+// Do two claims share a path?
+bool meet(const auto& held, std::string_view glob) {
+    // Every path a glob matches starts with its literal directories: two globs under unrelated
+    // directories never meet, and most pairs end here, without an automaton.
+    const auto dir = literal_prefix(glob);
+    if ((!under(held.dir, dir) && !under(dir, held.dir)) || tree_of(held.dir) != tree_of(dir)) {
+        return false;
+    }
+    if (!has_wildcard(held.glob) && !has_wildcard(glob)) {
+        return true; // two paths: one holds the other
+    }
+    // claim() let in only globs that expand: the answer is exact.
+    return globs_overlap(held.glob, glob).value_or(true);
+}
+
+// The entries of `index` (sorted by `dir`) at `path` and at each directory above it, up to the
+// root; stops at the first that `visit` takes.
+template <typename Index, typename Visit>
+bool any_above(const Index& index, std::string_view path, Visit&& visit) {
+    const auto dir_of = [](const auto& held) { return held.dir; };
+    for (auto at = path;;) {
+        if (std::ranges::any_of(std::ranges::equal_range(index, at, {}, dir_of), visit)) {
+            return true;
+        }
+        if (at.empty()) {
+            return false;
+        }
+        const auto slash = at.rfind('/');
+        at = at.substr(0, slash == std::string_view::npos ? 0 : slash);
+    }
+}
+
+using ByHolder = std::map<std::string_view, std::vector<std::string_view>>;
+
+// One holder's globs in a line: as they are, or past kRosterGlobs summed up by their first
+// two directories (`src/net/ (412 paths)`), so an agent's thousands of paths stay short.
+std::string globs_line(const std::vector<std::string_view>& globs) {
+    std::string out;
+    if (globs.size() <= kRosterGlobs) {
+        for (const auto g : globs) {
+            out += std::format("{}{}", out.empty() ? "" : ", ", g);
+        }
+        return out;
+    }
+    std::map<std::string, std::vector<std::string_view>, std::less<>> by_dir;
+    for (const auto g : globs) {
+        auto dir = literal_prefix(g);
+        auto first = dir.find('/');
+        auto second = first == std::string_view::npos ? first : dir.find('/', first + 1);
+        by_dir[std::string(dir.substr(0, second))].emplace_back(g);
+    }
+    for (const auto& [dir, members] : by_dir) {
+        auto item = members.size() == 1 ? std::string(members.front())
+                                        : std::format("{}/ ({} paths)",
+                                                      dir.empty() ? std::string_view{"."} : dir,
+                                                      members.size());
+        out += out.empty() ? item : ", " + item;
+    }
+    return out;
+}
+
+// `say(holder, globs)` for each holder in one line, at most kRosterBytes; the rest is counted.
+template <typename Say>
+std::string holders_line(const ByHolder& holders, Say&& say) {
+    std::string out;
+    std::size_t left = 0;
+    for (const auto& [holder, globs] : holders) {
+        const auto line = (out.empty() ? "" : "; ") + say(holder, globs);
+        if (left > 0 || (!out.empty() && out.size() + line.size() > kRosterBytes)) {
+            ++left;
+            continue;
+        }
+        out += line;
+    }
+    if (left > 0) {
+        out += std::format("; and {} more agents", left);
+    }
+    return out;
+}
+
 } // namespace
 
 std::string Ownership::relative(const std::filesystem::path& path) const {
@@ -88,107 +185,138 @@ std::string Ownership::resolve_claim(std::string_view glob) const {
     return real + std::string(rest);
 }
 
-bool Ownership::overlaps(std::string_view a, std::string_view b) {
-    if (a.find_first_of(kWild) == std::string_view::npos &&
-        b.find_first_of(kWild) == std::string_view::npos) {
-        return under(a, b) || under(b, a); // two paths: one holds the other, or they differ
-    }
-    // Every path a glob matches starts with its literal directories: two globs under unrelated
-    // directories never meet, and most pairs end here, without an automaton.
-    const auto da = literal_prefix(a);
-    const auto db = literal_prefix(b);
-    if (!under(da, db) && !under(db, da)) {
-        return false;
-    }
-    // claim() let in only globs that expand: the answer is exact.
-    return globs_overlap(a, b).value_or(true);
-}
-
-std::expected<void, std::string> Ownership::claim(std::string agent,
-                                                  std::vector<std::string> globs) {
-    // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
-    for (auto& g : globs) {
+std::expected<std::string, std::string> Ownership::claim(std::string agent,
+                                                         std::vector<std::string> globs) {
+    std::vector<Glob> asked;
+    std::vector<std::vector<std::string>> spelled; // each glob without its braces
+    asked.reserve(globs.size());
+    spelled.reserve(globs.size());
+    for (const auto& g : globs) {
         if (g.find_first_not_of(" \t") == std::string::npos) {
             return std::unexpected(std::string(
                 "files_owned has an empty entry: name a path or a glob, `.` for the whole tree"));
         }
-        g = resolve_claim(normalize_claim(g));
+        // One spelling per set: `./src/`, `src/` and `src` are compared and stored as `src`.
+        Glob one{.text = resolve_claim(normalize_claim(g)), .whole = {}};
         // Decided by the glob alone, never by a walk of the tree under the lock.
-        if (!glob_expands(g)) {
+        auto alternatives = glob_alternatives(one.text);
+        if (!alternatives) {
             return std::unexpected(std::format(
                 "files_owned {} has more than {} {{a,b}} alternatives: split the braces into "
                 "several globs",
-                g,
+                one.text,
                 kOverlapAlternatives));
         }
+        for (const auto& a : *alternatives) {
+            if (const auto dir = whole_dir(a); dir && has_wildcard(one.text)) {
+                one.whole.emplace_back(*dir);
+            }
+        }
+        asked.push_back(std::move(one));
+        spelled.push_back(std::move(*alternatives));
     }
-    std::scoped_lock lock(mu_);
-    for (const auto& g : globs) {
-        if (const auto met = met_locked(agent, g)) {
+    const std::scoped_lock lock(mu_);
+    const auto mine = claims_.find(agent);
+    const auto seq =
+        mine != claims_.end() && mine->second.globs == asked ? mine->second.seq : ++claimed_;
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        const auto& glob = asked[i];
+        auto met = taken_locked(agent, seq, glob.text);
+        if (!met && spelled[i].size() > 1) { // each of its alternatives may be another's
+            for (const auto& alternative : spelled[i]) {
+                if (met = taken_locked(agent, seq, alternative); !met) {
+                    break;
+                }
+            }
+        }
+        if (met) {
             return std::unexpected(std::format(
                 "files_owned {} overlaps {} held by {}; two agents never write one file",
-                g,
+                glob.text,
                 met->glob,
                 met->holder));
         }
     }
-    claims_[std::move(agent)] = std::move(globs);
+    auto shared = shared_locked(agent, seq, asked);
+    claims_.insert_or_assign(std::move(agent), Claim{.seq = seq, .globs = std::move(asked)});
     index_locked();
-    return {};
+    return shared;
 }
 
 void Ownership::index_locked() {
     paths_.clear();
+    dirs_.clear();
     globs_.clear();
-    for (const auto& [holder, held] : claims_) {
-        for (const auto& g : held) {
-            (g.find_first_of(kWild) == std::string::npos ? paths_ : globs_)
-                .push_back({.glob = g, .holder = holder});
+    for (const auto& [holder, claim] : claims_) {
+        for (const auto& g : claim.globs) {
+            const Held held{
+                .glob = g.text, .holder = holder, .dir = literal_prefix(g.text), .seq = claim.seq};
+            (has_wildcard(g.text) ? globs_ : paths_).push_back(held);
+            for (const auto& dir : g.whole) {
+                if (tree_of(dir) == tree_of(held.dir)) {
+                    dirs_.push_back(held);
+                    dirs_.back().dir = dir;
+                }
+            }
         }
     }
-    std::ranges::sort(paths_, {}, &Held::glob);
+    std::ranges::sort(paths_, {}, &Held::dir);
+    std::ranges::sort(dirs_, {}, &Held::dir);
+    std::ranges::stable_sort(globs_, {}, &Held::seq);
 }
 
-template <typename Visit>
-bool Ownership::any_above_locked(std::string_view at, Visit&& visit) const {
-    while (true) {
-        if (const auto it = std::ranges::lower_bound(paths_, at, {}, &Held::glob);
-            it != paths_.end() && it->glob == at && visit(*it)) {
-            return true;
-        }
-        const auto slash = at.rfind('/');
-        if (slash == std::string_view::npos) {
-            return false;
-        }
-        at = at.substr(0, slash);
-    }
-}
-
-std::optional<Ownership::Held> Ownership::met_locked(std::string_view agent,
-                                                     std::string_view glob) const {
+std::optional<Ownership::Held>
+Ownership::taken_locked(std::string_view agent, std::uint64_t seq, std::string_view spelled) const {
     std::optional<Held> met;
-    const auto meets = [&](const Held& held) {
-        if (held.holder != agent &&
-            overlaps(glob, held.glob)) { // its own: a follow-up claims again
+    const auto dir = literal_prefix(spelled);
+    const auto takes = [&](const Held& held) {
+        if (held.holder != agent && held.seq < seq && tree_of(held.dir) == tree_of(dir)) {
             met = held;
         }
         return met.has_value();
     };
-    // A path meets it only above or below its literal directories.
-    const auto dir = literal_prefix(glob);
-    if (any_above_locked(dir, meets)) {
+    if (any_above(paths_, dir, takes) || any_above(dirs_, dir, takes)) {
         return met;
     }
-    const auto below = dir.empty() ? std::string{} : std::format("{}/", dir);
-    for (auto it = std::ranges::lower_bound(paths_, below, {}, &Held::glob);
-         it != paths_.end() && it->glob.starts_with(below);
-         ++it) {
-        if (meets(*it)) {
-            return met;
-        }
-    }
-    (void)std::ranges::any_of(globs_, meets);
+    (void)std::ranges::any_of(globs_, [&](const Held& held) {
+        const bool all = has_wildcard(spelled)
+                             ? held.glob == spelled
+                             : reaches(held, spelled) && glob_match_anchored(held.glob, spelled);
+        return all && takes(held);
+    });
     return met;
+}
+
+std::string Ownership::shared_locked(std::string_view agent,
+                                     std::uint64_t seq,
+                                     const std::vector<Glob>& globs) const {
+    std::set<std::pair<std::string_view, std::string_view>> shared; // holder, its glob
+    for (const auto& g : globs) {
+        const auto note = [&](const Held& held) {
+            if (held.holder != agent && held.seq < seq && meet(held, g.text)) {
+                shared.emplace(held.holder, held.glob);
+            }
+            return false;
+        };
+        // A path meets it only above or below its literal directories.
+        const auto dir = literal_prefix(g.text);
+        (void)any_above(paths_, dir, note);
+        const auto below = dir.empty() ? std::string{} : std::format("{}/", dir);
+        for (auto it = std::ranges::lower_bound(paths_, below, {}, &Held::dir);
+             it != paths_.end() && it->dir.starts_with(below);
+             ++it) {
+            note(*it);
+        }
+        std::ranges::for_each(globs_, note);
+    }
+    ByHolder by_holder;
+    for (const auto& [holder, glob] : shared) {
+        by_holder[holder].push_back(glob);
+    }
+    return holders_line(by_holder, [](std::string_view holder, const auto& held) {
+        return std::format(
+            "{} {} with {}", globs_line(held), held.size() == 1 ? "stays" : "stay", holder);
+    });
 }
 
 void Ownership::release(std::string_view agent) {
@@ -200,18 +328,23 @@ void Ownership::release(std::string_view agent) {
 }
 
 std::optional<std::string> Ownership::owner_locked(std::string_view rel) const {
-    // Claims never overlap: the first that matches is the only one.
-    std::optional<std::string> owner;
-    const auto holds = [&owner](const Held& held) {
-        owner = held.holder;
-        return true;
-    };
-    if (!any_above_locked(rel, holds)) {
-        (void)std::ranges::any_of(globs_, [&](const Held& held) {
-            return glob_match_anchored(held.glob, rel) && holds(held);
-        });
+    const Held* first = nullptr; // the earliest that matches
+    (void)any_above(paths_, rel, [&](const Held& held) {
+        if (reaches(held, rel) && (first == nullptr || held.seq < first->seq)) {
+            first = &held;
+        }
+        return false;
+    });
+    for (const auto& held : globs_) { // the earliest first
+        if (first != nullptr && first->seq <= held.seq) {
+            break;
+        }
+        if (reaches(held, rel) && glob_match_anchored(held.glob, rel)) {
+            first = &held;
+        }
     }
-    return owner;
+    return first == nullptr ? std::optional<std::string>{}
+                            : std::optional{std::string(first->holder)};
 }
 
 std::optional<std::string> Ownership::owner_of(const std::filesystem::path& path) const {
@@ -288,55 +421,19 @@ std::uint64_t Ownership::writes() const {
     return writes_;
 }
 
-namespace {
-
-// One holder's globs for the roster: as they are, or past kRosterGlobs summed up by their first
-// two directories (`src/net/ (412 paths)`), so an agent's thousands of paths stay one short line.
-std::string roster_globs(const std::vector<std::string>& globs) {
-    std::string out;
-    if (globs.size() <= kRosterGlobs) {
-        for (const auto& g : globs) {
-            out += out.empty() ? g : ", " + g;
-        }
-        return out;
-    }
-    std::map<std::string, std::vector<std::string_view>, std::less<>> by_dir;
-    for (const auto& g : globs) {
-        auto dir = literal_prefix(g);
-        auto first = dir.find('/');
-        auto second = first == std::string_view::npos ? first : dir.find('/', first + 1);
-        by_dir[std::string(dir.substr(0, second))].emplace_back(g);
-    }
-    for (const auto& [dir, members] : by_dir) {
-        auto item = members.size() == 1 ? std::string(members.front())
-                                        : std::format("{}/ ({} paths)",
-                                                      dir.empty() ? std::string_view{"."} : dir,
-                                                      members.size());
-        out += out.empty() ? item : ", " + item;
-    }
-    return out;
-}
-
-} // namespace
-
 std::string Ownership::roster(std::string_view except) const {
-    std::scoped_lock lock(mu_);
-    std::string out;
-    std::size_t left = 0;
-    for (const auto& [holder, held] : claims_) {
-        if (holder == except) {
-            continue;
+    const std::scoped_lock lock(mu_);
+    ByHolder holders;
+    for (const auto& [holder, claim] : claims_) {
+        if (holder != except) {
+            for (const auto& g : claim.globs) {
+                holders[holder].emplace_back(g.text);
+            }
         }
-        auto line = std::format("{}{}: {}", out.empty() ? "" : "; ", holder, roster_globs(held));
-        if (left > 0 || (!out.empty() && out.size() + line.size() > kRosterBytes)) {
-            ++left;
-            continue;
-        }
-        out += line;
     }
-    if (left > 0) {
-        out += std::format("; and {} more agents", left);
-    }
+    const auto out = holders_line(holders, [](std::string_view holder, const auto& globs) {
+        return std::format("{}: {}", holder, globs_line(globs));
+    });
     return out.empty() ? "none" : out;
 }
 

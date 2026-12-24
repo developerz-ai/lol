@@ -293,19 +293,20 @@ std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
                                               std::int64_t window,
                                               std::int64_t max_output,
                                               std::int64_t dear_from) {
+    // The next request plus its output plus a 5 % margin would not fit.
+    const auto full = window - max_output - window * 5 / 100;
     switch (policy.mode) {
     case CompactPolicy::Mode::off:
         return std::nullopt;
     case CompactPolicy::Mode::percent:
-        return window * policy.percent / 100;
+        return std::min(window * policy.percent / 100, full);
     case CompactPolicy::Mode::automatic:
         break;
     }
-    // Only when full: the next request plus its output plus a 5 % margin would not fit.
-    const auto full = window > kBigWindow
-                          ? static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio)
-                          : window - max_output - window * 5 / 100;
-    return dear_from > 0 ? std::min(full, dear_from * (100 - kBeforeDearPercent) / 100) : full;
+    const auto at = window > kBigWindow
+                        ? static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio)
+                        : full;
+    return dear_from > 0 ? std::min(at, dear_from * (100 - kBeforeDearPercent) / 100) : at;
 }
 
 bool has_reading(const provider::Messages& history) {

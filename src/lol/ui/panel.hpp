@@ -27,7 +27,8 @@ enum class AgentState : std::uint8_t {
 struct AgentRow {
     std::string name{};
     AgentState state = AgentState::working;
-    std::string action{}; // its current action in a few words
+    std::string action{};        // its current action in a few words
+    std::chrono::seconds step{}; // how long that has taken; a row shows it from 10 s on
     std::chrono::seconds elapsed{};
     std::uint64_t tokens = 0;
     std::optional<std::chrono::steady_clock::time_point> finished_at{}; // done/failed: when
@@ -66,7 +67,8 @@ agent_table(std::span<const AgentRow> rows, std::size_t width, const Style& styl
 inline constexpr std::size_t kQueueMaxRows = 3;
 
 // Messages typed while the agent works, waiting for its next tool boundary (06 § queues): shown
-// under the prompt, newest last, `+N more` past three.
+// under the prompt, a row each, newest last, `+N more` past three. Of one that does not fit, the
+// first words and how much there is: `⧗ queued  also in ui, the name of … (7 lines)`.
 [[nodiscard]] std::vector<std::string>
 queued_rows(std::span<const std::string> queued, std::size_t width, const Style& style);
 

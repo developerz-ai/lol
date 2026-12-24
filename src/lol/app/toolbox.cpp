@@ -1,6 +1,7 @@
 #include "lol/app/toolbox.hpp"
 
 #include "lol/agent/files.hpp"
+#include "lol/agent/mailbox.hpp"
 #include "lol/tools/mcp/gateway.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/workers.hpp"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -236,6 +238,12 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
             return ok;
         };
     }
+    tools::UserLines user;
+    if (ctx.inbox) {
+        user = {.waiting = [box = ctx.inbox] { return box->user_waits(); },
+                .listen = [box = ctx.inbox](
+                              std::function<void()> wake) { return box->listen(std::move(wake)); }};
+    }
     tools::Ctx tool_ctx{.cwd = dir,
                         .repo_root = project_root(where_.repo_root, ctx.cwd),
                         .scratch_dir = where_.scratch_dir,
@@ -247,7 +255,8 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
                         .step = nullptr,
                         .context_window =
                             static_cast<std::size_t>(std::max<std::int64_t>(ctx.window, 0)),
-                        .may_write = std::move(may_write)};
+                        .may_write = std::move(may_write),
+                        .user = std::move(user)};
     // Unparseable streamed args reach the executor as a string: its repair pass owns them.
     const boost::json::value args =
         call.raw_args.empty() ? boost::json::value(call.args) : boost::json::value(call.raw_args);
@@ -280,7 +289,8 @@ boost::asio::awaitable<agent::CallOutcome> RegistryToolbox::call(const provider:
                                  .image = std::move(image),
                                  .tool = std::move(ran.tool),
                                  .forget_paths = std::move(result.forget_on_spill),
-                                 .waited = result.waited};
+                                 .waited = result.waited,
+                                 .let_go = result.let_go};
 }
 
 } // namespace lol::app

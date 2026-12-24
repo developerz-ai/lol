@@ -8,9 +8,11 @@
 
 #include <boost/json/object.hpp>
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::provider {
@@ -22,6 +24,8 @@ struct ToolDef {
 };
 
 enum class Reasoning : std::uint8_t { off, low, medium, high };
+// By its number, as the user types it.
+inline constexpr std::array<std::string_view, 4> kReasoningNames{"off", "low", "medium", "high"};
 
 struct Request {
     std::string model{};

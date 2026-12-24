@@ -1,6 +1,7 @@
 #include "lol/app/init.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/session.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
 #include "lol/store/kv.hpp"
@@ -545,6 +546,26 @@ void Session::refresh_list(const std::string& provider) {
 std::string Session::model() const {
     const std::scoped_lock lock(agent_mutex_);
     return main_model_;
+}
+
+provider::ScoreIndex Session::scores() {
+    auto index = block_on(within(kPicksWait, auto_staff_->scores()));
+    return index && *index ? std::move(**index) : provider::ScoreIndex{};
+}
+
+std::vector<FileCommand> Session::file_commands() {
+    const auto now = project();
+    std::vector<FileCommand> out;
+    for (const auto& c : now->commands.commands) {
+        out.push_back({.name = c.name, .takes = c.argument_hint, .does = c.description});
+    }
+    for (const auto& s : now->skills.skills) {
+        if (!std::ranges::contains(out, s.name, &FileCommand::name)) {
+            out.push_back({.name = s.name, .takes = {}, .does = s.description});
+        }
+    }
+    std::ranges::sort(out, {}, &FileCommand::name);
+    return out;
 }
 
 std::vector<std::string> Session::command_names() {
