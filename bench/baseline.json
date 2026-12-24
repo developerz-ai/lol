@@ -1,10 +1,10 @@
 {
-  "machine": "AMD EPYC 9V74 80-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
-  "startup_ms": 0.753,
-  "startup_rss_mb": 2.062,
-  "binary_mb": 16.512,
-  "idle_rss_mb": 12.203,
-  "stream_rss_mb": 21.816,
-  "first_token_ms": 8.461,
-  "first_token_repo_ms": 14.092
+  "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+  "startup_ms": 0.561,
+  "startup_rss_mb": 1.969,
+  "binary_mb": 16.739,
+  "idle_rss_mb": 12.406,
+  "stream_rss_mb": 26.223,
+  "first_token_ms": 6.381,
+  "first_token_repo_ms": 10.299
 }

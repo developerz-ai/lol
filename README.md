@@ -48,15 +48,15 @@ Plain text is all you need. The six commands are for more control: `/planx` stop
 **Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL. `lol init router.example.com` signs you in, from a remote machine too. When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 
 ## Measured
-By `bench/run.sh` on the v1.6.0 release binary, on a GitHub runner, 2026-12-24 ([the run](https://github.com/developerz-ai/lol/actions/runs/51621934573), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.7.0 release binary, on a GitHub runner, 2026-12-24 ([the run](https://github.com/developerz-ai/lol/actions/runs/51659107711), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.8 ms | 3 ms |
-| memory, waiting for you | 12.2 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 21.8 MiB | 40 MiB |
-| the one file to install | 16.5 MiB | 17 MiB |
-| first token, from a local test server | 8.5 ms | 10 ms |
+| `lol -v`, from start to exit | 0.6 ms | 3 ms |
+| memory, waiting for you | 12.4 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 26.2 MiB | 40 MiB |
+| the one file to install | 16.7 MiB | 17 MiB |
+| first token, from a local test server | 6.4 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
