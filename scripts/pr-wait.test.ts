@@ -236,6 +236,59 @@ test('a look-alike reviewer login is not developerz.ai', async () => {
   expect(d.out.join('')).toContain('developerz.ai: no review');
 });
 
+describe('waitPr: a head that brings nothing but main', () => {
+  const [first, second] = ['a'.repeat(40), 'b'.repeat(40)];
+  const dz = (sha: string, state: string, text: string) => ({
+    user: { login: 'developerz-ai[bot]' },
+    state,
+    body: `<!-- dz-reviewed-head: ${sha} -->\n\n${text}`,
+  });
+  const none = 'No blocking problems found.';
+  const stands = (since: string): string =>
+    `${none}\n\nNo new change to review: since \`${since.slice(0, 12)}\` was reviewed, nothing was written here that the base branch did not bring, so that review's verdict stands for this head. CI on this head covers how the change works with the base branch.`;
+
+  test.each([
+    [
+      'the approval it names',
+      [dz(first, 'APPROVED', none), dz(head, 'COMMENTED', stands(first))],
+      0,
+    ],
+    [
+      'main came in twice',
+      [
+        dz(first, 'APPROVED', none),
+        dz(second, 'COMMENTED', stands(first)),
+        dz(head, 'COMMENTED', stands(second)),
+      ],
+      0,
+    ],
+    [
+      'what it names asked for changes',
+      [dz(first, 'CHANGES_REQUESTED', 'x'), dz(head, 'COMMENTED', stands(first))],
+      1,
+    ],
+    [
+      'what it names is not there',
+      [dz(second, 'APPROVED', none), dz(head, 'COMMENTED', stands(first))],
+      1,
+    ],
+    ['it names itself', [dz(head, 'COMMENTED', stands(head))], 1],
+    ['it only comments', [dz(first, 'APPROVED', none), dz(head, 'COMMENTED', none)], 1],
+    [
+      'a quote of the sentence',
+      [dz(first, 'APPROVED', none), dz(head, 'COMMENTED', `> ${stands(first).split('\n\n')[1]}`)],
+      1,
+    ],
+    [
+      'it asks for changes, whatever it says',
+      [dz(first, 'APPROVED', none), dz(head, 'CHANGES_REQUESTED', stands(first))],
+      1,
+    ],
+  ])('%s', async (_name, reviews, code) => {
+    expect(await waitPr(deps(world({ reviews })).deps, 7, 1000)).toBe(code);
+  });
+});
+
 describe('waitPr: green', () => {
   test('green prints bin/pr-merge, never a raw gh pr merge', async () => {
     const d = deps(world());

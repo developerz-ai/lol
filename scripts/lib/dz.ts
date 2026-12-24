@@ -47,5 +47,16 @@ export function parseDzReview(body: string, state?: string): DzReview | undefine
   };
 }
 
+/**
+ * The commit whose verdict holds for this review's head as well, as the reviewer writes it when a
+ * head brings nothing but the base branch: it comments then, and approves or refuses nothing anew.
+ */
+export const standsOn = (review: { body: string; state: string }): string | undefined =>
+  review.state === 'COMMENTED'
+    ? /^No new change to review: since `([0-9a-f]{7,40})` was reviewed, .*\bthat review's verdict stands for this head\b/m.exec(
+        review.body,
+      )?.[1]
+    : undefined;
+
 /** True when the body carries the reviewer's head marker (it is a review, readable or not). */
 export const isDzReview = (body: string): boolean => body.includes('dz-reviewed-head:');
