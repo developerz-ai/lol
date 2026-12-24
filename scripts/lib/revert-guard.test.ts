@@ -2,14 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run } from './exec';
+import { type Runner, run } from './exec';
 import {
   guard,
   localRefs,
+  overrideBody,
   parseBlame,
   parseNumstat,
   parseRemovals,
   revertOk,
+  verdict,
 } from './revert-guard';
 
 describe('parsers', () => {
@@ -169,6 +171,72 @@ describe('guard', () => {
     const findings = await guard(run, scratch, { main: 'main', head: 'stale', merged: 'merged' });
     expect(findings.length).toBe(2);
   }, 30_000);
+});
+
+describe('verdict', () => {
+  const eventDir = mkdtempSync(join(tmpdir(), 'lol-revert-event-'));
+  const eventPath = join(eventDir, 'event.json');
+  afterAll(() => rmSync(eventDir, { recursive: true, force: true }));
+  const pinBody = (body: string | null): void => {
+    writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 41, body } }));
+  };
+  // The live body changes between attempts; the event payload does not. The old code read this
+  // with `gh pr view` at job time, so attempt 2 turned the same findings green.
+  const liveBodies = ['no override here', 'revert-ok: edited after the red attempt'];
+  let reads = 0;
+  const changingGh: Runner = async (argv, options) => {
+    if (argv[0] === 'gh')
+      return {
+        code: 0,
+        stdout: liveBodies[Math.min(reads++, liveBodies.length - 1)] ?? '',
+        stderr: '',
+        timedOut: false,
+        ms: 0,
+      };
+    return run(argv, options);
+  };
+  const refs = { main: 'main', head: 'stale' };
+  const ciEnv = { GITHUB_EVENT_PATH: eventPath, GITHUB_ACTIONS: 'true' };
+
+  test('a re-run on the same event cannot flip a red verdict with a live body edit', async () => {
+    pinBody('no override here');
+    const first = await verdict(changingGh, scratch, refs, '41', ciEnv);
+    // The next live gh read would return the revert-ok body; the pinned event must not see it.
+    const second = await verdict(changingGh, scratch, refs, '41', ciEnv);
+    expect(first.findings.map((f) => f.file)).toEqual(['a.txt', 'b.txt']);
+    expect(first.reason).toBeUndefined();
+    expect(second).toEqual(first);
+  }, 30_000);
+
+  test('a pin with revert-ok waives the findings on every attempt, from the pinned body', async () => {
+    pinBody('Summary\n\nrevert-ok: edits kept from #38\n');
+    const first = await verdict(changingGh, scratch, refs, '41', ciEnv);
+    const second = await verdict(changingGh, scratch, refs, '41', ciEnv);
+    expect(first.findings.length).toBe(2);
+    expect(first.reason).toBe('edits kept from #38');
+    expect(second).toEqual(first);
+  }, 30_000);
+
+  test('a clean branch with no findings needs no override body at all', async () => {
+    expect(await verdict(run, scratch, { main: 'main', head: 'clean' }, '41', ciEnv)).toEqual({
+      findings: [],
+      reason: undefined,
+    });
+  }, 30_000);
+
+  test('an event payload without a string pull_request.body fails loudly', async () => {
+    for (const payload of ['{}', '{"pull_request":{}}', '{"pull_request":{"body":null}}', '{']) {
+      writeFileSync(eventPath, payload);
+      const error = await verdict(run, scratch, refs, '41', ciEnv).catch((e: unknown) => e);
+      expect((error as Error).message).toContain('GITHUB_EVENT_PATH has no pull_request.body');
+    }
+  }, 30_000);
+
+  test('without an event payload, a local run still reads the PR body with gh', async () => {
+    reads = 0;
+    expect(await overrideBody(changingGh, scratch, '41', {})).toBe(liveBodies[0] ?? '');
+    expect(await overrideBody(changingGh, scratch, '41', {})).toBe(liveBodies[1] ?? '');
+  });
 });
 
 describe('localRefs', () => {

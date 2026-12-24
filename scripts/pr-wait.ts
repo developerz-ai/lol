@@ -30,7 +30,8 @@ Waits for the PR's verdict, in the vocabulary of lol's pr_status tool:
   stalled      no check registered for 15 minutes, or pending for 2 hours (a push restarts both)
 A failed check ends the wait at once: the fix is a push. That includes revert-guard (bin/revert-guard):
 the PR, merged, deletes lines main added since the branch forked; each file:line is listed with
-the commit that added it. Rebase and keep them, or add "revert-ok: <reason>" to the PR body.
+the commit that added it. Rebase and keep them, or add "revert-ok: <reason>" to the PR body and
+push: a re-run replays the original event and cannot see a body edit.
 
 Exit codes: 0 green (it prints the bin/pr-merge line that lands it) · 1 any other
 verdict · 2 timed out while pending · 64 bad usage · 75 gh or bun is missing`;

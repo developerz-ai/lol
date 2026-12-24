@@ -3,6 +3,7 @@
 // whose files were copied from an old checkout), not a change anyone reviewed.
 // Pure parsers here; the git calls go through a Runner so tests use real throwaway repos.
 
+import { readFileSync } from 'node:fs';
 import type { Runner } from './exec';
 import { red, ScriptExit } from './exit';
 
@@ -61,6 +62,63 @@ export function parseBlame(porcelain: string): Map<number, string> {
 export function revertOk(body: string): string | undefined {
   // The reason on the marker's own line: a blank marker never borrows the next line's prose.
   return /^[ \t]*revert-ok:[ \t]*(\S[^\n]*?)[ \t]*$/im.exec(body)?.[1];
+}
+
+/**
+ * The PR body the override marker is read from. In a `pull_request` job the persisted event payload
+ * is the only source: a re-run replays that payload, so a `revert-ok:` added to the live PR after
+ * the first attempt cannot flip the verdict. Locally, where there is no event payload, `gh pr view`
+ * reads the branch's PR, if any.
+ */
+export async function overrideBody(
+  run: Runner,
+  cwd: string,
+  pr: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  const eventPath = env['GITHUB_EVENT_PATH'];
+  if (eventPath === undefined) {
+    const r = await run(
+      ['gh', 'pr', 'view', ...(pr === undefined ? [] : [pr]), '--json', 'body', '--jq', '.body'],
+      { cwd },
+    );
+    // Locally a branch may have no PR yet: no body, no override. In Actions without an event
+    // payload the pinned source is missing, so never silently grade from a live call.
+    if (r.code !== 0) {
+      if (env['GITHUB_ACTIONS'] !== undefined)
+        throw red(`bin/revert-guard: gh pr view failed: ${r.stderr.trim()}`);
+      return '';
+    }
+    return r.stdout;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(readFileSync(eventPath, 'utf8')) as unknown;
+  } catch {
+    throw red(`bin/revert-guard: GITHUB_EVENT_PATH has no pull_request.body`);
+  }
+  const body = (payload as { pull_request?: { body?: unknown } } | null)?.pull_request?.body;
+  if (typeof body !== 'string')
+    throw red(`bin/revert-guard: GITHUB_EVENT_PATH has no pull_request.body`);
+  return body;
+}
+
+export interface Verdict {
+  readonly findings: readonly Finding[];
+  readonly reason: string | undefined;
+}
+
+/** The guard's findings and the override reason, from inputs fixed by the run's event. */
+export async function verdict(
+  run: Runner,
+  cwd: string,
+  refs: GuardRefs,
+  pr: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<Verdict> {
+  const findings = await guard(run, cwd, refs);
+  if (findings.length === 0) return { findings, reason: undefined };
+  return { findings, reason: revertOk(await overrideBody(run, cwd, pr, env)) };
 }
 
 export interface Finding {
