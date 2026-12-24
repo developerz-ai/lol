@@ -17,15 +17,18 @@ export const TIDY_FILES_PER_LEG = 40;
 const PROSE =
   /^(docs\/|\.claude\/|\.dz\/|site\/|LICENSE$|\.gitignore$|\.editorconfig$|\.gitattributes$)|^[^/]*\.md$/;
 
-/** C++ tests and their fixtures: every build leg but bench, which reads none of them. */
-const TESTS = /^tests\//;
+/** C++ tests, their fixtures and the pages they read: every build leg but bench, which reads none. */
+const TESTS = /^tests\/|^docs\/(guide\/recipes|idea\/15-contracts|tool-inventory)\.md$/;
+
+/** Not a script, for all that it is in ci/: how vcpkg builds the packages every test links. */
+const TRIPLETS = /^ci\/triplets\//;
 
 /**
  * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy,
- * ci/apt-tools.sh, which installs every leg's tools) and the workflow that defines the legs:
- * a change there can break a leg, so it runs every leg. Other scripts (pr-*, doctor, integrate,
- * …), the other workflows and the release scripts in ci/ are graded by the lint job's scripts stage
- * alone.
+ * macOS's bin/test, ci/apt-tools.sh, which installs every leg's tools) and the workflow that
+ * defines the legs: a change there can break a leg, so it runs every leg. Other scripts (pr-*,
+ * doctor, integrate, …), the other workflows and the release scripts in ci/ are graded by the lint
+ * job's scripts stage alone.
  */
 export const GATE_ENTRY_POINTS = [
   '.github/workflows/ci.yml',
@@ -33,6 +36,7 @@ export const GATE_ENTRY_POINTS = [
   'bin/check-public-tree',
   'bin/lib.sh',
   'bin/setup',
+  'bin/test',
   'bin/tidy',
   'ci/apt-tools.sh',
   'ci/llvm-apt.sh',
@@ -43,6 +47,7 @@ export const GATE_ENTRY_POINTS = [
   'scripts/eval-tests.ts',
   'scripts/lib/llvm.ts',
   'scripts/shard-run.ts',
+  'scripts/test.ts',
   'scripts/tidy.ts',
 ] as const;
 
@@ -70,9 +75,9 @@ export type Kind = 'prose' | 'tooling' | 'tests' | 'code';
 
 /** What a changed path outside the gate's own scripts can break, from least to most. */
 export function kindOf(path: string): Kind {
-  if (PROSE.test(path)) return 'prose';
-  if (isTooling(path)) return 'tooling';
   if (TESTS.test(path)) return 'tests';
+  if (PROSE.test(path)) return 'prose';
+  if (isTooling(path) && !TRIPLETS.test(path)) return 'tooling';
   return 'code';
 }
 
