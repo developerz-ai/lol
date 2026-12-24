@@ -2,10 +2,12 @@
 #pragma once
 
 #include <fcntl.h>
-#include <sched.h>
-#include <sys/mount.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/mount.h>
+#endif
 
 #include <exception>
 #include <filesystem>
@@ -21,6 +23,10 @@ namespace lol::test {
 inline std::optional<int> with_bind_mount(const std::filesystem::path& from,
                                           const std::filesystem::path& onto,
                                           const std::function<int()>& job) {
+#if defined(__APPLE__)
+    static_cast<void>(from), static_cast<void>(onto), static_cast<void>(job);
+    return std::nullopt; // macOS has no bind mount
+#else
     constexpr int kNoMount = 77;
     const uid_t uid = ::geteuid();
     const pid_t pid = ::fork();
@@ -45,6 +51,7 @@ inline std::optional<int> with_bind_mount(const std::filesystem::path& from,
         return 99;
     }
     return WEXITSTATUS(status) == kNoMount ? std::nullopt : std::optional{WEXITSTATUS(status)};
+#endif
 }
 
 } // namespace lol::test

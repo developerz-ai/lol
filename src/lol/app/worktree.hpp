@@ -16,7 +16,6 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
-#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -37,9 +36,10 @@ struct Worktree {
     std::optional<std::string> setup;              // the setup command run, if CLAUDE.md names one
 };
 
-// A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', ≤ 64 chars, and
-// holds no key: it becomes the branch `lol/<name>`, published when it is pushed. The refusal never
-// quotes one. `keys` knows the configured keys; without it, only the shapes keys come in.
+// A name is a single path segment of [A-Za-z0-9._-], not starting with '.' or '-', not ending in
+// '.', ≤ 64 chars, not `trash` (its branches are lol/trash/<secs>-<name>), and holds no key: it
+// becomes the branch `lol/<name>`, published when it is pushed. The refusal never quotes one.
+// `keys` knows the configured keys; without it, only the shapes keys come in.
 [[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name);
 [[nodiscard]] std::expected<void, Error> check_worktree_name(std::string_view name,
                                                              const config::Scrubber& keys);
@@ -70,9 +70,10 @@ struct SetupCommand {
 // worktree first, never copied where git would show it), then runs the setup command when
 // CLAUDE.md names one, until it has succeeded once. A failed setup is an error: a worktree
 // without its deps fails its first gate for the wrong reason. An existing checkout is reused
-// only when it is a worktree of this repo on lol/<name>. `run` is git's; `setup` runs only the
-// project's setup line: an install or a first build, so the caller gives it kSetupTimeout and a
-// heavy slot, never git's short limit.
+// only when it is a worktree of this repo on lol/<name>. One that git was killed in the middle of
+// checking out is made anew when all in it is in its commit too, else refused. `run` is git's;
+// `setup` runs only the project's setup line: an install or a first build, so the caller gives it
+// kSetupTimeout and a heavy slot, never git's short limit.
 [[nodiscard]] std::expected<Worktree, Error> ensure_worktree(const std::filesystem::path& repo_root,
                                                              std::string_view name,
                                                              const RunCommand& run,
@@ -85,8 +86,8 @@ struct SetupCommand {
 
 // What a `lol -w` run leaves behind, for its last line: the checkout the user looks at shows none
 // of it. `.claude/worktrees/tags on lol/tags: 3 files not committed, 2 commits not in origin/main`;
-// nullopt when it holds no change and every commit is in the base's history: a PR landed as one
-// squashed commit still counts its own. Asks git: never on an I/O thread.
+// nullopt when it holds no change and its commits landed on the base, squashed or not, as of the
+// last fetch. Asks git: never on an I/O thread.
 [[nodiscard]] std::optional<std::string> work_left(const std::filesystem::path& tree,
                                                    const RunCommand& run);
 
@@ -103,9 +104,6 @@ struct PruneOptions {
     // What "merged" is checked against: `origin/main`. Empty: the remote's HEAD (`origin/HEAD`);
     // without one nothing counts as merged, and nothing is pruned.
     std::string base{};
-    // Heads of the PRs the forge says merged (full or ≥7-char shas): a squash merge leaves the
-    // branch's commits off the base, yet its content is there.
-    std::set<std::string, std::less<>> merged_heads{};
     // A live session lock holds this worktree (a `lol -w` window): it is kept.
     std::function<bool(const std::filesystem::path&)> in_use{};
     // Ends the emptying of the trash between two files: the next prune goes on with it.
@@ -123,8 +121,8 @@ struct PruneReport {
 // Moves every worktree under `<repo_root>/.claude/worktrees/` that is safe to lose to the trash.
 // One that has been there for a day is emptied, file by file, of what is no only copy, and goes
 // when nothing else was in it; what stays there is reported as kept, its files named. No branch is
-// ever deleted. Safe = all of: on a branch whose head is merged (reachable from the base, so every
-// commit is on the remote, or the head of a PR the forge merged), no commit made on no branch, no
+// ever deleted. Safe = all of: on a branch whose head is merged (reachable from the base, or its
+// patch is there, squashed or rebased), no commit made on no branch, no
 // live session lock and no process seen working inside it, and `git status --porcelain --ignored`
 // showing nothing ignored but build products. A `.env` that is byte for byte the main checkout's
 // (the copy `lol -w` made) may go too. A dirty, unmerged or unpushed worktree is never touched: it

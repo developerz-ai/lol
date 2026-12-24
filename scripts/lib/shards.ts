@@ -36,8 +36,9 @@ export interface CtestSplit {
   readonly others: number[];
 }
 
-/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest. */
-export function splitCtest(json: string): CtestSplit {
+/** Splits `ctest --show-only=json-v1` into the unit binary's cases and the rest; without `nightly`
+ * the [nightly] cases are left out. */
+export function splitCtest(json: string, nightly = false): CtestSplit {
   const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
   let binary: string | undefined;
   let unitCases = 0;
@@ -48,9 +49,11 @@ export function splitCtest(json: string): CtestSplit {
     const exe = t.command?.[0];
     if (exe !== undefined && exe.split('/').at(-1) === UNIT_BINARY) {
       binary = exe;
+      const value = t.properties?.find((p) => p.name === 'LABELS')?.value;
+      const labels: unknown[] = Array.isArray(value) ? value : [];
+      if (!nightly && labels.includes('nightly')) return;
       unitCases += 1;
-      const labels = t.properties?.find((p) => p.name === 'LABELS')?.value;
-      if (Array.isArray(labels) && labels.includes('slow')) slowCases += 1;
+      if (labels.includes('slow')) slowCases += 1;
     } else if (!e2e.test(t.name ?? '')) {
       others.push(i + 1);
     }
@@ -65,22 +68,31 @@ export interface Shard {
   readonly n: number;
 }
 
-/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each. */
-export function shardsOf(n: number, cases: number, slow: number): Shard[] {
+/** The shards of a binary with `cases` cases, `slow` of them [slow]: those first, n at most each.
+ * `cases` counts what splitCtest does, so without `nightly` no [nightly] one. */
+export function shardsOf(n: number, cases: number, slow: number, nightly = false): Shard[] {
+  const but = nightly ? '' : '~[nightly]';
   const slices = (spec: string, count: number): Shard[] =>
     Array.from({ length: Math.min(n, count) }, (_, k) => ({ spec, k, n: Math.min(n, count) }));
-  return [...slices('[slow]', slow), ...slices('~[slow]', cases - slow)];
+  return [...slices(`[slow]${but}`, slow), ...slices(`~[slow]${but}`, cases - slow)];
 }
 
 /** A case (or a section of one) that takes longer is named in the report, of a green shard too. */
 const LONG_CASE_S = 5;
 
-/** A shard's argv: the same cases ctest runs, in declaration order. */
+/**
+ * A shard's argv. The cases in a shuffled order, the same in every run: a shard is a slice of that
+ * order, and in the order of the files the cases that remove worktrees made one shard of 232 s,
+ * alone at the end of a run of 271 (GCC, run 51307700466). A case that is red only among others is
+ * found again with the argv that ends its shard's report.
+ */
 export const shardArgv = (binary: string, { spec, k, n }: Shard): string[] => [
   binary,
   spec,
   '--order',
-  'decl',
+  'rand',
+  '--rng-seed',
+  '1',
   '--shard-count',
   String(n),
   '--shard-index',
@@ -166,7 +178,8 @@ export async function runShards(
       report += `${[...long, lines.at(-1) ?? ''].join('\n')}\n`;
     } else {
       failed.push(k + 1);
-      report += `${r.stdout}${r.stderr}\n`;
+      const again = shards[k] === undefined ? '' : shardArgv(binary, shards[k]).join(' ');
+      report += `${r.stdout}${r.stderr}\nagain: ${again}\n`;
     }
   });
   const cases = results.reduce((sum, r) => sum + casesRun(r?.stdout ?? ''), 0);

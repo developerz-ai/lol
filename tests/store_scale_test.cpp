@@ -1,0 +1,291 @@
+// lol.db after a year: no statement the store runs reads a whole table to find a session's rows,
+// with the statistics SQLite gathers and without them.
+#include "lol/store/db.hpp"
+#include "lol/store/kv.hpp"
+#include "lol/store/maintenance.hpp"
+#include "lol/store/sessions.hpp"
+#include "lol/store/usage.hpp"
+
+#include "support/store_fakes.hpp"
+#include <sqlite3.h>
+
+#include <SQLiteCpp/Database.h>
+#include <SQLiteCpp/Statement.h>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <format>
+#include <iterator>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace lol::store;
+using lol::store::test::FakeClock;
+using lol::store::test::paths_of;
+using lol::store::test::TempDir;
+using namespace std::chrono_literals;
+
+namespace {
+
+// Every statement a connection runs while this lives, as it was written.
+class Statements {
+public:
+    explicit Statements(Db& db) : db_(db.raw().getHandle()) {
+        sqlite3_trace_v2(
+            db_,
+            SQLITE_TRACE_STMT,
+            [](unsigned /*event*/, void* self, void* statement, void* /*text*/) {
+                const char* sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+                if (sql != nullptr) {
+                    static_cast<Statements*>(self)->seen_.insert(sql);
+                }
+                return 0;
+            },
+            this);
+    }
+
+    Statements(const Statements&) = delete;
+    Statements& operator=(const Statements&) = delete;
+    Statements(Statements&&) = delete;
+    Statements& operator=(Statements&&) = delete;
+
+    ~Statements() { sqlite3_trace_v2(db_, 0, nullptr, nullptr); }
+
+    // The work itself: no pragma, no transaction.
+    [[nodiscard]] std::vector<std::string> work() const {
+        std::vector<std::string> out;
+        std::ranges::copy_if(seen_, std::back_inserter(out), [](std::string_view sql) {
+            return std::ranges::any_of(
+                std::array<std::string_view, 5>{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH"},
+                [&](std::string_view verb) { return sql.starts_with(verb); });
+        });
+        return out;
+    }
+
+private:
+    sqlite3* db_;
+    std::set<std::string> seen_;
+};
+
+// The steps of a statement's plan that read a table that grows from end to end, or every session
+// there is to find those of one repo. An index that holds all that is asked for is no such read.
+std::vector<std::string> whole_reads(Db& db, const std::string& sql) {
+    std::vector<std::string> out;
+    SQLite::Statement plan(db.raw(), "EXPLAIN QUERY PLAN " + sql);
+    while (plan.executeStep()) {
+        const auto step = plan.getColumn(3).getString();
+        if (sql.contains("scope = ") && step.contains("INDEX sessions_by_parent")) {
+            out.push_back(step);
+        }
+        if (!step.starts_with("SCAN ") || step.contains("COVERING INDEX")) {
+            continue;
+        }
+        const auto name = step.substr(5, step.find(' ', 5) - 5);
+        // The tables, and the names the statements give them.
+        for (const std::string_view grows :
+             {"sessions", "messages", "messages_archive", "usage", "s", "o", "a"}) {
+            if (name == grows) {
+                out.push_back(step);
+            }
+        }
+    }
+    return out;
+}
+
+// What a day with lol asks of its store.
+void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old) {
+    const auto made =
+        sessions::create(db, {.cwd = "/r1", .repo_root = "/r1"}, clock.at(), paths.locks());
+    REQUIRE(made.has_value());
+    const auto id = made->id;
+    const auto sub = sessions::create(db, {.parent_id = id, .cwd = "/r1"}, clock.at()).value().id;
+    for (const auto session : {id, sub}) {
+        const auto message =
+            messages::append(db, session, {.role = "user", .content_json = "{}"}, clock.at());
+        REQUIRE(message.has_value());
+        REQUIRE(messages::update(db, *message, "{}", true, {}, clock.at()));
+        REQUIRE(usage::record(db,
+                              {.session_id = session,
+                               .profile = "p",
+                               .provider = "v",
+                               .model = "m",
+                               .tokens = {},
+                               .cost_usd = {}},
+                              clock.at()));
+    }
+    REQUIRE(sessions::set_run(db, id, "{}"));
+    REQUIRE(sessions::set_status(db, id, "done"));
+    REQUIRE(sessions::set_title(db, id, "t"));
+    REQUIRE(sessions::set_model(db, id, "m", "[]"));
+    REQUIRE(sessions::set_place(db, id, "/r1", "main"));
+    REQUIRE(sessions::secret(db, id));
+    REQUIRE(sessions::latest(db, "/r1", 1));
+    REQUIRE(sessions::latest(db, "/r1"));
+    REQUIRE(sessions::children(db, id));
+    REQUIRE(sessions::held(db, paths.locks()));
+    REQUIRE(sessions::scopes(db));
+    REQUIRE(messages::list(db, old));
+    REQUIRE(messages::clear(db, old));
+    REQUIRE(messages::archived(db, old));
+    REQUIRE(usage::newest(db, id));
+    REQUIRE(usage::since(db, id, 0));
+    REQUIRE(usage::totals(db, clock.at() - 24h));
+    REQUIRE(sessions::prune(db, "/r2", clock.at()));
+    REQUIRE(sessions::remove(db, old));
+    REQUIRE(Maintenance(db, paths, clock.now()).heavy());
+}
+
+// The one statement that may: every repo a session was started in, once a day.
+bool may_read_all(std::string_view sql) {
+    return sql.starts_with("SELECT DISTINCT repo_root");
+}
+
+void check_plans(Db& db, const std::vector<std::string>& statements) {
+    REQUIRE(statements.size() > 30);
+    for (const auto& sql : statements) {
+        INFO(sql);
+        if (!may_read_all(sql)) {
+            CHECK(whole_reads(db, sql) == std::vector<std::string>{});
+        }
+    }
+}
+
+// `sessions` top-level ones and a fifth more subagents, over 40 repos and a year up to `now`, with
+// `messages` and `usage` rows each.
+void fill(Db& db, TimePoint now, int sessions, int messages, int usage) {
+    constexpr std::int64_t kYearMs = std::int64_t{365} * 86'400'000;
+    const auto start = to_ms(now) - kYearMs;
+    REQUIRE(db.exec(std::format(
+        "BEGIN;"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {0})"
+        " INSERT INTO sessions (id, parent_id, cwd, repo_root, scope, created_at, updated_at,"
+        " status, message_count, run_json)"
+        " SELECT i, CASE WHEN i % 6 = 0 THEN i - 1 END, '/r' || (i / 6 % 40),"
+        " '/r' || (i / 6 % 40), '/r' || (i / 6 % 40), {1} + i * {2}, {1} + i * {2},"
+        " CASE WHEN i % 3 = 0 THEN 'done' ELSE 'active' END, {3},"
+        " '{{\"run\":{{\"goal\":\"g\",\"judged\":true}}}}' FROM n;"
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {0} * {3} - 1)"
+        " INSERT INTO messages (session_id, seq, role, content_json, created_at)"
+        " SELECT i / {3} + 1, i % {3} + 1, 'user', '{{\"text\":\"' || i || '\"}}', 0 FROM n;"
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {0} * {4} - 1)"
+        " INSERT INTO usage (session_id, profile, provider, model, tokens_in, tokens_out,"
+        " tokens_cached, cost_usd, at)"
+        " SELECT i / {4} + 1, 'p', 'v', 'm' || (i % 7), 1, 1, 1, 0.5, {1} + i / {4} * {2} FROM n;"
+        "COMMIT",
+        sessions,
+        start,
+        kYearMs / sessions,
+        messages,
+        usage)));
+}
+
+} // namespace
+
+TEST_CASE("scale: no statement of a day with lol reads a whole table", "[store]") {
+    const TempDir dir;
+    const auto paths = paths_of(dir);
+    const FakeClock clock;
+    auto db = Db::open(paths.db()).value();
+    fill(db, clock.at(), 5'000, 2, 2);
+    std::vector<std::string> statements;
+    {
+        const Statements seen(db);
+        a_day(db, clock, paths, 7);
+        statements = seen.work();
+    }
+    check_plans(db, statements);
+    // SQLite picks otherwise once it knows the tables (PRAGMA optimize, at every close).
+    REQUIRE(db.exec("ANALYZE"));
+    check_plans(db, statements);
+}
+
+TEST_CASE("scale: what a deleted session takes with it is found by an index", "[store]") {
+    // ON DELETE CASCADE looks for the children of every session deleted; no plan shows it.
+    const TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    int children = 0;
+    for (const char* table : {"sessions", "messages", "messages_archive", "usage"}) {
+        INFO(table);
+        SQLite::Statement keys(db.raw(),
+                               "SELECT \"from\" FROM pragma_foreign_key_list(?) WHERE"
+                               " \"table\" = 'sessions'");
+        keys.bind(1, table);
+        REQUIRE(keys.executeStep());
+        ++children;
+        SQLite::Statement index(db.raw(),
+                                "SELECT 1 FROM pragma_index_list(?1) AS l,"
+                                " pragma_index_info(l.name) AS c"
+                                " WHERE c.seqno = 0 AND c.name = ?2 AND l.partial = 0");
+        index.bind(1, table);
+        index.bind(2, keys.getColumn(0).getString());
+        CHECK(index.executeStep());
+    }
+    CHECK(children == 4);
+}
+
+TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small", "[store][slow]") {
+    const TempDir dir;
+    const FakeClock clock;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    fill(db, clock.at(), 5'000, 100, 20);
+    REQUIRE(db.exec("PRAGMA optimize"));
+
+    // In steps of SQLite's machine: the same on any computer, however busy. A thousand of them
+    // are about 0.1 ms.
+    const auto steps_of = [&](auto&& work) {
+        constexpr int kEvery = 100;
+        std::int64_t steps = 0;
+        sqlite3_progress_handler(
+            db.raw().getHandle(),
+            kEvery,
+            [](void* count) {
+                *static_cast<std::int64_t*>(count) += kEvery;
+                return 0;
+            },
+            &steps);
+        work();
+        sqlite3_progress_handler(db.raw().getHandle(), 0, nullptr, nullptr);
+        return steps;
+    };
+    const auto id = sessions::create(db, {.cwd = "/new"}, clock.at())->id;
+    CHECK(steps_of([&] {
+              REQUIRE(messages::append(db, id, {.role = "user", .content_json = "{}"}, clock.at()));
+          }) <= 1'000);
+    CHECK(steps_of([&] {
+              REQUIRE(usage::record(db,
+                                    {.session_id = id,
+                                     .profile = "p",
+                                     .provider = "v",
+                                     .model = "m",
+                                     .tokens = {},
+                                     .cost_usd = {}},
+                                    clock.at()));
+          }) <= 1'000);
+    CHECK(steps_of([&] { REQUIRE(usage::newest(db, id)); }) <= 1'000);
+    CHECK(steps_of([&] { REQUIRE(usage::since(db, id, 0)); }) <= 1'000);
+    CHECK(steps_of([&] { REQUIRE(sessions::latest(db, "/r1", 1)); }) <= 15'000);
+    CHECK(steps_of([&] { REQUIRE(messages::list(db, 77).value().size() == 100); }) <= 3'000);
+
+    // And retention over a year of one repo leaves its week, its 4 and its unfinished runs, and
+    // the bill whole.
+    REQUIRE(sessions::prune(db, "/r1", clock.at()));
+    const auto left = sessions::latest(db, "/r1").value().size();
+    CHECK(left >= 4);
+    CHECK(left <= 12);
+    CHECK(db.raw()
+              .execAndGet("SELECT COUNT(*) FROM messages WHERE session_id NOT IN"
+                          " (SELECT id FROM sessions)")
+              .getInt() == 0);
+    const auto totals = usage::totals(db, TimePoint{}).value();
+    std::int64_t in = 0;
+    for (const auto& t : totals) {
+        in += t.tokens.in;
+    }
+    CHECK(in == std::int64_t{5'000} * 20);
+}

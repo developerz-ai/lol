@@ -68,6 +68,7 @@ describe('scanTree findings', () => {
     expect(rules(`see ${domain}-ai/vault`)).toEqual([RULES.repo]);
     expect(rules(`github.com/${owner}/secretthing`)).toEqual([RULES.repo]);
     expect(rules(`clone github.com/${domain}-ai/lol.git, see ${domain}-ai/lol.`)).toEqual([]);
+    expect(rules(`[the router](https://github.com/${domain}-ai/multi-ai-router)`)).toEqual([]);
     expect(rules(`${domain.toUpperCase()}-AI/Lol and ${owner}/codegraph.`)).toEqual([]);
     expect(rules(`/${domain}-ai/vault is a path, not a repo`)).toEqual([]);
   });

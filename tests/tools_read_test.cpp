@@ -110,6 +110,19 @@ TEST_CASE("read: a negative offset counts from the end", "[tools][read]") {
     CHECK(read(h, "big.log", -1).content == "200000: line 200000");
 }
 
+TEST_CASE("read: a line is whole whatever its length", "[tools][read]") {
+    // macOS: lines of 256, 512, … bytes ran over the buffer of libc++ 22's format_to.
+    ToolHarness h;
+    std::string want;
+    for (std::size_t n = 1; n <= 2000; n = n % 256 == 1 ? n + 254 : n + 1) {
+        const std::string line(n, 'x');
+        put(h.dir, "one.txt", line + "\nend");
+        want = "1: " + line + "\n2: end";
+        INFO(n << " bytes");
+        CHECK(read(h, "one.txt").content == want);
+    }
+}
+
 TEST_CASE("read: long lines are cut", "[tools][read]") {
     ToolHarness h;
     put(h.dir, "min.js", std::string(5000, 'x'));
@@ -344,7 +357,10 @@ TEST_CASE("read: extracted PDF text past the cap says it was cut", "[tools][read
     CHECK(has(r.content, "[the extracted text was cut at 4194304 bytes"));
 }
 
-TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read]") {
+TEST_CASE("read: a file is read to its end, not to the size stat reports", "[tools][read][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no file that says 0 bytes and has some");
+#endif
     // procfs files report size 0 and cannot be memory-mapped, so only plain reads show them.
     ToolHarness h;
     const auto r = read(h, "/proc/self/status", 1, 5);

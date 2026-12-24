@@ -51,7 +51,7 @@ describe('ci/apt-tools.sh (CI11)', () => {
 
   const strict = '-o APT::Update::Error-Mode=any update';
   const get =
-    'apt-get -qq -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
+    'apt-get -qq -o Dpkg::Options::=--force-unsafe-io -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20';
   const install = `${get} install -y --no-install-recommends --fix-broken`;
 
   /** `cached`: packages GitHub's cache restored; `broken`: they do not install. The offline install
@@ -88,6 +88,7 @@ esac`,
         APT_SOURCES_DIR: sources,
         APT_ARCHIVES: archives,
         APT_MIRRORS: join(dir, 'mirrors'),
+        MAN_DB_TRIGGER: join(dir, 'man-db'),
         LOL_APT_DEBS: debs,
       },
     });
@@ -142,6 +143,21 @@ esac`,
     expect(never.calls.filter((c) => c.endsWith(' update'))).toHaveLength(3);
     expect(never.calls.some((c) => c.includes(' install '))).toBe(false);
     expect(never.stderr).toContain('apt-tools: apt-get update failed 3 times');
+  });
+
+  test('--key names what is asked for, how, and for which image; it installs nothing', async () => {
+    const key = async (image: string, ...packages: string[]): Promise<string> => {
+      const f = fakes({ sudo: 'exit 9', 'apt-get': 'exit 9' });
+      const env = { PATH: `${f.dir}:${process.env['PATH']}`, ImageVersion: image };
+      const r = await run(['bash', script, '--key', ...packages], { env });
+      expect({ code: r.code, calls: f.calls() }).toEqual({ code: 0, calls: [] });
+      return r.stdout.trim();
+    };
+    const mold = await key('1', 'mold');
+    expect(mold).toMatch(/^apt-[0-9a-f]{64}$/);
+    expect(await key('1', 'mold')).toBe(mold);
+    expect(await key('2', 'mold')).not.toBe(mold);
+    expect(await key('1', 'mold', 'ccache')).not.toBe(mold);
   });
 
   test('the build legs install through it', () => {
@@ -298,14 +314,55 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     expect(jobBody(ci, 'changes')).toContain('bun scripts/ci-scope.ts');
     const check = jobBody(ci, 'check');
     expect(check).toContain(`[[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0`);
+    expect(jobBody(ci, 'macos')).toContain("needs.changes.outputs.legs != '[]'");
     expect(check).toContain('[[ $CHANGES == success ]] ||');
   });
 
-  test('the lint leg grades prose and scripts on every change, without vcpkg (CI5)', () => {
-    expect(ci).toMatch(/- \{ name: lint, .*args: "--only public-tree,format,scripts" \}/);
-    expect(jobIds(ci)).not.toContain('public-tree');
-    const build = jobBody(ci, 'build');
-    expect(build).toContain(`VCPKG_LEG: ${expr("matrix.name != 'lint'")}`);
+  test('the lint job waits for nothing, runs on every change, and is never skipped but to warm caches', () => {
+    const lint = jobBody(ci, 'lint');
+    expect(lint).not.toMatch(/^ {4}needs:/m);
+    expect(lint).toContain(`if: ${expr('!inputs.warm')}`);
+    expect(lint).not.toMatch(/vcpkg|apt-tools|bin\/setup/);
+  });
+
+  /** The required check's exit code for these job results. */
+  async function verdict(over: Record<string, string>): Promise<number> {
+    const body = jobBody(ci, 'check').split('run: |\n')[1] ?? '';
+    const green = {
+      LINT: 'success',
+      CHANGES: 'success',
+      BUILD: 'success',
+      MACOS: 'success',
+      GUARD: 'success',
+      ACTION: 'success',
+      FORK: 'false',
+      WARM: 'false',
+      LEGS: '[{}]',
+      WHY: '',
+      TAKEN: '',
+      GITHUB_EVENT_NAME: 'pull_request',
+    };
+    return (await run(['bash', '-e', '-c', body], { env: { ...green, ...over } })).code;
+  }
+
+  test('check: red when any job is not green, whatever the others say', async () => {
+    expect(await verdict({})).toBe(0);
+    for (const job of ['LINT', 'CHANGES', 'BUILD', 'MACOS', 'GUARD', 'ACTION'])
+      for (const result of ['failure', 'cancelled', 'skipped', ''])
+        expect({ job, result, code: await verdict({ [job]: result }) }).toEqual({
+          job,
+          result,
+          code: 1,
+        });
+  });
+
+  test('check: what may be skipped, and when', async () => {
+    expect(await verdict({ BUILD: 'skipped', MACOS: 'skipped', LEGS: '[]' })).toBe(0); // no leg to run
+    expect(await verdict({ ACTION: 'skipped', FORK: 'true' })).toBe(0); // it starts nothing there
+    expect(await verdict({ GUARD: 'skipped', GITHUB_EVENT_NAME: 'push' })).toBe(0);
+    const warm = { WARM: 'true', LINT: 'skipped', ACTION: 'skipped', GUARD: 'skipped' };
+    expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push' })).toBe(0);
+    expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push', BUILD: 'failure' })).toBe(1);
   });
 });
 
@@ -405,6 +462,13 @@ test("the nightly gcc e2e leg reads gcc-14's ccache and never saves a part of it
   );
   expect(step(build, 'Restore ccache')).toContain(`ccache-${expr('env.CCACHE_LEG')}-`);
   expect(step(build, 'Save ccache')).toContain('env.CCACHE_LEG == matrix.name');
+});
+
+// Ubuntu 24.04's ccache takes days and seconds only: "1h" ended a fuzz job red that had found nothing.
+test('every age given to ccache is in days or seconds', () => {
+  const ages = [...ci.matchAll(/--evict-older-than ("[^\n]*"|\S+)/g)].map((m) => m[1]);
+  expect(ages.length).toBeGreaterThan(1);
+  for (const age of ages) expect(age).toMatch(/\d[ds]$|\)s"$/);
 });
 
 describe('ci/release-preflight.sh grades the tag before anything is built (CI15)', () => {
@@ -533,8 +597,9 @@ esac`,
     ] as const) {
       const cwd = mkdtempSync(join(scratch, 'publish-'));
       mkdirSync(join(cwd, 'passed'));
-      for (const arch of ['x86_64', 'aarch64'])
-        writeFileSync(join(cwd, 'passed', `passed-linux-${arch}`), 'candidates/8\n');
+      for (const target of ['linux-x86_64', 'linux-aarch64'])
+        writeFileSync(join(cwd, 'passed', `passed-${target}`), 'candidates/9\ncandidates/8\n');
+      writeFileSync(join(cwd, 'passed', 'passed-macos-aarch64'), 'candidates/8\n'); // it decides
       mkdirSync(join(cwd, 'candidates', '8'), { recursive: true });
       writeFileSync(join(cwd, 'candidates', '8', 'lol.gz'), 'gz');
       writeFileSync(join(cwd, 'candidates', 'lol.tar.gz'), now);
@@ -548,6 +613,18 @@ esac`,
       const r = await run(['bash', '-e', '-c', pick], { cwd });
       expect({ now, code: r.code }).toEqual({ now, code });
     }
+  });
+
+  test('release.yml: every target is built, signed for, tried by the old lol and verified', () => {
+    const targets = 'linux-x86_64 linux-aarch64 macos-aarch64';
+    expect(jobBody(release, 'build-macos')).toContain('sh ci/build-macos.sh');
+    const sign = jobBody(release, 'sign');
+    expect(sign).toContain(`for target in ${targets}; do`);
+    expect(sign).toContain('sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"');
+    expect(jobBody(release, 'publish')).toContain(`for target in ${targets}; do`);
+    for (const target of targets.split(' '))
+      expect(jobBody(release, 'old-update')).toContain(`{ target: ${target}, runner: `);
+    expect(jobBody(release, 'verify-macos')).toContain('runner: [macos-15, macos-26]');
   });
 
   test('release.yml: preflight is the first job of a tag; everything else waits on it', () => {
@@ -690,7 +767,11 @@ describe('ci/fuzz.sh: the nightly fuzzes every target (QA9)', () => {
   const script = join(root, 'ci', 'fuzz.sh');
 
   /** A tree with fuzz targets `names`; the fake libFuzzer binary crashes for `crashes`. */
-  async function fuzz(names: readonly string[], crashes: readonly string[]) {
+  async function fuzz(
+    names: readonly string[],
+    crashes: readonly string[],
+    more: readonly string[] = [],
+  ) {
     const tree = mkdtempSync(join(scratch, 'fuzz-tree-'));
     mkdirSync(join(tree, 'ci'));
     writeFileSync(join(tree, 'ci', 'fuzz.sh'), readFileSync(script));
@@ -728,7 +809,7 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     });
     const calls = join(f.dir, 'target-calls');
     writeFileSync(calls, '');
-    const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7'], {
+    const r = await run(['bash', join(tree, 'ci', 'fuzz.sh'), '--seconds', '7', ...more], {
       cwd: tree,
       env: { PATH: `${f.dir}:${process.env['PATH']}`, VCPKG_ROOT: vcpkg, CALLS: calls },
     });
@@ -755,12 +836,37 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     expect(readFileSync(join(r.tree, 'build/fuzz/crashes/toml-crash-1'), 'utf8')).toBe('boom\n');
   });
 
+  test('the parts together fuzz every target once, each alone builds only its own', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e'];
+    const ran: string[] = [];
+    for (const part of ['1/3', '2/3', '3/3']) {
+      const r = await fuzz(names, [], ['--shard', part]);
+      expect({ part, code: r.code }).toEqual({ part, code: 0 });
+      const mine = r.ran.map((l) => l.split(' ')[0] ?? '');
+      expect(r.cmake[1]).toEndWith(`--target ${mine.map((n) => `lol_fuzz_${n}`).join(' ')}`);
+      ran.push(...mine);
+    }
+    expect(ran.sort()).toEqual(names);
+  });
+
+  test('a part that is none, or has no target, is refused', async () => {
+    for (const bad of ['0/3', '4/3', 'x', '1'])
+      expect({ bad, code: (await fuzz(['a', 'b', 'c'], [], ['--shard', bad])).code }).toEqual({
+        bad,
+        code: 64,
+      });
+    const none = await fuzz(['a'], [], ['--shard', '1/2']);
+    expect({ code: none.code, ran: none.ran }).toEqual({ code: 1, ran: [] });
+  });
+
   test('ci.yml: on the nightly only, its crashes kept, and its verdict reaches the watch', () => {
     const job = jobBody(ci, 'fuzz');
     expect(job).toContain(
       "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'",
     );
-    expect(job).toContain('- run: ci/fuzz.sh --seconds 300');
+    expect(job).toContain('- run: ci/fuzz.sh --seconds 300 --shard "$SHARD"');
+    expect(job).toContain(`SHARD: ${expr('matrix.shard')}/${expr('strategy.job-total')}`);
+    expect(job).toMatch(/matrix: \{ shard: \[1, 2, 3, 4\] \}/); // 1 to job-total, each once
     expect(job).toContain('path: build/fuzz/crashes');
     expect(jobBody(ci, 'nightly')).toContain('needs: [check, fuzz]');
   });

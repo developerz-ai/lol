@@ -50,15 +50,20 @@ struct Verdict {
     std::vector<std::size_t> wishes{};
     // Those that the user's words ask for and, says the judge, no call proves.
     std::vector<std::size_t> unproved{};
+
+    // The words that ask for an item, as the judge copied them.
+    struct Asked {
+        std::size_t item = 0;
+        std::string words{};
+        bool operator==(const Asked&) const = default;
+    };
+
+    std::vector<Asked> asked{};
+    std::vector<std::string> dropped{}; // what without_wishes() took out, in the judge's words
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.
 [[nodiscard]] std::expected<Verdict, std::string> parse_verdict(std::string_view text);
-// Without the gaps that hold the run to a wish of the agent's own: the user is owed their words,
-// not the list the agent made of them. With no gap left the goal is met, unless there is
-// something to wait for, or an item the user asked for has no proof: then that is the gap.
-[[nodiscard]] Verdict
-without_wishes(Verdict verdict, std::string_view goal, const std::vector<std::string>& done_when);
 // Every whole JSON object and array in an answer, in order. Prose around them may hold braces of
 // its own; what is nested in one is no value of its own.
 [[nodiscard]] std::vector<boost::json::value> json_in(std::string_view text);
@@ -68,7 +73,8 @@ struct CommandRecord {
     std::string agent;
     std::string command;     // of bash; of any other tool its arguments. CommandLog cuts a long one
     int exit_code = 0;       // of bash; of any other tool 1 = it failed
-    std::uint64_t epoch = 0; // the change epoch when it started; an edit after it → stale
+    std::uint64_t epoch = 0; // the change epoch when it started
+    bool of_tree = true;     // it looked at the tree or ran on it: an edit after it → stale
     std::string tool = "bash";
     std::string output{};     // bounded (excerpt())
     std::uint64_t result = 0; // hash of what came back, without how long it took: a new fact or not
@@ -115,6 +121,8 @@ public:
     // answer rests on them. Of each kind the newest.
     [[nodiscard]] std::vector<CommandRecord> shown(std::size_t n) const;
     [[nodiscard]] std::size_t size() const;
+    // The last `web look` found no browser that runs.
+    [[nodiscard]] bool no_browser() const;
     // Did a command ever go to the forge (`gh …`, `git -C dir push`)? Then there may be a PR no
     // tool knows of.
     [[nodiscard]] bool reached_forge() const;
@@ -176,10 +184,13 @@ struct Evidence {
     std::vector<std::string> sent_back{}; // the gaps of the rounds before, for the judge alone
     std::string loosened{};               // rows of what the change did to the checks that grade it
     std::string hosts{};                  // `New hosts in the code: …`, or empty
+    std::string data{};                   // rows: data files that changed, ignored ones too
+    std::string unpushed{};               // `Committed, not pushed: …`, or empty
     std::string change{};                 // change_shown(): what it did to the files themselves
     std::vector<CheckFact> checks{};      // of the checks it ran
-    std::string size{};   // files, lines, test share, and the rest by directory past the top
-    std::string ledger{}; // this run's PRs as its own tools saw them (ledger_line)
+    std::string size{};      // files, lines, test share, and the rest by directory past the top
+    std::string ledger{};    // this run's PRs as its own tools saw them (ledger_line)
+    bool no_browser = false; // CommandLog::no_browser()
 
     [[nodiscard]] std::string render() const;
     // Over everything but the final text, what was said before and what was sent back: a new fact,
@@ -189,6 +200,18 @@ struct Evidence {
     // printed (a server's new output, a check run again) leaves it as it was.
     [[nodiscard]] std::uint64_t work() const;
 };
+
+// Without the gaps that cost the user a round for nothing they asked for (contracts § 4, "Whose
+// words"): a wish of the agent's own, as the judge says; a look with a browser this machine does
+// not have; and what was sent back once and no words of the user ask for. With no gap left the goal
+// is met, unless there is something to wait for, or an item the user asked for has no proof: then
+// that is the gap. A data file of the user's that changed is always one.
+[[nodiscard]] Verdict without_wishes(Verdict verdict,
+                                     std::string_view goal,
+                                     const std::vector<std::string>& done_when,
+                                     const Evidence& evidence);
+// What a `met` leaves open, for the end of the report; empty when nothing was dropped.
+[[nodiscard]] std::string not_checked(const std::vector<std::string>& dropped);
 
 // `git diff --raw -z --no-abbrev` vs the start commit (09 § 2): blob ids stand for the content, so
 // a 10 MB diff costs a few bytes per file. `hash` covers every record; `unhashed` lists the paths
@@ -318,8 +341,9 @@ pr_state_lines(std::string_view graphql_answer);
 [[nodiscard]] std::optional<std::filesystem::path> plan_status_in(std::string_view goal,
                                                                   const std::filesystem::path& cwd);
 
-// What one verdict may take at first, thinking included.
-inline constexpr std::int64_t kJudgeReply = 8192;
+// What one verdict may take at first, thinking included. A reply that is cut costs the whole
+// question once more; room that is not used costs nothing. evals/judge.py has the same limit.
+inline constexpr std::int64_t kJudgeReply = 16384;
 
 class Judge {
 public:

@@ -2338,7 +2338,7 @@ TEST_CASE("from the third round on only what breaks normal use is fixed", "[tool
     const auto threads = [&c](boost::json::array reviews) {
         auto v = boost::json::parse(c.json());
         auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
-        pr["reviews"] = boost::json::object{{"nodes", std::move(reviews)}};
+        pr["said"] = boost::json::object{{"nodes", std::move(reviews)}};
         pr["reviewThreads"] = boost::json::object{
             {"nodes", boost::json::array{boost::json::object{{"isResolved", false}}}}};
         return Seen(boost::json::serialize(v)).status();
@@ -2422,6 +2422,65 @@ TEST_CASE("pr threads reads the whole conversation, page by page, and says who h
     const auto r = loop.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}});
     CHECK(r.is_error);
     CHECK(has(r.content, "conversation pagination did not advance"));
+}
+
+TEST_CASE("pr threads marks the words of somebody who is no member of the repository",
+          "[tools][forge]") {
+    // Anybody can write on a public repository's PR, and it read like a reviewer's order.
+    const auto by = [](std::string_view login, std::string_view role, std::string_view kind) {
+        auto c = comment("IC_" + std::string(login), "from " + std::string(login), login, kind);
+        c["authorAssociation"] = role;
+        c["diffHunk"] = "";
+        c["state"] = "COMMENTED";
+        c["commit"] = boost::json::object{{"oid", kHead}};
+        return c;
+    };
+    const auto threads = [&by](std::string_view role) {
+        auto v = boost::json::parse(threads_of({{.id = "PRRT_1"}}));
+        auto& pr = v.at("data").at("repository").at("pullRequest").as_object();
+        auto& thread = pr.at("reviewThreads").at("nodes").as_array().at(0).as_object();
+        auto mine = by("me", role, "User"); // ours is never tagged, whatever GitHub calls us
+        mine["viewerDidAuthor"] = true;
+        thread["comments"] = boost::json::object{
+            {"totalCount", 9},
+            {"nodes",
+             boost::json::array{by("opener", role, "User"), by("owner", "OWNER", "User")}}};
+        thread["last"] =
+            boost::json::object{{"nodes", boost::json::array{by("latest", role, "User")}}};
+        pr["reviews"] = boost::json::object{
+            {"nodes", boost::json::array{by("critic", role, "User"), by("revue", "NONE", "Bot")}}};
+        pr["comments"] = boost::json::object{{"nodes",
+                                              boost::json::array{mine,
+                                                                 by("teammate", "MEMBER", "User"),
+                                                                 by("asker", role, "User")}}};
+        ForgeHarness f;
+        f.gh.on_json({"api", "graphql", "number=12"}, boost::json::serialize(v));
+        const auto s = f.h.call(forge::pr_tool(), {{"action", "threads"}, {"pr", 12}}).content;
+        CHECK(f.gh.count("nodes { authorAssociation author { __typename login } viewerDidAuthor") ==
+              1); // GitHub is asked for it
+        return s;
+    };
+    for (const auto* role : {"NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"}) {
+        const auto s = threads(role);
+        CAPTURE(s);
+        CHECK(s.starts_with("PR #12\n[outsider]: no member of this repository; "));
+        for (const auto* one : {"- opener [outsider]: from opener",
+                                "- latest [outsider]: from latest",
+                                "- critic [outsider] (review, COMMENTED",
+                                "- asker [outsider] IC_asker: from asker",
+                                "last word: asker (outsider)",
+                                "- owner: from owner",
+                                "- revue (review",
+                                "- teammate IC_teammate: from teammate",
+                                "; 1 of people without an answer: do what they ask"}) {
+            CAPTURE(one);
+            CHECK(has(s, one));
+        }
+    }
+    const auto s = threads("COLLABORATOR");
+    CAPTURE(s);
+    CHECK_FALSE(has(s, "outsider"));
+    CHECK(has(s, "; 2 of people without an answer"));
 }
 
 TEST_CASE("pr status reads the repository and the login's role once per session",

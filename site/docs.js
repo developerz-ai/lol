@@ -1,5 +1,6 @@
-// The search of the guide and the design docs. The index (search.json, written by build.ts) is
-// fetched when the field is first used, so a page that is only read never pays for it.
+// What the guide and the design docs do beyond being read: search, and copy a block of code. The
+// index (search.json, written by build.ts) is fetched when the field is first used, so a page that
+// is only read never pays for it.
 
 const words = (query) => query.toLowerCase().split(/\s+/).filter(Boolean);
 
@@ -31,6 +32,20 @@ function excerpt(text, query, width = 110) {
   return (from > 0 ? "… " : "") + text.slice(from, from + width) + (from + width < text.length ? " …" : "");
 }
 
+// The text cut where a word of the query stands: every second piece is one.
+export function cuts(text, query) {
+  const all = words(query).map((word) => word.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"));
+  return all.length === 0 ? [text] : text.split(new RegExp(`(${all.join("|")})`, "giu"));
+}
+
+const marked = (text, query) =>
+  cuts(text, query).map((piece, i) => {
+    if (i % 2 === 0) return piece;
+    const mark = document.createElement("mark");
+    mark.textContent = piece;
+    return mark;
+  });
+
 function wire(form) {
   const field = form.querySelector("input");
   const list = form.querySelector("ol");
@@ -59,9 +74,9 @@ function wire(form) {
         const link = document.createElement("a");
         link.href = new URL(`${hit.page}#${hit.id}`, root).href;
         const name = document.createElement("strong");
-        name.textContent = hit.heading === hit.title ? hit.title : `${hit.title} › ${hit.heading}`;
+        name.append(...marked(hit.heading === hit.title ? hit.title : `${hit.title} › ${hit.heading}`, query));
         const text = document.createElement("span");
-        text.textContent = excerpt(hit.text, query);
+        text.append(...marked(excerpt(hit.text, query), query));
         link.append(name, text);
         const item = document.createElement("li");
         item.append(link);
@@ -69,7 +84,6 @@ function wire(form) {
       }),
     );
   };
-  form.hidden = false;
   const clear = () => {
     field.value = "";
     void show();
@@ -85,6 +99,13 @@ function wire(form) {
     if (event.key === "Escape" && form.contains(document.activeElement)) {
       field.focus();
       clear();
+    } else if (/^Arrow(Up|Down)$/.test(event.key) && form.contains(document.activeElement)) {
+      const stops = [field, ...list.querySelectorAll("a")];
+      const next = stops[stops.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1)];
+      if (next) {
+        event.preventDefault();
+        next.focus();
+      }
     } else if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && !document.activeElement?.matches("input, textarea")) {
       event.preventDefault();
       field.focus();
@@ -92,7 +113,26 @@ function wire(form) {
   });
 }
 
+// A button on each block that is there to be used, not on the ones that show a terminal.
+function copyable(block) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Copy";
+  button.addEventListener("click", async () => {
+    const code = block.querySelector("code");
+    try {
+      await navigator.clipboard.writeText(code.textContent.trimEnd());
+      button.textContent = "Copied";
+      setTimeout(() => (button.textContent = "Copy"), 2000);
+    } catch {
+      getSelection().selectAllChildren(code); // refused: one Ctrl+C away
+    }
+  });
+  block.append(button);
+}
+
 if (globalThis.document) {
   const form = document.querySelector("form.search");
   if (form) wire(form);
+  if (navigator.clipboard) document.querySelectorAll(".code").forEach(copyable);
 }

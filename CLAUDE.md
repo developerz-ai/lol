@@ -2,7 +2,7 @@
 
 The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-23`:** v1.3 on `main` (plan `docs/plans/2026/12/23/104-v1-3-output/`, PR #151; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`; next: `next_step` in plan 104's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-23`:** v1.4 on `main` (plan `docs/plans/2026/12/23/105-v1-4-everywhere/`, PR #152; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`; next: `next_step` in plan 105's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -27,7 +27,7 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | Path | Holds |
 |---|---|
 | `src/main.cpp` | argv → `cli::Command` → run |
-| `src/lol/` | modules (layout and dependency rule: `docs/idea/12-architecture.md`) |
+| `src/lol/` | modules (layout and dependency rule: `docs/idea/12-architecture.md`); what Linux and macOS do differently is in `src/lol/os/` alone |
 | `tests/` | tests, run by ctest |
 | `prompts/` | built-in system, command, subagent, judge, compact prompts (embedded at build) |
 | `skills/` | built-in skills (`<name>/SKILL.md`) |
@@ -56,7 +56,7 @@ bin/pr-merge <pr> [--timeout 2h]           # the only way to merge: lands a gree
 bin/pr-threads <pr> [--split owners.json]  # what the round must answer: open threads (severity, path:line), unanswered comments; --split = a JSON per owner
 bin/pr-reply <pr> --file <f|dir> [more...] # answer (and resolve) review threads, 10 per GraphQL mutation; more files after --file (never --file twice); posts nothing unless each open thread has one reply
 bin/pr-resolve <pr> [--list]               # resolve the review threads whose last word is your reply, batched
-bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in the body overrides)
+bin/revert-guard [<pr>]                    # does the PR, merged, delete lines main added since it forked? (CI job; `revert-ok: <reason>` in a commit message of the branch overrides)
 bin/tidy [--preset p] --all|<files>        # clang-tidy, one process per file in parallel, over a preset's compile database
 bin/mem <args>                             # valgrind / heaptrack on the debug binary, reports under tmp/lol/
 bin/soak [--steps N]                       # the long soak by hand: a run of days through outages, cut replies, a kill -9; RSS/fds must stay flat
@@ -65,7 +65,7 @@ bin/fuzz-guards [--commands N]               # random deletes and reverts run fo
 The scripts' logic is Bun TypeScript in `scripts/` (tests beside each module, `bun test scripts`); `bin/*` are thin entry points ([decision 008](docs/decisions/008-dev-scripts-in-bun.md)).
 Exit codes of every gate script: 0 pass · 75 a precondition is missing (refused to grade) · 79 scoped pass · anything else red. Every script has `-h`; output is one summary line plus the error lines, full logs under `tmp/lol/<script>/`.
 Tag every Catch2 test case with its module (`[net]`, `[store]`, …) and `[slow]`/`[e2e]`/`[concurrency]` where it applies: the scoped gate and the inner loop select by tag.
-Toolchain: GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun, python3 (bench and evals), clang-format **19** and clang-tidy **22** (CI's majors, pinned in `scripts/lib/llvm.ts`; `bin/check` refuses others with exit 75); the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
+Toolchain: GCC 14+ or Clang 19+ (on macOS Homebrew's `llvm@22` and no other, [decision 022](docs/decisions/022-macos-arm64.md)), CMake 3.28+, Ninja, Bun, python3 (bench and evals), clang-tidy **22** (CI's major, `scripts/lib/llvm.ts`); clang-format, actionlint and zizmor are fetched by `bin/setup`, pinned by checksum (`scripts/lib/pinned-tools.ts`); `bin/check` refuses other versions with exit 75; the scripts pick a C++23-capable compiler by probe. (GCC 13 lacks `<print>`; Clang 18 can't use `std::expected` with newer libstdc++.)
 
 ## Preventive rules
 - **`bin/check` is the only gate**: CI runs exactly it, split into legs `bin/ci <leg>` reproduces. No git hooks.

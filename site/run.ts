@@ -51,16 +51,16 @@ export function cut(samples: Sample[], ask: string, cols: number): Screen {
 
 const COLOURS = ["", "red", "green", "yellow", "blue", "magenta", "cyan"];
 
-// A row with SGR codes as HTML: bold, dim and the terminal's own colours, as classes.
-export function rowHtml(row: string): string {
+// The pieces of a row with SGR codes, each with its look as classes: bold (b), dim (d) and the
+// terminal's own colours.
+export function pieces(row: string): { text: string; look: string }[] {
   let bold = false;
   let dim = false;
   let colour = "";
-  let out = "";
+  const out: { text: string; look: string }[] = [];
   for (const [, codes, text] of row.trimEnd().matchAll(/(?:\x1b\[([\d;]*)m)|([^\x1b]+)/g)) {
     if (text !== undefined) {
-      const classes = [bold ? "b" : "", dim ? "d" : "", colour].filter(Boolean).join(" ");
-      out += classes ? `<span class="${classes}">${esc(text)}</span>` : esc(text);
+      out.push({ text, look: [bold ? "b" : "", dim ? "d" : "", colour].filter(Boolean).join(" ") });
       continue;
     }
     for (const code of (codes || "0").split(";").map(Number)) {
@@ -75,6 +75,11 @@ export function rowHtml(row: string): string {
   }
   return out;
 }
+
+export const rowHtml = (row: string) =>
+  pieces(row)
+    .map(({ text, look }) => (look ? `<span class="${look}">${esc(text)}</span>` : esc(text)))
+    .join("");
 
 // The last screen, with what the user types and what the guide says to read marked, to the end of
 // a line that wraps (its rows are indented under the first).

@@ -1,11 +1,11 @@
 #include "lol/config/keys.hpp"
 
 #include "lol/config/fd.hpp"
+#include "lol/os/process.hpp"
 #include "lol/proc/spawn.hpp"
 
 #include <fcntl.h>
 #include <poll.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -17,6 +17,9 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+extern char**
+    environ; // NOLINT(readability-redundant-declaration): POSIX, not in <unistd.h> on all libcs
 
 namespace lol::config {
 
@@ -104,7 +107,7 @@ std::expected<std::string, Error> run_shell(std::string_view command,
                                             const proc::GroupWatch& watch) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<int, 2> pipe_fds{-1, -1};
-    if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
         return std::unexpected(
             command_error(std::format("could not start: {}", errno_text(errno))));
     }
@@ -137,8 +140,8 @@ std::expected<std::string, Error> run_shell(std::string_view command,
     Child child{*pid, watch};
     write_end.reset(); // the child holds its copy; EOF arrives when every writer is gone
 
-    // Exit is observed through a pidfd, so one poll covers output, exit and the deadline.
-    const Fd exited{static_cast<int>(::syscall(SYS_pidfd_open, *pid, 0))};
+    // Exit is observed through a descriptor, so one poll covers output, exit and the deadline.
+    const Fd exited{os::exit_fd(*pid)};
     if (!exited) {
         return std::unexpected(
             command_error(std::format("could not be watched: {}", errno_text(errno))));

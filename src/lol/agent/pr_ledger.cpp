@@ -18,12 +18,6 @@ std::string short_sha(std::string_view sha) {
     return std::string(sha.substr(0, 12));
 }
 
-// Two spellings of one commit: one is a prefix of the other, of at least 7 hex digits.
-bool same_commit(std::string_view a, std::string_view b) {
-    const auto n = std::min(a.size(), b.size());
-    return n >= 7 && a.substr(0, n) == b.substr(0, n);
-}
-
 // A set field wins over an unset one.
 void take(std::string& into, const std::string& from) {
     if (!from.empty()) {
@@ -78,6 +72,11 @@ std::string lower(std::string_view s) {
 }
 
 } // namespace
+
+bool same_commit(std::string_view a, std::string_view b) {
+    const auto n = std::min(a.size(), b.size());
+    return n >= 7 && a.substr(0, n) == b.substr(0, n);
+}
 
 std::string ledger_line(const PrEntry& e) {
     std::string out = std::format("#{} {}", e.number, e.state.empty() ? "open" : e.state);
@@ -140,18 +139,21 @@ void PrLedger::upsert(const PrEntry& entry) {
         if (!was_merged) { // merged is final: a status read before the merge says nothing new
             take(e.state, entry.state);
         }
-        if (!e.head_sha.empty() && !entry.head_sha.empty() && entry.head_sha != e.head_sha) {
+        const bool moved = !entry.head_sha.empty() && entry.head_sha != e.head_sha &&
+                           !same_commit(entry.head_sha, e.head_sha);
+        if (moved && !e.head_sha.empty()) {
             e.ci.clear(); // the verdict was of the old head; the new one has none until read
         }
         take(e.ci, entry.ci);
         take(e.merged_at, entry.merged_at);
+        take(e.url, entry.url);
         if (!entry.gate_cmd.empty()) {
             e.gate_cmd = entry.gate_cmd;
             e.gate_exit = entry.gate_exit;
             // The head it was read with is the one it ran on; none yet: the first one seen.
             e.gate_sha = !entry.gate_sha.empty() ? entry.gate_sha : entry.head_sha;
         }
-        if (!entry.head_sha.empty() && entry.head_sha != e.head_sha) {
+        if (moved) {
             // A new head after the first is another round of review and fixes.
             e.review_round += e.head_sha.empty() ? 0 : 1;
             if (e.head_sha.empty() && e.gate_sha.empty() && !e.gate_cmd.empty()) {
@@ -229,7 +231,8 @@ json::array to_json(const std::vector<PrEntry>& entries) {
                          {"review_round", e.review_round},
                          {"merged_at", e.merged_at},
                          {"dependents", json::array(e.dependents.begin(), e.dependents.end())},
-                         {"reviews", std::move(reviews)}});
+                         {"reviews", std::move(reviews)},
+                         {"url", e.url}});
     }
     return out;
 }
@@ -254,7 +257,8 @@ std::vector<PrEntry> pr_entries_from(const json::value& value) {
                   .gate_sha = text_at(*o, "gate_sha"),
                   .ci = text_at(*o, "ci"),
                   .review_round = int_at(*o, "review_round", 0),
-                  .merged_at = text_at(*o, "merged_at")};
+                  .merged_at = text_at(*o, "merged_at"),
+                  .url = text_at(*o, "url")};
         if (const auto* deps = o->if_contains("dependents"); deps != nullptr && deps->is_array()) {
             for (const auto& d : deps->get_array()) {
                 if (const auto n = d.try_to_number<int>(); n) {
@@ -289,6 +293,9 @@ std::optional<PrEntry> pr_entry_of_status(std::string_view text) {
         const auto close = pr.find(')', open);
         e.state =
             lower(pr.substr(open + 1, close == std::string_view::npos ? 0 : close - open - 1));
+    }
+    if (const auto url = pr.find(" http"); url != std::string_view::npos) {
+        e.url = pr.substr(url + 1, pr.find(' ', url + 1) - url - 1);
     }
     const auto head = line_after(text, "head: ");
     e.head_sha = std::string(head.substr(0, head.find(' ')));

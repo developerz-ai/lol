@@ -1,8 +1,12 @@
 #include "lol/app/worktree_git.hpp"
 
+#include "lol/app/log.hpp"
+#include "lol/os/process.hpp"
+
 #include <sys/file.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <format>
@@ -19,28 +23,6 @@ namespace lol::app::worktrees {
 namespace fs = std::filesystem;
 
 namespace {
-
-// Where a process is that this user may see: its working directory, and the program it runs. A
-// shell or an editor left inside a worktree can save there at any moment.
-std::vector<fs::path> process_places() {
-    std::vector<fs::path> out;
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator("/proc", ec)) {
-        const auto name = entry.path().filename().string();
-        if (name.empty() ||
-            !std::ranges::all_of(name, [](char c) { return c >= '0' && c <= '9'; })) {
-            continue;
-        }
-        for (const auto* what : {"cwd", "exe"}) {
-            std::error_code link_ec;
-            auto place = fs::read_symlink(entry.path() / what, link_ec);
-            if (!link_ec) { // else gone, or another user's: not ours to see
-                out.push_back(std::move(place));
-            }
-        }
-    }
-    return out;
-}
 
 bool any_inside(const std::vector<fs::path>& places, const fs::path& dir) {
     std::error_code ec;
@@ -120,7 +102,7 @@ rev_parse_path(const RunCommand& run, const fs::path& dir, std::string_view what
     if (r->exit != 0) {
         return std::nullopt;
     }
-    return fs::path{std::string{trim(r->out)}};
+    return fs::path{r->out.substr(0, r->out.rfind('\n'))}; // the path may end in a blank
 }
 
 std::expected<bool, Error>
@@ -130,6 +112,114 @@ is_ancestor(const RunCommand& run, const fs::path& dir, std::string_view a, std:
         return std::unexpected(r.error());
     }
     return r->exit == 0;
+}
+
+namespace {
+
+// The patch of a commit as git writes it, less where in its files it stands: its hash, taken in a
+// pipe, since a lockfile alone may be more than lol reads of a command. Where a step fails, the
+// commit's own id goes into it, so that no other has the same.
+std::expected<std::string, Error>
+patch_of(const RunCommand& run, const fs::path& dir, std::string_view commit) {
+    const std::array<std::string, 5> argv{
+        "sh",
+        "-c",
+        "{ git diff-tree -p --root --no-commit-id --no-ext-diff --no-textconv \"$1\" || "
+        "echo \"$1\"; } | "
+        "{ LC_ALL=C sed -e 's/^@@ .*/@@/' -e '/^index /d' || echo \"$1\"; } | "
+        "git hash-object --stdin",
+        "sh",
+        std::string{commit}};
+    auto r = run(argv, dir);
+    if (!r || r->exit != 0) {
+        return std::unexpected(Error{.exit = Exit::stopped,
+                                     .message = std::format("cannot read the patch of {}: {}",
+                                                            commit,
+                                                            r ? trim(tail(r->err)) : r.error()),
+                                     .fix = {}});
+    }
+    return std::move(r->out);
+}
+
+// Is each commit of `tip` that `base` lacks there as the same patch? Git's marks only find the
+// ones to compare: it takes patches for the same that differ in blanks or in a file's last newline
+// (a Python line out of its loop). A merge commit it never marks, whatever was resolved in it.
+std::expected<bool, Error> same_patches(const RunCommand& run,
+                                        const fs::path& dir,
+                                        const std::string& base,
+                                        const std::string& tip) {
+    const auto range = std::format("{}...{}", base, tip);
+    const auto ours = git_ok(run, dir, {"rev-list", "--right-only", "--cherry-mark", range});
+    if (!ours) {
+        return std::unexpected(ours.error());
+    }
+    if (!ours->starts_with('=') || ours->contains("\n+")) {
+        return false;
+    }
+    const auto theirs = git_ok(run, dir, {"rev-list", "--left-only", "--cherry-mark", range});
+    if (!theirs) {
+        return std::unexpected(theirs.error());
+    }
+    std::set<std::string> there;
+    for (const auto part : std::views::split(*theirs, '\n')) {
+        const std::string_view line{part};
+        if (!line.starts_with('=')) {
+            continue;
+        }
+        auto patch = patch_of(run, dir, line.substr(1));
+        if (!patch) {
+            return std::unexpected(patch.error());
+        }
+        there.insert(std::move(*patch));
+    }
+    for (const auto part : std::views::split(trim(*ours), '\n')) {
+        const auto patch = patch_of(run, dir, std::string_view{part}.substr(1));
+        if (!patch) {
+            return std::unexpected(patch.error());
+        }
+        if (!there.contains(*patch)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::expected<bool, Error> landed(const RunCommand& run,
+                                  const fs::path& dir,
+                                  const std::string& commit,
+                                  const std::string& base) {
+    if (auto in_history = is_ancestor(run, dir, commit, base); !in_history || *in_history) {
+        return in_history;
+    }
+    if (auto each = same_patches(run, dir, base, commit); !each || *each) {
+        return each;
+    }
+    const auto fork = git(run, dir, {"merge-base", base, commit});
+    if (!fork) {
+        return std::unexpected(fork.error());
+    }
+    if (fork->exit != 0) {
+        return false; // nothing in common
+    }
+    // All of it as one commit, which no ref holds.
+    auto whole = git_ok(run,
+                        dir,
+                        {"-c",
+                         "user.name=lol",
+                         "-c",
+                         "user.email=lol@localhost",
+                         "commit-tree",
+                         commit + "^{tree}",
+                         "-p",
+                         trim(fork->out),
+                         "-m",
+                         "as one"});
+    if (!whole) {
+        return std::unexpected(whole.error());
+    }
+    return same_patches(run, dir, base, std::string{trim(*whole)});
 }
 
 std::expected<std::string, Error> read_file(const fs::path& path) {
@@ -310,6 +400,20 @@ stray_commit(const fs::path& tree, const std::string& branch, const RunCommand& 
                              sha.substr(0, 12))};
 }
 
+void free_name(const fs::path& root,
+               const fs::path& path,
+               const std::string& branch,
+               const RunCommand& run) {
+    const auto trashed = path.filename().string(); // <secs>-<name>
+    if (branch != "lol/" + trashed.substr(trashed.find('-') + 1)) {
+        return;
+    }
+    if (auto renamed = git_ok(run, root, {"branch", "-m", branch, "lol/trash/" + trashed});
+        !renamed) {
+        log::warn("worktrees: {}", renamed.error().message);
+    }
+}
+
 std::optional<tools::UniqueFd> lock_unless_live(tools::UniqueFd dir) {
     if (!dir) {
         return dir;
@@ -332,7 +436,7 @@ in_use_now(const fs::path& tree, const std::string& head, const RunCommand& run)
     if (const auto now = git_ok(run, tree, {"rev-parse", "HEAD"}); !now || trim(*now) != head) {
         return "a commit was made in it just now";
     }
-    if (any_inside(process_places(), tree)) {
+    if (any_inside(os::process_places(), tree)) {
         return "a process is running inside it";
     }
     return std::nullopt;

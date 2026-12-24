@@ -8,42 +8,46 @@ import { STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW } from './ci';
 import { CI_GCC } from './gcc-syntax';
 import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
-import { jobIds, jobRuns, parseLegs } from './lib/workflow';
+import { PINNED_TOOLS } from './lib/pinned-tools';
+import { jobBody, jobIds, jobRuns, parseLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
 const legs = parseLegs(workflow);
 
-/** Jobs that grade nothing, and why each may exist without a bin/ci leg. */
+/** Jobs without a bin/ci line, and why each may exist. */
 const NOT_LEGS: Record<string, string> = {
   changes: 'path filter: decides whether the legs run',
+  action:
+    'action.yml on a real runner, which only GitHub has; its cases are scripts/action.test.ts',
   check: 'the one required check: aggregates the legs',
   nightly: 'files an issue when the nightly is red or missing: grades nothing',
 };
 
-/** Jobs that grade by running one bin/ script, exactly as `bin/ci <job>` runs it locally. */
-export const SCRIPT_JOBS: Record<string, string> = {
-  'revert-guard': 'bin/revert-guard',
-  fuzz: 'ci/fuzz.sh',
-};
-
 /** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
 export const unmappedJobs = (ids: readonly string[], legJob: string): string[] =>
-  ids.filter((id) => id !== legJob && !(id in NOT_LEGS) && !(id in SCRIPT_JOBS));
+  ids.filter((id) => id !== legJob && !(id in NOT_LEGS) && !(id in CI_SCRIPT_JOBS));
 
 describe('every CI job maps to bin/ci or is a named non-grading job', () => {
   test('an unknown job is reported', () => {
-    expect(unmappedJobs(['changes', 'build', 'lint'], 'build')).toEqual(['lint']);
+    expect(unmappedJobs(['changes', 'build', 'lint', 'new'], 'build')).toEqual(['new']);
   });
 
-  test('a script job runs exactly its bin/ script, and bin/ci knows it', () => {
-    for (const [job, script] of Object.entries(SCRIPT_JOBS)) {
-      const runs = jobRuns(workflow, job);
-      expect(runs.length).toBe(1);
-      expect(runs[0]?.split(' ')[0]).toBe(script);
-      expect(CI_SCRIPT_JOBS[job]).toBe(script);
+  test('a script job runs exactly what bin/ci runs for it', () => {
+    for (const [job, argv] of Object.entries(CI_SCRIPT_JOBS)) {
+      const runs = jobRuns(workflow, job).filter((r) => /^(bin|ci)\/(?!setup$)/.test(r));
+      expect({ job, runs: runs.length }).toEqual({ job, runs: 1 });
+      expect(`${runs[0]} `).toStartWith(`${argv.join(' ')} `);
     }
-    expect(workflow).toMatch(/needs: \[changes, build, revert-guard\]/);
+  });
+
+  test('the required check waits for every job that grades a PR', () => {
+    const needs = /needs: \[(.*)\]/.exec(jobBody(workflow, 'check'))?.[1]?.split(', ') ?? [];
+    const grading = jobIds(workflow).filter((id) => !['check', 'nightly', 'fuzz'].includes(id));
+    expect(needs.sort()).toEqual(grading.sort());
+    // And reads each one's result.
+    for (const id of needs)
+      expect(jobBody(workflow, 'check')).toContain(['${{ ', `needs.${id}.result`, ' }}'].join(''));
   });
 
   test('the workflow has no unmapped job', () => {
@@ -63,7 +67,9 @@ describe('the legs', () => {
 
   test("bin/check's public-tree step gets the private words from the Actions secret", () => {
     const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
-    const step = workflow.split(`- run: bin/check ${expr('matrix.args')}`)[1]?.split(/\n\s+- /)[0];
+    const step = jobBody(workflow, 'lint')
+      .split('- run: bin/check ')[1]
+      ?.split(/\n\s+- /)[0];
     // A live mapping on its own line: a commented-out one does not count.
     const binding = `PUBLIC_TREE_PRIVATE_WORDS: ${expr('secrets.PUBLIC_TREE_PRIVATE_WORDS')}`;
     expect(step?.split('\n').some((l) => l.trim() === binding)).toBe(true);
@@ -85,13 +91,16 @@ describe('the legs', () => {
       if (args[0] === '--skip') return STAGES.filter((s) => !list.includes(s));
       return [...STAGES];
     };
-    for (const stage of STAGES) expect(legs.some((l) => runs(l.args).includes(stage))).toBe(true);
+    const alone = runs(CI_SCRIPT_JOBS['lint']?.slice(1) ?? []);
+    expect(alone).toEqual(['public-tree', 'format', 'scripts']);
+    const built = STAGES.filter((s) => !alone.includes(s));
+    for (const stage of built) expect(legs.some((l) => runs(l.args).includes(stage))).toBe(true);
     // asan is the stage whose verdict depends on the compiler; the rest are the same code.
     const asan = legs.filter((l) => runs(l.args).includes('asan')).map((l) => l.cxx);
     expect(asan.sort()).toEqual(['clang++-19', 'g++-14']);
     // Every other stage runs exactly once on a PR, except tidy, which runs once per shard.
     const pr = legs.filter((l) => !l.nightly);
-    for (const stage of STAGES.filter((s) => s !== 'asan' && s !== 'tidy'))
+    for (const stage of built.filter((s) => s !== 'asan' && s !== 'tidy'))
       expect({ stage, legs: pr.filter((l) => runs(l.args).includes(stage)).length }).toEqual({
         stage,
         legs: 1,
@@ -120,7 +129,7 @@ describe('release.yml jobs bin/ci reproduces', () => {
       const runs = jobRuns(release, job.replace(/^release-/, ''));
       expect(runs).toEqual([argv.join(' ')]);
     }
-    expect(release).toMatch(/needs: \[build, bench\]/);
+    expect(release).toMatch(/needs: \[build, build-macos, bench\]/);
   });
 });
 
@@ -133,11 +142,11 @@ describe('tool versions', () => {
   test('CI installs the LLVM majors the local gate pins, for every LLVM tool and Clang leg', () => {
     // The whole step: the packages are chosen per leg there.
     const install = workflow.split('- name: Choose tools')[1]?.split(/\n\s+- /)[0] ?? '';
-    for (const tool of ['clang-format', 'clang'])
-      expect(install).toContain(`${tool}-${LLVM_MAJOR}`);
+    expect(install).toContain(`clang-${LLVM_MAJOR}`);
+    expect(PINNED_TOOLS['clang-format'].version).toStartWith(`${LLVM_MAJOR}.`);
     const majors = (tools: RegExp) =>
       new Set([...install.matchAll(tools)].map((m) => Number(m[1])));
-    expect(majors(/clang(?:-format|-rt)?-(\d+)/g)).toEqual(new Set([LLVM_MAJOR]));
+    expect(majors(/clang(?:-rt)?-(\d+)/g)).toEqual(new Set([LLVM_MAJOR]));
     expect(majors(/clang-tidy-(\d+)/g)).toEqual(new Set([TIDY_MAJOR]));
     for (const leg of legs.filter((l) => l.cxx.startsWith('clang')))
       expect(leg.cxx).toBe(`clang++-${LLVM_MAJOR}`);
@@ -152,7 +161,7 @@ export const unpinnedActions = (text: string): string[] =>
   [...text.matchAll(/^\s*(?:- )?uses: (.*)$/gm)]
     .map((m) => (m[1] ?? '').trim())
     .filter((ref) => !/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/.test(ref))
-    .filter((ref) => !/^\.\/\.github\/workflows\/[\w.-]+$/.test(ref)); // this commit's own
+    .filter((ref) => !/^\.\//.test(ref)); // this commit's own, or what the job made
 
 /** The files GitHub runs as workflows: both extensions count. */
 export const workflowFiles = (names: readonly string[]): string[] =>

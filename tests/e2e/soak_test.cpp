@@ -2,7 +2,8 @@
 // steps, dozens of compactions, subagents (task calls), ten PRs opened and merged, outages, cut
 // replies, a usage limit, and one kill -9 in the middle. The gate runs 90 steps, enough for each of
 // these to happen; `bin/soak` runs the long version (LOL_SOAK_STEPS).
-#include "../support/sanitized.hpp" // shared with the unit tests
+#include "../support/platform.hpp" // shared with the unit tests
+#include "../support/sanitized.hpp"
 #include "support/anthropic_sse.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
@@ -282,17 +283,9 @@ struct Sample {
 };
 
 Sample sample(pid_t pid, int step) {
-    Sample s{.step = step};
-    const auto proc = std::filesystem::path("/proc") / std::to_string(pid);
-    std::ifstream statm(proc / "statm");
-    std::size_t pages = 0;
-    statm >> pages >> pages;
-    s.rss_kb = pages * static_cast<std::size_t>(::sysconf(_SC_PAGESIZE)) / 1024;
-    std::error_code ec;
-    for (const auto& fd : std::filesystem::directory_iterator(proc / "fd", ec)) {
-        s.fds += fd.path().empty() ? 0U : 1U;
-    }
-    return s;
+    return {.step = step,
+            .rss_kb = lol::test::resident_kb(pid),
+            .fds = lol::test::open_descriptors(pid)};
 }
 
 // Follows a running lol until it ends or the model was asked for step `until`; its samples.

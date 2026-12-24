@@ -1,5 +1,6 @@
 // A bare `lol -r`: the session picker on a terminal, the list without one.
 #include "lol/store/db.hpp"
+#include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 
 #include "support/fake_provider.hpp"
@@ -91,6 +92,18 @@ std::vector<std::int64_t> rows(const LolWorld& world) {
         ids.push_back(q.getColumn(0).getInt64());
     }
     return ids;
+}
+
+// A lol started a day later: its daily maintenance leaves of the sessions only `kept` and its own.
+void a_day_later_only(Repl& repl, std::size_t kept) {
+    {
+        auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db");
+        REQUIRE(db.has_value());
+        REQUIRE(lol::store::kv::set(*db, "maintenance_at", "0"));
+    }
+    repl.start();
+    CHECK(repl.reads_until(20s, [&] { return rows(repl.world()).size() == kept + 1; }));
+    REQUIRE(repl.quit());
 }
 
 // Does `lol -c` go on with the conversation that OLD-GOAL started?
@@ -350,9 +363,7 @@ TEST_CASE("e2e: a lol killed before its first line leaves nothing that counts", 
     REQUIRE(rows(repl.world()).size() == 2);
     repl.kill();
     check_continues_old_goal(repl);
-    repl.start(); // removes it
-    CHECK(rows(repl.world()).size() == 2);
-    REQUIRE(repl.quit());
+    a_day_later_only(repl, before.size());
     CHECK(rows(repl.world()) == before);
 }
 
@@ -369,10 +380,9 @@ TEST_CASE("e2e: the empty sessions of an earlier lol neither resume nor count", 
                              " updated_at + 1 FROM sessions ORDER BY id LIMIT 1"));
         }
     }
-    repl.start();
-    REQUIRE(repl.quit());
-    CHECK(rows(repl.world()) == before);
     check_continues_old_goal(repl);
+    a_day_later_only(repl, before.size());
+    CHECK(rows(repl.world()) == before);
 }
 
 TEST_CASE("e2e: lol -c on a model its provider lists no more goes on with the default, said once",

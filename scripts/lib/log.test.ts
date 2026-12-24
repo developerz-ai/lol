@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
-import { ctestResult, Digest, digestFile, parseCcacheStats, Steps } from './log';
+import { ctestResult, Digest, digestFile, parseCcacheStats, Steps, timeLimited } from './log';
 
 const digest = (text: string): string[] => {
   const d = new Digest();
@@ -164,6 +164,26 @@ describe('Steps', () => {
     expect(error.message).toContain('(limit 60 min)');
   });
 
+  test("macOS has no timeout(1): the tests' own stands in", async () => {
+    expect(timeLimited(['ninja'], 90_500, 'linux')).toEqual([
+      'timeout',
+      '-k',
+      '30s',
+      '91s',
+      'ninja',
+    ]);
+    const [timeout = '', ...rest] = timeLimited(['ninja'], 90_500, 'darwin');
+    expect(rest).toEqual(['-k', '30s', '91s', 'ninja']);
+    // It is perl's, so what it does shows on Linux too: the exit code, late, and late for good.
+    const code = async (...argv: string[]) =>
+      await Bun.spawn([timeout, '-k', '1s', ...argv], { stderr: 'ignore' }).exited;
+    expect(await code('9s', 'sh', '-c', 'exit 3')).toBe(3);
+    expect(await code('1s', 'sleep', '9')).toBe(124);
+    const began = performance.now();
+    expect(await code('1s', 'sh', '-c', 'trap "" TERM; sleep 9 & wait; sleep 9')).toBe(137);
+    expect(performance.now() - began).toBeLessThan(6000);
+  });
+
   test('a step cut by Ctrl-C says nothing of red: main prints "interrupted" alone', async () => {
     const stop = new AbortController();
     const fake = fakeRunner(() => {
@@ -191,9 +211,13 @@ describe('Steps', () => {
       GITHUB_ACTIONS: 'true',
       GITHUB_STEP_SUMMARY: join(root, 'sum.md'),
     });
+    ci.steps.note('a note before the first step');
     await ci.steps.step('build', ['cmake', '--build'], { heavy: true });
+    await ci.steps.step('tests', ['ctest']);
     expect(line(ci.fake.calls[0] ?? [])).toBe('cmake --build');
-    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe('| build | ok | 0s |\n');
+    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe(
+      '### bin/t\n\n| stage | result | time |\n| --- | --- | --- |\n| build | ok | 0s |\n| tests | ok | 0s |\n',
+    );
     expect(out.join('')).toContain('::group::bin/t: build');
     // `heavy` exists only on some boxes: assert the shape, whichever this one is.
     const first = shared.fake.calls[0] ?? [];

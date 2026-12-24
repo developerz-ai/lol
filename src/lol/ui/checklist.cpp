@@ -71,18 +71,26 @@ std::string row(std::string_view indent,
 
 } // namespace
 
+std::string done_of(std::size_t done, std::size_t of, std::size_t dropped) {
+    auto out = dropped > 0 && done == of ? std::format("{} done", done)
+                                         : std::format("{} of {} done", done, of);
+    return dropped > 0 ? out + std::format(", {} dropped", dropped) : out;
+}
+
 std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
                                    bool whole,
                                    std::size_t width,
                                    const Style& style) {
     std::size_t done = 0;
     std::size_t of = 0;
+    std::size_t items = 0;
     std::size_t prs = 0;
     std::size_t lines = 1;
     for (const auto& g : groups) {
         const auto c = count(g);
         done += c.done;
         of += c.of;
+        items += g.items.size();
         prs += g.title.empty() ? 0UZ : 1UZ;
         lines += (g.title.empty() ? 0UZ : 1UZ) + (c.finished() ? 0UZ : g.items.size());
     }
@@ -94,8 +102,8 @@ std::vector<std::string> checklist(const std::vector<CheckGroup>& groups,
     if (prs > 0) {
         head += std::format(" · {} PR{}", prs, prs == 1 ? "" : "s");
     }
-    out.push_back(style.paint(
-        Tone::bold, text::truncate(std::format("{} · {} of {} done", head, done, of), width)));
+    out.push_back(style.paint(Tone::bold,
+                              text::truncate(head + " · " + done_of(done, of, items - of), width)));
     bool current_shown = false;
     for (const auto& g : groups) {
         const auto c = count(g);

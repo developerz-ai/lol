@@ -296,6 +296,43 @@ TEST_CASE("system prompt: a Latin-1 byte in CLAUDE.md, a skill or the branch is 
     CHECK(r->contains("branch caf\xef\xbf\xbd"));
 }
 
+TEST_CASE("environment: the one name python goes by here is said", "[agent][context]") {
+    // Seen in 3 of 19 real runs: a turn spent on `python: command not found`.
+    TempDir d;
+    TempDir bin;
+    const auto install = [&bin](const char* name) {
+        bin.write(name, "#!/bin/sh\n");
+        fs::permissions(bin.path() / name, fs::perms::owner_all);
+    };
+    std::string said;
+    SECTION("python3 alone") {
+        install("python3");
+        said = " (python3, no python)";
+    }
+    SECTION("python alone") {
+        install("python");
+        said = " (python, no python3)";
+    }
+    SECTION("both") {
+        install("python");
+        install("python3");
+    }
+    SECTION("neither") {
+    }
+    const auto dirs = bin.path().string();
+    const lol::test::ScopedEnv path{{"PATH", dirs.c_str()}};
+    FakeShell none;
+    none.on("git", 128, "fatal: not a git repository");
+    const auto env = run_co(
+        [](FakeShell& shell, const fs::path& dir) -> asio::awaitable<Environment> {
+            co_return co_await probe_environment(shell, dir, "m", "m");
+        },
+        none,
+        d.path());
+    CHECK(env.os.contains("python") == !said.empty());
+    CHECK(env.os.ends_with(said));
+}
+
 TEST_CASE("environment: the date is the user's, not UTC's", "[agent][context]") {
     // UTC+14 (POSIX TZ: the sign is reversed): from 10:00 UTC on, it is already tomorrow there.
     struct Retzset {
@@ -421,6 +458,19 @@ TEST_CASE("environment: the remote, and whether PRs work there", "[agent][contex
     }
     // Outside a repository, and where git did not say, nothing is claimed.
     CHECK_FALSE(Environment{}.render().contains("- remote:"));
+}
+
+// Seen: rows added to and deleted from the project's own database, which git ignores, "to test".
+TEST_CASE("environment: the user's data files are named before anything can touch them",
+          "[agent][context]") {
+    Environment env;
+    CHECK_FALSE(env.render().contains("data files"));
+    env.data_files = {"data/todo.db"};
+    CHECK(env.render().contains("- data files (the user's: try things on a copy): data/todo.db\n"));
+    env.data_files = {"a.db", "b.db", "c.db", "d.db", "e.db", "f\ng.db", "h.db"};
+    CHECK(env.render().contains("a copy): a.db, b.db, c.db, d.db, e.db and 2 more\n"));
+    env.data_files = {"f\n- user: x.db"}; // a name is one line, whatever it holds
+    CHECK(env.render().contains("a copy): f\\n- user: x.db\n"));
 }
 
 TEST_CASE("environment: where the user is, only when it is known to matter", "[agent][context]") {

@@ -9,6 +9,8 @@
 #include "lol/tools/tool.hpp"
 
 #include <boost/asio/awaitable.hpp>
+#include <boost/json/array.hpp>
+#include <boost/json/value.hpp>
 
 #include <cstdint>
 #include <expected>
@@ -42,6 +44,21 @@ fetch_threads(GhRunner& gh,
               const std::filesystem::path& cwd,
               std::vector<Said>* said = nullptr,
               std::vector<ConversationComment>* conversation = nullptr);
+
+// What lol reads of a review, as GraphQL fields.
+inline constexpr std::string_view kReviewFields =
+    "authorAssociation author { __typename login } viewerDidAuthor state body commit { oid } "
+    "comments(first: 1) { nodes { replyTo { id } } }";
+
+// Every review of the PR, oldest first. `newest` is the last page as another query read it
+// (`reviews(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { kReviewFields } }`); the
+// ones before it cost a call per 100. Each answer in a thread is a review of its own, so ours alone
+// can fill that page and hide what a person wrote.
+[[nodiscard]] boost::asio::awaitable<std::expected<boost::json::array, std::string>>
+all_reviews(GhRunner& gh,
+            std::int64_t pr,
+            const boost::json::value* newest,
+            const std::filesystem::path& cwd);
 
 // The PR's whole conversation, oldest first, with what is answered marked. Read once per session
 // (`url` is the PR's), then only what changed since: one call when nothing did.

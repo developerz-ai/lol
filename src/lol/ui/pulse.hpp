@@ -66,7 +66,8 @@ struct Pulse {
 // case are free, blank lines and code fences ignored. Missing a line → Code::invalid.
 [[nodiscard]] std::expected<Pulse, Error> parse_pulse(std::string_view reply);
 
-// Clamps the model's ETA to [0.5×, 2×] of the pace ETA; with no pace there is nothing to clamp to.
+// Clamps the model's ETA to [0.5×, 2×] of the pace ETA. With no pace, as nothing is finished yet,
+// there is none: what a model then guesses was off by up to 18 times (`?`, as the status line).
 [[nodiscard]] Pulse clamp_eta(Pulse pulse, std::optional<std::chrono::seconds> pace);
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -86,7 +87,7 @@ struct PulseTotals {
 // next    agent loop, then UI
 // ETA     ~45 min (±15) · PRs 1 merged / 3 opened · 214k tok (subs 52k) · $0.84
 // ```
-// PR counts come from the snapshot (the truth), not from the model's line.
+// PR counts come from the snapshot (the truth), not from the model's line. No `done` text: no row.
 [[nodiscard]] std::vector<std::string> render_pulse(const Pulse& pulse,
                                                     const PulseSnapshot& snapshot,
                                                     const PulseTotals& totals,

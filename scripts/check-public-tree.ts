@@ -175,12 +175,16 @@ async function check(root: string, runner: Runner): Promise<number> {
     words.length === 0
       ? 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'
       : `${words.length} private words${login.length > 0 ? ', the local login included' : ''}`;
-  process.stderr.write(
-    `check-public-tree: scanned ${files} tracked files and ${links} symlink targets, ${wordsNote}\n`,
+  const scanned = `scanned ${files} tracked files and ${links} symlink targets, ${wordsNote}`;
+  if (findings.length === 0) {
+    process.stderr.write(`check-public-tree: green, ${scanned}\n`);
+    return EXIT.ok;
+  }
+  process.stderr.write(`check-public-tree: ${scanned}\n${findings.sort().join('\n')}\n`);
+  // The last line says it too: behind a pipe (`| tail`) the exit code is lost, and one was pushed.
+  throw red(
+    `check-public-tree: RED, DO NOT PUSH: ${findings.length} finding(s), a rule per file, the value withheld`,
   );
-  if (findings.length === 0) return EXIT.ok;
-  process.stderr.write(`${findings.sort().join('\n')}\n`);
-  throw red(`check-public-tree: ${findings.length} finding(s); rule per file, value withheld`);
 }
 
 if (import.meta.main) {

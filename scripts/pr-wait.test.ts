@@ -5,6 +5,7 @@ import { Gh } from './lib/gh';
 import { basePolicy, type Deps, type Listen, remaining, requiredChecks, waitPr } from './pr-wait';
 
 const head = 'd'.repeat(40);
+const minute = (): number => 60_000;
 const review = (h: string, major = 0): string =>
   `<!-- dz-reviewed-head: ${h} -->\n**Verdict: Commented.**\nCritical 0 · Major ${major} · Minor 0 · Nit 0`;
 
@@ -243,31 +244,35 @@ describe('waitPr: green', () => {
     expect(d.out.join('')).not.toContain('gh pr merge');
   });
 
-  test('pending, then an event lands the green state: one listen, no poll', async () => {
+  test('pending, then events until one lands the green state: one read an event, no poll', async () => {
     const w = world({ checks: [{ name: 'check', bucket: 'pending', link: '' }] });
-    let listens = 0;
-    let fire: (code: number) => void = () => undefined;
-    let settled = false;
+    // Each event arrives only when the test fires it: green must wait for it.
+    const fires: ((code: number) => void)[] = [];
     const listen: Listen = () => {
-      listens += 1;
-      // The event arrives only when the test fires it: green must wait for it.
-      const done = new Promise<number>((resolve) => {
-        fire = resolve;
-      });
-      return { attached: Promise.resolve(), done, stop: () => fire(0) };
+      const { promise: done, resolve } = Promise.withResolvers<number>();
+      fires.push(resolve);
+      return { attached: Promise.resolve(), done, stop: () => resolve(0) };
     };
     const d = deps(w, listen);
-    const result = waitPr(d.deps, 7, 600_000).then((code) => {
+    const reads = (): number => d.calls.filter((c) => line(c).startsWith('gh pr checks')).length;
+    let settled = false;
+    const result = waitPr(d.deps, 7, 600_000).finally(() => {
       settled = true;
-      return code;
     });
-    await Bun.sleep(20);
-    expect(settled).toBe(false);
-    expect(listens).toBe(1);
-    w.checks = world().checks;
-    fire(0);
+    // The first read may find a verdict at once; the second is after the stream is attached.
+    for (let events = 0; events < 3; events += 1) {
+      while (reads() < 2 + events) await Bun.sleep(1);
+      await Bun.sleep(5);
+      expect({ settled, reads: reads(), listens: fires.length }).toEqual({
+        settled: false,
+        reads: 2 + events,
+        listens: 1 + events,
+      });
+      if (events === 2) w.checks = world().checks;
+      fires[events]?.(0);
+    }
     expect(await result).toBe(0);
-    expect(listens).toBe(1);
+    expect(reads()).toBe(5);
   });
 });
 
@@ -290,14 +295,16 @@ describe('waitPr: bounded and consistent', () => {
   test('the review policy comes from the default branch on GitHub; a failed read is an error', async () => {
     const answer = (code: number, stdout: string, stderr = '') =>
       fakeRunner(() => ({ code, stdout, stderr })).run;
-    expect(await basePolicy(answer(0, 'pr:\n'), '.')).toBe('pr:\n');
+    expect(await basePolicy('.', minute, undefined, answer(0, 'pr:\n'))).toBe('pr:\n');
     // Another repo may have no policy; lol's own always has one, so a 404 there is red, not "none".
     const missing = answer(1, '', 'gh: Not Found (HTTP 404)');
-    expect(await basePolicy(missing, '.', 'acme/app')).toBeUndefined();
-    const own = (await basePolicy(missing, '.').catch((e: unknown) => e)) as ScriptExit;
+    expect(await basePolicy('.', minute, 'acme/app', missing)).toBeUndefined();
+    const own = (await basePolicy('.', minute, undefined, missing).catch(
+      (e: unknown) => e,
+    )) as ScriptExit;
     expect(own).toBeInstanceOf(ScriptExit);
     expect(own.code).toBe(1);
-    const error = (await basePolicy(answer(1, '', 'HTTP 502'), '.').catch(
+    const error = (await basePolicy('.', minute, undefined, answer(1, '', 'HTTP 502')).catch(
       (e: unknown) => e,
     )) as ScriptExit;
     expect(error).toBeInstanceOf(ScriptExit);
@@ -307,7 +314,7 @@ describe('waitPr: bounded and consistent', () => {
     const seen = fakeRunner((argv) =>
       line(argv).startsWith('gh api') ? { stdout: 'pr:\n' } : undefined,
     );
-    await basePolicy(seen.run, '.', 'acme/app');
+    await basePolicy('.', minute, 'acme/app', seen.run);
     expect(seen.calls[0]).toContain('repos/acme/app/contents/.dz/maintainer/maintainer.yml');
     const d = deps(world());
     const calls: string[] = [];

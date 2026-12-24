@@ -1,6 +1,7 @@
 #include "lol/app/json_events.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/ui/report.hpp"
 
 #include <boost/json/object.hpp>
 #include <boost/json/serialize.hpp>
@@ -199,10 +200,41 @@ void JsonEvents::ask(const std::vector<Question>& questions, std::string_view co
     emit({{"t", "ask"}, {"questions", std::move(list)}, {"continue", clean(continue_with)}});
 }
 
-void JsonEvents::done(int exit, std::string_view report, std::string_view continue_with) {
+void JsonEvents::done(int exit,
+                      std::string_view report,
+                      std::string_view continue_with,
+                      const ui::Report* measured) {
     json::object event{{"t", "done"}, {"exit", exit}, {"report", clean(report)}};
     if (!continue_with.empty()) {
         event["continue"] = clean(continue_with);
+    }
+    if (measured != nullptr) {
+        json::array prs;
+        for (const auto& pr : measured->prs) {
+            json::object one{{"number", pr.number}, {"state", pr.state}};
+            if (!pr.repo.empty()) {
+                one["repo"] = clean(pr.repo);
+            }
+            if (!pr.url.empty()) {
+                one["url"] = clean(pr.url);
+            }
+            prs.push_back(std::move(one));
+        }
+        json::object run{{"elapsed_s", measured->elapsed.count()},
+                         {"tokens", measured->tokens},
+                         {"tokens_subs", measured->tokens_subs},
+                         {"cost_usd", number_or_null(measured->cost.usd)},
+                         {"verified", strings(measured->verified)},
+                         {"failed", strings(measured->failed)},
+                         {"unknown", strings(measured->unknown)},
+                         {"prs", std::move(prs)}};
+        if (measured->cost.estimated) {
+            run["cost_estimated"] = true;
+        }
+        if (!measured->timings.empty()) {
+            run["timings"] = strings(measured->timings);
+        }
+        event["measured"] = std::move(run);
     }
     emit(std::move(event));
 }

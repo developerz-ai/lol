@@ -66,12 +66,15 @@ std::string typed_before(int terminal) {
     return out;
 }
 
-// What stands above the first prompt of a session: which one this is, and, the first time in a
-// repo without instructions, how to give it some.
+// What stands above the first prompt of a session: which one this is, the very first time what to
+// type, and, the first time in a repo without instructions, how to give it some.
 void greet(Window& w, Session& session, std::string_view what) {
     const auto& scrubber = session.scrubber();
     w.out.say(scrubber.scrub(
         std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what)));
+    if (session.once("welcome")) {
+        w.out.say("say what you want done, in your own words; /help lists the commands");
+    }
     const auto& where = session.repo_root().empty() ? session.cwd() : session.repo_root();
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {
         w.out.say("no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)");
@@ -195,13 +198,16 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
     const char* const no_color = std::getenv("NO_COLOR");
     const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
+    const auto links = ui::link_support([](const char* name) { return std::getenv(name); });
     ui::Screen screen(sink,
                       ui::Screen::Options{.size = size,
                                           .style = style,
                                           .prompt_marker = "❯ ",
                                           .sync = true,
                                           .asks = edits,
-                                          .min_frame = std::chrono::milliseconds{100}});
+                                          .min_frame = std::chrono::milliseconds{100},
+                                          .links = ui::Links{links, cwd}});
     ScreenObserver out(screen, style, width);
     // Once: for the picker, else when the session is there.
     std::optional<std::expected<void, ui::Error>> opened;

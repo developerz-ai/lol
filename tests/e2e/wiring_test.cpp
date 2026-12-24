@@ -821,7 +821,30 @@ TEST_CASE("e2e: a test file the run deleted is asked about, with what it checked
     CHECK(r.requests_with("A run changed tests that were there before it") == 1);
     CHECK(r.requests_with("-    assert fee(1000) == 59") == 1); // in that question
     CHECK(r.requests_with("this run changed what it checks (line 1: ") >= 1);
-    CHECK(r.requests_with("First put back what it expected there") >= 1);
+    CHECK(r.requests_with("Leave the test as it is now and say in the report") >= 1);
+}
+
+TEST_CASE("e2e: a run that had reported and then asks prints both", "[e2e]") {
+    // Seen: done and reported after 6 minutes, sent back, and all the user got was a question.
+    for (const bool json : {false, true}) {
+        const auto r = rig({
+            {Call{"w", "bash", R"j({"command":"git rm -q tests/fee_test.py"})j"}},
+            {report("done")},
+            {Call{"q", "ask", R"({"questions":[{"q":"59 or 61?","options":["59","61"]}]})"}},
+        });
+        r.put("tests/fee_test.py", "def test_fee():\n    assert fee(1000) == 59\n");
+        REQUIRE(r.repo.git({"add", "tests/fee_test.py"}));
+        REQUIRE(r.repo.git({"commit", "-q", "-m", "fee"}));
+        const auto result = r.run(json ? std::vector<std::string>{"-p", "--json", "go"}
+                                       : std::vector<std::string>{"-p", "go"});
+        INFO(show(result));
+        CHECK(result.exit.code == 4);
+        const auto asked = result.out.rfind(json ? R"({"t":"done")" : "59 or 61?");
+        REQUIRE(asked != std::string::npos);
+        CHECK(
+            result.out.find(json ? R"(Reported before that:\ndone)" : "Reported before that:\ndone",
+                            asked) != std::string::npos);
+    }
 }
 
 TEST_CASE("e2e: a service swapped for another is told to the judge and in the report", "[e2e]") {

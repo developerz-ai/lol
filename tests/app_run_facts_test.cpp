@@ -3,8 +3,13 @@
 #include "support/app_fakes.hpp"
 #include "support/temp_dir.hpp"
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -190,13 +195,19 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
         std::filesystem::create_directories(root / repo / ".git");
     }
     std::filesystem::create_directories(root / "third"); // of this one, app/third is not
-    const auto known = [&root](std::string_view line, std::string_view said) {
+    using Names = std::vector<std::string>;
+    Names others;
+    const auto known = [&root, &others](std::string_view line, std::string_view said) {
         RunFacts facts{root};
         facts.begin({}, {{.number = 7, .state = "open"}});
         ran(facts,
             "main",
             with_args("1", "bash", {{"command", line}}),
             std::format("exit=0 (1 s)\n{}", said));
+        others.clear();
+        for (const auto& pr : facts.other_prs()) {
+            others.push_back(std::format("{}#{} {}", pr.repo, pr.number, pr.state));
+        }
         const auto prs = facts.ledger().entries();
         return prs.size() == 1 ? prs.front().state : std::format("{} PRs", prs.size());
     };
@@ -212,14 +223,21 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
                                    "cd && gh pr create --fill"}) {
         CAPTURE(line);
         CHECK(known(line, kNine) == "open"); // #9 is not in it
+        CHECK(others == Names{"team/other#9 open"});
     }
-    for (const auto* const line : {"gh pr merge 7 -R team/other",
-                                   "gh pr merge https://github.com/team/other/pull/7 -s",
-                                   "(cd app && ls); cd ../other && gh pr merge 7",
-                                   "cd ../other && gh pr merge 7"}) {
+    for (const auto& [line, other] : std::vector<std::pair<std::string, std::string>>{
+             {"gh pr merge 7 -R team/other", "team/other#7 asked to merge"},
+             {"gh pr merge https://github.com/team/other/pull/7 -s", "team/other#7 asked to merge"},
+             {"(cd app && ls); cd ../other && gh pr merge 7",
+              (root.parent_path() / "other").string() + "#7 asked to merge"},
+             {"cd \"$OTHER\" && gh pr merge 7", "$OTHER#7 asked to merge"}}) {
         CAPTURE(line);
         CHECK(known(line, "") == "open");
+        CHECK(others == Names{other});
     }
+    // One of each on a line: each is told of its own.
+    CHECK(known("gh pr merge 7 -s && cd ../other && gh pr merge 7 -s", "") == "asked to merge");
+    CHECK(others == Names{(root.parent_path() / "other").string() + "#7 asked to merge"});
     CHECK(known("gh pr view https://github.com/team/other/pull/7 --json number,state",
                 R"({"number":7,"state":"MERGED"})") == "open");
     CHECK(known("cd ../other && gh pr view 7 --json state", R"({"state":"MERGED"})") == "open");
@@ -238,6 +256,74 @@ TEST_CASE("run facts: another repo's PR is none of this ledger's", "[app][ledger
     CHECK(known("git push -u origin x && gh pr create -t x -b https://o.example/1", kNine) ==
           "2 PRs");
     CHECK(known("cat pr-url.txt; gh pr create --fill || true", kUrl) == "open");
+}
+
+TEST_CASE("run facts: a PR merged by a command left in the background is told once it has ended",
+          "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    ran(facts,
+        "main",
+        with_args(
+            "1",
+            "bash",
+            {{"command", "gh pr checks 7 --watch && gh pr merge 7 -s"}, {"background", true}}),
+        "task bg_1 started (pgid 7); a reminder arrives when it exits");
+    CHECK(facts.ledger().entries().empty());
+    facts.task_ended("bg_1", "exit=0 (9 min)", {});
+    REQUIRE(facts.ledger().entries().size() == 1);
+    CHECK(facts.ledger().entries()[0].state == "asked to merge");
+}
+
+namespace {
+
+// GitHub, as gh prints it: #7 is merged now.
+class MergedSeven final : public agent::Shell {
+public:
+    boost::asio::awaitable<std::expected<agent::ShellResult, std::string>>
+    run(std::string command, std::filesystem::path cwd) override {
+        asked.push_back(cwd.string());
+        CHECK(command.contains("gh api graphql"));
+        co_return agent::ShellResult{
+            .output = R"({"data":{"viewer":{"login":"me"},"repository":{"nameWithOwner":"o/r",)"
+                      R"("p7":{"number":7,"state":"MERGED","headRefOid":"abc","mergedAt":)"
+                      R"("2026-12-23T10:00:30Z"}}}})"};
+    }
+
+    std::vector<std::string> asked;
+};
+
+} // namespace
+
+TEST_CASE("run facts: GitHub is asked once how a merge in the shell went", "[app][ledger]") {
+    const auto facts = std::make_shared<RunFacts>("/repo");
+    facts->begin({.dir = "docs/plans/x", .open_prs = {7}});
+    std::vector<int> merged;
+    facts->ledger().set_on_merged([&](const agent::PrEntry& e) { merged.push_back(e.number); });
+    MergedSeven github;
+    const auto look = [&] {
+        boost::asio::io_context io;
+        auto done = boost::asio::co_spawn(
+            io, app::look_at_prs(facts, github, "/repo"), boost::asio::use_future);
+        io.run();
+        done.get();
+    };
+    look();
+    CHECK(github.asked.empty()); // there is nothing to ask
+    ran(*facts,
+        "main",
+        with_args("1", "bash", {{"command", "gh pr merge 7 | cat"}}),
+        "exit=0 (1 s)");
+    CHECK(facts->ledger().entries().empty());
+    CHECK(facts->unknown_prs() ==
+          std::vector<std::string>{"whether #7 was merged: gh pr merge 7 | cat"});
+    look();
+    CHECK(github.asked == std::vector<std::string>{"/repo"});
+    CHECK(facts->unknown_prs().empty());
+    CHECK(merged == std::vector<int>{7});
+    CHECK(facts->plan().landed);
+    look();
+    CHECK(github.asked.size() == 1);
 }
 
 TEST_CASE("run facts: a review is of the head it started on, not of a later push",
@@ -313,6 +399,8 @@ TEST_CASE("run facts: a PR goes with no gate that is of older files", "[app][led
     app::test::FactsRig r;
     const std::string x = "/repo/.claude/worktrees/x";
     r.trees->disk[x];
+    r.facts->on_agent(
+        "worker:x", "worker", agent::AgentPhase::start, "z/glm", {".claude/worktrees/x"});
     const auto bash =
         [&r](std::string_view agent, std::string_view command, const std::string& cwd) {
             r.end(agent, r.start(agent, "bash", {{"command", command}}, cwd), "exit=0 (3 s)");
@@ -380,4 +468,26 @@ TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[a
     CHECK(pr.state == "open");
     CHECK(pr.gate_cmd == "bin/check");
     CHECK(pr.gate_exit == 1);
+}
+
+TEST_CASE("run facts: a command timed before and after an edit, not over a scratch file", "[app]") {
+    app::test::FactsRig r;
+    r.facts->begin({});
+    const auto report = [&r](std::string said) {
+        r.end("main",
+              r.start("main", "bash", {{"command", "python3 report.py > /tmp/out"}}),
+              std::move(said));
+    };
+    report("exit=0 (34012 ms)");
+    r.end("main", r.start("main", "write", {{"path", "/tmp/lol-1/scratchpad/7/x.py"}}), "wrote");
+    report("exit=0 (200 ms)"); // the first run left its caches warm
+    CHECK(r.facts->timings().empty());
+
+    r.facts->begin({});
+    report("exit=0 (34012 ms)");
+    r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited", true);
+    report("exit=0 (33012 ms)");
+    r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited /repo/report.py");
+    report("exit=0 (200 ms)");
+    CHECK(r.facts->timings() == std::vector<std::string>{"python3 report.py 33 s → 0.2 s"});
 }

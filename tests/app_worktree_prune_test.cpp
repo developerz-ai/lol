@@ -4,16 +4,23 @@
 #include "support/app_fakes.hpp"
 #include "support/tools_fakes.hpp"
 #include "support/worktree_fixture.hpp"
+#include <fcntl.h>
+#include <sys/file.h>
 
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -95,12 +102,18 @@ TEST_CASE("app: a merged worktree holding only build output goes to the trash, w
     cmake_tree(built / "build/debug", {"lol", "CMakeFiles/lol.dir/main.cpp.o", "tests/t"});
     write_file(built / "build/debug/compile_commands.json", "[]");
     write_file(built / "tmp/lol/x.log", "a run's log\n"); // lol's scratch: the next run makes more
-    // A squash merge: its commit is not on main, but the forge merged this very head.
+    // A squash merge, of two commits: neither is on main, and main has changed the line since.
+    // Failure first: "not merged into origin/main", for each PR lol ever landed.
     const auto squashed = p.worktree("squashed");
-    PruneOptions forge;
-    forge.merged_heads.insert(p.head(squashed).substr(0, 12));
+    write_file(squashed / "more.txt", "more\n");
+    p.git.git(squashed, {"add", "-A"});
+    p.git.git(squashed, {"commit", "-q", "-m", "more"});
+    p.squash(squashed);
+    write_file(p.root / "more.txt", "changed since\n");
+    p.git.git(p.root, {"commit", "-q", "-am", "later"});
+    p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
 
-    const auto first = p.prune(forge);
+    const auto first = p.prune();
     INFO(p.kept_why(first, built) << " / " << p.kept_why(first, squashed));
     REQUIRE(first.quarantined.size() == 2);
     CHECK(listed(first, built));
@@ -720,9 +733,136 @@ TEST_CASE("app: what a worktree run left is told: its place, its branch, what is
     p.git.git(tags, {"commit", "-q", "-m", "more"});
     CHECK(work_left(tags, p.git.runner()) ==
           ".claude/worktrees/tags on lol/tags: 2 commits not in origin/main");
-    p.land(tags);
+    p.squash(tags); // failure first: "2 commits not in origin/main", of a PR that had landed
     CHECK_FALSE(work_left(tags, p.git.runner()).has_value());
     CHECK_FALSE(work_left(p.dir.path(), p.git.runner()).has_value()); // no repo: nothing claimed
+}
+
+TEST_CASE("app: work that git takes for a patch that landed is not taken for landed",
+          "[app][worktree]") {
+    Pruning p;
+    const auto tree = p.worktree("tags");
+    const auto commit = [&](const std::string& text) {
+        write_file(tree / "loop.py", text);
+        p.git.git(tree, {"add", "-A"});
+        p.git.git(tree, {"commit", "-q", "-m", "work"});
+    };
+    const auto main_moves_on = [&] {
+        write_file(p.root / "other.txt", "of somebody else\n");
+        p.git.git(p.root, {"add", "-A"});
+        p.git.git(p.root, {"commit", "-q", "-m", "other"});
+    };
+    // By a rebase merge: its commits, made again on main.
+    const auto rebased = [&] {
+        main_moves_on();
+        p.git.git(p.root, {"cherry-pick", "main..lol/tags"});
+        p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
+    };
+    commit("for t in tags:\n    add(t)\n    done()\n");
+    // Failure first, each of them: nothing left, the worktree in the trash, and the next
+    // `lol -w tags` began without it.
+    SECTION("a line out of the loop, after a squash merge") {
+        p.squash(tree);
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        commit("for t in tags:\n    add(t)\ndone()\n");
+    }
+    SECTION("no newline at the end, after a squash merge") {
+        p.squash(tree);
+        commit("for t in tags:\n    add(t)\n    done()");
+    }
+    SECTION("an image, after a squash merge") { // which no patch shows
+        const std::string image{"\x89PNG\0one", 8};
+        write_file(tree / "logo.png", image);
+        commit("logo\n");
+        p.squash(tree);
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        write_file(tree / "logo.png", image + "two");
+        p.git.git(tree, {"commit", "-q", "-a", "-m", "work"});
+    }
+    SECTION("the commit written again, after a rebase merge") {
+        rebased();
+        REQUIRE_FALSE(work_left(tree, p.git.runner()).has_value());
+        write_file(tree / "loop.py", "for t in tags:\n    add(t)\ndone()\n");
+        p.git.git(tree, {"commit", "-q", "-a", "--amend", "-m", "work"});
+    }
+    SECTION("in a merge commit only") {
+        main_moves_on();
+        p.git.git(tree, {"merge", "-q", "--no-commit", "--no-ff", "main"});
+        commit("for t in tags:\n    add(t)\n    done()\nresolved()\n");
+        p.git.git(p.root, {"cherry-pick", "--no-merges", "main..lol/tags"});
+        p.git.git(p.root, {"update-ref", "refs/remotes/origin/main", "main"});
+    }
+    const auto head = p.head(tree);
+    CHECK(work_left(tree, p.git.runner()).value_or("").contains("not in origin/main"));
+    CHECK(p.kept_why(p.prune(), tree) == "lol/tags is not merged into origin/main");
+    p.git.git(p.root, {"worktree", "remove", tree.string()});
+    const auto again = ensure_worktree(p.root, "tags", p.git.runner(), p.git.runner());
+    REQUIRE(again.has_value());
+    CHECK(p.head(again->path) == head);
+}
+
+TEST_CASE("app: a pull request larger than lol reads of a command has landed all the same",
+          "[app][worktree]") {
+    Pruning p;
+    const auto tree = p.worktree("big");
+    std::string lockfile;
+    for (int i = 0; i < 4'000; ++i) {
+        lockfile += std::format("package-{}: 1.0.{}\n", i, i);
+    }
+    write_file(tree / "lock.yaml", lockfile);
+    p.git.git(tree, {"add", "-A"});
+    p.git.git(tree, {"commit", "-q", "-m", "big"});
+    p.squash(tree);
+    // As run_command() cuts what it reads, at 16 KiB.
+    const RunCommand run = [&p](std::span<const std::string> argv,
+                                const std::filesystem::path& cwd) {
+        constexpr std::size_t kCap = 16UZ * 1024;
+        auto r = p.git.runner()(argv, cwd);
+        if (r && r->out.size() > kCap) {
+            r->out.resize(kCap);
+            r->truncated = true;
+        }
+        return r;
+    };
+    SECTION("nothing is left of it, and its name starts fresh") {
+        // Failure first: "2 commits not in origin/main", and new work went on top of the old.
+        CHECK_FALSE(work_left(tree, run).has_value());
+        p.git.git(p.root, {"worktree", "remove", tree.string()});
+        const auto fresh = ensure_worktree(p.root, "big", run, run);
+        REQUIRE(fresh.has_value());
+        CHECK(p.head(fresh->path) == p.head(p.root));
+    }
+    SECTION("and a blank at its very end has not") {
+        write_file(tree / "lock.yaml", lockfile + " ");
+        p.git.git(tree, {"commit", "-q", "-a", "-m", "blank"});
+        CHECK(work_left(tree, run).value_or("").contains("not in origin/main"));
+    }
+}
+
+TEST_CASE("app: a merged branch that is checked out elsewhere keeps its name", "[app][worktree]") {
+    Pruning p;
+    // The user works on it, in the main checkout or in a worktree of their own.
+    auto at = p.root;
+    SECTION("in the main checkout") {
+        p.git.git(p.root, {"checkout", "-q", "-b", "lol/tags"});
+    }
+    SECTION("in another worktree") {
+        at = p.root / ".claude/worktrees/mine";
+        p.git.git(p.root, {"worktree", "add", "-q", "-b", "lol/tags", at.string()});
+    }
+    write_file(at / "tags.txt", "tags\n");
+    p.git.git(at, {"add", "-A"});
+    p.git.git(at, {"commit", "-q", "-m", "tags"});
+    p.git.git(at, {"push", "-q", "origin", "HEAD:main"});
+
+    // Failure first: it was renamed to lol/trash/… under them, and their next commits went there.
+    const auto refused = ensure_worktree(p.root, "tags", p.git.runner(), p.git.runner());
+    REQUIRE_FALSE(refused.has_value());
+    INFO(refused.error().message);
+    CHECK(refused.error().message.contains(at.filename().string())); // git says where it is
+    CHECK(p.git.git(at, {"branch", "--show-current"}) == "lol/tags\n");
+    CHECK(p.git.git(p.root, {"branch", "--list", "lol/trash/*"}).empty());
+    CHECK_FALSE(std::filesystem::exists(p.root / ".claude/worktrees/tags"));
 }
 
 TEST_CASE("app: two prunes at once move a worktree once and lose nothing",
@@ -828,6 +968,40 @@ TEST_CASE("app: a live agent's worktree is never pruned; its setup waits for a h
     pool.join();
 }
 
+TEST_CASE("app: a worker that waits for another lol's setup of its worktree holds no heavy slot",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    write_file(p.root / "CLAUDE.md", "## Commands\n```\ntrue   # setup\n```\n");
+    p.git.git(p.root, {"add", "-A"});
+    p.git.git(p.root, {"commit", "-q", "-m", "setup"});
+    // `lol -w x` has made it, and holds its git dir while it waits for a slot to set it up.
+    const RunCommand no_slot_yet = [](std::span<const std::string>, const std::filesystem::path&) {
+        return std::expected<CommandResult, std::string>{std::unexpected("no slot yet")};
+    };
+    REQUIRE_FALSE(ensure_worktree(p.root, "x", p.git.runner(), no_slot_yet).has_value());
+    lol::tools::UniqueFd setting_up(
+        ::open((p.root / ".git/worktrees/x").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    REQUIRE(::flock(setting_up.get(), LOCK_EX) == 0);
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{2};
+    CountingGate gate;
+    GitWorktrees trees{p.root, p.git.runner(), pool.get_executor(), &gate};
+    auto opening = boost::asio::co_spawn(io, trees.open("x"), boost::asio::use_future);
+    const auto opened = [&opening] {
+        return opening.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    };
+    REQUIRE_FALSE(lol::test::run_until(io, opened, std::chrono::seconds{1}));
+    // Failure first: it had one, the only one of a small machine, and each waited for the other.
+    CHECK(gate.labels.empty());
+
+    setting_up = {}; // set up, or given up: whose turn it is now does it
+    REQUIRE(lol::test::run_until(io, opened));
+    CHECK(opening.get().has_value());
+    CHECK(gate.labels.size() == 1);
+    pool.join();
+}
+
 TEST_CASE("app: a worktree opened from inside another is the main checkout's, never nested",
           "[app][worktree]") {
     Pruning p;
@@ -919,6 +1093,17 @@ TEST_CASE("app: a pruned or removed name opens again on a fresh branch, never a 
     REQUIRE(back.has_value());
     CHECK(p.head(back->path) == p.head(p.root));
 
+    // Nor one that landed squashed, whose commits are nowhere else: its branch moves aside.
+    const auto squashed = p.worktree("squashed");
+    const auto squashed_head = p.head(squashed);
+    p.squash(squashed);
+    p.git.git(p.root, {"worktree", "remove", squashed.string()});
+    const auto fresh = ensure_worktree(p.root, "squashed", p.git.runner(), p.git.runner());
+    INFO((fresh ? std::string{} : fresh.error().message));
+    REQUIRE(fresh.has_value());
+    CHECK(p.head(fresh->path) == p.head(p.root));
+    CHECK(p.git.git(p.root, {"branch", "--contains", squashed_head}).contains("lol/trash/"));
+
     // Work not merged is joined, as before.
     const auto open = p.worktree("open");
     const auto open_head = p.head(open);
@@ -948,6 +1133,40 @@ TEST_CASE("app: a worktree of a repo with a submodule holds the submodule's file
     INFO((wt ? std::string{} : wt.error().message));
     REQUIRE(wt.has_value());
     CHECK(slurp(wt->path / "sub/s.txt") == "from the submodule\n");
+}
+
+TEST_CASE("app: a worktree opened while another lol checks its submodules out is handed over whole",
+          "[app][worktree][concurrency]") {
+    TempDir dir;
+    GitRunner git{dir.path()};
+    write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    git.git(sub, {"add", "-A"});
+    git.git(sub, {"commit", "-q", "-m", "s"});
+    const auto root = make_repo(git, dir.path(), false);
+    git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+    git.git(root, {"commit", "-q", "-m", "sub"});
+
+    std::promise<void> under_way;
+    GitRunner first_git{dir.path()};
+    const RunCommand slow = [&](std::span<const std::string> argv,
+                                const std::filesystem::path& cwd) {
+        under_way.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds{500});
+        return first_git.runner()(argv, cwd);
+    };
+    auto first = std::async(std::launch::async, [&] {
+        return ensure_worktree(root, "wt", first_git.runner(), slow).has_value();
+    });
+    under_way.get_future().wait();
+    // Failure first: it was given out at once, sub/ empty.
+    const auto second = ensure_worktree(root, "wt", git.runner(), git.runner());
+    REQUIRE(second.has_value());
+    CHECK(slurp(second->path / "sub/s.txt") == "from the submodule\n");
+    CHECK(first.get());
 }
 
 TEST_CASE("app: a worktree with checked-out submodules is kept, untouched, with the reason",

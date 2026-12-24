@@ -59,6 +59,8 @@ describe('check-public-tree', () => {
       expect(result.stderr).toContain('1 private words, the local login included');
       expect(result.stderr).not.toContain('corp.io');
       expect(result.stderr).not.toContain(login);
+      // Behind `| tail -1` the exit code is gone: the last line alone has to say it.
+      expect(result.stderr.trim().split('\n').at(-1)).toContain('RED, DO NOT PUSH: ');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

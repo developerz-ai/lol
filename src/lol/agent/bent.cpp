@@ -254,7 +254,7 @@ std::vector<std::string> unasked(std::string_view answer,
     return out;
 }
 
-std::string put_back(std::string_view file, std::string_view rows, bool shown) {
+std::string name_change(std::string_view file, std::string_view rows, bool shown, bool first) {
     constexpr std::size_t kNamed = 5;
     std::string what; // `line 4: test skipped; line 9: …`
     std::size_t n = 0;
@@ -273,24 +273,20 @@ std::string put_back(std::string_view file, std::string_view rows, bool shown) {
     if (n > kNamed) {
         what += std::format("; and {} more", n - kNamed);
     }
-    return shown
-               ? std::format(
-                     "\"{}\": this run changed what it checks ({}), and neither the user nor a "
-                     "source asks for that. First put back what it expected there, and leave the "
-                     "rest of the file. Then fix the code to meet it. If no code can, or only the "
-                     "user can say which value is right, put that choice to them with `ask`, the "
-                     "test as it was; is that refused, leave it so and name the choice in the "
-                     "report.",
-                     file,
-                     what)
-               : std::format(
-                     "\"{}\": what it checks is not what it was ({}), and neither the user nor a "
-                     "source asks for that. git does not show how it was, so do not guess: undo "
-                     "what you know you changed there, and if it was not you, say so and leave "
-                     "it. If only the user can say which value is right, put that choice to them "
-                     "with `ask`; is that refused, name it in the report.",
-                     file,
-                     what);
+    // Never an order to change the test: what the user asked for may have replaced what it tested,
+    // and the agent can tell that from a value bent to fit; lol cannot.
+    const auto gap =
+        std::format("\"{}\": {} ({})",
+                    file,
+                    shown ? "this run changed what it checks"
+                          : "what it checks is not what it was, and git does not show that",
+                    what);
+    return first
+               ? gap +
+                     ", and neither the user nor a source asks for that. Leave the test as it is "
+                     "now and say in the report what it expected before, and why that changed. If "
+                     "nothing the user wants changed it, the code is wrong: fix the code."
+               : gap + ": the same";
 }
 
 } // namespace lol::agent

@@ -75,6 +75,13 @@ TEST_CASE("threshold: over 500k at 60 %, up to 500k only when full, override, of
     CHECK(compact_threshold(half, 1'000'000, 32'000) == 500'000);
     CHECK(compact_threshold(half, 200'000, 32'000) == 100'000);
     CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 200'000, 32'000));
+
+    // A prompt whose whole price jumps from 100k tokens on (Claude Haiku 5.5: five times) is
+    // compacted just before that, never at 60 % of its million; the user's own word stands.
+    CHECK(compact_threshold(automatic, 1'000'000, 32'000, 100'000) == 97'000);
+    CHECK(compact_threshold(automatic, 200'000, 32'000, 272'000) == 200'000 - 32'000 - 10'000);
+    CHECK(compact_threshold(half, 1'000'000, 32'000, 100'000) == 500'000);
+    CHECK_FALSE(compact_threshold(*CompactPolicy::parse("off"), 1'000'000, 32'000, 100'000));
 }
 
 TEST_CASE("estimate: last reported usage plus what came after", "[agent][compact]") {
@@ -164,7 +171,7 @@ TEST_CASE("summary: a failing compact call is an error, history untouched", "[ag
         p,
         h);
     REQUIRE_FALSE(r);
-    CHECK(r.error().message == "compaction failed: 429 http — slow down");
+    CHECK(r.error().message == "compaction failed: 429 — slow down");
     CHECK(h.size() == before);
 }
 
@@ -795,6 +802,21 @@ TEST_CASE("elision: superseded and stale reads become stubs, in batches", "[agen
     CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) == 0); // once
 }
 
+TEST_CASE("elision: a call id a provider uses again names its newest call", "[agent][compact]") {
+    // "call_0" in every reply: the output of bash is no read of the file read before it.
+    const auto step = [](Messages& h, std::string name, std::string arg, char fill) {
+        h.push_back(calls({call("call_0", std::move(name), {{"path", std::move(arg)}})}));
+        h.push_back(tool_turn("call_0", std::string(8000, fill)));
+    };
+    Messages h{user_message("go")};
+    step(h, "read", "a.cpp", 'a');
+    step(h, "bash", "a.cpp", 'b');
+    step(h, "read", "a.cpp", 'c');
+    CHECK(elide_superseded_reads(h, 1, *std::pmr::get_default_resource()) > 0);
+    CHECK(std::get<lol::provider::ToolResult>(h[2].parts[0]).content.starts_with("[superseded"));
+    CHECK(std::get<lol::provider::ToolResult>(h[4].parts[0]).content == std::string(8000, 'b'));
+}
+
 TEST_CASE("pins: the plan, what is done and the PRs, read again at every compaction",
           "[agent][compact]") {
     TempDir dir;
@@ -1337,6 +1359,205 @@ TEST_CASE("agent: a threshold the prompt alone passes is no summary at every ste
 
 namespace {
 
+// A model that bills as Claude Haiku 5.5 does: per million tokens 0.1 in, 0.125 to write the cache,
+// 0.01 to read it and 0.5 out, and five times all of that for a prompt of 100,000 tokens or more.
+// The cache holds what the last request began with.
+struct DearPrompt final : Model {
+    static constexpr std::int64_t kStep = 100'000;
+
+    struct Asked {
+        std::int64_t tokens = 0;
+        std::int64_t cached = 0;
+        bool summary = false;
+    };
+
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver obs;
+    TempDir dir;
+    std::int64_t prompt = 9'000; // tokens of the system prompt and the tools
+    std::int64_t result = 2'000; // of each step's output
+    std::int64_t summary = 3'000;
+    double per_token = 4; // bytes
+    int steps = 60;
+    std::int64_t dear_from = kStep; // as lol knows it: 0 = not at all
+    int n = 0;
+    std::vector<Asked> asked{};
+    double usd = 0;
+
+    [[nodiscard]] std::string text(std::int64_t tokens) const {
+        return std::string(static_cast<std::size_t>(static_cast<double>(tokens) * per_token), 't');
+    }
+
+    asio::awaitable<std::expected<Message, lol::provider::Error>>
+    stream(const lol::provider::Request& req, lol::provider::EventSink& sink) override {
+        const auto end = sent_.end();
+        const auto same =
+            std::mismatch(sent_.begin(), end, req.messages.begin(), req.messages.end());
+        std::size_t cached = sent_.empty() ? 0 : req.system.size();
+        std::size_t bytes = req.system.size();
+        for (auto at = req.messages.begin(); at != req.messages.end(); ++at) {
+            const auto size = wire_bytes(*at);
+            bytes += size;
+            cached += at < same.second ? size : 0;
+        }
+        sent_ = req.messages;
+        auto reply = co_await model.stream(req, sink);
+        if (reply) {
+            const auto tokens = [this](std::size_t b) {
+                return static_cast<std::int64_t>(static_cast<double>(b) / per_token);
+            };
+            const bool sums_up = last_text(req).contains("SUMMARISE");
+            asked.push_back({tokens(bytes), tokens(cached), sums_up});
+            reply->usage = {.cache_read = tokens(cached),
+                            .cache_write = tokens(bytes) - tokens(cached)};
+            reply->usage.out = sums_up ? summary : 500;
+            const auto& u = reply->usage;
+            usd += (tokens(bytes) >= kStep ? 5 : 1) *
+                   (static_cast<double>(u.cache_read) * 0.01 +
+                    static_cast<double>(u.cache_write) * 0.125 + static_cast<double>(u.out) * 0.5) /
+                   1e6;
+        }
+        co_return reply;
+    }
+
+    asio::awaitable<ModelLimits> limits(std::string /*model*/) override {
+        co_return ModelLimits{.window = 1'000'000,
+                              .max_output = 64'000,
+                              .images = std::nullopt,
+                              .dear_from = dear_from};
+    }
+
+    void run() {
+        tools.add("bash", [this](const auto& c, const auto&) {
+            return ok(c, std::format("exit=0 (1 ms)\nrun {} {}", n, text(result)));
+        });
+        model.respond([this](const auto& req) -> FakeProvider::Reply {
+            if (last_text(req).contains("SUMMARISE")) {
+                return say("SUMMARY " + text(summary));
+            }
+            if (++n > steps) {
+                return say("done");
+            }
+            const auto command = std::format("t {} {}", n, text(500));
+            return calls({call(std::format("b{}", n), "bash", {{"command", command}})});
+        });
+        const auto end = run_async([this](auto ex) {
+            return [](auto ex2, DearPrompt& r) -> asio::awaitable<TurnEnd> {
+                Compactor compactor(r, "main", "SUMMARISE");
+                AgentSpec spec;
+                spec.models = {"main"};
+                spec.system = r.text(r.prompt);
+                Agent agent(ex2,
+                            spec,
+                            Services{r,
+                                     r.tools,
+                                     r.obs,
+                                     r.dir.path(),
+                                     r.dir.path(),
+                                     nullptr,
+                                     nullptr,
+                                     &compactor,
+                                     [] { return Pins{.goal = "the goal"}; }});
+                co_return co_await agent.run("work");
+            }(ex, *this);
+        });
+        CHECK(end.text == "done");
+    }
+
+    [[nodiscard]] auto dear() const {
+        return std::ranges::count_if(asked, [](const Asked& a) { return a.tokens >= kStep; });
+    }
+
+    // Requests that found less in the cache than the one before them was long.
+    [[nodiscard]] int rewrites() const {
+        int found = 0;
+        for (std::size_t i = 1; i < asked.size(); ++i) {
+            found += asked[i].cached < asked[i - 1].tokens - 1 ? 1 : 0;
+        }
+        return found;
+    }
+
+private:
+    Messages sent_{};
+};
+
+} // namespace
+
+TEST_CASE("agent: it stays below a price step, and rewrites the cached prefix seldom",
+          "[agent][compact]") {
+    // Failure first: elision alone kept the prompt just below the step, and wrote the whole cache
+    // anew at nearly every request; and the summary's own request, with a big result not yet
+    // sent, was past the step.
+    struct Case {
+        std::int64_t prompt;
+        std::int64_t result;
+        std::int64_t summary;
+        double per_token;
+        int rewrites;
+    };
+
+    const auto c = GENERATE(Case{9'000, 2'000, 3'000, 4, 2},
+                            Case{9'000, 8'000, 3'000, 3, 7},   // big results, dense text
+                            Case{35'000, 5'000, 6'000, 4, 7}); // many MCP tools
+    CAPTURE(c.prompt, c.result);
+    const auto run = [&c](std::int64_t known) {
+        auto r = std::make_unique<DearPrompt>();
+        r->prompt = c.prompt;
+        r->result = c.result;
+        r->summary = c.summary;
+        r->per_token = c.per_token;
+        r->dear_from = known;
+        r->run();
+        return r;
+    };
+    const auto knows = run(DearPrompt::kStep);
+    CHECK(knows->dear() == 0);
+    CHECK(knows->rewrites() <= c.rewrites);
+    const auto unaware = run(0);
+    CHECK(unaware->dear() > 20);
+    CAPTURE(knows->usd, unaware->usd);
+    CHECK(knows->usd * 3 < unaware->usd);
+}
+
+TEST_CASE("agent: a run that ends at a price step loses next to nothing by compacting",
+          "[agent][compact]") {
+    // Nobody knows that a run is about to end. One that ends with the request that would have been
+    // the last cheap one pays for a rewrite; from the first dear request on it is paid back.
+    const auto run = [](int steps, std::int64_t known) {
+        DearPrompt r;
+        r.steps = steps;
+        r.dear_from = known;
+        r.run();
+        return std::pair{r.usd, r.dear()};
+    };
+    int steps = 30;
+    while (run(steps + 1, 0).second == 0) {
+        ++steps;
+    }
+    const auto [spent, none] = run(steps, DearPrompt::kStep); // unaware: every request was cheap
+    CHECK(none == 0);
+    CHECK(spent < run(steps, 0).first + 0.005);
+    CHECK(run(steps + 1, DearPrompt::kStep).first < run(steps + 1, 0).first);
+    CHECK(run(steps + 5, DearPrompt::kStep).first * 1.4 < run(steps + 5, 0).first);
+}
+
+TEST_CASE("agent: where a long prompt is dear, a step's output is a share of the cheap part",
+          "[agent][compact]") {
+    // Failure first: a share of the million-token window is 400 KB. One such step passed the price
+    // step by itself, and the compaction that was due then dropped the result unread.
+    DearPrompt r;
+    r.steps = 1;
+    r.result = 90'000;
+    r.run();
+    REQUIRE(r.asked.size() == 2);
+    CHECK_FALSE(r.asked.back().summary);
+    CHECK(r.asked.back().tokens < 30'000);
+    CHECK(all_text(r.model.requests().back().messages).contains("run 1 t"));
+}
+
+namespace {
+
 // Five reads of one file, 50 KB each, on a 100k window: past half the threshold, below it.
 struct RereadRig {
     FakeProvider model;
@@ -1457,6 +1678,59 @@ TEST_CASE("summary: on the agent's model it sends the agent's tools, system and 
             CHECK(summary->tools.empty());
             CHECK_FALSE(summary->cache); // nothing on another model reads that cache
         }
+    }
+}
+
+TEST_CASE("summary: it reads the history as the vendor has it cached, not with results elided",
+          "[agent][compact]") {
+    // Eliding old results first moves the prefix at the oldest of them: the summary then pays the
+    // full price for a context that a tenth of it would have read.
+    for (const bool same : {true, false}) {
+        INFO("compact model is the agent's: " << same);
+        FakeProvider model;
+        FakeTools tools;
+        RecordingObserver obs;
+        TempDir dir;
+        tools.add(
+            "read",
+            [](const auto& c, const auto&) { return ok(c, std::string(8'000, 'r')); },
+            true);
+        for (int i = 0; i < 13; ++i) { // three steps older than what elision keeps
+            model.push(calls({call(std::format("r{}", i), "read", {{"path", std::to_string(i)}})}));
+        }
+        model.respond([](const lol::provider::Request& req) {
+            return FakeProvider::Reply(
+                say(last_text(req).contains("SUMMARISE") ? "summary" : "done"));
+        });
+        run_async([&](auto ex) {
+            return [](auto ex2,
+                      FakeProvider& m,
+                      FakeTools& t,
+                      RecordingObserver& o,
+                      TempDir& d,
+                      bool on_same) -> asio::awaitable<void> {
+                Compactor compactor(m, on_same ? "main" : "cheap", "SUMMARISE", 0);
+                AgentSpec spec;
+                spec.models = {"main"};
+                spec.window = 200'000;
+                spec.max_tokens = 32'000;
+                Agent agent(
+                    ex2,
+                    spec,
+                    Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+                (void)co_await agent.run("read them all");
+                auto compacted = co_await agent.compact_now();
+                REQUIRE(compacted);
+            }(ex, model, tools, obs, dir, same);
+        });
+        const auto reqs = model.requests();
+        REQUIRE(reqs.size() == 15);
+        const auto& last = reqs[13].messages;
+        const auto& summary = reqs[14].messages;
+        REQUIRE(last_text(summary).contains("SUMMARISE"));
+        REQUIRE(summary.size() > last.size());
+        const bool as_sent = std::equal(last.begin(), last.end(), summary.begin());
+        CHECK(as_sent == same); // another model has nothing cached: the shorter history is cheaper
     }
 }
 

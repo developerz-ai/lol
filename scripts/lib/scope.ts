@@ -19,6 +19,10 @@ export interface TidyInputs {
   readonly sources: ReadonlyMap<string, string>;
 }
 
+/** CI's nightly or a run by hand (`gh workflow run ci.yml`): the [nightly] test cases run too. */
+export const isNightly = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  ['schedule', 'workflow_dispatch'].includes(env['GITHUB_EVENT_NAME'] ?? '');
+
 /**
  * How much clang-tidy checks: LOL_TIDY=all|changed wins; CI's nightly (schedule) run checks
  * everything; a push to main checks what its merge changed against HEAD^1, which saves the merge's
@@ -37,9 +41,10 @@ export function tidyScopeKind(
 }
 
 /**
- * The .cpp files clang-tidy checks: every one for 'all'; on a branch the changed .cpp files plus
- * every .cpp that includes a changed header (through other headers too); every one again when a
- * global input changed or was deleted, or when there is no base to diff against.
+ * The .cpp files a change puts in question: every one for 'all'; on a branch the changed .cpp files
+ * plus every .cpp that includes a changed header (through other headers too); every one again when a
+ * global input changed or was deleted, or when there is no base to diff against. The caller drops
+ * those clang-tidy does not check (isLinted).
  */
 export function tidyScope(i: TidyInputs): string[] {
   const all = [...i.sources.keys()].filter((f) => f.endsWith('.cpp')).sort();
@@ -48,6 +53,10 @@ export function tidyScope(i: TidyInputs): string[] {
   const cxx = i.changed.filter((f) => /^(src|tests|bench)\/.*\.[ch]pp$/.test(f));
   return includers(cxx, i.sources);
 }
+
+/** A source clang-tidy checks: not boost_impl.cpp, which only compiles Boost's own implementation. */
+export const isLinted = (file: string): boolean =>
+  file.endsWith('.cpp') && file !== 'src/boost_impl.cpp';
 
 /** "k/n" → [k, n], or undefined unless 1 <= k <= n. */
 export function parseShard(text: string): [number, number] | undefined {

@@ -1,21 +1,26 @@
-done · 41m · 1.2M tok (subs 860k) · $6.10 · 2 PRs merged
 decided   Page style?: match the docs (default)
+deferred  Windows console colors: no Windows CI runner yet
+verified  cmake --build build && ctest · lol -p smoke
 changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
-verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
 PRs       #12 merged · #13 merged
-deferred  Windows console colors: no Windows CI runner yet
-\e[32mdone · 41m · 1.2M tok (subs 860k) · $6.10 · 2 PRs…\e[39m
-\e[1mdecided   \e[22mPage style?: match the docs (default)
-\e[1mchanged   \e[22msrc/tui/status.cpp, src/core/usage.cpp
-          (+312 −40, 9 files)
-\e[1mverified  \e[22mcmake --build build && ctest (green) ·
-          lol -p smoke (exit 0)
+done · 2 PRs merged · 41m · $6.10 · 1.2M tok (subs 860k)
+\e[1mdecided\e[22m
+  Page style?: match the docs (default)
+\e[1mdeferred\e[22m
+  Windows console colors: no Windows CI
+    runner yet
+\e[1mverified\e[22m
+  cmake --build build && ctest
+  lol -p smoke
+\e[1mchanged\e[22m
+  src/tui/status.cpp, src/core/usage.cpp
+    (+312 −40, 9 files)
 \e[1mPRs       \e[22m#12 merged · #13 merged
-\e[1mdeferred  \e[22mWindows console colors: no Windows CI
-          runner yet
-stopped: Esc · 41m · 1.2M tok (subs 860k)
-decided   Page style?: match the docs (default)
-changed   src/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
-verified  cmake --build build && ctest (green) · lol -p smoke (exit 0)
-PRs       #12 open
-deferred  Windows console colors: no Windows CI runner yet
+\e[32mdone · 2 PRs merged · 41m · $6.10 · 1.2M tok…\e[39m
+\e[1mdecided   \e[22mPage style?: match the docs (default)
+\e[1mdeferred  \e[22mWindows console colors: no Windows CI runner yet
+\e[1mverified  \e[22mcmake --build build && ctest · lol -p smoke
+\e[1mchanged   \e[22msrc/tui/status.cpp, src/core/usage.cpp (+312 −40, 9 files)
+\e[1mPRs       \e[22m#12 open https://github.com/acme/shop/pull/12
+\e[31m\e[1mfailed    \e[22m\e[39mmake lint (exit 2)
+\e[1mstopped: Esc · 1 PR open · 41m · 1.2M tok (subs 860k)\e[22m

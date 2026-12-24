@@ -2,11 +2,11 @@
 
 #include "lol/app/log.hpp"
 #include "lol/config/scratchpad.hpp"
+#include "lol/os/process.hpp"
 
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -99,9 +99,9 @@ constexpr std::size_t kLine = PIPE_BUF;
         (void)::dup2(null, 1);
         (void)::dup2(null, 2);
     }
-    // The raw syscall, like tools/process.cpp: a kernel before 5.9 has none, and another guard's
-    // pipe left open here would keep that guard from ever seeing EOF.
-    if (::syscall(SYS_close_range, 5U, ~0U, 0U) != 0) {
+    // A kernel before 5.9 has none, and another guard's pipe left open here would keep that guard
+    // from ever seeing EOF.
+    if (os::close_range(5U, ~0U) != 0) {
         close_from(5);
     }
     if (!tty) {
@@ -166,7 +166,8 @@ constexpr std::size_t kLine = PIPE_BUF;
                     pad_fd = ::open(pad.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                     struct stat st{};
                     if (pad_fd >= 0 &&
-                        (::fstat(pad_fd, &st) != 0 || st.st_dev != dev || st.st_ino != ino)) {
+                        (::fstat(pad_fd, &st) != 0 ||
+                         static_cast<std::uint64_t>(st.st_dev) != dev || st.st_ino != ino)) {
                         (void)::close(pad_fd);
                         pad_fd = -1;
                     }
@@ -235,7 +236,7 @@ std::string errno_text(std::string_view what) {
 std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::milliseconds grace,
                                                              std::optional<termios> terminal) {
     std::array<int, 2> raw{};
-    if (::pipe2(raw.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(raw.data(), O_CLOEXEC) != 0) {
         return std::unexpected(errno_text("guard pipe"));
     }
     // With stdin, stdout or stderr closed, pipe2 hands out 0..2: the child's /dev/null
@@ -267,7 +268,7 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
     // Signals wait until the child ignores them: a TERM right at the start must not end it.
     sigset_t all{};
     sigset_t was{};
-    ::sigfillset(&all);
+    sigfillset(&all);
     ::pthread_sigmask(SIG_BLOCK, &all, &was);
     const pid_t pid = ::fork();
     if (pid == 0) {

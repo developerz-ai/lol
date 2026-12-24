@@ -19,7 +19,7 @@ export const cleanLine = (raw: string): string =>
 export const CAUSE_CAP = 40;
 const WIDTH = 240;
 
-const COMPILER = /^\S+?:\d+(?::\d+)?: (?:fatal )?error: /;
+const COMPILER = /^\S+?:\d+(?::\d+)?: (?:fatal |internal compiler )?error: /;
 const CATCH_FAILED = /^\S+?:\d+: FAILED:$/;
 const CATCH_ASSERT = /^[A-Z_]+\(.*\)$/;
 /** What ends an expansion besides its blank line: the next section of the block, a rule, a stage. */
@@ -63,6 +63,8 @@ export class Causes {
   private catchGroup: { group: Group; left: number; expansion: boolean } | undefined;
   private sanitizer: { group: Group; frames: string[]; lol: string[]; left: number } | undefined;
   private inCtest: Group | undefined;
+  /** The indented lines just read: before a red stage's verdict they are bin/check's digest of it. */
+  private digest: string[] = [];
   stage = '';
   /** The log's last lines (clipped), for a job whose cause no extractor recognised. */
   private readonly last: string[] = [];
@@ -90,13 +92,23 @@ export class Causes {
   }
 
   push(raw: string): void {
-    const text = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '').trim();
+    const line = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '');
+    const text = line.trim();
     if (text !== '') {
       this.last.push(clip(text));
       if (this.last.length > TAIL) this.last.shift();
     }
     if (this.followCatch(text) || this.followSanitizer(text) || this.followCtest(text)) return;
-    if (STAGE.test(text)) this.stage = text;
+    if (STAGE.test(text)) {
+      this.stage = text;
+      // A stage whose output no extractor knows (the public tree, biome, a linter): its own digest.
+      if (this.stored === 0) {
+        const [head, ...rest] = this.digest;
+        const group = head === undefined ? undefined : this.open(head);
+        if (group !== undefined) for (const l of rest) this.add(group, l);
+      }
+    }
+    this.digest = line.startsWith('  ') ? [...this.digest, text].slice(-GROUP_CAP) : [];
     if (GH_ERROR.test(text)) {
       this.open(text.replace(GH_ERROR, ''));
       return;

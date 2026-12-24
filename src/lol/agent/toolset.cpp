@@ -58,6 +58,12 @@ bool ToolSet::visible(std::string_view name) const {
     return allow_.empty() || allow_.contains(key);
 }
 
+bool ToolSet::offers(std::string_view name) const {
+    const auto is = [name](const provider::ToolDef& def) { return def.name == name; };
+    return visible(name) && (std::ranges::any_of(base_defs_, is) ||
+                             std::ranges::any_of(local_, is, &LocalTool::def));
+}
+
 const LocalTool* ToolSet::local(std::string_view name) const {
     const auto key = fold(name);
     auto it =
@@ -112,24 +118,24 @@ boost::asio::awaitable<CallOutcome> ToolSet::call(const provider::ToolCall& aske
     if (auto why = refused_.find(fold(asked.name)); why != refused_.end()) {
         co_return CallOutcome{provider::ToolResult{asked.id, why->second, true}};
     }
-    std::vector<std::string> callable;
-    for (auto& d : defs()) {
-        callable.push_back(std::move(d.name));
-    }
-    // What the base came to offer since (the first MCP server, added during the run) is called by
-    // name at once: the list the model sees stays as it is until the next run.
-    for (auto& d : base_.defs()) {
-        if (visible(d.name) &&
-            !std::ranges::contains(base_defs_, d.name, &provider::ToolDef::name)) {
+    std::optional<provider::ToolCall> renamed;
+    if (!offers(asked.name)) {
+        std::vector<std::string> callable;
+        for (auto& d : defs()) {
             callable.push_back(std::move(d.name));
         }
-    }
-    const auto meant = tools::meant_name(callable, asked.name);
-    if (!meant) {
-        co_return refusal(asked, callable);
-    }
-    std::optional<provider::ToolCall> renamed;
-    if (*meant != asked.name) {
+        // What the base came to offer since (the first MCP server, added during the run) is called
+        // by name at once: the list the model sees stays as it is until the next run.
+        for (auto& d : base_.defs()) {
+            if (visible(d.name) &&
+                !std::ranges::contains(base_defs_, d.name, &provider::ToolDef::name)) {
+                callable.push_back(std::move(d.name));
+            }
+        }
+        const auto meant = tools::meant_name(callable, asked.name);
+        if (!meant) {
+            co_return refusal(asked, callable);
+        }
         renamed = asked;
         renamed->name = *meant;
     }

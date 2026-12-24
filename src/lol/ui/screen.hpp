@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/ui/error.hpp"
+#include "lol/ui/links.hpp"
 #include "lol/ui/style.hpp"
 
 #include <chrono>
@@ -57,6 +58,10 @@ public:
 
     // How large the terminal is right now; nullopt when it does not say.
     [[nodiscard]] virtual std::optional<Size> size() const { return std::nullopt; }
+
+    // How often lol was stopped (`kill -STOP`) while another program, the shell, could write to the
+    // terminal, and went on: each time the cursor is where that one left it.
+    [[nodiscard]] virtual std::size_t taken() const { return 0; }
 };
 
 inline constexpr std::size_t kPreviewMaxRows = 6;
@@ -73,6 +78,7 @@ public:
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
         bool asks = true; // the line editor hands on what the terminal answers (cursor_at)
         std::chrono::milliseconds min_frame{100};
+        Links links{}; // of the lines in the scrollback
     };
 
     // NOLINTEND(readability-redundant-member-init)
@@ -95,6 +101,9 @@ public:
     // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
     // open() they wait for it.
     [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines);
+
+    // From now on `name` (`#12`) in a printed line is a link to `url`.
+    void learn_link(std::string name, std::string url);
 
     // Replaces the preview rows (the open markdown block); painted by the next tick().
     void set_preview(std::span<const std::string> lines);
@@ -181,7 +190,10 @@ private:
     [[nodiscard]] std::expected<void, Error> update(std::span<const std::string> committed);
     [[nodiscard]] std::expected<void, Error> paint_locked();
     [[nodiscard]] Size window() const;
+    // Whether the window changed size since the last look, or another program had the terminal:
+    // then redraw() has to be next, as it takes note of where the cursor went.
     bool resized();
+    bool taken();
     [[nodiscard]] std::expected<void, Error> give_rows(std::size_t rows);
     [[nodiscard]] Cell input_cursor() const;
     [[nodiscard]] std::size_t cursor_down() const;
@@ -197,6 +209,10 @@ private:
     // wrap, drop and pull back rows each in their way: until the terminal says where the cursor is,
     // everything is drawn from there.
     bool placed_ = false;
+    // Another program wrote to the terminal: the next redraw() starts at the cursor, on what may
+    // still stand there and below.
+    bool over_other_ = false;
+    std::size_t taken_ = 0;          // Sink::taken() at the last look
     std::vector<std::string> early_; // printed before open()
 
     // Geometry of what is on screen now.

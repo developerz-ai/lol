@@ -12,6 +12,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <cstddef>
@@ -188,6 +189,75 @@ TEST_CASE("router: a usage limit parks until the reset, then resumes", "[provide
     CHECK(std::ranges::fold_left(w.clock.sleeps, milliseconds{0}, std::plus{}) ==
           std::chrono::hours{1});
     CHECK(w.transport.requests.size() == 2); // no retries burned on the limit
+}
+
+TEST_CASE("router: a balance other requests still hold is waited for, not the end of a run",
+          "[provider][router]") {
+    // Failure first: with several agents at work OpenRouter's 402 ended them all, credit or not.
+    World w;
+    w.transport.push_fixture("openrouter/402-in-flight.http");
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.second, "glm"}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.clock.sleeps == std::vector<milliseconds>{seconds{5}}); // as told
+    CHECK(w.listener.parks.empty());
+}
+
+TEST_CASE("router: a spending cap goes to the next model, or ends the call, and is not asked again",
+          "[provider][router]") {
+    struct Case {
+        unsigned status;
+        const char* body;
+    };
+
+    const auto c = GENERATE(
+        // platform.claude.com/docs/en/api/rate-limits
+        Case{
+            400,
+            R"({"type":"error","error":{"type":"invalid_request_error","message":"You have )"
+            R"(reached your specified API usage limits. You will regain access on 2027-01-01."}})"},
+        Case{
+            429,
+            R"({"type":"error","error":{"type":"rate_limit_error","message":"You have reached )"
+            R"(your enforced usage limit.","details":{"error_code":"enforced_spend_limit_reached"}}})"},
+        // developers.openai.com/api/docs/guides/error-codes
+        Case{429, R"({"error":{"message":"x","code":"api_key_spend_limit_exceeded"}})"},
+        Case{429, R"({"error":{"message":"x","code":"organization_usage_limit_exceeded"}})"},
+        Case{429, R"({"error":{"message":"x","code":"billing_not_active"}})"},
+        // openrouter.ai/docs/api_reference/limits
+        Case{403,
+             R"({"error":{"code":403,"message":"x","metadata":)"
+             R"({"limit_source":"openrouter_workspace_budget"}}})"});
+    CAPTURE(c.status, c.body);
+    World w;
+    w.transport.push(response(c.status, c.body));
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.listener.failovers == std::vector{std::to_string(c.status) + " → openrouter"});
+    CHECK(w.clock.sleeps.empty());
+
+    World alone;
+    alone.transport.push(response(c.status, c.body));
+    auto single = alone.router({{&alone.first, "glm"}});
+    CHECK_FALSE(run(single.stream(hello(), sink)).has_value());
+    CHECK(alone.transport.requests.size() == 1);
+}
+
+TEST_CASE("router: a 429 the server says not to repeat is not repeated; a 5xx is an outage",
+          "[provider][router]") {
+    World w;
+    w.transport.push(response(429, "over the limit by itself", {{"x-should-retry", "false"}}));
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    CHECK_FALSE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.transport.requests.size() == 1);
+
+    w.transport.push(response(503, "busy", {{"x-should-retry", "false"}}));
+    w.transport.push_fixture("zai/text.sse");
+    CHECK(run(router.stream(hello(), sink)).has_value());
 }
 
 TEST_CASE("router: an empty balance is no quota window, whatever its headers say",
@@ -973,7 +1043,8 @@ TEST_CASE("router: an agent that waited past five minutes gets hour-long cache m
     request.agent = "main";
     RecordingSink sink;
     REQUIRE(run(router.stream(request, sink)).has_value());
-    w.clock.advance(std::chrono::minutes{3});
+    // Still cached after four and a half: another mark now would write all of it again.
+    w.clock.advance(std::chrono::seconds{270});
     REQUIRE(run(router.stream(request, sink)).has_value());
     w.clock.advance(std::chrono::minutes{6});
     REQUIRE(run(router.stream(request, sink)).has_value());

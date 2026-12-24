@@ -118,7 +118,7 @@ OwnOutput::OwnOutput() {
     for (const int fd : {STDOUT_FILENO, STDERR_FILENO}) {
         struct stat st{};
         if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-            files_.push_back({.device = st.st_dev, .inode = st.st_ino});
+            files_.push_back({.device = static_cast<std::uint64_t>(st.st_dev), .inode = st.st_ino});
         }
     }
 }
@@ -126,7 +126,8 @@ OwnOutput::OwnOutput() {
 bool OwnOutput::holds(const fs::path& file) const {
     struct stat st{};
     return !files_.empty() && ::lstat(file.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
-           std::ranges::contains(files_, Id{.device = st.st_dev, .inode = st.st_ino});
+           std::ranges::contains(
+               files_, Id{.device = static_cast<std::uint64_t>(st.st_dev), .inode = st.st_ino});
 }
 
 std::int64_t wall_clock_ns() {

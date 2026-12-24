@@ -1,3 +1,4 @@
+#include "lol/os/places.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/state.hpp"
 
@@ -453,12 +454,13 @@ TEST_CASE("write_target resolves a symlinked directory before `..`, as the kerne
 }
 
 TEST_CASE("resolve expands only ~ and ~/, never a name that starts with ~", "[tools][state]") {
-    const lol::test::ScopedEnv env({{"HOME", "/tmp/lol-home"}});
+    const auto home = std::filesystem::path(lol::os::kTmp) / "lol-home";
+    const lol::test::ScopedEnv env({{"HOME", home.c_str()}});
     lol::test::ToolHarness h;
     const auto ctx = h.ctx();
     CHECK(ctx.resolve("~notes") == h.dir.path() / "~notes");
-    CHECK(ctx.resolve("~") == std::filesystem::path("/tmp/lol-home"));
-    CHECK(ctx.resolve("~/a/b.txt") == std::filesystem::path("/tmp/lol-home/a/b.txt"));
+    CHECK(ctx.resolve("~") == home);
+    CHECK(ctx.resolve("~/a/b.txt") == home / "a/b.txt");
     CHECK(ctx.resolve("rel.txt") == h.dir.path() / "rel.txt");
 }
 

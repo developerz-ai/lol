@@ -22,6 +22,7 @@ constexpr std::string_view kEraseBelow = "\x1b[J";
 constexpr std::string_view kEraseLine = "\x1b[2K";
 constexpr std::string_view kUnder = "\r\n";
 constexpr std::string_view kAskCursor = "\x1b[6n";
+constexpr std::string_view kMarkPastes = "\x1b[?2004h";
 
 std::string cup(std::size_t row, std::size_t col) {
     return std::format("\x1b[{};{}H", row, col);
@@ -221,10 +222,16 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
     if (placed_ && cursor == Cursor::keep) {
         out += kSave;
     }
-    out += placed_ ? erase_from(top) : erase_up(down);
+    if (std::exchange(over_other_, false)) {
+        out += "\r" + std::string{kSave} + std::string{kEraseLine} + move_rows(1) +
+               std::string{kEraseBelow} + std::string{kRestore};
+        out += options_.asks ? kMarkPastes : ""; // a shell turns them off
+    } else {
+        out += placed_ ? erase_from(top) : erase_up(down);
+    }
     const auto lines = lines_of(committed, options_.size.cols);
     for (const auto& [line, _] : lines.all) {
-        out += line;
+        out += options_.links.linked(line);
         out += kUnder;
     }
     auto frame = shown_frame(shown);
@@ -309,7 +316,7 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
             out += erase(at + i);
         }
         out += cup(top + at, 1);
-        out += line;
+        out += options_.links.linked(line);
         at += height;
     }
     auto preview = shown_preview(shown);
@@ -395,6 +402,11 @@ std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
     return update(safe);
 }
 
+void Screen::learn_link(std::string name, std::string url) {
+    const std::scoped_lock lock{mutex_};
+    options_.links.learn(std::move(name), std::move(url));
+}
+
 void Screen::set_preview(std::span<const std::string> lines) {
     const std::scoped_lock lock{mutex_};
     std::vector<std::string> rows;
@@ -451,7 +463,8 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
     }
     const bool moved = resized();
     const bool pending = layout_dirty_ || shown_frame(fit()) != drawn_frame_ ||
-                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_;
+                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_ ||
+                         title_moved_;
     // A new size is drawn at once: the next one is told from what is on the screen by then.
     if (!moved && (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame))) {
         return false;
@@ -554,14 +567,33 @@ void Screen::cursor_at(std::size_t row) {
     }
 }
 
-// Whether the window changed size since the last look; then the layout has to follow, and redraw()
-// has to be next: it takes note of where the cursor went.
-bool Screen::resized() {
-    const auto size = window();
-    if (size == options_.size) {
+// lol was stopped, and a shell wrote where its cursor is now: what lol drew stays above that, and
+// the live area is drawn anew from there, as on a terminal lol just came to.
+bool Screen::taken() {
+    const auto times = sink_.taken();
+    if (times == std::exchange(taken_, times) || !open_) {
         return false;
     }
-    if (open_) {
+    drawn_height_ = 0;
+    drawn_block_top_ = 0;
+    drawn_frame_.clear();
+    drawn_preview_.clear();
+    cursor_down_ = 0;
+    asked_ = 0; // an answer still owed went to the shell
+    placed_ = false;
+    over_other_ = true;
+    layout_dirty_ = true;
+    title_moved_ = true; // the shell has its own
+    return true;
+}
+
+bool Screen::resized() {
+    const bool anew = taken();
+    const auto size = window();
+    if (size == options_.size) {
+        return anew;
+    }
+    if (open_ && !anew) {
         cursor_down_ = cursor_down_at(size.cols);
         placed_ = false;
         layout_dirty_ = true;

@@ -14,7 +14,8 @@ namespace {
 // A request body that sent every parameter a 400 can refuse.
 constexpr std::string_view kSentAll =
     R"({"max_tokens":1,"max_completion_tokens":1,"stream_options":{},"role":"developer",)"
-    R"("prompt_cache_key":"k","reasoning_effort":"high","reasoning":{},"reasoning_content":"x",)"
+    R"("prompt_cache_key":"k","prompt_cache_options":{},"reasoning_effort":"high","reasoning":{},)"
+    R"("reasoning_content":"x",)"
     R"("thinking":{},"enable_thinking":true,"cache_control":{}})";
 
 } // namespace
@@ -49,6 +50,9 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
     no_developer.developer_role = false;
     auto no_cache_key = openai;
     no_cache_key.prompt_cache_key = false;
+    no_cache_key.cache_options = false; // no later request sends one
+    auto no_cache_options = openai;
+    no_cache_options.cache_options = false;
     auto no_effort = generic;
     no_effort.thinking = ThinkingFormat::none;
     auto no_or_reasoning = openrouter;
@@ -79,6 +83,7 @@ TEST_CASE("learn_from_400 flips the flag the body names", "[provider][quirks]") 
              openai,
              no_developer},
         Case{"Unknown parameter: 'prompt_cache_key'.", openai, no_cache_key},
+        Case{"Unknown parameter: 'prompt_cache_options'.", openai, no_cache_options},
         Case{"Unrecognized request argument supplied: reasoning_effort", generic, no_effort},
         Case{"reasoning is not supported for this model", openrouter, no_or_reasoning},
         Case{"Invalid request: reasoning_content is not allowed in messages", zai, no_replay},
@@ -151,6 +156,25 @@ TEST_CASE("learn_from_400 never turns replay off when the body asks for the reas
         kSentAll,
         q));
     CHECK(q == before);
+}
+
+TEST_CASE("the GPT models that charge for what they write to the cache", "[provider][quirks]") {
+    for (const auto* model :
+         {"gpt-5.6", "gpt-5.6-sol", "openai/gpt-6-luna", "gpt-6.2-sol", "gpt-10"}) {
+        CAPTURE(model);
+        CHECK(pays_to_cache(model));
+    }
+    for (const auto* model : {"gpt-5",
+                              "gpt-5.4",
+                              "gpt-4o",
+                              "openai/gpt-oss-120b",
+                              "gpt-",
+                              "claude-opus-5-5",
+                              "o3",
+                              ""}) {
+        CAPTURE(model);
+        CHECK_FALSE(pays_to_cache(model));
+    }
 }
 
 TEST_CASE("host defaults", "[provider][quirks]") {

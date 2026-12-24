@@ -51,6 +51,9 @@ struct Request {
     // How the model list says this model takes thinking (Anthropic format); the router sets it per
     // target. Unset: a form learned from a 400, else the model's name decides.
     std::optional<ThinkingForm> thinking_form{};
+    // What `model` is where a gateway says so and the id does not (ModelInfo::stands_for): which
+    // quirks, cache marks and thinking it takes goes by this name. The router sets it per target.
+    std::string stands_for{};
     // The session's random secret (the store keeps it, Sessions::secret). The provider layer turns
     // it into session_key(secret, host, agent) for the host it calls: the `x-session-id` header,
     // and `prompt_cache_key` where the quirk allows. Empty: no session header.

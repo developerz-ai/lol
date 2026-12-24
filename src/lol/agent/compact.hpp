@@ -38,6 +38,9 @@ struct CompactPolicy {
 // they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
 inline constexpr std::int64_t kBigWindow = 500'000;
 inline constexpr double kBigWindowRatio = 0.60;
+// Where a longer prompt costs more, all of it (ModelLimits::dear_from), it compacts this much (in
+// %) before that: room for the summary's own request, and little to lose if the run ends here.
+inline constexpr std::int64_t kBeforeDearPercent = 3;
 inline constexpr std::int64_t kKeepVerbatimTokens = 20'000;
 inline constexpr std::size_t kElideAfterTurns = 10;
 // A hand-over compacts from here on; below, the summary costs more than it saves (contracts § 11).
@@ -49,14 +52,19 @@ inline constexpr std::int64_t kSummaryFloor = 1'000;
 // The shares below are of the compaction threshold, not of the window, so on a big window they
 // still come before the compaction they lead up to.
 // After a compaction the history should sit below this share of the threshold (in %): above it,
-// the next turns would compact again at once, so tool output is elided harder instead.
+// the next turns would compact again at once. So elision alone is enough only below it (each one
+// writes the cache anew), and past it after a summary, tool output is elided harder.
 inline constexpr std::int64_t kAfterCompactPercent = 60;
 // From this share of the threshold (in %), superseded and stale reads are elided early.
 inline constexpr std::int64_t kEarlyElidePercent = 50;
 
-// Tokens at which this window compacts; nullopt = never (`off`).
-[[nodiscard]] std::optional<std::int64_t>
-compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output);
+// Tokens at which this window compacts; nullopt = never (`off`). `dear_from`: the prompt size from
+// which the model's price is higher for the whole request, 0 = one price. A percentage the user
+// set stands as it is.
+[[nodiscard]] std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
+                                                            std::int64_t window,
+                                                            std::int64_t max_output,
+                                                            std::int64_t dear_from = 0);
 
 // History size in tokens: the last reported usage plus ~4 bytes/token for what came after.
 [[nodiscard]] std::int64_t estimate_tokens(const provider::Messages& history);
@@ -118,9 +126,12 @@ struct Pins {
     [[nodiscard]] std::string goal_with_user_lines() const;
 };
 
-// Each line the user typed in `text`, as render_mail wrote it onto a tool result, joined by
-// newlines; empty when there is none. Elision keeps them: they are part of the goal.
-[[nodiscard]] std::string user_lines_in(std::string_view text);
+// What of a tool result outlives it, joined by newlines; empty when nothing does. The lines the
+// user typed, as render_mail wrote them onto it, are part of the goal; the rules of a directory
+// hold as long as the work there.
+[[nodiscard]] std::string lasting_in(std::string_view text);
+// How the rules of the directory a call touched begin, in a reminder behind its result.
+inline constexpr std::string_view kPathRules = "Instructions for this path:\n";
 
 // What a compaction pins beyond the goal, asked again at every one: a long run's plan, the work
 // done and its PRs change between compactions, and a stale pin misleads more than none.
@@ -201,12 +212,16 @@ public:
     // model the summary sends the same system, tools and thinking, so the history before it is a
     // cache read; on another model nothing of it is cached, so no cache mark is sent.
     // `on_switch`: told when another model of the list stands in (failover_notice).
+    // `as_sent`: the history before results were elided for this compaction, while the vendor has
+    // it cached: the same model reads it for the summary, ten times cheaper than the rewritten one,
+    // less the last exchange (no request has sent that) when `keep` holds it; empty: `history`.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>
     summarise(provider::Messages& history,
               const provider::Request& like,
               const Pins& pins,
               std::int64_t keep = kKeepVerbatimTokens,
-              OnSwitch on_switch = {});
+              OnSwitch on_switch = {},
+              provider::Messages as_sent = {});
 
     // Between runs, with no agent: only the system prompt is known.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, Failure>>

@@ -1,5 +1,7 @@
 #include "lol/tools/index_git.hpp"
 
+#include "lol/tools/fs.hpp"
+#include "lol/tools/lru.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/services.hpp"
 #include "lol/tools/state.hpp"
@@ -9,6 +11,9 @@
 #include <chrono>
 #include <expected>
 #include <format>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -151,8 +156,57 @@ std::vector<std::string> parse_generated(std::string_view check_attr_z) {
     return out;
 }
 
+namespace {
+
+// What the answer for one root was read from. Nested .gitattributes are not looked at: they decide
+// only whether vendored code counts as generated, and the next change of the index asks again.
+struct Stamps {
+    std::optional<FileStamp> index;
+    std::optional<FileStamp> attributes;
+    bool operator==(const Stamps&) const = default;
+};
+
+// The last answers, each good while the index it was read from has not changed: git reads all of it
+// to answer, a third of a second of every search in a repository of 200,000 files.
+class Answers {
+public:
+    std::shared_ptr<const search::Tracked> find(const std::filesystem::path& root,
+                                                const Stamps& now) {
+        const std::scoped_lock lock(m_);
+        const auto* const last = answers_.touch(root.native());
+        return last != nullptr && last->first == now ? last->second : nullptr;
+    }
+
+    void keep(const std::filesystem::path& root,
+              const Stamps& read_from,
+              std::shared_ptr<const search::Tracked> tracked) {
+        const std::scoped_lock lock(m_);
+        answers_.put(root.native(), {read_from, std::move(tracked)});
+    }
+
+private:
+    std::mutex m_;
+    Lru<std::pair<Stamps, std::shared_ptr<const search::Tracked>>> answers_{64};
+};
+
+Answers& answers() {
+    static Answers all;
+    return all;
+}
+
+} // namespace
+
 asio::awaitable<std::expected<std::shared_ptr<const search::Tracked>, std::string>>
 tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
+    const auto top = search::enclosing_repo(root);
+    if (top.empty()) {
+        co_return nullptr; // outside a repo, and no git asked
+    }
+    const Stamps stamps{.index = stamp_of(search::git_dir(top) / "index"),
+                        .attributes = stamp_of(top / ".gitattributes")}; // before git reads them
+    if (auto known = answers().find(root, stamps)) {
+        co_return known;
+    }
     std::vector<std::string> args{"ls-files", "-z", "--"};
     for (const auto name : search::prunable_names()) {
         args.push_back(std::format(":(glob)**/{}/**", name));
@@ -230,7 +284,9 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
             }
         }
     }
-    co_return std::make_shared<const search::Tracked>(std::move(tracked));
+    auto answer = std::make_shared<const search::Tracked>(std::move(tracked));
+    answers().keep(root, stamps, answer);
+    co_return answer;
 }
 
 std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {

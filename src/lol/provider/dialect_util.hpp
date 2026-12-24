@@ -138,9 +138,35 @@ inline constexpr std::chrono::milliseconds kFirstByte{std::chrono::minutes{10}};
     return model.find("claude") != std::string_view::npos;
 }
 
+// The model a request goes to, by the name that says what it is (Endpoint::stands_for).
+[[nodiscard]] inline std::string_view true_name(const Endpoint& endpoint, const Request& request) {
+    return endpoint.stands_for.empty() ? std::string_view{request.model} : endpoint.stands_for;
+}
+
 // The conversation's key at this endpoint's host (session_key.hpp); empty without a session.
 [[nodiscard]] inline std::string session_of(const Endpoint& endpoint, const Request& request) {
     return session_key(request.session_secret, host_of(endpoint.base_url), request.agent);
+}
+
+// OpenAI's own words on caching, in both of its formats. The key names who may read what was
+// written: an old model wants one per conversation, to find it again; a pays_to_cache() one finds
+// it by itself, so all agents of a session share theirs and a worker reads the prompt and the tools
+// the worker before it wrote. A one-shot request says that nothing is to be written.
+inline void add_cache_words(boost::json::object& body,
+                            const Endpoint& endpoint,
+                            const Request& request,
+                            std::string_view session) {
+    const auto& q = endpoint.quirks;
+    if (q.cache_options && pays_to_cache(true_name(endpoint, request))) {
+        if (!request.cache) {
+            body["prompt_cache_options"] = {{"mode", "explicit"}}; // and nothing is marked
+        } else if (!session.empty()) {
+            body["prompt_cache_key"] =
+                session_group(request.session_secret, host_of(endpoint.base_url));
+        }
+    } else if (q.prompt_cache_key && !session.empty()) {
+        body["prompt_cache_key"] = session;
+    }
 }
 
 // `session`: session_of(), sent as `x-session-id` when not empty (a host that does not know the

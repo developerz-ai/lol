@@ -29,7 +29,8 @@ namespace lol::app {
 
 // Process-wide settings every run needs before anything else (16-systems-tricks.md):
 // SIGPIPE ignored (a closed peer is an error code, not a dead lol) and RLIMIT_NOFILE raised to
-// the hard limit (many MCP servers + subagents + pooled sockets). Idempotent.
+// the hard limit (many MCP servers + subagents + pooled sockets); a program lol starts still gets
+// the one lol was started with. Idempotent.
 void harden_process();
 
 // The branch checked out in the checkout at `root`, read from its HEAD file: a git for it would

@@ -1,3 +1,4 @@
+#include "lol/os/places.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/look.hpp"
@@ -6,6 +7,7 @@
 #include "support/net_fakes.hpp"
 #include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
@@ -13,16 +15,20 @@
 #include <boost/asio/post.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 using namespace lol;
 using namespace std::chrono_literals;
@@ -86,6 +92,26 @@ void check_nothing_left(const Traces& traces, const std::filesystem::path& profi
 
 } // namespace
 
+namespace {
+
+constexpr const char* kNoneHere =
+    ": no browser can run on this machine, so do not try to get one: go on without, and say in "
+    "your report that nobody has seen the pages";
+
+// A `sudo` in `dir` that works without a password, or asks for one. Can the run install a browser
+// then?
+bool sudo_there(const lol::test::TempDir& dir, bool works) {
+    const auto exe =
+        test::put(dir,
+                  "sudo",
+                  works ? "#!/bin/sh\n[ \"$*\" = '-n true' ]\n"
+                        : "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n");
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    return works || ::geteuid() == 0 || !lol::os::kBrowserNeedsRoot;
+}
+
+} // namespace
+
 TEST_CASE("look: the page as text first, then the picture, and nothing left behind",
           "[tools][web][look]") {
     lol::test::TempDir dir;
@@ -145,6 +171,33 @@ TEST_CASE("look: phone width is a mobile viewport", "[tools][web][look]") {
     CHECK(phone);
 }
 
+TEST_CASE("look: the machine's own browser reads a page and draws it", "[tools][web][look][slow]") {
+    const auto exe = tools::web::find_browser();
+    if (exe.empty()) {
+        SKIP("no Chrome or Chromium on this machine");
+    }
+    const lol::test::net::FakeServer server([](const lol::test::net::Received&) {
+        return lol::test::net::Script{lol::test::net::Send{lol::test::net::http_response(
+            200, "<title>Shop</title><h1>Cart</h1><button>Pay</button>")}};
+    });
+    lol::test::TempDir dir;
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    const auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = exe, .profile_dir = profile, .hooks = traces.hooks(), .page_limit = 60s},
+                  server.url(),
+                  tools::web::kDesktop));
+    INFO((got ? "" : got.error()));
+    REQUIRE(got.has_value());
+    CHECK(got->title == "Shop");
+    CHECK(got->outline.contains("heading \"Cart\""));
+    CHECK(got->outline.contains("button \"Pay\""));
+    CHECK(got->png_base64.starts_with("iVBORw0KGgo"));
+    check_nothing_left(traces, profile);
+}
+
 TEST_CASE("look: a browser that exits at once says what it printed", "[tools][web][look]") {
     lol::test::TempDir dir;
     FakeDevTools devtools;
@@ -163,6 +216,29 @@ TEST_CASE("look: a browser that exits at once says what it printed", "[tools][we
     check_nothing_left(traces, profile);
 }
 
+TEST_CASE("look: a browser whose system libraries are missing says which, and the way out",
+          "[tools][web][look]") {
+    // As the loader prints it: Playwright's download on a machine without them.
+    const auto line = GENERATE(as<std::string>(),
+                               "chrome: error while loading shared libraries: libglib-2.0.so.0: "
+                               "cannot open shared object file: No such file or directory",
+                               "Error loading shared library libglib-2.0.so.0: No such file or "
+                               "directory (needed by chrome)");
+    lol::test::TempDir bin;
+    const auto exe = test::put(bin, "chromium", "#!/bin/sh\necho '" + line + "' >&2\nexit 127\n");
+    std::filesystem::permissions(exe, std::filesystem::perms::owner_all);
+    const bool rooted = sudo_there(bin, GENERATE(true, false));
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
+    test::ToolHarness h;
+    const auto r = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
+    CHECK(r.is_error);
+    CHECK(r.content == "## http://127.0.0.1:1/\nerror: " +
+                           tools::web::no_browser(
+                               "chrome cannot start: " + line, "install-deps chromium", rooted));
+}
+
 TEST_CASE("look: a page that never loads stops at the limit and kills the browser",
           "[tools][web][look]") {
     lol::test::TempDir dir;
@@ -179,6 +255,37 @@ TEST_CASE("look: a page that never loads stops at the limit and kills the browse
                                              tools::web::kDesktop));
     REQUIRE_FALSE(got.has_value());
     CHECK(got.error() == "chrome: http://127.0.0.1:1/ did not finish loading within 1 s");
+    check_nothing_left(traces, profile);
+}
+
+TEST_CASE("look: a page that stands still in an alert() is let go on", "[tools][web][look]") {
+    lol::test::TempDir dir;
+    const auto asked = dir.path() / "navigated";
+    FakeDevTools devtools(
+        {.answer_navigate = false, .on_navigate = [&asked] { std::ofstream(asked) << "yes"; }});
+    // Once the page is asked for, the browser says that it opened a dialog.
+    const auto exe = browser_script(
+        dir.path(),
+        devtools,
+        std::format(
+            R"((while [ ! -e '{}' ]; do sleep 0.02; done; printf '%s\0' )"
+            R"('{{"method":"Page.javascriptDialogOpening","params":{{}},"sessionId":"S1"}}' >&4) &)",
+            asked.string()));
+    Traces traces;
+    boost::asio::io_context ioc;
+    const auto profile = dir.path() / "profile";
+    const auto got = lol::test::net::run(
+        ioc,
+        look_once({.exe = exe, .profile_dir = profile, .hooks = traces.hooks(), .page_limit = 2s},
+                  "http://127.0.0.1:1/",
+                  tools::web::kDesktop));
+    CHECK_FALSE(got.has_value()); // this fake loads nothing: the answer is what is asked for
+    const auto calls = devtools.calls();
+    const auto answer = std::ranges::find_if(
+        calls, [](const auto& c) { return c.at("method") == "Page.handleJavaScriptDialog"; });
+    REQUIRE(answer != calls.end());
+    CHECK(answer->at("sessionId") == "S1");
+    CHECK(answer->at("params").at("accept") == true);
     check_nothing_left(traces, profile);
 }
 
@@ -225,16 +332,38 @@ TEST_CASE("look: the outline names roles, skips what is hidden and repeats no na
     CHECK(tools::web::ax_outline(nodes, 16) == "link \"Docs\"\n[outline cut at 0 KB]");
 }
 
-TEST_CASE("web look: no browser on the machine says how to get one", "[tools][web][look]") {
+TEST_CASE("look: the way to a browser names who can take it", "[tools][web][look]") {
+    CHECK(
+        tools::web::no_browser() ==
+        (lol::os::kBrowserNeedsRoot
+             ? "no Chrome or Chromium: as root, npx playwright install --with-deps chromium; "
+               "without root, use a browser MCP tool if you have one, else go on without a "
+               "browser and say so in your report"
+             : "no Chrome or Chromium: npx playwright install --with-deps chromium; or use a "
+               "browser MCP tool if you have one, else go on without a browser and say so in your "
+               "report"));
+    CHECK(tools::web::no_browser("chrome cannot start", "install-deps chromium", false) ==
+          std::string("chrome cannot start") + kNoneHere);
+}
+
+TEST_CASE("web look: no browser on the machine says how to get one, if anybody can",
+          "[tools][web][look]") {
+    if (std::ranges::any_of(lol::os::kBrowsers,
+                            [](std::string_view app) { return std::filesystem::exists(app); })) {
+        SKIP("a browser is in /Applications, which no PATH hides");
+    }
     lol::test::TempDir empty;
+    // Without root an agent put one together by hand, library by library: 60 turns.
+    const bool rooted = sudo_there(empty, GENERATE(true, false));
     const lol::test::ScopedEnv env{{"PATH", empty.path().c_str()}, {"HOME", empty.path().c_str()}};
     test::ToolHarness h;
     const auto r = h.call(
         tools::web_tool(),
         boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"desktop"})").as_object());
     CHECK(r.is_error);
-    CHECK(r.content == "web: no Chrome or Chromium: npx playwright install chromium, or a browser "
-                       "MCP");
+    CHECK(r.content == "web: " + tools::web::no_browser("no Chrome or Chromium",
+                                                        "install --with-deps chromium",
+                                                        rooted));
     // true is taken as "desktop": the shape a model may send
     const auto alias =
         h.call(tools::web_tool(),
@@ -264,9 +393,9 @@ TEST_CASE("web look: through the tool, the text then the picture", "[tools][web]
     (void)devtools.browser(bin.path(), "chromium");
     const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
     test::ToolHarness h;
-    const auto r = h.call(
+    const auto r = h.call( // the URL as typed in a browser
         tools::web_tool(),
-        boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":"phone"})").as_object());
+        boost::json::parse(R"({"urls":["127.0.0.1:1/"],"look":"phone"})").as_object());
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("## http://127.0.0.1:1/cart\ntitle: Shop\nviewport: 390×844 "
                                 "(phone)\n\noutline:\nheading \"Cart\" level=1\n"));

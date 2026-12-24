@@ -4,6 +4,7 @@
 #include "lol/net/decode.hpp"
 #include "lol/net/dial.hpp"
 #include "lol/net/url.hpp"
+#include "lol/os/process.hpp"
 #include "lol/version.hpp"
 
 #include <netinet/in.h>
@@ -30,6 +31,7 @@
 #include <boost/beast/http/buffer_body.hpp>
 #include <boost/beast/http/error.hpp>
 #include <boost/beast/http/parser.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -40,6 +42,7 @@
 #include <deque>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <ranges>
@@ -70,7 +73,12 @@ constexpr std::size_t kHeadRead = std::size_t{4} << 10U; // one raw read while a
 constexpr std::size_t kErrorBodyLimit = std::size_t{1} << 20U;
 constexpr std::size_t kFirstWrite = std::size_t{16} << 10U; // one TLS record: head and body start
 constexpr std::size_t kMaxWrite = std::size_t{1} << 20U;    // offered to the socket at once
+// A peer that is gone (a Wi-Fi that dropped, a NAT that forgot) is noticed by the kernel alone
+// while a model thinks: asked after 30 s of silence, then every 10 s, given up once nothing has
+// come back for 90 s, what was sent and never acknowledged included.
 constexpr int kKeepAliveIdleSeconds = 30;
+constexpr int kKeepAliveEverySeconds = 10;
+constexpr unsigned kGoneAfterMs = 90'000;
 constexpr std::size_t kMaxIdleTotal = 64;      // idle sockets across every origin
 constexpr std::size_t kMaxCachedSessions = 64; // TLS sessions, one per host
 constexpr std::size_t kMaxDnsEntries = 256;
@@ -138,9 +146,19 @@ bool is_closed(const boost::system::error_code& ec) {
            ec == asio::error::broken_pipe || ec == ssl::error::stream_truncated;
 }
 
+// The kernel gave up on a peer that went silent (kGoneAfterMs), and names the last it heard of it.
+bool is_gone(const boost::system::error_code& ec) {
+    return ec == asio::error::timed_out || ec == asio::error::host_unreachable ||
+           ec == asio::error::network_unreachable;
+}
+
 Error to_error(const boost::system::error_code& ec, std::string_view what, Code fallback) {
     if (ec == beast::error::timeout) {
         return make_error(Code::timeout, std::format("{}: timed out", what));
+    }
+    // A timeout like lol's own, not a close: the server may have worked on what was sent.
+    if (is_gone(ec)) {
+        return make_error(Code::timeout, std::format("{}: {}", what, ec.message()));
     }
     if (ec == asio::error::operation_aborted) {
         return make_error(Code::cancelled, std::format("{}: cancelled", what));
@@ -155,6 +173,9 @@ Error to_error(const boost::system::error_code& ec, std::string_view what, Code 
     if (&ec.category() == &http::make_error_code(http::error::bad_version).category()) {
         return make_error(Code::protocol,
                           std::format("{}: malformed HTTP ({})", what, ec.message()));
+    }
+    if (&ec.category() == &asio::error::get_ssl_category()) {
+        return make_error(Code::tls, std::format("{}: broken TLS ({})", what, ec.message()));
     }
     return make_error(fallback, std::format("{}: {}", what, ec.message()));
 }
@@ -176,8 +197,8 @@ void tune_socket(tcp::socket& socket) {
     boost::system::error_code ec; // tuning is best effort: a socket without it still works
     socket.set_option(tcp::no_delay(true), ec);
     socket.set_option(asio::socket_base::keep_alive(true), ec);
-    const int idle = kKeepAliveIdleSeconds;
-    (void)::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    os::notice_when_gone(
+        socket.native_handle(), kKeepAliveIdleSeconds, kKeepAliveEverySeconds, kGoneAfterMs);
 }
 
 } // namespace
@@ -205,12 +226,12 @@ struct Connection {
     Transport transport;
     beast::flat_buffer buffer;
     std::unique_ptr<std::array<char, kReadBuffer>> body; // allocated on first body read
-    Clock::time_point idle_since;
+    std::chrono::nanoseconds idle_since{};               // ClientOptions::since_boot
     Clock::time_point deadline = Clock::time_point::max();
-    // An operation ended past its deadline. Beast's timeout handler for it may still be queued on
-    // that request's strand and reads the stream's state when it runs: on a pooled connection, the
-    // next request's strand writes that state. Never pooled.
-    bool late = false;
+    // Never pooled. An operation ended past its deadline: Beast's timeout handler for it may still
+    // be queued on that request's strand and reads the stream's state when it runs, and on a pooled
+    // connection the next request's strand writes that state. Or half a request went out on it.
+    bool unfit = false;
     bool unused = false; // warmed, no request sent on it yet
 
     void expires_after(std::chrono::milliseconds timeout) {
@@ -219,7 +240,7 @@ struct Connection {
     }
 
     // After every operation expires_after() covered.
-    void finished() { late = late || Clock::now() >= deadline; }
+    void finished() { unfit = unfit || Clock::now() >= deadline; }
 
     // One call site for both stream types: f(stream) must return the same type.
     template <class F>
@@ -267,6 +288,21 @@ namespace {
 // cancelled coroutine throws.
 bool is_cancelled(const asio::cancellation_state& state) {
     return state.cancelled() != asio::cancellation_type::none;
+}
+
+// `step`, with the exception of a cancelled one as its error: when the cancel comes together with
+// the end of a connect or a handshake, that one succeeds and the next co_await throws.
+template <class T>
+asio::awaitable<std::expected<T, Error>>
+or_cancelled(asio::awaitable<std::expected<T, Error>> step) {
+    try {
+        co_return co_await std::move(step);
+    } catch (const boost::system::system_error& e) {
+        if (e.code() != asio::error::operation_aborted) {
+            throw;
+        }
+    }
+    co_return std::unexpected(make_error(Code::cancelled, "request cancelled"));
 }
 
 // Sends `head`, then `body`; no error once all of it was handed to the socket, a cancellation that
@@ -395,8 +431,8 @@ struct Lookup {
 // client when getaddrinfo stalls: nothing here refers back to the client.
 struct DnsState {
     struct Entry {
-        Endpoints endpoints;
-        Clock::time_point expires;
+        Endpoints endpoints; // in the order they are dialled
+        std::chrono::nanoseconds expires;
     };
 
     std::mutex mutex; // guards both maps
@@ -404,24 +440,45 @@ struct DnsState {
     std::unordered_map<std::string, std::shared_ptr<Lookup>> running;
 
     // Under `mutex`.
-    std::optional<Endpoints> cached(const std::string& key) const {
-        if (auto it = cache.find(key); it != cache.end() && it->second.expires > Clock::now()) {
+    std::optional<Endpoints> cached(const std::string& key, std::chrono::nanoseconds now) const {
+        if (auto it = cache.find(key); it != cache.end() && it->second.expires > now) {
             return it->second.endpoints;
         }
         return std::nullopt;
     }
 
     // Under `mutex`.
-    void store(const std::string& key, Endpoints endpoints, std::chrono::milliseconds ttl) {
-        if (cache.size() >= kMaxDnsEntries) {
-            const auto now = Clock::now();
-            std::erase_if(cache, [&](const auto& entry) { return entry.second.expires <= now; });
-            if (cache.size() >= kMaxDnsEntries) {
-                cache.erase(cache.begin());
-            }
+    void store(const std::string& key, Endpoints endpoints, std::chrono::nanoseconds expires) {
+        if (const auto old = cache.find(key); old != cache.end()) {
+            put_first(endpoints, old->second.endpoints.front());
+        } else if (cache.size() >= kMaxDnsEntries) {
+            cache.erase(std::ranges::min_element(
+                cache, {}, [](const auto& entry) { return entry.second.expires; }));
         }
-        cache.insert_or_assign(
-            key, Entry{.endpoints = std::move(endpoints), .expires = Clock::now() + ttl});
+        cache.insert_or_assign(key, Entry{.endpoints = std::move(endpoints), .expires = expires});
+    }
+
+    // The one that answered is dialled first from now on: with a dead IPv6 every new connection
+    // would pay the head start its address is given.
+    void answered(const std::string& key, const tcp::endpoint& endpoint) {
+        const std::scoped_lock lock(mutex);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            put_first(it->second.endpoints, endpoint);
+        }
+    }
+
+    // None answered: the name may have moved, so the next try asks for it again.
+    void forget(const std::string& key) {
+        const std::scoped_lock lock(mutex);
+        cache.erase(key);
+    }
+
+private:
+    static void put_first(Endpoints& endpoints, const tcp::endpoint& endpoint) {
+        const auto it = std::ranges::find(endpoints, endpoint);
+        if (it != endpoints.end()) {
+            std::rotate(endpoints.begin(), it, std::next(it));
+        }
     }
 };
 
@@ -430,6 +487,9 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     explicit ClientCore(ClientOptions opts) : options(std::move(opts)) {
         if (options.user_agent.empty()) {
             options.user_agent = std::format("lol/{}", kVersion);
+        }
+        if (!options.since_boot) {
+            options.since_boot = os::since_boot;
         }
     }
 
@@ -479,7 +539,7 @@ struct ClientCore : std::enable_shared_from_this<ClientCore> {
     std::expected<Trust, Error> trust(bool bundle);
     std::unique_ptr<Connection> take_idle(const std::string& key);
     void release(std::unique_ptr<Connection> conn);
-    void collect_stale(Clock::time_point now, std::vector<std::unique_ptr<Connection>>& out);
+    void collect_stale(std::vector<std::unique_ptr<Connection>>& out);
     void discard(std::vector<std::unique_ptr<Connection>>& conns);
     void remember_session(Connection& conn);
 
@@ -610,8 +670,8 @@ std::expected<ClientCore::Trust, Error> ClientCore::trust(bool bundle) {
 
 // Under `mutex`: moves out every expired idle connection, of any origin, then the oldest
 // ones beyond kMaxIdleTotal, so origins visited once don't keep their sockets forever.
-void ClientCore::collect_stale(Clock::time_point now,
-                               std::vector<std::unique_ptr<Connection>>& out) {
+void ClientCore::collect_stale(std::vector<std::unique_ptr<Connection>>& out) {
+    const auto now = options.since_boot();
     std::size_t total = 0;
     for (auto it = pool.begin(); it != pool.end();) {
         auto& idle = it->second; // oldest first
@@ -648,7 +708,7 @@ std::unique_ptr<Connection> ClientCore::take_idle(const std::string& key) {
         std::unique_ptr<Connection> conn;
         {
             const std::scoped_lock lock(mutex);
-            collect_stale(Clock::now(), stale);
+            collect_stale(stale);
             const auto it = pool.find(key);
             if (it != pool.end()) {
                 conn = std::move(it->second.back()); // most recently used first
@@ -748,7 +808,7 @@ void ClientCore::forget_context(const asio::execution_context* context) {
 
 void ClientCore::release(std::unique_ptr<Connection> conn) {
     remember_session(*conn);
-    conn->idle_since = Clock::now();
+    conn->idle_since = options.since_boot();
     bool first_in_context = false;
     {
         const std::scoped_lock lock(mutex);
@@ -766,7 +826,7 @@ void ClientCore::release(std::unique_ptr<Connection> conn) {
             stale.push_back(std::move(idle.front()));
             idle.pop_front();
         }
-        collect_stale(Clock::now(), stale);
+        collect_stale(stale);
     }
     discard(stale);
 }
@@ -878,6 +938,14 @@ await_lookup(std::shared_ptr<Lookup> lookup, std::string host, std::chrono::mill
 
 } // namespace
 
+namespace {
+
+std::string name_key(const std::string& host, std::uint16_t port) {
+    return std::format("{}:{}", host, port);
+}
+
+} // namespace
+
 asio::awaitable<std::expected<std::vector<tcp::endpoint>, Error>>
 ClientCore::resolve(const std::string& host, std::uint16_t port) {
     // An address (a router on this machine or the LAN) is its own answer: no thread, no wait.
@@ -885,12 +953,13 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
     if (const auto address = asio::ip::make_address(host, not_address); !not_address) {
         co_return Endpoints{tcp::endpoint{address, port}};
     }
-    const std::string key = std::format("{}:{}", host, port);
+    const std::string key = name_key(host, port);
+    const auto now = options.since_boot();
     std::shared_ptr<Lookup> lookup;
     bool start = false;
     {
         const std::scoped_lock lock(dns->mutex);
-        if (auto hit = dns->cached(key)) {
+        if (auto hit = dns->cached(key, now)) {
             ++dns_hits;
             co_return std::move(*hit);
         }
@@ -924,12 +993,13 @@ ClientCore::resolve(const std::string& host, std::uint16_t port) {
                          host,
                          port,
                          resolver = options.resolver,
-                         ttl = options.dns_ttl] {
+                         expires = now + options.dns_ttl] {
                 const LookupPermit permit; // taken in resolve(), returned when the lookup ends
-                auto answer = lookup_blocking(resolver, host, port);
+                auto answer =
+                    lookup_blocking(resolver, host, port).transform(detail::interleave_families);
                 const std::scoped_lock lock(state->mutex);
-                if (answer) {
-                    state->store(key, *answer, ttl); // cached before it leaves `running`
+                if (answer && !answer->empty()) {
+                    state->store(key, *answer, expires); // cached before it leaves `running`
                 }
                 state->running.erase(key);
                 const std::scoped_lock answered(lookup->mutex);
@@ -1083,6 +1153,9 @@ ClientCore::connect_once(const Url& url,
     auto socket = co_await detail::dial(
         std::move(*endpoints), options.happy_eyeballs_delay, options.connect_timeout);
     if (!socket) {
+        if (socket.error().code != Code::cancelled) {
+            dns->forget(name_key(hop.host, hop.port));
+        }
         if (proxy && socket.error().code == Code::connect) {
             socket.error().code = Code::proxy;
             socket.error().fix = "check HTTPS_PROXY / HTTP_PROXY";
@@ -1090,6 +1163,8 @@ ClientCore::connect_once(const Url& url,
         co_return std::unexpected(std::move(socket.error()));
     }
     ++connects;
+    boost::system::error_code ignored; // a peer gone already: the next write says so
+    dns->answered(name_key(hop.host, hop.port), socket->remote_endpoint(ignored));
     tune_socket(*socket);
     auto conn = std::make_unique<Connection>(std::move(key), url.host, owner, std::move(*socket));
     if (url.tls) {
@@ -1129,7 +1204,7 @@ struct Stream::Impl {
         }
         // Bytes already buffered past this response belong to no request: never pool them.
         // A 101 switched the socket to another protocol: never HTTP again.
-        if (!error && !conn->late && parser->is_done() && parser->keep_alive() &&
+        if (!error && !conn->unfit && parser->is_done() && parser->keep_alive() &&
             conn->buffer.size() == 0 &&
             parser->get().result() != http::status::switching_protocols) {
             client->release(std::move(conn));
@@ -1166,6 +1241,11 @@ struct Stream::Impl {
             conn->close();
         }
         return *error;
+    }
+
+    // An error's body is not waited for as a reply is: one that comes a byte at a time has an end.
+    void hurry() {
+        end_by = Clock::now() + std::min(idle_timeout, client->options.error_body_wait);
     }
 
     // After the last piece the reader wanted: takes in the end of the body, so that the destructor
@@ -1235,7 +1315,7 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
             buffer.consume(used);
             const std::size_t got = kReadBuffer - body.size;
             if (ec && ec != http::error::need_more && ec != http::error::need_buffer) {
-                const Error& failed = s.fail(to_error(ec, "reading response body", Code::protocol));
+                const Error& failed = s.fail(to_error(ec, "reading response body", Code::closed));
                 if (got == 0) {
                     co_return std::unexpected(failed);
                 }
@@ -1275,8 +1355,7 @@ asio::awaitable<std::expected<std::span<const char>, Error>> Stream::read() {
             s.parser->put_eof(ec); // ends a close-delimited body; anything else is cut short
         }
         if (ec) {
-            co_return std::unexpected(
-                s.fail(to_error(ec, "reading response body", Code::protocol)));
+            co_return std::unexpected(s.fail(to_error(ec, "reading response body", Code::closed)));
         }
     }
     co_return std::span<const char>{};
@@ -1342,6 +1421,12 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
         auto ec = co_await write_all(c, first, body.substr(joined), request.idle_timeout);
         sent = sent || !ec;
         impl->sent = sent;
+        if (ec == asio::error::broken_pipe || ec == asio::error::connection_reset) {
+            // A server may refuse a request before it took it whole (a 413, a 401) and close. What
+            // it said is in the socket: the next read brings it, or the end.
+            c.unfit = true;
+            ec = {};
+        }
         bool answered = false; // any response byte arrived: a replay could duplicate the request
         unsigned interim = 0;
         // The head, read in raw pieces and fed to the parser, so the idle timeout restarts
@@ -1387,8 +1472,8 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
                 ec,
                 std::format(
                     "{} {}{}", name_of(request.method), url.origin(), without_query(url.target)),
-                Code::protocol));
-            if (replayable && was_reused && !answered && is_closed(ec)) {
+                Code::closed));
+            if (replayable && was_reused && !answered && failed.code == Code::closed) {
                 continue;
             }
             co_return std::unexpected(failed);
@@ -1401,6 +1486,32 @@ ClientCore::open_once(std::shared_ptr<ClientCore> self, const Url& url, const Re
     }
     co_return std::unexpected(make_error(Code::closed, "connection closed before the response"));
 }
+
+namespace {
+
+// How a body is packed, by every such line of its headers (a second one names one more layer).
+// `ours`: whether unpacking it is this client's work; it is the caller's own when it named the
+// codings it takes.
+std::expected<Coding, Error> body_coding(std::span<const Header> headers, bool ours) {
+    std::string codings;
+    for (const auto& h : headers) {
+        if (ours && iequals(h.name, "content-encoding")) {
+            codings.append(codings.empty() ? "" : ", ").append(h.value);
+        }
+    }
+    return coding_of(codings);
+}
+
+Error over(std::size_t limit) {
+    return make_error(Code::too_large, std::format("response body over {} bytes", limit));
+}
+
+Error after_sending(Error why) {
+    why.sent = true;
+    return why;
+}
+
+} // namespace
 
 std::optional<std::string_view> find_header(std::span<const Header> headers,
                                             std::string_view name) {
@@ -1437,12 +1548,9 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
     const Method original = request.method;
     bool credentials_dropped = false;
     // Every error from the first redirect on: a server had the whole request and answered it.
-    const auto failed = [](Error why) {
-        why.sent = true;
-        return std::unexpected(std::move(why));
-    };
+    const auto failed = [](Error why) { return std::unexpected(after_sending(std::move(why))); };
     for (unsigned redirects = 0;; ++redirects) {
-        auto stream = co_await impl_->open_once(impl_, *url, request);
+        auto stream = co_await or_cancelled(impl_->open_once(impl_, *url, request));
         if (!stream) {
             if (redirects > 0) {
                 co_return failed(std::move(stream.error()));
@@ -1521,7 +1629,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
         impl_->release(std::move(idle));
         co_return std::expected<void, Error>{};
     }
-    auto conn = co_await impl_->connect(*url, *proxy, std::move(key), owner);
+    auto conn = co_await or_cancelled(impl_->connect(*url, *proxy, std::move(key), owner));
     if (!conn) {
         co_return std::unexpected(std::move(conn.error()));
     }
@@ -1529,7 +1637,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
         (*conn)->close();
         co_return std::unexpected(make_error(Code::cancelled, "pre-warm cancelled"));
     }
-    if (!(*conn)->late) { // see Connection::late: never pooled
+    if (!(*conn)->unfit) {
         (*conn)->unused = true;
         impl_->release(std::move(*conn));
     }
@@ -1537,76 +1645,43 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
 }
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request request) {
-    const std::size_t limit = impl_->options.max_body;
     // A whole body is asked for compressed: a model list is a tenth of its size on the wire. A
     // caller that names its own codings gets the bytes as they came.
-    const bool decodes = !find_header(request.headers, "accept-encoding");
-    if (decodes) {
+    const bool unpack = !find_header(request.headers, "accept-encoding");
+    if (unpack) {
         request.headers.push_back({.name = "Accept-Encoding", .value = "gzip"});
     }
-    auto stream = co_await open(std::move(request));
-    if (!stream) {
-        co_return std::unexpected(std::move(stream.error()));
-    }
-    const auto failed = [](Error why) {
-        why.sent = true;
-        return std::unexpected(std::move(why));
+    const std::size_t limit = impl_->options.max_body;
+    std::string body;
+    bool full = false; // more came than fits, unpacked
+    const auto collect = [&](std::span<const char> piece) {
+        full = piece.size() > limit - body.size();
+        if (full) {
+            return Next::stop;
+        }
+        body.append(piece.data(), piece.size());
+        return Next::more;
     };
-    Response response{.status = stream->status(),
-                      .headers = stream->headers(),
-                      .body = {},
-                      .url = stream->url(),
-                      .credentials_dropped = stream->impl_->credentials_dropped};
-    if (!stream->has_body()) {
-        co_return response; // its headers say what a GET would bring, and stay
+    auto response = co_await exchange(std::move(request), unpack, limit, collect);
+    if (full) {
+        co_return std::unexpected(after_sending(over(limit)));
     }
-    std::string codings; // of every such line: a second one names one more layer
-    for (const auto& h : response.headers) {
-        if (decodes && iequals(h.name, "content-encoding")) {
-            codings.append(codings.empty() ? "" : ", ").append(h.value);
-        }
-    }
-    const auto coding = coding_of(codings);
-    if (!coding) {
-        co_return failed(coding.error());
-    }
-    if (const auto length = stream->content_length();
-        *coding == Coding::identity && length && *length <= limit) {
-        response.body.reserve(static_cast<std::size_t>(*length));
-    }
-    BodyDecoder decoder(*coding);
-    std::size_t wire = 0; // the decoder caps only what the body decodes to
-    for (;;) {
-        auto chunk = co_await stream->read();
-        if (!chunk) {
-            co_return std::unexpected(std::move(chunk.error()));
-        }
-        if (chunk->empty()) {
-            break;
-        }
-        wire += chunk->size();
-        if (wire > limit) {
-            co_return failed(
-                make_error(Code::too_large, std::format("response body over {} bytes", limit)));
-        }
-        if (auto ok = decoder.write({chunk->data(), chunk->size()}, response.body, limit); !ok) {
-            co_return failed(std::move(ok.error()));
-        }
-    }
-    if (auto ok = decoder.finish(response.body, limit); !ok) {
-        co_return failed(std::move(ok.error()));
-    }
-    if (*coding != Coding::identity) {
-        // The body is decoded: its coding and its length on the wire no longer describe it.
-        std::erase_if(response.headers, [](const Header& h) {
-            return iequals(h.name, "content-encoding") || iequals(h.name, "content-length");
-        });
+    if (response && !body.empty()) {
+        response->body = std::move(body);
     }
     co_return response;
 }
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::stream(Request request,
                                                                     OnChunk on_chunk) {
+    // Nobody asks for a packed stream: a gateway may still pass its upstream's on as it came.
+    const bool unpack = !find_header(request.headers, "accept-encoding");
+    constexpr auto kUnbounded = std::numeric_limits<std::size_t>::max();
+    return exchange(std::move(request), unpack, kUnbounded, std::move(on_chunk));
+}
+
+asio::awaitable<std::expected<Response, Error>>
+HttpsClient::exchange(Request request, bool unpack, std::size_t most, OnChunk on_chunk) {
     auto stream = co_await open(std::move(request));
     if (!stream) {
         co_return std::unexpected(std::move(stream.error()));
@@ -1616,23 +1691,64 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::stream(Request requ
                       .body = {},
                       .url = stream->url(),
                       .credentials_dropped = stream->impl_->credentials_dropped};
+    // Of an error the status is the answer: whatever goes wrong with the body, which only says why,
+    // what came of it is enough.
     const bool success = response.status / 100 == 2;
-    for (;;) {
-        auto chunk = co_await stream->read();
+    if (!success) {
+        stream->impl_->hurry();
+    }
+    // A HEAD's headers say what a GET would bring, and stay.
+    const auto coding = body_coding(response.headers, unpack && stream->has_body());
+    if (!coding && success) {
+        co_return std::unexpected(after_sending(coding.error()));
+    }
+    std::unique_ptr<BodyDecoder> decoder; // most bodies need none
+    if (coding && *coding != Coding::identity) {
+        decoder = std::make_unique<BodyDecoder>(*coding);
+        // They describe the bytes on the wire, not those handed on.
+        std::erase_if(response.headers, [](const Header& h) {
+            return iequals(h.name, "content-encoding") || iequals(h.name, "content-length");
+        });
+    }
+    std::string plain;
+    std::size_t wire = 0;
+    for (bool ended = false; !ended;) {
+        const auto chunk = co_await stream->read();
         if (!chunk) {
-            co_return std::unexpected(std::move(chunk.error()));
-        }
-        if (chunk->empty()) {
+            if (success || chunk.error().code == Code::cancelled) {
+                co_return std::unexpected(chunk.error());
+            }
             break;
         }
+        ended = chunk->empty();
+        std::span<const char> piece = *chunk;
+        wire += piece.size();
+        if (success && wire > most) {
+            co_return std::unexpected(after_sending(over(most)));
+        }
+        if (decoder) {
+            plain.clear();
+            const auto limit = impl_->options.max_body;
+            if (auto ok = ended ? decoder->finish(plain, limit)
+                                : decoder->write({piece.data(), piece.size()}, plain, limit);
+                !ok) {
+                if (success) {
+                    co_return std::unexpected(after_sending(std::move(ok.error())));
+                }
+                ended = true;
+            }
+            piece = plain;
+        }
+        if (piece.empty()) {
+            continue;
+        }
         if (success) {
-            const auto next = on_chunk(*chunk);
+            const auto next = on_chunk(piece);
             // on_chunk may cancel this coroutine (the user pressed Esc): report it as an
             // error now, before awaiting again would throw.
             if (is_cancelled(co_await asio::this_coro::cancellation_state)) {
-                auto why = make_error(Code::cancelled, "stream cancelled");
-                why.sent = true;
-                co_return std::unexpected(std::move(why));
+                co_return std::unexpected(
+                    after_sending(make_error(Code::cancelled, "stream cancelled")));
             }
             if (next == Next::done) {
                 co_await stream->impl_->read_end(*stream);
@@ -1643,7 +1759,7 @@ asio::awaitable<std::expected<Response, Error>> HttpsClient::stream(Request requ
             }
         } else {
             const auto room = kErrorBodyLimit - response.body.size();
-            response.body.append(chunk->data(), std::min(room, chunk->size()));
+            response.body.append(piece.data(), std::min(room, piece.size()));
             if (response.body.size() == kErrorBodyLimit) {
                 break; // enough to explain the error; the unread rest closes the connection
             }

@@ -68,8 +68,7 @@ struct Session {
 
 struct Created {
     std::int64_t id = 0;
-    std::vector<std::int64_t> pruned; // sessions deleted by retention
-    std::optional<SessionLock> lock;  // the new session's, when a `locks_dir` was given
+    std::optional<SessionLock> lock; // the new session's, when a `locks_dir` was given
 };
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -105,16 +104,10 @@ struct StoredMessage {
 
 namespace lol::store::sessions {
 
-// Creates a session. A top-level one also enforces retention on its scope in the same
-// transaction: of the used ones not used in the last 7 days, all but the latest 4 go, what is done
-// before an unfinished run (their usage rolled up into usage_daily first), and so does every other
-// unused one. An unfinished judged run used in the
-// last 14 days stays and is not one of the 4. Used = it has a message or a run; the new one is not,
-// yet.
-// With `locks_dir`, each candidate's SessionLock is taken before its delete and held until the
-// commit: a session open in another window is skipped, and a resume cannot take one between the
-// check and the delete. The new session's lock is taken before the commit too, or another lol could
-// take it for a left-over. An empty `locks_dir` claims nothing (no window can be live: tests).
+// Creates a session, and deletes none: this is on the way to the first request, and what retention
+// lets go of (prune) can wait for the day's maintenance. With `locks_dir` a top-level session's
+// lock is taken before the commit, or another lol could take the new row for a left-over. An empty
+// `locks_dir` takes none (no window can be live: tests).
 [[nodiscard]] Result<Created> create(Db& db,
                                      const NewSession& session,
                                      TimePoint now,
@@ -123,9 +116,8 @@ namespace lol::store::sessions {
 [[nodiscard]] Result<Session> get(Db& db, std::int64_t id);
 
 // The used top-level sessions of a scope, most recently used first, at most `limit` (kAllKept: all
-// of them): /resume, lol -r N, lol -c. Retention runs at every new session and daily, so what is
-// left is what it keeps: the week's, then the latest 4. The first `limit` are those retention
-// would keep longest.
+// of them): /resume, lol -r N, lol -c. Retention runs daily, so what is left is what it keeps, the
+// week's, then the latest 4, or did yesterday. The first `limit` are those it would keep longest.
 [[nodiscard]] Result<std::vector<Session>>
 latest(Db& db, std::string_view scope, int limit = kAllKept);
 
@@ -162,10 +154,14 @@ set_place(Db& db, std::int64_t id, std::string_view cwd, std::string_view branch
 [[nodiscard]] Result<void>
 set_model(Db& db, std::int64_t id, std::string_view model, std::string_view models_json);
 
-// Keeps every used top-level session of a scope used since `now` - 7 days, and `keep` in all, the
-// newest and then those with an unfinished run first, besides every unfinished judged run used
-// since `now` - 14 days, and any one another window holds (claimed as in create()); returns every
-// deleted id.
+// Retention. Of a scope's top-level sessions it keeps every used one (it has a message or a run)
+// used since `now` - 7 days, and `keep` in all, the newest and then those with an unfinished run
+// first; besides them every unfinished judged run used since `now` - 14 days. The rest goes, their
+// usage rolled up into usage_daily first; returns every deleted id, subagents' included.
+// Each goes in a transaction of its own, so nobody waits long for the write lock and a run cut
+// short keeps what it did. With `locks_dir` each one's SessionLock is taken first and held until
+// the commit: one open in a window stays, and no resume can take one between the check and the
+// delete.
 [[nodiscard]] Result<std::vector<std::int64_t>> prune(Db& db,
                                                       std::string_view scope,
                                                       TimePoint now,
@@ -205,7 +201,8 @@ append(Db& db, std::int64_t session_id, const NewMessage& message, TimePoint now
 // session's oldest go.
 [[nodiscard]] Result<void> clear(Db& db, std::int64_t session_id);
 
-// A session's messages in seq order, partial ones included (complete == false).
+// A session's messages in seq order, partial ones included (complete == false). One that lies on a
+// damaged page of lol.db comes back with an empty content_json, the others as they are.
 [[nodiscard]] Result<std::vector<StoredMessage>> list(Db& db, std::int64_t session_id);
 
 // What compactions took out of a session's messages, oldest first (`seq` as it was then).

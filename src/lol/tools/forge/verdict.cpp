@@ -2,6 +2,7 @@
 
 #include "lol/tools/forge/gh.hpp"
 #include "lol/tools/forge/review_text.hpp"
+#include "lol/tools/result.hpp"
 
 #include <algorithm>
 #include <array>
@@ -180,7 +181,7 @@ bool only_reply(const json::value& review) {
     return !comments.empty() && !str_at(comments.front(), {"replyTo", "id"}).empty();
 }
 
-// The reviews in `list` (latestReviews or reviews) of a PR by bots.
+// The reviews in `list` (latestReviews or said) of a PR by bots.
 std::vector<BotReview> bot_reviews(const json::value& pr, std::string_view list) {
     std::vector<BotReview> out;
     for (const auto& r : nodes_of(pr, list)) {
@@ -215,6 +216,20 @@ const Check* own_check(const PrFacts& f, std::string_view bot) {
 // its build is CI). Never waited for: a merge needs CI and resolved threads, not a review.
 bool is_reviewers_own(const PrFacts& f, const Check& c) {
     return c.run_id == 0 && !c.app.empty() && std::ranges::contains(f.bots_here, c.app);
+}
+
+// By then the runs of a push are registered: of 143 heads in four repositories 142 had their first
+// within 70 s of another app's check, half of them within 5 s.
+constexpr auto kWorkflowsDue = std::chrono::minutes(3);
+
+// The checks themselves tell that this head is no fresh push, also to a lol that sees it for the
+// first time: the oldest came long ago, and the PR was open by then.
+bool long_there(const PrFacts& f, TimePoint now) {
+    const auto old = [now](const std::optional<TimePoint>& at) {
+        return at && now - *at > kNoChecksStall;
+    };
+    return old(f.opened) &&
+           std::ranges::any_of(f.checks, [&old](const Check& c) { return old(c.started); });
 }
 
 // From kLastRound on: a reviewer that finds something new every time must not keep a run going.
@@ -419,10 +434,6 @@ Check check_from_json(const json::value& node) {
     }
     c.started = parse_time(str_at(node, {"startedAt"}));
     c.completed = parse_time(str_at(node, {"completedAt"}));
-    if (const auto* steps = at(node, {"steps", "totalCount"});
-        steps != nullptr && steps->is_int64()) {
-        c.steps = static_cast<int>(steps->as_int64());
-    }
     if (const auto* notes = at(node, {"annotations", "nodes"});
         notes != nullptr && notes->is_array()) {
         for (const auto& a : notes->as_array()) {
@@ -433,6 +444,11 @@ Check check_from_json(const json::value& node) {
     }
     c.job_id = int_at(node, {"databaseId"});
     c.run_id = int_at(node, {"checkSuite", "workflowRun", "databaseId"});
+    // GitHub counts no steps for a check another app posted: that is not a job that never ran.
+    if (const auto* steps = at(node, {"steps", "totalCount"});
+        c.run_id != 0 && steps != nullptr && steps->is_int64()) {
+        c.steps = static_cast<int>(steps->as_int64());
+    }
     c.workflow = str_at(node, {"checkSuite", "workflowRun", "workflow", "name"});
     c.workflow_id = int_at(node, {"checkSuite", "workflowRun", "workflow", "databaseId"});
     c.event = str_at(node, {"checkSuite", "workflowRun", "event"});
@@ -525,7 +541,7 @@ Decision decide(const PrFacts& f, TimePoint now) {
             if (names_billing(a)) {
                 return {.verdict = Verdict::billing,
                         .reason = std::format(
-                            "{} names a billing/account lock: {}", c.name, a.substr(0, 160))};
+                            "{} names a billing/account lock: {}", c.name, utf8_prefix(a, 160))};
             }
         }
     }
@@ -605,24 +621,76 @@ Decision decide(const PrFacts& f, TimePoint now) {
         return {.verdict = Verdict::pending,
                 .reason = std::format("{} running: {}", running.size(), join_names(running))};
     }
-    if (f.checks.empty()) {
-        if (f.no_ci) {
-            return {.verdict = Verdict::no_ci,
-                    .reason = "no CI here, so no verdict: the PR stays open; add a workflow and "
-                              "wait for green on its head"};
+    // A job that `needs` another is no check before that one is over: between the two nothing runs,
+    // and all there is has passed.
+    const auto between = std::ranges::find_if(f.open_runs, [&f](const OpenRun& run) {
+        return std::ranges::none_of(f.checks, [&run](const Check& c) {
+            return c.run_id == run.id && c.state == CheckState::pending;
+        });
+    });
+    if (between != f.open_runs.end()) {
+        auto since = between->since ? between->since : head_since;
+        for (const auto& c : f.checks) {
+            if (c.run_id == between->id) {
+                since = std::max(since, c.completed);
+            }
         }
-        if (head_since && now - *head_since > kNoChecksStall) {
+        if (since && now - *since > kPendingStall) {
+            return {.verdict = Verdict::stalled,
+                    .reason = std::format("workflow {} is not over, and none of its jobs has run "
+                                          "for more than 2 h: see `gh run view {}`, cancel and "
+                                          "re-run it, or report it",
+                                          between->workflow,
+                                          between->id)};
+        }
+        return {.verdict = Verdict::pending,
+                .reason = std::format("workflow {} is not over: its next job is still to come",
+                                      between->workflow)};
+    }
+    if (f.checks.empty() && f.no_ci) {
+        return {.verdict = Verdict::no_ci,
+                .reason = "no CI here, so no verdict: the PR stays open; add a workflow and "
+                          "wait for green on its head"};
+    }
+    // What another app posts (a review bot, a DCO or CLA check) is there before any workflow is,
+    // and says nothing about CI: alone it counts only once a workflow would have come (it may be
+    // the CI of another service), a review bot's only when nothing did for 15 min and when it
+    // passed.
+    const bool settled = (head_since && now - *head_since > kNoChecksStall) || long_there(f, now);
+    const bool any_passed = std::ranges::any_of(
+        f.checks, [](const Check& c) { return c.state == CheckState::success; });
+    const bool only_bots =
+        std::ranges::all_of(f.checks, [&f](const Check& c) { return is_reviewers_own(f, c); });
+    const bool too_early = f.has_workflows && !f.workflow_seen && !settled &&
+                           !(head_since && now - *head_since > kWorkflowsDue);
+    if (too_early || (only_bots && !(settled && any_passed))) {
+        std::vector<const Check*> there;
+        for (const auto& c : f.checks) {
+            there.push_back(&c);
+        }
+        const auto alone = there.empty() ? std::string()
+                           : only_bots
+                               ? std::format(" (but {}, a review bot's own)", join_names(there))
+                               : std::format(" (no workflow yet, only {})", join_names(there));
+        if (settled) {
             return {.verdict = Verdict::stalled,
                     .reason = std::format(
-                        "no checks registered for 15 min: no workflow runs for this change (a path "
-                        "or branch filter, or Actions is off). Start one that has "
+                        "no checks registered for 15 min{}: no workflow runs for this change (a "
+                        "path or branch filter, or Actions is off). Start one that has "
                         "workflow_dispatch, `gh workflow run <file> --ref {}`, or report that the "
                         "PR has no verdict",
+                        alone,
                         f.head_ref.empty() ? "<branch>" : f.head_ref)};
         }
-        return {.verdict = Verdict::pending, .reason = "waiting for checks to register"};
+        return {.verdict = Verdict::pending,
+                .reason = std::format("waiting for checks to register{}", alone)};
     }
     if (f.mergeable == "UNKNOWN" || f.merge_state == "UNKNOWN") {
+        if (f.unknown_since && now - *f.unknown_since > kPendingStall) {
+            return {.verdict = Verdict::stalled,
+                    .reason = "GitHub has been computing mergeability for more than 2 h: a push "
+                              "makes it start again, or report it"};
+        }
         return {.verdict = Verdict::pending, .reason = "GitHub is still computing mergeability"};
     }
     if (f.draft || f.merge_state == "DRAFT") {
@@ -654,12 +722,24 @@ Decision decide(const PrFacts& f, TimePoint now) {
     } else if (f.merge_state == "BLOCKED") {
         rule = "a branch rule (BLOCKED)";
     }
-    auto reason = waiting.empty()
-                      ? std::format("all {} checks passed; mergeable", f.checks.size())
-                      : std::format("{} checks passed; mergeable. Not run, as it waits for an "
-                                    "approval or a timer: {}. Say so in the report",
-                                    f.checks.size() - waiting.size(),
-                                    join_names(waiting));
+    // Counted by what each is: a review bot's own check that still runs has not passed.
+    const auto count = [&f](CheckState state) {
+        return static_cast<std::size_t>(std::ranges::count(f.checks, state, &Check::state));
+    };
+    const auto good = count(CheckState::success);
+    const auto skipped = count(CheckState::skipped);
+    auto reason =
+        good == 0
+            ? std::format("{} skipped, none ran; mergeable. Say so in the report", skipped)
+            : std::format("{}{} checks passed{}; mergeable",
+                          good == f.checks.size() ? "all " : "",
+                          good,
+                          skipped == 0 ? std::string() : std::format(", {} skipped", skipped));
+    if (!waiting.empty()) {
+        reason += std::format(". Not run, as it waits for an approval or a timer: {}. Say so in "
+                              "the report",
+                              join_names(waiting));
+    }
     if (!rule.empty() && f.required_checks) {
         std::vector<std::string_view> missing;
         for (const auto& name : *f.required_checks) {
@@ -770,6 +850,17 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
         for (const auto& suite :
              nodes_of(at_or_null(commits->as_array().back(), "commit"), "checkSuites")) {
             const auto name = str_at(suite, {"workflowRun", "workflow", "name"});
+            // Every app gets a suite with every push, and most stay QUEUED for ever: only a
+            // workflow's says that something is to come.
+            if (const auto id = int_at(suite, {"workflowRun", "databaseId"}); id != 0) {
+                f.workflow_seen = true;
+                const auto status = str_at(suite, {"status"});
+                if (!status.empty() && status != "COMPLETED" && status != "WAITING") {
+                    f.open_runs.push_back({.id = id,
+                                           .workflow = name,
+                                           .since = parse_time(str_at(suite, {"updatedAt"}))});
+                }
+            }
             if (str_at(suite, {"conclusion"}) == "ACTION_REQUIRED" && !name.empty() &&
                 !std::ranges::contains(f.unapproved, name)) {
                 f.unapproved.push_back(name);
@@ -796,10 +887,17 @@ std::expected<PrFacts, std::string> facts_from_json(const json::value& pr) {
             f.changed.clear(); // no way to the rest: not known whole
         }
     }
+    f.workflow_seen = f.workflow_seen ||
+                      std::ranges::any_of(f.checks, [](const Check& c) { return c.run_id != 0; });
+    const auto* workflows = at(pr, {"repository", "workflows"});
+    f.has_workflows = (workflows != nullptr && workflows->is_object()) ||
+                      std::ranges::any_of(f.changed, [](const std::string& path) {
+                          return path.starts_with(".github/workflows/");
+                      });
     const auto no_reviews = read_words(pr, f);
     // A review counts as soon as it is there, even before the bot's check registers on the head.
     std::set<std::string> rounds;
-    for (const std::string_view list : {"latestReviews", "reviews"}) {
+    for (const std::string_view list : {"latestReviews", "said"}) {
         for (const auto& r : bot_reviews(pr, list)) {
             if (no_reviews.contains({r.login, r.oid})) {
                 continue;

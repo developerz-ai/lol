@@ -15,7 +15,10 @@ describe('moduleOf', () => {
     expect(moduleOf('tests/support/agent_fakes.hpp')).toBe('agent');
   });
 
-  test('tooling is bin/, scripts/ and the Bun manifests', () => {
+  test('tooling is bin/, scripts/, ci/, the workflows, the action and the Bun manifests', () => {
+    for (const f of ['ci/fuzz.sh', '.github/workflows/ci.yml', 'action.yml', 'bunfig.toml'])
+      expect({ f, tooling: isTooling(f) }).toEqual({ f, tooling: true });
+    expect(isTooling('citation.md')).toBe(false);
     expect(isTooling('bin/check')).toBe(true);
     expect(isTooling('scripts/lib/log.ts')).toBe(true);
     expect(isTooling('bun.lock')).toBe(true);

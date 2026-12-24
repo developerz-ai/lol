@@ -72,6 +72,21 @@ file "$bin" | grep -Eq 'statically linked|static-pie linked' || {
     echo "build-musl: $bin is not fully static" >&2
     exit 1
 }
+# Nothing walks .eh_frame at start (CMakeLists.txt, LOL_FULLY_STATIC): the unwinder has the linker's
+# table, and frame_dummy, crtbeginS.o's start-up code, no longer calls __register_frame_info.
+start=$(objdump -d --disassemble=frame_dummy "$bin")
+if ! readelf -lW "$bin" | grep -q GNU_EH_FRAME || ! echo "$start" | grep -q '<frame_dummy>:' ||
+    echo "$start" | grep -q '<__register_frame_info>'; then
+    echo "build-musl: $bin registers .eh_frame at start, or has no PT_GNU_EH_FRAME" >&2
+    exit 1
+fi
+# A thread's stack is 8 MiB, as with glibc, where every test runs (CMakeLists.txt): musl's 128 KiB
+# ended lol at a page of 165 nested <div>.
+readelf -lW "$bin" | grep -Eq 'GNU_STACK.* 0x800000 ' || {
+    readelf -lW "$bin" | grep GNU_STACK >&2
+    echo "build-musl: $bin gives its threads another stack size than 8 MiB" >&2
+    exit 1
+}
 # The symbols, kept beside (release.yml keeps them as a workflow artifact): a crash report's
 # addresses map back to functions through the build id, while the shipped binary stays stripped.
 objcopy --only-keep-debug "$bin" "$bin.debug"
@@ -88,6 +103,7 @@ rc=0
     echo "build-musl: $bin -h >/dev/full exited $rc, want 1 (the unwinder is broken)" >&2
     exit 1
 }
+echo "build-musl: $(uname -m): no .eh_frame registration at start, and a throw is caught without it"
 ls -l "$bin"
 # The size budget is graded on the binary that ships.
 size=$(stat -c %s "$bin")

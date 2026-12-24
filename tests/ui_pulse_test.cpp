@@ -60,9 +60,19 @@ TEST_CASE("ui pulse: parses the four lines in any order and case, fences ignored
     CHECK_FALSE(r->eta.has_value());
 }
 
+TEST_CASE("ui pulse: a model that knows no ETA says `?`", "[ui]") {
+    const auto p =
+        parse_pulse("done nothing\nnow tests\nnext docs\nETA ? · PRs 0 merged / 1 opened\n");
+    REQUIRE(p);
+    CHECK_FALSE(p->eta);
+    CHECK(p->next == "docs");
+}
+
 TEST_CASE("ui pulse: the model's ETA is clamped to half..double the pace ETA", "[ui]") {
     auto p = *parse_pulse(kReply);
-    CHECK(clamp_eta(p, std::nullopt).eta == 45min);
+    // Nothing finished yet: a number would be a guess, and so would its range.
+    CHECK_FALSE(clamp_eta(p, std::nullopt).eta);
+    CHECK_FALSE(clamp_eta(p, std::nullopt).range);
     CHECK(clamp_eta(p, 60min).eta == 45min);
     CHECK(clamp_eta(p, 10min).eta == 20min);
     CHECK(clamp_eta(p, 200min).eta == 100min);
@@ -89,7 +99,8 @@ TEST_CASE("ui pulse: prompt variables are one line each, from state", "[ui]") {
     empty.goal = "two\nlines";
     const auto none = pulse_vars(empty);
     CHECK(none[0].second == "two lines");
-    CHECK(none[7].second == "nothing finished yet");
+    CHECK(none[3].second == "unknown"); // not `none`: the model would say so in the note
+    CHECK(none[7].second == "unknown");
 }
 
 TEST_CASE("ui pulse: every 10 minutes, never in the first 10, never twice with nothing new",
@@ -121,6 +132,11 @@ TEST_CASE("ui pulse: rendered block", "[ui]") {
     asked.prs.push_back({.number = 15, .state = "closed"});
     CHECK(test::joined(render_pulse(p, asked, totals, "21:40", 100, Style{}))
               .contains("PRs 1 merged / 3 opened · 2 open"));
+
+    auto silent = p;
+    silent.done.clear();
+    CHECK_FALSE(test::joined(render_pulse(silent, sample(), totals, "21:40", 100, Style{}))
+                    .contains("done"));
 
     PulseSnapshot none; // no PR opened: no count of them
     CHECK_FALSE(test::joined(render_pulse(p, none, totals, "21:40", 100, Style{})).contains("PR"));

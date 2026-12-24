@@ -21,10 +21,15 @@ set(made_by_catch [==[${CMAKE_CURRENT_BINARY_DIR}/${target}-]==])
 include([==[${PROJECT_SOURCE_DIR}/cmake/same_tests.cmake]==])
 ")
   set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES ${keep})
+  set(macos_path)
+  if(APPLE) # what the tests' shell commands take from GNU's tools and macOS does not have
+    set(macos_path ENVIRONMENT_MODIFICATION
+      PATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tests/support/macos-bin)
+  endif()
   foreach(group IN ITEMS "[soak]=1000" "[slow]~[soak]=100" "~[slow]~[soak]=0")
     string(REGEX MATCH "^(.*)=([0-9]+)$" _ "${group}")
     catch_discover_tests(${target} DISCOVERY_MODE PRE_TEST ADD_TAGS_AS_LABELS ${prefix}
       TEST_SPEC "${CMAKE_MATCH_1}"
-      PROPERTIES TIMEOUT ${arg_TIMEOUT} COST ${CMAKE_MATCH_2})
+      PROPERTIES TIMEOUT ${arg_TIMEOUT} COST ${CMAKE_MATCH_2} ${macos_path})
   endforeach()
 endfunction()

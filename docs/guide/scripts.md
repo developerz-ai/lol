@@ -26,10 +26,13 @@ On a terminal, `lol -p` prints the status line on stderr every 30 seconds, and a
 ```
 Into a pipe or a file, stderr gets only the pulses. `--json` sends both as `status` and `pulse` events.
 
-When the run is over, stderr says what it took:
+When the run is over, stderr says what lol itself saw of it. The report on stdout is the agent's own word:
 ```
-lol: done · 26s · 104k tok · $0.12
+verified  make test
+changed   test_calc.py, calc.py (+7 −2, 2 files)
+lol: done · 26s · $0.12 · 104k tok
 ```
+`failed` names a check that is red, `unknown` what lol could not follow ([Read the report](big-tasks.md#read-the-report)).
 
 ## Exit codes
 | Code | Means |
@@ -50,9 +53,11 @@ A script that runs unattended should also set a limit on what it spends:
 $ lol -p --max-turns 2 "average of an empty list crashes" </dev/null
 stopped: --max-turns 2 reached
 
-so far · 1s · 14.5k tok · $0.04
 changed   test_calc.py (+4 −1, 1 file)
-lol: stopped at a budget cap (--max-turns / --max-cost)
+so far · 1s · $0.04 · 14.5k tok
+
+Changed, not committed: test_calc.py.
+lol: stopped at a budget cap (--max-turns)
 next: lol -p --resume=id:12 --max-turns 2
 $ echo $?
 3
@@ -95,7 +100,11 @@ $ lol -p --json "average of an empty list crashes" </dev/null | jq -c 'select(.t
 set -o pipefail   # else the exit code is jq's, not lol's
 lol -p --json "…" </dev/null | jq -r 'select(.t=="done") | .report'
 ```
-For the total cost, take the last `status` line, or add up the `usage` lines: there is one per model call, with who it was for (an agent, `judge`, `pulse` for progress notes, `lol` for summaries and replies that were cut off). After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
+The same event has what lol measured, as data: `measured.verified`, `.failed` and `.unknown` are lists of rows, `.prs` has each pull request with its number, state and URL. This one fails unless a check was green and none was red:
+```bash
+lol -p --json "…" </dev/null | jq -e 'select(.t=="done") | .measured | (.verified|length) > 0 and .failed == []'
+```
+For the total cost, take `measured.cost_usd` of `done`, which counts a run from before a resume too, or add up the `usage` lines: there is one per model call, with who it was for (an agent, `judge`, `pulse` for progress notes, `lol` for summaries and replies that were cut off). After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
 ## Whole scripts
-[Ready-made scripts](recipes.md): a run every night, a pull request per issue, a cost report. A whole GitHub Actions job: [lol in CI](ci.md).
+[Ready-made scripts](recipes.md): a run every night, a pull request per issue, a cost report. On GitHub Actions, one step: [lol in CI](ci.md).

@@ -8,7 +8,7 @@ One record per one-way door. Format: context · decision · consequences · date
 | [002](002-yolo-only.md) | Yolo is the only mode: no permission system |
 | [003](003-five-commands.md) | Five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`); /goal folded into /feature |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
-| [005](005-linux-first.md) | Linux first; macOS after v1 |
+| [005](005-linux-first.md) | Linux first; macOS after v1 (superseded by [022](022-macos-arm64.md)) |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
 | [007](007-admin-merge-opt-in.md) | lol merges when CI is green and every review thread is answered and resolved, no approval required; `--admin` only past a remaining rule (a required approval) and only for an admin user, never past a red or pending check or an open thread |
 | [008](008-dev-scripts-in-bun.md) | The bin/ scripts' logic is Bun TypeScript (scripts/), tested and type-checked; bin/ stays thin |
@@ -25,3 +25,5 @@ One record per one-way door. Format: context · decision · consequences · date
 | [019](019-until-on-bash.md) | `until` on `bash`: a command that says it is ready wakes the agent |
 | [020](020-session-retention.md) | Sessions kept: every one used in the last 7 days, then the latest 4 per repo |
 | [021](021-stop-an-agent.md) | `task {id, stop: true}`: main can end one agent; its files are free and it can be followed up |
+| [022](022-macos-arm64.md) | macOS on Apple silicon is a released platform: macOS 15 or newer, LLVM's libc++ linked in, one platform seam (`src/lol/os/`), the release signed for `ssh-keygen` too |
+| [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |

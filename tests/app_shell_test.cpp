@@ -197,7 +197,7 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     auto result = asio::co_spawn(
         io,
         [](lol::app::ProcessShell* s, std::filesystem::path d)
-            -> asio::awaitable<std::expected<std::vector<lol::guards::Loosening>, std::string>> {
+            -> asio::awaitable<std::expected<lol::app::ProcessShell::Scan, std::string>> {
             co_return co_await s->loosened("HEAD", d);
         }(&shell, dir),
         asio::use_future);
@@ -205,9 +205,9 @@ TEST_CASE("diff scan: the whole diff of a real checkout, streamed", "[app]") {
     blocking.join();
     const auto found = result.get();
     REQUIRE(found);
-    REQUIRE(found->size() == 1);
-    CHECK(found->front().file == "a.js");
-    CHECK(found->front().line == 2);
+    REQUIRE(found->rows.size() == 1);
+    CHECK(found->rows.front().file == "a.js");
+    CHECK(found->rows.front().line == 2);
 }
 
 TEST_CASE("diff scan: a program the repository has git run sees no provider key", "[app]") {

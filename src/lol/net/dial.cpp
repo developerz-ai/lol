@@ -129,10 +129,9 @@ asio::awaitable<std::expected<tcp::socket, Error>> dial(std::vector<tcp::endpoin
     }
     auto ex = co_await asio::this_coro::executor;
     std::optional<tcp::socket> socket;
-    auto result =
-        co_await asio::co_spawn(asio::make_strand(ex),
-                                run_race(interleave_families(endpoints), delay, timeout, socket),
-                                asio::use_awaitable);
+    auto result = co_await asio::co_spawn(asio::make_strand(ex),
+                                          run_race(std::move(endpoints), delay, timeout, socket),
+                                          asio::use_awaitable);
     if (!result) {
         co_return std::unexpected(std::move(result.error()));
     }

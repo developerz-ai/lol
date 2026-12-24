@@ -27,15 +27,26 @@ SoFar back(const SoFar& so_far) {
 } // namespace
 
 TEST_CASE("so far: what a run did is stored and read back whole", "[app]") {
-    const SoFar all{.files = {{.path = "src/a \xff%.cpp", .added = 3, .removed = 1},
-                              {.path = "b.txt", .added = 1}},
-                    .checks = {{.command = "make \"test\"", .exit = 2}},
-                    .worked = 61'500ms,
-                    .usage_after = 41,
-                    .subs_before = 7,
-                    .estimated = true,
-                    .older = true,
-                    .killed = true};
+    const SoFar all{
+        .files = {{.path = "src/a \xff%.cpp", .added = 3, .removed = 1},
+                  {.path = "b.txt", .added = 1}},
+        .checks = {{.command = "make \"test\"", .exit = 2},
+                   {.command = "make lint", .exit = -1, .hidden_by = "make lint; ls"}},
+        .other_prs = {{.repo = "o/r", .number = 3, .state = "merged", .url = "https://x"}},
+        .unknown = {"whether #7 was merged: gh pr merge 7 | cat"},
+        .data = lol::app::DataFiles{.files = {{.path = "data/\xff.db",
+                                               .size = 8192,
+                                               .inode = 77,
+                                               .written = 1'766'480'000'123'456'789}},
+                                    .whole = false},
+        .copies = {{.path = "data/\xff.db", .copy = "/h/.lol/data/x/data/\xff.db"},
+                   {.path = "big.db", .copy = {}, .why_not = "larger than 100 MB"}},
+        .worked = 61'500ms,
+        .usage_after = 41,
+        .subs_before = 7,
+        .estimated = true,
+        .older = true,
+        .killed = true};
     CHECK(back(all) == all);
     CHECK(back({}) == SoFar{}); // one that has not started has no mark yet
 }
@@ -71,6 +82,38 @@ TEST_CASE("so far: a file changed again adds its lines up, a check made again re
     }
     CHECK(checks.size() == 20);
     CHECK(checks.back().command == "pytest 29");
+}
+
+TEST_CASE("so far: what news brought is added to the run it is of", "[app]") {
+    SoFar run{.files = {{.path = "a", .added = 1}},
+              .other_prs = {{.repo = "o/r", .number = 3, .state = "open"}},
+              .unknown = {"x"},
+              .worked = 5s};
+    add(run,
+        {.files = {{.path = "a", .added = 2}},
+         .checks = {{.command = "make test"}},
+         .other_prs = {{.repo = "o/r", .number = 3, .state = "merged"}},
+         .unknown = {"x", "y"},
+         .worked = 2s,
+         .estimated = true});
+    CHECK(run == SoFar{.files = {{.path = "a", .added = 3}},
+                       .checks = {{.command = "make test"}},
+                       .other_prs = {{.repo = "o/r", .number = 3, .state = "merged"}},
+                       .unknown = {"x", "y"},
+                       .worked = 7s,
+                       .estimated = true});
+}
+
+TEST_CASE("so far: what stood there before a run stays what it was before its first part",
+          "[app]") {
+    const lol::app::DataFiles first{.files = {{.path = "a.db", .size = 1}}};
+    const lol::app::DataFiles later{.files = {{.path = "a.db", .size = 0}}};
+    SoFar run{.data = first};
+    add(run, {.data = later});
+    CHECK(run.data == first);
+    SoFar none;
+    add(none, {.data = later});
+    CHECK(none.data == later);
 }
 
 TEST_CASE("so far: tokens written to the cache are in the stored count", "[app]") {

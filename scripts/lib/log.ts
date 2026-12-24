@@ -25,7 +25,7 @@ const MAX_HITS = 60;
 const TAIL = 15;
 
 const DIAGNOSTIC =
-  /: (fatal )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
+  /: (fatal |internal compiler )?error:|: warning:|FAILED:|\*\*\*(Failed|Timeout|Exception|Not Run)|undefined reference|Sanitizer|runtime error:|CMake Error|^ninja: error:/;
 /** An entry of ctest's closing list; a ctest newer than 3.28 appends the case's labels. */
 const CTEST_FAILED =
   /^\s+\d+ - .* \((Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run)\)( [^()]*)?$/;
@@ -172,7 +172,7 @@ export interface StepsOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs'> {
+export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs' | 'input'> {
   /** Queue the command through `heavy` (builds, test suites). */
   readonly heavy?: boolean;
   /**
@@ -186,6 +186,19 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
 /** coreutils timeout's exit when the limit hit. */
 const TIMED_OUT = 124;
 
+/** `argv`, ended after `ms`: SIGTERM, and SIGKILL 30 s later. macOS has no timeout(1). */
+export function timeLimited(
+  argv: readonly string[],
+  ms: number,
+  platform: string = process.platform,
+): string[] {
+  const timeout =
+    platform === 'darwin'
+      ? join(import.meta.dir, '../../tests/support/macos-bin/timeout')
+      : 'timeout';
+  return [timeout, '-k', '30s', `${Math.ceil(ms / 1000)}s`, ...argv];
+}
+
 export class Steps {
   readonly logs: string;
   /** What this run holds (Holds): its build dirs, its TMPDIR. Every step holds them too, so one
@@ -196,6 +209,8 @@ export class Steps {
   private readonly write: (text: string) => void;
   private readonly started = performance.now();
   private readonly times: string[] = [];
+  /** The job summary's table has its header (GitHub Actions). */
+  private summaryTable = false;
   private n = 0;
   private readonly logPaths = new Map<string, string>();
   private ccacheStart: { hits: number; misses: number } | undefined;
@@ -250,12 +265,12 @@ export class Steps {
     this.logPaths.set(name, log);
     if (this.ci) this.write(`::group::${this.options.script}: ${name}\n`);
     const limit = options.limitMs;
-    const bounded =
-      limit === undefined ? argv : ['timeout', '-k', '30s', `${Math.ceil(limit / 1000)}s`, ...argv];
+    const bounded = limit === undefined ? argv : timeLimited(argv, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
     const result = await this.options.run(command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.input === undefined ? {} : { input: options.input }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       fds: this.locks.map((l) => l.fd),
       logFile: log,
@@ -333,6 +348,11 @@ export class Steps {
   private summaryRow(name: string, code: number, secs: number): void {
     const file = this.env['GITHUB_STEP_SUMMARY'];
     if (file === undefined || file === '') return;
+    if (!this.summaryTable) {
+      this.summaryTable = true;
+      const head = '| stage | result | time |\n| --- | --- | --- |\n';
+      appendFileSync(file, `### ${this.options.script}\n\n${head}`);
+    }
     appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${secs}s |\n`);
   }
 }

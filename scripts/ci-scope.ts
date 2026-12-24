@@ -5,15 +5,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  type CiScope,
-  ciScope,
-  everyLeg,
-  gateFiles,
-  isWarmed,
-  LINT_LEG,
-  matrixJson,
-} from './lib/ci-scope';
+import { type CiScope, ciScope, everyLeg, gateFiles, isWarmed, matrixJson } from './lib/ci-scope';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
@@ -24,7 +16,7 @@ CI's changes job: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
   legs=<JSON>   the legs of .github/workflows/ci.yml this change runs ([] when none)
   why=<text>    why that set
   taken=<url>   on a push to main whose tree is the one its PR's green run graded: that run, and
-                legs is the lint leg alone; empty otherwise
+                legs is []; empty otherwise
 With LOL_WARM=true (warm.yml) legs is the other half of a taken verdict: the legs with a cache to fill.
 Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, LOL_PUSH_BEFORE, LOL_WARM; gh for the PR run.
 A path it does not know runs every build leg; an error of its own runs every leg.
@@ -135,7 +127,7 @@ export async function scopeHere(
 }
 
 /**
- * The three $GITHUB_OUTPUT lines. A taken verdict covers the build legs; the lint leg still runs:
+ * The three $GITHUB_OUTPUT lines. A taken verdict covers every leg here; the lint job still runs:
  * main's public-tree scan has the private-word list a fork PR's run is never given. `warm` (warm.yml)
  * is the other half: the legs a taken verdict left out that have a cache to fill.
  */
@@ -146,12 +138,8 @@ export function outputLines(scope: CiScope, taken: string | undefined, warm = fa
       taken === undefined ? 'ci.yml builds here itself' : "for main's caches: the verdict is taken";
     return `legs=${matrixJson({ legs, why: '' })}\nwhy=${why}\ntaken=\n`;
   }
-  if (taken !== undefined) {
-    const lint = scope.legs
-      .filter((c) => c.leg.name === LINT_LEG)
-      .map((c) => ({ ...c, runs: true }));
-    return `legs=${matrixJson({ legs: lint, why: '' })}\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=${taken}\n`;
-  }
+  if (taken !== undefined)
+    return `legs=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=${taken}\n`;
   return `legs=${matrixJson(scope)}\nwhy=${scope.why.replaceAll('\n', ' ')}\ntaken=\n`;
 }
 

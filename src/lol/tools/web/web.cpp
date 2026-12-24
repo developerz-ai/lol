@@ -70,7 +70,7 @@ run_web(std::shared_ptr<web::FetchState> state, const Args& args, Ctx& ctx) {
                     co_return fail(
                         "web: `look` takes one URL (one picture per call): make one call per page");
                 }
-                co_return co_await web::run_look(std::string(given.front().as_string()),
+                co_return co_await web::run_look(web::full_url(given.front().as_string()),
                                                  phone ? web::kPhone : web::kDesktop,
                                                  ctx);
             }

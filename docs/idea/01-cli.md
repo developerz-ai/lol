@@ -24,7 +24,11 @@ lol bug [text]              write a bug report and print the link to a new issue
 lol -v | --version          version (planned: commit + build date; a hash taken at configure time goes stale)
 lol -h | --help             this table; lol <subcommand> -h: that subcommand's help
 ```
-Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`).
+Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`), with the flag or command it is a typo or two from: `unknown flag --modle: did you mean --model? (lol -h)`.
+
+One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever.
+
+`lol -h` starts with what a first run needs: a key or `lol init`, then one example.
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
 
 ## In the REPL
@@ -74,13 +78,17 @@ lol init
   default model [claude-opus-5-5] >
   ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
 ```
-- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again.
+- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL. A provider is picked by its number or its name. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
 - Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
+- Its answers can come through a pipe. When the input ends too early and there is no terminal, it says that a script needs no init, only a key, and exits 1.
 - Skippable: a key in the env (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, …) works with no init at all.
 - A key that is already in the shell is no question: with no config yet, `lol init` checks it (`✓ $OPENROUTER_API_KEY: 214 models (…)`) and asks only for another provider and the default model. Without another provider it writes no config.
 - `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
 
-No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL. A repo with no instruction files works as-is; the banner suggests `/init` once.
+No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL.
+
+**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a refused key names its variable or its entry in `lol init`, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
+ A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Bug reports
 `/bug [what went wrong]` in the REPL; `lol bug [text]` when lol crashed or does not start. Both write one Markdown file, `~/.lol/reports/bug-<time>.md` (0600), and print its path and a link to the bug issue form with the title, your text and the version (lol, arch, distro) filled in. The REPL shows the form's plain link, which fits one row; the file starts with the filled one. You look through the file, attach it and submit: **issues are public, and lol sends nothing itself** ([decision 011](../decisions/011-bug-report.md)).
@@ -105,7 +113,7 @@ If the last run in this repo was cut off (a crash, a kill, a closed window), the
 
 A run that leaves work undone says how to go on: `next: lol -p --resume=id:83 …` on stderr, `continue` in the `done` event (and in `ask`), with the `--json`, `-w` and caps it was started with. It names its own session: `-c` is whichever one is newest, and `-r <n>` a place in a list that moves, so after another run either would hand the answers to the wrong one. An id of another project, of a subagent or of a session no longer kept exits 2. After a judge that gave no verdict the work stands and only its proof is owed: the command ends in `'prove it'`. A run that could not be saved prints no command. One that was cut short (a signal, a cap) reports what lol measured in the place of main's report: time, tokens and cost, what it changed, verified and opened, and what it was waiting for. One that worked in a checkout of its own (`-w`) ends its report with where the work is: `The work is in .claude/worktrees/tags on lol/tags: 3 files not committed. This checkout has none of it.`, also in `done`. The same for a worktree an agent opened by itself: `Not in this checkout: .claude/worktrees/x on feat/x: 1 commit not in origin/main.`, unless a PR has that commit. On a terminal the window title says how it ended, and one that waits for a person (exit `4`, a payment, a refused key) rings the bell. In a GitHub Actions job that one is an error annotation on the job's page ([15 § 6](15-contracts.md)).
 
-The end of a `-p` run says what it took on stderr, `lol: done · 26s · 104k tok · $0.12` (`stopped · …` when it is not done). A run that lol took up again (`-c`, `--resume`) is counted from its start, however often it stopped ([04](04-commands.md) § `/resume`), and `lol: unknown: …` below says what of that nobody kept. A run that was cut short has that line in its report, and with `--json` the last `status` holds the numbers.
+The end of a `-p` run says on stderr what lol measured: the done report of the REPL ([10](10-ui.md)), its last row `lol: done · 26s · $0.12 · 104k tok` (`lol: stopped · …` when it is not done). A run that lol took up again (`-c`, `--resume`) is counted from its start, however often it stopped ([04](04-commands.md) § `/resume`), and `unknown` says what of that nobody kept. A run that was cut short has these rows in its report, below the reason (`stopped: --max-cost reached`), and with `--json` they are data in `done.measured` ([15 § 6](15-contracts.md)).
 
 A run that failed with work left (not paused by Esc or a signal, not over a cap, not blocked on what only a person can fix) resumes itself, up to 3 times (`app/headless.cpp`), before it exits 1.
 

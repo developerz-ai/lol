@@ -1,6 +1,6 @@
 # Ready-made scripts
 
-Three scripts to copy: a run every night, a pull request per issue, and what it all cost. They need `jq`; the second one also needs `gh`, logged in. What `lol -p` reads, prints and returns is on [Scripts](scripts.md); a whole GitHub Actions job is on [lol in CI](ci.md).
+Three scripts to copy: a run every night, a pull request per issue, and what it all cost. They need `jq`; the second one also needs `gh`, logged in. What `lol -p` reads, prints and returns is on [Scripts](scripts.md); on GitHub Actions one line does it: [lol in CI](ci.md).
 
 ## What every script does
 - **`</dev/null`**: lol reads stdin to its end as part of the task. In a `while read` loop, the first lol would take the rest of the list.
@@ -46,6 +46,7 @@ Answer from the project's directory, with the command it printed; it goes on whe
 - systemd, or a chat instead of mail: replace what stands between `then` and `fi`.
 
 ## A pull request per issue
+For a server of your own. On GitHub Actions, [the label alone starts lol](ci.md#a-label-becomes-a-pull-request).
 ```bash
 #!/usr/bin/env bash
 # issues.sh: a pull request for each open issue with the label "lol"

@@ -2,9 +2,7 @@
 
 #include "lol/agent/staffing.hpp"
 #include "lol/app/log.hpp"
-#include "lol/provider/catalog.hpp"
 #include "lol/provider/error.hpp"
-#include "lol/provider/router.hpp"
 
 #include <algorithm>
 #include <format>
@@ -19,14 +17,16 @@ bool is_planner(std::string_view agent) {
     return agent == "plan" || agent.starts_with("plan:");
 }
 
+// Its key, or what is left on its account: the next call may find it in order again.
+bool account_refused(const provider::Error& error) {
+    return !error.output_started && (error.status == 401 || provider::out_of_credit(error));
+}
+
 // The model, or its place at the provider, and not the request, the account or the user's Esc.
 // What is retryable was retried before it got here.
 bool pick_to_blame(const provider::Error& error, const provider::Request& request) {
     if (error.output_started || error.kind == provider::ErrorKind::cancelled ||
         error.kind == provider::ErrorKind::store) {
-        return false;
-    }
-    if (error.status == 401 || error.status == 402) {
         return false;
     }
     if (error.status == 413 || provider::is_context_overflow(error)) {
@@ -57,7 +57,7 @@ bool StaffedModel::dearer(std::string_view ref) const {
 }
 
 bool StaffedModel::over_limit(std::string_view agent) const {
-    return above_spent_ >= above_limit_ || (is_planner(agent) && plan_spent_ >= limits_.plan);
+    return above_spent_ >= limits_.above || (is_planner(agent) && plan_spent_ >= limits_.plan);
 }
 
 std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
@@ -88,18 +88,15 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     return main;
 }
 
-void StaffedModel::count(std::string_view ref,
-                         std::string_view agent,
-                         const provider::Usage& usage) {
-    const auto price = deps_.price(ref);
-    if (!price || !deps_.staff.picked(ref) || !dearer(ref)) {
+void StaffedModel::on_usage(const provider::UsageRecord& record) {
+    const auto ref = std::format("{}/{}", record.provider, record.model);
+    if (!record.ceiling_usd || !deps_.staff.picked(ref) || !dearer(ref)) {
         return;
     }
-    const auto cost = provider::cost_ceiling(usage, *price);
     const std::scoped_lock lock(mutex_);
-    above_spent_ += cost;
-    if (is_planner(agent)) {
-        plan_spent_ += cost;
+    above_spent_ += *record.ceiling_usd;
+    if (is_planner(record.agent)) {
+        plan_spent_ += *record.ceiling_usd;
     }
 }
 
@@ -114,6 +111,18 @@ void StaffedModel::say_who_plans(std::string_view ref) {
                              ref,
                              limits_.plan,
                              deps_.staff.current().line()));
+}
+
+void StaffedModel::say_stands_in(const std::string& ref, const provider::Error& why) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!refused_.insert(ref).second) {
+            return;
+        }
+    }
+    deps_.notice(std::format("{}: {} answers until that is in order",
+                             provider::describe(why),
+                             deps_.staff.running().main));
 }
 
 void StaffedModel::give_up(std::string_view ref, std::string_view why) {
@@ -137,9 +146,14 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         say_who_plans(sent.model);
     }
     auto reply = co_await deps_.model.stream(sent, sink);
-    if (!reply && deps_.staff.picked(sent.model) && pick_to_blame(reply.error(), sent)) {
-        // Down for now (a 5xx, a 429, no connection): main answers this call, the pick stays.
-        if (!provider::is_retryable(reply.error())) {
+    const bool refused = !reply && account_refused(reply.error());
+    if (!reply && deps_.staff.picked(sent.model) &&
+        (refused || pick_to_blame(reply.error(), sent))) {
+        // Down for now (a 5xx, a 429, no connection), or not paid for: main answers this call, the
+        // pick stays.
+        if (refused) {
+            say_stands_in(sent.model, reply.error());
+        } else if (!provider::is_retryable(reply.error())) {
             give_up(sent.model,
                     reply.error().status != 0
                         ? std::format("HTTP {}", reply.error().status)
@@ -149,9 +163,6 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         sent.deny_data_collection = false; // the user's own choice
         sent.wait_out_outages = true;
         reply = co_await deps_.model.stream(sent, sink);
-    }
-    if (reply) {
-        count(sent.model, request.agent, reply->usage);
     }
     co_return reply;
 }
@@ -165,16 +176,11 @@ boost::asio::awaitable<agent::ModelLimits> StaffedModel::limits(std::string ref)
 
 void StaffedModel::begin_run() {
     const std::scoped_lock lock(mutex_);
-    above_limit_ = limits_.above;
     plan_spent_ = 0;
     above_spent_ = 0;
     told_ = false;
     planning_ = false;
-}
-
-void StaffedModel::expect(double run_usd) {
-    const std::scoped_lock lock(mutex_);
-    above_limit_ = std::min(above_limit_, run_usd / 2);
+    refused_.clear();
 }
 
 double StaffedModel::spent_above() const {

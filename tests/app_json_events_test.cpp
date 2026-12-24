@@ -1,12 +1,14 @@
 #include "lol/app/json_events.hpp"
 #include "lol/app/observers.hpp"
 #include "lol/config/scrub.hpp"
+#include "lol/ui/report.hpp"
 
 #include <boost/json/parse.hpp>
 #include <boost/json/value.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -175,6 +177,38 @@ TEST_CASE("app: --json events have the contract shapes", "[app]") {
     CHECK_FALSE(e.contains("continue")); // there is nothing to go on with
     s.events.done(1, "stopped by SIGTERM", "lol -p --resume=id:8 --json");
     CHECK(s.last().at("continue").as_string() == "lol -p --resume=id:8 --json");
+    CHECK_FALSE(s.last().contains("measured")); // it never began
+}
+
+TEST_CASE("app: the done event has what lol measured of the run, and what nobody knows", "[app]") {
+    Sink s;
+    lol::ui::Report report{
+        .elapsed = std::chrono::seconds{90},
+        .tokens = 1200,
+        .tokens_subs = 200,
+        .verified = {"TOKEN=sk-secret make test"},
+        .failed = {"make lint (exit 2)"},
+        .prs = {{.number = 7, .state = "merged", .url = "https://github.com/o/r/pull/7"},
+                {.number = 3, .state = "open", .repo = "team/lib"}},
+        .unknown = {"make e2e (result hidden: make e2e || true)"}};
+    s.events.done(0, "ok", {}, &report);
+    CHECK_FALSE(s.lines.back().contains("sk-secret"));
+    const auto done = s.last();
+    CHECK(done.at("measured") == boost::json::parse(R"j({
+        "elapsed_s": 90, "tokens": 1200, "tokens_subs": 200, "cost_usd": null,
+        "verified": ["TOKEN=«redacted» make test"], "failed": ["make lint (exit 2)"],
+        "unknown": ["make e2e (result hidden: make e2e || true)"],
+        "prs": [{"number": 7, "state": "merged", "url": "https://github.com/o/r/pull/7"},
+                {"number": 3, "state": "open", "repo": "team/lib"}]})j"));
+    report.cost = {.usd = 0.5, .estimated = true};
+    s.events.done(0, "ok", {}, &report);
+    CHECK(s.last().at("measured").at("cost_usd").as_double() == 0.5);
+    CHECK(s.last().at("measured").at("cost_estimated").as_bool());
+    CHECK_FALSE(s.last().at("measured").as_object().contains("timings"));
+    report.timings = {"KEY=sk-secret python3 report.py 34 s → 0.2 s"};
+    s.events.done(0, "ok", {}, &report);
+    CHECK(s.last().at("measured").at("timings") ==
+          boost::json::parse(R"(["KEY=«redacted» python3 report.py 34 s → 0.2 s"])"));
 }
 
 TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {

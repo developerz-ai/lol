@@ -121,6 +121,20 @@ bool shell_file(std::string_view file) {
     return file.ends_with(".bats") || file.ends_with(".sh") || file.ends_with(".bash");
 }
 
+// What a test compares its output with, written by the test library: Jest, Vitest, insta, syrupy,
+// golden and approved files.
+bool snapshot_file(std::string_view path) {
+    static constexpr std::array<std::string_view, 3> kEndings{".snap", ".ambr", ".golden"};
+    return path.contains("__snapshots__/") || path.contains(".approved.") ||
+           std::ranges::any_of(kEndings, [path](std::string_view e) { return path.ends_with(e); });
+}
+
+// A line of a snapshot without the name of its test: that is told of the test itself.
+std::string_view snapped(std::string_view line) {
+    const auto value = line.starts_with("exports[") ? line.find("] = ") : line.npos;
+    return value == line.npos ? line : line.substr(value + 4);
+}
+
 // A line of `file` that checks something, in the common test libraries.
 bool asserts(std::string_view file, std::string_view line) {
     static constexpr std::array<std::string_view, 58> kMarks{
@@ -330,23 +344,95 @@ struct Expectation {
     }
 };
 
-Expectation expectation(std::string_view line) {
-    static constexpr std::array<std::string_view, 16> kBuiltin{"len",
-                                                               "str",
-                                                               "int",
-                                                               "float",
-                                                               "bool",
-                                                               "list",
-                                                               "dict",
-                                                               "set",
-                                                               "sorted",
-                                                               "repr",
-                                                               "sum",
-                                                               "tuple",
-                                                               "round",
-                                                               "min",
-                                                               "max",
-                                                               "abs"};
+// `"it's"` and `'it\'s'` are the same string.
+std::string plain_string(std::string_view quoted) {
+    std::string out = "'";
+    for (std::size_t i = 1; i + 1 < quoted.size(); ++i) {
+        const bool escaped = quoted[i] == '\\' && (quoted[i + 1] == '"' || quoted[i + 1] == '\'');
+        i += escaped && i + 2 < quoted.size() ? 1U : 0U;
+        out += quoted[i];
+    }
+    return out + "'";
+}
+
+// `isfile`, `is_file` and `isFile` are one name.
+std::string call_name(std::string_view word) {
+    std::string out;
+    for (const char c : word) {
+        if (c != '_') {
+            out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+    }
+    return out;
+}
+
+// `#` starts a comment in `file`, not `//`.
+bool hash_comments(std::string_view file) {
+    static constexpr std::array<std::string_view, 9> kEndings{
+        ".py", ".pyi", ".rb", ".sh", ".bash", ".bats", ".ex", ".exs", ".pl"};
+    return std::ranges::any_of(kEndings, [file](std::string_view e) { return file.ends_with(e); });
+}
+
+// The string that starts at text[from], quotes included, and whether it ends there: `"` and `'` do
+// at the line's end at the latest, backticks and Python's three quotes go over many lines.
+struct Quoted {
+    std::size_t end = 0;
+    bool ends = true;
+};
+
+Quoted quoted_at(std::string_view text, std::size_t from) {
+    const char quote = text[from];
+    const bool three = quote != '`' && text.substr(from + 1, 2) == std::string(2, quote);
+    const auto mark = std::string(three ? 3 : 1, quote);
+    for (auto i = from + mark.size(); i < text.size(); ++i) {
+        if (text[i] == '\\') {
+            ++i;
+        } else if (text.substr(i).starts_with(mark)) {
+            return {.end = i + mark.size()};
+        } else if (text[i] == '\n' && !three && quote != '`') {
+            return {.end = i};
+        }
+    }
+    return {.end = text.size(), .ends = !three && quote != '`'};
+}
+
+// Does a comment start at line[i], outside a string?
+bool comment_at(std::string_view line, std::size_t i, bool hash) {
+    return hash ? line[i] == '#' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t')
+                : line.substr(i, 2) == "//";
+}
+
+// Whether every bracket and string that `text` opens is closed in it: an assertion set over several
+// lines goes on until then.
+bool closed(std::string_view text, bool hash) {
+    int depth = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == '"' || c == '\'' || c == '`') {
+            const auto string = quoted_at(text, i);
+            if (!string.ends) {
+                return false;
+            }
+            i = string.end;
+            continue;
+        }
+        if (comment_at(text, i, hash)) {
+            i = std::min(text.find('\n', i), text.size());
+            continue;
+        }
+        depth += std::string_view("([{").contains(c)   ? 1
+                 : std::string_view(")]}").contains(c) ? -1
+                                                       : 0;
+        ++i;
+    }
+    return depth <= 0;
+}
+
+Expectation expectation(std::string_view line, bool hash) {
+    // Not what is asked, only its form: `os.path.join(d, 'a')` and `Path(d) / 'a'` ask the same.
+    static constexpr std::array<std::string_view, 20> kBuiltin{
+        "Path", "PurePath", "fspath", "joinpath", "len", "str",   "int",   "float", "bool", "list",
+        "dict", "set",      "sorted", "repr",     "sum", "tuple", "round", "min",   "max",  "abs"};
     static constexpr std::array<std::string_view, 5> kWords{
         "assert", "expect", "should", "not_", "to_not"};
     static constexpr std::array<std::string_view, 36> kValues{
@@ -365,12 +451,11 @@ Expectation expectation(std::string_view line) {
         const char c = line[i];
         const auto from = i++;
         if (c == '"' || c == '\'' || c == '`') {
-            while (i < line.size() && line[i] != c) {
-                i += line[i] == '\\' ? 2U : 1U;
-            }
-            i = std::min(i + 1, line.size());
-            keep(line.substr(from, i - from));
+            i = quoted_at(line, from).end;
+            keep(plain_string(line.substr(from, i - from)));
             ++out.literals;
+        } else if (comment_at(line, from, hash)) {
+            i = std::min(line.find('\n', from), line.size());
         } else if (c == '-' && i < line.size() && line[i] >= '0' && line[i] <= '9' &&
                    (from == 0 || (!word_char(line[from - 1]) && line[from - 1] != ')' &&
                                   line[from - 1] != ']'))) {
@@ -381,22 +466,27 @@ Expectation expectation(std::string_view line) {
                 ++i;
             }
             const auto word = line.substr(from, i - from);
+            const bool called = i < line.size() && line[i] == '(';
+            if (called && std::ranges::contains(kBuiltin, word)) {
+                continue;
+            }
             if (number || upper(c) || matcher(word) || std::ranges::contains(kValues, word) ||
                 std::ranges::any_of(kWords,
                                     [word](std::string_view w) { return word.starts_with(w); })) {
                 keep(word);
                 out.literals += number ? 1 : 0;
-            } else if (i < line.size() && line[i] == '(' &&
-                       !std::ranges::contains(kBuiltin, word)) {
-                out.calls.emplace(word);
+            } else if (called) {
+                out.calls.insert(call_name(word));
             }
         } else if ((c == '&' || c == '|') && i < line.size() && line[i] == c) {
             keep(line.substr(from, 2));
             ++i;
         } else if (i < line.size() && line[i] == '>' && (c == '=' || c == '-')) {
             ++i; // `=>`, `->`: no comparison
-        } else if (c == '=' || c == '!' || c == '<' || c == '>') {
-            keep(line.substr(from, 1));
+        } else if (c == '=' || c == '<' || c == '>' ||
+                   (c == '!' &&
+                    (from == 0 || !word_char(line[from - 1]) || line.substr(i, 1) == "="))) {
+            keep(line.substr(from, 1)); // not TypeScript's `a!.b`, Rust's `assert!`
         }
     }
     return out;
@@ -427,6 +517,9 @@ std::string directive(std::string_view text) {
 class LooseningScanner::Impl {
 public:
     void feed(std::string_view piece) {
+        if (std::exchange(ended_, false)) {
+            moves_.clear();
+        }
         walk_diff(
             piece,
             [this](const DiffLine& l) { line(l); },
@@ -436,8 +529,11 @@ public:
     std::vector<Loosening> finish() {
         end_file();
         file_.clear();
+        ended_ = true;
         return std::exchange(out_, {});
     }
+
+    [[nodiscard]] const std::vector<FloorMove>& floors() const { return moves_; }
 
 private:
     struct Marker {
@@ -467,6 +563,14 @@ private:
         bool back = false;     // that a new one stands for
     };
 
+    struct Check { // an assertion being read; it may stand on several lines
+        char kind = ' ';
+        std::uint64_t line = 0;
+        std::uint64_t more = 0; // lines after the first
+        std::string first{};
+        std::string text{};
+    };
+
     struct Conflict {
         std::uint64_t line = 0;
         std::vector<Gone> first{}; // the assertions of its first side
@@ -478,11 +582,27 @@ private:
         if (dl.file != file_) {
             end_file();
             file_ = std::string(dl.file);
-            in_tests_ = test_file(file_);
-            has_floors_ = !in_tests_ && !file_.ends_with(".md") && !file_.ends_with(".rst");
+            in_snapshot_ = snapshot_file(file_);
+            in_tests_ = !in_snapshot_ && test_file(file_);
+            hash_ = hash_comments(file_);
+            has_floors_ =
+                !in_tests_ && !in_snapshot_ && !file_.ends_with(".md") && !file_.ends_with(".rst");
         }
         const auto text = trimmed(dl.text);
-        const bool checks = in_tests_ && asserts(dl.file, text);
+        if (in_snapshot_) {
+            const auto value = snapped(text);
+            if (dl.kind == '+') {
+                snapped_.emplace(value);
+            } else if (!value.empty()) {
+                unsnapped_.push_back({.line = dl.line, .text = std::string(value)});
+            }
+            return;
+        }
+        const bool checks =
+            in_tests_ && !text.empty() && !comment_at(text, 0, hash_) && asserts(dl.file, text);
+        if (checks || !goes_on(dl, text)) {
+            end_check();
+        }
         if (dl.kind == '-' && in_conflict(dl, text, checks)) {
             return;
         }
@@ -526,11 +646,36 @@ private:
                 decorators_place_ = place_;
             }
         }
-        if (checks && gone) {
-            gone_.push_back(lost(dl, text));
-        } else if (checks) {
-            come_.push_back(expectation(text));
+        if (checks) {
+            check_ = {.kind = dl.kind,
+                      .line = dl.line,
+                      .first = std::string(text),
+                      .text = std::string(text)};
         }
+    }
+
+    // Is this line part of the assertion that the lines right above it began?
+    bool goes_on(const DiffLine& dl, std::string_view text) {
+        constexpr std::size_t kLongest = 4096;
+        if (check_.kind != dl.kind || check_.text.size() > kLongest ||
+            dl.line != check_.line + (dl.kind == '+' ? check_.more + 1 : 0) ||
+            closed(check_.text, hash_)) {
+            return false;
+        }
+        ++check_.more;
+        check_.text.append("\n").append(text);
+        return true;
+    }
+
+    void end_check() {
+        if (check_.kind == '-') {
+            gone_.push_back({.line = check_.line,
+                             .text = std::move(check_.first),
+                             .expects = expectation(check_.text, hash_)});
+        } else if (check_.kind == '+') {
+            come_.push_back(expectation(check_.text, hash_));
+        }
+        check_ = {};
     }
 
     static bool decorates(std::string_view text) {
@@ -602,8 +747,8 @@ private:
         return inside || conflicts_ > 0;
     }
 
-    static Gone lost(const DiffLine& dl, std::string_view text) {
-        return {.line = dl.line, .text = std::string(text), .expects = expectation(text)};
+    [[nodiscard]] Gone lost(const DiffLine& dl, std::string_view text) const {
+        return {.line = dl.line, .text = std::string(text), .expects = expectation(text, hash_)};
     }
 
     // What a marker in `text` does, and the directive it stands in.
@@ -723,6 +868,17 @@ private:
         }
     }
 
+    // One row for the file: which of its lines matter, only reading it tells.
+    void tell_snapshot() {
+        const auto lost = std::ranges::find_if(
+            unsnapped_, [this](const Gone& was) { return snapped_.extract(was.text).empty(); });
+        if (lost != unsnapped_.end()) {
+            add(line_of(lost->line), "existing snapshot changed or removed", lost->text);
+        }
+        snapped_.clear();
+        unsnapped_.clear();
+    }
+
     // A file may hold several floors under one key: each is held against the one nearest to where
     // it stood.
     void tell_floors() {
@@ -730,6 +886,8 @@ private:
             auto& come = floors_come_[key];
             for (const auto& [line, was] : gone) {
                 if (come.empty()) {
+                    moves_.push_back(
+                        {.file = file_, .key = key, .line = line_of(line), .was = was.value});
                     add(line_of(line),
                         std::format("coverage floor removed ({} {})", key, was.value),
                         was.text);
@@ -740,13 +898,26 @@ private:
                     (at != come.begin() && line - std::prev(at)->first < at->first - line)) {
                     --at;
                 }
-                if (const auto& now = at->second; now.value < was.value) {
+                const auto& now = at->second;
+                if (now.value != was.value) {
+                    moves_.push_back({.file = file_,
+                                      .key = key,
+                                      .line = at->first,
+                                      .was = was.value,
+                                      .now = now.value});
+                }
+                if (now.value < was.value) {
                     add(at->first,
                         std::format(
                             "coverage floor lowered ({} {} → {})", key, was.value, now.value),
                         now.text);
                 }
                 come.erase(at);
+            }
+        }
+        for (const auto& [key, come] : floors_come_) { // what no old one stood for
+            for (const auto& [line, now] : come) {
+                moves_.push_back({.file = file_, .key = key, .line = line, .now = now.value});
             }
         }
     }
@@ -774,6 +945,8 @@ private:
 
     // Only now: what the file gained may stand before what it lost, or far behind it.
     void end_file() {
+        end_check();
+        tell_snapshot();
         tell_off();
         tell_floors();
         if (!tests_gone_.empty() && !added_) {
@@ -804,27 +977,38 @@ private:
     }
 
     std::vector<Loosening> out_;
-    std::string file_; // the file being read, and what it had so far
-    bool added_ = false;
-    bool in_tests_ = false; // it is a test file
+    std::vector<FloorMove> moves_;
+
+    // The file being read, and what it had so far.
+    std::string file_;
     Conflict conflict_{};
-    int conflicts_ = 0;       // removed `<<<<<<<` not closed yet
-    bool has_floors_ = false; // a number there can be a coverage floor
-    Floors floors_;           // coverage floors it lost
+    Check check_{};
+    Floors floors_; // coverage floors it lost
     Floors floors_come_;
     std::vector<Off> off_; // what turned a check off and is gone
     std::vector<Off> off_come_;
+    std::vector<Gone> gone_;                                   // assertions it lost
+    std::vector<Expectation> come_;                            // the ones it gained
+    std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name
+    std::multiset<std::string, std::less<>> tests_come_;
+    std::vector<Gone> unsnapped_; // of a snapshot: the lines it lost
+    std::multiset<std::string> snapped_;
+
     std::vector<std::size_t> decorators_; // of the last lines, in off_ or off_come_
     std::uint64_t decorators_place_ = 0;
     std::uint64_t place_ = 0; // where the block of changed lines being read starts
     std::uint64_t last_line_ = 0;
     std::string within_;           // the test that block is in, if it holds the test's first line
     std::size_t within_depth_ = 0; // how far that line is indented
+
+    int conflicts_ = 0;  // removed `<<<<<<<` not closed yet
+    bool ended_ = false; // finish() was called: the next piece starts a new diff
+    bool added_ = false;
+    bool in_tests_ = false; // it is a test file
+    bool in_snapshot_ = false;
+    bool hash_ = false;       // its comments start with `#`
+    bool has_floors_ = false; // a number there can be a coverage floor
     char last_kind_ = ' ';
-    std::vector<Gone> gone_;                                   // assertions it lost
-    std::vector<Expectation> come_;                            // the ones it gained
-    std::multimap<std::string, Gone, std::less<>> tests_gone_; // tests it lost, by name
-    std::multiset<std::string, std::less<>> tests_come_;
     char announced_ = ' '; // the kind of the line above, when that says a test follows
 };
 
@@ -841,6 +1025,10 @@ void LooseningScanner::feed(std::string_view piece) {
 
 std::vector<Loosening> LooseningScanner::finish() {
     return impl_->finish();
+}
+
+std::vector<FloorMove> LooseningScanner::floors() const {
+    return impl_->floors();
 }
 
 std::vector<std::string> tests_added(std::string_view unified_diff) {

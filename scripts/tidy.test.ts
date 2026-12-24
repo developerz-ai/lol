@@ -12,23 +12,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { compileEntries } from './lib/cmake';
 import type { ScriptExit } from './lib/exit';
 import { type FakeReply, fakeRunner, type Handler } from './lib/fake-runner';
 import { TIDY_MAJOR } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { Files, TICK_MS, TidyCache, words } from './lib/tidy-cache';
-import {
-  compileEntries,
-  filter,
-  judge,
-  type Lint,
-  type LintDeps,
-  lint,
-  report,
-  selfTest,
-  takeTurn,
-  tidy,
-} from './tidy';
+import { filter, judge } from './lib/tidy-judge';
+import { type Lint, type LintDeps, lint, report, selfTest, takeTurn, tidy } from './tidy';
 
 const asio = (root: string, check = 'clang-analyzer-core.CallAndMessage'): string =>
   `${root}/build/vcpkg_installed/x64-linux/include/boost/asio/impl/awaitable.hpp:179:9: error: Called C++ object pointer is uninitialized [${check},-warnings-as-errors]\n`;

@@ -27,8 +27,8 @@ const running = (changed: readonly string[] | undefined, event?: string): string
     .map((c) => (c.leg.name.startsWith('tidy') ? `${c.leg.name}@${c.leg.shard}` : c.leg.name));
 
 /** What a code change runs; the nightly adds the legs marked so in ci.yml. */
-const every = ['lint', 'gcc-14', 'clang-19', 'bench', 'tsan'];
-const nightly = ['lint', 'gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
+const every = ['gcc-14', 'clang-19', 'bench', 'tsan'];
+const nightly = ['gcc-14', 'gcc-14-e2e', 'clang-19', 'bench', 'tsan'];
 const everyTidy = Array.from({ length: 8 }, (_, k) => `tidy-${k + 1}@${k + 1}/8`);
 
 describe('path → legs', () => {
@@ -40,7 +40,7 @@ describe('path → legs', () => {
     expect(legs.filter((l) => l.nightly).map((l) => l.name)).toEqual(['gcc-14-e2e']);
   });
 
-  test('a Markdown-only change builds nothing: lint alone', () => {
+  test('a Markdown-only change runs no leg: the lint job grades it', () => {
     for (const f of [
       'README.md',
       'CLAUDE.md',
@@ -49,7 +49,7 @@ describe('path → legs', () => {
       '.claude/agents/x.md',
       '.dz/maintainer/reviewer.md',
     ])
-      expect(running([f])).toEqual(['lint']);
+      expect(running([f])).toEqual([]);
   });
 
   test('prompts and skills are compiled in: they stay code', () => {
@@ -57,8 +57,8 @@ describe('path → legs', () => {
     expect(running(['skills/x/SKILL.md'])).toEqual(every);
   });
 
-  test("scripts outside the gate are the lint leg's; the gate's own scripts run every leg", () => {
-    expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual(['lint']);
+  test("scripts outside the gate are the lint job's; the gate's own scripts run every leg", () => {
+    expect(running(['scripts/pr-wait.ts', 'bin/pr-wait', 'package.json'])).toEqual([]);
     for (const f of [
       'scripts/check.ts',
       'scripts/lib/cmake.ts', // imported by check.ts
@@ -70,11 +70,17 @@ describe('path → legs', () => {
       expect({ f, legs: running([f]) }).toEqual({ f, legs: [...nightly, ...everyTidy] });
   });
 
-  test('ci.yml defines every leg, so it runs every leg; another workflow, ci/ and site/ only lint', () => {
+  test('ci.yml defines every leg, so it runs every leg; other workflows, the action, ci/, site/ none', () => {
     expect(running(['.github/workflows/ci.yml'])).toEqual([...nightly, ...everyTidy]);
-    expect(running(['.github/workflows/release.yml', 'ci/build-musl.sh', 'site/build.ts'])).toEqual(
-      ['lint'],
-    );
+    for (const f of [
+      '.github/workflows/release.yml',
+      '.github/dependabot.yml',
+      'action.yml',
+      'ci/action.sh',
+      'ci/build-musl.sh',
+      'site/build.ts',
+    ])
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [] });
   });
 
   test('ci/apt-tools.sh installs every leg its tools: it runs every leg', () => {
@@ -82,13 +88,7 @@ describe('path → legs', () => {
   });
 
   test('C++ tests only: no bench; their files are linted', () => {
-    expect(running(['tests/net_test.cpp'])).toEqual([
-      'lint',
-      'gcc-14',
-      'clang-19',
-      'tsan',
-      'tidy-1@1/1',
-    ]);
+    expect(running(['tests/net_test.cpp'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1@1/1']);
   });
 
   test('a header: every build leg, tidy over its includers in one leg', () => {
@@ -131,16 +131,16 @@ test('tidy legs grow with the files to lint: 0, 5, 200', () => {
 
 test("the matrix JSON is CI's include list: args one string, shard always set", () => {
   const json = JSON.parse(matrixJson(scope(['tests/net_test.cpp']))) as Record<string, string>[];
-  expect(json.map((l) => l['name'])).toEqual(['lint', 'gcc-14', 'clang-19', 'tsan', 'tidy-1']);
+  expect(json.map((l) => l['name'])).toEqual(['gcc-14', 'clang-19', 'tsan', 'tidy-1']);
   expect(json[0]).toEqual({
-    name: 'lint',
-    cc: 'clang-19',
-    cxx: 'clang++-19',
-    args: '--only public-tree,format,scripts',
+    name: 'gcc-14',
+    cc: 'gcc-14',
+    cxx: 'g++-14',
+    args: '--only asan',
     shard: '1/1',
   });
   expect(json.at(-1)?.['shard']).toBe('1/1');
-  expect(matrixJson(scope(['README.md']))).not.toContain('gcc-14');
+  expect(matrixJson(scope(['README.md']))).toBe('[]');
 });
 
 test('the gate closure follows imports from the entry points', () => {

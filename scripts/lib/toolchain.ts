@@ -1,21 +1,29 @@
 // The C++ toolchain the build scripts need, found by probe, not by version string: Clang 19 on
-// GCC 13's libstdc++ has no <print>, so only compiling the library lol uses tells.
+// GCC 13's libstdc++ has no <print>, and Apple's libc++ no stop_token, so only compiling the library
+// lol uses tells.
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import pkg from '../../package.json' with { type: 'json' };
 import type { Runner } from './exec';
 import { refuse } from './exit';
 
 const PROBE = [
   '#include <expected>',
-  '#include <generator>',
   '#include <print>',
-  'int main() { std::println("{}", std::expected<int, int>{1}.value()); }',
+  '#include <stop_token>',
+  'int main() { std::println("{}", std::expected<bool, int>{std::stop_source{}.stop_possible()}.value()); }',
   '',
 ].join('\n');
 
+/** Where Homebrew puts LLVM, the only compiler lol is built with on macOS (cmake/macos.cmake): not
+ * on PATH. */
+export const BREW_LLVM = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/llvm/bin'] as const;
+
+const BREW = BREW_LLVM.map((bin) => `${bin}/clang++`);
+
 /** In order of preference; a distro's plain c++ is often GCC 13, so it comes last. */
-export const CANDIDATES = [
+const DISTRO = [
   'g++-16',
   'g++-15',
   'g++-14',
@@ -26,6 +34,13 @@ export const CANDIDATES = [
   'g++',
   'clang++',
 ] as const;
+
+export const candidates = (platform: string = process.platform): readonly string[] =>
+  platform === 'darwin' ? BREW : DISTRO;
+
+/** The line that installs one. */
+export const installCxx = (platform: string = process.platform): string =>
+  platform === 'darwin' ? 'brew install llvm@22' : 'sudo apt-get install -y g++-14 (or clang-19)';
 
 /** True when the compiler builds the C++23 library lol needs. */
 export async function cxxOk(run: Runner, cxx: string): Promise<boolean> {
@@ -56,7 +71,7 @@ export async function pickCxx(
   if (given !== undefined && given !== '') {
     return (await ok(given)) ? { cxx: given, cc: env['CC'] ?? ccFor(given) } : undefined;
   }
-  for (const cxx of CANDIDATES) {
+  for (const cxx of candidates()) {
     if (Bun.which(cxx) !== null && (await ok(cxx))) return { cxx, cc: env['CC'] ?? ccFor(cxx) };
   }
   return undefined;
@@ -72,9 +87,7 @@ export async function needCxx(
   const picked = await pickCxx(run, env, proven);
   if (picked !== undefined) return picked;
   const old = env['CXX'] === undefined ? '' : `(CXX=${env['CXX']} is too old) `;
-  throw refuse(
-    `${script}: no GCC 14+ or Clang 19+ ${old}on PATH: sudo apt-get install -y g++-14 (or clang-19), or set CXX`,
-  );
+  throw refuse(`${script}: no GCC 14+ or Clang 19+ ${old}on PATH: ${installCxx()}, or set CXX`);
 }
 
 /** Refuse (exit 75) naming every missing tool. */
@@ -83,6 +96,17 @@ export function needTools(script: string, tools: readonly string[]): void {
   const PATH = process.env['PATH'] ?? '';
   const missing = tools.filter((t) => Bun.which(t, { PATH }) === null);
   if (missing.length > 0) throw refuse(`${script}: missing ${missing.join(' ')}: run bin/setup`);
+}
+
+/** The Bun the scripts are written for: what CI has. */
+export const NEEDS_BUN: string = pkg.engines.bun;
+
+/** Refuse (exit 75) on an older Bun: its test runner lacks flags the scripts stage passes. */
+export function needBun(script: string, version = Bun.version): void {
+  if (!Bun.semver.satisfies(version, NEEDS_BUN))
+    throw refuse(
+      `${script}: bun ${version} is too old (package.json wants ${NEEDS_BUN}): bun upgrade`,
+    );
 }
 
 export const vcpkgRoot = (

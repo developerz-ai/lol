@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 
+extern char**
+    environ; // NOLINT(readability-redundant-declaration,cppcoreguidelines-avoid-non-const-global-variables)
+
 using namespace lol::store;
 using lol::store::test::Child;
 using lol::store::test::TempDir;
@@ -199,6 +202,19 @@ TEST_CASE("the dir lol.db creates is owner-only: transcripts are private", "[sto
     CHECK(fs::status(home).permissions() == fs::perms::owner_all);
 }
 
+TEST_CASE("a home that cannot hold ~/.lol is named, with what to set", "[store]") {
+    const TempDir dir;
+    const auto home = dir.path() / "home";
+    lol::store::test::write_file(home, "a file"); // root writes to any directory, never into this
+    const auto db = Db::open(home / ".lol" / "lol.db");
+    REQUIRE_FALSE(db);
+    CHECK(db.error().code == Code::io);
+    CHECK(db.error().message.contains((home / ".lol").string()));
+    CHECK(db.error().fix ==
+          std::format("HOME must be a directory you can write: export HOME=/path/to/one (now: {})",
+                      home.string()));
+}
+
 TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[store]") {
     const TempDir dir;
     const auto path = dir.path() / "lol.db";
@@ -224,7 +240,9 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
         REQUIRE_FALSE(db);
         CHECK(db.error().code == Code::corrupt);
         CHECK(db.error().message.contains(path.string()));
-        CHECK(db.error().message.contains("lol starts a fresh one"));
+        // The fix moves it, not lol: the message must not sound as if it were done.
+        CHECK(db.error().message.ends_with(
+            "; the line below moves it aside, and lol starts a fresh one"));
         // All three files go: the database alone, moved, would meet its old WAL again.
         run_fix(db.error().fix);
         for (const auto* name : {"lol.db", "lol.db-wal", "lol.db-shm"}) {
@@ -242,6 +260,25 @@ TEST_CASE("a damaged lol.db is named, and the fix moves its WAL with it", "[stor
     std::ranges::sort(kept);
     CHECK(kept == std::vector<std::string>{"1", "2"});
     CHECK(Db::open(path));
+}
+
+TEST_CASE("a lol.db that cannot be written is named, with a fix", "[store]") {
+    if (::geteuid() == 0) {
+        SKIP("root writes to any file");
+    }
+    namespace fs = std::filesystem;
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    {
+        lol::store::test::write_file(path, ""); // no schema yet, so open() has to write
+    }
+    fs::permissions(path, fs::perms::owner_read);
+    const auto db = Db::open(path);
+    REQUIRE_FALSE(db);
+    INFO(db.error().message);
+    CHECK(db.error().message.contains(path.string()));
+    CHECK(db.error().message.contains("cannot be written"));
+    CHECK(db.error().fix.contains("chown"));
 }
 
 TEST_CASE("a lol.db that stays busy is named, and says to wait", "[store][concurrency]") {

@@ -77,7 +77,7 @@ TEST_CASE("live: a subagent's cache key is one OpenAI takes", "[provider][live]"
     transport.push_fixture("openai/text.sse");
     Provider provider{openai(), {.transport = transport}};
     RecordingSink sink;
-    auto request = asking("gpt-6-luna");
+    auto request = asking("gpt-5.4"); // the last to be sent one key per agent
     request.agent = agent;
     REQUIRE(run(provider.stream(request, sink)).has_value());
     CHECK(transport.requests.size() == 1);
@@ -250,6 +250,9 @@ TEST_CASE("thinking is bound to its prefix by its signature, not by being thinki
         Thinking{.signature = R"([{"type":"reasoning.text","text":"x","format":"unknown"}])"}));
     CHECK(bound_to_prefix(Thinking{.text = "x", .signature = "EqQBCgIYAhIM"})); // Claude's
     CHECK(bound_to_prefix(Thinking{.signature = "opaque", .redacted = true}));
+    // A router's own seal over a GPT account's reasoning, or over plain text: neither is Claude's.
+    CHECK_FALSE(bound_to_prefix(Thinking{.signature = "mrs1.c2VhbGVk.bWFj", .redacted = true}));
+    CHECK_FALSE(bound_to_prefix(Thinking{.text = "x", .signature = "mar1:plain"}));
     CHECK(bound_to_prefix(Thinking{
         .signature =
             R"([{"type":"reasoning.text","text":"x","signature":"s","format":"anthropic-claude-v1"}])"}));

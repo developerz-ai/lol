@@ -55,7 +55,8 @@ TEST_CASE("glob: a literal prefix inside an ignored directory matches nothing", 
     (void)put(h.dir, ".gitignore", "gen/\n");
     (void)put(h.dir, "gen/out.ts", "x");
     (void)put(h.dir, "src/a.ts", "x");
-    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content == "no files match gen/*.ts");
+    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content ==
+          "no files match gen/*.ts\n[not listed, .gitignore hides it: gen/]");
     CHECK(h.call(glob_tool(), {{"pattern", "**/*.ts"}}).content == "src/a.ts");
 }
 
@@ -117,7 +118,8 @@ TEST_CASE("glob: outside a repo, a literal prefix honours the base's .gitignore"
     (void)put(h.dir, "gen/out.ts", "x");
     (void)put(h.dir, "src/a.ts", "x");
     CHECK(h.call(glob_tool(), {{"pattern", "**/*.ts"}}).content == "src/a.ts");
-    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content == "no files match gen/*.ts");
+    CHECK(h.call(glob_tool(), {{"pattern", "gen/*.ts"}}).content ==
+          "no files match gen/*.ts\n[not listed, .gitignore hides it: gen/]");
 }
 
 TEST_CASE("glob: brace alternatives share one walk that enters only their prefixes",
@@ -175,7 +177,11 @@ TEST_CASE("glob: lol's own state dir is never listed (HOME as the repo)", "[tool
     CHECK(h.call(glob_tool(), {{"pattern", "**/*"}}).content == ".bashrc");
 }
 
-TEST_CASE("glob: a name that is not text is listed quoted, one path per line", "[tools][glob]") {
+TEST_CASE("glob: a name that is not text is listed quoted, one path per line",
+          "[tools][glob][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS takes no name that is not UTF-8");
+#endif
     // GX3: `bad\xff\xfe.txt` went raw into the next request (not UTF-8: refused). GX4: a name
     // with a newline printed as two paths.
     ToolHarness h;
@@ -241,4 +247,31 @@ TEST_CASE("glob: an absolute pattern is not looked up under the root", "[tools][
     CHECK_FALSE(r.is_error);
     CHECK(r.content.starts_with("out"));
     CHECK_FALSE(r.content.contains("inner.txt"));
+}
+
+TEST_CASE("glob: a file .gitignore hides is no \"there is none\"", "[tools][glob]") {
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / ".git");
+    (void)put(h.dir, ".gitignore", ".env*\n!.env.example\n");
+    (void)put(h.dir, ".env.example", "x");
+    (void)put(h.dir, "api/.env.local", "x");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/.env.local"}}).content ==
+          "no files match **/.env.local\n[not listed, .gitignore hides it: api/.env.local]");
+    CHECK(h.call(glob_tool(), {{"pattern", "**/.env*"}}).content == ".env.example");
+}
+
+TEST_CASE("glob: a directory named as the path is listed, whatever hides it", "[tools][glob]") {
+    // Rails ignores `/log/*`, a build ignores `dist/`: "no files" was the answer to both.
+    ToolHarness h;
+    std::filesystem::create_directories(h.dir / ".git");
+    (void)put(h.dir, ".gitignore", "/log/*\n!/log/.keep\ndist/\n*.map\n");
+    (void)put(h.dir, "log/.keep", "");
+    touch(put(h.dir, "log/dev.log", "x"), 1);
+    touch(put(h.dir, "dist/a.map", "x"), 1);
+    touch(put(h.dir, "src/a.map", "x"), 1);
+    touch(put(h.dir, "src/a.ts", "x"), 1);
+    CHECK(h.call(glob_tool(), {{"pattern", "*.log"}, {"path", "log"}}).content == "log/dev.log");
+    CHECK(h.call(glob_tool(), {{"pattern", "**"}, {"path", "dist"}}).content == "dist/a.map");
+    // one that git does not ignore keeps its rules
+    CHECK(h.call(glob_tool(), {{"pattern", "**"}, {"path", "src"}}).content == "src/a.ts");
 }

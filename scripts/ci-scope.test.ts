@@ -94,10 +94,10 @@ describe('a merge takes its PR verdict only for the very tree the PR graded', ()
 
 const legs: Leg[] = [
   {
-    name: 'lint',
+    name: 'clang-19',
     cc: 'c',
     cxx: 'c++',
-    args: ['--only', 'public-tree,scripts'],
+    args: ['--only', 'asan,e2e'],
     shard: '1/1',
     nightly: false,
   },
@@ -117,20 +117,18 @@ test('an error of its own runs every leg (fails closed), and says so', async () 
 
 test('stdout is exactly the three output lines', () => {
   expect(outputLines(everyLeg(legs, 'x'), undefined)).toBe(
-    'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"},' +
+    'legs=[{"name":"clang-19","cc":"c","cxx":"c++","args":"--only asan,e2e","shard":"1/1"},' +
       '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\nwhy=x: every leg\ntaken=\n',
   );
-  // Taken: the build legs' verdict, never the lint leg's (main's public-tree scan has the
-  // private-word list a fork PR's run lacks).
+  // Taken: every leg's verdict. The lint job is none of them and runs again.
   expect(outputLines(everyLeg(legs, 'x'), 'https://run/1')).toBe(
-    'legs=[{"name":"lint","cc":"c","cxx":"c++","args":"--only public-tree,scripts","shard":"1/1"}]\n' +
-      "why=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
+    "legs=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
   );
 });
 
 test('warm: the legs with a cache that a taken verdict left out, else none', () => {
   const every = everyLeg(
-    ['lint', 'clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
+    ['clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
     'x',
   );
   const names = (out: string) =>

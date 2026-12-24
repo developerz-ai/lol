@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/agent/judge.hpp"
+#include "lol/app/so_far.hpp"
 #include "lol/app/tool_facts.hpp"
 #include "lol/app/tree_print.hpp"
 #include "lol/tools/services.hpp"
@@ -36,9 +37,11 @@ struct Standing {
 class CheckList {
 public:
     struct Check {
-        std::string command;
-        std::string line{}; // the bash call it was on, whole
+        std::string command; // cut to a name for a row
+        std::string whole{}; // and as it was run
+        std::string line{};  // the bash call it was on, whole
         int exit = 0;
+        bool suite = false; // CheckFact::suite
         std::chrono::milliseconds took{};
         Standing standing{};
         std::uint64_t as_of = 0; // Ran::as_of, or that of a later look
@@ -87,6 +90,9 @@ public:
 
     // In the order they ran, without those whose end nobody knows.
     [[nodiscard]] std::vector<Check> checks() const;
+    // Those: whole suites and gates on the files as they are now. A single test, or an older one,
+    // only when nothing else was checked, the last of them.
+    [[nodiscard]] std::vector<PastCheck> hidden() const;
 
 private:
     [[nodiscard]] static bool overrules(const Entry& newer, const Entry& older);
@@ -98,6 +104,19 @@ private:
 [[nodiscard]] Standing standing_of(const CheckFact& check,
                                    const CheckList::Ran& ran,
                                    std::span<const Told<CheckList::Since>> since);
+
+// The checks as the closing report tells them, the newest last and only the last few of each. What
+// is not known of a suite is no news once the same one, however loud (`-v`, `-x`), is green.
+struct CheckRows {
+    std::vector<std::string> failed;   // red on the files as they are: `make lint (exit 2)`
+    std::vector<std::string> verified; // green on them: `make test`
+    std::vector<std::string> unknown;  // nobody can tell, and why
+};
+
+// `earlier`: from before the run last stopped.
+[[nodiscard]] CheckRows rows_of(std::span<const CheckList::Check> checks,
+                                std::span<const PastCheck> hidden,
+                                std::span<const PastCheck> earlier);
 
 // For the judge: each call with a check, by its whole line; of several checks the worst.
 [[nodiscard]] std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks);

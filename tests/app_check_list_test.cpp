@@ -173,10 +173,10 @@ TEST_CASE("app checks: a change while it ran is not its own when somebody else w
         CHECK(alone.checks() == Names{"make build"});
         return;
     }
-    r.end(running);
+    r.end(running, "exit=0 (80000 ms)");
     CHECK(r.checks() ==
           Names{"make build, not known whether it still holds: src/a.cpp changed meanwhile"});
-    CHECK(r.facts->checks().back().took == 90s);
+    CHECK(r.facts->checks().back().took == 80s); // its own, without the 10 s it waited for a slot
 }
 
 TEST_CASE("app checks: an agent that only looks, or works elsewhere, is in no check's way",
@@ -296,6 +296,9 @@ TEST_CASE("app checks: a check run again with an end nobody knows is no longer t
         r.bash("cd app && make test"); // another one
         r.bash(again);
         CHECK(r.checks() == Names{"make lint", "cd app && make test"});
+        const auto told = r.facts->check_rows();
+        REQUIRE(told.unknown.size() == 1);
+        CHECK(told.unknown[0].contains("(result hidden: make "));
         r.bash("make test");
         CHECK(r.checks() == Names{"make lint", "cd app && make test", "make test"});
     }

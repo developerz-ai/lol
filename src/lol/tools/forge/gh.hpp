@@ -72,6 +72,11 @@ public:
     [[nodiscard]] std::chrono::system_clock::time_point first_seen(std::int64_t pr,
                                                                    const std::string& sha);
 
+    // Since when GitHub has said at every look that it does not know whether this head can be
+    // merged; nullopt once it knows. Looks 15 min apart start anew: it may have known in between.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point>
+    unknown_since(std::int64_t pr, const std::string& sha, bool unknown);
+
     // A workflow run's failed jobs are re-run once, never twice. claim_rerun reserves the run
     // before the request, for these jobs (false: already re-run, or another call is re-running it
     // now); a request gh refused gives the claim back so a later status retries.
@@ -130,6 +135,13 @@ public:
 private:
     mutable std::mutex mutex_;
     std::map<std::pair<std::int64_t, std::string>, std::chrono::system_clock::time_point> seen_;
+
+    struct Unknown {
+        std::chrono::system_clock::time_point since;
+        std::chrono::system_clock::time_point last;
+    };
+
+    std::map<std::pair<std::int64_t, std::string>, Unknown> unknown_;
     std::map<std::int64_t, Rerun> reran_; // claimed or done: never requested a second time
     std::map<std::int64_t, Blame> judged_;
     std::set<std::pair<std::string, std::string>> told_; // comment id, its updatedAt
@@ -161,8 +173,8 @@ private:
     ForgeState state_;
 };
 
-// GitHub refused the call for a rate limit (403/429, secondary limit, abuse detection); the wait it
-// asks for when it names one (Retry-After), else 0.
+// GitHub refused the whole call for a rate limit (403/429, secondary limit, abuse detection); the
+// wait it asks for when it names one (Retry-After), else 0. Not a call it did part of.
 struct RateLimit {
     std::chrono::milliseconds retry_after{0};
 };

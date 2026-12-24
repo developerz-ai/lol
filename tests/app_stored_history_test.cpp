@@ -1,4 +1,5 @@
 #include "lol/app/stored_history.hpp"
+#include "lol/app/unfinished.hpp"
 
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -170,4 +171,20 @@ TEST_CASE("stored history: thinking alone after a lost message leaves no message
     REQUIRE(back.messages.size() == 2);
     REQUIRE(back.messages[1].parts.size() == 1);
     CHECK(std::holds_alternative<Text>(back.messages[1].parts[0]));
+}
+
+TEST_CASE("stored history: a goal with a byte that is no UTF-8 is still there after a kill",
+          "[app]") {
+    // `lol -p $'caf\xe9'`, a path of another encoding in what git said. Failure first: none of the
+    // stored state could be read, and the run was gone, its todo list with it.
+    app::WorkState state;
+    state.run.emplace().goal = "rename caf\xe9.txt";
+    state.run->done_when = {"it builds"};
+    state.todo = {{.text = "rename it"}};
+    const auto back = app::work_state_from(app::to_json(state));
+    REQUIRE(back.run.has_value());
+    CHECK(back.run.value_or(app::Unfinished{}).goal == "rename caf\xef\xbf\xbd.txt");
+    CHECK(back.run.value_or(app::Unfinished{}).done_when == state.run->done_when);
+    REQUIRE(back.todo.size() == 1);
+    CHECK(back.todo.front().text == "rename it");
 }

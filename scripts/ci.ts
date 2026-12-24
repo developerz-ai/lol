@@ -15,8 +15,8 @@ export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           every leg and job, one per line: whether CI runs it for this change (against
                    origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
                    changes job asks); then the script and release jobs
-  <leg>            e.g. gcc-14, clang-19, tidy-1, or a script job: revert-guard [<pr>], or
-                   release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
+  <leg>            e.g. gcc-14, clang-19, tidy-1, or a job of its own: lint, revert-guard [<pr>],
+                   fuzz, macos (on whatever machine this is), or release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
@@ -26,17 +26,19 @@ The tidy scope follows CI's rule: everything on main, the change against origin/
 One thing can still differ: CI checks the PR merged into the current main, so a file main added
 since your merge base that includes a header you changed is linted there and not here (rebase onto
 origin/main first for an exact match). clang-format and clang-tidy are pinned to CI's LLVM majors
-(scripts/lib/llvm.ts): bin/check refuses (75) another one rather than grade with it.
+(scripts/lib/llvm.ts, pinned-tools.ts): bin/check refuses (75) another one.
 
 Exit codes: bin/check's (0 green · 75 refused: a tool or the leg's compiler is missing · other:
 red) · 64 no such leg or bad usage`;
 
 export const WORKFLOW = '.github/workflows/ci.yml';
 
-/** CI jobs that are one bin/ script rather than a bin/check leg (ci-parity.test.ts holds them). */
-export const CI_SCRIPT_JOBS: Readonly<Record<string, string>> = {
-  'revert-guard': 'bin/revert-guard',
-  fuzz: 'ci/fuzz.sh',
+/** CI jobs of their own, beside the legs, and what each runs (ci-parity.test.ts holds them). */
+export const CI_SCRIPT_JOBS: Readonly<Record<string, readonly string[]>> = {
+  lint: ['bin/check', '--only', 'public-tree,format,scripts'],
+  'revert-guard': ['bin/revert-guard'],
+  fuzz: ['ci/fuzz.sh'],
+  macos: ['bin/test'],
 };
 
 /** The shipped binary release.yml's bench job grades (ci/build-musl.sh writes it). */
@@ -75,13 +77,6 @@ export const planFor = (leg: Leg, cxx = leg.cxx, cc = leg.cc): Plan => ({
   env: { CC: cc, CXX: cxx, LOL_TIDY_SHARD: leg.shard },
 });
 
-/** Stages that build no C++: a leg of only these (lint) needs no compiler of its own. */
-const NO_CXX = new Set(['public-tree', 'format', 'scripts']);
-
-/** Whether a leg compiles: anything but `--only` with stages that build nothing. */
-export const needsCompiler = (leg: Leg): boolean =>
-  !(leg.args[0] === '--only' && (leg.args[1] ?? '').split(',').every((s) => NO_CXX.has(s)));
-
 /** bin/ci --list: each leg with CI's choice for this change and why, then the other jobs. */
 export function listLines(scope: CiScope): string[] {
   const width = Math.max(...scope.legs.map((c) => c.leg.name.length), 'release-budgets'.length);
@@ -116,7 +111,8 @@ if (import.meta.main) {
     }
     const name = args.positional[0] ?? '';
     const script = CI_SCRIPT_JOBS[name];
-    if (script !== undefined) return passThrough(name, [script, ...args.positional.slice(1)], root);
+    if (script !== undefined)
+      return passThrough(name, [...script, ...args.positional.slice(1)], root);
     const release = RELEASE_JOBS[name];
     if (release !== undefined) {
       if (!existsSync(join(root, MUSL_BINARY)))
@@ -138,7 +134,6 @@ if (import.meta.main) {
       );
     const exact = choice?.runs === true ? choice.leg : leg;
     let plan = planFor(exact);
-    if (!needsCompiler(leg)) return passThrough(leg.name, plan.argv, root, plan.env);
     const probe = await needCxx(run, 'bin/ci', { CXX: leg.cxx }).catch(() => undefined);
     if (probe === undefined) {
       if (!flagBool(args, 'any-compiler')) {

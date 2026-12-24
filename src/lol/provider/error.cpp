@@ -1,5 +1,6 @@
 #include "lol/provider/error.hpp"
 
+#include "lol/net/https_client.hpp"
 #include "lol/provider/json_util.hpp"
 
 #include <boost/json/parse.hpp>
@@ -196,6 +197,8 @@ ErrorKind kind_of(net::Code code) {
 
 namespace {
 
+constexpr std::string_view kEnforcedCap = "enforced_spend_limit_reached";
+
 // How a vendor says that a balance or a plan is spent when it does not answer 402, from its own
 // docs and live replies. With the status it comes with: a 4xx may quote the request's words.
 struct Spent {
@@ -203,15 +206,21 @@ struct Spent {
     std::string_view said{};
 };
 
-constexpr std::array<Spent, 15> kSpent{{
-    {.status = 400, .said = "credit balance is too low"},    // Anthropic
-    {.status = 400, .said = "blocked_api_access"},           // Groq: a spending limit
-    {.status = 403, .said = "Key limit exceeded"},           // OpenRouter: the key's own cap
+constexpr std::array<Spent, 21> kSpent{{
+    {.status = 400, .said = "credit balance is too low"},   // Anthropic
+    {.status = 400, .said = "API usage limits"},            // Anthropic: the user's own spend cap
+    {.status = 429, .said = kEnforcedCap},                  // Anthropic: the cap it sets
+    {.status = 400, .said = "blocked_api_access"},          // Groq: a spending limit
+    {.status = 403, .said = "Key limit exceeded"},          // OpenRouter: the key's own cap
+    {.status = 403, .said = "openrouter_key_limit"},        // the same, by its name
+    {.status = 403, .said = "openrouter_guardrail_budget"}, // a budget an admin set
+    {.status = 403, .said = "openrouter_workspace_budget"},
     {.status = 429, .said = "exceeded_current_quota_error"}, // Kimi
     {.status = 429, .said = "billing_hard_limit_reached"},   // OpenAI, to the last 429 word
     {.status = 429, .said = "credit_balance_exhausted"},
-    {.status = 429, .said = "organization_spend_limit_exceeded"},
-    {.status = 429, .said = "project_spend_limit_exceeded"},
+    {.status = 429, .said = "_spend_limit_exceeded"}, // of the key, the project, the organization
+    {.status = 429, .said = "organization_usage_limit_exceeded"},
+    {.status = 429, .said = "billing_not_active"},
     {.status = 429, .said = "account_deactivated"},
     {.status = 429, .said = "\"1113\""}, // z.ai: insufficient balance or no resource package
     {.status = 429, .said = "\"1309\""}, // z.ai: the coding plan has expired
@@ -225,7 +234,13 @@ constexpr std::array<Spent, 15> kSpent{{
 // Kimi's coding plans send a 403 or a 429, "You've reached your 5-hour usage limit. …".
 bool window_spent(const Error& error) {
     return (error.status == 403 || error.status == 429) && error.body.contains("reached your") &&
-           error.body.contains("usage limit");
+           error.body.contains("usage limit") && !error.body.contains(kEnforcedCap);
+}
+
+// OpenRouter holds the price of every request under way against the balance: with several agents at
+// work a 402 can mean only that theirs are not settled yet. It says so, and when to come back.
+bool held_by_others(const Error& error) {
+    return error.status == 402 && error.body.contains("in_flight_budget_exhausted");
 }
 
 bool gateway_refuses(const Error& error) {
@@ -243,8 +258,14 @@ bool passes_by_itself(const Error& error) {
         if (gateway_refuses(error)) {
             return false;
         }
-        if (window_spent(error)) {
+        if (window_spent(error) || held_by_others(error)) {
             return true;
+        }
+        // A request larger than the limit itself: no wait makes it fit (OpenRouter, OpenAI). Of a
+        // 5xx it is no reason to give up a run: an outage ends.
+        if (error.status == 429 &&
+            net::find_header(error.headers, "x-should-retry") == std::string_view{"false"}) {
+            return false;
         }
         if (out_of_credit(error) || over_rate_size(error) || error.status == 501 ||
             error.status == 505) {
@@ -265,7 +286,7 @@ bool passes_by_itself(const Error& error) {
 
 // When the quota is back is usage_limit_reset's to say (fuel.hpp); the router asks it first.
 bool out_of_credit(const Error& error) {
-    if (window_spent(error)) {
+    if (window_spent(error) || held_by_others(error)) {
         return false;
     }
     return error.status == 402 || error.body.contains("insufficient_quota") ||
@@ -478,12 +499,18 @@ std::string body_line(const Error& error) {
 } // namespace
 
 std::string describe(const Error& error) {
-    std::string out = error.provider.empty() ? std::string{}
-                                             : std::format("{}/{}: ", error.provider, error.model);
-    if (error.status != 0) {
-        out += std::format("{} ", error.status);
+    std::string out = error.provider;
+    if (!out.empty()) {
+        out += error.model.empty() ? ": " : std::format("/{}: ", error.model);
     }
-    out += error.message.empty() ? std::string{to_string(error.kind)} : error.message;
+    if (error.status != 0) {
+        out += std::format("{}", error.status);
+    }
+    // What kind of failure it was, only where neither a status nor the server says more.
+    if (!error.message.empty() || error.status == 0 || error.body.empty()) {
+        out += error.status != 0 ? " " : "";
+        out += error.message.empty() ? std::string{to_string(error.kind)} : error.message;
+    }
     if (!error.body.empty()) {
         out += std::format(" — {}", body_line(error));
     }

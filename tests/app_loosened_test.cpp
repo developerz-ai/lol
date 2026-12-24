@@ -25,8 +25,6 @@ namespace asio = boost::asio;
 
 namespace {
 
-using lol::guards::Loosening;
-
 // A bare origin, my clone (the run's checkout) and a teammate's. tests/a.py and tests/b.py hold
 // ten assertions each: `assert a(3) == 3` on line 7 (an empty line between two, so that changes
 // to neighbours merge). What I had before the run is an hour old.
@@ -133,7 +131,7 @@ private:
     asio::thread_pool blocking_{2};
     lol::app::ProcessShell shell_{blocking_.get_executor()};
     lol::app::RunStart start_{};
-    std::optional<std::vector<Loosening>> before_;
+    std::optional<lol::app::Loosened> before_;
 };
 
 // `assert a(3) == 3` in tests/a.py becomes `… == to`, and that is committed.
@@ -208,6 +206,57 @@ TEST_CASE("loosened: the user's own changes to a file do not hide the run's", "[
     CHECK(team.rows().empty());
     team.run("sed -i 's/== 55/== 5/; s/a(7) == 7/a(7) == 77/' tests/a.py"); // as many as before
     CHECK(team.rows() == "- tests/a.py:15 1 existing assertion changed or removed");
+}
+
+TEST_CASE("loosened: a coverage floor counts from where the user had put it", "[app][slow]") {
+    Team team;
+    team.before(
+        "printf '[report]\\nfail_under = 80\\n' > .coveragerc && git add . && git commit -qm "
+        "floor && git push -q origin main");
+    const auto floor = [&team](int to) {
+        team.run(std::format("printf '[report]\\nfail_under = {}\\n' > .coveragerc", to));
+    };
+    const std::string row = "- .coveragerc:2 coverage floor ";
+    SECTION("raised, and not committed") {
+        floor(90);
+        team.starts();
+        CHECK(team.rows().empty());
+        floor(95);
+        CHECK(team.rows().empty());
+        floor(85); // against the commit it reads as raised
+        CHECK(team.rows() == row + "lowered (fail_under 90 → 85)");
+        team.run("git commit -qam lower");
+        CHECK(team.rows() == row + "lowered (fail_under 90 → 85)");
+        team.run(
+            "git reset -q --soft HEAD~1 && git checkout -q HEAD -- .coveragerc"); // as if never
+        CHECK(team.rows() == row + "lowered (fail_under 90 → 80)");
+        team.run("rm .coveragerc");
+        CHECK(team.rows() == row + "removed (fail_under 90)");
+    }
+    SECTION("lowered by the user") {
+        floor(70);
+        team.starts();
+        CHECK(team.rows().empty());
+        floor(75);
+        CHECK(team.rows().empty());
+        floor(60);
+        CHECK(team.rows() == row + "lowered (fail_under 70 → 60)");
+    }
+    SECTION("in a file git does not track yet") {
+        team.run("git rm -q .coveragerc && git commit -qm none");
+        floor(90);
+        team.starts();
+        CHECK(team.rows().empty());
+        floor(50);
+        CHECK(team.rows() == row + "lowered (fail_under 90 → 50)");
+    }
+    SECTION("raised by the base meanwhile, too") {
+        floor(90);
+        team.starts();
+        team.mate("printf '[report]\\nfail_under = 90\\n' > .coveragerc && git commit -qam raise");
+        team.run("git checkout -q -- .coveragerc && git pull -q --rebase");
+        CHECK(team.rows().empty());
+    }
 }
 
 TEST_CASE("loosened: a conflict settled for either side is no change of the run's", "[app][slow]") {

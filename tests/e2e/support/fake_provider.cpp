@@ -1,14 +1,18 @@
 #include "fake_provider.hpp"
 
+#include "lol/os/process.hpp"
+
 #include "../../support/strict_wire.hpp"
 #include <arpa/inet.h>
-#include <linux/sockios.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -78,6 +82,12 @@ bool wait_readable(int fd, int wake_fd) {
 
 // Has the client read everything sent on `fd`? A reset throws away what still waits on its side.
 bool client_read_all(int fd) {
+#if defined(__APPLE__)
+    int unacknowledged = 0;
+    socklen_t len = sizeof unacknowledged;
+    return ::getsockopt(fd, SOL_SOCKET, SO_NWRITE, &unacknowledged, &len) != 0 ||
+           unacknowledged == 0; // macOS does not say what the client's side still holds
+#else
     int unacknowledged = 0;
     sockaddr_in here{};
     sockaddr_in client{};
@@ -106,6 +116,15 @@ bool client_read_all(int fd) {
         }
     }
     return true;
+#endif
+}
+
+// `fd` with the close-on-exec flag, which macOS's socket() and accept() take no argument for.
+int cloexec(int fd) {
+    if (fd >= 0) {
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return fd;
 }
 
 bool send_all(int fd, std::string_view bytes) {
@@ -162,7 +181,7 @@ std::string HttpRequest::header(std::string_view name) const {
 }
 
 std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Responder responder) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int fd = cloexec(::socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) {
         return std::unexpected(std::format("socket: {}", std::generic_category().message(errno)));
     }
@@ -180,9 +199,9 @@ std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Re
         ::close(fd);
         return std::unexpected(err);
     }
-    const int wake = ::eventfd(0, EFD_CLOEXEC);
-    if (wake < 0) {
-        const auto err = std::format("eventfd: {}", std::generic_category().message(errno));
+    std::array<int, 2> wake{-1, -1}; // a byte in it stays: every loop sees it
+    if (os::pipe2(wake.data(), O_CLOEXEC) != 0) {
+        const auto err = std::format("pipe: {}", std::generic_category().message(errno));
         ::close(fd);
         return std::unexpected(err);
     }
@@ -190,9 +209,13 @@ std::expected<std::unique_ptr<FakeProvider>, std::string> FakeProvider::start(Re
         new FakeProvider(fd, wake, ntohs(addr.sin_port), std::move(responder)));
 }
 
-FakeProvider::FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Responder responder)
+FakeProvider::FakeProvider(int listen_fd,
+                           std::array<int, 2> wake,
+                           std::uint16_t port,
+                           Responder responder)
     : listen_fd_(listen_fd)
-    , wake_fd_(wake_fd)
+    , wake_fd_(wake[0])
+    , wake_write_(wake[1])
     , port_(port)
     , responder_(std::move(responder))
     , acceptor_([this] { accept_loop(); }) {
@@ -201,7 +224,7 @@ FakeProvider::FakeProvider(int listen_fd, int wake_fd, std::uint16_t port, Respo
 FakeProvider::~FakeProvider() {
     stopping_ = true;
     const std::uint64_t one = 1;
-    if (::write(wake_fd_, &one, sizeof one) != sizeof one) {
+    if (::write(wake_write_, &one, sizeof one) != sizeof one) {
         // Every loop also checks stopping_ after its poll; shutdown below unblocks reads.
         std::perror("e2e: fake provider wake");
     }
@@ -217,6 +240,7 @@ FakeProvider::~FakeProvider() {
     }
     ::close(listen_fd_);
     ::close(wake_fd_);
+    ::close(wake_write_);
 }
 
 std::string FakeProvider::base_url() const {
@@ -250,7 +274,7 @@ std::string FakeProvider::refusals_text() const {
 
 void FakeProvider::accept_loop() {
     while (!stopping_ && wait_readable(listen_fd_, wake_fd_)) {
-        const int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+        const int fd = cloexec(::accept(listen_fd_, nullptr, nullptr));
         if (fd < 0) {
             continue;
         }

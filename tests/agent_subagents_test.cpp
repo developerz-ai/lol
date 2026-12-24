@@ -1595,6 +1595,39 @@ private:
 
 } // namespace
 
+TEST_CASE("mail: what was delivered is there for the last look, however close the end",
+          "[agent][subagents][concurrency]") {
+    // Seen by the hive's walk on four threads: main was told "delivered", and the agent had looked
+    // into its box for the last time between finding that box and putting the word into it.
+    Observer observer;
+    PostOffice post{observer};
+    for (int round = 0; round < 300; ++round) {
+        const auto box = post.join("worker");
+        std::atomic<std::size_t> delivered = 0;
+        std::vector<std::thread> senders;
+        for (int i = 0; i < 4; ++i) {
+            senders.emplace_back([&post, &delivered] {
+                while (post.send("main", "worker", "use b")) {
+                    ++delivered;
+                }
+            });
+        }
+        while (box->empty()) {
+            std::this_thread::yield();
+        }
+        post.leave("worker");
+        const auto read = box->drain().size();
+        for (auto& sender : senders) {
+            sender.join();
+        }
+        REQUIRE(read == delivered.load());
+        CHECK_FALSE(box->post({.from = "main", .text = "too late"}));
+        post.attach("worker", box); // back for a follow-up
+        CHECK(post.send("main", "worker", "more"));
+        post.leave("worker");
+    }
+}
+
 TEST_CASE("task: mail to a worker that stopped is refused, never \"delivered\" and lost",
           "[agent][subagents]") {
     Hive_ h;

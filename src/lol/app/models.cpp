@@ -1,6 +1,9 @@
 #include "lol/app/models.hpp"
 
 #include "lol/app/log.hpp"
+#include "lol/app/provider_fix.hpp"
+#include "lol/net/proxy.hpp"
+#include "lol/tools/near.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/strand.hpp>
@@ -8,6 +11,8 @@
 #include <boost/asio/use_future.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <format>
 #include <future>
 #include <iterator>
@@ -27,6 +32,52 @@ Error config_error(std::string message, std::string fix = {}) {
 template <class T>
 std::future<T> start(asio::io_context& io, asio::awaitable<T> task) {
     return asio::co_spawn(asio::make_strand(io), std::move(task), asio::use_future);
+}
+
+// The words of a model's name: letters and digits, "claude-opus-5-5" is claude, opus, 5, 5.
+std::vector<std::string> words_of(std::string_view name) {
+    std::vector<std::string> out;
+    bool inside = false;
+    for (const char c : name) {
+        const bool part = std::isalnum(static_cast<unsigned char>(c)) != 0;
+        if (part && !inside) {
+            out.emplace_back();
+        }
+        if (part) {
+            out.back() += c;
+        }
+        inside = part;
+    }
+    return out;
+}
+
+// The model that `typed`, which matches none, was likely meant to be: each of its words as a listed
+// id spells the nearest one, "opsu" as "opus". Empty when a word is like none.
+std::string meant(std::string_view typed,
+                  std::span<const config::CatalogProvider> listed,
+                  std::string_view profile) {
+    std::string mended;
+    for (const auto& word : words_of(typed)) {
+        std::size_t limit = word.size() < 6 ? 1 : 2;
+        std::string best;
+        for (const auto& provider : listed) {
+            for (const auto& model : provider.models) {
+                for (auto& theirs : words_of(model.id)) {
+                    const auto typos = tools::near_distance(word, theirs, limit);
+                    if (typos && (best.empty() || *typos < limit)) {
+                        limit = *typos;
+                        best = std::move(theirs);
+                    }
+                }
+            }
+        }
+        if (best.empty()) {
+            return {};
+        }
+        mended += (mended.empty() ? "" : " ") + best;
+    }
+    const auto found = config::resolve(mended, listed, profile);
+    return found ? found->ref() : std::string{};
 }
 
 } // namespace
@@ -95,9 +146,12 @@ ModelListing Models::list_once(std::string_view only) {
             if (models.error().status == 404 || models.error().status == 405) {
                 out.without_list.push_back(p.name);
             }
-            out.failed.push_back(scrubber_->scrub(
-                std::format("{}: {}", p.name, provider::describe(models.error()))));
-            log::warn("listing {}", out.failed.back());
+            // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing in lol writes the environment
+            const auto proxy = net::ProxyConfig::from_env(std::getenv);
+            const auto none = no_list(p, std::move(models.error()), proxy);
+            out.failed.push_back({.line = scrubber_->scrub(std::format("{}: {}", p.name, none.why)),
+                                  .fix = scrubber_->scrub(none.fix())});
+            log::warn("listing {}", out.failed.back().line);
             continue;
         }
         config::CatalogProvider cp{
@@ -273,8 +327,13 @@ std::expected<std::string, Error> Models::match(std::string_view text,
         auto fix = found.error().fix;
         if (found.error().code == config::Code::no_match && !listing.failed.empty()) {
             // It may be on the one that did not answer.
-            message += std::format(" in the lists that loaded; {}", listing.failed.front());
+            message += std::format(" in the lists that loaded; {}", listing.failed.front().line);
             fix = "try again, or name it in full: lol -m <provider>/<model>";
+        } else {
+            const auto name = provider.empty() ? text : text.substr(provider.size() + 1);
+            if (const auto near = meant(name, listing.providers, profile_in_use()); !near.empty()) {
+                message += std::format(": did you mean {}?", near);
+            }
         }
         return std::unexpected(config_error(std::move(message), std::move(fix)));
     }

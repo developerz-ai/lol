@@ -30,11 +30,15 @@ std::string mac_hex(std::string_view secret, std::string_view text, std::size_t 
 
 } // namespace
 
+std::string session_group(std::string_view secret, std::string_view host) {
+    return secret.empty() ? std::string{} : mac_hex(secret, host, kIdBytes);
+}
+
 std::string session_key(std::string_view secret, std::string_view host, std::string_view agent) {
-    if (secret.empty()) {
+    const auto id = session_group(secret, host);
+    if (id.empty()) {
         return {};
     }
-    const auto id = mac_hex(secret, host, kIdBytes);
     if (agent.empty()) {
         agent = "main";
     }

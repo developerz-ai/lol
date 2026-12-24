@@ -1,5 +1,7 @@
 #include "lol/update/replace.hpp"
 
+#include "lol/os/process.hpp"
+
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -16,6 +18,9 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+
+extern char**
+    environ; // NOLINT(readability-redundant-declaration): POSIX, not in <unistd.h> on all libcs
 
 namespace lol::update {
 
@@ -171,15 +176,9 @@ void remove_stale_stages(const fs::path& dir) {
 } // namespace
 
 std::expected<fs::path, Error> current_exe() {
-    std::error_code ec;
-    auto path = fs::canonical("/proc/self/exe", ec);
-    if (ec) {
-        return std::unexpected(
-            Error{.code = Code::io,
-                  .message = std::format("cannot resolve /proc/self/exe: {}", ec.message()),
-                  .fix = {}});
-    }
-    return path;
+    return os::executable().transform_error([](std::string why) {
+        return Error{.code = Code::io, .message = std::move(why), .fix = {}};
+    });
 }
 
 std::optional<std::string_view> package_manager_of(const fs::path& exe) {
@@ -268,7 +267,7 @@ std::expected<void, Error> StagedBinary::commit(const fs::path& target) {
 std::expected<void, Error>
 smoke_test(const fs::path& binary, std::string_view version, std::chrono::milliseconds timeout) {
     std::array<int, 2> pipe_fds{-1, -1};
-    if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
+    if (os::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
         return std::unexpected(Error{
             .code = Code::io, .message = std::format("pipe: {}", errno_text(errno)), .fix = {}});
     }

@@ -43,6 +43,8 @@ struct Environment {
     std::string user{}; // where the user is, when that changes the rules (`lol -p`); else empty
     std::optional<Remote> remote{}; // nullopt: git did not say, or there is no repository
     std::optional<bool> prs{};      // whether lol can open PRs there; nullopt: nobody asked gh
+    // Databases in the checkout when the run began, ignored ones too: the user's data.
+    std::vector<std::string> data_files{};
 
     [[nodiscard]] std::string render() const;
 };

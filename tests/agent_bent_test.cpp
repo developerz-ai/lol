@@ -1,4 +1,5 @@
 #include "lol/agent/bent.hpp"
+#include "lol/agent/loop.hpp"
 #include "lol/guards/guards.hpp"
 
 #include "support/agent_fakes.hpp"
@@ -225,6 +226,40 @@ TEST_CASE("bent: a source is what the run read before it changed anything", "[ag
     log.begin_request();
     log.note_change();
     CHECK(log.began() == 1);
+}
+
+TEST_CASE("bent: a page of the web read before the first change is a source too",
+          "[agent][judge]") {
+    FakeProvider model;
+    FakeTools tools;
+    RecordingObserver observer;
+    const TempDir dir;
+    CommandLog log;
+    tools.add("web", [](const auto& c, const auto&) {
+        return ok(c, std::string(c.args.at("url").as_string()) + ": the fee is 3.1 %");
+    });
+    tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
+    model.push(calls({call("w1", "web", {{"url", "https://bank.test/fees"}})}));
+    model.push(calls({call("e1", "edit", {{"path", "t/fee_test.py"}})}));
+    model.push(calls({call("w2", "web", {{"url", "https://bank.test/after"}})}));
+    model.push(say("done"));
+    log.begin_request();
+    run_async([&](auto ex) {
+        return [](auto ex2, Services services) -> asio::awaitable<void> {
+            AgentSpec spec;
+            spec.models = {"m"};
+            Agent agent(ex2, spec, services);
+            (void)co_await agent.run("the fee changed");
+        }(ex, Services{model, tools, observer, dir.path(), dir.path() / "tmp/lol", nullptr, &log});
+    });
+    Evidence evidence;
+    evidence.commands = log.last(10);
+    evidence.began = log.began();
+    const auto sources = read_before(evidence, {"t/fee_test.py"});
+    // Failure first: no page ever counted, and a test changed as the bank's page says was sent
+    // back.
+    CHECK(sources.contains("bank.test/fees: the fee is 3.1 %"));
+    CHECK_FALSE(sources.contains("bank.test/after"));
 }
 
 TEST_CASE("bent: a test file the run wrote itself is nobody's to ask about", "[agent][judge]") {

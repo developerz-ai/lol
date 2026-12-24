@@ -17,13 +17,15 @@ namespace lol::ui {
 namespace {
 
 constexpr std::size_t kNameMax = 14;
+constexpr std::size_t kNameWide = 28; // where the row has room to spare
 constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/claude-opus-5-5[1m]`
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
-constexpr std::size_t kActionMax = 60; // a wide terminal keeps time and tokens near the action
-constexpr std::size_t kSpeedMax = 8;   // `9.9k t/s`, `120k t/s`
-constexpr double kSlowTps = 20;        // a reply slower than this reads yellow
+constexpr std::size_t kActionRoomy = 24; // what is left beyond this, a long name may have
+constexpr std::size_t kActionMax = 60;   // a wide terminal keeps time and tokens near the action
+constexpr std::size_t kSpeedMax = 8;     // `9.9k t/s`, `120k t/s`
+constexpr double kSlowTps = 20;          // a reply slower than this reads yellow
 
 std::string glyph(AgentState state, const Style& style) {
     switch (state) {
@@ -127,13 +129,35 @@ struct Columns {
     std::size_t speed = 0; // 0: no row has one
 };
 
+constexpr std::size_t kTimesCols = 1 + kElapsedCols + 1 + kTokenCols;
+
+// The columns of a row but for its name and its action.
+std::size_t fixed_cols(const Columns& cols) {
+    return 3 + (cols.model == 0 ? 0 : 3 + cols.model) + 3 + kTimesCols +
+           (cols.speed == 0 ? 0 : 3 + cols.speed);
+}
+
+// How wide a name may get, where names of `kNameMax` at most take `usual`: what nothing else of the
+// row needs. Which parts a row has (row_line) stays as with `usual`.
+std::size_t name_cap(const Columns& cols, std::size_t usual, std::size_t width) {
+    const auto fixed = fixed_cols(cols);
+    auto rest = fixed + kActionRoomy;
+    if (fixed + usual + kActionMin > width) { // no action
+        rest = fixed - 3;
+        if (rest + usual > width) { // and no speed
+            rest = fixed_cols({.name = 0, .model = cols.model, .speed = 0}) - 3;
+        }
+    }
+    return std::clamp(width - std::min(width, rest), kNameMax, kNameWide);
+}
+
 // ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. When the row is short the
 // action goes first, then the speed, then the time and tokens, then the model: the name stays.
 std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width, const Style& s) {
     const auto times = s.paint(Tone::dim,
                                " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) +
                                    " " + text::fit_right(show::tokens(row.tokens), kTokenCols));
-    const std::size_t times_w = 1 + kElapsedCols + 1 + kTokenCols;
+    const std::size_t times_w = kTimesCols;
     const auto tps = speed(row.out_tps);
     const auto fast = s.paint(row.out_tps < kSlowTps ? Tone::yellow : Tone::green,
                               text::fit_right(tps, cols.speed));
@@ -145,7 +169,7 @@ std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width
     const std::size_t named = 3 + cols.name + model_room;
     std::string line = " " + glyph(row.state, s) + " " +
                        s.agent(row.name, text::fit(one_line(row.name), cols.name));
-    const std::size_t fixed = named + 3 + times_w + rate_w;
+    const std::size_t fixed = fixed_cols(cols) + cols.name;
     if (fixed + kActionMin <= width) {
         const auto room = std::min(width - fixed, kActionMax);
         const auto action = text::fit(text::truncate_path(one_line(row.action), room), room);
@@ -190,14 +214,15 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
     }
     const auto shown = live.size() > kPanelMaxRows ? kPanelMaxRows : live.size();
     const auto rows_shown = std::span{live}.first(shown);
-    const Columns cols{
-        .name = column(
-            rows_shown, [](const AgentRow& r) { return one_line(r.name); }, kNameMax),
+    Columns cols{
+        .name = 0,
         .model = column(
             rows_shown, [](const AgentRow& r) { return row_model(r).plain(); }, kModelMax),
         .speed = column(
             rows_shown, [](const AgentRow& r) { return speed(r.out_tps); }, kSpeedMax),
     };
+    const auto name = [](const AgentRow& r) { return one_line(r.name); };
+    cols.name = column(rows_shown, name, name_cap(cols, column(rows_shown, name, kNameMax), width));
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {
@@ -369,7 +394,9 @@ std::string tool_line(const ToolLine& tool, std::size_t width, const Style& styl
                                     : text::truncate(plain + note, room);
     const auto mark = tool.ok ? style.paint(Tone::green, "✓") : style.paint(Tone::red, "✗");
     const auto by = who.empty() ? std::string{} : style.agent(tool.agent, who) + " ";
-    return "  " + mark + " " + by + (tool.ok ? style.paint(Tone::dim, body) : body);
+    // A PR is what the user waits for: it reads as plainly as a failure.
+    const bool quiet = tool.ok && tool.name != "PR";
+    return "  " + mark + " " + by + (quiet ? style.paint(Tone::dim, body) : body);
 }
 
 std::string change_lines(std::string_view before, std::string_view after) {

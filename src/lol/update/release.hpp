@@ -16,8 +16,11 @@ namespace lol::update {
 inline constexpr std::string_view kTarget = "linux-x86_64";
 #elif defined(__linux__) && defined(__aarch64__)
 inline constexpr std::string_view kTarget = "linux-aarch64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+inline constexpr std::string_view kTarget = "macos-aarch64";
 #else
-#error "lol releases are Linux x86_64 / aarch64 only (docs/decisions/005-linux-first.md)"
+#error                                                                                             \
+    "lol releases are for Linux x86_64 / aarch64 and macOS on Apple silicon only (docs/decisions/022-macos-arm64.md)"
 #endif
 
 inline constexpr std::string_view kSumsAsset = "SHA256SUMS";

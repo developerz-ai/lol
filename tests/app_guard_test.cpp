@@ -5,18 +5,21 @@
 #include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
 #include <spawn.h>
-#include <sys/prctl.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include <catch2/catch_test_macros.hpp>
 #include <climits>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -55,12 +58,11 @@ pid_t spawn_group() {
     return rc == 0 ? pid : -1;
 }
 
-// Reaps `pid` (our child); true when it died within `limit`.
+// Reaps `pid` when it is ours; true when it died within `limit`.
 bool dies_within(pid_t pid, std::chrono::milliseconds limit) {
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
-        int status = 0;
-        if (::waitpid(pid, &status, WNOHANG) == pid) {
+        if (lol::test::ended(pid)) {
             return true;
         }
         std::this_thread::sleep_for(20ms);
@@ -74,17 +76,11 @@ lol::config::Fd open_dir(const std::filesystem::path& dir) {
 
 // Whether `pid` has `dir` open within `limit`: the guard opens a scratchpad when it reads its line.
 bool holds_open(pid_t pid, const std::filesystem::path& dir, std::chrono::milliseconds limit) {
-    const auto fds = std::filesystem::path("/proc") / std::to_string(pid) / "fd";
     const auto real = std::filesystem::canonical(dir); // what the kernel names it by
     const auto end = std::chrono::steady_clock::now() + limit;
     while (std::chrono::steady_clock::now() < end) {
-        std::error_code ec;
-        for (std::filesystem::directory_iterator it(fds, ec), stop; !ec && it != stop;
-             it.increment(ec)) {
-            std::error_code gone;
-            if (std::filesystem::read_symlink(it->path(), gone) == real) {
-                return true;
-            }
+        if (std::ranges::contains(lol::test::open_files(pid), real)) {
+            return true;
         }
         std::this_thread::sleep_for(20ms);
     }
@@ -302,7 +298,10 @@ TEST_CASE("guard: started with stdin, stdout and stderr closed it still kills it
 }
 
 TEST_CASE("guard: without close_range a second guard does not keep the first one waiting",
-          "[app]") {
+          "[app][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS has no seccomp: nothing makes the call fail");
+#else
     // In a child: the filter cannot be taken off again.
     const pid_t child = ::fork();
     REQUIRE(child >= 0);
@@ -341,6 +340,7 @@ TEST_CASE("guard: without close_range a second guard does not keep the first one
     REQUIRE(got == child);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+#endif
 }
 
 TEST_CASE("guard: a TERM meant for lol leaves the guard to clean up", "[app][slow]") {

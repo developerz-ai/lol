@@ -2,6 +2,7 @@
 
 #include "lol/agent/change_shown.hpp"
 #include "lol/agent/commands.hpp"
+#include "lol/agent/context.hpp"
 #include "lol/agent/failover.hpp"
 #include "lol/agent/files.hpp"
 #include "lol/agent/history.hpp"
@@ -50,6 +51,9 @@ std::string one_line(std::string_view command) {
 constexpr std::size_t kCommandMax = 1000;
 constexpr std::size_t kArgsMax = 300;
 constexpr std::size_t kSentBackShown = 12; // gaps of earlier rounds, the newest
+constexpr std::string_view kNoGapNamed =
+    "The judge found the goal not met but named no gap: re-check every done-when item against a "
+    "command run in this session.";
 
 // A cut goes where a word ends, when one does nearby: half a key is one no redaction knows.
 constexpr std::size_t kWordMax = 200;
@@ -151,13 +155,17 @@ std::string shown_call(std::string_view tool, const std::string& command) {
     return middle_cut(one_line(command), command_max(tool));
 }
 
+bool stale(const CommandRecord& c, std::uint64_t now) {
+    return c.of_tree && c.epoch < now;
+}
+
 std::uint64_t fact_of(const CommandRecord& c) {
     return fnv1a(std::format("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
                              c.agent,
                              c.tool,
                              c.command,
                              c.exit_code,
-                             c.epoch,
+                             c.of_tree ? c.epoch : 0, // the same page after an edit is no news
                              c.result));
 }
 
@@ -468,9 +476,13 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
             const auto* call = o->if_contains("call");
             if (asked->is_null() || (asked->is_string() && trim(asked->get_string()).empty())) {
                 v.wishes.push_back(*n);
-            } else if (call != nullptr &&
-                       (call->is_null() ||
-                        call->try_to_number<std::uint64_t>() == std::uint64_t{0})) {
+                continue;
+            }
+            if (asked->is_string()) {
+                v.asked.push_back({.item = *n, .words = std::string(asked->get_string())});
+            }
+            if (call != nullptr &&
+                (call->is_null() || call->try_to_number<std::uint64_t>() == std::uint64_t{0})) {
                 v.unproved.push_back(*n);
             }
         }
@@ -499,64 +511,222 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
         }
     }
     if (!v.met && v.gaps.empty()) {
-        v.gaps.emplace_back("The judge found the goal not met but named no gap: re-check every "
-                            "done-when item against a command run in this session.");
+        v.gaps.emplace_back(kNoGapNamed);
     }
     return v;
 }
 
 namespace {
 
-// The item of the list that a gap holds the run to, from 1: `item 2: …`, or its words in quotes
-// that the goal does not have. 0: none.
-std::size_t item_of(std::string_view gap,
-                    std::string_view goal, // folded, as the items
-                    const std::vector<std::string>& items) {
+// The first `size` bytes of a gap say what owes it: an item of the agent's list, by its number
+// (from 1; 0: none), or words in quotes, `users` when they are the user's.
+struct Opening {
+    std::size_t item = 0;
+    std::string_view users{};
+    std::size_t size = 0;
+};
+
+std::vector<std::string> words_in(std::string_view text) {
+    std::vector<std::string> out(1);
+    const auto all = folded(text);
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const auto u = static_cast<unsigned char>(all[i]);
+        if (std::isalnum(u) != 0 || all[i] == '_' || (u >= 0x80 && u != 0xE2)) {
+            out.back() += all[i];
+            continue;
+        }
+        i += u == 0xE2 ? 2 : 0; // a dash, a curly quote or another sign of three bytes
+        if (!out.back().empty()) {
+            out.emplace_back();
+        }
+    }
+    if (out.back().empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Are the words of `said` in `text`, in their order, with a few others between two at most?
+bool holds_words(std::string_view text, std::string_view said) {
+    constexpr std::ptrdiff_t kBetween = 3;
+    const auto all = words_in(text);
+    const auto want = words_in(said);
+    if (want.empty()) {
+        return false;
+    }
+    for (auto from = std::ranges::find(all, want.front()); from != all.end();
+         from = std::find(from + 1, all.end(), want.front())) {
+        auto at = from;
+        const bool found = std::ranges::all_of(want | std::views::drop(1), [&](const auto& word) {
+            const auto end = at + std::min(kBetween + 2, all.end() - at);
+            const auto next = std::find(at + 1, end, word);
+            at = next == end ? at : next;
+            return next != end;
+        });
+        if (found) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `gap` folded, as `items` are.
+Opening
+opening_of(std::string_view gap, std::string_view goal, const std::vector<std::string>& items) {
     constexpr std::string_view kItem = "item ";
-    const auto text = folded(gap);
-    if (text.starts_with(kItem)) {
-        std::size_t n = 0;
-        (void)std::from_chars(text.data() + kItem.size(), text.data() + text.size(), n);
-        return n;
+    if (gap.starts_with(kItem)) {
+        Opening out{.size = kItem.size()};
+        const auto* const from = gap.data() + kItem.size();
+        const auto read = std::from_chars(from, gap.data() + gap.size(), out.item);
+        out.size += static_cast<std::size_t>(read.ptr - from);
+        return out;
     }
-    const auto close = text.starts_with('"') ? text.find('"', 1) : text.npos;
-    if (close == text.npos || close == 1) {
-        return 0;
+    const auto close = gap.starts_with('"') ? gap.find('"', 1) : gap.npos;
+    if (close == gap.npos || close == 1) {
+        return {};
     }
-    const auto quoted = std::string_view(text).substr(1, close - 1);
-    if (goal.contains(quoted)) {
-        return 0;
+    const auto quoted = gap.substr(1, close - 1);
+    if (holds_words(goal, quoted)) {
+        return {.users = quoted, .size = close + 1};
     }
     const auto of = std::ranges::find_if(
         items, [quoted](const std::string& item) { return item.contains(quoted); });
-    return of == items.end() ? 0 : static_cast<std::size_t>(of - items.begin()) + 1;
+    return {.item = of == items.end() ? 0 : static_cast<std::size_t>(of - items.begin()) + 1,
+            .size = close + 1};
+}
+
+// What a gap says is open. The words of the agent's own list before it promise more than that, and
+// the user never saw them.
+std::string_view beyond(const Opening& opening, std::string_view gap) {
+    const auto from =
+        opening.item != 0 ? gap.find_first_not_of(" :,", std::min(opening.size, gap.size())) : 0;
+    return from == gap.npos ? gap : gap.substr(from);
+}
+
+// A plain request for a look with a browser. One that is to fix something tells of a fault, and a
+// word of the goal's is of what the run builds.
+bool asks_for_a_look(std::string_view gap, std::string_view goal) {
+    using Ask = std::pair<std::string_view, std::string_view>; // the words, and what they are about
+    constexpr std::array<Ask, 9> kAsks{Ask{"web look", "web look"},
+                                       {"take screenshot", "screenshot"},
+                                       {"takes screenshot", "screenshot"},
+                                       {"read screenshots", "screenshot"},
+                                       {"get browser", "browser"},
+                                       {"install browser", "browser"},
+                                       {"install chrome", "chrome"},
+                                       {"puppeteer script", "puppeteer"},
+                                       {"playwright script", "playwright"}};
+    return !holds_words(gap, "fix") && std::ranges::any_of(kAsks, [&](const Ask& ask) {
+        return holds_words(gap, ask.first) && !goal.contains(ask.second);
+    });
+}
+
+// A file of the user's that this run changed is owed back, whatever words name it, and whenever.
+bool names_data(std::string_view gap, std::string_view data) {
+    return !data.empty() && std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
+        const auto word = trim_chars(std::string_view(part), "()[]{}<>\"'`,:;.");
+        return word.size() > 3 && word.find_first_of("./") != word.npos && data.contains(word);
+    });
 }
 
 } // namespace
 
-Verdict
-without_wishes(Verdict verdict, std::string_view goal, const std::vector<std::string>& done_when) {
-    if (verdict.wishes.empty() || verdict.gaps.empty()) {
+Verdict without_wishes(Verdict verdict,
+                       std::string_view goal,
+                       const std::vector<std::string>& done_when,
+                       const Evidence& evidence) {
+    if (verdict.met || verdict.gaps.empty()) {
         return verdict;
     }
     std::vector<std::string> items;
     for (const auto& item : done_when) {
         items.push_back(folded(item));
     }
-    const auto asked = folded(goal);
-    std::erase_if(verdict.gaps, [&](const std::string& gap) {
-        return std::ranges::contains(verdict.wishes, item_of(gap, asked, items));
-    });
-    if (!verdict.gaps.empty()) {
-        return verdict;
+    std::set<std::size_t> of_user;
+    bool copies = false; // the user's words as they stand; put nearly so, they count as well
+    const auto goal_says = words_of(goal);
+    for (const auto& [item, words] : verdict.asked) {
+        const bool copied = holds_words(goal, words);
+        copies = copies || copied;
+        if (copied || said_in(words_of(words), goal_says) >= 70) {
+            of_user.insert(item);
+        }
     }
-    // The judge named only wishes, and beside them says that something the user asked for has no
-    // proof: that is what is open.
-    for (const auto item : verdict.unproved) {
-        verdict.gaps.push_back(std::format("item {}: no call proves it", item));
+    // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
+    // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
+    // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
+    // judge itself calls a wish, and a look for which there is no browser.
+    const auto heard = [&](const Opening& opening, std::string_view gap) {
+        if (!copies || !opening.users.empty() || of_user.contains(opening.item)) {
+            return false;
+        }
+        const auto words = words_of(gap);
+        return std::ranges::any_of(evidence.sent_back, [&](std::string_view sent) {
+            const auto before = folded(sent.substr(std::min(sent.find(": ") + 2, sent.size())));
+            return opening.item != 0 ? opening_of(before, goal, items).item == opening.item
+                                     : said_in(words, words_of(before)) >= 60;
+        });
+    };
+    std::set<std::size_t> let_go;
+    const auto drop = [&](const Opening& opening, std::string_view open) {
+        let_go.insert(opening.item);
+        for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
+            if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
+                let_go.insert(item);
+            }
+        }
+        verdict.dropped.emplace_back(open);
+    };
+    std::vector<std::string> owed;
+    const auto goal_words = folded(goal);
+    for (auto& gap : verdict.gaps) {
+        const auto text = folded(gap);
+        const auto opening = opening_of(text, goal, items);
+        const bool goes =
+            gap != kNoGapNamed && !names_data(text, evidence.data) &&
+            (std::ranges::contains(verdict.wishes, opening.item) || heard(opening, text) ||
+             (evidence.no_browser &&
+              asks_for_a_look(std::string_view(text).substr(opening.size), goal_words)));
+        if (goes) {
+            drop(opening, beyond(opening, gap));
+        } else {
+            owed.push_back(std::move(gap));
+        }
     }
-    verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
+    // The judge named nothing that is owed, and beside it says that something the user asked for
+    // has no proof: that is what is open.
+    verdict.gaps = std::move(owed);
+    if (verdict.gaps.empty()) {
+        for (const auto item : verdict.unproved) {
+            if (let_go.contains(item)) {
+                continue;
+            }
+            auto gap = std::format("item {}: no call proves it", item);
+            if (const Opening opening{.item = item}; heard(opening, gap)) {
+                drop(opening, item <= done_when.size() ? done_when[item - 1] : gap);
+            } else {
+                verdict.gaps.push_back(std::move(gap));
+            }
+        }
+        verdict.met = verdict.gaps.empty() && !verdict.wait.value_or(false);
+    }
     return verdict;
+}
+
+std::string not_checked(const std::vector<std::string>& dropped) {
+    std::string out;
+    for (const auto& gap : dropped) {
+        out += "\nNot checked:";
+        for (const auto part : std::views::split(first_line(gap, 300), ' ')) {
+            const std::string_view word(part);
+            const auto at = word.find('#'); // `(#31)`: a call of the run, which the user never saw
+            if (at == word.npos || at + 1 >= word.size() ||
+                std::isdigit(static_cast<unsigned char>(word[at + 1])) == 0) {
+                out += std::format(" {}", word);
+            }
+        }
+    }
+    return out.empty() ? out : "\n" + out;
 }
 
 // ---- command log -----------------------------------------------------------------------------
@@ -654,6 +824,18 @@ std::vector<CommandRecord> CommandLog::last(std::size_t n) const {
     std::scoped_lock lock(mu_);
     auto from = records_.size() > n ? records_.size() - n : 0;
     return {records_.begin() + static_cast<std::ptrdiff_t>(from), records_.end()};
+}
+
+bool CommandLog::no_browser() const {
+    std::scoped_lock lock(mu_);
+    for (const auto& record : records_ | std::views::reverse) {
+        if (record.tool == "web" && record.command.contains("\"look\"")) {
+            return record.exit_code != 0 &&
+                   (record.output.contains("npx playwright install") ||
+                    record.output.contains("no browser can run on this machine"));
+        }
+    }
+    return false;
 }
 
 std::vector<CommandRecord> CommandLog::shown(std::size_t n) const {
@@ -790,7 +972,7 @@ std::string Evidence::render() const {
                            : c.exit_code == 0 ? "ok"
                                               : "failed",
                            trees[i] != nullptr ? tree_mark(*trees[i])
-                           : c.epoch < epoch   ? " (stale: files were edited after it ran)"
+                           : stale(c, epoch)   ? " (stale: files were edited after it ran)"
                                                : "");
         if (!shown[i]) {
             out += c.output.empty() ? "" : "  | [left out: no room]\n";
@@ -822,7 +1004,7 @@ std::string Evidence::render() const {
                                c.tool == "bash"   ? std::format("exit {}", c.exit_code)
                                : c.exit_code == 0 ? "ok"
                                                   : "failed",
-                               c.epoch < epoch ? " (stale: files were edited after it ran)" : "");
+                               stale(c, epoch) ? " (stale: files were edited after it ran)" : "");
             if (!c.output.empty()) {
                 out += fits[i] ? quoted_output(c.output) : "  | [left out: no room]\n";
             }
@@ -841,6 +1023,14 @@ std::string Evidence::render() const {
     }
     if (!hosts.empty()) {
         out += "\n" + hosts + "\n";
+    }
+    if (!data.empty()) {
+        out += "\nData files in the checkout, also ones git ignores, that changed while the run "
+               "worked (lol compared them):\n" +
+               data + "\n";
+    }
+    if (!unpushed.empty()) {
+        out += "\n" + unpushed + "\n";
     }
     if (!user_work.empty()) {
         out += "\nUncommitted before the request started (the user's, set apart: lol compared each "
@@ -921,6 +1111,8 @@ std::uint64_t Evidence::fingerprint() const {
     h = fnv1a(ledger, h);
     h = fnv1a(loosened, h);
     h = fnv1a(hosts, h);
+    h = fnv1a(data, h);
+    h = fnv1a(unpushed, h);
     for (const auto& p : proofs) {
         h = fnv1a(std::format("{}\x1f{}", p.item, p.call.seq), h);
     }
@@ -1243,7 +1435,7 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
     }
     if (prs.empty()) {
         // A shell line may have opened one behind the ledger's back.
-        auto list = co_await shell_.run(
+        const auto list = co_await shell_.run(
             "command -v gh >/dev/null 2>&1 || exit 127; "
             "gh pr list --author @me --state all --limit 10 "
             "--json number,state,mergedAt,headRefName,headRefOid,statusCheckRollup --jq "
@@ -1252,12 +1444,22 @@ boost::asio::awaitable<std::string> EvidenceCollector::pr_states(const std::vect
             R"jq([.conclusion, .state, .status] | map(select((. // "") != ""))[0]] | )jq"
             R"jq(group_by(.) | map("\(length) \(.[0])") | join(", "))')jq",
             cwd_);
-        if (list && list->exit_code == 127) {
-            co_return "unavailable: gh is not installed";
-        }
         if (list && list->exit_code == 0 && !list->truncated) {
             co_return "(lol recorded no PR of this run; your newest 10)\n" +
                 std::string(trim(list->output));
+        }
+        // No forge serves a path: a judge that is not told so sends the run to look at its CI.
+        const auto remotes = co_await shell_.run("git remote -v", cwd_);
+        if (remotes && remotes->exit_code == 0) {
+            if (const auto remote = Remote::from(remotes->output); remote.host.empty()) {
+                co_return std::format("none: {}, so there is no PR and no CI",
+                                      remote.name.empty()
+                                          ? "this repository has no remote"
+                                          : remote.name + " is a repository by path");
+            }
+        }
+        if (list && list->exit_code == 127) {
+            co_return "unavailable: gh is not installed";
         }
         co_return !list ? "unavailable: " + list.error()
                         : std::format("unavailable: exit {}: {}",
@@ -1344,6 +1546,7 @@ EvidenceCollector::collect(std::string final_text, const CommandLog& log, std::s
     ev.left_out = log.size() - ev.commands.size();
     ev.facts = log.facts();
     ev.proofs = log.proofs();
+    ev.no_browser = log.no_browser();
     ev.earlier = static_cast<std::size_t>(
         std::ranges::count_if(ev.commands, [](const CommandRecord& c) { return c.earlier; }));
 
@@ -1610,7 +1813,9 @@ boost::asio::awaitable<std::string> EvidenceCollector::change_of(const std::vect
 }
 
 boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::string> files) {
-    constexpr std::size_t kMost = 6000;
+    // Each file has its own share: one cut away would read as one that git does not have.
+    const auto share = std::clamp(
+        24'000 / std::max<std::size_t>(files.size(), 1), std::size_t{1000}, std::size_t{6000});
     std::string command = "git diff --no-color --no-ext-diff -U1 " + start_commit_ + " --";
     for (const auto& file : files) {
         command += " " + shell_quote(":(top,literal)" + file);
@@ -1620,9 +1825,15 @@ boost::asio::awaitable<std::string> EvidenceCollector::diff_of(std::vector<std::
         co_return std::format("(git does not show it: {})",
                               diff ? first_line(diff->output) : std::string_view(diff.error()));
     }
-    co_return diff->output.size() <= kMost
-        ? diff->output
-        : std::format("{}\n[cut]", utf8_prefix(diff->output, kMost));
+    std::string out;
+    for (std::string_view rest = diff->output; !rest.empty();) {
+        const auto next = rest.find("\ndiff --git ");
+        const auto part = rest.substr(0, next == rest.npos ? rest.size() : next + 1);
+        out += part.size() <= share ? std::string(part)
+                                    : std::format("{}\n[cut]\n", utf8_prefix(part, share));
+        rest.remove_prefix(part.size());
+    }
+    co_return out;
 }
 
 boost::asio::awaitable<std::expected<Verdict, Failure>>
@@ -1657,8 +1868,9 @@ Judge::judge(std::string_view goal,
         co_return std::unexpected(std::move(reply.error()));
     }
     co_return parse_verdict(*reply)
-        .transform(
-            [&](Verdict verdict) { return without_wishes(std::move(verdict), goal, done_when); })
+        .transform([&](Verdict verdict) {
+            return without_wishes(std::move(verdict), goal, done_when, evidence);
+        })
         .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
 }
 

@@ -41,12 +41,9 @@ constexpr std::string_view kContextFields = R"(
 // The latest review of each reviewer: which bots took part, and how many heads they reviewed.
 constexpr std::string_view kReviewsFragment = R"(
 fragment reviews on PullRequest {
-  latestReviews(first: 50) { nodes { ...reviewed } }
-}
-fragment reviewed on PullRequestReview {
-  state author { __typename login }
-  comments(first: 1) { nodes { replyTo { id } } }
-  commit { oid }
+  latestReviews(first: 50) { nodes {
+    state author { __typename login } comments(first: 1) { nodes { replyTo { id } } } commit { oid }
+  } }
 })";
 
 constexpr int kMaxContextPages = 20; // 2000 checks: past this a server is minting cursors forever
@@ -66,23 +63,22 @@ fragment pr on PullRequest {{
     }} }}
   }} }}
   mergeable mergeStateStatus reviewDecision isDraft ...reviews
-  reviews(last: 50) {{ nodes {{ ...reviewed }} }}
+  repository {{ workflows: object(expression: "HEAD:.github/workflows") {{ __typename }} }}
   files(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }}
-  said: reviews(last: 50) {{ nodes {{
-    author {{ __typename login }} viewerDidAuthor body commit {{ oid }}
-    comments(first: 1) {{ nodes {{ replyTo {{ id }} }} }}
-  }} }}
+  said: reviews(last: 100) {{ pageInfo {{ hasPreviousPage startCursor }} nodes {{ {} }} }}
   comments(last: 30) {{ pageInfo {{ hasPreviousPage }} nodes {{
     id url isMinimized authorAssociation author {{ __typename login }} viewerDidAuthor createdAt updatedAt body
   }} }}
   reviewThreads(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}
   commits(last: 1) {{ nodes {{ commit {{
     committedDate
-    checkSuites(first: 50) {{ nodes {{ conclusion workflowRun {{ workflow {{ name }} }} }} }}
+    checkSuites(first: 100) {{ nodes {{ status conclusion updatedAt
+      workflowRun {{ databaseId workflow {{ name }} }} }} }}
     statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{{}
     }} }} }}
   }} }} }}
 }})",
+                       kReviewFields,
                        kContextFields);
 }
 
@@ -183,7 +179,8 @@ asio::awaitable<std::expected<std::vector<std::string>, std::string>>
 required_checks(GhRunner& gh, const std::string& base, const std::filesystem::path& cwd) {
     std::vector<std::string> names;
     std::vector<std::string> rules_args{
-        "api", std::format("repos/{{owner}}/{{repo}}/rules/branches/{}", url_segment(base))};
+        "api",
+        std::format("repos/{{owner}}/{{repo}}/rules/branches/{}?per_page=100", url_segment(base))};
     auto rules = co_await run_json(gh, std::move(rules_args), cwd);
     if (!rules) {
         co_return std::unexpected(std::format("rules of {}: {}", base, rules.error()));
@@ -247,6 +244,24 @@ const json::value* branch_pr(const json::value& response) {
         }
     }
     return best;
+}
+
+// Why an answer holds no PR, when that is not "there is none": GitHub could not finish it, or the
+// login sees no such repository.
+std::string why_missing(const json::value& response) {
+    const auto* errors = at(response, {"errors"});
+    if (errors == nullptr || !errors->is_array() || errors->as_array().empty()) {
+        return {};
+    }
+    const auto& first = errors->as_array().front();
+    if (str_at(first, {"type"}) != "NOT_FOUND") {
+        return refuse_partial(response).error();
+    }
+    const auto* path = at(first, {"path"});
+    return path != nullptr && path->is_array() &&
+                   std::ranges::contains(path->as_array(), json::value("pullRequest"))
+               ? std::string()
+               : str_at(first, {"message"});
 }
 
 // A count GitHub printed through --jq; nullopt when it is not one.
@@ -330,6 +345,9 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     }
     const json::value* node = pr ? at(*v, {"data", "repository", "pullRequest"}) : branch_pr(*v);
     if (node == nullptr || node->is_null()) {
+        if (auto why = why_missing(*v); !why.empty()) {
+            co_return std::unexpected(std::move(why));
+        }
         co_return std::unexpected(
             pr ? std::format("PR #{} not found", *pr)
                : std::format("no PR of this repository or your fork for the current branch "
@@ -350,6 +368,10 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
         co_return std::unexpected(facts.error());
     }
     facts->head_seen = gh.state().first_seen(facts->number, facts->head_sha);
+    facts->unknown_since =
+        gh.state().unknown_since(facts->number,
+                                 facts->head_sha,
+                                 facts->mergeable == "UNKNOWN" || facts->merge_state == "UNKNOWN");
     // Over 100 checks: page the rest, so a long check list can still be judged green.
     if (auto paged = co_await page_contexts(gh, *facts, cwd); !paged) {
         co_return std::unexpected(paged.error());
@@ -382,6 +404,24 @@ fetch_status(GhRunner& gh, std::optional<std::int64_t> pr, const std::filesystem
     }
     Status s{.facts = std::move(*facts), .decision = {}};
     s.decision = decide(s.facts, gh.state().now());
+    // The reviews before the newest 100, once there is something to tell: who said what outside the
+    // threads, and in which round this is.
+    if (const auto* more = at(*node, {"said", "pageInfo", "hasPreviousPage"});
+        s.decision.verdict != Verdict::pending && s.facts.state == "OPEN" && more != nullptr &&
+        more->is_bool() && more->as_bool()) {
+        const auto* newest = at(*node, {"said"});
+        auto reviews = co_await all_reviews(gh, s.facts.number, newest, cwd);
+        if (!reviews) {
+            co_return std::unexpected(reviews.error());
+        }
+        auto all = *node;
+        all.as_object()["said"] = json::object{{"nodes", std::move(*reviews)}};
+        if (auto told = facts_from_json(all)) {
+            s.facts.outside = std::move(told->outside);
+            s.facts.review_rounds = told->review_rounds;
+            s.decision = decide(s.facts, gh.state().now());
+        }
+    }
     if (s.decision.verdict == Verdict::green && !s.decision.rule.empty()) {
         // Green, yet GitHub blocks it: a required check that never registered must not be the
         // rule an admin merge goes past. Unreadable requirements give no verdict.
@@ -492,8 +532,6 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             out.text +=
                 "\nthe failed jobs were already re-run once and are red again: real, or the "
                 "outage lasts. pr {action: \"logs\"}";
-        } else if (verdict == Verdict::infra) {
-            out.text += "\nno workflow run to re-run (failed checks are external statuses)";
         }
         co_return out;
     }
@@ -552,7 +590,8 @@ settle_status(GhRunner& gh, const Status& s, const std::filesystem::path& cwd) {
             gh.state().release_rerun(run); // only an accepted restart uses up the one re-run
             // Refused for good, not for now: a push is what starts it again.
             const bool may_not =
-                r.error().contains("HTTP 403") || r.error().contains("Must have admin rights");
+                !r.error().contains("rate limit") &&
+                (r.error().contains("HTTP 403") || r.error().contains("Must have admin rights"));
             note += std::format(" run {}: {} ({});",
                                 run,
                                 r.error(),

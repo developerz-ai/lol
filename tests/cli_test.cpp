@@ -2,8 +2,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <ranges>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -25,6 +28,65 @@ TEST_CASE("cli: bad arguments are errors", "[cli]") {
     CHECK_FALSE(parse(Args{"--nope"}).has_value());
     CHECK_FALSE(parse(Args{"-m"}).has_value());
     CHECK_FALSE(parse(Args{"--json", "hi"}).has_value());
+}
+
+TEST_CASE("cli: a mistyped flag names the one that was meant", "[cli]") {
+    const auto why = [](const Args& args) {
+        const auto parsed = lol::cli::parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        return parsed.error().message;
+    };
+    CHECK(why({"--modle", "opus", "-p", "hi"}) ==
+          "unknown flag --modle: did you mean --model? (lol -h)");
+    CHECK(why({"--jsno", "-p", "hi"}).contains("did you mean --json?"));
+    CHECK(why({"--max_cost=5", "-p", "hi"}).contains("--max_cost: did you mean --max-cost?"));
+    CHECK(why({"--verison"}).contains("did you mean --version?"));
+    CHECK(why({"--updaet"}).contains("did you mean lol update?")); // a subcommand takes no dashes
+    CHECK(why({"--init"}).contains("did you mean lol init?"));
+    CHECK(why({"-pc"}) == "unknown flag -pc: did you mean -p -c? (lol -h)");
+    // Nothing near: no guess.
+    for (const auto* flag : {"--yes", "--verbose", "--nope", "-x", "-px", "--pre"}) {
+        CHECK(why({flag, "-p", "hi"}) == std::string{"unknown flag "} + flag + " (lol -h)");
+    }
+}
+
+TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
+    using lol::cli::parse;
+    // Sent to a model, `lol modles` would be a paid run on the goal "modles".
+    for (const auto& [word, command] : {std::pair{"modles", "lol models"},
+                                        std::pair{"model", "lol models"},
+                                        std::pair{"udpate", "lol update"},
+                                        std::pair{"upgrade", "lol update"},
+                                        std::pair{"inti", "lol init"},
+                                        std::pair{"login", "lol init"},
+                                        std::pair{"help", "lol -h"},
+                                        std::pair{"version", "lol -v"},
+                                        std::pair{"resume", "lol -r"},
+                                        std::pair{"continue", "lol -c"}}) {
+        INFO(word);
+        const auto parsed = parse(Args{word});
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().message == std::string{"no command "} + word + ": did you mean " +
+                                            command + "?\nfix: " + command +
+                                            ", or, when it is your prompt: lol -- " + word);
+        CHECK(run_of({"--", word}).prompt == word); // the way it says
+        CHECK(run_of({"-p", word}).prompt == word); // a script's prompt is never guessed at
+        CHECK(run_of({word, "the", "parser"}).prompt == std::string{word} + " the parser");
+    }
+    // A command of the REPL and a `!` line are what they say, however near.
+    for (const auto* prompt : {"/init",
+                               "/resume",
+                               "/bug",
+                               "!init",
+                               "init.",
+                               "@model",
+                               "test",
+                               "refactor",
+                               "hello",
+                               "fix the tests",
+                               "models are slow"}) {
+        CHECK(run_of({prompt}).prompt == prompt);
+    }
 }
 
 TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") {
@@ -170,6 +232,23 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
         CHECK(help.find(command) != std::string_view::npos);
     }
     CHECK(help.find("4 needs input") != std::string_view::npos); // decision 017
+}
+
+TEST_CASE("cli: help starts with what a first run needs and fits a terminal", "[cli]") {
+    const auto help = lol::cli::help_text();
+    const auto first = help.substr(0, help.find("lol -p"));
+    for (const auto* needed : {"lol init", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"}) {
+        INFO(needed);
+        CHECK(first.contains(needed));
+    }
+    for (const auto line : std::views::split(help, '\n')) {
+        const std::string_view text{line};
+        INFO(text);
+        // Columns, not bytes: the continuation bytes of an em dash take none.
+        CHECK(std::ranges::count_if(text, [](char c) {
+                  return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U;
+              }) <= 80);
+    }
 }
 
 TEST_CASE("cli: a flag's value that is empty or another flag is an error", "[cli]") {

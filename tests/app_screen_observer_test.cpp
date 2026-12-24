@@ -240,3 +240,63 @@ TEST_CASE("app screen: a finished reply stands above what comes after it", "[app
     };
     CHECK(at("Two workers") < at("finished"));
 }
+
+TEST_CASE("app screen: the end of a run stands off from what main said, its marks coloured",
+          "[app]") {
+    ui::test::VtSink sink{24, 40};
+    const ui::Style style{.color = true};
+    ui::Screen screen{sink, {.size = {.rows = 24, .cols = 40}, .style = style, .sync = false}};
+    app::ScreenObserver out{screen, style, 40};
+    REQUIRE(screen.open(1));
+    // Too long for its row: the text is cut, the colours of what stays are not.
+    out.on_mail("worker:a",
+                "main",
+                "finished (nobody else at work):\nagent worker:a · 9 tok · 1s\nStatus: done\n\n" +
+                    std::string(60, 'x'));
+    out.on_text("main", "Tags are in.\n");
+    out.on_judge({.met = true, .gaps = {}});
+    const auto rows = sink.vt().transcript();
+    REQUIRE(rows.size() >= 4);
+    CHECK(rows[0] == "✓ worker:a · " + std::string(26, 'x') + "…");
+    CHECK(rows[1] == "Tags are in.");
+    CHECK(rows[2].empty());
+    CHECK(rows[3] == "✓ judge: met");
+    CHECK(sink.bytes().contains("\x1b[32m✓\x1b[39m judge: met"));
+    CHECK(sink.bytes().contains("\x1b[32m✓\x1b[39m \x1b["));
+    out.on_judge({.met = false, .gaps = {"no test"}});
+    CHECK(sink.bytes().contains("\x1b[31m✗\x1b[39m judge: not met · no test"));
+}
+
+TEST_CASE("app screen: a PR's number leads to it once lol saw it opened", "[app]") {
+    ui::test::VtSink sink{24, 60};
+    ui::Screen screen{sink,
+                      {.size = {.rows = 24, .cols = 60},
+                       .style = {},
+                       .sync = false,
+                       .links = ui::Links{{.urls = true}, "."}}};
+    app::ScreenObserver out{screen, ui::Style{}, 60};
+    REQUIRE(screen.open(1));
+    out.say("before #12");
+    CHECK(sink.vt().links().empty()); // a number alone is no PR
+    provider::ToolCall call;
+    call.id = "c1";
+    call.name = "bash";
+    call.args["command"] = "gh pr create --fill";
+    out.on_tool("main", call);
+    const std::string url = "https://github.com/acme/shop/pull/12";
+    out.on_tool_result(
+        "main", {.call_id = "c1", .content = "exit=0 (3 ms)\n" + url + "\n", .is_error = false});
+    out.say("CI runs on #12.");
+    REQUIRE_FALSE(sink.vt().links().empty());
+    CHECK(sink.vt().links().back() == std::pair{std::string{"#12"}, url});
+    // Another repo's PR is not this one's.
+    call.args["command"] = "gh -R acme/docs pr create --fill";
+    out.on_tool("main", call);
+    out.on_tool_result("main",
+                       {.call_id = "c1",
+                        .content = "exit=0 (3 ms)\nhttps://github.com/acme/docs/pull/13\n",
+                        .is_error = false});
+    const auto known = sink.vt().links().size();
+    out.say("and #13");
+    CHECK(sink.vt().links().size() == known);
+}

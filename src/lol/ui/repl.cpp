@@ -1,5 +1,6 @@
 #include "lol/ui/repl.hpp"
 
+#include "lol/ui/terminal.hpp"
 #include "lol/ui/text.hpp"
 
 #include <isocline.h>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -132,6 +134,16 @@ Input classify(std::string_view line, std::span<const std::string> agents) {
     // The first line of pasted code keeps its indentation.
     const auto text = line.substr(0, line.find_last_not_of(" \t\r\n") + 1);
     return {.kind = Input::Kind::prompt, .name = {}, .text = std::string{text}};
+}
+
+std::vector<std::string> asked_rows(std::string_view line, const Style& style) {
+    std::vector<std::string> out(1);
+    const auto shown = text::sanitize(line); // outlives the views lines() returns
+    for (const auto l : text::lines(shown)) {
+        out.push_back(style.paint(Tone::dim, out.size() == 1 ? "❯ " : "  ") +
+                      style.paint(Tone::bold, l));
+    }
+    return out;
 }
 
 bool can_edit(const char* term) noexcept {
@@ -423,7 +435,12 @@ std::expected<void, Error> Repl::run() {
         if (auto r = screen_.begin_input(); !r) {
             return r;
         }
+        std::optional<EditorMode> mode;
+        if (editing) {
+            mode.emplace();
+        }
         char* raw = ic_readline("");
+        mode.reset();
         // Without its editor isocline has no text for an empty line either.
         const bool closed =
             raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
@@ -457,12 +474,7 @@ std::expected<void, Error> Repl::run() {
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }
-        std::vector<std::string> echo;
-        const auto shown = text::sanitize(line); // outlives the views lines() returns
-        for (const auto l : text::lines(shown)) {
-            echo.push_back(style.paint(Tone::dim, echo.empty() ? "❯ " : "  ") + std::string{l});
-        }
-        if (auto r = screen_.print(echo); !r) {
+        if (auto r = screen_.print(asked_rows(line, style)); !r) {
             return r;
         }
         handler_.submit(std::move(input));

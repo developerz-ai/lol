@@ -4,6 +4,7 @@
 
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, refuse, ScriptExit } from './exit';
+import { patient } from './quota';
 
 export interface PrView {
   readonly number: number;
@@ -212,11 +213,6 @@ const errorsByAlias = (r: GraphqlResponse): Map<string, string> => {
 
 const SECONDARY_LIMIT = /secondary rate limit|abuse|HTTP 403|was submitted too quickly/i;
 
-/**
- * A gh command aimed at `repo` (owner/name) instead of the repo gh finds from its cwd: the
- * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
- * when repo is undefined.
- */
 /** Refuse (75) without the gh CLI: every GitHub read and write of the scripts goes through it. */
 export function needGh(script: string, which: (name: string) => string | null = Bun.which): void {
   if (which('gh') === null)
@@ -225,6 +221,11 @@ export function needGh(script: string, which: (name: string) => string | null = 
     );
 }
 
+/**
+ * A gh command aimed at `repo` (owner/name) instead of the repo gh finds from its cwd: the
+ * `{owner}/{repo}` of an api path filled in, `--repo` added to pr and run commands. Unchanged
+ * when repo is undefined.
+ */
 export function withRepo(args: readonly string[], repo: string | undefined): string[] {
   if (repo === undefined) return [...args];
   const out = args.map((a) => a.replaceAll('{owner}/{repo}', repo));
@@ -240,15 +241,20 @@ export function actionsJob(link: string): { run: string; job: string } | undefin
 export class Gh {
   /**
    * `left` bounds every call: the milliseconds the caller still has, or undefined for no limit.
-   * A call past it ends the script with exit 2 (timed out), never a hang.
+   * A call past it ends the script with exit 2 (timed out), never a hang. A call GitHub refuses
+   * because the hourly quota is gone waits for the refill (quota.ts).
    */
   constructor(
-    private readonly run: Runner,
+    run: Runner,
     private readonly cwd: string = process.cwd(),
     private readonly left: () => number | undefined = () => undefined,
     /** owner/name: every call goes to this repo; undefined = the repo of `cwd` (lol's own). */
     private readonly repo?: string,
-  ) {}
+  ) {
+    this.run = patient(run, { left });
+  }
+
+  private readonly run: Runner;
 
   private async exec(args: readonly string[], extra: RunOptions = {}): Promise<RunResult> {
     const ms = this.left();
@@ -366,7 +372,6 @@ export class Gh {
     throw new ScriptExit(1, `gh pr checks ${pr} failed (${result.code}): ${result.stderr.trim()}`);
   }
 
-  /** The body of the newest review by exactly `login` whose body passes `keep`, or undefined. */
   /** The newest review of `login` that passes `keep`: its body and GitHub's state for it. */
   async latestReview(
     pr: number,

@@ -1,0 +1,8 @@
+#!/bin/sh
+# GNU's `stat -c <format>`, for the four fields the tests ask for.
+if [ "$1" = -c ]; then
+    format=$(printf '%s' "$2" | /usr/bin/sed 's/%s/%z/; s/%a/%Lp/; s/%n/%N/; s/%y/%Sm/')
+    shift 2
+    exec /usr/bin/stat -f "$format" "$@"
+fi
+exec /usr/bin/stat "$@"

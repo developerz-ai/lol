@@ -1,8 +1,8 @@
+#include "lol/os/process.hpp"
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 
 #include "support/store_fakes.hpp"
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <SQLiteCpp/Database.h>
@@ -11,7 +11,6 @@
 #include <array>
 #include <cerrno>
 #include <csignal>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -47,7 +46,10 @@ TEST_CASE("process: a zombie counts as dead", "[store]") {
 }
 
 TEST_CASE("process: boot time is read past many CPUs' lines, and unknown is not the epoch",
-          "[store]") {
+          "[store][linux]") {
+#if !defined(__linux__)
+    SKIP("macOS asks sysctl for the boot time: there is no file to read past anything");
+#else
     const TempDir dir;
     const auto stat = dir.path() / "stat";
     std::string text = "cpu  1 2 3 4 5 6 7 0 0 0\n";
@@ -61,6 +63,7 @@ TEST_CASE("process: boot time is read past many CPUs' lines, and unknown is not 
     CHECK_FALSE(boot_time(stat).has_value());
     CHECK_FALSE(boot_time(dir.path() / "missing").has_value());
     CHECK(boot_time().has_value()); // this machine's
+#endif
 }
 
 TEST_CASE("procs: orphans are records whose owner died while the child lives",
@@ -210,12 +213,8 @@ TEST_CASE("procs: a group lol may not signal is not lol's", "[store][concurrency
     }
     // A live group led by a process of another user (root's daemons): kill() answers EPERM.
     pid_t pgid = 0;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc")) {
-        const auto name = entry.path().filename().string();
-        struct stat st{};
-        const pid_t pid = static_cast<pid_t>(std::strtol(name.c_str(), nullptr, 10));
-        if (pid > 1 && ::stat(entry.path().c_str(), &st) == 0 && st.st_uid != ::geteuid() &&
-            ::getpgid(pid) == pid && ::kill(-pid, 0) != 0 && errno == EPERM) {
+    for (const auto& [pid, process] : lol::os::processes()) {
+        if (pid > 1 && process.pgrp == pid && ::kill(-pid, 0) != 0 && errno == EPERM) {
             pgid = pid;
             break;
         }

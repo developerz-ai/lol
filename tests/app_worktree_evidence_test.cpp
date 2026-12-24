@@ -1,9 +1,10 @@
 // What a build, an install or a test run leaves in a worktree, kind by kind: it goes, and a note or
 // a patched file in the middle of it stays. Each kind is laid out as the tool itself does it (tried
 // with npm 11, pnpm 10, yarn 4, Cargo 1.85 and 1.100, pytest 9, mypy 1 and ruff 0.17).
+#include "lol/os/file.hpp"
+
 #include "support/worktree_fixture.hpp"
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -32,11 +33,7 @@ constexpr std::string_view kTag = "Signature: 8a477f597d28d172789f06886806bc55\n
 
 // Does the filesystem under `dir` say when a file was made? Without it no install is proven.
 bool tells_births(const fs::path& dir) {
-    alignas(8) std::array<char, 256> buf{};
-    std::uint32_t mask = 0;
-    const auto rc = ::syscall(SYS_statx, AT_FDCWD, dir.c_str(), 0, 0x800U, buf.data());
-    std::memcpy(&mask, buf.data(), sizeof mask);
-    return rc == 0 && (mask & 0x800U) != 0;
+    return lol::os::born(dir).has_value();
 }
 
 // Until what is written next to `p` is younger than `p`: a file's time is a clock tick.

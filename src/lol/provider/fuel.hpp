@@ -28,10 +28,12 @@
 namespace lol::provider {
 
 struct FuelReading {
-    std::string label{};                   // "pool 4/5 ready" · "OR $41 left" · "82% left"
+    std::string label{};                   // "pool 4/5 ready" · "$41.70 of $50 left" · "82% left"
     std::optional<double> left_fraction{}; // 0..1 when known
     std::optional<SystemTime> reset_at{};  // when more fuel arrives, when known
     bool exhausted = false;
+    // The account itself, as its owner's page says it: no request window takes its place.
+    bool account = false;
 
     bool operator==(const FuelReading&) const = default;
 };
@@ -54,18 +56,19 @@ retry_after(std::span<const net::Header> headers, SystemTime now);
 [[nodiscard]] std::optional<FuelReading>
 reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime now);
 
-// OpenRouter GET /api/v1/key → "OR $41 left"; nullopt for a key without a limit.
-[[nodiscard]] std::optional<FuelReading> reading_from_openrouter_key(std::string_view body,
-                                                                     SystemTime now);
+// Whether this provider tells what is left of the key's credit (OpenRouter).
+[[nodiscard]] bool sells_credit(std::string_view base_url);
+// OpenRouter GET /api/v1/key → "$41.70 of $50 left"; nullopt for a key without a cap.
+[[nodiscard]] std::optional<FuelReading> reading_from_openrouter_key(std::string_view body);
 
 // A gateway's own pool (multi-ai-router `GET /v1/providers`): {"data": [{"id", "accounts",
 // "available", "needs_reauth", "cooling": [{"cooldown_until": "<RFC 3339>" | null}]}]} →
 // "pool 4/5 ready, 1 needs login", the earliest cooldown as the reset. nullopt: no accounts.
 [[nodiscard]] std::optional<FuelReading> reading_from_router_providers(std::string_view body);
 
-// Usage limits that are waits, not failures: a 429/402/529 whose reset (retry-after, a
-// `resetAt`/`reset_at`/"resets at" in the body, or the exhausted rate-limit window) is at least
-// a minute away. Short waits stay ordinary retries.
+// Usage limits that are waits, not failures: a 429/402/529, or OpenRouter's 403 for a spent
+// budget, whose reset (retry-after, a `resetAt`/`reset_at`/"resets at" in the body, or the
+// exhausted rate-limit window) is at least a minute away. Short waits stay ordinary retries.
 [[nodiscard]] std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now);
 
 // --- shared state -------------------------------------------------------------------------------
@@ -91,11 +94,9 @@ private:
 
 // --- fetches ------------------------------------------------------------------------------------
 
+// What is left behind the key: OpenRouter's `GET /key`, else a gateway's `GET /providers` (what its
+// accounts can serve now, for this key's scope).
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime now);
-
-// GET {base}/v1/providers of a gateway: what its accounts can serve now, for this key's scope.
-[[nodiscard]] boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_router_providers(Transport& transport, const Endpoint& endpoint);
+read_account(Transport& transport, const Endpoint& endpoint);
 
 } // namespace lol::provider

@@ -45,8 +45,8 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
     CHECK(repl.since().contains("○ ui · 0/1 · needs db"));
     gate.open();
     REQUIRE(repl.done());
-    CHECK(repl.since().contains("plan · 2 PRs · 2 of 2 done")); // a PR of it was finished
-    CHECK(repl.since().contains("plan      2 of 2 done · ✗ csv: not asked"));
+    CHECK(repl.since().contains("plan · 2 PRs · 2 done, 1 dropped")); // a PR of it was finished
+    CHECK(repl.since().contains("plan      2 done, 1 dropped · ✗ csv: not asked"));
 
     repl.mark();
     repl.type("/status");
@@ -56,7 +56,7 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
     repl.mark();
     repl.type("now the readme"); // a new task starts a new list: the last one's is settled
     REQUIRE(repl.done());
-    CHECK(repl.since().contains("plan      1 of 1 done"));
+    CHECK_FALSE(repl.since().contains("plan      ")); // done whole: `done` says it
     CHECK_FALSE(repl.since().contains("csv"));
     REQUIRE(repl.quit());
 

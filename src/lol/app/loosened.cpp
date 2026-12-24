@@ -19,41 +19,73 @@ namespace asio = boost::asio;
 
 namespace {
 
-// The same for the files git does not track yet, which `git diff` leaves out: each as a diff that
-// adds it, one at a time. `listing`: the checkout's root on a line, then their names, each ended
-// by a NUL.
-std::vector<guards::Loosening> loosened_in_new_files(std::string_view listing) {
-    constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
-    std::vector<guards::Loosening> out;
-    const auto eol = listing.find('\n');
-    if (eol == std::string_view::npos) {
-        return out;
+constexpr std::size_t kLargest = std::size_t{1} << 20U; // of a source file; data is skipped
+
+// What the file `name` holds, scanned as a diff that adds it; nothing for data.
+ProcessShell::Scan scan_as_new(const fs::path& top, std::string_view name) {
+    std::error_code ec;
+    if (name.empty() || !fs::is_regular_file(fs::symlink_status(top / name, ec))) {
+        return {};
     }
-    const fs::path root{listing.substr(0, eol)};
-    for (const auto part : std::views::split(listing.substr(eol + 1), '\0')) {
-        const std::string_view name{part};
-        std::error_code ec;
-        if (name.empty() || !fs::is_regular_file(fs::symlink_status(root / name, ec))) {
-            continue;
-        }
-        const auto text = tools::read_file(root / name, kLargest);
-        if (!text || text->empty() || text->contains('\0')) {
-            continue;
-        }
-        std::string_view body = *text;
-        if (body.ends_with('\n')) {
-            body.remove_suffix(1);
-        }
-        auto diff =
-            std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
-                        name,
-                        std::ranges::count(body, '\n') + 1);
-        for (const auto line : std::views::split(body, '\n')) {
-            diff += std::format("+{}\n", std::string_view{line});
-        }
-        std::ranges::move(guards::loosened(diff), std::back_inserter(out));
+    const auto text = tools::read_file(top / name, kLargest);
+    if (!text || text->empty() || text->contains('\0')) {
+        return {};
     }
+    std::string_view body = *text;
+    if (body.ends_with('\n')) {
+        body.remove_suffix(1);
+    }
+    auto diff = std::format("diff --git a/{0} b/{0}\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+                            name,
+                            std::ranges::count(body, '\n') + 1);
+    for (const auto line : std::views::split(body, '\n')) {
+        diff += std::format("+{}\n", std::string_view{line});
+    }
+    guards::LooseningScanner scanner;
+    scanner.feed(diff);
+    ProcessShell::Scan out{.rows = scanner.finish()};
+    out.floors = scanner.floors();
     return out;
+}
+
+// The coverage floors the user had set without committing them, as the run left them: against the
+// commit, a floor of theirs that it lowered can read as raised, or as not touched at all.
+void tell_floors(const std::vector<guards::FloorMove>& before,
+                 const fs::path& top,
+                 std::vector<guards::Loosening>& rows) {
+    for (const auto& had : before) {
+        if (!had.now) {
+            continue; // they took it out
+        }
+        const auto theirs = *had.now;
+        const auto left = scan_as_new(top, had.file).floors;
+        const guards::FloorMove* now = nullptr; // the nearest one under that key
+        const auto off = [&had](const guards::FloorMove& f) {
+            return f.line > had.line ? f.line - had.line : had.line - f.line;
+        };
+        for (const auto& floor : left) {
+            if (floor.key == had.key && (now == nullptr || off(floor) < off(*now))) {
+                now = &floor;
+            }
+        }
+        std::erase_if(rows, [&](const guards::Loosening& l) { // told against the commit
+            return l.file == had.file && l.what.starts_with("coverage floor") &&
+                   l.what.contains("(" + had.key + " ") && (now == nullptr || l.line == now->line);
+        });
+        const auto is = now == nullptr ? std::nullopt : now->now;
+        if (!is) {
+            rows.push_back({.file = had.file,
+                            .line = had.line,
+                            .what = std::format("coverage floor removed ({} {})", had.key, theirs),
+                            .text = {}});
+        } else if (*is < theirs) {
+            rows.push_back(
+                {.file = had.file,
+                 .line = now->line,
+                 .what = std::format("coverage floor lowered ({} {} → {})", had.key, theirs, *is),
+                 .text = {}});
+        }
+    }
 }
 
 // Stands for the new files a listing past its cap left out: reported, never silently skipped.
@@ -123,16 +155,17 @@ std::string shown(std::vector<guards::Loosening> rows, std::string_view record, 
 
 } // namespace
 
-asio::awaitable<std::optional<std::vector<guards::Loosening>>>
+asio::awaitable<std::optional<Loosened>>
 loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
     if (commit.empty()) {
-        co_return std::vector<guards::Loosening>{};
+        co_return Loosened{};
     }
-    auto out = co_await shell.loosened(commit, cwd);
-    if (!out) {
-        log::warn("gate check: git diff: {}", out.error());
+    auto tracked = co_await shell.loosened(commit, cwd);
+    if (!tracked) {
+        log::warn("gate check: git diff: {}", tracked.error());
         co_return std::nullopt;
     }
+    Loosened out{.rows = std::move(tracked->rows), .floors = std::move(tracked->floors)};
     const auto fresh = co_await shell.run("cd \"$(git rev-parse --show-toplevel)\" && pwd && "
                                           "git ls-files -z --others --exclude-standard",
                                           cwd);
@@ -144,16 +177,24 @@ loosened_since(ProcessShell& shell, fs::path cwd, std::string commit) {
     if (fresh->truncated) {
         // The last name may be cut: only whole ones are read, and the report says the rest.
         listing = listing.substr(0, listing.rfind('\0') + 1);
-        out->push_back(unscanned_new_files());
+        out.rows.push_back(unscanned_new_files());
     }
-    std::ranges::move(loosened_in_new_files(listing), std::back_inserter(*out));
-    co_return std::move(*out);
+    // The checkout's root on a line, then the names of the new files, each ended by a NUL.
+    const auto eol = std::min(listing.find('\n'), listing.size());
+    out.top = listing.substr(0, eol);
+    listing.remove_prefix(std::min(eol + 1, listing.size()));
+    for (const auto name : std::views::split(listing, '\0')) {
+        auto added = scan_as_new(out.top, std::string_view{name});
+        std::ranges::move(added.rows, std::back_inserter(out.rows));
+        std::ranges::move(added.floors, std::back_inserter(out.floors));
+    }
+    co_return out;
 }
 
 asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
                                            fs::path cwd,
                                            RunStart start,
-                                           std::optional<std::vector<guards::Loosening>> before,
+                                           std::optional<Loosened> before,
                                            std::size_t most) {
     if (!before || start.commit.empty()) {
         co_return std::string{};
@@ -175,15 +216,17 @@ asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
             log::warn("gate check: git diff: {}", committed.error());
             co_return std::string{};
         }
-        for (auto& l : beyond(*now, beyond(*before, std::move(*committed)))) {
+        for (auto& l : beyond(now->rows, beyond(before->rows, std::move(committed->rows)))) {
             l.what += " (in a commit; put back in the working tree only)";
-            now->push_back(std::move(l));
+            now->rows.push_back(std::move(l));
         }
     }
-    std::erase_if(*now, [&baseline](const guards::Loosening& l) {
+    auto rows = beyond(before->rows, std::move(now->rows));
+    tell_floors(before->floors, now->top, rows);
+    std::erase_if(rows, [&baseline](const guards::Loosening& l) {
         return baseline->unknown.contains(l.file);
     });
-    co_return shown(beyond(*before, std::move(*now)), baseline->tree, most);
+    co_return shown(std::move(rows), baseline->tree, most);
 }
 
 } // namespace lol::app

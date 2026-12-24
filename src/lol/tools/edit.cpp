@@ -9,6 +9,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/edit_match.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/index_git.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/tools/regex_guard.hpp"
 #include "lol/tools/services.hpp"
@@ -280,6 +281,15 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
         return std::unexpected(
             std::format("edit {}: only a unique exact match may edit this file: {}", n, basis.why));
     }
+    // A whole-line match of the last line stands for `old` though the file ends without its line
+    // break: it still does after the edit.
+    const auto placed = [&](edit::Span sp, std::shared_ptr<const std::string> with) {
+        if (old.ends_with('\n') && with->ends_with('\n') && sp.end == text.size() &&
+            !text.ends_with('\n')) {
+            with = std::make_shared<const std::string>(with->substr(0, with->size() - 1));
+        }
+        return Planned{.edit = n, .span = sp, .replacement = std::move(with)};
+    };
     if (match->rung == edit::Rung::whitespace) {
         // `new` takes the file's indentation where `old` was written at another depth.
         std::string shifted;
@@ -308,7 +318,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
             if (!with) {
                 return std::unexpected(std::move(with.error()));
             }
-            planned.push_back({.edit = n, .span = sp, .replacement = std::move(*with)});
+            planned.push_back(placed(sp, std::move(*with)));
         }
         notes.push_back(
             std::format("edit {} matched {}{}", n, edit::to_string(match->rung), shifted));
@@ -342,7 +352,7 @@ std::expected<std::vector<Planned>, std::string> plan_one(std::string_view text,
     }
     const auto shared = std::make_shared<const std::string>(std::move(replacement));
     for (const auto& sp : match->spans) {
-        planned.push_back({.edit = n, .span = sp, .replacement = shared});
+        planned.push_back(placed(sp, shared));
     }
     return planned;
 }
@@ -951,6 +961,7 @@ struct GlobRoot {
     std::filesystem::path root;
     std::string rest; // empty: the root is the file itself
     bool prefixed = false;
+    std::shared_ptr<const search::Tracked> tracked{}; // WalkOptions::tracked
 };
 
 std::expected<std::vector<GlobRoot>, std::string> glob_roots(const std::string& pattern,
@@ -970,13 +981,14 @@ std::expected<std::vector<GlobRoot>, std::string> glob_roots(const std::string& 
     return roots;
 }
 
-// The files the roots name, as the glob tool finds them (.gitignore honoured, lol's scratch
-// skipped), sorted and unique. A worker for the blocking pool.
+// The files the roots name, as the glob tool finds them (.gitignore honoured, tracked build output
+// included, lol's scratch skipped), sorted and unique. A worker for the blocking pool.
 std::expected<std::vector<std::filesystem::path>, std::string>
 walk_roots(const std::vector<GlobRoot>& roots,
            const std::string& pattern,
            const std::filesystem::path& cwd,
            const std::filesystem::path& scratch,
+           const boost::asio::any_io_executor& pool,
            const std::stop_token& stop) {
     std::vector<std::filesystem::path> found;
     bool too_many = false;
@@ -991,18 +1003,22 @@ walk_roots(const std::vector<GlobRoot>& roots,
         if (!std::filesystem::is_directory(r.root, ec)) {
             continue;
         }
-        (void)search::walk(search::WalkOptions{.root = r.root,
-                                               .skip = {scratch},
-                                               .gitignore = true,
-                                               .root_may_be_ignored = r.prefixed,
-                                               .ignore_base = cwd},
-                           [&](const search::WalkEntry& e) {
-                               if (search::wildmatch(r.rest, e.rel)) {
-                                   found.push_back(e.path);
-                               }
-                               too_many = found.size() > kMaxReplaceFiles;
-                               return !too_many && !stop.stop_requested();
-                           });
+        (void)search::walk(
+            search::WalkOptions{
+                .root = r.root,
+                .skip = {scratch},
+                .rules = r.prefixed ? search::Rules::all : search::rules_for(r.root, cwd),
+                .root_may_be_ignored = r.prefixed,
+                .ignore_base = cwd,
+                .tracked = r.tracked,
+                .keep = [&r](std::string_view rel) { return search::wildmatch(r.rest, rel); },
+                .pool = pool,
+                .stop = stop},
+            [&](const search::WalkEntry& e) {
+                found.push_back(e.path());
+                too_many = found.size() > kMaxReplaceFiles;
+                return !too_many;
+            });
         if (stop.stop_requested()) {
             return std::unexpected(std::string("cancelled"));
         }
@@ -1394,12 +1410,24 @@ boost::asio::awaitable<ToolResult> run_replace(const Args& args, Ctx& ctx) {
         if (!roots) {
             co_return fail(roots.error());
         }
+        std::error_code ec;
+        for (auto& r : *roots) {
+            if (r.rest.empty() || !std::filesystem::is_directory(r.root, ec)) {
+                continue;
+            }
+            auto tracked = co_await gitq::tracked_prunables(r.root, ctx);
+            if (!tracked) {
+                co_return fail(tracked.error());
+            }
+            r.tracked = std::move(*tracked);
+        }
         // Named locals: GCC ICEs on a braced temporary inside co_await.
         auto walk = [roots = std::move(*roots),
                      what = job.what,
                      cwd = ctx.cwd,
-                     scratch = ctx.scratch_dir](const std::stop_token& stop) {
-            return walk_roots(roots, what, cwd, scratch, stop);
+                     scratch = ctx.scratch_dir,
+                     pool = ctx.services.blocking](const std::stop_token& stop) {
+            return walk_roots(roots, what, cwd, scratch, pool, stop);
         };
         auto globbed = co_await offload(ctx.services.blocking, std::move(walk));
         if (!globbed) {

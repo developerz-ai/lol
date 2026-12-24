@@ -13,6 +13,7 @@
 #include <charconv>
 #include <deque>
 #include <format>
+#include <iterator>
 #include <map>
 #include <memory_resource>
 #include <ranges>
@@ -288,8 +289,10 @@ std::string CompactPolicy::str() const {
     return "auto";
 }
 
-std::optional<std::int64_t>
-compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t max_output) {
+std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
+                                              std::int64_t window,
+                                              std::int64_t max_output,
+                                              std::int64_t dear_from) {
     switch (policy.mode) {
     case CompactPolicy::Mode::off:
         return std::nullopt;
@@ -298,11 +301,11 @@ compact_threshold(const CompactPolicy& policy, std::int64_t window, std::int64_t
     case CompactPolicy::Mode::automatic:
         break;
     }
-    if (window > kBigWindow) {
-        return static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio);
-    }
     // Only when full: the next request plus its output plus a 5 % margin would not fit.
-    return window - max_output - window * 5 / 100;
+    const auto full = window > kBigWindow
+                          ? static_cast<std::int64_t>(static_cast<double>(window) * kBigWindowRatio)
+                          : window - max_output - window * 5 / 100;
+    return dear_from > 0 ? std::min(full, dear_from * (100 - kBeforeDearPercent) / 100) : full;
 }
 
 bool has_reading(const provider::Messages& history) {
@@ -349,11 +352,11 @@ bool points_at(const std::vector<Repeated>& lines, std::size_t at, std::string_v
         lines, [&](const auto& line) { return line.at == at && line.bytes <= content.size(); });
 }
 
-// A stub for an elided result, with the user's lines it carried: they are part of the goal.
-std::string with_user_lines(std::string stub, std::string_view was) {
-    if (auto said = user_lines_in(was); !said.empty()) {
+// A stub for an elided result, with what lasts of it.
+std::string stub_for(std::string stub, std::string_view was) {
+    if (auto lasts = lasting_in(was); !lasts.empty()) {
         stub += '\n';
-        stub += said;
+        stub += lasts;
     }
     return stub;
 }
@@ -378,7 +381,15 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
     auto first = history.size(); // the first message rewritten
     const auto reading = last_reading(history);
     std::size_t saved = 0; // bytes taken out before the reading
-    const auto held = repeated_in(history, cutoff);
+    auto held = repeated_in(history, cutoff, history.size());
+    for (auto i = cutoff; i-- > 0;) { // what stays for a line holds what its own lines point at
+        if (std::ranges::any_of(history[i].parts, [&](const auto& part) {
+                const auto* r = std::get_if<provider::ToolResult>(&part);
+                return r != nullptr && points_at(held, i, r->content);
+            })) {
+            std::ranges::move(repeated_in(history, i, i + 1), std::back_inserter(held));
+        }
+    }
     for (std::size_t i = 0; i < cutoff; ++i) {
         const auto goes = [&](const provider::Part& part) {
             const auto* r = std::get_if<provider::ToolResult>(&part);
@@ -396,8 +407,10 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
                 auto* r = std::get_if<provider::ToolResult>(&part);
                 auto it = names.find(r->call_id);
                 auto tool = it == names.end() ? std::string("tool") : it->second;
-                auto stub = with_user_lines(
-                    std::format("{}{} {}]", kElidedHead, tool, first_line(r->content)), r->content);
+                // A line that says "still there" goes no later than what it points at.
+                const auto was = is_repeat_line(r->content) ? std::string_view("the same as before")
+                                                            : first_line(r->content);
+                auto stub = stub_for(std::format("{}{} {}]", kElidedHead, tool, was), r->content);
                 if (i < reading && stub.size() < r->content.size()) {
                     saved += r->content.size() - stub.size();
                 }
@@ -419,6 +432,17 @@ namespace {
 bool same_word(std::string_view a, std::string_view b) {
     return std::ranges::equal(
         a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+// Without the last reply and what came after it, where a tail from `tail` on keeps them.
+void leave_out_last_exchange(provider::Messages& history, std::size_t tail) {
+    auto at = history.size();
+    while (at > 0 && history[at - 1].role != provider::Role::assistant) {
+        --at;
+    }
+    if (at > 1 && tail < at) {
+        history.erase(history.begin() + static_cast<std::ptrdiff_t>(at - 1), history.end());
+    }
 }
 
 // A summary request that carries the agent's tools (for the cached prefix) still wants text.
@@ -459,11 +483,11 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
         for (std::size_t p = 0; p < parts.size(); ++p) {
             if (const auto* c = std::get_if<provider::ToolCall>(&parts[p])) {
                 const bool read = same_word(c->name, "read");
-                if (!read && !same_word(c->name, "edit") && !same_word(c->name, "write")) {
-                    continue;
-                }
-                auto path = path_of(*c);
+                auto path = read || same_word(c->name, "edit") || same_word(c->name, "write")
+                                ? path_of(*c)
+                                : std::string{};
                 if (path.empty()) {
+                    calls.erase(c->id); // its result is not an earlier read's of the same id
                     continue;
                 }
                 Call call{read ? Kind::read : Kind::change,
@@ -494,7 +518,7 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
     const auto content_of = [](const provider::Message& m, const Read& read) -> const std::string& {
         return std::get<provider::ToolResult>(m.parts[read.part]).content;
     };
-    const auto held = repeated_in(history, 0);
+    const auto held = repeated_in(history, 0, history.size());
     // Measured first, formatted only when the batch is worth it.
     std::size_t saved = 0;
     std::pmr::vector<std::pair<std::size_t, bool>> changes(&arena); // read no., dropped (vs stub)
@@ -536,9 +560,9 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
         }
         auto& content = std::get<provider::ToolResult>(message->parts[reads[k].part]).content;
         auto stub =
-            with_user_lines(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
-                                    : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),
-                            content);
+            stub_for(dropped ? std::format("{}{}{}", kDroppedHead, path, kDroppedTail)
+                             : std::format("{}{}{}", kSupersededHead, path, kSupersededTail),
+                     content);
         if (reads[k].at < reading && stub.size() < content.size()) {
             counted += content.size() - stub.size();
         }
@@ -595,16 +619,23 @@ std::string Pins::goal_with_user_lines() const {
     return std::format("{}\n\n{}", goal, user_lines_block(user_lines));
 }
 
-std::string user_lines_in(std::string_view text) {
-    constexpr std::string_view kOpen = "<lol-reminder>\u2709 from user: ";
+std::string lasting_in(std::string_view text) {
+    constexpr std::string_view kOpen = "<lol-reminder>";
     constexpr std::string_view kClose = "</lol-reminder>";
+    constexpr std::string_view kFromUser = "\u2709 from user: ";
     std::string out;
     for (auto at = text.find(kOpen); at != std::string_view::npos; at = text.find(kOpen, at)) {
         const auto end = text.find(kClose, at);
         const auto stop = end == std::string_view::npos ? text.size() : end + kClose.size();
-        out += (out.empty() ? "" : "\n");
-        out += text.substr(at, stop - at);
-        at = stop;
+        const auto block = text.substr(at, stop - at);
+        const auto said = block.substr(kOpen.size());
+        if (said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
+            out += (out.empty() ? "" : "\n");
+            out += block;
+            at = stop;
+        } else {
+            at += kOpen.size(); // it may be a file's own text that nothing closes
+        }
     }
     return out;
 }
@@ -736,7 +767,8 @@ Compactor::summarise(provider::Messages& history,
                      const provider::Request& like,
                      const Pins& pins,
                      std::int64_t keep,
-                     OnSwitch on_switch) {
+                     OnSwitch on_switch,
+                     provider::Messages as_sent) {
     const auto tail = verbatim_tail_start(history, keep);
     // The summary request: the history (the cached prefix), then the compact prompt last. Past the
     // compact model's input, one request per part that fits, then one that merges their summaries.
@@ -772,7 +804,14 @@ Compactor::summarise(provider::Messages& history,
             budget = std::max<std::int64_t>(limits.window * 9 / 10 - req.max_tokens, reserved + 1);
         }
     }
-    const auto room = budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
+    // As the last request sent it, which fit: neither cut nor split, or none of it is read from the
+    // cache. What came since is not in there yet, and it stays word for word: without it the
+    // summary is as cheap as can be, and below a price step like that request.
+    const bool cached = !as_sent.empty() && req.model == like.model;
+    if (cached) {
+        leave_out_last_exchange(as_sent, tail);
+    }
+    const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
         msgs = fit_input(std::move(msgs), room);
         if (!sees) {
@@ -813,7 +852,8 @@ Compactor::summarise(provider::Messages& history,
                      : std::vector<provider::Messages>{};
     std::expected<std::string, Failure> summary;
     if (parts.size() <= 1) {
-        summary = co_await ask(request(history, prompt_), models, on_switch);
+        summary = co_await ask(
+            request(cached ? std::move(as_sent) : history, prompt_), models, on_switch);
     } else {
         std::string merged;
         for (std::size_t i = 0; i < parts.size(); ++i) {

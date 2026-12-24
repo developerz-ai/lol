@@ -1,0 +1,35 @@
+name: Feature
+description: Something lol should make possible or easier
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tell us the problem, not the solution: what lol does about it is decided against its [design](https://github.com/developerz-ai/lol/blob/main/docs/idea/README.md).
+
+        Already decided, and closed unless you bring a new argument:
+        - permission prompts, allow lists, a safe mode, hooks ([002](https://github.com/developerz-ai/lol/blob/main/docs/decisions/002-yolo-only.md))
+        - more commands than the five ([003](https://github.com/developerz-ai/lol/blob/main/docs/decisions/003-five-commands.md))
+        - a full-screen interface, a GUI, an IDE plugin, a plugin marketplace, telemetry ([not building](https://github.com/developerz-ai/lol/blob/main/docs/idea/00-thesis.md#not-building))
+        - `/undo` ([010](https://github.com/developerz-ai/lol/blob/main/docs/decisions/010-no-undo.md))
+
+        Many wishes are a [skill, a command file or an MCP server](https://github.com/developerz-ai/lol/blob/main/docs/guide/project-setup.md) away, today.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you were doing, and where lol cost you time, money or a result. One real case is worth more than a general wish.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today instead
+      description: The workaround, or "nothing, I gave up".
+    validations:
+      required: true
+  - type: textarea
+    id: better
+    attributes:
+      label: How you would know it is solved
+      description: "Something you could check: a command, a number, what you would no longer have to do. An idea for the solution can go here too."

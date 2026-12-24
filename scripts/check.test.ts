@@ -5,11 +5,12 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom, TSAN_LABELS } from './check';
+import { type Ctx, clangNote, full, type Stage, scoped, stagesFrom } from './check';
 import { EXIT, type ScriptExit } from './lib/exit';
 import { fakeRunner, type Handler } from './lib/fake-runner';
 import { Git } from './lib/git';
 import { Steps } from './lib/log';
+import { PINNED_TOOLS, storedPath, type ToolName } from './lib/pinned-tools';
 
 const repo = join(import.meta.dir, '..');
 const logs = mkdtempSync(join(tmpdir(), 'lol-check-test-'));
@@ -19,10 +20,13 @@ afterAll(() => rmSync(logs, { recursive: true, force: true }));
 // no ninja and no vcpkg; and a run of this checkout may hold its build dirs' locks.
 const sandbox = mkdtempSync(join(tmpdir(), 'lol-check-root-'));
 const real = { PATH: process.env['PATH'], VCPKG_ROOT: process.env['VCPKG_ROOT'] };
+const tool = (name: ToolName): string => storedPath(name, { LOL_TOOLS: join(sandbox, 'tools') });
 beforeAll(() => {
   cpSync(join(repo, 'CMakePresets.json'), join(sandbox, 'CMakePresets.json'));
   for (const tool of ['vcpkg', 'cmake', 'ninja', 'python3'])
     writeFileSync(join(sandbox, tool), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  mkdirSync(join(sandbox, 'tools'));
+  for (const name of Object.keys(PINNED_TOOLS)) writeFileSync(tool(name as ToolName), '');
   process.env['PATH'] = `${sandbox}:${real.PATH}`;
   process.env['VCPKG_ROOT'] = sandbox;
 });
@@ -36,7 +40,8 @@ afterAll(() => {
 function ctx(handler: Handler, env: Record<string, string> = {}, root = repo) {
   const fake = fakeRunner(handler);
   // A held slot: the same commands on a box with `heavy` and on one without.
-  const quiet = { LOL_LOGS: logs, ULTIMATE_HEAVY_HOLD: '/x', ...env };
+  const tools = join(sandbox, 'tools');
+  const quiet = { LOL_LOGS: logs, ULTIMATE_HEAVY_HOLD: '/x', LOL_TOOLS: tools, ...env };
   const c: Ctx = {
     root,
     run: fake.run,
@@ -142,12 +147,26 @@ describe('scoped', () => {
     expect(await stepsFor(14)).toEqual([...before, 'bin/tidy --preset']);
   });
 
-  test('tooling runs the scripts stage, the dependency rule included', async () => {
-    const { c, calls } = ctx(everyStep);
-    expect(await scoped(c, ['scripts/check.ts'])).toBe(EXIT.scoped);
-    const ran = names(calls);
-    for (const step of ['bun install', 'bun x', 'bun test', 'bun scripts/deps.ts'])
-      expect(ran).toContain(step);
+  test('tooling, a workflow too, runs the scripts stage: the tests, the rule, the workflow linters', async () => {
+    for (const path of ['scripts/check.ts', '.github/workflows/pages.yml', 'ci/fuzz.sh']) {
+      const { c, calls } = ctx(everyStep);
+      expect({ path, code: await scoped(c, [path]) }).toEqual({ path, code: EXIT.scoped });
+      const ran = names(calls);
+      for (const step of ['bun install', 'bun x', 'bun test', 'bun scripts/deps.ts'])
+        expect(ran).toContain(step);
+      expect(ran).toContain(`${tool('actionlint')} bin/check`); // what the fake git lists
+      expect(ran).toContain(`${tool('zizmor')} --offline`);
+    }
+  });
+
+  test('without the workflow linters the scripts stage is refused before its tests run', async () => {
+    const env = { LOL_TOOLS: join(sandbox, 'none') };
+    const { c, calls } = ctx(everyStep, env); // whatever is on PATH reports no version
+    const err = (await scoped(c, ['scripts/check.ts']).catch((e) => e)) as ScriptExit;
+    expect(err.code).toBe(EXIT.refused);
+    expect(err.message).toContain('actionlint');
+    expect(err.message).toEndWith(': bin/setup');
+    expect(names(calls)).not.toContain('bun test');
   });
 });
 
@@ -159,6 +178,11 @@ describe('full', () => {
         name: 'net: b',
         command: ['/b/lol_tests', 'net: b'],
         properties: [{ name: 'LABELS', value: ['net', 'slow'] }],
+      },
+      {
+        name: 'net: every seed',
+        command: ['/b/lol_tests', 'net: every seed'],
+        properties: [{ name: 'LABELS', value: ['net', 'nightly', 'slow'] }],
       },
       { name: 'canary', command: ['/b/canary'] },
       { name: 'e2e/one', command: ['/b/lol_e2e_tests', 'one'] },
@@ -188,7 +212,7 @@ describe('full', () => {
     expect(lines).toEqual([
       'cmake --preset asan --log-level=WARNING',
       'cmake --build --preset asan -- -k 0',
-      'ctest --preset asan -j 1 -E ^e2e/ --no-tests=error',
+      'ctest --preset asan -j 1 -E ^e2e/ -LE ^nightly$ --no-tests=error',
       'ctest --preset asan -j 1 -R ^e2e/ -E _NOT_BUILT$ --no-tests=error',
     ]);
   });
@@ -202,7 +226,23 @@ describe('full', () => {
   test('with shards: the unit cases go to the shard runner, the rest to ctest, no e2e case', async () => {
     const { lines } = await stepsOf(['asan'], { LOL_TEST_SHARDS: '12' });
     expect(lines[2]).toMatch(/scripts\/shard-run.ts 12 \/b\/lol_tests 2 1$/);
-    expect(lines[3]).toBe('ctest --preset asan -j 1 -I 0,0,0,3');
+    expect(lines[3]).toBe('ctest --preset asan -j 1 -I 0,0,0,4');
+  });
+
+  test("CI's nightly and a run by hand add the [nightly] cases, with shards and without", async () => {
+    for (const GITHUB_EVENT_NAME of ['schedule', 'workflow_dispatch']) {
+      const all = await stepsOf(['asan'], { GITHUB_EVENT_NAME });
+      expect(all.lines[2]).toBe('ctest --preset asan -j 1 -E ^e2e/ --no-tests=error');
+      const shards = await stepsOf(['asan'], { GITHUB_EVENT_NAME, LOL_TEST_SHARDS: '12' });
+      expect(shards.lines[2]).toMatch(/shard-run.ts 12 \/b\/lol_tests 3 2 --nightly$/);
+    }
+  });
+
+  test('tsan takes the [concurrency] and e2e labels, but the long soak and what is nightly', async () => {
+    const pr = await stepsOf(['tsan']);
+    expect(pr.lines.at(-1)).toContain(' -L concurrency|e2e -LE ^(soak|nightly)$ ');
+    const nightly = await stepsOf(['tsan'], { GITHUB_EVENT_NAME: 'schedule' });
+    expect(nightly.lines.at(-1)).toContain(' -L concurrency|e2e -LE ^soak$ ');
   });
 
   test("the tests' TMPDIR is there while they run and gone after, red or green", async () => {
@@ -255,10 +295,6 @@ describe('full', () => {
     expect(err.code).toBe(EXIT.usage);
     expect(calls).toEqual([]);
   });
-});
-
-test('the tsan stage selects the [concurrency] and e2e labels, without the long soak', () => {
-  expect(TSAN_LABELS.join(' ')).toBe('-L concurrency|e2e -LE ^soak$');
 });
 
 test('a Clang build says in the summary that the GCC-only warnings are graded elsewhere', async () => {

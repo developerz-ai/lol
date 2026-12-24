@@ -81,17 +81,20 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
         suggestion)};
 }
 
-std::optional<Redirect> check_stash(const GitCall& g) {
+std::optional<Redirect> check_stash(const GitCall& g, const Where& where) {
     // Reading the stack takes nothing from it, and `create` makes a commit beside it.
     if (g.sub != "stash" ||
         (!g.args.empty() &&
          (g.args.front() == "list" || g.args.front() == "show" || g.args.front() == "create"))) {
         return std::nullopt;
     }
-    return Redirect{
+    return Redirect{std::format(
         "refused: git stash is one global stack shared by every agent in this checkout; another "
-        "agent's pop would take your changes. Commit them on a branch (or use a worktree under "
-        ".claude/worktrees/ for a second branch) instead."};
+        "agent's pop would take your changes. To run something on the code as it was: `mkdir -p "
+        "{0} && git archive HEAD | tar -x -C {0}`, and run it there. To put your changes aside: "
+        "commit them on a branch (or use a worktree under .claude/worktrees/ for a second "
+        "branch).",
+        shell_word((where.scratch / "base").string()))};
 }
 
 std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
@@ -132,7 +135,11 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     }
     // HEAD of the checkout the command runs in: a worktree's branch is not the main checkout's.
     const auto here = checkout_of(g.dir);
-    const auto current = read_head_branch(here.empty() ? where.repo_root : here);
+    const auto& root = here.empty() ? where.repo_root : here;
+    const auto current = read_head_branch(root);
+    const auto shared = [known = origin_default_branch(root)](std::string_view branch) {
+        return branch == "main" || branch == "master" || (!known.empty() && branch == known);
+    };
     auto target_of = [&current](std::string_view spec) {
         const auto colon = spec.find(':');
         std::string_view t = colon == std::string_view::npos ? spec : spec.substr(colon + 1);
@@ -143,7 +150,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
     };
     for (std::size_t i = 1; i < positional.size(); ++i) {
         const std::string_view spec = positional[i];
-        if ((deleting || spec.starts_with(':')) && default_branch(target_of(spec))) {
+        if ((deleting || spec.starts_with(':')) && shared(target_of(spec))) {
             return Redirect{std::format(
                 "refused: this push deletes {} on the remote, the shared default branch. Delete "
                 "a feature branch by name; the default branch stays.",
@@ -172,7 +179,7 @@ std::optional<Redirect> check_push(const GitCall& g, const Where& where) {
         }
     }
     for (const auto& t : forced_targets) {
-        if (default_branch(t)) {
+        if (shared(t)) {
             return Redirect{std::format(
                 "refused: force-push to {} rewrites the shared default branch. Push your work to a "
                 "feature branch and open a PR; if history must change, revert with a new commit.",
@@ -199,30 +206,26 @@ std::optional<Redirect> check_poll(const Parsed& parsed, bool background) {
     for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
         const auto& w = parsed.commands[at];
         const auto i = command_index(w);
-        if (i < w.size() && basename(w[i]) == "watch") {
+        const std::span before(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < w.size() && basename(w[i]) == "watch" &&
+            !std::ranges::contains(before, "timeout")) {
             return Redirect{std::string(kAdvice)};
         }
         // Only the word in command position counts (behind do/then/!/env…): `echo for sleep done`
         // is an echo, not a loop.
-        if (i >= w.size()) {
-            continue;
-        }
-        const auto& word = w[i];
-        if (word == "for") {
+        const auto word = i < w.size() ? basename(w[i]) : std::string_view();
+        if (std::ranges::contains(before, "while") || std::ranges::contains(before, "until")) {
+            // `while sleep 5; do …`: the condition itself is the sleep
+            loops.push_back(word == "sleep"  ? Loop::sleeps
+                            : word == "read" ? Loop::bounded
+                                             : Loop::quiet);
+        } else if (word == "for") {
             // `for ((;;))` has no end: no first command between its brackets.
             const bool endless = i + 1 == w.size() && (at + 1 == parsed.commands.size() ||
                                                        parsed.commands[at + 1].empty() ||
                                                        !is_assignment(parsed.commands[at + 1][0]));
             loops.push_back(endless ? Loop::quiet : Loop::bounded);
-        } else if (word == "while" || word == "until") {
-            const Words condition(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end());
-            const auto c = command_index(condition);
-            const auto test = c < condition.size() ? basename(condition[c]) : std::string_view();
-            // `while sleep 5; do …`: the condition itself is the sleep
-            loops.push_back(test == "sleep"  ? Loop::sleeps
-                            : test == "read" ? Loop::bounded
-                                             : Loop::quiet);
-        } else if (basename(word) == "sleep") { // also for the loops around this one
+        } else if (word == "sleep") { // also for the loops around this one
             std::ranges::replace(loops, Loop::quiet, Loop::sleeps);
         } else if (!loops.empty() && word == "done") {
             if (loops.back() == Loop::sleeps) {
@@ -441,8 +444,7 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
     return std::nullopt;
 }
 
-Verdict inspect_one(std::string_view command, const Where& start, int depth) {
-    const auto parsed = parse_commands(command);
+Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
     const auto& commands = parsed.commands;
     // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it,
     // one that fails goes nowhere, and one may not run at all: then both places count (as
@@ -456,6 +458,14 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
         }
         const auto& w = commands[at];
         const auto i = command_index(w);
+        if (const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
+            !inside.commands.empty()) {
+            for (const auto& where : wheres) {
+                if (auto v = inspect_one(inside, where, depth + 1); !allowed(v)) {
+                    return v;
+                }
+            }
+        }
         const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
         if (cd_target(called)) {
             std::vector<Where> next;
@@ -492,20 +502,24 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
         if (auto r = check_gh(parsed, at, wheres)) {
             return *r;
         }
+        const auto inner =
+            depth < 3 && i < w.size() ? parse_commands(inner_line(parsed, at, i)) : Parsed{};
+        // `timeout 60 bash -c 'until …; do sleep 1; done'` has an end.
+        const bool bounded = std::ranges::contains(std::span(w).first(i), "timeout");
         for (const auto& where : wheres) {
-            if (depth < 3 && i + 2 < w.size()) {
-                const auto shell = basename(w[i]);
-                if ((shell == "bash" || shell == "sh" || shell == "zsh") && w[i + 1] == "-c") {
-                    if (auto v = inspect_one(w[i + 2], where, depth + 1); !allowed(v)) {
-                        return v;
-                    }
+            if (!inner.commands.empty()) {
+                auto there = where;
+                there.background = there.background || bounded;
+                if (auto v = inspect_one(inner, there, depth + 1); !allowed(v)) {
+                    return v;
                 }
             }
             const auto g = git_call(w, where.cwd);
             if (!g) {
                 continue;
             }
-            for (auto r : {check_worktree(*g, where), check_stash(*g), check_push(*g, where)}) {
+            for (auto r :
+                 {check_worktree(*g, where), check_stash(*g, where), check_push(*g, where)}) {
                 if (r) {
                     return *r;
                 }
@@ -521,10 +535,11 @@ Verdict inspect_one(std::string_view command, const Where& start, int depth) {
 } // namespace
 
 Verdict inspect_command(std::string_view command, const Where& where) {
-    if (auto v = inspect_one(command, where, 0); !allowed(v) || where.user_work == nullptr) {
+    const auto parsed = parse_commands(command);
+    if (auto v = inspect_one(parsed, where, 0); !allowed(v) || where.user_work == nullptr) {
         return v;
     }
-    return keeps_user_work(command, where, *where.user_work);
+    return keeps_user_work(command, parsed, where, *where.user_work);
 }
 
 } // namespace lol::guards

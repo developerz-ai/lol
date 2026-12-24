@@ -71,6 +71,24 @@ TEST_CASE("ui panel: done rows fold after 30 s; failed rows stay", "[ui]") {
     CHECK(panel(rows, kNow + 1h, 100, Style{}).size() == 5);
 }
 
+TEST_CASE("ui panel: a name is cut only when the action needs the room", "[ui]") {
+    std::vector<AgentRow> rows(2);
+    rows[0] = {.name = "worker:checkout.py", .action = "read a.py", .model = "z/glm-5.4"};
+    rows[1] = {.name = "worker:src/lol/provider/openai_chat.cpp", .model = "z/glm-5.4"};
+    CHECK(panel(rows, kNow, 100, Style{}).front().starts_with(" ● worker:checkout.py  "));
+    CHECK(panel(rows, kNow, 100, Style{}).back().starts_with(" ● worker:src/lol/provider/ope…  "));
+    CHECK(
+        panel(rows, kNow, 60, Style{}).front().starts_with(" ● worker:checko…   z/glm-5.4   read"));
+    // No room for the action: then what it would have had is the name's.
+    CHECK(panel(rows, kNow, 48, Style{}).front() ==
+          " ● worker:checkout.py     z/glm-5.4    0s      0");
+    for (const std::size_t width : {60UZ, 72UZ, 100UZ, 200UZ}) {
+        for (const auto& row : panel(rows, kNow, width, Style{})) {
+            CHECK(text::width(row) <= width);
+        }
+    }
+}
+
 TEST_CASE("ui panel: at most 8 rows, then +N more", "[ui]") {
     std::vector<AgentRow> rows(11);
     for (std::size_t i = 0; i < rows.size(); ++i) {

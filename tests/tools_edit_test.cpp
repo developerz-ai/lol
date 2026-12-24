@@ -1,7 +1,7 @@
 #include "lol/tools/builtin.hpp"
 
+#include "support/platform.hpp"
 #include "support/tools_fakes.hpp"
-#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <boost/asio/co_spawn.hpp>
@@ -225,11 +225,14 @@ TEST_CASE("edit paths: a file that changed since it was read is edited as it is 
                             {"edits", json::array{json::object{{"old", "foo"}, {"new", "baz"}}}}});
     REQUIRE_FALSE(r.is_error);
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
-    const auto blind =
-        h.call(lol::tools::write_tool(), json::object{{"path", p.string()}, {"content", "baz\n"}});
+    const json::object whole{{"path", p.string()}, {"content", "baz\n"}};
+    const auto blind = h.call(lol::tools::write_tool(), whole);
     CHECK(blind.is_error);
-    CHECK(has(blind.content, "read it first"));
+    CHECK(has(blind.content, "never read all of it as it is now. Nothing was written"));
+    CHECK(has(blind.content, "\n1: baz bar")); // the read it needs comes with the refusal
     CHECK(slurp(h.dir, "b.txt") == "baz bar\n");
+    CHECK_FALSE(h.call(lol::tools::write_tool(), whole).is_error);
+    CHECK(slurp(h.dir, "b.txt") == "baz\n");
 }
 
 TEST_CASE("edit paths: a lockfile among the files is left out and named", "[tools][edit]") {
@@ -724,18 +727,13 @@ TEST_CASE("edit: all:true on the typographic rung holds one copy of an equal rep
     }
     const auto p = put(h.dir, "a.txt", text);
     read_it(h, p);
-    const auto peak = [] {
-        rusage u{};
-        ::getrusage(RUSAGE_SELF, &u);
-        return static_cast<std::size_t>(u.ru_maxrss) * 1024;
-    };
-    const auto before = peak();
+    const auto before = lol::test::peak_resident_kb();
     auto args = one_edit(p, "-\n", std::string(4096, 'z') + "\n", true);
     args["dry_run"] = true;
     const auto r = h.call(lol::tools::edit_tool(), args);
     INFO(r.content);
     CHECK_FALSE(r.is_error);
-    CHECK(peak() - before < 64UZ * 1024 * 1024);
+    CHECK(lol::test::peak_resident_kb() - before < 64UZ * 1024);
     CHECK(slurp(h.dir, "a.txt") == text);
 }
 
@@ -1036,4 +1034,45 @@ TEST_CASE("edit: an error does not repeat the path the call gave", "[tools][edit
                           one_edit(p, "return self.reply(200, store.get(note_id))", "pass"));
     CHECK(r.content.starts_with("edit 1: `old` not found; the closest region is lines 1-1"));
     CHECK(r.content.ends_with("1: self.reply(200, store.get(note_id))"));
+}
+
+TEST_CASE("edit paths: build output that git tracks is changed like any other file",
+          "[tools][edit]") {
+    // glob listed src/build/b.cpp and the rename left it out without a word.
+    ToolHarness h;
+    put(h.dir, "src/a.cpp", "old();\n");
+    put(h.dir, "src/build/b.cpp", "old();\n");
+    put(h.dir, "build/c.cpp", "old();\n"); // not tracked: a build's own
+    REQUIRE_FALSE(
+        h.call(lol::tools::bash_tool(), {{"command", "git init -q && git add src"}}).is_error);
+    const auto r = h.call(
+        lol::tools::edit_tool(),
+        json::object{{"paths", "**/*.cpp"},
+                     {"edits", json::array{json::object{{"old", "old()"}, {"new", "neu()"}}}}});
+    INFO(r.content);
+    CHECK(slurp(h.dir, "src/a.cpp") == "neu();\n");
+    CHECK(slurp(h.dir, "src/build/b.cpp") == "neu();\n");
+    CHECK(slurp(h.dir, "build/c.cpp") == "old();\n");
+}
+
+TEST_CASE("edit: a file that ends without a line break still does", "[tools][edit]") {
+    // `old` copied with a line break the last line does not have is matched by whole lines.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "one\n  two");
+    read_it(h, p);
+    REQUIRE_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "  two\n", "  2\n")).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "one\n  2");
+    REQUIRE_FALSE(h.call(lol::tools::edit_tool(), one_edit(p, "2\n", "two\n")).is_error);
+    CHECK(slurp(h.dir, "a.txt") == "one\n  two");
+}
+
+TEST_CASE("edit and write: a name as long as the file system takes", "[tools][edit]") {
+    // The temp file beside it had a longer one: "File name too long".
+    ToolHarness h;
+    const std::string name = std::string(251, 'n') + ".txt";
+    REQUIRE_FALSE(
+        h.call(lol::tools::write_tool(), {{"path", name}, {"content", "one\n"}}).is_error);
+    const auto r = h.call(lol::tools::edit_tool(), one_edit(h.dir / name, "one", "two"));
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, name) == "two\n");
 }

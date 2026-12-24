@@ -7,3 +7,6 @@ exact = true
 # Sealed network: tests talk to fakes (gh, git repos in a temp dir, fixtures), never the internet.
 # Run a suite by path: `bun test scripts`, `bun test site`.
 preload = ["./scripts/test-setup.ts"]
+# A path given to `bun test` matches anywhere in the tree: a copy of it in the scratch dir, a build
+# dir or another branch's worktree is not this tree's suite.
+pathIgnorePatterns = ["tmp/**", "build/**", ".claude/worktrees/**"]

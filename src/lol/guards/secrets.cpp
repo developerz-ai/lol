@@ -329,8 +329,9 @@ Verdict secrets_verdict(const std::vector<SecretHit>& hits) {
         "refused: this commit would add secrets to git:\n{}fix: {}", listed(hits), kMoveOut)};
 }
 
-std::string secrets_committed(const std::vector<SecretHit>& hits, std::string_view way_back) {
-    return std::format("this call committed secrets:\n{}{}{}", listed(hits), way_back, kMoveOut);
+std::string secrets_pushed(const std::vector<SecretHit>& hits, std::string_view way_back) {
+    return std::format(
+        "refused: this push would publish secrets:\n{}fix: {}{}", listed(hits), way_back, kMoveOut);
 }
 
 Verdict check_commit_diff(std::string_view unified_diff) {

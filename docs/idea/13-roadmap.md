@@ -12,7 +12,7 @@ Each milestone ends usable. Each is one `/planx` → `/feature` run.
 | 5 | Message queue, heavy queue (ledger + `heavy` interop), worktrees, hygiene guards, terminal title + bell | 4 lols on one box, no fake timeouts; each VS Code window title shows its run's state ✓ `tests/e2e/worktree_test.cpp`, the heavy ledger (`tests/store_heavy_test.cpp`), the title (`tests/app_title_test.cpp`) |
 | 6 | Linux releases (x86_64, aarch64 static), `lol update`, `install.sh`, Pages site | `curl … | sh && lol update` on a fresh box ✓ every release since v0.1.0 is published by `release.yml`, whose `verify` job runs exactly that on four distros per arch |
 | 7 | Eval: 20 real tasks on public repos, lol vs Claude Code + `/goal` | lol finishes more tasks with fewer human messages, at ≤ the token cost; plus the big-task track (tasks 41–43: a 2k-file rename, a 10k-line migration, a stacked two-PR program). planned (plan 2026/12/18/101): 20 tasks frozen in `evals/m7.txt`, lol vs Claude Code + `/goal`, same model via OpenRouter; the harness and its dry runs are built, the paid runs are deferred |
-| 8 | macOS arm64 ([decision 005](../decisions/005-linux-first.md)) | release + CI on macOS |
+| 8 | macOS arm64 ([decision 022](../decisions/022-macos-arm64.md)) | release + CI on macOS ✓ v1.4: `ci.yml`'s `macos` job, `release.yml`'s `verify-macos` |
 
 Parked, not scheduled: client/server ([17](17-client-server.md)).
 

@@ -42,7 +42,8 @@ struct GlobSplit {
 
 [[nodiscard]] GlobSplit split_glob(std::string_view pattern);
 
-// The rules of one ignore file, matched against paths relative to that file's directory.
+// The rules of one ignore file, matched as git does against paths relative to that file's
+// directory.
 class IgnoreRules {
 public:
     [[nodiscard]] static IgnoreRules parse(std::string_view text);
@@ -54,15 +55,15 @@ public:
 
 private:
     enum class Shape : std::uint8_t {
-        general, // wildmatch
+        general, // `fixed`, then wildmatch of the rest
         literal, // the whole name or path
         suffix,  // `*.ext`: a basename that ends so
         prefix,  // `name*`: a basename that starts so
     };
 
     struct Rule {
-        std::string pattern;
-        std::string fixed; // the literal part of a literal/suffix/prefix rule
+        std::string fixed;   // the literal part
+        std::string pattern; // of a general rule: what follows it
         Shape shape = Shape::general;
         bool negate = false;
         bool dir_only = false;
@@ -116,16 +117,30 @@ private:
 // the callback is.
 inline constexpr std::size_t kWalkAhead = std::size_t{1} << 16U;
 
+// Whose ignore files (`.gitignore`, `.ignore`) a walk goes by: the root's and those below it, with
+// those above the root and info/exclude (`all`) or without (`own`), or nobody's.
+enum class Rules : std::uint8_t { all, own, none };
+
+struct WalkEntry {
+    const std::filesystem::path& root; // the walk's
+    std::string_view
+        rel; // relative to the walk root, '/'-separated; good until the callback returns
+    std::int64_t mtime_ns = 0;        // with WalkOptions::mtime
+    std::shared_ptr<void> prepared{}; // what WalkOptions::prepare made of it
+
+    [[nodiscard]] std::filesystem::path path() const { return root / rel; }
+};
+
 struct WalkOptions {
     std::filesystem::path root;                // a directory
     std::vector<std::filesystem::path> skip{}; // absolute dirs never entered (lol's scratch dir)
-    bool gitignore = true;
+    Rules rules = Rules::all;
     // The root is a glob's literal prefix, not a path the caller named: skip it when an
     // enclosing .gitignore ignores it (or a directory between it and the repo), as a walk from
     // the top would.
     bool root_may_be_ignored = false;
-    // Outside a repo: the directory the caller searched from (a glob's base). Ignore files from it
-    // down to the root apply, so `gen/*.ts` hides what `**/*.ts` from the base hides.
+    // Outside a repo: the directory the caller searched from (the cwd, a glob's base). Ignore files
+    // from it down to the root apply, so `gen/*.ts` hides what `**/*.ts` from the base hides.
     std::filesystem::path ignore_base{};
     // What git tracks among the prunable names (null: prune them all).
     std::shared_ptr<const Tracked> tracked{};
@@ -133,7 +148,13 @@ struct WalkOptions {
     // files to hand to on_file (default: all).
     std::function<Enter(std::string_view rel_dir)> enter{};
     std::function<bool(std::string_view rel)> keep{};
-    bool mtime = false; // fill WalkEntry::mtime_ns (one fstatat per kept file, on a worker)
+    // Run on a worker for each kept file, side by side: what can be done before the file's turn
+    // comes (reading it). Its answer is on_file's WalkEntry::prepared; when it throws, that stays
+    // null and the file counts among WalkStats::unreadable.
+    std::function<std::shared_ptr<void>(const WalkEntry&)> prepare{};
+    bool mtime = false;     // fill WalkEntry::mtime_ns (one fstatat per kept file, on a worker)
+    std::uint64_t over = 0; // only files of more bytes than this (0: every file; one fstatat too)
+    bool name_ignored = false; // fill WalkStats::ignored
     // Where helpers list directories (the blocking pool; empty: the caller alone), how many
     // workers at most counting the caller (0: one per core, at most 8), and the caller's stop.
     boost::asio::any_io_executor pool{};
@@ -144,22 +165,32 @@ struct WalkOptions {
     std::atomic<std::size_t>* held_back = nullptr;
 };
 
-struct WalkEntry {
-    std::filesystem::path path; // absolute
-    std::string rel;            // relative to the walk root, '/'-separated
-    std::int64_t mtime_ns = 0;  // with WalkOptions::mtime
-};
-
 struct WalkStats {
     std::size_t files = 0;
-    std::size_t unreadable_dirs = 0;   // reported to the model, never silently dropped
+    std::size_t unreadable = 0; // directories, and files `prepare` threw on: said, never dropped
     std::vector<std::string> pruned{}; // prunable dirs left out because git tracks nothing there
-    std::size_t peak_ahead = 0;        // the most entries ever listed and not yet emitted
+    // What an ignore file hides: files `keep` takes in the directories walked, and directories
+    // `enter` names (with a `/`; "" is the root).
+    std::vector<std::string> ignored{};
+    std::size_t peak_ahead = 0; // the most entries ever listed and not yet emitted
 };
 
 // Calls on_file for every regular, non-ignored file in a deterministic (sorted) order, on the
 // calling thread; on_file returns false to stop early (the workers stop too).
 WalkStats walk(const WalkOptions& options, const std::function<bool(const WalkEntry&)>& on_file);
+
+// The directory at or above `dir` (absolute) with a `.git`; empty outside a repository.
+[[nodiscard]] std::filesystem::path enclosing_repo(const std::filesystem::path& dir);
+// A work tree's own git directory: its `.git`, or what that file names in a linked worktree or a
+// submodule. Empty when `.git` is neither. One small read, no git process.
+[[nodiscard]] std::filesystem::path git_dir(const std::filesystem::path& tree);
+
+// The rules for a search of a directory the call names. A directory git ignores (a build output,
+// `log/` under `/log/*`, a new project below the `*` of a repository at $HOME) would be empty by
+// the rules that hide it, and "no matches" untrue: those are left out, and only those. Lists the
+// root alone.
+[[nodiscard]] Rules rules_for(const std::filesystem::path& root,
+                              const std::filesystem::path& ignore_base = {});
 
 // Whether a walk of options.root with root_may_be_ignored would skip it: the enclosing ignore
 // files (from options.ignore_base outside a repo) ignore the root or a directory above it. Reads
@@ -207,6 +238,7 @@ struct GrepQuery {
     std::filesystem::path scratch; // never searched (lol's own logs)
     std::size_t max = 0;           // match lines kept (0 = all); the search stops at the next one
     std::shared_ptr<const Tracked> tracked{}; // what git tracks among the prunable names
+    Rules rules = Rules::all;                 // rules_for(root)
     boost::asio::any_io_executor pool{};      // the walk's helpers (WalkOptions::pool)
     std::stop_token stop{};
 };

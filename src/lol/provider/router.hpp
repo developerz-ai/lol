@@ -42,6 +42,7 @@ struct Target {
     bool reasons = true;
     // How the model list says it takes thinking (Request::thinking_form); unset = not said.
     std::optional<ThinkingForm> thinking_form{};
+    std::string stands_for{}; // Request::stands_for, from the model list
 };
 
 struct UsageRecord {
@@ -146,20 +147,22 @@ private:
     stream_targets(Request request, EventSink& sink);
     // Whether this agent (session secret + name) ever waited past kLongGap between two calls.
     [[nodiscard]] bool waits_long(std::string_view agent);
-    // `reply`: what came of the call, nullptr for an error.
-    void call_ended(std::string_view agent, const Message* reply);
+    // `reply`: what came of the call made at `started`, nullptr for an error.
+    void call_ended(std::string_view agent, SystemTime started, const Message* reply);
     // The part of an estimated prompt that was likely read from the cache: as much as this agent's
     // last request to the same model had, when that one used the cache.
     [[nodiscard]] std::int64_t likely_cached(const Target& target, const Request& request) const;
 
-    // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then.
-    static constexpr std::chrono::minutes kLongGap{4};
+    // Past it, a five-minute cache mark has expired: the agent's marks last an hour from then. Not
+    // sooner, or the change of mark itself writes again what was still cached. Counted as the
+    // vendor does, from the start of one request to the start of the next.
+    static constexpr std::chrono::minutes kLongGap{5};
     // Past it, an hour-long mark has expired too: what the router knew of the agent is moot.
     static constexpr std::chrono::hours kForgetAfter{1};
 
     struct Gaps {
         struct Agent {
-            SystemTime ended{};      // its last call
+            SystemTime started{};    // its last call
             bool long_waits = false; // it once waited past kLongGap
             std::string provider{};  // who answered it last, with which model
             std::string model{};

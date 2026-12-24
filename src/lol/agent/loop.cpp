@@ -7,9 +7,11 @@
 #include "lol/agent/repeat.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/guards/guards.hpp"
+#include "lol/os/places.hpp"
 #include "lol/provider/catalog.hpp"
 #include "lol/tools/executor.hpp"
 #include "lol/tools/state.hpp"
+#include "lol/tools/todo_list.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <boost/asio/as_tuple.hpp>
@@ -27,7 +29,6 @@
 #include <cctype>
 #include <cstdint>
 #include <format>
-#include <limits>
 #include <numeric>
 #include <ranges>
 
@@ -65,24 +66,33 @@ private:
 
 void canonical(const boost::json::value& v,
                std::pmr::string& out,
+               std::pmr::memory_resource& arena);
+
+void canonical(const boost::json::object& o,
+               std::pmr::string& out,
+               std::pmr::memory_resource& arena) {
+    std::pmr::vector<const boost::json::key_value_pair*> items(&arena);
+    for (const auto& kv : o) {
+        items.push_back(&kv);
+    }
+    std::ranges::sort(items, {}, [](const auto* kv) { return kv->key(); });
+    out += '{';
+    for (const auto* kv : items) {
+        out += boost::json::serialize(kv->key());
+        out += ':';
+        canonical(kv->value(), out, arena);
+        out += ',';
+    }
+    out += '}';
+}
+
+void canonical(const boost::json::value& v,
+               std::pmr::string& out,
                std::pmr::memory_resource& arena) {
     switch (v.kind()) {
-    case boost::json::kind::object: {
-        std::pmr::vector<const boost::json::key_value_pair*> items(&arena);
-        for (const auto& kv : v.get_object()) {
-            items.push_back(&kv);
-        }
-        std::ranges::sort(items, {}, [](const auto* kv) { return kv->key(); });
-        out += '{';
-        for (const auto* kv : items) {
-            out += boost::json::serialize(kv->key());
-            out += ':';
-            canonical(kv->value(), out, arena);
-            out += ',';
-        }
-        out += '}';
+    case boost::json::kind::object:
+        canonical(v.get_object(), out, arena);
         break;
-    }
     case boost::json::kind::array:
         out += '[';
         for (const auto& item : v.get_array()) {
@@ -243,7 +253,7 @@ std::uint64_t call_fingerprint(const provider::ToolCall& call, std::pmr::memory_
     std::pmr::string text(&arena);
     text += call.name;
     text += '\x1f';
-    canonical(boost::json::value(call.args), text, arena);
+    canonical(call.args, text, arena);
     text += '\x1f';
     text += call.raw_args; // unparsed arguments: two different broken calls are two calls
     return fnv1a(text);
@@ -362,6 +372,7 @@ Agent::Agent(asio::any_io_executor executor, AgentSpec spec, Services services)
     : strand_(asio::make_strand(executor))
     , alarm_(std::make_shared<Alarm>(strand_))
     , spec_(std::move(spec))
+    , rules_(spec_.instructions)
     , services_(std::move(services)) {
     // Weak: the mailbox and the reminders outlive this agent.
     auto ring = [weak = std::weak_ptr(alarm_)] {
@@ -489,6 +500,7 @@ bool Agent::awaits(Since since) const {
 }
 
 asio::awaitable<std::expected<void, Failure>> Agent::compact_now() {
+    take_tools();
     co_return co_await maybe_compact(Why::user);
 }
 
@@ -509,7 +521,7 @@ provider::Request Agent::request_shape() const {
     req.model = std::string(model());
     req.system = spec_.system;
     req.system_tail = spec_.system_tail;
-    req.tools = services_.tools.defs();
+    req.tools = tools_;
     req.max_tokens = reply_room(limits_, spec_.max_tokens);
     if (reply_limit_ > 0) {
         req.max_tokens = std::min(req.max_tokens, reply_limit_);
@@ -523,11 +535,13 @@ provider::Request Agent::request_shape() const {
     return req;
 }
 
-void Agent::drop_thinking_on_new_prefix(const provider::Request& req) {
-    std::string text = req.system;
+void Agent::take_tools() {
+    tools_ = services_.tools.defs();
+    opens_batches_ = std::ranges::contains(tools_, "batch", &provider::ToolDef::name);
+    std::string text = spec_.system;
     text += '\x1f';
-    text += req.system_tail;
-    for (const auto& d : req.tools) {
+    text += spec_.system_tail;
+    for (const auto& d : tools_) {
         text += '\x1f';
         text += d.name;
         text += '\x1f';
@@ -544,11 +558,16 @@ void Agent::drop_thinking_on_new_prefix(const provider::Request& req) {
 }
 
 std::optional<std::int64_t> Agent::threshold() const {
-    return compact_threshold(spec_.compact, window(), reply_room(limits_, spec_.max_tokens));
+    return compact_threshold(
+        spec_.compact, window(), reply_room(limits_, spec_.max_tokens), limits_.dear_from);
+}
+
+std::int64_t Agent::room() const {
+    return limits_.dear_from > 0 ? std::min(window(), limits_.dear_from) : window();
 }
 
 std::size_t Agent::step_budget() const {
-    return tools::step_cap_bytes(static_cast<std::size_t>(std::max<std::int64_t>(window(), 0)));
+    return tools::step_cap_bytes(static_cast<std::size_t>(std::max<std::int64_t>(room(), 0)));
 }
 
 asio::awaitable<Pins> Agent::gather_pins() {
@@ -574,6 +593,16 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     const auto threshold = this->threshold();
     // Relative to where it compacts (the window itself when that is off).
     const auto point = threshold.value_or(window);
+    const auto fits = [&](std::int64_t reply) { return before + reply + window / 20 < window; };
+    const auto reply = reply_room(limits_, spec_.max_tokens);
+    // As the vendor has it cached: what a summary reads costs a tenth while nothing in it moved.
+    // A summary is shorter than the reply that the threshold keeps room for.
+    provider::Messages as_sent;
+    if (services_.compactor != nullptr &&
+        (why == Why::user || (why == Why::due && threshold && before >= *threshold)) &&
+        fits(std::min<std::int64_t>(reply, provider::Request{}.max_tokens)) && !cache_cold()) {
+        as_sent = history_;
+    }
     if (why == Why::due && before * 100 >= point * kEarlyElidePercent &&
         (cache_cold() || (threshold && before >= *threshold))) {
         // Early and in batches (a twentieth of the window at least), and only when the cached
@@ -585,9 +614,9 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         }
     }
     const auto growth = before - settled_;
-    const bool fits = before + reply_room(limits_, spec_.max_tokens) + window / 20 < window;
-    const bool grown = settled_ == 0 || (fits ? growth * 2 >= settled_
-                                              : growth * 100 >= point * kCompactGrowthPercent);
+    const bool grown =
+        settled_ == 0 ||
+        (fits(reply) ? growth * 2 >= settled_ : growth * 100 >= point * kCompactGrowthPercent);
     if (why == Why::due && (!threshold || before < *threshold || !grown)) {
         co_return std::expected<void, Failure>{};
     }
@@ -599,13 +628,12 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     density_ = has_reading(history_) ? token_density(history_, prefix_tokens_) : density_;
     elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
     auto after = context_tokens();
-    if (why != Why::due || (threshold && after >= *threshold)) {
+    bool summarised = false;
+    // Elision that makes room for a few steps only would write the cache anew at each of them.
+    if (why != Why::due || (threshold && after * 100 >= *threshold * kAfterCompactPercent)) {
         if (services_.compactor != nullptr) {
             const auto pins = co_await gather_pins();
-            // The summary request replays the history behind today's tools: signed thinking
-            // made behind others goes first, as for any request.
             auto shape = request_shape();
-            drop_thinking_on_new_prefix(shape);
             // What the prompt and the tools leave to the history, in bytes / 4; half of it each
             // time the window refuses once more. The kept tail takes half of that at most and the
             // summary a quarter, so in a small window both and the next steps fit.
@@ -622,8 +650,12 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
                 std::min(room / 2,
                          std::max(verbatim_budget(window),
                                   std::min(last_exchange_tokens(history_), window / 4)));
-            auto done = co_await services_.compactor->summarise(
-                history_, shape, pins, keep, failover_notice(services_.observer));
+            auto done = co_await services_.compactor->summarise(history_,
+                                                                shape,
+                                                                pins,
+                                                                keep,
+                                                                failover_notice(services_.observer),
+                                                                std::move(as_sent));
             if (!done) {
                 if (why == Why::user || cancelled_) {
                     co_return std::unexpected(std::move(done.error()));
@@ -636,22 +668,35 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
                                 done.error().message));
             }
             after = context_tokens();
-            settled_ = after;
-            settling_ = true;
+            summarised = true;
         }
         // Still near the threshold: the next turns would compact again at once. Elide harder,
         // now and at the next threshold, so that elision alone may do then.
         elide_hard_ = threshold && after * 100 > *threshold * kAfterCompactPercent;
         if (elide_hard_) {
             elide_old_tool_output(history_, 1);
-            after = context_tokens();
+        }
+    }
+    rewritten(before, summarised);
+    co_return std::expected<void, Failure>{};
+}
+
+void Agent::rewritten(std::int64_t before, bool summarised) {
+    const auto after = context_tokens();
+    if (summarised) {
+        settled_ = after;
+        settling_ = true;
+        unsent_.clear();             // the summary's pins hold them: read, whatever an Esc does now
+        spec_.instructions = rules_; // the next touch of a directory shows its rules again
+        if (!spec_.next_tail.empty()) {
+            spec_.system_tail = std::exchange(spec_.next_tail, {});
+            take_tools(); // another prefix; the summary left no thinking that was bound to the old
         }
     }
     repeats_.clear(); // what those calls said may be gone from the history: asking again is no loop
     brought_.clear();
     seen_results_.clear();
     services_.observer.on_compact(spec_.name, before, after);
-    co_return std::expected<void, Failure>{};
 }
 
 // Bound to Esc like the stream, and checked again: compaction may be what Esc hit.
@@ -688,6 +733,12 @@ asio::awaitable<void> Agent::begin_step() {
     if (auto note = context_note()) {
         notes.push_back(std::move(*note));
     }
+    if (auto note = cap_note()) {
+        notes.push_back(std::move(*note));
+    }
+    if (auto note = co_await proven_note()) {
+        notes.push_back(std::move(*note));
+    }
     if (!notes.empty()) {
         tell(history_, in_one(notes));
     }
@@ -702,6 +753,9 @@ asio::awaitable<void> Agent::hold_looks(std::span<const provider::ToolCall> call
     }
     if (!std::ranges::all_of(calls, only_looks) || ++looks_ <= kFreeLooks || !services_.inbox ||
         services_.inbox->expected() == 0 || !services_.inbox->empty() || cancelled_) {
+        co_return;
+    }
+    if (const auto news = services_.tools.reminders(spec_.name); news && !news->empty()) {
         co_return;
     }
     // Before the look, so that it shows the tree as it then is. Whatever rings ends the wait.
@@ -732,27 +786,112 @@ std::optional<std::string> Agent::context_note() {
                   : "/autocompact is off: when it is full, the run stops.");
 }
 
+std::optional<std::string> Agent::cap_note() {
+    if (spec_.role != "main" || cap_noted_) {
+        return std::nullopt;
+    }
+    std::string spent;
+    if (const auto cap = services_.cap ? services_.cap() : std::nullopt) {
+        const auto before = std::exchange(cap_left_, cap->left);
+        step_cost_ = std::max(before.value_or(cap->left) - cap->left, step_cost_ / 2);
+        if (before && cap->left <= std::max(cap->of * kCapReserve, kClosingSteps * step_cost_)) {
+            spent = std::format("${:.2f} of the ${:.2f} that --max-cost allows is spent",
+                                cap->of - cap->left,
+                                cap->of);
+        }
+    }
+    const auto left = spec_.max_turns - turns_ + 1; // with the one that begins
+    if (spec_.max_turns > 0 && turns_ > 1 &&
+        left <= std::max(static_cast<int>(spec_.max_turns * kCapReserve), kClosingSteps)) {
+        spent = std::format("{} of the {} steps that --max-turns allows {} left",
+                            left,
+                            spec_.max_turns,
+                            left == 1 ? "is" : "are");
+    }
+    if (spent.empty()) {
+        return std::nullopt;
+    }
+    cap_noted_ = true;
+    return std::format(
+        "<lol-reminder>{}; there the run stops where it stands. Commit what is proven "
+        "(if you may commit); the rest stays uncommitted or on its own branch. "
+        "Report which. Start nothing new.</lol-reminder>",
+        spent);
+}
+
+asio::awaitable<std::optional<std::string>> Agent::proven_note() {
+    // One open item may be the commit itself; more of them, or an agent at work: not finished.
+    if (!services_.proven || proven_told_ || quiet_ < kQuietSteps || open_items_ > 1 ||
+        cancelled_ || (services_.inbox && services_.inbox->expected() > 0)) {
+        co_return std::nullopt;
+    }
+    bool proven = false;
+    const auto sig = signal();
+    try { // bound to Esc like the stream: it asks git, which may hang
+        proven =
+            co_await asio::co_spawn(strand_,
+                                    services_.proven(),
+                                    asio::bind_cancellation_slot(sig->slot(), asio::use_awaitable));
+    } catch (const std::exception& e) {
+        if (!cancelled_) {
+            services_.observer.on_notice(
+                std::format("lol: not known whether the work is proven: {}", e.what()));
+        }
+    }
+    if (!proven || cancelled_) {
+        co_return std::nullopt;
+    }
+    proven_told_ = true;
+    co_return "<lol-reminder>Your checks pass on the files as they are, and no commit holds the "
+              "work yet. If every part of the ask is done, commit now (unless the user wants no "
+              "commit), and look further only at what the ask names. If a part is still open, go "
+              "on with that part: what is proven needs no second proof.</lol-reminder>";
+}
+
+void Agent::note_work(std::string_view tool, const provider::ToolCall& call) {
+    if (is_edit_tool(tool)) {
+        quiet_ = 0;
+        edited_ = true;
+        proven_told_ = false;
+        return;
+    }
+    const auto* items = tool == "todo" && edited_ ? call.args.if_contains("items") : nullptr;
+    if (items == nullptr || !items->is_array()) {
+        return;
+    }
+    open_items_ = 0;
+    for (const auto& item : items->get_array()) {
+        if (const auto* o = item.if_object()) {
+            const auto status = tools::todo_item_of(*o).status;
+            open_items_ +=
+                status == tools::TodoStatus::pending || status == tools::TodoStatus::in_progress
+                    ? 1
+                    : 0;
+        }
+    }
+}
+
 asio::awaitable<void> Agent::hand_over() {
     if (services_.compactor == nullptr || spec_.compact.mode == CompactPolicy::Mode::off) {
         co_return; // nothing to do at a hand-over, so no need to ask git whether one is due
     }
     const auto brief = co_await services_.hand_over->due();
-    const auto before = estimate_tokens(history_);
+    const auto before = context_tokens();
     if (!brief || before < kHandOverTokens) {
         co_return;
     }
     auto pins = co_await gather_pins();
     pins.brief = *brief;
-    auto shape = request_shape();
-    drop_thinking_on_new_prefix(shape); // the summary request replays the history behind it
+    const auto shape = request_shape();
     // Changes the history only once the whole summary is there.
+    const auto density = has_reading(history_) ? token_density(history_, prefix_tokens_) : density_;
     auto done = co_await services_.compactor->summarise(
         history_, shape, pins, last_exchange_tokens(history_), failover_notice(services_.observer));
-    const auto after = estimate_tokens(history_);
     if (done) {
-        services_.observer.on_compact(spec_.name, before, after);
+        density_ = density;
+        rewritten(before, true);
     }
-    services_.hand_over->done(before, std::move(done).transform([&] { return after; }));
+    services_.hand_over->done(before, std::move(done).transform([&] { return context_tokens(); }));
 }
 
 asio::awaitable<void> Agent::hand_over_bound() {
@@ -816,8 +955,8 @@ void Agent::record_call(const provider::ToolCall& call,
         .agent = spec_.name,
         .command = bash ? string_arg(call, "command") : boost::json::serialize(call.args),
         .exit_code = code.value_or(outcome.result.is_error ? 1 : 0),
-        // Only what was looked up in the tree, or ran on it, can be out of date.
-        .epoch = looked ? started : std::numeric_limits<std::uint64_t>::max(),
+        .epoch = started,
+        .of_tree = looked,
         // A command that went to the background has no exit code yet.
         .tool = bash && !code ? std::string("bash (no exit code)") : tool,
         .output = std::move(output),
@@ -827,14 +966,26 @@ void Agent::record_call(const provider::ToolCall& call,
 asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std::size_t same_tool) {
     services_.observer.on_tool(spec_.name, call);
     CallOutcome outcome;
-    if (cut_at_ > 0 && !call.raw_args.empty()) {
-        // Not the model's mistake: the output limit ended its arguments. No repair, no count.
-        outcome.result = error_result(
+    // Not the model's mistake: the output limit ended its arguments, or lol did where they ran on
+    // in blanks (both come as max_tokens). No repair, no count.
+    const auto cut = [&] {
+        return error_result(
             call.id,
-            std::format("your reply was cut at the output limit ({} tokens) inside this call: "
-                        "nothing ran. Send it again in smaller pieces (write part of the file, "
-                        "then add the rest with edits).",
+            std::format("your reply was cut inside this call, at the output limit ({} tokens) or "
+                        "because it ran on in blanks: nothing ran. Send the call again; if it was "
+                        "long, in smaller pieces (write part of the file, then add the rest with "
+                        "edits).",
                         cut_at_));
+    };
+    // Inside its arguments, or before they began: then it is the reply's last part, and a tool that
+    // requires none would run without those it was meant to have.
+    const auto was_cut = [&] {
+        const auto* last = std::get_if<provider::ToolCall>(&history_.back().parts.back());
+        return cut_at_ > 0 && (!call.raw_args.empty() ||
+                               (last != nullptr && last->id == call.id && last->args.empty()));
+    };
+    if (was_cut()) {
+        outcome.result = cut();
         dead_call(outcome.result.content);
     } else if (auto refused = guard(call)) {
         outcome.result = std::move(*refused);
@@ -851,7 +1002,7 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
         outcome = co_await services_.tools.call(call,
                                                 CallContext{.agent = spec_.name,
                                                             .cwd = services_.cwd,
-                                                            .window = window(),
+                                                            .window = room(),
                                                             .same_tool = same_tool});
         outcome.result.call_id = call.id;
         if (outcome.malformed) {
@@ -1012,7 +1163,7 @@ bool Agent::into_scratch(const provider::ToolCall& call) {
         return true;
     }
     return !under(path, services_.cwd) && !under(path, cwd) &&
-           (under(path, "/tmp") || path.native().contains("/scratchpad/"));
+           (under(path, "/tmp") || under(path, os::kTmp) || path.native().contains("/scratchpad/"));
 }
 
 void Agent::dead_call(std::string_view told) {
@@ -1114,10 +1265,13 @@ void Agent::after_call(const provider::ToolCall& call,
         if (!path.empty()) {
             const auto abs = services_.tools.cwd(spec_.name, services_.cwd) / path;
             for (auto& block : spec_.instructions->on_touch(abs)) {
-                reminders.push_back(std::format(
-                    "<lol-reminder>Instructions for this path:\n{}</lol-reminder>", block));
+                reminders.push_back(
+                    std::format("<lol-reminder>{}{}</lol-reminder>", kPathRules, block));
             }
         }
+    }
+    if (!outcome.result.is_error) {
+        note_work(ran_as(call, outcome), call);
     }
     malformed_streak_ = outcome.malformed ? malformed_streak_ + 1 : 0;
     // Latched: a valid call later in the same reply does not undo a crossing.
@@ -1202,12 +1356,13 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
     return whole;
 }
 
-std::expected<void, std::string> Agent::restore(provider::Messages history) {
+std::expected<void, std::string> Agent::restore(provider::Messages history, std::uint64_t prefix) {
     if (started_) {
         return std::unexpected(std::format(
             "agent {}: restore after the agent ran; resume seeds a fresh agent only", spec_.name));
     }
     history_ = std::move(history);
+    prefix_ = prefix;
     return {};
 }
 
@@ -1224,23 +1379,22 @@ asio::awaitable<TurnEnd> Agent::run(std::string user_text) {
     co_return end;
 }
 
-asio::awaitable<std::string> Agent::news(Since since,
-                                         std::optional<std::chrono::milliseconds> at_most) {
+asio::awaitable<bool> Agent::news(Since since, std::optional<std::chrono::milliseconds> at_most) {
     const auto until = at_most ? std::chrono::steady_clock::now() + *at_most
                                : std::chrono::steady_clock::time_point::max();
-    co_return in_one(co_await asio::co_spawn(
-        strand_, wait_for_news(Hold::all, since, until), asio::use_awaitable));
+    co_return co_await asio::co_spawn(strand_, take_news(since, until), asio::use_awaitable);
 }
 
-void Agent::keep_unread(std::string news) {
+asio::awaitable<bool> Agent::take_news(Since since, std::chrono::steady_clock::time_point until) {
+    const auto news = co_await wait_for_news(Hold::all, since, until);
     if (!news.empty()) {
-        history_.push_back(user_message(std::move(news)));
+        add_user_text(history_, in_one(news));
     }
-    put_back_unsent();
+    co_return !news.empty();
 }
 
 asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report& report) {
-    if (const auto rest = after_written_call(said, services_.tools.defs()); rest) {
+    if (const auto rest = after_written_call(said, tools_); rest) {
         const bool reports = is_final_report(*rest);
         if (reports) {
             said = std::string(*rest); // the user reads no raw call
@@ -1349,8 +1503,7 @@ asio::awaitable<std::expected<std::string, std::string>> Agent::close_on_strand(
         co_return None(std::format("--max-turns {} reached", spec_.max_turns));
     }
     auto req = request_shape(); // tools too: without them the cached prefix is another
-    drop_thinking_on_new_prefix(req);
-    auto history = history_; // the agent's own only once there is a report
+    auto history = history_;    // the agent's own only once there is a report
     add_user_text(history, std::move(ask));
     if (limits_.images == false) {
         (void)drop_images(history, kNoImages);
@@ -1450,21 +1603,32 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
     if (cancelled_) {
         co_return TurnEnd{TurnEnd::Status::cancelled, {}}; // the text is not kept for later
     }
+    services_.tools.begin_turn(spec_.name);
+    take_tools();
+    truncated_streak_ = 0; // a new request gets its own retries
+    overflows_ = 0;
+    reply_limit_ = 0;
+    cut_waits_ = 0;
+    cut_text_.clear(); // and a report of its own
+    asked_written_ = false;
+    heard_ = true;
     if (!user_text.empty()) {
-        services_.tools.begin_turn(spec_.name);
-        truncated_streak_ = 0; // a new request gets its own retries
-        overflows_ = 0;
-        reply_limit_ = 0;
-        cut_waits_ = 0;
-        cut_text_.clear(); // and a report of its own
-        asked_written_ = false;
         add_user_text(history_, std::move(user_text));
-        heard_ = true;
     }
-    Report report;               // mail that comes after it brings a reply that must not replace it
-    const auto esc = [&report] { // a report that was written is still delivered
-        return TurnEnd{TurnEnd::Status::cancelled, report.kept() ? report.text() : std::string{}};
-    };
+    Report report; // mail that comes after it brings a reply that must not replace it
+    auto end = co_await take_turns(report);
+    if (report.kept()) { // written, and then the turn did not come to its end: still delivered
+        if (end.status == TurnEnd::Status::cancelled) {
+            end.text = report.text();
+        } else if (end.status == TurnEnd::Status::failed || end.stopped) {
+            end.reported = report.text();
+        }
+    }
+    co_return end;
+}
+
+asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
+    const auto esc = [] { return TurnEnd{.status = TurnEnd::Status::cancelled, .text = {}}; };
     for (;;) {
         if (cancelled_) {
             co_return esc();
@@ -1491,10 +1655,13 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         }
 
         auto req = request_shape();
-        drop_thinking_on_new_prefix(req);
         req.messages = history_;
         auto asked = co_await ask_model(req);
         if (cancelled_) {
+            if (asked.reply && *asked.reply &&
+                (*asked.reply)->stop != provider::StopReason::error) {
+                count_usage(**asked.reply, asked.model); // it was whole when the Esc came: paid for
+            }
             keep_stopped_reply(asked);
             co_return esc();
         }
@@ -1618,8 +1785,6 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
 
         // Each batch opens into the calls it carries, which from here on are calls like any
         // other; one that cannot open stays itself, and run_one refuses it.
-        opens_batches_ = std::ranges::any_of(services_.tools.defs(),
-                                             [](const auto& d) { return d.name == "batch"; });
         auto opened = open_reply(calls, opens_batches_);
         const auto labels = label_bytes(opened);
         auto& [flat, batch_of, first_of] = opened;
@@ -1638,6 +1803,7 @@ asio::awaitable<TurnEnd> Agent::run_on_strand(std::string user_text) {
         // Asked with nobody to answer: the step's results go into the history, then the run stops.
         const bool stops = std::ranges::any_of(outcomes, &CallOutcome::ends_run);
 
+        ++quiet_; // an edit among the calls starts it over
         std::vector<std::string> reminders;
         std::vector<Body> bodies(flat.size());
         {

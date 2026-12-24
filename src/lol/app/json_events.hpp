@@ -16,6 +16,10 @@ class object;
 class value;
 } // namespace boost::json
 
+namespace lol::ui {
+struct Report;
+} // namespace lol::ui
+
 namespace lol::app {
 
 // The `lol -p --json` stream (contracts § 6): one JSON object per line on stdout, flushed per
@@ -109,7 +113,11 @@ public:
     // The run stopped to ask (exit 4): the questions, and the command that answers them.
     void ask(const std::vector<Question>& questions, std::string_view continue_with);
     // `continue_with`: the command that goes on, when the run left work undone; empty otherwise.
-    void done(int exit, std::string_view report, std::string_view continue_with = {});
+    // `measured`: what lol saw of the whole run, also from before a resume; null before it began.
+    void done(int exit,
+              std::string_view report,
+              std::string_view continue_with = {},
+              const ui::Report* measured = nullptr);
 
     // An event could not be written: the consumer missed part of the stream, so the run must
     // not report success.

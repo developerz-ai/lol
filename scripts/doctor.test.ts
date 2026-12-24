@@ -11,12 +11,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { builds, ccache, doctor, linters, tidyCache } from './doctor';
+import { builds, bunVersion, ccache, doctor, github, linters, testDir, tidyCache } from './doctor';
 import { BUILD_LOCK } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
-import { majorOf } from './lib/llvm';
 import { tryLock } from './lib/lock';
+import { PINNED_TOOLS } from './lib/pinned-tools';
 import { shq } from './lib/terminal';
 import { TidyCache } from './lib/tidy-cache';
 
@@ -204,28 +204,29 @@ test('shq: a pasted path stays one shell word', () => {
 });
 
 describe('the linters', () => {
-  const v =
-    (major: number): Runner =>
-    () =>
-      Promise.resolve({
-        code: 0,
-        stdout: `Ubuntu clang-format version ${major}.1.0\n`,
-        stderr: '',
-        timedOut: false,
-        ms: 0,
-      });
-  const byTool: Runner = (argv, options) =>
-    v(majorOf(argv[0]?.includes('tidy') ? 'clang-tidy' : 'clang-format'))(argv, options);
-  test("only another LLVM major is a FIX naming CI's, not ok", async () => {
+  /** Each tool on PATH reports `version`, or its pinned one. */
+  const reporting = (version?: string): Runner =>
+    fakeRunner(([tool = '']) => {
+      const name = tool.replace('/usr/bin/', '') as keyof typeof PINNED_TOOLS;
+      return { stdout: `version ${version ?? PINNED_TOOLS[name]?.version ?? '22.1.0'}\n` };
+    }).run;
+  const plain = (name: string): string | null => (/-\d+$/.test(name) ? null : `/usr/bin/${name}`);
+  const env = { LOL_TOOLS: join(scratch, 'no-tools') };
+
+  test("another version of any is a FIX naming CI's and its line, not ok", async () => {
     const r = { lines: [] as string[], fixes: 0 };
-    await linters(r, v(18), (name) => (/-\d+$/.test(name) ? null : `/usr/bin/${name}`));
-    expect(r.fixes).toBe(2);
-    expect(r.lines.join('\n')).toContain('sudo apt-get install -y clang-tidy-22');
+    await linters(r, reporting('18.0.0'), plain, env);
+    expect(r.fixes).toBe(4);
+    const text = r.lines.join('\n');
+    expect(text).toContain('sudo apt-get install -y clang-tidy-22');
+    for (const [name, { version }] of Object.entries(PINNED_TOOLS))
+      expect(text).toContain(`${name} ${version} is what CI grades with`);
   });
-  test('the pinned majors are ok', async () => {
+
+  test('the pinned versions are ok', async () => {
     const r = { lines: [] as string[], fixes: 0 };
-    await linters(r, byTool, (name) => `/usr/bin/${name}`);
-    expect(r.fixes).toBe(0);
+    await linters(r, reporting(), plain, env);
+    expect({ fixes: r.fixes, lines: r.lines.length }).toEqual({ fixes: 0, lines: 4 });
   });
 });
 
@@ -239,8 +240,7 @@ describe('build dirs', () => {
       );
       writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
       for (const d of ['bench', 'dist-linux', 'debug'])
-        mkdirSync(join(root, 'build', d), { recursive: true });
-      writeFileSync(join(root, 'build/bench/CMakeCache.txt'), '');
+        mkdirSync(join(root, 'build', d), { recursive: true }); // bench/lib.sh compiles, no CMake
       writeFileSync(join(root, 'build/dist-linux/CMakeCache.txt'), '');
       writeFileSync(join(root, 'build/debug/CMakeCache.txt'), '');
       writeFileSync(join(root, 'build/debug/lol-deps.sha256'), 'an older set\n');
@@ -286,7 +286,7 @@ test.skipIf(process.getuid?.() === 0)(
   },
 );
 
-describe("a seat's build dir", () => {
+describe('a build dir no preset names', () => {
   const DAY = 86_400_000;
   /** A checkout with these build dirs, each last built `days` ago. */
   const checkout = (dirs: Readonly<Record<string, number>>): string => {
@@ -336,10 +336,27 @@ describe("a seat's build dir", () => {
     }
   });
 
+  test('one configured by hand and in use is ok: never the line that removes a running build', async () => {
+    const root = checkout({ 'ag-busy': 0, 'ag-gone': 3 });
+    try {
+      for (const name of ['ag-busy', 'ag-gone']) rmSync(join(root, 'build', name, BUILD_LOCK));
+      const past = new Date(Date.now() - 3 * DAY); // removing the lock was a change
+      utimesSync(join(root, 'build/ag-gone'), past, past);
+      const { text, fixes } = await check(root);
+      expect(text).toMatch(/ok {4}build\/ag-busy .*last used 0 h ago/);
+      expect(text).toMatch(/FIX {3}build\/ag-gone .*rm -rf build\/ag-gone/);
+      expect(fixes).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a directory without our runs' lock, an unknown preset's or a symlink is no seat's", async () => {
     const root = checkout({ 'ag-notes': 9, 'debug@notes': 9, 'other@ui': 9 });
     try {
+      const past = new Date(Date.now() - 9 * DAY); // removing the lock is a change
       rmSync(join(root, 'build/debug@notes', BUILD_LOCK));
+      utimesSync(join(root, 'build/debug@notes'), past, past);
       symlinkSync(join(root, 'build/other@ui'), join(root, 'build/debug@link'));
       const { text } = await check(root);
       for (const name of ['ag-notes', 'debug@notes', 'other@ui', 'debug@link'])
@@ -347,6 +364,48 @@ describe("a seat's build dir", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('what makes a setup slow or answers wrong', () => {
+  test('a Bun older than package.json asks for is a FIX', () => {
+    const lines = (version: string) => {
+      const r = { lines: [] as string[], fixes: 0 };
+      bunVersion(r, version, '>=1.5.0');
+      return `${r.fixes} ${r.lines.join('\n')}`;
+    };
+    expect(lines('1.4.9')).toMatch(/^1 {3}FIX {3}bun 1\.4\.9 .*>=1\.5\.0.*: bun upgrade$/);
+    expect(lines('1.5.0')).toBe('0   ok    bun 1.5.0');
+  });
+
+  test('tests on a disk are a note that says why', async () => {
+    const note = async (tmpfs: string): Promise<string> => {
+      const r = { lines: [] as string[], fixes: 0 };
+      await testDir(r, run, { tmpfs, disk: scratch, needMib: 1 });
+      expect(r.fixes).toBe(0);
+      return r.lines.join('\n');
+    };
+    expect(await note(join(scratch, 'no-tmpfs'))).toMatch(/note .*on disk.*not there.*slower/);
+    expect(await note(mkdtempSync(join(scratch, 'shm-')))).toMatch(/ok .*TMPDIR on /);
+  });
+
+  test('gh logged out, and an hourly quota used up, are notes with what to do', async () => {
+    const said = async (rest?: number): Promise<string> => {
+      const r = { lines: [] as string[], fixes: 0 };
+      const at = Date.parse('2026-12-23T12:04:00Z') / 1000;
+      const headers = (n: number) => `X-Ratelimit-Remaining: ${n}\r\nX-Ratelimit-Reset: ${at}\r\n`;
+      const gh = fakeRunner((argv) =>
+        rest === undefined
+          ? { code: 4 }
+          : { stdout: headers(argv.includes('graphql') ? 4000 : rest) },
+      );
+      await github(r, gh.run, () => '/usr/bin/gh');
+      expect(r.fixes).toBe(0);
+      return r.lines.join('\n');
+    };
+    expect(await said()).toMatch(/note .*gh auth login/);
+    expect(await said(0)).toMatch(/note .*REST quota is used up.*12:04 UTC\n.*ok .*4000 GraphQL/);
+    expect(await said(9)).toMatch(/^ {2}ok .*9 REST/);
   });
 });
 

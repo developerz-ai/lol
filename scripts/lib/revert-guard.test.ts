@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run } from './exec';
+import { type Runner, run } from './exec';
 import {
   guard,
   localRefs,
@@ -10,6 +10,7 @@ import {
   parseNumstat,
   parseRemovals,
   revertOk,
+  verdict,
 } from './revert-guard';
 
 describe('parsers', () => {
@@ -58,7 +59,7 @@ describe('parsers', () => {
     ]);
   });
 
-  test('revertOk: the reason of a revert-ok line, anywhere in the body', () => {
+  test('revertOk: the reason of a revert-ok line, anywhere in the messages', () => {
     expect(revertOk('Summary\n\nrevert-ok: drops the old banner on purpose\n')).toBe(
       'drops the old banner on purpose',
     );
@@ -129,6 +130,23 @@ beforeAll(async () => {
   await git('switch', '-q', '-c', 'own', 'main');
   write('a.txt', 'one\nthree\n');
   await commit('refactor: drop two');
+  // stale-ok: the same reverts, meant: a commit of the branch says why.
+  await git('switch', '-q', '-c', 'stale-ok', 'stale');
+  await git('commit', '-q', '--allow-empty', '-m', 'chore: why', '-m', 'revert-ok: v5 is broken');
+  // main-ok: main's own history has a marker (another PR's), merged into the branch: not its word.
+  await git('switch', '-q', 'main');
+  await git('switch', '-q', '-c', 'main-ok');
+  await git(
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'feat: another PR',
+    '-m',
+    'revert-ok: not yours',
+  );
+  await git('switch', '-q', '-c', 'stale-main-ok', 'stale');
+  await git('merge', '-q', '--no-edit', 'main-ok');
   await git('switch', '-q', 'main');
 }, 60_000);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -168,6 +186,46 @@ describe('guard', () => {
     await git('switch', '-q', 'main');
     const findings = await guard(run, scratch, { main: 'main', head: 'stale', merged: 'merged' });
     expect(findings.length).toBe(2);
+  }, 30_000);
+});
+
+describe('verdict', () => {
+  // Git alone, so the answer is the commits': a PR body edited between two runs of one job used to
+  // turn the second one green.
+  const gitOnly: Runner = async (argv, options) => {
+    if (argv[0] !== 'git') throw new Error(`asked ${argv[0]}`);
+    return run(argv, options);
+  };
+
+  test('a revert nobody explains is red, on every run', async () => {
+    const refs = { main: 'main', head: 'stale' };
+    const first = await verdict(gitOnly, scratch, refs);
+    expect(first.findings.map((f) => f.file)).toEqual(['a.txt', 'b.txt']);
+    expect(first.reason).toBeUndefined();
+    expect(await verdict(gitOnly, scratch, refs)).toEqual(first);
+  }, 30_000);
+
+  test('a revert-ok line in a commit of the branch overrides, and says why', async () => {
+    const { findings, reason } = await verdict(gitOnly, scratch, {
+      main: 'main',
+      head: 'stale-ok',
+    });
+    expect(findings.length).toBe(2);
+    expect(reason).toBe('v5 is broken');
+  }, 30_000);
+
+  test("another PR's revert-ok, merged in with main, does not count", async () => {
+    const { findings, reason } = await verdict(gitOnly, scratch, {
+      main: 'main-ok',
+      head: 'stale-main-ok',
+    });
+    expect(findings.length).toBe(2);
+    expect(reason).toBeUndefined();
+  }, 30_000);
+
+  test('nothing reverted: no reason is looked for', async () => {
+    const refs = { main: 'main', head: 'clean' };
+    expect(await verdict(gitOnly, scratch, refs)).toEqual({ findings: [], reason: undefined });
   }, 30_000);
 });
 

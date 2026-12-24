@@ -5,6 +5,7 @@
 #include "lol/app/kv_cache.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_hub.hpp"
+#include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
@@ -19,6 +20,8 @@
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
 #include "lol/version.hpp"
+
+#include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancel_after.hpp>
@@ -95,15 +98,16 @@ void close_home() {
 // environment's proxy, lol.db as the probe/catalog cache. No session, no tools, no agent.
 class NetKit {
 public:
-    static std::expected<std::unique_ptr<NetKit>, std::string> open() {
+    static std::expected<std::unique_ptr<NetKit>, Error> open() {
         auto paths = store::Paths::from_env();
         if (!paths) {
-            return std::unexpected(paths.error().message);
+            return std::unexpected(setup_error(paths.error().message, paths.error().fix));
         }
         auto cache_db = store::Db::open(paths->db()); // creates ~/.lol when it is not there
         auto kv_db = store::Db::open(paths->db());
         if (!cache_db || !kv_db) {
-            return std::unexpected(!cache_db ? cache_db.error().message : kv_db.error().message);
+            const auto& why = !cache_db ? cache_db.error() : kv_db.error();
+            return std::unexpected(setup_error(why.message, why.fix));
         }
         return std::unique_ptr<NetKit>(new NetKit(std::move(*cache_db), std::move(*kv_db)));
     }
@@ -129,17 +133,17 @@ public:
     }
 
     // The provider's models, its key resolved from the spec.
-    std::expected<provider::CatalogResult, std::string> list(const config::Provider& p) {
+    std::expected<provider::CatalogResult, NoList> list(const config::Provider& p) {
         return with_hub(p, [&](ModelHub& hub) { return hub.listing(p.name); });
     }
 
     // Asks for a list that is too old again, for a few seconds at most.
-    std::expected<void, std::string> refresh(const config::Provider& p) {
+    std::expected<void, NoList> refresh(const config::Provider& p) {
         return with_hub(p, [&](ModelHub& hub) { return bounded_refresh(hub, p.name); });
     }
 
     // For `lol init`, which checks the key: a list kept from an earlier key check is no proof.
-    std::expected<std::vector<std::string>, std::string> live_ids(const config::Provider& p) {
+    std::expected<std::vector<std::string>, NoList> live_ids(const config::Provider& p) {
         auto listed = list(p);
         if (listed && listed->stale) {
             if (auto ok = refresh(p); !ok) {
@@ -177,7 +181,7 @@ private:
     template <class Ask>
     auto with_hub(const config::Provider& p, Ask ask)
         -> std::expected<typename decltype(ask(std::declval<ModelHub&>()))::value_type::value_type,
-                         std::string> {
+                         NoList> {
         config::KeyResolver keys(config::process_env(),
                                  config::shell_runner(guard_watch(guard_ ? &*guard_ : nullptr)));
         ModelHub hub({p},
@@ -191,7 +195,7 @@ private:
                              .priced_only = false});
         auto answer = block_on(ask(hub));
         if (!answer) {
-            return std::unexpected(provider::describe(answer.error()));
+            return std::unexpected(no_list(p, std::move(answer.error()), proxy()));
         }
         if constexpr (std::is_void_v<typename decltype(answer)::value_type>) {
             return {};
@@ -213,9 +217,13 @@ private:
         }
     }
 
+    static net::ProxyConfig proxy() {
+        return net::ProxyConfig::from_env(std::getenv); // NOLINT(concurrency-mt-unsafe)
+    }
+
     static net::ClientOptions options() {
         net::ClientOptions o{};
-        o.proxy = net::ProxyConfig::from_env(std::getenv); // NOLINT(concurrency-mt-unsafe)
+        o.proxy = proxy();
         return o;
     }
 
@@ -266,7 +274,7 @@ int run_models(const cli::Models& models) {
     }
     auto kit = NetKit::open();
     if (!kit) {
-        print_error(kit.error(), "");
+        print_error(kit.error().message, kit.error().fix);
         return code(Exit::config);
     }
     bool any = false;
@@ -279,7 +287,7 @@ int run_models(const cli::Models& models) {
         any = true;
         auto listed = (*kit)->list(p);
         if (!listed) {
-            std::println(stderr, "lol: {}: {}", p.name, listed.error());
+            print_error(std::format("{}: {}", p.name, listed.error().why), listed.error().fix());
             ++failures;
             continue;
         }
@@ -302,7 +310,7 @@ int run_models(const cli::Models& models) {
     }
     for (const auto& p : old) { // after every list is out: nobody waits for this
         if (auto ok = (*kit)->refresh(p); !ok) {
-            std::println(stderr, "lol: {}: the old list stays: {}", p.name, ok.error());
+            std::println(stderr, "lol: {}: the old list stays: {}", p.name, ok.error().why);
         }
     }
     if (!any) {
@@ -321,7 +329,7 @@ int run_init_command() {
     }
     auto kit = NetKit::open();
     if (!kit) {
-        print_error(kit.error(), "");
+        print_error(kit.error().message, kit.error().fix);
         return code(Exit::config);
     }
     auto& k = **kit;
@@ -349,7 +357,13 @@ int run_init_command() {
         saved->value_or(""),
         from_env);
     if (!done) {
-        print_error(done.error().message, done.error().fix);
+        // The input ended, and there is nobody to ask: a second `lol init` would end the same way.
+        const bool unattended = done.error().exit == Exit::stopped && ::isatty(STDIN_FILENO) == 0;
+        print_error(done.error().message,
+                    unattended ? "run it in a terminal; a script needs no init, only a key: export "
+                                 "ANTHROPIC_API_KEY=… (or OPENAI_API_KEY, OPENROUTER_API_KEY, "
+                                 "ZAI_API_KEY)"
+                               : done.error().fix);
         return code(done.error().exit);
     }
     return 0;
@@ -393,7 +407,8 @@ int run_update(const cli::Update& command) {
         print_error(outcome.error().message, outcome.error().fix);
         return code(Exit::stopped);
     }
-    std::println("{}", update::describe(*outcome));
+    const auto told = update::describe(*outcome); // release notes may end without a newline
+    std::print("{}{}", told, told.ends_with('\n') ? "" : "\n");
     return 0;
 }
 

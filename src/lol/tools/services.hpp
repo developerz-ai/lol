@@ -55,6 +55,7 @@ struct BashOptions {
     std::chrono::milliseconds fast_fail_window{1'000}; // background: checked this long for a crash
     std::chrono::milliseconds kill_grace{2'000};       // SIGTERM → this → SIGKILL
     std::chrono::milliseconds pipe_drain{2'000}; // after exit, how long a pipe holder may keep it
+    std::chrono::milliseconds git_stop{600'000}; // the longest a commit or a push is read before it
     bool external_heavy = false; // `heavy` on PATH: prefix commands instead of using the ledger
     std::vector<std::string> gate_commands{}; // the repo's gate commands (CLAUDE.md "Commands")
 };

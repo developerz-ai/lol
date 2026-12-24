@@ -93,6 +93,9 @@ struct ClientOptions {
     std::string ca_dir{};
     std::string user_agent{}; // empty = "lol/<version>"
     HostResolver resolver{};  // empty = the system's getaddrinfo; tests pass a fake
+    // The time since boot, sleep included: idle connections and looked-up addresses age by it.
+    // Empty = the kernel's; tests pass a fake.
+    std::function<std::chrono::nanoseconds()> since_boot{};
     std::size_t max_idle_per_host = 8;
     // Below the keep-alive timeout of common servers and proxies (often 30-60 s): a socket idle
     // longer is likely closed on the far side, so it is dropped rather than reused.
@@ -101,6 +104,9 @@ struct ClientOptions {
     // `data: [DONE]`), and a new connection costs two round trips or more. An origin that lets the
     // wait run out once is not waited for again by this client.
     std::chrono::milliseconds end_wait{50};
+    // How long the body of an error reply is waited for, in all: the status is the answer, the
+    // body only its reason.
+    std::chrono::milliseconds error_body_wait{std::chrono::seconds{10}};
     std::chrono::milliseconds dns_ttl{std::chrono::seconds{60}};
     std::chrono::milliseconds connect_timeout{std::chrono::seconds{30}};
     std::chrono::milliseconds happy_eyeballs_delay{250};
@@ -176,9 +182,9 @@ public:
     HttpsClient& operator=(HttpsClient&&) noexcept = default;
     ~HttpsClient();
 
-    // Send and read the whole body (capped at max_body, decoded). Asks for gzip and decodes it,
-    // unless the caller sends an Accept-Encoding of its own; open() and stream() never do: a
-    // compressed event stream arrives later.
+    // Send and read the whole body (capped at max_body), as stream() does. Asks for gzip, unless
+    // the caller sends an Accept-Encoding of its own; open() and stream() never do: a compressed
+    // event stream arrives later.
     [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>> request(Request request);
 
     // Send and return once the response head arrived; the body is pulled with read().
@@ -187,7 +193,9 @@ public:
 
     // Convenience over open(): a 2xx body goes to `on_chunk` as it arrives; any other status's
     // body is collected (≤ 1 MiB) into Response::body so the caller can read the provider's
-    // error. After Next::done nothing that follows reaches `on_chunk` or fails the call.
+    // error, as much of it as comes: an error's body cut short or stalled (error_body_wait) is no
+    // error of its own. A packed body is unpacked, asked for or not, unless the caller sends an
+    // Accept-Encoding. After Next::done nothing that follows reaches `on_chunk` or fails the call.
     [[nodiscard]] boost::asio::awaitable<std::expected<Response, Error>> stream(Request request,
                                                                                 OnChunk on_chunk);
 
@@ -201,6 +209,11 @@ public:
     [[nodiscard]] ClientStats stats() const;
 
 private:
+    // `unpack`: undo the body's Content-Encoding, on the caller's behalf. Code::too_large past
+    // `most` bytes of body on the wire.
+    boost::asio::awaitable<std::expected<Response, Error>>
+    exchange(Request request, bool unpack, std::size_t most, OnChunk on_chunk);
+
     std::shared_ptr<detail::ClientCore> impl_;
 };
 

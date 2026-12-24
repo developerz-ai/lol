@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
+#include <optional>
+#include <ranges>
 #include <sstream>
 #include <system_error>
 
@@ -196,7 +198,11 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
         const auto name = entry.path().filename().string();
-        if (!name.starts_with(".env") || !entry.is_regular_file() || fs::exists(tree / name)) {
+        // Asked with error codes: a link to itself is no file, and no reason to throw. In the
+        // worktree a link counts, whatever it leads to: a copy would go through it.
+        std::error_code none;
+        if (!name.starts_with(".env") || !entry.is_regular_file(none) ||
+            fs::exists(fs::symlink_status(tree / name, none))) {
             continue;
         }
         auto ignored = is_ignored(run, root, name);
@@ -213,8 +219,8 @@ copy_env_files(const fs::path& root, const fs::path& tree, const RunCommand& run
         if (!*hidden) {
             continue; // the worktree un-ignores it: a copy there would be staged
         }
-        fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec);
-        if (ec) {
+        if (!fs::copy_file(entry.path(), tree / name, fs::copy_options::skip_existing, ec) && ec) {
+            fs::remove(tree / name, none); // half a file would pass for the worktree's own
             return std::unexpected(Error{
                 .exit = Exit::stopped,
                 .message =
@@ -280,7 +286,7 @@ std::expected<void, Error> check_worktree_name(std::string_view name,
                                 return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
                                        c == '.' || c == '_' || c == '-';
                             }) &&
-        !name.contains("..") && !name.ends_with(".lock");
+        !name.contains("..") && !name.ends_with(".lock") && !name.ends_with('.') && name != "trash";
     if (!ok) {
         return std::unexpected(Error{
             .exit = Exit::config,
@@ -389,14 +395,114 @@ check_reusable(const fs::path& repo_root, const Worktree& wt, const RunCommand& 
     return {};
 }
 
-// Is `branch` merged work: commits of its own, all on the remote's base? Joining it would bring a
-// landed PR back to life; it goes, and the name starts fresh.
+// What the worktree at `tree`, whose git dir is `git_dir`, holds and its commit does not, of one
+// that git was killed in the middle of checking out: a path, nullopt = nothing. Git compares, with
+// an index of its own, as the worktree has none yet.
+std::expected<std::optional<std::string>, Error>
+only_in_half_made(const fs::path& tree, const fs::path& git_dir, const RunCommand& run) {
+    struct Index {
+        fs::path path;
+
+        explicit Index(fs::path p) : path(std::move(p)) {}
+
+        Index(const Index&) = delete;
+        Index& operator=(const Index&) = delete;
+        Index(Index&&) = delete;
+        Index& operator=(Index&&) = delete;
+
+        ~Index() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    };
+
+    const Index index{git_dir / "lol-look"};
+    const auto look =
+        [&](const std::vector<std::string>& args) -> std::expected<std::string, Error> {
+        std::vector<std::string> argv{
+            "env", "GIT_INDEX_FILE=" + index.path.string(), "git", "-C", tree.string()};
+        argv.insert(argv.end(), args.begin(), args.end());
+        auto r = run(argv, tree);
+        if (!r || r->exit != 0 || r->truncated) {
+            return std::unexpected(
+                Error{.exit = Exit::stopped,
+                      .message = std::format("git cannot say what is in {}, whose checkout was cut "
+                                             "short: {}",
+                                             tree.string(),
+                                             r ? trim(tail(r->err)) : r.error()),
+                      .fix = {}});
+        }
+        return std::move(r->out);
+    };
+    if (auto read = look({"read-tree", "HEAD"}); !read) {
+        return std::unexpected(read.error());
+    }
+    const auto status = look({"status", "--porcelain", "-z", "--ignored", "--untracked-files=all"});
+    if (!status) {
+        return std::unexpected(status.error());
+    }
+    for (const auto part : std::views::split(std::string_view{*status}, '\0')) {
+        const std::string_view record{part}; // `XY <path>`
+        if (record.size() < 4 || record.starts_with(" D")) {
+            continue; // not written yet
+        }
+        const auto path = record.substr(3);
+        std::error_code ec;
+        if (record.starts_with(" M") && fs::file_size(tree / path, ec) == 0 && !ec) {
+            continue; // made, and nothing in it yet
+        }
+        return std::optional{std::string{path}};
+    }
+    return std::optional<std::string>{};
+}
+
+// Takes the worktree away when git was killed while it checked the files out (a timeout, an exit, a
+// power cut). Git writes a worktree's index last: without one, every file of the commit passes for
+// deleted, and the next commit there would delete them.
+std::expected<void, Error>
+drop_half_made(const fs::path& repo_root, const fs::path& tree, const RunCommand& run) {
+    const auto found = rev_parse_path(run, tree, "--git-dir");
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    const std::optional<fs::path>& git_dir = *found;
+    if (!git_dir || fs::exists(*git_dir / "index")) {
+        return {};
+    }
+    auto only = only_in_half_made(tree, *git_dir, run);
+    if (!only) {
+        return std::unexpected(only.error());
+    }
+    if (const std::optional<std::string>& path = *only; path.has_value()) {
+        return std::unexpected(
+            Error{.exit = Exit::config,
+                  .message = std::format("{} was never finished: git was stopped while it checked "
+                                         "the files out, and {} in it is not as committed",
+                                         tree.string(),
+                                         *path),
+                  .fix = std::format("keep what you need of it, then: git -C {} worktree remove "
+                                     "--force --force {}",
+                                     shell_word(repo_root.string()),
+                                     shell_word(tree.string()))});
+    }
+    log::info("worktrees: {} was never finished: made anew", tree.string());
+    // Twice: git still has its own lock on it.
+    auto removed =
+        git_ok(run, repo_root, {"worktree", "remove", "--force", "--force", tree.string()});
+    if (!removed) {
+        return std::unexpected(removed.error());
+    }
+    return {};
+}
+
+// Is `branch` merged work: commits of its own, all landed on the remote's base? Joining it would
+// bring a landed PR back to life; it moves aside, and the name starts fresh.
 bool merged_branch(const fs::path& root, const std::string& branch, const RunCommand& run) {
     const auto base = worktrees::base_ref(root, {}, run);
     if (!base) {
         return false; // nothing to tell merged by: joined, as before
     }
-    const auto merged = worktrees::is_ancestor(run, root, "refs/heads/" + branch, *base);
+    const auto merged = worktrees::landed(run, root, "refs/heads/" + branch, *base);
     return merged && *merged && worktrees::has_own_commits(root, branch, run);
 }
 
@@ -408,6 +514,10 @@ struct Prepared {
     std::optional<SetupCommand> setup;
     // Just made, with .gitmodules: its submodules are checked out before the setup.
     bool submodules = false;
+    // The lock of its git dir, held until it is ready to work in: whoever made it has it from the
+    // start, whoever opens it meanwhile waits (`shared` = there is something to wait for).
+    tools::UniqueFd making{};
+    bool shared = false;
 };
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
@@ -456,35 +566,56 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         if (auto ok = check_reusable(repo_root, wt, run); !ok) {
             return std::unexpected(ok.error());
         }
-    } else {
-        // Gone, yet git still has it (a drive not mounted, a checkout removed by hand): its record
-        // holds what only git knows (the index, staged edits). lol never drops it; the user does.
-        auto listed = git_ok(run, repo_root, {"worktree", "list", "--porcelain", "-z"});
+        if (auto ok = drop_half_made(repo_root, wt.path, run); !ok) {
+            return std::unexpected(ok.error());
+        }
+    }
+    if (!fs::exists(wt.path)) {
+        auto listed = worktrees::list_worktrees(repo_root, run);
         if (!listed) {
             return std::unexpected(listed.error());
         }
         std::error_code real_ec;
         const auto real = fs::weakly_canonical(wt.path, real_ec);
-        if (std::string_view{*listed}.contains(std::format("worktree {}", real.string()) + '\0')) {
-            return std::unexpected(Error{
-                .exit = Exit::config,
-                .message = std::format("{} is gone, but git still has it as a worktree (a drive "
-                                       "not mounted? removed by hand?)",
-                                       wt.path.string()),
-                .fix = std::format("mount it again, or drop git's record: git -C {} worktree "
-                                   "remove {}",
-                                   shell_word(repo_root.string()),
-                                   shell_word(wt.path.string()))});
+        bool in_use = false; // the branch, somewhere else
+        for (const auto& other : *listed) {
+            // Gone, yet git still has it (a drive not mounted, a checkout removed by hand): its
+            // record holds what only git knows (the index, staged edits). lol never drops it; the
+            // user does.
+            if (other.path == real) {
+                return std::unexpected(Error{
+                    .exit = Exit::config,
+                    .message = std::format("{} is gone, but git still has it as a worktree (a "
+                                           "drive not mounted? removed by hand?)",
+                                           wt.path.string()),
+                    .fix = std::format("mount it again, or drop git's record: git -C {} worktree "
+                                       "remove {}",
+                                       shell_word(repo_root.string()),
+                                       shell_word(wt.path.string()))});
+            }
+            if (other.branch != wt.branch) {
+                continue;
+            }
+            if (other.path.parent_path() == real.parent_path() / worktrees::kTrash) {
+                // lol was killed before it renamed the branch.
+                worktrees::free_name(repo_root, other.path, other.branch, run);
+            } else {
+                in_use = true;
+            }
         }
         auto branch =
             git(run, repo_root, {"rev-parse", "--verify", "--quiet", "refs/heads/" + wt.branch});
         if (!branch) {
             return std::unexpected(branch.error());
         }
-        if (branch->exit == 0 && merged_branch(repo_root, wt.branch, run)) {
-            if (auto dropped = git_ok(run, repo_root, {"branch", "-D", wt.branch}); !dropped) {
-                return std::unexpected(dropped.error());
-            }
+        // One that is checked out elsewhere is not lol's to rename: git refuses it below.
+        if (branch->exit == 0 && !in_use && merged_branch(repo_root, wt.branch, run)) {
+            // As a pruned one's: lol deletes no branch, and a squash merge left its commits there.
+            const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            worktrees::free_name(
+                repo_root, wt.path.parent_path() / std::format("{}-{}", now, name), wt.branch, run);
             branch->exit = 1; // made again from HEAD below
         }
         const auto path = wt.path.string();
@@ -502,7 +633,6 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
         return std::unexpected(copied.error());
     }
     wt.copied_env = std::move(*copied);
-    creating = {};
     // Setup runs until it has succeeded once: a failed setup leaves the checkout behind, and the
     // next `lol -w` for the name must not reuse it without its deps.
     auto found = rev_parse_path(run, wt.path, "--git-dir");
@@ -516,11 +646,14 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
                   .message = std::format("cannot find the git dir of {}", wt.path.string()),
                   .fix = {}});
     }
-    Prepared out{.wt = std::move(wt),
-                 .marker = *git_dir / kSetupDone,
-                 .setup = std::nullopt,
-                 .submodules = false};
-    out.submodules = out.wt.created && fs::exists(out.wt.path / ".gitmodules");
+    Prepared out{.wt = std::move(wt), .marker = *git_dir / kSetupDone, .setup = std::nullopt};
+    const bool has_submodules = fs::exists(out.wt.path / ".gitmodules");
+    out.submodules = out.wt.created && has_submodules;
+    if (out.wt.created) {
+        out.making = lock_dir(*git_dir); // nobody else can have it yet
+    }
+    out.shared = has_submodules && !out.wt.created;
+    creating = {};
     if (fs::exists(out.marker)) {
         return out;
     }
@@ -535,6 +668,7 @@ prepare_worktree(const fs::path& start, std::string_view name, const RunCommand&
     out.setup = setup_command(*text);
     if (out.setup) {
         out.wt.setup = out.setup->line;
+        out.shared = !out.wt.created;
     }
     return out;
 }
@@ -557,6 +691,9 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
+    if (prepared->shared) { // another name never waits: each has a git dir of its own
+        prepared->making = lock_dir(prepared->marker.parent_path());
+    }
     if (prepared->submodules) {
         auto r = setup_run(submodule_argv(prepared->wt.path), prepared->wt.path);
         if (!r || r->exit != 0) {
@@ -570,8 +707,6 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
         return std::move(prepared->wt);
     }
     const SetupCommand setup = *wanted;
-    // This worktree's own git dir is locked: another name never waits.
-    const auto setting_up = lock_dir(prepared->marker.parent_path());
     if (fs::exists(prepared->marker)) { // set up while this start waited
         return std::move(prepared->wt);
     }
@@ -614,7 +749,9 @@ std::optional<std::string> work_left(const fs::path& tree, const RunCommand& run
     const auto ahead =
         base ? git_ok(run, tree, {"rev-list", "--count", std::format("{}..HEAD", *base)})
              : std::expected<std::string, Error>{"0"};
-    if (const auto commits = ahead ? std::string{trim(*ahead)} : std::string{"0"}; commits != "0") {
+    const auto there = base ? worktrees::landed(run, tree, "HEAD", *base) : false;
+    if (const auto commits = ahead ? std::string{trim(*ahead)} : std::string{"0"};
+        commits != "0" && !there.value_or(false)) {
         left += std::format("{}{} commit{} not in {}",
                             left.empty() ? "" : ", ",
                             commits,
@@ -709,6 +846,19 @@ GitWorktrees::open(std::string name) {
         co_return std::unexpected(std::move(opened.error()));
     }
     auto& p = opened->prepared;
+    if (p.shared) {
+        // A `lol -w` or another worker of the same name makes it ready: polled, so no thread waits.
+        // Before a heavy slot, as there: with one slot, each would else have what the other waits
+        // for.
+        p.making = tools::UniqueFd(
+            ::open(p.marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        asio::steady_timer pause(co_await asio::this_coro::executor);
+        while (p.making.get() >= 0 && ::flock(p.making.get(), LOCK_EX | LOCK_NB) != 0 &&
+               (errno == EWOULDBLOCK || errno == EINTR)) {
+            pause.expires_after(std::chrono::milliseconds{200});
+            co_await pause.async_wait(asio::use_awaitable);
+        }
+    }
     if (p.submodules) {
         tools::SpawnSpec spec;
         const auto argv = submodule_argv(p.wt.path);
@@ -725,27 +875,18 @@ GitWorktrees::open(std::string name) {
     }
     if (p.setup) {
         const SetupCommand setup = *p.setup;
-        // The project's setup (an install, a build) is heavy work: it waits for a heavy slot like
-        // a build does, and runs as a child of the io thread, not on a blocked pool thread.
-        std::unique_ptr<tools::HeavyLease> slot;
-        if (heavy_ != nullptr) {
-            auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
-            if (!got) {
-                co_return std::unexpected(std::move(got.error()));
+        if (!fs::exists(p.marker)) { // else set up while this one waited
+            // The project's setup (an install, a build) is heavy work: it waits for a heavy slot
+            // like a build does, and runs as a child of the io thread, not on a blocked pool
+            // thread.
+            std::unique_ptr<tools::HeavyLease> slot;
+            if (heavy_ != nullptr) {
+                auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
+                if (!got) {
+                    co_return std::unexpected(std::move(got.error()));
+                }
+                slot = std::move(*got);
             }
-            slot = std::move(*got);
-        }
-        // Serialised with a `lol -w` of the same name, which holds the git dir's lock while it
-        // sets up: polled, so no thread waits on it.
-        tools::UniqueFd guard(
-            ::open(p.marker.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        asio::steady_timer pause(co_await asio::this_coro::executor);
-        while (guard.get() >= 0 && ::flock(guard.get(), LOCK_EX | LOCK_NB) != 0 &&
-               (errno == EWOULDBLOCK || errno == EINTR)) {
-            pause.expires_after(std::chrono::milliseconds{200});
-            co_await pause.async_wait(asio::use_awaitable);
-        }
-        if (!fs::exists(p.marker)) {
             tools::SpawnSpec spec;
             spec.argv = {setup.shell, "-c", setup.line};
             spec.cwd = p.wt.path;

@@ -73,6 +73,11 @@ public:
                                              "GIT_PREFIX",
                                              "GIT_CONFIG_NOSYSTEM=1",
                                              "GIT_CONFIG_GLOBAL=" + (home_ / ".gitconfig").string(),
+                                             // No upkeep behind a test's back: git 2.47 and on
+                                             // leaves one running after a commit.
+                                             "GIT_CONFIG_COUNT=1",
+                                             "GIT_CONFIG_KEY_0=maintenance.auto",
+                                             "GIT_CONFIG_VALUE_0=false",
                                              "GIT_AUTHOR_NAME=t",
                                              "GIT_AUTHOR_EMAIL=t@example.com",
                                              "GIT_COMMITTER_NAME=t",
@@ -167,8 +172,13 @@ public:
         if (top.empty()) {
             return std::unexpected(std::string{"this folder is not in a git repository"});
         }
-        seen_.push_back(disk[top]);
-        return TreePrint{.top = top, .tree = std::to_string(seen_.size() - 1)};
+        // The same files have the same print, as with git.
+        const auto at = std::ranges::find(seen_, disk[top]);
+        const auto number = std::ranges::distance(seen_.begin(), at);
+        if (at == seen_.end()) {
+            seen_.push_back(disk[top]);
+        }
+        return TreePrint{.top = top, .tree = std::to_string(number)};
     }
 
     Told<Files>

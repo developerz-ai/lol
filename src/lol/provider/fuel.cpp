@@ -92,7 +92,8 @@ std::optional<SystemTime> from_unix(std::int64_t value) {
     return std::nullopt;
 }
 
-// A reset header is either RFC 3339 (Anthropic) or a duration from now (OpenAI style).
+// A reset header is RFC 3339 (Anthropic), a duration from now (OpenAI style) or a Unix time
+// (OpenRouter's free models, in milliseconds).
 std::optional<SystemTime> parse_reset(std::string_view value, SystemTime now) {
     if (auto t = parse_rfc3339(value)) {
         return t;
@@ -100,7 +101,9 @@ std::optional<SystemTime> parse_reset(std::string_view value, SystemTime now) {
     if (auto d = parse_duration(value)) {
         return now + *d;
     }
-    return std::nullopt;
+    const auto unix = to_double(value);
+    return unix && *unix >= 1e9 && *unix < 1e13 ? from_unix(static_cast<std::int64_t>(*unix))
+                                                : std::nullopt;
 }
 
 // The first RFC 3339 timestamp a JSON body names under a reset key, searched depth-first.
@@ -173,25 +176,6 @@ std::optional<SystemTime> reset_in_text(std::string_view body) {
 
 std::string percent_label(double fraction) {
     return std::format("{}% left", static_cast<int>(std::lround(fraction * 100)));
-}
-
-// Next UTC boundary of an OpenRouter `limit_reset` period.
-std::optional<SystemTime> next_period(std::string_view period, SystemTime now) {
-    const auto today = std::chrono::floor<std::chrono::days>(now);
-    if (period == "daily") {
-        return today + std::chrono::days{1};
-    }
-    if (period == "weekly") { // weeks start Monday
-        const std::chrono::weekday wd{today};
-        const auto until_monday = (std::chrono::Monday - wd).count();
-        return today + std::chrono::days{until_monday == 0 ? 7 : until_monday};
-    }
-    if (period == "monthly") {
-        const std::chrono::year_month_day ymd{today};
-        const auto next = std::chrono::year_month{ymd.year(), ymd.month()} + std::chrono::months{1};
-        return std::chrono::sys_days{next / std::chrono::day{1}};
-    }
-    return std::nullopt;
 }
 
 Error fetch_error(const net::Error& e, const Endpoint& endpoint) {
@@ -357,7 +341,7 @@ struct Window {
     std::string_view limit, remaining, reset;
 };
 
-constexpr std::array<Window, 6> kWindows{{
+constexpr std::array<Window, 7> kWindows{{
     {"anthropic-ratelimit-requests-limit",
      "anthropic-ratelimit-requests-remaining",
      "anthropic-ratelimit-requests-reset"},
@@ -372,6 +356,7 @@ constexpr std::array<Window, 6> kWindows{{
      "anthropic-ratelimit-output-tokens-reset"},
     {"x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests"},
     {"x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"},
+    {"x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"},
 }};
 
 // The latest reset among windows at zero: quota decisions need every exhausted window (a request
@@ -425,7 +410,11 @@ std::optional<FuelReading> reading_from_rate_limit_headers(std::span<const net::
     return scarcest;
 }
 
-std::optional<FuelReading> reading_from_openrouter_key(std::string_view body, SystemTime now) {
+bool sells_credit(std::string_view base_url) {
+    return host_of(base_url) == "openrouter.ai";
+}
+
+std::optional<FuelReading> reading_from_openrouter_key(std::string_view body) {
     boost::system::error_code ec{};
     const auto v = boost::json::parse(body, ec);
     const auto* root = ec ? nullptr : v.if_object();
@@ -433,21 +422,23 @@ std::optional<FuelReading> reading_from_openrouter_key(std::string_view body, Sy
     if (data == nullptr) {
         return std::nullopt;
     }
-    const auto limit = json::number_at(*data, "limit");
-    const auto remaining = json::number_at(*data, "limit_remaining");
-    if (!limit || !remaining || *limit <= 0) {
-        return std::nullopt; // no spending limit on this key: nothing to run out of
-    }
+    // Of the caps on the key (its own, an admin's budget) the one that blocks first; the balance
+    // behind them only an account key may read.
+    const auto* cap = json::object_at(*data, "effective_budget");
+    const auto limit =
+        cap != nullptr ? json::number_at(*cap, "limit_usd") : json::number_at(*data, "limit");
+    const auto left = cap != nullptr ? json::number_at(*cap, "remaining_usd")
+                                     : json::number_at(*data, "limit_remaining");
     constexpr double kMaxDollars = 1e12; // anything larger is not a balance
-    if (!std::isfinite(*limit) || !std::isfinite(*remaining) || *limit > kMaxDollars ||
-        std::abs(*remaining) > kMaxDollars) {
-        return std::nullopt;
+    if (!limit || !left || !std::isfinite(*limit) || !std::isfinite(*left) || *limit <= 0 ||
+        *limit > kMaxDollars || std::abs(*left) > kMaxDollars) {
+        return std::nullopt; // no cap on this key: nothing to run out of
     }
-    return FuelReading{
-        .label = std::format("OR ${} left", static_cast<long long>(std::floor(*remaining))),
-        .left_fraction = std::clamp(*remaining / *limit, 0.0, 1.0),
-        .reset_at = next_period(json::string_at(*data, "limit_reset"), now),
-        .exhausted = *remaining <= 0};
+    // Never `exhausted`: a 402 or 403 decides that, and free models go on without money.
+    return FuelReading{.label =
+                           std::format("${:.2f} of ${:.0f} left", std::max(*left, 0.0), *limit),
+                       .left_fraction = std::clamp(*left / *limit, 0.0, 1.0),
+                       .account = true};
 }
 
 std::optional<FuelReading> reading_from_router_providers(std::string_view body) {
@@ -493,15 +484,18 @@ std::optional<FuelReading> reading_from_router_providers(std::string_view body) 
                        .left_fraction =
                            static_cast<double>(available) / static_cast<double>(accounts),
                        .reset_at = earliest,
-                       .exhausted = available == 0};
+                       .exhausted = available == 0,
+                       .account = true};
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
-    if ((error.status != 429 && error.status != 402 && error.status != 529) || // 529: overloaded
-        over_rate_size(error)) {
+    // OpenRouter refuses with a 403 when a budget is spent, and names the day it starts anew.
+    const bool budget = error.status == 403 && error.body.contains("\"limit_source\"");
+    if ((error.status != 429 && error.status != 402 && error.status != 529 && !budget) ||
+        over_rate_size(error)) { // 529: overloaded
         return std::nullopt;
     }
-    if (error.status != 402 && out_of_credit(error)) {
+    if (error.status != 402 && !budget && out_of_credit(error)) {
         return std::nullopt; // the vendor's words for an empty balance: no clock fills it
     }
     // Every source is checked: a short Retry-After (retry in 5 s) can sit next to a body that
@@ -540,7 +534,10 @@ std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) 
 
 void FuelGauge::update(std::string_view provider, FuelReading reading) {
     const std::scoped_lock lock(mutex_);
-    readings_.insert_or_assign(std::string{provider}, std::move(reading));
+    auto& known = readings_[std::string{provider}];
+    if (!known.account || reading.account) {
+        known = std::move(reading);
+    }
 }
 
 void FuelGauge::mark_exhausted(std::string_view provider,
@@ -573,28 +570,13 @@ std::optional<SystemTime> FuelGauge::exhausted_until(std::string_view provider,
 }
 
 boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_openrouter_key(Transport& transport, const Endpoint& endpoint, SystemTime now) {
+read_account(Transport& transport, const Endpoint& endpoint) {
     if (auto safe = check_endpoint(endpoint); !safe) {
         co_return std::unexpected(std::move(safe.error()));
     }
-    auto r = co_await transport.request(http_get(api_url(endpoint.base_url, "/key"),
-                                                 auth_headers(Dialect::openai_chat, endpoint.key)));
-    if (!r) {
-        co_return std::unexpected(fetch_error(r.error(), endpoint));
-    }
-    if (r->status != 200) {
-        co_return std::unexpected(http_error(*r, endpoint));
-    }
-    co_return reading_from_openrouter_key(r->body, now);
-}
-
-boost::asio::awaitable<std::expected<std::optional<FuelReading>, Error>>
-read_router_providers(Transport& transport, const Endpoint& endpoint) {
-    if (auto safe = check_endpoint(endpoint); !safe) {
-        co_return std::unexpected(std::move(safe.error()));
-    }
+    const bool credit = sells_credit(endpoint.base_url);
     auto r = co_await transport.request(
-        http_get(api_url(endpoint.base_url, "/providers"),
+        http_get(api_url(endpoint.base_url, credit ? "/key" : "/providers"),
                  auth_headers(endpoint.dialect, endpoint.key, endpoint.bearer)));
     if (!r) {
         co_return std::unexpected(fetch_error(r.error(), endpoint));
@@ -602,7 +584,8 @@ read_router_providers(Transport& transport, const Endpoint& endpoint) {
     if (r->status != 200) {
         co_return std::unexpected(http_error(*r, endpoint));
     }
-    co_return reading_from_router_providers(r->body);
+    co_return credit ? reading_from_openrouter_key(r->body)
+                     : reading_from_router_providers(r->body);
 }
 
 } // namespace lol::provider

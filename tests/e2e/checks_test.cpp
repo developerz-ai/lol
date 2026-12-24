@@ -17,8 +17,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
-// The `verified` row under the report of a run in which main ran these commands, one a turn.
-std::string verified_after(const std::vector<std::string>& commands) {
+// The row `label` under the report of a run in which main ran these commands, one a turn.
+std::string row_after(std::string_view label, const std::vector<std::string>& commands) {
     ScriptedModel model{"claude-e2e-1"};
     std::vector<ScriptedModel::Turn> turns;
     for (const auto& command : commands) {
@@ -38,13 +38,13 @@ std::string verified_after(const std::vector<std::string>& commands) {
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2));
     REQUIRE(lol->write("run the tests\r"));
-    const bool reported = lol->wait_for_output("verified", 60s);
+    const bool reported = lol->wait_for_output(std::string{label} + "  ", 60s);
     const auto exit = quit(*lol); // what follows on the row is out by then
     INFO(lol->out());
     REQUIRE(reported);
     REQUIRE(exit.has_value());
     const auto out = lol->out();
-    const auto at = out.find("verified");
+    const auto at = out.find(std::string{label} + "  ");
     return out.substr(at, out.find("\r\n", at) - at);
 }
 
@@ -54,17 +54,19 @@ constexpr std::string_view kMakefile =
 } // namespace
 
 TEST_CASE("e2e: a file a command writes makes the check before it old", "[e2e]") {
-    const auto row = verified_after(
+    const auto row = row_after(
+        "unknown",
         {std::string{kMakefile}, "make test", "cat calc.sh > new.sh && mv new.sh other.sh"});
     CHECK(row.contains("make test (exit 0), before the last change: other.sh"));
 }
 
 TEST_CASE("e2e: committing what a check ran on leaves it as it was", "[e2e]") {
-    const auto row = verified_after({std::string{kMakefile},
-                                     "echo '# more' >> calc.sh",
-                                     "make test",
-                                     "git add -A && git commit -qm more"});
-    CHECK(row.contains("make test (exit 0)"));
+    const auto row = row_after("verified",
+                               {std::string{kMakefile},
+                                "echo '# more' >> calc.sh",
+                                "make test",
+                                "git add -A && git commit -qm more"});
+    CHECK(row.contains("make test"));
     CHECK_FALSE(row.contains("before the last change"));
     CHECK_FALSE(row.contains("not known"));
 }

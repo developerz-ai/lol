@@ -42,10 +42,18 @@ awk '/: [0-9]/ { c = ($0 ~ /,$/) ? "," : ""; split($0, a, ": "); v = a[2]; sub(/
                 printf "%s: %.3f%s\n", a[1], v / 2, c; next } { print }' "$tmp/results.json" \
     >"$tmp/half.json"
 expect 1 "regressed > 20%" "$tmp/half.json" "$tmp/budgets.json"
+# The machine is in the results. A baseline of another one says nothing about a timing: only its
+# memory and size are compared, and a timing still has its budget.
+grep -Eq '"machine": "[^"]+, [0-9]+ cores, [^"]+"' "$tmp/results.json" || fail "results miss the machine"
+sed 's/"machine": "[^"]*"/"machine": "another"/' "$tmp/half.json" >"$tmp/elsewhere.json"
+expect 1 "stream_rss_mb .*FAIL: regressed > 20%" "$tmp/elsewhere.json" "$tmp/budgets.json"
+grep -q "startup_ms .*ok: the baseline is another machine's" "$tmp/compare.log" ||
+  { cat "$tmp/compare.log" >&2; fail "a timing was compared with another machine's"; }
 echo '{}' >"$tmp/empty.json"
 expect 1 "no baseline, could not compare" "$tmp/empty.json" "$tmp/budgets.json"
 echo '{"startup_ms":{"budget":0.001}}' >"$tmp/tight.json"
 expect 1 "over budget" "$tmp/results.json" "$tmp/tight.json"
+expect 1 "FAIL: over budget" "$tmp/elsewhere.json" "$tmp/tight.json"
 # Over budget and regressed: both are reported, the regression check is never skipped.
 expect 1 "FAIL: over budget; regressed > 20%" "$tmp/half.json" "$tmp/tight.json"
 # A metric reported but not graded (bench/run.sh: a glibc build's size) passes either way.
@@ -85,6 +93,38 @@ expect 1 "unreadable or empty" "$tmp" "$tmp/budgets.json"  # a directory
 expect 1 "nothing compared is never green" "$tmp/results.json" "$tmp/empty.json"
 echo '{"stream_rss_mb":{"budget":100000},"never_measured":{"budget":1}}' >"$tmp/extra.json"
 expect 1 "not measured" "$tmp/results.json" "$tmp/extra.json"
+
+# bench/from-release.sh: a release's own run becomes the baseline and one entry of the history, in
+# the runs' order, and a second time changes nothing. gh is a stand-in: the network is never used.
+mkdir "$tmp/bin" "$tmp/data"
+cat >"$tmp/bin/gh" <<GH
+#!/bin/sh
+case "\$2" in
+  list) [ -e "$tmp/no-run" ] || echo "150 2026-12-24" ;;
+  download) while [ "\$1" != --dir ]; do shift; done; cp "$tmp/released.json" "\$2/results.json" ;;
+esac
+GH
+chmod +x "$tmp/bin/gh"
+from_release() { PATH="$tmp/bin:$PATH" bench/from-release.sh "$@" --into "$tmp/data" >"$tmp/release.log" 2>&1; }
+entry() { printf '{"release":"%s","source":"https://x/actions/runs/%s","metrics":{}}' "$1" "$2"; }
+printf '[%s,%s]' "$(entry v1.0.0 100)" "$(entry v3.0.0 200)" >"$tmp/data/history.json"
+cp "$tmp/results.json" "$tmp/released.json"
+for _ in 1 2; do
+  from_release v2.0.0 || { cat "$tmp/release.log" >&2; fail "from-release refused a whole run"; }
+done
+[[ $(jq -c 'map(.release)' "$tmp/data/history.json") == '["v1.0.0","v2.0.0","v3.0.0"]' ]] ||
+  fail "history.json is not one entry per release in the runs' order"
+jq -e --slurpfile r "$tmp/results.json" --slurpfile b bench/budgets.json '.[1]
+  | .date == "2026-12-24" and .machine == $r[0].machine and (.source | endswith("/runs/150"))
+    and .metrics == ($r[0] | with_entries(select(.key | in($b[0]))))' "$tmp/data/history.json" \
+  >/dev/null || fail "the entry is not the run's: $(jq -c '.[1]' "$tmp/data/history.json")"
+cmp -s "$tmp/results.json" "$tmp/data/baseline.json" || fail "baseline.json is not the run's results"
+cp "$tmp/data/history.json" "$tmp/before.json"
+jq 'del(.idle_rss_mb)' "$tmp/results.json" >"$tmp/released.json"
+if from_release v4.0.0; then fail "a run without idle_rss_mb went into the history"; fi
+touch "$tmp/no-run"
+if from_release v4.0.0; then fail "a release without a run went into the history"; fi
+cmp -s "$tmp/before.json" "$tmp/data/history.json" || fail "a refused run changed history.json"
 
 # Negative controls.
 wrapper serial FAKE_LOL_SERIAL=1

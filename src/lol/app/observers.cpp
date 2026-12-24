@@ -3,6 +3,7 @@
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/os/process.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/ui/text.hpp"
 
@@ -456,6 +457,9 @@ namespace {
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the process has one stop
 std::atomic<int> g_stop_fd = -1;
+// A write to stdout said so: macOS tells it of a named pipe in no other way.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the process has one stdout
+std::atomic<bool> g_stdout_left = false;
 
 bool same_file(int a, int b) noexcept {
     struct stat one{};
@@ -506,6 +510,9 @@ bool write_all(int fd, std::string_view text) noexcept {
         // At most what a pipe that has room takes without blocking.
         const auto n = ::write(fd, text.data(), std::min<std::size_t>(text.size(), PIPE_BUF));
         if (n < 0 && errno != EINTR && errno != EAGAIN) {
+            if (errno == EPIPE && fd == STDOUT_FILENO) {
+                g_stdout_left = true;
+            }
             return false;
         }
         text.remove_prefix(n < 0 ? 0 : static_cast<std::size_t>(n));
@@ -518,8 +525,7 @@ void tell_stderr(std::string_view text) noexcept {
 }
 
 bool stdout_widowed() noexcept {
-    pollfd out{.fd = STDOUT_FILENO, .events = 0, .revents = 0};
-    return ::poll(&out, 1, 0) == 1 && (out.revents & POLLERR) != 0;
+    return g_stdout_left || os::reader_gone(STDOUT_FILENO);
 }
 
 std::string for_fd(int fd, std::string_view text) {

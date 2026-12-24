@@ -1,78 +1,73 @@
-<h1 align="center">lol</h1>
+<h1 align="center"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+<img alt="lol" src="docs/assets/logo-light.svg" height="110">
+</picture></h1>
 
 <p align="center"><strong>One line in. Merged pull requests out.</strong><br>
-A coding agent for the terminal that works without you: it plans, builds, tests, ships, and tells you what it did.<br>
-No permission prompts. If only you can decide something, it asks before its first change, then never again.</p>
+A coding agent for your terminal that finishes without you: it plans, writes, tests, opens the pull request, fixes what CI and reviewers find, and merges.</p>
 
 <p align="center">
-<a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/developerz-ai/lol/actions/workflows/ci.yml/badge.svg"></a>
-<img alt="C++23" src="https://img.shields.io/badge/C%2B%2B-23-00599C?logo=cplusplus">
-<a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+<a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/developerz-ai/lol/ci.yml?branch=main&label=CI"></a>
+<a href="https://github.com/developerz-ai/lol/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/developerz-ai/lol?label=release"></a>
+<a href="docs/guide/start.md"><img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue"></a>
+<a href="SECURITY.md#release-signing"><img alt="Releases are signed, with build provenance" src="https://img.shields.io/badge/releases-signed%20%2B%20provenance-blue"></a>
+<a href="docs/decisions/001-cpp23-single-binary.md"><img alt="Written in C++23" src="https://img.shields.io/badge/C%2B%2B-23-blue"></a>
+<a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+<a href="https://developerz.ai"><img alt="Maintained by developerz.ai" src="https://img.shields.io/badge/maintained%20by-developerz.ai-blue"></a>
 </p>
 
-> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+<p align="center"><a href="https://developerz-ai.github.io/lol/"><picture>
+<source media="(max-width: 600px)" srcset="docs/assets/demo-narrow.svg">
+<img src="docs/assets/demo.svg" width="809" alt="lol in a terminal: one line asks for discount codes in the checkout; two workers write the code and its tests, a pull request is opened, CI passes, it is merged, and the report says what was done, assumed and verified.">
+</picture></a><br>
+<sub>A real run of lol in a real terminal, with a script standing in for the models and for GitHub. Waiting is cut.</sub></p>
 
 ## Install
 ```bash
-curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh   # checks the signature (OpenSSL 3), then runs lol init
-lol "add discount codes to the checkout"                          # in any repo
+curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
+cd your-repo
+lol "add discount codes to the checkout"
 ```
-A key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY` is all the setup it needs. `lol init` adds any other OpenAI- or Anthropic-compatible URL, a router or a local server too.
+The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64) or macOS 15 or newer on Apple silicon, `git`, OpenSSL 3 (not on a Mac), [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
 
-**It has your rights**: it runs commands, pushes and merges as you, with no sandbox and no undo. Commit first, and read [what that means](SECURITY.md).
+**It has your rights.** It runs commands, pushes and merges as you: no permission prompts, no sandbox, no undo. Commit your work first, and read [what that means](SECURITY.md).
 
-**[The guide](docs/guide/README.md)**: [first task](docs/guide/start.md) · [big tasks](docs/guide/big-tasks.md) · [when you walk away](docs/guide/long-runs.md) · [models and cost](docs/guide/models-and-cost.md) · [when something goes wrong](docs/guide/trouble.md)
+**[The guide](docs/guide/README.md)**: [first task](docs/guide/start.md) · [big tasks](docs/guide/big-tasks.md) · [when you walk away](docs/guide/long-runs.md) · [models and cost](docs/guide/models-and-cost.md) · [scripts](docs/guide/scripts.md) · [when something goes wrong](docs/guide/trouble.md)
 
-## What it does with your line
-- **A small fix:** does it, tests it, ships it.
-- **A big goal:** writes a plan to `docs/plans/`, merges it as its own PR, then builds it part by part, with up to 4 workers at a time by default, each on its own files.
-- **A program of many large PRs:** one PR in flight per worktree, each with its own worker and proof. A run of three PRs of about 20k changed lines each, through 10 summaries of its history, is a test in the gate ([`tests/e2e/scale_test.cpp`](tests/e2e/scale_test.cpp), scripted model); `bin/soak` runs the same at 100k lines each, by hand.
+## What is different
+- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your line and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
+- **It doesn't need you there.** If only you can decide something, it asks before its first change, never after. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, `lol -c` does.
+- **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and merges only on green with no thread open. With no remote it stops at a commit.
+- **It splits big asks.** First a plan in your repo, then workers side by side, 4 at a time by default, each on its own files.
+- **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what).
+- **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
+- **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
-It ends when a judge finds proof for every item: a command that ran, and its exit code. An outage, a cut reply, a usage limit or a restart doesn't end it. With a GitHub remote it goes to the merge, through CI and review; without one, to a commit.
+Plain text is all you need. The five commands are for more control: `/planx` stops after the plan, `/feature` builds one, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
 
-```
- build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → ~<$1
- add discount codes and tax per countr… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
- ● worker:discou…   work/glm-5.4[200k]   write test_discount.py                   20s  13.3k · 6 t/s
- ● worker:tax.py    work/glm-5.4[200k]   write test_tax.py                        20s  13.2k · 5 t/s
-```
-All there is to watch: the stage, the task, one row per agent. (From a run on a demo project with a scripted model.) The terminal title shows the same, so 40 windows stay readable.
-
-## Five commands
-| | |
-|---|---|
-| *(plain text)* | the goal: plan if it is big, build, verify, ship |
-| `/planx` | stop after the plan, so you can read it |
-| `/feature` | build without a separate plan, or build a plan's directory |
-| `/init` | set up a repo for lol |
-| `/resume` | go on with an earlier session (`lol -c` from the shell) |
-| `/model` | pick the model, in words: `/model opus` |
-
-Plain words work too: "use planx", "with 4 agents", "workers on deepseek". In scripts, `lol -p "…"` runs one task and exits 0 when it is done and verified ([scripts](docs/guide/scripts.md), [CI](docs/guide/ci.md)).
-
-## Works with what you have
-- **Your providers, mixed.** Model names come live from each one. A strong model plans, a cheaper one builds, another family judges, when your providers have them ([who runs on what](docs/guide/models-and-cost.md#who-runs-on-what)).
-- **Your repo.** Reads the instructions, commands, subagents, skills and MCP servers of Claude Code, Codex, opencode, Cursor, Gemini & co. Its own state is `.claude/`, never a `.lol/` dir.
-- **Your scripts.** Flags, exit codes, `--json` events, config keys and `lol.db` upgrades only break in a major version ([decision 014](docs/decisions/014-v1-stability.md)).
+**Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL and one key. When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 
 ## Measured
-By `bench/run.sh` on the static v1.0.0 binary, 2026-12-19 ([`bench/baseline.json`](bench/baseline.json), [`bench/budgets.json`](bench/budgets.json)):
+By `bench/run.sh` on the v1.3.0 release binary, on a GitHub runner, 2026-12-23 ([the run](https://github.com/developerz-ai/lol/actions/runs/51316213842), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v` | 4.4 ms | 5 ms |
-| idle REPL | 14.3 MiB | 25 MiB |
-| six subagents streaming, with the programs lol starts | 56.2 MiB | 80 MiB |
-| binary, one static file | 16.3 MiB | 18 MiB |
-| first token | 31.9 ms | 10 ms, missed |
+| `lol -v`, from start to exit | 1.0 ms | 3 ms |
+| memory, waiting for you | 12.5 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 21.5 MiB | 40 MiB |
+| the one file to install | 16.7 MiB | 17 MiB |
+| first token, from a local test server | 9.8 ms | 10 ms |
 
-On real models: 5 small tasks on real repos, 5 passed without a message from a person, for $2.34 in all, one run each on GLM 5.1 ([record, 2026-12-16](evals/results/2026-12-16-lol-live-glm-5.1.md)). The comparison with Claude Code is built, not run.
+- **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
+- **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
+- **Against Claude Code:** not measured yet. The harness is built, the runs are not done.
 
-## Build from source
-```bash
-bin/setup && bin/check      # Linux, GCC 14+ or Clang 19+, CMake 3.28+, Ninja, Bun
-```
-Design: [`docs/idea/`](docs/idea/README.md) · prompts: [`prompts/`](prompts/) · skills: [`skills/`](skills/). Found a bug? `/bug` (or `lol bug`) writes a report without your code or prompts; you look at it and send it.
+## Limits
+Linux and macOS on Apple silicon only, pull requests only on GitHub, no spending limit unless you set one (`--max-cost 5`). What a command prints goes to your model's provider, secrets too.
 
-## License
+> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+
+## Contributing
+lol is maintained by [developerz.ai](https://developerz.ai)'s agents, with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
+
 [MIT](LICENSE)

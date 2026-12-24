@@ -28,6 +28,7 @@ namespace {
 
 constexpr std::array kFatalSignals{
     SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT};
+constexpr std::array kJobSignals{SIGCONT, SIGTSTP};
 
 // Process-wide restore state, read by signal handlers: only lock-free atomics and plain data
 // written before `armed` is set. `owned` is taken first, atomically, so two installs can never
@@ -40,6 +41,13 @@ struct RestoreState {
     int out = -1; // where the reset bytes go
     termios saved{};
     std::array<struct sigaction, kFatalSignals.size()> previous{};
+    std::array<struct sigaction, kJobSignals.size()> previous_job{};
+    bool alone = false; // lol leads the session: no shell that could take the terminal
+    std::atomic<std::size_t> taken{0};
+    // The modes lol had the terminal in last, `now` the latest (-1: none yet). One thread at a time
+    // writes, always a slot that `now` does not name, so a signal reads a whole one.
+    std::array<termios, 4> modes{};
+    std::atomic<int> now{-1};
 };
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables): signal handlers can only reach
@@ -145,6 +153,55 @@ void restore_at_exit() {
     restore_terminal(/*cut_off=*/true); // the guard's destructor did not run
 }
 
+// What a RawMode turns off, and the line editor (isocline's tty_init_raw) as well.
+constexpr tcflag_t kRawInput = BRKINT | ICRNL | INPCK | ISTRIP | IXON;
+constexpr tcflag_t kRawLocal = ECHO | ICANON | IEXTEN | ISIG;
+
+termios without(termios mode, tcflag_t input, tcflag_t local) noexcept {
+    mode.c_iflag &= ~input;
+    mode.c_lflag &= ~local;
+    mode.c_cflag |= CS8;
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    return mode;
+}
+
+void note_mode(const termios& mode) noexcept {
+    const auto next = (g_restore.now.load() + 1) % static_cast<int>(g_restore.modes.size());
+    g_restore.modes.at(static_cast<std::size_t>(next)) = mode;
+    g_restore.now.store(next);
+}
+
+// `kill -TSTP` stops lol, as `kill -STOP` does by itself; then `fg` or `bg` wakes it.
+// Async-signal-safe: tcgetpgrp(3), getpgrp(2), raise(3) and tcsetattr(3) only.
+void on_job(int sig) {
+    if (!g_restore.armed.load() || g_restore.alone) {
+        return; // nobody to wake it, and nothing else wrote to the terminal
+    }
+    const int kept = errno;
+    const auto front = ::tcgetpgrp(g_restore.fd);
+    if (sig == SIGTSTP || (front >= 0 && front != ::getpgrp())) {
+        // The signal that wakes it from here comes to this handler as well, and does the rest.
+        [[maybe_unused]] const auto stopped = ::raise(SIGSTOP);
+    } else {
+        if (const auto now = g_restore.now.load(); now >= 0) {
+            ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.modes.at(static_cast<std::size_t>(now)));
+        }
+        g_restore.taken.fetch_add(1);
+    }
+    errno = kept;
+}
+
+// The handlers there were before, the first `fatal` and `job` ones.
+void put_back(std::size_t fatal, std::size_t job) noexcept {
+    for (std::size_t i = 0; i < fatal; ++i) {
+        ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
+    }
+    for (std::size_t i = 0; i < job; ++i) {
+        ::sigaction(kJobSignals.at(i), &g_restore.previous_job.at(i), nullptr);
+    }
+}
+
 Error io_error(std::string_view what) {
     return Error{.code = Code::io,
                  .message = std::format(
@@ -175,6 +232,10 @@ std::expected<void, Error> FdSink::write(std::string_view bytes) {
     return {};
 }
 
+std::size_t FdSink::taken() const {
+    return g_restore.taken.load();
+}
+
 std::optional<Size> terminal_size(int fd) noexcept {
     winsize ws{};
     if (::ioctl(fd, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 || ws.ws_col == 0) {
@@ -184,7 +245,7 @@ std::optional<Size> terminal_size(int fd) noexcept {
 }
 
 std::expected<RawMode, Error> RawMode::enter(int fd) {
-    return change(fd, BRKINT | ICRNL | INPCK | ISTRIP | IXON, ECHO | ICANON | IEXTEN | ISIG);
+    return change(fd, kRawInput, kRawLocal);
 }
 
 std::expected<RawMode, Error> RawMode::quiet(int fd) {
@@ -201,6 +262,7 @@ std::expected<RawMode, Error> RawMode::quiet(int fd) {
     if (::tcsetattr(fd, TCSANOW, &now) != 0) {
         return std::unexpected(io_error("could not turn off the suspend key"));
     }
+    note_mode(now);
     return mode;
 }
 
@@ -211,15 +273,11 @@ std::expected<RawMode, Error> RawMode::change(int fd, tcflag_t input, tcflag_t l
         return std::unexpected(
             Error{.code = Code::not_tty, .message = "raw mode needs a terminal", .fix = ""});
     }
-    termios raw = saved;
-    raw.c_iflag &= ~input;
-    raw.c_lflag &= ~local;
-    raw.c_cflag |= CS8;
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
+    const auto raw = without(saved, input, local);
     if (::tcsetattr(fd, TCSANOW, &raw) != 0) {
         return std::unexpected(io_error("could not enter raw mode"));
     }
+    note_mode(raw);
     return RawMode{fd, saved};
 }
 
@@ -231,6 +289,7 @@ RawMode::~RawMode() {
     if (fd_ >= 0) {
         // Nothing to report to: restoring is all a destructor can do, and it is all it must do.
         ::tcsetattr(fd_, TCSANOW, &saved_);
+        note_mode(saved_);
     }
 }
 
@@ -251,13 +310,25 @@ std::expected<TerminalGuard, Error> TerminalGuard::install(int fd, int out) {
     struct sigaction fatal{};
     fatal.sa_sigaction = &on_fatal;
     fatal.sa_flags = SA_SIGINFO | SA_RESTART;
-    ::sigemptyset(&fatal.sa_mask);
+    sigemptyset(&fatal.sa_mask);
     for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
         if (::sigaction(kFatalSignals.at(i), &fatal, &g_restore.previous.at(i)) != 0) {
             const auto err = io_error("could not install a signal handler");
-            for (std::size_t k = 0; k < i; ++k) {
-                ::sigaction(kFatalSignals.at(k), &g_restore.previous.at(k), nullptr);
-            }
+            put_back(i, 0);
+            g_restore.owned.store(false);
+            return std::unexpected(err);
+        }
+    }
+
+    g_restore.alone = ::getsid(0) == ::getpgrp();
+    struct sigaction job{};
+    job.sa_handler = &on_job;
+    job.sa_flags = SA_RESTART;
+    sigemptyset(&job.sa_mask);
+    for (std::size_t i = 0; i < kJobSignals.size(); ++i) {
+        if (::sigaction(kJobSignals.at(i), &job, &g_restore.previous_job.at(i)) != 0) {
+            const auto err = io_error("could not install a signal handler");
+            put_back(kFatalSignals.size(), i);
             g_restore.owned.store(false);
             return std::unexpected(err);
         }
@@ -282,9 +353,7 @@ TerminalGuard::~TerminalGuard() {
     }
     drop_input(g_restore.fd);
     restore_terminal(/*cut_off=*/false);
-    for (std::size_t i = 0; i < kFatalSignals.size(); ++i) {
-        ::sigaction(kFatalSignals.at(i), &g_restore.previous.at(i), nullptr);
-    }
+    put_back(kFatalSignals.size(), kJobSignals.size());
     g_restore.owned.store(false); // only now may another guard take the record
 }
 
@@ -306,6 +375,16 @@ Blocking::~Blocking() {
 
 void TerminalGuard::title_pushed(bool pushed) noexcept {
     g_restore.title_pushed.store(pushed);
+}
+
+EditorMode::EditorMode() noexcept {
+    const auto now = g_restore.now.load();
+    before_ = now >= 0 ? g_restore.modes.at(static_cast<std::size_t>(now)) : g_restore.saved;
+    note_mode(without(before_, kRawInput, kRawLocal));
+}
+
+EditorMode::~EditorMode() {
+    note_mode(before_);
 }
 
 namespace {

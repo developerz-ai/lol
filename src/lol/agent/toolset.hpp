@@ -66,6 +66,8 @@ public:
 private:
     // Both take a tool's own name, in any case and with any separators.
     [[nodiscard]] bool visible(std::string_view name) const;
+    // Is it in defs(), by just this name? What nearly every call is, and needs no list of them all.
+    [[nodiscard]] bool offers(std::string_view name) const;
     [[nodiscard]] const LocalTool* local(std::string_view name) const;
     [[nodiscard]] CallOutcome refusal(const provider::ToolCall& call,
                                       std::span<const std::string> callable) const;

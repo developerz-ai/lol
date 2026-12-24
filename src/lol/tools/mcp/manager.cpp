@@ -56,6 +56,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
         std::string reason;
         std::shared_ptr<Client> client;
         std::vector<ToolDef> tools;
+        std::vector<std::string> dropped;
         bool from_cache = false;
         bool connecting = false;
         bool ever_connected = false;
@@ -310,6 +311,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                     s.state = State::ready;
                     s.reason.clear();
                     s.tools = std::move(hs->tools);
+                    s.dropped = std::move(hs->dropped);
                     s.from_cache = false;
                     s.failures = 0;
                     s.ever_connected = true;
@@ -400,6 +402,7 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
                 if (listed) {
                     // The gateway's next list or describe sees the new list.
                     it->second.tools = std::move(listed->tools);
+                    it->second.dropped = std::move(listed->dropped);
                     if (self->cache != nullptr) {
                         self->cache->put(it->second.hash, serialize_tools(it->second.tools));
                     }
@@ -702,7 +705,8 @@ struct Manager::Impl : std::enable_shared_from_this<Manager::Impl> {
             if (const auto it = self->servers.find(name); it != self->servers.end()) {
                 out.push_back(Listed{.id = it->second.id,
                                      .state = self->state_of(it->second),
-                                     .tools = it->second.tools});
+                                     .tools = it->second.tools,
+                                     .dropped = it->second.dropped});
             }
         }
         std::ranges::sort(out, {}, &Listed::id);

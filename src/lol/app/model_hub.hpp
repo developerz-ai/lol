@@ -41,6 +41,11 @@ struct ModelRef {
 
 [[nodiscard]] std::optional<ModelRef> split_ref(std::string_view ref);
 
+// The prompt size from which every token of a request to this model costs at least half as much
+// again (Claude Haiku 5.5: five times, from 100k; GPT: twice, from 272k), as its price list says;
+// 0 = none worth compacting for, or the key pays a flat plan.
+[[nodiscard]] std::int64_t dear_from(const provider::ModelInfo& model);
+
 // "glm 5.1, then openrouter/z-ai/glm-5.1 then kimi" → the names in order (decision 016): the
 // first is the model, the rest stand in for it. Text without "then" is one name. Views into
 // `text`.
@@ -58,8 +63,9 @@ struct HubDeps {
     bool priced_only = false;
     agent::Observer* observer = nullptr; // told when a provider is down and when it is back
     std::function<void()> on_new_key{};  // the resolver holds a value the scrubber must learn
-    // The list used for this provider is too old, or it is a gateway whose pool status nobody has
-    // read: the owner calls refresh() when it suits, and no call waits for either.
+    // The list used for this provider is too old, or what is left on its account (a credit, a
+    // gateway's pool) was last read a while ago: the owner calls refresh() when it suits, and no
+    // call waits for either.
     std::function<void(const std::string& provider)> on_stale{};
     std::vector<config::Fallback> fallbacks{}; // the config's [fallback] table
     // Uniform in [0, 1): spreads the retry waits of a hive that failed together. Empty: a fresh
@@ -100,8 +106,8 @@ public:
     // As provider::Catalog::models, with how old the list is.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
     listing(std::string_view provider_name);
-    // Asks the provider again when its list is too old, and a gateway for its pool status when
-    // on_stale said it is unread.
+    // Asks the provider again when its list is too old, and what is left on its account when that
+    // was read minutes ago.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
     refresh(std::string_view provider_name);
 
@@ -157,8 +163,11 @@ private:
     // waited for. True without a cap.
     boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref,
                                                                          bool alone);
-    // A gateway's GET /v1/providers into the fuel gauge; a failure is logged, never fatal.
-    boost::asio::awaitable<void> read_pool(const provider::Endpoint& endpoint);
+    // What is left on the provider's account into the fuel gauge (provider::read_account); a
+    // failure is logged, never fatal.
+    boost::asio::awaitable<void> read_account(const provider::Endpoint& endpoint);
+    // It tells that, and was last asked minutes ago.
+    [[nodiscard]] bool account_due(std::string_view provider_name) const;
 
     // The providers, the chains over them and their generation, published as one: a request
     // reads one snapshot, never providers of one config and chains of another.
@@ -193,6 +202,7 @@ private:
         std::string model{};
         bool reasons = false;
         std::optional<provider::ThinkingForm> thinking_form{};
+        std::string stands_for{};
     };
 
     // `ref` looked up, then connected as `snap` has it; the error names it.
@@ -266,7 +276,8 @@ private:
     std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
-    std::set<std::string, std::less<>> unread_pools_; // gateways refresh() asks for their pool
+    // Providers that say what is left on their account → when they were last asked.
+    std::map<std::string, provider::SystemTime, std::less<>> accounts_;
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
     Relay relay_;

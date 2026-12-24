@@ -8,6 +8,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/regex.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <csignal>
 #include <format>
 #include <future>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -58,6 +60,20 @@ private:
 
 milliseconds watch_period(milliseconds silence) {
     return std::clamp(silence / 4, milliseconds(10), milliseconds(1000));
+}
+
+// CI=1 alone ends no `jest --watch`: it keeps a script such as react-scripts from adding the flag.
+constexpr std::string_view kWatchMode =
+    ". It looks like a watch mode, which ends only when it is stopped: run it once, without its "
+    "--watch flag, or as `CI=1 <command>` where a script adds the flag itself (react-scripts)";
+
+// A command, or what it printed: a watch flag, react-scripts' test runner, or a program's own word
+// that it waits for an edit.
+bool watches(std::string_view text) {
+    static const boost::regex kSigns(R"(--watch(?:All)?(?:=true)?(?![\w=-])|\breact-scripts test\b)"
+                                     R"(|\b(?:watching|waiting) for (?:file )?changes\b)",
+                                     boost::regex::perl | boost::regex::icase);
+    return boost::regex_search(text.begin(), text.end(), kSigns);
 }
 
 } // namespace
@@ -184,13 +200,17 @@ asio::awaitable<void> Job::watch_silence() {
             continue;
         }
         const auto seconds = [](auto time) { return std::chrono::duration<double>(time).count(); };
-        co_await do_kill(
+        auto reason =
             works ? std::format("silence {} s without new output, at work all along: a loop that "
                                 "never ends, or a larger silence_ms is needed",
                                 seconds(spec_.silence * kWorkingSilences))
                   : std::format("silence {} s without new output, and idle: stuck, or waiting "
                                 "longer than silence_ms allows",
-                                seconds(spec_.silence)));
+                                seconds(spec_.silence));
+        if (watches(spec_.command) || watches(output_.render())) {
+            reason += kWatchMode;
+        }
+        co_await do_kill(std::move(reason));
     }
 }
 

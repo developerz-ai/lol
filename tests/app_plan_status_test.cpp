@@ -4,13 +4,22 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <format>
 #include <fstream>
 #include <latch>
+#include <random>
+#include <ranges>
 #include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using lol::app::PlanStatusFacts;
 using lol::app::with_mechanics;
@@ -309,4 +318,208 @@ TEST_CASE("plan status: a proof is written once, whatever its lines, escapes or 
     // A flow list that never closes is left as written: nothing appended makes it worse.
     const std::string broken = "evidence: [\"a → exit 0\",\nworks: []\n";
     CHECK(with_mechanics(broken, facts) == broken);
+}
+
+TEST_CASE("plan status: a done slice counts as a whole one, whether or not its percent is written",
+          "[app][plan_status]") {
+    // Failure first: `percent: 0` beside `status: complete`.
+    const auto out = with_mechanics("status: in_progress\n"
+                                    "percent: 50\n"
+                                    "slices:\n"
+                                    "  - { file: 01-a.md, status: done }\n"
+                                    "  - { file: 02-b.md, status: complete }\n",
+                                    {});
+    CHECK(out.contains("\npercent: 100\n"));
+    CHECK(out.contains("status: complete\n"));
+}
+
+TEST_CASE("plan status: a slice is named by its whole name, not by a part of another's",
+          "[app][plan_status]") {
+    PlanStatusFacts facts;
+    facts.todo = {TodoItem{.text = "docs/plans/2026/12/23/105-api/01-db.md: the tables",
+                           .status = TodoStatus::done},
+                  TodoItem{.text = "02-ui-tests", .status = TodoStatus::done}};
+    // Failure first: 05-api was done by the plan's directory, 02-ui by another slice.
+    const auto out =
+        with_mechanics("slices:\n"
+                       "  - { file: 01-db.md, status: not_started, percent: 0 }\n"
+                       "  - { file: 02-ui.md, status: not_started, percent: 0 }\n"
+                       "  - { file: 02-ui-tests.md, status: not_started, percent: 0 }\n"
+                       "  - { file: 05-api.md, status: not_started, percent: 0 }\n",
+                       facts);
+    CHECK(out.contains("{ file: 01-db.md, status: done, percent: 100 }"));
+    CHECK(out.contains("{ file: 02-ui.md, status: not_started, percent: 0 }"));
+    CHECK(out.contains("{ file: 02-ui-tests.md, status: done, percent: 100 }"));
+    CHECK(out.contains("{ file: 05-api.md, status: not_started, percent: 0 }"));
+}
+
+TEST_CASE("plan status: evidence is added as deep as what is there: anything else is no YAML",
+          "[app][plan_status]") {
+    for (const std::string indent : {"", "    "}) {
+        const auto out = with_mechanics("evidence:\n" + indent + "- \"make lint\"\nworks: []\n",
+                                        {.evidence = {"make test"}});
+        CHECK(out == "evidence:\n" + indent + "- \"make lint\"\n" + indent +
+                         "- \"make test\"\nworks: []\n");
+    }
+    // `null` is an empty list to YAML, and nothing can stand under it.
+    CHECK(with_mechanics("evidence: null\n", {.evidence = {"make test"}}) ==
+          "evidence:\n  - \"make test\"\n");
+    CHECK(with_mechanics("prs: ~\n", {.prs = {{.number = 7, .state = "open"}}}) ==
+          "prs:\n  - { number: 7, state: open }\n");
+}
+
+TEST_CASE("plan status: a merged PR stays merged, and a plan with a PR open is not complete",
+          "[app][plan_status]") {
+    constexpr std::string_view kLanded = "status: complete\n"
+                                         "percent: 100\n"
+                                         "slices:\n"
+                                         "  - { file: 01-a.md, status: done, percent: 100 }\n"
+                                         "prs:\n"
+                                         "  - { number: 7, state: merged }\n";
+    // The ledger of a later run, which has not read the PR yet.
+    CHECK(with_mechanics(kLanded, {.prs = {{.number = 7}}}) == kLanded);
+    // Failure first: ticked before its PR was opened, the plan was complete for good.
+    const auto more = with_mechanics(kLanded, {.prs = {{.number = 8, .state = "open"}}});
+    CHECK(more.contains("status: in_progress\n"));
+    CHECK(with_mechanics(more, {.prs = {{.number = 8, .state = "merged"}}})
+              .contains("status: complete\n"));
+}
+
+namespace {
+
+// One plan as a model may have written it, and a run that works on it: its todo list and its PRs
+// move on at random, forward only, as the tools report them.
+class PlanWalk {
+public:
+    explicit PlanWalk(std::uint32_t seed) : rng_(seed) {
+        const bool block = pick(3) != 0;
+        const std::string dash = std::array{"- ", "  - ", "    - "}.at(pick(3));
+        yml_ =
+            "plan: 101-x\ntitle: \"it's: [a] # plan\"\nstatus: not_started  # by lol\npercent: 0\n";
+        yml_ += block ? "slices:\n" : "slices: [";
+        for (std::size_t i = 0; i < kSlices; ++i) {
+            const auto row = std::format("{{ file: {}, status: not_started{} }}",
+                                         kFiles.at(i),
+                                         pick(2) == 0 ? ", percent: 0" : "");
+            yml_ += block ? dash + row + "\n" : (i == 0 ? "" : ", ") + row;
+        }
+        yml_ += block ? "" : "]\n";
+        yml_ += std::array{"prs: []\n", "prs:\n", "", "prs: null\n"}.at(pick(4));
+        yml_ += std::array{"evidence: []\n", "evidence: [\"make a\"]\n", ""}.at(pick(3));
+        if (pick(2) == 0 && !yml_.contains("evidence")) {
+            yml_ += "evidence:\n" + dash + "\"make a\"  \n";
+        }
+        yml_ += std::string{kProse};
+        for (const auto* file : kFiles) {
+            facts_.todo.push_back({.text = std::format("docs/plans/105-api/{}: do it", file)});
+        }
+    }
+
+    void step() {
+        switch (pick(4)) {
+        case 0: {
+            auto& item = facts_.todo.at(pick(kSlices));
+            item.status =
+                item.status == TodoStatus::pending ? TodoStatus::in_progress : TodoStatus::done;
+            break;
+        }
+        case 1:
+            facts_.prs.push_back({.number = static_cast<int>(facts_.prs.size()) + 7,
+                                  .base = "main",
+                                  .state = "open",
+                                  .ci = "blocked: billing"});
+            break;
+        case 2:
+            if (!facts_.prs.empty()) {
+                auto& pr = facts_.prs.at(pick(facts_.prs.size()));
+                pr.state = pr.state == "merged" || pick(4) != 0 ? "merged" : "closed";
+            }
+            break;
+        default:
+            facts_.evidence.push_back(kCommands.at(pick(kCommands.size())));
+        }
+        yml_ = with_mechanics(yml_, facts_);
+        check();
+    }
+
+    [[nodiscard]] const std::string& yml() const { return yml_; }
+
+private:
+    static constexpr std::size_t kSlices = 3;
+    static constexpr std::array<const char*, kSlices> kFiles{"01-db.md", "02-ui.md", "05-api.md"};
+    static constexpr std::array<const char*, 4> kCommands{
+        "make test", "echo \"a, b\" # c", "it's: [x]", "a\nb"};
+    static constexpr std::string_view kProse = "works:\n  - \"prose: stays\"\nnext_step: \"p\"\n";
+
+    std::size_t pick(std::size_t n) {
+        return std::uniform_int_distribution<std::size_t>{0, n - 1}(rng_);
+    }
+
+    [[nodiscard]] std::size_t times(std::string_view what) const {
+        std::size_t n = 0;
+        for (auto at = yml_.find(what); at != yml_.npos; at = yml_.find(what, at + 1)) {
+            ++n;
+        }
+        return n;
+    }
+
+    void check() {
+        INFO(yml_);
+        REQUIRE(with_mechanics(yml_, facts_) == yml_); // learned once
+        REQUIRE(yml_.contains("\n" + std::string{kProse}));
+        std::size_t done = 0;
+        for (std::size_t i = 0; i < kSlices; ++i) {
+            const bool is = facts_.todo[i].status == TodoStatus::done;
+            done += is ? 1U : 0U;
+            REQUIRE(yml_.contains(std::format("{{ file: {}, status: done", kFiles.at(i))) == is);
+        }
+        bool all_landed = facts_.prs.empty();
+        for (const auto& pr : facts_.prs) {
+            REQUIRE(times(std::format("{{ number: {}, state: {}", pr.number, pr.state)) == 1);
+            all_landed = all_landed || pr.state == "merged";
+        }
+        all_landed = all_landed && std::ranges::none_of(facts_.prs, [](const auto& pr) {
+                         return pr.state == "open";
+                     });
+        REQUIRE(yml_.contains("\nstatus: complete  # by lol\n") == (done == kSlices && all_landed));
+        for (const auto& e : {std::pair{"make test", "\"make test\""},
+                              std::pair{"a\nb", "\"a\\nb\""},
+                              std::pair{"it's: [x]", "\"it's: [x]\""}}) {
+            REQUIRE(times(e.second) == (std::ranges::contains(facts_.evidence, e.first) ? 1 : 0));
+        }
+        // One list is one depth: anything else is no YAML.
+        std::string key;
+        std::string depth;
+        for (const auto part : std::views::split(yml_, '\n')) {
+            const std::string_view line{part};
+            const auto text = line.find_first_not_of(' ');
+            if (text == line.npos) {
+                continue;
+            }
+            if (line[text] == '-') {
+                REQUIRE((depth.empty() || depth == std::format("{}:{}", key, text)));
+                depth = std::format("{}:{}", key, text);
+            } else if (text == 0) {
+                key = line.substr(0, line.find(':'));
+                depth.clear();
+            }
+        }
+    }
+
+    std::mt19937 rng_;
+    std::string yml_;
+    PlanStatusFacts facts_;
+};
+
+} // namespace
+
+TEST_CASE("plan status: whatever order things happen in, the file says what is and stays YAML",
+          "[app][plan_status]") {
+    for (std::uint32_t seed = 1; seed <= 400; ++seed) {
+        INFO("seed " << seed);
+        PlanWalk walk(seed);
+        for (int i = 0; i < 25; ++i) {
+            walk.step();
+        }
+    }
 }

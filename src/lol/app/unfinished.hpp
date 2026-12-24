@@ -4,6 +4,7 @@
 #include "lol/agent/commands.hpp"
 #include "lol/agent/pr_ledger.hpp"
 #include "lol/app/run_facts.hpp"
+#include "lol/app/sent.hpp"
 #include "lol/app/so_far.hpp"
 #include "lol/guards/user_work.hpp"
 #include "lol/tools/state.hpp"
@@ -54,6 +55,7 @@ struct Unfinished {
 struct WorkState {
     std::optional<Unfinished> run;
     std::vector<tools::TodoItem> todo;
+    Sent sent{}; // what the stored messages were last sent behind
 };
 
 [[nodiscard]] std::string to_json(const WorkState& state);

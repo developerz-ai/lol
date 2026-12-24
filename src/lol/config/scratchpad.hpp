@@ -2,6 +2,7 @@
 
 #include "lol/config/error.hpp"
 #include "lol/config/fd.hpp"
+#include "lol/os/places.hpp"
 
 #include <array>
 #include <cstddef>
@@ -15,10 +16,10 @@
 namespace lol::config {
 
 // Where every session's scratchpad lives (docs/idea/07-storage.md § Where):
-// `<tmp>/lol-<uid>/scratchpad`, `/tmp` but in tests. Never $TMPDIR: whoever owns that directory
-// could swap our entry in it. The uid, because a shared `/tmp/lol` could be made, or symlinked,
-// by another user first. Pure: creates nothing.
-[[nodiscard]] std::filesystem::path scratchpads_root(const std::filesystem::path& tmp = "/tmp");
+// `<tmp>/lol-<uid>/scratchpad`, the machine's /tmp but in tests. Never $TMPDIR: whoever owns that
+// directory could swap our entry in it. The uid, because a shared `/tmp/lol` could be made, or
+// symlinked, by another user first. Pure: creates nothing.
+[[nodiscard]] std::filesystem::path scratchpads_root(const std::filesystem::path& tmp = os::kTmp);
 
 // What every scratchpad of a session starts with: `<hash of lol_dir>-<session>`. The hash,
 // because session ids are per lol.db: a second home (a test's, a HOME=… run) must never empty

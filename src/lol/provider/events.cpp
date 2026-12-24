@@ -2,6 +2,8 @@
 
 #include <boost/json/parse.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <ranges>
 #include <utility>
 #include <vector>
@@ -70,6 +72,10 @@ void Assembler::close_call(Call& call) {
     if (!ec && parsed.is_object()) {
         tool.args = std::move(parsed.get_object());
     } else {
+        // Blanks at the end say nothing, and a model that ran on in them left kilobytes, which
+        // every later request would carry. One stays where there is nothing else: without
+        // raw_args the call would be one that asks for no arguments, and run.
+        raw.erase(std::max(raw.find_last_not_of(" \t\r\n") + 1, std::size_t{1}));
         tool.raw_args = std::move(raw);
     }
 }

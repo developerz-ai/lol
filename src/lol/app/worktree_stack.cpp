@@ -243,6 +243,21 @@ std::expected<void, Error> may_merge(const fs::path& tree,
                 std::format("{} has uncommitted changes: {} not merged in", tree.string(), base),
             .fix = "commit them, then merge the base"});
     }
+    // In the middle of a rebase or a bisect: the merge would become a part of the one, and be on no
+    // branch once the other ends.
+    auto branch = git_ok(run, tree, {"branch", "--show-current"});
+    if (!branch) {
+        return std::unexpected(branch.error());
+    }
+    if (trim(*branch).empty()) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("{} not merged into {}: it is on no branch (a rebase or a "
+                                         "bisect is open there?)",
+                                         base,
+                                         tree.string()),
+                  .fix = "finish it, then merge the base"});
+    }
     if (merge_head(tree, run)) {
         return std::unexpected(Error{
             .exit = Exit::stopped,

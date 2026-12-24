@@ -30,8 +30,6 @@ using worktrees::trim;
 
 namespace {
 
-constexpr std::string_view kTrash = ".trash";
-
 // The first file in the ignored `rel` (a dir ends with '/') that nothing proves is no only copy;
 // nullopt when every file in it is proven.
 std::optional<std::string>
@@ -49,12 +47,6 @@ lost_ignored(const fs::path& tree, std::string_view rel, Evidence& evidence) {
         (void)look(fs::path{rel});
     }
     return lost;
-}
-
-bool is_merged_head(const PruneOptions& options, std::string_view head) {
-    return std::ranges::any_of(options.merged_heads, [&](const std::string& h) {
-        return h.size() >= 7 && head.starts_with(h);
-    });
 }
 
 // The tracked files of `tree` whose changes no status shows: assume-unchanged or skip-worktree.
@@ -142,20 +134,18 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     if (options.in_use && options.in_use(wt.path)) {
         return std::optional<std::string>{"a live session holds it"};
     }
-    bool ancestor = false;
-    if (base) {
-        auto merged = worktrees::is_ancestor(run, repo_root, wt.head, *base);
-        if (!merged) {
-            return std::unexpected(merged.error());
-        }
-        ancestor = *merged;
+    if (!base) {
+        return std::optional<std::string>{std::format("{} is not merged", wt.branch)};
     }
-    const bool forge = is_merged_head(options, wt.head);
-    if (!ancestor && !forge) {
+    const auto merged = worktrees::landed(run, repo_root, wt.head, *base);
+    if (!merged) {
+        return std::unexpected(merged.error());
+    }
+    if (!*merged) {
         return std::optional<std::string>{
-            std::format("{} is not merged{}", wt.branch, base ? " into " + *base : "")};
+            std::format("{} is not merged into {}", wt.branch, *base)};
     }
-    if (!forge && !worktrees::has_own_commits(wt.path, wt.branch, run)) {
+    if (!worktrees::has_own_commits(wt.path, wt.branch, run)) {
         return std::optional<std::string>{std::format(
             "{} has no commits of its own yet: work not started is not merged", wt.branch)};
     }
@@ -197,19 +187,6 @@ struct PruneScope {
     const RunCommand& run;
 };
 
-// The name of the worktree at `path` in the trash is free again: a new `lol -w <name>` starts a
-// fresh lol/<name>, while this one keeps its work, and its reflog, on lol/trash/<secs>-<name>.
-void free_name(const PruneScope& at, const fs::path& path, const std::string& branch) {
-    const auto trashed = path.filename().string(); // <secs>-<name>
-    if (branch != "lol/" + trashed.substr(trashed.find('-') + 1)) {
-        return; // done, or a branch of the user's
-    }
-    if (auto renamed = git_ok(at.run, at.root, {"branch", "-m", branch, "lol/trash/" + trashed});
-        !renamed) {
-        log::warn("worktrees: {}", renamed.error().message);
-    }
-}
-
 // Moves a worktree that is safe to lose into the trash: its new path, or why it stays.
 std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt) {
     const auto held = worktrees::lock_unless_live(
@@ -248,6 +225,13 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
     const auto secs =
         std::chrono::duration_cast<std::chrono::seconds>(at.options.now.time_since_epoch()).count();
     const auto to = at.trash / std::format("{}-{}", secs, wt.path.filename().string());
+    // Under the lock of whoever opens one: it would look for this one's directory, or its branch,
+    // in the middle of the move.
+    const auto opening = worktrees::lock_unless_live(tools::UniqueFd(
+        ::open(at.trash.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+    if (!opening) {
+        return std::unexpected("another lol opens a worktree right now");
+    }
     if (auto reason = worktrees::in_use_now(wt.path, wt.head, at.run)) {
         return std::unexpected(std::move(*reason));
     }
@@ -256,7 +240,7 @@ std::expected<fs::path, std::string> quarantine(const PruneScope& at, Listed wt)
         !moved) {
         return std::unexpected(moved.error().message); // another prune may have moved it first
     }
-    free_name(at, to, wt.branch);
+    worktrees::free_name(at.root, to, wt.branch, at.run);
     return to;
 }
 
@@ -275,7 +259,7 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
     }
     const auto home = root / ".claude" / "worktrees";
     const PruneScope at{.root = root,
-                        .trash = home / std::string{kTrash},
+                        .trash = home / std::string{worktrees::kTrash},
                         .base = worktrees::base_ref(root, options.base, run),
                         .options = options,
                         .run = run};
@@ -288,7 +272,8 @@ prune_worktrees(const fs::path& repo_root, const PruneOptions& options, const Ru
     };
     for (const auto& wt : *listed) {
         if (wt.path.parent_path() == at.trash) {
-            free_name(at, wt.path, wt.branch); // a kill may have come between the move and this
+            // A kill may have come between the move and this.
+            worktrees::free_name(root, wt.path, wt.branch, run);
             if (auto done = worktrees::empty_trashed(root, wt.path, options, run)) {
                 log::info("worktrees: {} is gone from the trash: {}", wt.path.string(), *done);
                 report.emptied.push_back(wt.path);

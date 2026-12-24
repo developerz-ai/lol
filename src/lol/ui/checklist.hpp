@@ -31,6 +31,10 @@ struct CheckGroup {
 
 // NOLINTEND(readability-redundant-member-init)
 
+// `2 of 6 done, 1 dropped`; with nothing open `1 done, 3 dropped`: `1 of 1` would read as all of
+// it.
+[[nodiscard]] std::string done_of(std::size_t done, std::size_t of, std::size_t dropped);
+
 // Every item (`whole`), or short: finished groups in one line, and from 12 lines on the later ones
 // too. No group: no line.
 [[nodiscard]] std::vector<std::string>

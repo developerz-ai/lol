@@ -197,13 +197,20 @@ void Report::add(std::string said) {
     whole_ = whole_ || report;
 }
 
-void Report::rewrite(std::string said) {
+void Report::rewrite(std::string said, std::span<const std::string> gaps) {
     if (!is_final_report(said)) {
         return;
     }
+    const auto in_a_gap = [&](std::string_view name) {
+        return std::ranges::any_of(gaps, [&](const std::string& gap) {
+            return std::ranges::contains(left_out(said, gap), name);
+        });
+    };
     std::string names; // PRs and variables: the user acts on those
     for (const auto name : left_out(said, text_)) {
-        if (name.starts_with('#') || (name.contains('_') && !name.contains('.'))) {
+        // The `#25` of a gap is a call of the run, which nobody can look up.
+        if ((name.starts_with('#') && !in_a_gap(name)) ||
+            (name.contains('_') && !name.contains('.'))) {
             names += std::format("{}{}", names.empty() ? "" : ", ", name);
         }
     }

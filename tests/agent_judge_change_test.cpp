@@ -1,13 +1,16 @@
 #include "lol/agent/change_shown.hpp"
 #include "lol/agent/judge.hpp"
+#include "lol/tools/web/look.hpp"
 
 #include "support/agent_fakes.hpp"
 
+#include <boost/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // What the judge is shown of the work itself, and that it holds a run to the user's words.
@@ -82,6 +85,103 @@ TEST_CASE("evidence: the judge reads what the run changed, new tests by name", "
     CHECK(text.contains("  | +    sh('python3 server.py')\n")); // short: how it goes in is seen
     CHECK(text.contains("--- page.html (new)\n"));
     CHECK(text.contains("  | +<h1>Notes</h1>\n"));
+}
+
+TEST_CASE("evidence: a call that does not look at the tree is never stale, nor news once more",
+          "[agent][judge]") {
+    CommandLog log;
+    const auto page = [&log] {
+        log.record({.agent = "main",
+                    .command = R"({"url":"https://example.com/spec"})",
+                    .epoch = log.epoch(),
+                    .of_tree = false,
+                    .tool = "web",
+                    .output = "a feed has a version"});
+    };
+    page();
+    log.record({"main", "make test", 0, log.epoch()});
+    const auto facts = log.facts();
+    log.note_change();
+    page();
+    CHECK(log.facts() == facts);
+    REQUIRE(log.prove("the version is right", 1) == CommandLog::Proved::first);
+
+    Evidence ev;
+    ev.commands = log.shown(kEvidenceCommands);
+    ev.proofs = log.proofs();
+    ev.epoch = log.epoch();
+    const auto text = ev.render();
+    CHECK(text.contains("make test → exit 0 (stale: files were edited after it ran)"));
+    CHECK(text.contains("- #1 [main] web {\"url\":\"https://example.com/spec\"} → ok\n"));
+    CHECK(text.contains(
+        "- item \"the version is right\": #1 [main] web {\"url\":\"https://example.com/spec\"} "
+        "→ ok\n"));
+}
+
+// Seen: "rows untouched" in a report, after the run had added and deleted rows in the user's own
+// database. git ignores it, so no diff shows that.
+TEST_CASE("evidence: a data file that changed is shown to the judge, and is a new fact",
+          "[agent][judge]") {
+    Evidence ev;
+    const auto before = ev.fingerprint();
+    CHECK_FALSE(ev.render().contains("Data files"));
+    ev.data = "data/todo.db";
+    CHECK(ev.render().contains("\nData files in the checkout, also ones git ignores, that changed "
+                               "while the run worked (lol compared them):\ndata/todo.db\n"));
+    CHECK(ev.fingerprint() != before);
+}
+
+// Seen: "no remote, nothing to push" in a report, one commit ahead of origin/main, and met.
+TEST_CASE("evidence: a commit that no remote has is shown to the judge, and is a new fact",
+          "[agent][judge]") {
+    Evidence ev;
+    const auto before = ev.fingerprint();
+    ev.unpushed = "Committed, not pushed: 04af8fc (main, origin).";
+    CHECK(ev.render().contains("\nCommitted, not pushed: 04af8fc (main, origin).\n"));
+    CHECK(ev.fingerprint() != before);
+}
+
+// Seen: "no call looked at CI after the push" of a run whose origin was a directory. It then
+// reported a green CI that nothing had shown.
+TEST_CASE("evidence: a remote that no forge serves is said, so nobody looks for its CI",
+          "[agent][judge]") {
+    Checkout repo;
+    CommandLog log;
+    log.record({"main", "git push origin main", 0});
+    const auto states = [&] {
+        return run_co(
+                   [](Checkout& c, CommandLog& l) -> asio::awaitable<Evidence> {
+                       EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+                       co_return co_await ev.collect("done", l, "goal");
+                   },
+                   repo,
+                   log)
+            .pr_states;
+    };
+    CHECK(states() == "none: this repository has no remote, so there is no PR and no CI");
+    repo.sh("git remote add origin ../origin.git");
+    CHECK(states() == "none: origin is a repository by path, so there is no PR and no CI");
+}
+
+TEST_CASE("evidence: a forge that does not answer is unavailable, never no forge",
+          "[agent][judge]") {
+    const TempDir dir;
+    FakeShell shell;
+    shell.on("git diff", 0, "");
+    shell.on("git status", 0, "");
+    shell.on("command -v gh", 1, "error connecting to api.github.com\n");
+    shell.on("git remote -v", 0, "origin\thttps://github.com/acme/app.git (fetch)\n");
+    CommandLog log;
+    log.record({"main", "git push origin main", 0});
+    const auto ev = run_co(
+        [](FakeShell& sh, const TempDir& d, CommandLog& l) -> asio::awaitable<Evidence> {
+            EvidenceCollector c(sh, d.path(), "abc");
+            co_return co_await c.collect("done", l, "goal");
+        },
+        shell,
+        dir,
+        log);
+    CHECK(ev.pr_states == "unavailable: exit 1: error connecting to api.github.com");
 }
 
 TEST_CASE("evidence: the user's own uncommitted work is not shown as the run's change",
@@ -263,7 +363,7 @@ TEST_CASE("verdict: a run is not sent back for a wish of the agent's own", "[age
     const std::string_view goal = "a page with the totals";
     const auto left = [&](std::vector<std::string> gaps, std::vector<std::size_t> wishes) {
         return without_wishes(
-            Verdict{.gaps = std::move(gaps), .wishes = std::move(wishes)}, goal, items);
+            Verdict{.gaps = std::move(gaps), .wishes = std::move(wishes)}, goal, items, {});
     };
     const auto done = left({"item 2: bind to the network", "\"it opens on a phone\": try it"}, {2});
     CHECK(done.met);
@@ -284,11 +384,243 @@ TEST_CASE("verdict: a run is not sent back for a wish of the agent's own", "[age
         "items": [{"item": 1, "asked": "the totals", "call": 0}, {"item": 2, "asked": ""},
                   {"item": 3, "asked": "the totals", "call": null}]})");
     REQUIRE(open);
-    const auto unproved = without_wishes(*open, goal, items);
+    const auto unproved = without_wishes(*open, goal, items, {});
     CHECK_FALSE(unproved.met);
     CHECK(unproved.gaps ==
           std::vector<std::string>{"item 1: no call proves it", "item 3: no call proves it"});
 
     const auto waits = Verdict{.gaps = {"item 2: see its result"}, .wait = true, .wishes = {2}};
-    CHECK_FALSE(without_wishes(waits, goal, items).met);
+    CHECK_FALSE(without_wishes(waits, goal, items, {}).met);
+}
+
+namespace {
+
+// A judge's answer to a run, as lol takes it.
+Verdict held(std::string_view goal,
+             const std::vector<std::string>& items,
+             boost::json::array said, // of the items
+             const std::vector<std::string>& gaps,
+             const Evidence& evidence = {}) {
+    const boost::json::object reply{{"items", std::move(said)},
+                                    {"gaps", boost::json::value_from(gaps)},
+                                    {"verdict", "not_met"}};
+    auto verdict = parse_verdict(boost::json::serialize(reply));
+    REQUIRE(verdict);
+    return without_wishes(std::move(*verdict), goal, items, evidence);
+}
+
+boost::json::object item(int n, std::string_view asked, int call) {
+    return {{"item", n}, {"asked", asked}, {"call", call}};
+}
+
+Evidence known(bool no_browser, std::vector<std::string> sent_back = {}, std::string data = {}) {
+    Evidence out;
+    out.no_browser = no_browser;
+    out.sent_back = std::move(sent_back);
+    out.data = std::move(data);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("evidence: a long diff of one test hides no other", "[agent][judge]") {
+    // Seen: four test files deleted, the first 6 KB long, and the run was told that git does not
+    // show how the other three were.
+    Checkout repo;
+    const std::vector<std::string> files{"tests/test_a.py", "tests/test_b.py", "tests/test_c.py"};
+    std::string lines;
+    while (lines.size() < 7'000) {
+        lines += "    assert load() == []\n";
+    }
+    for (const auto& file : files) {
+        repo.dir.write(file, std::format("def test_of_{}():\n{}", file.substr(11, 1), lines));
+    }
+    repo.sh("git add -A && git commit -qm tests");
+    repo.start = repo.sh("git rev-parse HEAD").substr(0, 40);
+    repo.sh("git rm -q tests/test_a.py tests/test_b.py tests/test_c.py");
+    const auto diff = run_co(
+        [](Checkout& c, std::vector<std::string> of) -> asio::awaitable<std::string> {
+            EvidenceCollector ev(c.shell, c.dir.path(), c.start);
+            co_return co_await ev.diff_of(std::move(of));
+        },
+        repo,
+        files);
+    for (const auto* const name : {"a", "b", "c"}) {
+        CHECK(diff.contains(
+            std::format("diff --git a/tests/test_{0}.py b/tests/test_{0}.py\n", name)));
+        CHECK(diff.contains(std::format("-def test_of_{}():\n", name)));
+    }
+    CHECK(diff.size() < 19'000);
+}
+
+TEST_CASE("verdict: a fault is never dropped the first time it is named", "[agent][judge]") {
+    // Failure first, from a review: each was accepted without a word, because the judge had copied
+    // the item, had put the user's words another way, or had named the fault late.
+    const std::vector<std::string> before{"round 1: item 1: log out fails",
+                                          "round 2: item 1: log out still fails"};
+    const auto round = GENERATE(0, 2);
+    const auto late = known(false, round == 0 ? std::vector<std::string>{} : before);
+    const auto stands = [&late](std::string_view goal,
+                                const std::vector<std::string>& items,
+                                const boost::json::array& said,
+                                const std::string& gap) {
+        const auto v = held(goal, items, said, {gap}, late);
+        CHECK(v.dropped.empty());
+        return !v.met && v.gaps == std::vector<std::string>{gap};
+    };
+    CHECK(stands("a shop: products, a cart, and customers get their bill by mail",
+                 {"products are listed", "invoices are emailed to the buyer"},
+                 {item(1, "products", 4), item(2, "invoices are emailed to the buyer", 0)},
+                 "item 2: nothing sends an invoice: src/mail.py does not exist"));
+    CHECK(stands("una tienda con productos, y que el cliente reciba la factura por correo",
+                 {"products are listed", "the invoice is mailed to the customer"},
+                 {item(1, "una tienda con productos", 4),
+                  item(2, "the invoice is mailed to the customer", 0)},
+                 "\"the invoice is mailed to the customer\": nothing sends it"));
+    CHECK(stands("user accounts, and share a list",
+                 {"accounts", "npm test is green"},
+                 {item(1, "user accounts", 20), item(2, "the project's tests", 0)},
+                 "item 2: npm test exits 1: 14 of 32 tests fail since the last edit"));
+    CHECK(stands("user accounts",
+                 {"accounts"},
+                 {item(1, "user accounts", 20)},
+                 "old users: users.json from before has no salt, so nobody gets in"));
+    // The judge names no gap for it, and says that nothing proves it: once is not too often.
+    const auto part = held("user accounts, and I want to see who signed up",
+                           {"accounts", "an admin page lists the users"},
+                           {item(1, "user accounts", 20), item(2, "to see who has signed up", 0)},
+                           {"item 1: log out fails"},
+                           late);
+    CHECK(part.gaps == std::vector<std::string>{"item 1: log out fails"});
+    const auto alone =
+        held("user accounts, and I want to see who signed up",
+             {"accounts", "an admin page lists the users", "it opens on a phone"},
+             {item(1, "user accounts", 20), item(2, "to see who has signed up", 0), item(3, "", 0)},
+             {"item 3: open it"},
+             late);
+    CHECK(alone.gaps == std::vector<std::string>{"item 2: no call proves it"});
+    CHECK(alone.dropped == std::vector<std::string>{"open it"});
+}
+
+TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent][judge]") {
+    const std::vector<std::string> items{"an account is made with a name",
+                                         "a request sees the caller's own notes only",
+                                         "every account counts its notes from 1"};
+    const std::string_view goal = "accounts\u2014so everyone only sees their own notes";
+    const boost::json::array said{
+        item(1, "accounts", 8), item(2, "everyone sees their own notes", 7), item(3, items[2], 0)};
+    const auto once = known(false,
+                            {"round 1: item 3: change server.py to count for each",
+                             "round 1: item 2: bob sees ann's",
+                             "round 1: the report: it says 12 + 8 new tests, there are 14 + 9"});
+    const auto wish =
+        held(goal, items, said, {"\"every account counts its notes from 1\": bob's is 7"}, once);
+    CHECK(wish.met);
+    CHECK(wish.dropped == std::vector<std::string>{"bob's is 7"}); // the list is the agent's own
+    CHECK(
+        held(goal, items, said, {"the report: it says 12 + 8 tests, there are 14 + 9"}, once).met);
+
+    // The user's words, by the item or in quotes: as often as it takes.
+    CHECK_FALSE(held(goal, items, said, {"item 2: bob still sees ann's"}, once).met);
+    CHECK_FALSE(held(goal, items, said, {"\"so everyone only sees\": bob sees ann's"}, once).met);
+    CHECK_FALSE(held("user accounts, and I want to see who signed up",
+                     {"accounts", "an admin page lists the users"},
+                     {item(1, "user accounts", 20), item(2, "to see who has signed up", 0)},
+                     {"item 2: no page lists them"},
+                     known(false, {"round 1: item 2: write the admin page"}))
+                    .met); // one word of the judge's among them
+    // Another fault of the same part of the report, and a judge that never copies those words.
+    CHECK_FALSE(held(goal, items, said, {"the report: the port it names is wrong"}, once).met);
+    CHECK_FALSE(held(goal, items, {}, {"item 3: change server.py to count for each"}, once).met);
+    // Not met, and no word why: that is no gap to weigh.
+    CHECK_FALSE(held(goal, items, said, {}, once).met);
+
+    // The user's own data is owed back whenever it is seen, by whatever words.
+    const auto data =
+        known(true,
+              {"round 1: item 3: call #9 deleted rows of instance/app.sqlite"},
+              "- instance/app.sqlite: changed; as it was: ~/.lol/data/x/app.sqlite\n");
+    const boost::json::array wishes{item(1, "accounts", 8), item(3, "", 0)};
+    for (const std::string gap :
+         {"item 3: call #9 deleted 40 rows of instance/app.sqlite: put it back",
+          "the user's data: the playwright script wrote 3 users into instance/app.sqlite"}) {
+        CHECK(held(goal, items, wishes, {gap}, data).gaps == std::vector<std::string>{gap});
+    }
+}
+
+TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {
+    // Seen: committed and reported at 12 minutes, then 60 commands to get one, asked for by the
+    // agent's own item, and nothing the user wants came of them.
+    const std::vector<std::string> items{
+        "Users can register, log in, log out",
+        "Web UI: sign up, share a list with a second account; checked with `web look` at desktop "
+        "and phone sizes"};
+    const std::string_view goal =
+        "user accounts, several lists per user, and let me share a list with somebody";
+    const boost::json::array said{item(1, "user accounts", 20),
+                                  item(2, "let me share a list with somebody", 0)};
+    const std::string look =
+        "\"checked with `web look` at desktop and phone sizes\": the web look check never ran (#27 "
+        "failed for lack of Chrome); the jsdom run (#66) shows behaviour but not layout. Get a "
+        "browser and read the screenshots for the sign-in, list and share views.";
+    const std::string drive =
+        "\"let me share a list with somebody\": the flow has not been driven through a real "
+        "browser "
+        "end to end. Write a repeatable puppeteer script that takes a screenshot.";
+    CommandLog log;
+    log.record({.agent = "main", .command = "npx jest", .output = "32 passed"});
+    CHECK_FALSE(held(goal, items, said, {look}, known(log.no_browser())).met); // not tried
+    log.record({.agent = "main",
+                .command = R"({"urls":["http://localhost:3000/"],"look":"desktop"})",
+                .exit_code = 1,
+                .tool = "web",
+                .output = "web: " + lol::tools::web::no_browser()});
+    log.record({.agent = "main", .command = R"({"urls":["https://x.dev/"]})", .tool = "web"});
+    REQUIRE(log.no_browser());
+    const auto none = known(true);
+    for (const auto& gap : {look, drive}) {
+        const auto done = held(goal, items, said, {gap}, none);
+        CHECK(done.met);
+        CHECK(done.dropped.size() == 1);
+    }
+
+    // Words of a browser in a gap that asks for no look: each is a fault, or what the run builds.
+    const auto stands = [&none](std::string_view of, const std::string& gap) {
+        const std::vector<std::string> one{"it works"};
+        return held(of, one, {item(1, of, 0)}, {gap}, none).gaps == std::vector<std::string>{gap};
+    };
+    CHECK(stands("a chrome extension that hides ads",
+                 "item 1: the Chrome extension does not load: manifest.json has no permissions"));
+    CHECK(
+        stands("add login, all tests stay green",
+               "\"all tests stay green\": this run deleted login.spec.ts of the Playwright suite"));
+    CHECK(stands("a page with the totals",
+                 "item 1: opened in a browser the page stays empty: app.js:12 calls render()"));
+    CHECK(stands("users can upload a screenshot to a ticket",
+                 "item 1: POST /tickets/1/screenshot answers 500: take a screenshot and send it"));
+    CHECK(stands("a page with the totals",
+                 "item 1: the sum is wrong: fix total() and take a screenshot of the page"));
+
+    // A fault is one, also of an item that names a look, and beside a gap that asks for one.
+    const std::string fault =
+        "item 2: the share form posts to /shar, so the browser gets a 404: fix";
+    const auto open = held(goal, items, said, {look, fault}, none);
+    CHECK_FALSE(open.met);
+    CHECK(open.gaps == std::vector<std::string>{fault});
+    const auto opening =
+        "\"checked with `web look` at desktop and phone sizes\": sharing answers 500";
+    CHECK_FALSE(held(goal, items, said, {opening}, none).met);
+
+    log.record({.agent = "main",
+                .command = R"({"urls":["http://localhost:3000/"],"look":"desktop"})",
+                .tool = "web",
+                .output = "1280x800"});
+    CHECK_FALSE(log.no_browser()); // there is one now
+    log.record({.agent = "main",
+                .command = R"({"urls":["http://localhost:3000/"],"look":"phone"})",
+                .exit_code = 1,
+                .tool = "web",
+                .output = "error: chrome cannot start: no browser can run on this machine, so do "
+                          "not try to get one"}); // where nobody may install one
+    CHECK(log.no_browser());
 }

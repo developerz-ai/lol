@@ -5,13 +5,21 @@
 
 #include "support/ui_fakes.hpp"
 #include "ui_pty.hpp"
+#include <poll.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +32,13 @@ using namespace std::chrono_literals;
 using V = std::vector<std::string>;
 
 namespace {
+
+// How the line editor ends a row that goes on in the next.
+#if defined(__APPLE__)
+constexpr std::string_view kGoesOn = "↵";
+#else
+constexpr std::string_view kGoesOn = "←";
+#endif
 
 std::string rule(std::size_t cols) {
     return text::repeat("─", cols);
@@ -52,13 +67,22 @@ public:
 
     void interrupt() override { say({"[interrupt]"}); }
 
-    void key(ReplKey /*key*/) override { // Ctrl-O: a row more in the frame, with the prompt open
+    // Ctrl-O: a row more in the frame, with the prompt open. Ctrl-S and Ctrl-T: `kill -STOP` and
+    // `kill -TSTP`.
+    void key(ReplKey key) override {
+        if (key != ReplKey::expand_tool) {
+            ::kill(::getpid(), key == ReplKey::pulse ? SIGSTOP : SIGTSTP);
+            woken_ = true;
+            return;
+        }
         screen_.set_frame({"status", "agent"});
     }
 
     [[nodiscard]] std::optional<std::string> recall() override { return std::nullopt; }
 
     [[nodiscard]] bool busy() const override { return true; }
+
+    [[nodiscard]] bool woken() const { return woken_; }
 
     void say(const V& lines) {
         if (!screen_.print(lines)) {
@@ -68,10 +92,22 @@ public:
 
 private:
     Screen& screen_;
+    std::atomic<bool> woken_{false};
+};
+
+struct Stop {
+    bool late = false; // its SIGCONT is only handled once the editor went on: another thread has it
+    int when = -1;     // stops when this can be read, whatever stands on the prompt
 };
 
 // lol's own loop around the prompt, without a session.
-int repl_child(const V& commands, bool asks_first) {
+int repl_child(const V& commands, bool asks_first, Stop how = {}) {
+    sigset_t wakes{};
+    sigemptyset(&wakes);
+    sigaddset(&wakes, SIGCONT);
+    if (how.late) {
+        ::pthread_sigmask(SIG_BLOCK, &wakes, nullptr); // for the threads to come, too
+    }
     auto guard = TerminalGuard::install(STDIN_FILENO);
     const auto quiet = RawMode::quiet(STDIN_FILENO);
     FdSink out{STDOUT_FILENO};
@@ -92,6 +128,20 @@ int repl_child(const V& commands, bool asks_first) {
     (*repl)->set_completions({.commands = commands});
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
+            if (how.late && handler.woken()) {
+                std::this_thread::sleep_for(100ms);
+                ::pthread_sigmask(SIG_UNBLOCK, &wakes, nullptr);
+#if defined(__APPLE__)
+                // The one that came while all threads blocked it is the main thread's there, for
+                // good: this one gets its own.
+                ::pthread_kill(::pthread_self(), SIGCONT);
+#endif
+                how.late = false;
+            }
+            if (pollfd p{.fd = how.when, .events = POLLIN, .revents = 0}; ::poll(&p, 1, 0) > 0) {
+                how.when = -1; // poll() skips it
+                ::kill(::getpid(), SIGSTOP);
+            }
             if (!screen.tick(std::chrono::steady_clock::now())) {
                 std::_Exit(8);
             }
@@ -101,11 +151,67 @@ int repl_child(const V& commands, bool asks_first) {
     return (*repl)->run() ? 0 : 13;
 }
 
+// A shell with job control and lol as its one job. When that stops it takes the terminal, as a
+// shell does: its own group, its own mode, its own lines. Then it knows `fg`, `bg` and `clear`.
+int shell_child(Stop how = {}) {
+    termios mode{};
+    if (::tcgetattr(STDIN_FILENO, &mode) != 0) {
+        return 20;
+    }
+    const auto job = ::fork();
+    if (job == 0) {
+        ::setpgid(0, 0);
+        while (::tcgetpgrp(STDIN_FILENO) != ::getpgrp()) {
+            std::this_thread::sleep_for(1ms);
+        }
+        ::_exit(repl_child({}, false, how));
+    }
+    ::signal(SIGTTOU, SIG_IGN); // a shell may set the terminal from the background
+    ::setpgid(job, job);
+    ::tcsetpgrp(STDIN_FILENO, job);
+    FdSink out{STDOUT_FILENO};
+    for (;;) {
+        int status = 0;
+        if (::waitpid(job, &status, WUNTRACED) != job) {
+            return 21;
+        }
+        if (!WIFSTOPPED(status)) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        }
+        ::tcsetpgrp(STDIN_FILENO, ::getpgrp());
+        ::tcsetattr(STDIN_FILENO, TCSADRAIN, &mode);
+        std::string said = "\n[1]+  Stopped   lol\n";
+        std::string typed;
+        while (typed != "fg\n" && typed != "bg\n") {
+            std::array<char, 64> buf{};
+            if (!out.write(said + "$ ")) {
+                return 22;
+            }
+            const auto n = ::read(STDIN_FILENO, buf.data(), buf.size());
+            if (n <= 0) {
+                return 23;
+            }
+            typed.assign(buf.data(), static_cast<std::size_t>(n));
+            said = typed == "clear\n" ? "\x1b[1;1H\x1b[J" : "";
+        }
+        if (typed == "fg\n") {
+            if (!out.write("lol\n")) {
+                return 24;
+            }
+            ::tcsetpgrp(STDIN_FILENO, job);
+        }
+        ::kill(-job, SIGCONT);
+    }
+}
+
 // The child's terminal: plays what it writes, and answers what it asks.
 class Window {
 public:
     Window(unsigned short rows, unsigned short cols, V commands = {}, bool asks_first = false)
-        : vt_(rows, cols), child_(rows, cols, [&] { return repl_child(commands, asks_first); }) {}
+        : Window(rows, cols, [=] { return repl_child(commands, asks_first); }) {}
+
+    Window(unsigned short rows, unsigned short cols, const std::function<int()>& child)
+        : vt_(rows, cols), child_(rows, cols, child) {}
 
     test::PtyChild& child() { return child_; }
 
@@ -186,7 +292,7 @@ TEST_CASE("ui repl: Tab's menu stands over the status line and gives its rows ba
     window.type("\t\r"); // the first one is picked
     REQUIRE(window.shows({rule(60), "❯ /feature", rule(60), "status"}));
     window.type("\r");
-    CHECK(window.shows({"❯ /feature", rule(60), "❯", rule(60), "status"}));
+    CHECK(window.shows({"", "❯ /feature", rule(60), "❯", rule(60), "status"}));
 }
 
 TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pty]") {
@@ -194,7 +300,7 @@ TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pt
     REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
     window.type("print 3\r/\t");
     const auto live = [](std::size_t cols) {
-        return V{"❯ print 3", "line 1", "line 2", "line 3"} +
+        return V{"", "❯ print 3", "line 1", "line 2", "line 3"} +
                V{rule(cols), "❯ /", " 1 /feature", " 2 /model", " 3 /planx", rule(cols), "status"};
     };
     REQUIRE(window.shows(live(60)));
@@ -203,7 +309,7 @@ TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pt
     window.resize(16, 60);
     CHECK(window.shows(live(60)));
     window.type("\t\r"); // and it still picks
-    CHECK(window.shows(V{"❯ print 3", "line 1", "line 2", "line 3"} +
+    CHECK(window.shows(V{"", "❯ print 3", "line 1", "line 2", "line 3"} +
                        V{rule(60), "❯ /feature", rule(60), "status"}));
 }
 
@@ -227,7 +333,7 @@ TEST_CASE("ui repl: more completions than the menu holds never leave its rows", 
     window.type("\x1b[6~"); // page down: no list of them all through the screen
     REQUIRE(window.shows({rule(60), "❯ /c", rule(60), "status"}));
     window.type("\t\x1bOP2\r"); // F1 neither; `2` picks the second
-    CHECK(window.shows({"❯ /c11", rule(60), "❯", rule(60), "status"}));
+    CHECK(window.shows({"", "❯ /c11", rule(60), "❯", rule(60), "status"}));
 }
 
 TEST_CASE("ui repl: an input longer than the window keeps to its rows", "[ui][pty]") {
@@ -239,13 +345,13 @@ TEST_CASE("ui repl: an input longer than the window keeps to its rows", "[ui][pt
     }
     window.type(letters);
     const auto row = [](char c, bool last = false) {
-        return "  " + std::string(16, c) + (last ? "" : "←");
+        return "  " + std::string(16, c) + (last ? "" : std::string{kGoesOn});
     };
     REQUIRE(
         window.shows({rule(20), row('c'), row('d'), row('e'), row('f'), row('g', true), rule(20)}));
     window.type("\x1b[1;5H"); // Ctrl-Home
     REQUIRE(window.shows({rule(20),
-                          "❯ " + std::string(16, 'a') + "←",
+                          "❯ " + std::string(16, 'a') + std::string{kGoesOn},
                           row('b'),
                           row('c'),
                           row('d'),
@@ -259,13 +365,16 @@ TEST_CASE("ui repl: the input is laid out for the new window at once", "[ui][pty
     Window window{12, 40};
     REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
     window.type("print 2\r");
-    const V text{"❯ print 2", "line 1", "line 2"};
+    const V text{"", "❯ print 2", "line 1", "line 2"};
     REQUIRE(window.shows(text + V{rule(40), "❯", rule(40), "status"}));
     window.type("abcdefghijklmnopqrstuvwxyz\x1b[H"); // the cursor goes back to its start
     REQUIRE(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
     window.resize(12, 20);
-    CHECK(window.shows(text +
-                       V{rule(20), "❯ abcdefghijklmnop←", "  qrstuvwxyz", rule(20), "status"}));
+    CHECK(window.shows(text + V{rule(20),
+                                "❯ abcdefghijklmnop" + std::string{kGoesOn},
+                                "  qrstuvwxyz",
+                                rule(20),
+                                "status"}));
     window.resize(20, 40);
     CHECK(window.shows(text + V{rule(40), "❯ abcdefghijklmnopqrstuvwxyz", rule(40), "status"}));
     window.type("X"); // where the cursor was all along
@@ -306,4 +415,67 @@ TEST_CASE("ui repl: a terminal that is gone ends the input, also with SIGHUP ign
     REQUIRE(child.wait_for("❯"));
     child.hang_up();
     CHECK(child.wait_exit() == 0);
+}
+
+TEST_CASE("ui repl: after a stop and `fg` it draws under the shell's lines", "[ui][pty]") {
+    const bool late = GENERATE(false, true);
+    CAPTURE(late);
+    Window window{20, 40, [late] { return shell_child({.late = late}); }};
+    REQUIRE(window.child().ok());
+    REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+    window.type("print 1\r");
+    const V text{"", "❯ print 1", "line 1"};
+    REQUIRE(window.shows(text + V{rule(40), "❯", rule(40), "status"}));
+    window.type("typed");
+    REQUIRE(window.shows(text + V{rule(40), "❯ typed", rule(40), "status"}));
+    window.type("\x13"); // stopped: the shell writes from the prompt on, as nobody told it more
+    const V stopped = text + V{rule(40), "❯ typed", "[1]+  Stopped   lol" + rule(21)};
+    REQUIRE(window.shows(stopped + V{"$ atus"}));
+    window.type("fg\r");
+    const V shell = stopped + V{"$ fgus", "lol"};
+    CHECK(window.shows(shell + V{rule(40), "❯ typed", rule(40), "status"}));
+    window.type("X"); // the keys are lol's again, one by one, and the terminal echoes none
+    CHECK(window.shows(shell + V{rule(40), "❯ typedX", rule(40), "status"}));
+    window.type("\x1b"); // alone, or it is Alt-P
+    REQUIRE(window.shows(shell + V{rule(40), "❯", rule(40), "status"}));
+    window.type("print 2\r");
+    CHECK(window.shows(shell +
+                       V{"", "❯ print 2", "line 1", "line 2", rule(40), "❯", rule(40), "status"}));
+    window.type("\x04"); // and it ends as ever
+    CHECK(window.child().wait_exit() == 0);
+}
+
+TEST_CASE("ui repl: a prompt nobody touched has its keys back after a stop", "[ui][pty]") {
+    std::array<int, 2> stop{-1, -1};
+    REQUIRE(::pipe(stop.data()) == 0);
+    {
+        Window window{20, 40, [&stop] { return shell_child({.when = stop[0]}); }};
+        REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+        REQUIRE(::write(stop[1], "x", 1) == 1);
+        const V stopped{rule(40), "❯", "[1]+  Stopped   lol" + rule(21)};
+        REQUIRE(window.shows(stopped + V{"$ atus"}));
+        window.type("fg\r");
+        const V shell = stopped + V{"$ fgus", "lol"};
+        REQUIRE(window.shows(shell + V{rule(40), "❯", rule(40), "status"}));
+        window.type("\x03"); // a key, no signal that ends it
+        CHECK(window.shows(
+            shell + V{"[interrupt]", "  Ctrl-C again to quit", rule(40), "❯", rule(40), "status"}));
+    }
+    ::close(stop[0]);
+    ::close(stop[1]);
+}
+
+TEST_CASE("ui repl: `bg` leaves the terminal to the shell until `fg`", "[ui][pty]") {
+    Window window{20, 40, [] { return shell_child(); }};
+    REQUIRE(window.shows({rule(40), "❯", rule(40), "status"}));
+    window.type("\x14"); // `kill -TSTP`, which the line editor catches first
+    const V stopped{rule(40), "❯", "[1]+  Stopped   lol" + rule(21)};
+    REQUIRE(window.shows(stopped + V{"$ atus"}));
+    window.type("clear\r");
+    REQUIRE(window.child().wait_for("\x1b[J$ "));
+    window.type("bg\r"); // there it stops at once, as any program that needs the terminal
+    REQUIRE(window.child().wait_for("bg\r\n\r\n[1]+  Stopped   lol\r\n$ "));
+    window.type("fg\r");
+    const V all = stopped + V{"$ clear", "$ bg", "", "[1]+  Stopped   lol", "$ fg", "lol"};
+    CHECK(window.shows(all + V{rule(40), "❯", rule(40), "status"}));
 }

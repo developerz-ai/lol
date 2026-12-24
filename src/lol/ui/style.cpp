@@ -76,10 +76,9 @@ std::string Style::paint(Tone tone, std::string_view text) const {
 }
 
 std::string Style::agent(std::string_view name, std::string_view shown) const {
-    // Red says "failed"; the rest tell agents apart. FNV-1a: the same name, the same colour, in
-    // every run and on every machine.
-    static constexpr std::array kTones{
-        Tone::green, Tone::yellow, Tone::blue, Tone::magenta, Tone::cyan};
+    // Red says "failed", yellow fades on a white background and blue on a black one; the rest tell
+    // agents apart. FNV-1a: the same name, the same colour, in every run and on every machine.
+    static constexpr std::array kTones{Tone::green, Tone::magenta, Tone::cyan};
     if (name == "main") {
         return std::string{shown};
     }

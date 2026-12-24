@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
-import { build, changelog, type Doc, GUIDE, IDEA, inReadmeOrder, landing, layout, loadDocs, measuredOn, measuredRows, pagesOf, type Release, readStatus, renderMd, rewriteHref, SITE, sections, tocOf } from "./build";
+import { build, changelog, type Doc, GUIDE, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, pagesOf, type Release, readStatus, renderMd, rewriteHref, SITE, sections, tocOf, withAnchors } from "./build";
+import { cuts, search } from "./docs.js";
 import { esc } from "./html";
-import { search } from "./search.js";
+import { METRICS } from "./measured";
 
 const repoFile = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
 
@@ -61,11 +62,11 @@ describe("loadDocs", () => {
     writeFileSync(join(d, "01-x.md"), "# X\n");
     expect(() => loadDocs(d)).toThrow(/no README.md/);
   });
-  test("reads titles and slugs, README becomes index", () => {
+  test("reads titles and slugs, README becomes index and comes first", () => {
     const d = tempDir();
     writeFileSync(join(d, "README.md"), "# Index\n");
     writeFileSync(join(d, "01-x.md"), "intro\n\n# 01 — X\n");
-    expect(loadDocs(d).map((x) => [x.slug, x.title])).toEqual([["01-x", "01 — X"], ["index", "Index"]]);
+    expect(loadDocs(d).map((x) => [x.slug, x.title])).toEqual([["index", "Index"], ["01-x", "01 — X"]]);
   });
 });
 
@@ -102,6 +103,19 @@ describe("rendering", () => {
     const html = renderMd("## 6. `--json` events (one per line)\n\n## `pr` & `pr_write`\n\n## Limits\n\n## Limits");
     expect([...html.matchAll(/id="([^"]*)"/g)].map((m) => m[1])).toEqual(["6---json-events-one-per-line", "pr--pr_write", "limits", "limits-1"]);
   });
+  test("what looks like a tag in a doc's text is text: the reader sees it", () => {
+    expect(renderMd("update it with <manager>, see <path>\n\n<vendor>\n")).toBe("<p>update it with &lt;manager&gt;, see &lt;path&gt;</p>\n<p>&lt;vendor&gt;</p>\n");
+  });
+  test("a heading links to itself, and its text stays its own", () => {
+    const html = withAnchors(renderMd("# Page\n\n## The `log`"));
+    expect(html).toContain('<h2 id="the-log">The <code>log</code><a class="anchor" href="#the-log" aria-label="Link to this section">#</a></h2>');
+    expect(html).toContain('<h1 id="page">Page</h1>');
+  });
+  test("a block to use can be copied, one that shows a terminal cannot", () => {
+    const html = renderMd("```bash\nlol -v\n```\n\n```\n$ lol -v\n1.0\n```");
+    expect(html).toMatch(/<div class="code"><pre tabindex="0"><code class="language-bash">lol -v\n<\/code><\/pre><\/div>/);
+    expect(html.match(/class="code"/g)).toHaveLength(1);
+  });
   test("esc escapes HTML", () => {
     expect(esc(`<a href="x">'&'</a>`)).toBe("&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;");
   });
@@ -131,27 +145,24 @@ describe("rendering", () => {
   });
 });
 
-describe("the measured numbers", () => {
-  const budget = (budget: number) => ({ budget });
-  test("a metric over its budget says so", () => {
-    const html = measuredRows({ startup_ms: 4.414, first_token_ms: 31.925 }, { startup_ms: budget(5), first_token_ms: budget(10) });
-    expect(html).toContain("<td>4.4 ms</td><td>5 ms</td>");
-    expect(html).toContain('<td>31.9 ms</td><td>10 ms <strong class="over">missed</strong></td>');
-  });
-  test("the date and version come from the README, and must be there", () => {
-    expect(measuredOn("Measured by `bench/run.sh` on the static v1.0.0 binary, 2026-12-19 (…)")).toEqual({ version: "v1.0.0", date: "2026-12-19" });
-    expect(() => measuredOn("# lol\n")).toThrow(/README.md/);
-  });
-  test("the README's table is bench/baseline.json's", () => {
-    const readme = repoFile("README.md");
-    const baseline = JSON.parse(repoFile("bench/baseline.json"));
-    const budgets = JSON.parse(repoFile("bench/budgets.json"));
-    for (const [metric, unit] of [["startup_ms", "ms"], ["idle_rss_mb", "MiB"], ["stream_rss_mb", "MiB"], ["binary_mb", "MiB"], ["first_token_ms", "ms"]]) {
-      const [value, limit] = [baseline[metric], budgets[metric].budget];
-      const row = `| ${value.toFixed(1)} ${unit} | ${limit} ${unit}${value > limit ? ", missed" : ""} |`;
-      expect(readme.includes(row), `README.md has "${row}" (${metric})`).toBe(true);
-    }
-  });
+test("the README's numbers, version, date and run are the newest in bench/history.json", () => {
+  const readme = repoFile("README.md");
+  const { release, date, source, metrics } = JSON.parse(repoFile("bench/history.json")).at(-1);
+  const budgets = JSON.parse(repoFile("bench/budgets.json"));
+  const measured = readme.match(/^By `bench\/run\.sh`.*$/m)?.[0] ?? "";
+  for (const part of [`the ${release} release`, date, source]) expect(measured).toContain(part);
+  for (const { key, unit } of METRICS) {
+    const [value, limit] = [metrics[key], budgets[key].budget];
+    const row = `| ${value.toFixed(1)} ${unit} | ${limit} ${unit}${value > limit ? ", missed" : ""} |`;
+    expect(readme.includes(row), `README.md has "${row}" (${key})`).toBe(true);
+  }
+});
+
+test("the logo takes the colours of the page, and one drawn otherwise is an error", () => {
+  const logo = inlineLogo(repoFile("docs/assets/logo-dark.svg"));
+  expect(logo).toMatch(/^<svg [^>]*class="logo" aria-hidden="true">/);
+  expect(logo).not.toMatch(/#[0-9a-f]{6}|<title>/);
+  expect(() => inlineLogo('<svg><path fill="red"/></svg>')).toThrow(/logo-dark.svg/);
 });
 
 describe("finding a page", () => {
@@ -179,6 +190,13 @@ describe("finding a page", () => {
     const both = [{ page: "a", title: "A", heading: "A", id: "a", text: "about update" }, ...records];
     expect(search(both, "update").map((r) => r.id)).toEqual(["update", "a"]);
   });
+});
+
+test("search marks the words it looked for, whatever they are", () => {
+  expect(cuts("Update: lol update", "UPDATE")).toEqual(["", "Update", ": lol ", "update", ""]);
+  expect(cuts("a (b) c", "(b c")).toEqual(["a ", "(b", ") ", "c", ""]);
+  expect(cuts("--max-cost: 5$", "--max-cost: 5$")).toEqual(["", "--max-cost:", " ", "5$", ""]);
+  expect(cuts("a", " ")).toEqual(["a"]);
 });
 
 describe("changelog", () => {
@@ -260,7 +278,7 @@ describe("build", () => {
     writeFileSync(join(out, "stale.html"), "old");
     const written = build(out, []);
     expect(existsSync(join(out, "stale.html"))).toBe(false);
-    for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "search.js", "search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
+    for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "docs.js", "og.png", "apple-touch-icon.png", "search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
     const records = JSON.parse(readFileSync(join(out, "search.json"), "utf8")) as ReturnType<typeof sections>;
     expect(search(records, "another user can replace files")[0]?.page).toBe("guide/trouble.html");
     for (const { page, id } of records) expect(readFileSync(join(out, page), "utf8").includes(`id="${id}"`), `${page}#${id}`).toBe(true);
@@ -288,6 +306,8 @@ describe("build", () => {
       // Nothing loads from another host: a script, a style, a font or a picture.
       expect(html.match(/<(?:script|img|iframe|source|link rel="(?:stylesheet|preload|icon)")[^>]*(?:src|href)="(?:https?:)?\/\/(?!developerz-ai\.github\.io\/lol\/)/g), p).toBeNull();
     }
+    // Each page names the picture a chat shows, by its whole address.
+    expect(readFileSync(join(out, "guide/start.html"), "utf8")).toContain(`<meta property="og:image" content="${SITE}og.png">`);
     // The landing page is one small file, as Pages sends it: the first ten packets hold all of it.
     expect(Bun.gzipSync(readFileSync(join(out, "index.html"))).length).toBeLessThan(13 * 1024);
   });

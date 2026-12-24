@@ -1,6 +1,7 @@
 // A command that prints nothing: at work or stuck (contracts § 3)? Real processes on a clock the
 // test moves: half a silence window at a time, and for a command that works only once it has.
 
+#include "lol/os/process.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/tasks.hpp"
@@ -33,9 +34,7 @@ constexpr std::string_view kShortLived =
 
 // A zombie is dead: in a container nobody may reap it.
 bool runs(pid_t pid) {
-    const auto stat = read_file(std::format("/proc/{}/stat", pid)).value_or("");
-    const auto close = stat.rfind(')');
-    return close != std::string::npos && close + 2 < stat.size() && stat[close + 2] != 'Z';
+    return lol::os::start_time(pid).has_value();
 }
 
 // The pid a script said in the file `pid`, and whether that process ends soon; one a red run left
@@ -54,16 +53,16 @@ struct Silent {
     lol::test::ToolHarness h;
     std::shared_ptr<Job> job;
 
-    explicit Silent(std::string script) {
-        auto started =
-            Job::start(h.io.get_executor(),
-                       JobSpec{.spawn = SpawnSpec{.argv = {"bash", "-c", std::move(script)},
-                                                  .cwd = h.dir.path(),
-                                                  .env = child_environment({})},
-                               .log = h.dir / "job.log",
-                               .silence = kWindow,
-                               .clock = clock.fn(),
-                               .grace = milliseconds(300)});
+    explicit Silent(const std::string& script) {
+        auto started = Job::start(h.io.get_executor(),
+                                  JobSpec{.spawn = SpawnSpec{.argv = {"bash", "-c", script},
+                                                             .cwd = h.dir.path(),
+                                                             .env = child_environment({})},
+                                          .command = script,
+                                          .log = h.dir / "job.log",
+                                          .silence = kWindow,
+                                          .clock = clock.fn(),
+                                          .grace = milliseconds(300)});
         REQUIRE(started);
         job = std::move(*started);
     }
@@ -126,6 +125,32 @@ TEST_CASE("silence: a command that only waits is killed at the window", "[tools]
     }
     s.to_the_end();
     CHECK(s.job->result().kill_reason.starts_with("silence 0.1 s without new output, and idle"));
+}
+
+TEST_CASE("silence: a watch mode's kill names the way out", "[tools][bash]") {
+    // Its result printed, it waits for an edit: two minutes gone, and the agent guessed why. Said
+    // by the command, by a script a runner echoes, or by the program itself.
+    const auto [script, watches] = GENERATE(table<std::string, bool>({
+        {"sleep 600; : jest --watch", true},
+        {"sleep 600; : jest --watchAll=true a.test.js", true},
+        {"echo '> app@1.0.0 test'; echo '> react-scripts test'; sleep 600; true", true},
+        {"echo '12:00:00 - Found 0 errors. Watching for file changes.'; sleep 600; true", true},
+        {"sleep 600; : jest --watchAll=false", false},
+        {"sleep 600; : jest --watchman", false},
+        {"sleep 600; : ./watch-logs.sh", false},
+    }));
+    CAPTURE(script);
+    Silent s(script);
+    for (int i = 0; i < 5 && s.job->result().kill_reason.empty(); ++i) { // the start is work
+        s.half_a_window();
+    }
+    s.to_the_end();
+    const auto& reason = s.job->result().kill_reason;
+    CAPTURE(reason);
+    CHECK(reason.starts_with("silence 0.1 s without new output"));
+    // Both ways: CI=1 ends no `jest --watch`, it only keeps react-scripts from adding the flag.
+    CHECK(reason.contains("without its --watch flag") == watches);
+    CHECK(reason.contains("`CI=1 <command>`") == watches);
 }
 
 TEST_CASE("silence: a flood of one repeated line is no work", "[tools][bash]") {
@@ -210,7 +235,7 @@ TEST_CASE("every way to end a child ends what it left in a group of its own, its
 TEST_CASE("used_by counts what a command's processes wrote, those that have ended included",
           "[tools][process]") {
     if (!std::filesystem::exists("/proc/self/io")) {
-        SKIP("this kernel keeps no /proc/<pid>/io");
+        SKIP("macOS counts what a child wrote until it ends; or a kernel without /proc/<pid>/io");
     }
     lol::test::ToolHarness h;
     const lol::test::TalkPipe talk(h.dir);

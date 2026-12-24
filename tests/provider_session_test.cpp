@@ -106,6 +106,61 @@ TEST_CASE("cache off: a one-shot request carries no cache mark", "[provider][ses
               .body.contains("cache_control"));
 }
 
+TEST_CASE("cache words: GPT-5.6 and later share one key per session, and a one-shot writes nothing",
+          "[provider][session]") {
+    // Measured on openai/gpt-6-luna, 2026-12-23: with a key of its own each new agent wrote the
+    // same 3,400 tokens again at 1.25x; with one key the second read them.
+    const auto wire = [](Dialect dialect, std::string url, std::string model, std::string agent) {
+        return boost::json::parse(encode(endpoint(dialect, std::move(url)),
+                                         asking(std::move(model), std::move(agent)))
+                                      .body)
+            .as_object();
+    };
+
+    struct Host {
+        Dialect dialect;
+        const char* url;
+        const char* prefix;
+    };
+
+    for (const auto& host :
+         {Host{Dialect::openai_responses, "https://api.openai.com/v1", ""},
+          Host{Dialect::openai_chat, "https://api.openai.com/v1", ""},
+          Host{Dialect::openai_chat, "https://openrouter.ai/api/v1", "openai/"},
+          Host{Dialect::openai_responses, "https://openrouter.ai/api/v1", "openai/"}}) {
+        CAPTURE(host.url, static_cast<int>(host.dialect));
+        const auto id = session_group("s3cret", host_of(host.url));
+        const auto model = std::string{host.prefix} + "gpt-6-luna";
+        const auto main = wire(host.dialect, host.url, model, "main");
+        const auto worker = wire(host.dialect, host.url, model, "worker:src/net");
+        CHECK(main.at("prompt_cache_key").as_string() == id);
+        CHECK(worker.at("prompt_cache_key").as_string() == id);
+        CHECK_FALSE(main.contains("prompt_cache_options"));
+
+        auto once = asking(model, "judge");
+        once.cache = false;
+        const auto sent =
+            boost::json::parse(encode(endpoint(host.dialect, host.url), once).body).as_object();
+        CHECK(sent.at("prompt_cache_options") == boost::json::parse(R"({"mode":"explicit"})"));
+        CHECK_FALSE(sent.contains("prompt_cache_key"));
+    }
+    // An older one is found again by its own key, writes for nothing and knows no options.
+    auto older = asking("gpt-5.4", "main");
+    older.cache = false;
+    const auto sent =
+        boost::json::parse(
+            encode(endpoint(Dialect::openai_responses, "https://api.openai.com/v1"), older).body)
+            .as_object();
+    CHECK(sent.at("prompt_cache_key").as_string() ==
+          session_key("s3cret", "api.openai.com", "main"));
+    CHECK_FALSE(sent.contains("prompt_cache_options"));
+    // No other seller's model behind OpenRouter, and no unknown host, is told any of it.
+    CHECK_FALSE(wire(Dialect::openai_chat, "https://openrouter.ai/api/v1", "z-ai/glm-5.4", "main")
+                    .contains("prompt_cache_key"));
+    CHECK_FALSE(wire(Dialect::openai_chat, "https://llm.example.com/v1", "gpt-6-luna", "main")
+                    .contains("prompt_cache_key"));
+}
+
 TEST_CASE("encoder: bytes that are no UTF-8 reach the wire as U+FFFD", "[provider][session]") {
     for (const auto dialect :
          {Dialect::anthropic, Dialect::openai_chat, Dialect::openai_responses}) {

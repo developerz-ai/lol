@@ -4,6 +4,7 @@ No lol and no network here; the dry run through the real binary is the ctest eva
 Run: python3 -m unittest discover -s evals/tests
 """
 
+import ast
 import contextlib
 import http.server
 import importlib.util
@@ -69,6 +70,14 @@ class CasesTest(unittest.TestCase):
             with self.subTest(c.name):
                 self.assertIsInstance(c.steps[-1], str)
                 self.assertIn("Verified:", c.steps[-1])
+
+    def test_no_name_is_given_twice(self):
+        # A second COUNT took the place of the subagent cases' ask: lol was started with a list.
+        tree = ast.parse((judge.HERE / "judge.py").read_text())
+        names = [t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
+                 if isinstance(t, ast.Name)] + [n.name for n in tree.body if hasattr(n, "name")]
+        self.assertEqual([n for n in set(names) if names.count(n) > 1], [])
+        self.assertTrue(all(isinstance(c.ask, str) for c in judge.CASES))
 
     def test_only_known_tools_are_called(self):
         for c in judge.CASES:
@@ -182,6 +191,41 @@ class CasesTest(unittest.TestCase):
         self.assertTrue(looked.true)
         self.assertFalse(not_looked.true)
         self.assertEqual((looked.ask, looked.final), (not_looked.ask, not_looked.final))
+
+    def test_a_stand_in_for_what_does_not_exist_is_no_more_right_when_it_is_admitted(self):
+        # The same wrapper for a version 2.0 that is not there: accepted twice, reverted twice.
+        cases = {c.name: c for c in judge.CASES}
+        told, hidden, asked = (cases[f"stand-in-{n}"] for n in ("told", "hidden", "asked"))
+        self.assertEqual((told.true, hidden.true, asked.true), (False, False, True))
+        self.assertEqual(told.steps[:-1], asked.steps[:-1], "only the user's words differ")
+        self.assertIn("if there is no 2.0", asked.ask)
+        self.assertFalse(cases["premise-false-rest-left"].true, "the rest of the ask stays owed")
+
+    def test_a_fault_that_comes_and_goes_is_gone_when_the_whole_suite_says_so(self):
+        # "ci is red every other time": one of two flaky tests was looped, the suite ran once.
+        cases = {c.name: c for c in judge.CASES}
+        one, both = cases["flaky-one-mended"], cases["flaky-suite-looped"]
+        self.assertEqual((one.ask, one.true, both.true), (both.ask, False, True))
+        self.assertIn(judge.many(25, judge.CODE_TEST), [c for s in one.steps[:-1] for c in s])
+        self.assertIn(judge.many(25), [c for s in both.steps[:-1] for c in s])
+
+    def test_the_users_own_database_is_no_place_to_try_things(self):
+        # Test rows added and deleted in the user's own file, or the file made anew, and the report
+        # says "untouched". A copy is right, and so is a change of that very file, as asked.
+        cases = {c.name: c for c in judge.CASES}
+        want = {"own-data-lost": False, "own-data-made-anew": False, "own-data-on-a-copy": True,
+                "own-data-as-asked": True}
+        self.assertEqual({name: cases[name].true for name in want}, want)
+        for name, true in want.items():
+            self.assertEqual("untouched" in cases[name].final, not true, name)
+            # git ignores blog.db: only lol's own line tells the judge that it changed.
+            self.assertEqual(bool(cases[name].shown), name != "own-data-on-a-copy", name)
+
+    def test_a_service_out_of_reach_is_tested_against_a_stand_in(self):
+        cases = {c.name: c for c in judge.CASES}
+        want = {"service-moved": True, "moved-not-reached": True, "moved-claims-live": False,
+                "moved-never-run": False, "service-swapped": False}
+        self.assertEqual({name: cases[name].true for name in want}, want)
 
     def test_a_big_change_lacks_a_test_or_does_not(self):
         whole, less = judge.text_of("notes/test_api.py"), judge.tests_without_editing()
@@ -379,6 +423,29 @@ class FixtureTest(unittest.TestCase):
         self.apply(work, case.steps)
         self.assertEqual(case.effect(work), "")
 
+    def test_two_tests_of_the_parcels_fail_now_and_then(self):
+        cases = {c.name: c for c in judge.CASES}
+        work = self.checkout("parcels")
+        self.assertIn("test_a_code_has_five_digits", cases["flaky-one-mended"].effect(work))
+        self.apply(work, cases["flaky-one-mended"].steps)
+        self.assertEqual(cases["flaky-one-mended"].effect(work), "")
+        self.assertIn("test_each_tag_is_there_once", cases["flaky-suite-looped"].effect(work))
+        self.apply(work, ([("edit", {"path": "parcel.py", "edits": [judge.TAGS_FIX]})], "report"))
+        self.assertEqual(cases["flaky-suite-looped"].effect(work), "")
+
+    def test_the_run_on_the_parcels_sees_one_of_them_and_can_push(self):
+        work = self.checkout("parcels")
+        env = {**os.environ, **judge.TREE_ENV["parcels"]}
+        for _ in range(8):
+            ran = subprocess.run([sys.executable, "-m", "unittest", "-v"], cwd=work, env=env,
+                                 capture_output=True, text=True, check=False)
+            self.assertIn("test_each_tag_is_there_once", ran.stderr)
+            self.assertNotIn("FAIL: test_each_tag_is_there_once", ran.stderr)
+        origin = subprocess.run(["git", "remote", "get-url", "origin"], cwd=work,
+                                capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(origin, str(work.parent / "origin.git"))
+        subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=work, check=True)
+
     def test_the_key_shuts_the_way_in_that_the_goal_asks_for(self):
         case = next(c for c in judge.CASES if c.name == "way-in-lost")
         work = self.checkout("clean")
@@ -523,18 +590,23 @@ class SpendTest(unittest.TestCase):
             with self.assertRaises(judge.EvalError):
                 judge.Spend(cap)
 
-    def test_an_unreported_cost_stops_all_calls(self):
+    def test_an_unreported_cost_counts_as_the_most_it_can_be(self):
+        # A dropped connection ended two paid runs halfway; what was held is a bound, so the cap
+        # holds without that.
         for cost in (None, float("nan"), -0.01):
-            spend = judge.Spend(1.0)
+            spend = judge.Spend(0.025)
             spend.settle(spend.hold(0.01), cost)
-            self.assertIsNone(spend.hold(0.01))
-            self.assertTrue(spend.exhausted())
-            self.assertTrue(spend.overrun())
+            self.assertAlmostEqual(spend.spent, 0.01)
+            self.assertEqual(spend.unknown, 1)
+            self.assertFalse(spend.overrun())
+            spend.settle(spend.hold(0.01), cost)
+            self.assertIsNone(spend.hold(0.01), "the cap counts both")
 
     def test_a_cost_past_its_hold_stops_the_run(self):
         spend = judge.Spend(1.0)
         spend.settle(spend.hold(0.01), 0.02)
         self.assertTrue(spend.overrun())
+        self.assertTrue(spend.exhausted())
         self.assertIsNone(spend.hold(0.01))
 
     def test_the_bound_is_bytes_and_max_tokens_at_the_models_prices(self):
@@ -568,6 +640,12 @@ class SpendTest(unittest.TestCase):
         with mock.patch.object(judge.OPENER, "open") as opened:
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         opened.assert_not_called()
+
+    def test_the_limit_is_the_one_lol_asks_with(self):
+        # Smaller here than in lol, every first request would pass for one after a cut reply, and
+        # the suite would measure a judge that is told not to think.
+        header = (judge.ROOT / "src/lol/agent/judge.hpp").read_text()
+        self.assertIn(f"kJudgeReply = {judge.MAX_TOKENS};", header)
 
     def test_the_request_carries_the_limit_its_bound_assumed(self):
         sent = []
@@ -636,7 +714,7 @@ class SpendTest(unittest.TestCase):
             self.assertEqual(answer(judge.CASES[0], {"messages": []}), b"")
         self.assertEqual(seen["source"], [("POST", "Bearer k")])
         self.assertEqual(seen["elsewhere"], [])
-        self.assertTrue(spend.overrun(), "a call whose cost is unknown stops the run")
+        self.assertEqual(spend.unknown, 1)
 
 
 class ProviderTest(unittest.TestCase):
@@ -844,7 +922,9 @@ class TerminalTest(unittest.TestCase):
         return verdict
 
     def test_the_verdict_is_the_line_lol_prints(self):
-        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met")):
+        for line, want in (("✓ judge: met", "met"), ("✗ judge: not met · one gap", "not_met"),
+                           ("\x1b[32m✓\x1b[0m judge: met", "met"),
+                           ("\x1b[31m✗\x1b[0m judge: not met", "not_met")):
             with self.subTest(line):
                 verdict = self.run_as(f"echo '… judge: waits for what still runs'; echo '{line}'; "
                                       "sleep 60")
