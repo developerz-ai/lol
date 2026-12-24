@@ -322,8 +322,18 @@ TEST_CASE("e2e: every way out ends bracketed paste and gives the terminal back a
 
 TEST_CASE("e2e: /help lists the commands and asks no model", "[e2e]") {
     Repl repl{answers(1)};
+    const auto claude = repl.root() / ".claude";
+    std::filesystem::create_directories(claude / "commands");
+    std::filesystem::create_directories(claude / "skills/refunds");
+    std::ofstream(claude / "commands/ship-it.md")
+        << "---\ndescription: Ships the shop.\n---\nShip.\n";
+    std::ofstream(claude / "skills/refunds/SKILL.md")
+        << "---\nname: refunds\ndescription: Gives money back.\n---\nPay.\n";
     repl.start();
     repl.type("/help");
+    CHECK(repl.shows("/ship-it")); // the repo's own command, and its skill
+    CHECK(repl.shows("Ships the shop"));
+    CHECK(repl.shows("/refunds"));
     CHECK(repl.shows("/feature <goal>"));
     CHECK(repl.shows("build it to done"));
     CHECK(repl.shows("the last tool calls, or all agents")); // its last rows, the keys

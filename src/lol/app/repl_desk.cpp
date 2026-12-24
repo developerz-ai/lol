@@ -976,6 +976,7 @@ ModelListFacts ReplDesk::list_facts(const provider::ScoreIndex& scores) const {
         .info = [this](std::string_view provider,
                        std::string_view model) { return session_.model_info(provider, model); },
         .account = [this](std::string_view provider) { return session_.account_reading(provider); },
+        .scrub = [this](std::string_view said) { return session_.scrubber().scrub(said); },
         .scores = scores,
         .current = session_.model()};
 }

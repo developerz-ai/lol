@@ -362,6 +362,23 @@ TEST_CASE("run: a gap that comes back in other words, with nothing done about it
     CHECK(told[1].contains("rung 1"));
 }
 
+TEST_CASE("run: who is asked and when the judge has the work is told as it happens",
+          "[agent][run]") {
+    Rig rig;
+    rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });
+    rig.judge_model.push(say(verdict(false, {"no test"})));
+    rig.judge_model.push(say(verdict(true)));
+    (void)drive_rig(rig, "go");
+    std::vector<std::string> steps;
+    for (const auto& event : rig.observer.events()) {
+        if (event.starts_with("ask main ") || event.starts_with("judg")) {
+            steps.push_back(event.starts_with("ask") ? "ask" : event);
+        }
+    }
+    CHECK(steps == std::vector<std::string>{
+                       "ask", "judging", "judge not_met", "ask", "judging", "judge met"});
+}
+
 TEST_CASE("run: the judge is told what it sent back before", "[agent][run][judge]") {
     Rig rig;
     rig.model.respond([](const auto&) { return FakeProvider::Reply(say(std::string(kReport))); });

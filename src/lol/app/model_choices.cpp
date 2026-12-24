@@ -43,7 +43,7 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                 .profile = p.profile.empty() ? "default" : p.profile,
                 .provider = p.name,
                 .model = m.id,
-                .source = info.source.empty() ? own_name(p.name) : info.source,
+                .source = info.source.empty() ? own_name(p.name) : facts.scrub(info.source),
                 .billing = info.billing,
                 .family = agent::model_family(meant),
                 .context = static_cast<std::uint64_t>(std::max<std::int64_t>(info.context, 0)),
@@ -78,14 +78,14 @@ model_sources(const ModelListing& listing, const ModelListFacts& facts, provider
             out.push_back({.provider = p.name,
                            .id = own_name(p.name),
                            .billing = provider::sells_credit(p.url) ? "metered" : "",
-                           .state = account->label});
+                           .state = facts.scrub(account->label)});
             continue;
         }
         for (const auto& source : source_facts(account->sources)) {
             out.push_back({.provider = p.name,
-                           .id = source.id,
+                           .id = facts.scrub(source.id),
                            .billing = source.billing,
-                           .state = ui::source_state(source, now)});
+                           .state = facts.scrub(ui::source_state(source, now))});
         }
     }
     return out;

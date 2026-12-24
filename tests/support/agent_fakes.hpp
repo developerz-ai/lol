@@ -541,6 +541,12 @@ public:
             "agent {} {} {} {}", name, role, state == AgentPhase::start ? "start" : "done", model));
     }
 
+    void on_judging() override { add("judging"); }
+
+    void on_ask(std::string_view agent, std::string_view model) override {
+        add(std::format("ask {} {}", agent, model));
+    }
+
     void on_judge(const Verdict& v) override {
         add(std::format("judge {}", v.met ? "met" : "not_met"));
     }

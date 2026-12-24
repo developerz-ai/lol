@@ -23,6 +23,8 @@ struct ModelListFacts {
                                                      std::string_view model)>
         info;
     std::function<std::optional<provider::FuelReading>(std::string_view provider)> account;
+    // Takes the keys out of a gateway's own words; an id stays as it is asked for.
+    std::function<std::string(std::string_view said)> scrub;
     const provider::ScoreIndex& scores;
     std::string current; // main's ref
 };

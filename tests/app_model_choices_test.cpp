@@ -29,6 +29,10 @@ struct Facts {
                     return find(infos, std::string{p} + "/" + std::string{m});
                 },
             .account = [this, find](std::string_view p) { return find(accounts, std::string{p}); },
+            .scrub =
+                [](std::string_view said) {
+                    return std::string{said.contains("sk-secret") ? "[key]" : said};
+                },
             .scores = scores,
             .current = std::move(current)};
     }
@@ -76,6 +80,33 @@ TEST_CASE("model choices: a gateway's models keep their source and how it is bil
     CHECK(sources[0].id == "openai-oauth");
     CHECK(sources[0].state.contains("2 of 2 ready"));
     CHECK(sources[1].state.contains("needs login"));
+}
+
+TEST_CASE("model choices: a key a gateway says in its own words does not show", "[app]") {
+    Facts facts;
+    auto echoed = priced(1, 2);
+    echoed.source = "acct-sk-secret";
+    facts.infos["router/glm-5.4"] = echoed;
+    facts.accounts["router"] = {.label = "",
+                                .account = true,
+                                .sources = {{.id = "acct-sk-secret", .accounts = 1, .ready = 1}}};
+    const app::ModelListing listing{.providers = {{.name = "router",
+                                                   .profile = "",
+                                                   .url = "https://router.example.com",
+                                                   .models = {{.id = "glm-5.4"}}}},
+                                    .failed = {},
+                                    .without_list = {}};
+    const auto rows = app::model_choices(listing, facts.of());
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].source == "[key]");
+    auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
+    REQUIRE(sources.size() == 1);
+    CHECK(sources[0].id == "[key]"); // the same word, so the heading still finds its block
+
+    facts.accounts["router"] = {.label = "sk-secret: $5 left", .account = true, .sources = {}};
+    sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
+    REQUIRE(sources.size() == 1);
+    CHECK(sources[0].state == "[key]");
 }
 
 TEST_CASE("model choices: OpenRouter's free models are a block apart", "[app]") {
