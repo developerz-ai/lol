@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ciScope, gateFiles, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
+import { ciScope, gateFiles, kindOf, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
 import { parseLegs } from './workflow';
 
 const root = join(import.meta.dir, '..', '..');
@@ -50,6 +50,59 @@ describe('path → legs', () => {
       '.dz/maintainer/reviewer.md',
     ])
       expect(running([f])).toEqual([]);
+  });
+
+  // Failure first: a later push that broke a script of docs/guide/recipes.md, or the tool table
+  // the C++ is held against, ran no leg and was green.
+  test('what a C++ test or the build opens outside tests/ is no prose and no script', () => {
+    const files = Bun.spawnSync(['git', 'ls-files', 'tests', 'cmake', 'CMakeLists.txt'], {
+      cwd: root,
+    });
+    const opened = new Set<string>();
+    for (const f of files.stdout.toString().split('\n')) {
+      if (!/\.(cpp|hpp|cmake)$|CMakeLists\.txt$/.test(f)) continue;
+      const text = read(f) ?? '';
+      // path(LOL_SOURCE_DIR) / "docs" / "x.md", repo_root() / "docs" / "x.md"
+      for (const m of text.matchAll(/(?:LOL_SOURCE_DIR[)}]|repo_root\(\))((?:\s*\/\s*"[^"]+")+)/g))
+        opened.add([...(m[1] ?? '').matchAll(/"([^"]+)"/g)].map((p) => p[1]).join('/'));
+      // LOL_E2E_FIXTURES "/../../../docs/x.md", ${CMAKE_CURRENT_LIST_DIR}/../ci/x
+      for (const m of text.matchAll(/\/(?:\.\.\/)+((?:docs|ci|bin|scripts|site)\/[\w./-]+)/g))
+        opened.add(m[1] ?? '');
+    }
+    for (const f of [
+      'docs/tool-inventory.md',
+      'docs/idea/15-contracts.md',
+      'docs/guide/recipes.md',
+      'ci/triplets',
+    ])
+      expect([...opened]).toContain(f);
+    const isDir = (p: string): boolean => !/\.\w+$/.test(p);
+    const unseen = [...opened].filter((p) =>
+      ['prose', 'tooling'].includes(kindOf(isDir(p) ? `${p}/x` : p)),
+    );
+    expect(unseen).toEqual([]);
+    expect(running(['docs/guide/recipes.md'])).toEqual(['gcc-14', 'clang-19', 'tsan']);
+  });
+
+  test('every script a build leg starts is part of the gate', () => {
+    const { jobs } = Bun.YAML.parse(read('.github/workflows/ci.yml') ?? '') as {
+      jobs: Record<string, { steps: { run?: string }[] }>;
+    };
+    const runs = ['build', 'macos'].flatMap(
+      (job) => jobs[job]?.steps.map((s) => s.run ?? '') ?? [],
+    );
+    const started = runs.flatMap((run) =>
+      [...run.matchAll(/(?:^|[\s(])((?:bin|ci|scripts)\/[\w.-]+)/g)].map((m) => m[1] ?? ''),
+    );
+    // bin/test is a wrapper: exec bun "$(dirname "$0")/../scripts/test.ts"
+    const wrapped = started.flatMap((script) =>
+      [...(read(script) ?? '').matchAll(/^exec bun .*\/(scripts\/[\w.-]+\.ts)/gm)].map(
+        (m) => m[1] ?? '',
+      ),
+    );
+    expect(started).toContain('bin/test');
+    expect(wrapped).toContain('scripts/test.ts');
+    expect([...started, ...wrapped].filter((script) => !gate.has(script))).toEqual([]);
   });
 
   test('prompts and skills are compiled in: they stay code', () => {
