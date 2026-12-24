@@ -976,6 +976,7 @@ ModelListFacts ReplDesk::list_facts(const provider::ScoreIndex& scores) const {
         .info = [this](std::string_view provider,
                        std::string_view model) { return session_.model_info(provider, model); },
         .account = [this](std::string_view provider) { return session_.account_reading(provider); },
+        .scrub = [this](std::string_view said) { return session_.scrubber().scrub(said); },
         .scores = scores,
         .current = session_.model()};
 }
@@ -983,16 +984,8 @@ ModelListFacts ReplDesk::list_facts(const provider::ScoreIndex& scores) const {
 std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(const ModelListing& listing) {
     const auto scores = session_.scores();
     const auto facts = list_facts(scores);
-    auto choices = model_choices(listing, facts);
-    auto sources = model_sources(listing, facts, std::chrono::system_clock::now());
-    // A gateway's own words, as in `/usage`; an id stays as it is asked for.
-    for (auto& choice : choices) {
-        choice.source = session_.scrubber().scrub(choice.source);
-    }
-    for (auto& source : sources) {
-        source.id = session_.scrubber().scrub(source.id);
-        source.state = session_.scrubber().scrub(source.state);
-    }
+    const auto choices = model_choices(listing, facts);
+    const auto sources = model_sources(listing, facts, std::chrono::system_clock::now());
     auto keys = ui::TtyKeys::open(STDIN_FILENO);
     if (!keys) {
         return std::unexpected(std::move(keys.error()));
