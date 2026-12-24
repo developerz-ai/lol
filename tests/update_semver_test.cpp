@@ -44,7 +44,7 @@ TEST_CASE("semver rejects what is not a version", "[update]") {
 TEST_CASE("semver parses tags and build metadata", "[update]") {
     const auto v = must_parse("v0.12.3-rc.1+abc");
     CHECK(v.major == 0);
-    CHECK(v.minor == 13);
+    CHECK(v.minor == 12);
     CHECK(v.patch == 3);
     CHECK(v.pre == "rc.1");
     CHECK(v.str() == "0.12.3-rc.1");
