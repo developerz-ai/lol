@@ -2,8 +2,10 @@
 #include "support/repl.hpp"
 #include <unistd.h>
 
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -17,6 +19,10 @@ using namespace std::chrono_literals;
 namespace {
 
 constexpr const char* kModel = "claude-e2e-1";
+
+std::int64_t thinking_budget(const std::string& request) {
+    return boost::json::parse(request).at("thinking").at("budget_tokens").as_int64();
+}
 
 // A main agent that answers `turns` prompts, each judged met.
 ScriptedModel answers(std::vector<std::string> turns) {
@@ -94,7 +100,6 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     const Gate here{repl.root(), "step"};
     repl.start({"go"});
     REQUIRE(repl.reaches(here));
-    CHECK(repl.asked_with(R"("effort":"high")") == 0);
     repl.mark();
     repl.type("/usage");
     CHECK(repl.shows("(judge, compaction and pulses included)"));
@@ -108,7 +113,11 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     CHECK(repl.shows("thinking: high until you leave lol"));
     here.open();
     CHECK(repl.shows("judge: met"));
-    CHECK(repl.asked_with(R"("effort":"high")") > 0);
+    // Main's request before and after it. This model is told a budget, not a level.
+    const auto asked = repl.asked();
+    REQUIRE(asked.size() > 1);
+    REQUIRE(asked[1].contains("tool_result"));
+    CHECK(thinking_budget(asked[1]) > thinking_budget(asked[0]));
     CHECK(repl.quit());
     for (const auto* text :
          {"/usage", "/clear", "/resume", "/compact", "/autocompact", "/effort"}) {

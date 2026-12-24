@@ -39,9 +39,9 @@ Arrows change a pick, a typed line is your own answer, Enter accepts. The first 
 ```
  build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → ~<$1
  add discount codes and tax per countr… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
- ● main             work/claude-opus-5-5[1m]   waiting for 2 agents               1m  29.9k · 41 t/s
- ● worker:discou…   work/glm-5.4[200k]   write test_discount.py                   20s  13.3k · 6 t/s
- ● worker:tax.py    work/glm-5.4[200k]   write test_tax.py                        20s  13.2k · 5 t/s
+ ◐ main             work/claude-opus-5-5[1m]   waiting for 2 agents · 20s    1m  29.9k · 41 t/s
+ ● worker:discou…   work/glm-5.4[200k]         write test_discount.py        20s  13.3k ·  6 t/s
+ ● worker:tax.py    work/glm-5.4[200k]         write test_tax.py             20s  13.2k ·  5 t/s
 ```
 From the top: the stage, with a rough guess of the time left (`?` until lol has seen its pace), what was spent and what it will cost; the task, its models, its clock and its checklist; one row per agent, the main one first, with its model, what it does now and for how long (`bash make test · 3m`), its time, its tokens and the speed of its last reply. An agent from your `.claude/agents/` shows under its own name. The window title shows the state too, and the terminal bell rings when the run is over.
 

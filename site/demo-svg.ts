@@ -44,7 +44,7 @@ function rowSvg(row: string, cols: number): string {
 export function demoSvg(screen: Screen, title = TITLE, view = VIEW): string {
   const { cols, rows, lines, frames } = screen;
   const [width, height] = [Math.ceil(cols * CELL), view * ROW];
-  const delays = pace(screen, 800, 45);
+  const delays = pace(screen, 650, 45);
   delays[delays.length - 1] = HOLD;
   const total = delays.reduce((a, b) => a + b, 0);
   const above = ([, shown, ...now]: Frame) => Math.max(0, shown + now.length - view); // rows scrolled out

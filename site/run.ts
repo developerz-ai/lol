@@ -26,7 +26,18 @@ function split(rows: string[], ask: string): { said: string[]; live: string[] } 
   return { said: from < 0 ? [] : rows.slice(from, top), live };
 }
 
-export function cut(samples: Sample[], ask: string, cols: number): Screen {
+// A row without what moves by itself: the numbers (a clock, tokens) and lol's spinner.
+const still = (row: string) => bare(row).replace(/[\d.]+/g, "0").replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu, "⠋");
+const TICK = 3000; // ms: where only that moved it is a frame this often, or most of the page is clocks
+
+export function cut(all: Sample[], ask: string, cols: number): Screen {
+  let kept: Sample | undefined;
+  const samples = all.filter((s) => {
+    const ticks = kept && s.rows.map(still).join("\n") === kept.rows.map(still).join("\n");
+    if (ticks && s !== all.at(-1) && s.at - (kept as Sample).at < TICK) return false;
+    kept = s;
+    return true;
+  });
   const table = new Map<string, number>();
   const id = (row: string) => {
     if (!table.has(row)) table.set(row, table.size);
@@ -98,7 +109,7 @@ function lastScreen({ rows, lines }: Screen): string {
 // How long each frame stays, in ms: as recorded, but at most `most`, so a minute of work plays in
 // a few seconds, and a frame where only numbers move (a clock, tokens) flies by at `least`.
 export function pace({ rows, frames }: Screen, most = 260, least = 30): number[] {
-  const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => bare(rows[i] as string).replace(/[\d.]+/g, "0")).join("\n")}`;
+  const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => still(rows[i] as string)).join("\n")}`;
   return frames.map((f, i) => {
     const next = frames[i + 1];
     if (!next) return most;

@@ -550,7 +550,8 @@ TEST_CASE("imports: a role's name is one short line, and none hides the roles be
     CHECK(cat.find("two lines") != nullptr); // as the index says it, `task {role}` finds it
 
     std::vector<imports::RoleDef> roles;
-    for (const std::size_t bytes : {4'000, 200, 10}) { // the second does not fit, the third does
+    for (const std::size_t bytes :
+         {4'000UZ, 200UZ, 10UZ}) { // the second does not fit, the third does
         roles.push_back({.name = std::string(bytes, 'r'),
                          .description = "",
                          .model = "",
