@@ -174,7 +174,7 @@ std::string host_of(std::string_view url) {
     return out;
 }
 
-// One line of facts; what "done" is for each is the system prompt's (§ Done means verified).
+// One line of facts; what "done" is for each stands in goal.md (§ Until it is done).
 std::string remote_line(const Remote& remote, std::optional<bool> prs) {
     if (remote.name.empty()) {
         return "none";

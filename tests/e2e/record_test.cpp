@@ -265,7 +265,7 @@ TEST_CASE("e2e: what the user saves while a run stands still is theirs when it g
     Repl repl{model};
     const Gate here{repl.root(), "step"};
     repl.start();
-    repl.type("work on it");
+    repl.type("/goal work on it");
     REQUIRE(repl.reaches(here)); // recorded: the call waits for nothing more
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));

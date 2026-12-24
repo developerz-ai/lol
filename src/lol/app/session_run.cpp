@@ -137,15 +137,6 @@ private:
     Judged judged_;
 };
 
-// User turns never stand side by side: what comes after an unanswered one joins it.
-void append_user(provider::Messages& history, std::string text) {
-    if (!history.empty() && history.back().role == provider::Role::user) {
-        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
-    } else {
-        history.push_back(agent::user_message(std::move(text)));
-    }
-}
-
 // Is `commit` HEAD or one before it?
 asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string commit) {
     const auto r = co_await shell.run(std::format("git merge-base --is-ancestor {} HEAD", commit),
@@ -297,7 +288,7 @@ evidence_start(RecordGate& record, const agent::EvidenceCollector::Start& starte
 } // namespace
 
 bool Session::add_context(std::string text) {
-    append_user(history_, std::move(text));
+    agent::add_user_text(history_, std::move(text));
     return save_history();
 }
 
@@ -335,6 +326,7 @@ std::optional<std::string> Session::recall() {
 agent::Pins Session::pins_between_runs() {
     agent::Pins pins;
     if (auto open = unfinished()) {
+        pins.rules = open->judged ? agent::run_rules(library_) : std::string{};
         pins.goal = std::move(open->goal);
         pins.done_when = std::move(open->done_when);
         pins.gaps = std::move(open->gaps);
@@ -342,6 +334,23 @@ agent::Pins Session::pins_between_runs() {
     }
     pins.todo = todo();
     return pins;
+}
+
+std::string Session::lost_rules(const Unfinished& run) const {
+    // How the prompts of `/goal` and `/feature` begin, and run_rules().
+    const auto told = [](const provider::Message& message) {
+        const auto text = provider::text_of(message);
+        return text.contains("# /goal\n") || text.contains("# /feature\n");
+    };
+    return run.judged && std::ranges::none_of(history_, told) ? agent::run_rules(library_)
+                                                              : std::string{};
+}
+
+void Session::end_message(std::optional<CutOff> by) {
+    if (by) {
+        agent::add_user_text(history_, cut_off_note(*by));
+    }
+    set_message({});
 }
 
 void Session::note_sent(const agent::Agent& main, const std::string& model, std::uint64_t stable) {
@@ -578,12 +587,13 @@ Outcome Session::run_line(const std::string& line) {
 Outcome Session::run_text(const std::string& text) {
     const auto now = project();
     return run_input(
-        text, {.kind = agent::Invocation::Kind::goal, .name = {}, .args = text}, now->commands);
+        text, {.kind = agent::Invocation::Kind::plain, .name = {}, .args = text}, now->commands);
 }
 
 Outcome Session::run_input(const std::string& line,
-                           const agent::Invocation& invocation,
+                           agent::Invocation invocation,
                            const agent::imports::CommandCatalog& commands) {
+    using Kind = agent::Invocation::Kind;
     title_session(line);
     if (auto refused = refuse_run()) {
         return std::move(*refused);
@@ -595,11 +605,17 @@ Outcome Session::run_input(const std::string& line,
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
         staff_board_->heard(*said);
-        auto prompt = resumed_ ? after_resume(*open, *said) : after_stop(*open, *said);
+        auto prompt =
+            resumed_ ? after_resume(*open, *said, lost_rules(*open)) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
         open->goal += std::format("\nThe user added: {}", line);
         return run({.prompt = std::move(prompt), .run = std::move(*open)});
     }
+    if (invocation.kind == Kind::plain && launch_.run.headless) {
+        invocation.kind = Kind::goal; // nobody is there to say "go on" (decision 027)
+        invocation.name = "goal";
+    }
+    const bool plain = invocation.kind == Kind::plain;
     auto prepared = block_on(agent::prepare(invocation,
                                             library_,
                                             commands,
@@ -620,10 +636,12 @@ Outcome Session::run_input(const std::string& line,
                         .done_when = {},
                         .gaps = {},
                         .model = std::move(prepared->model),
-                        // /planx ends with its plan, /feature is given one.
-                        .plan = {.handed_over =
-                                     invocation.name == "planx" || invocation.name == "feature"},
-                        .judged = prepared->judged}});
+                        // /planx ends with its plan, /feature is given one, and what a plain line
+                        // wrote is built when the user says so.
+                        .plan = {.handed_over = plain || invocation.name == "planx" ||
+                                                invocation.name == "feature"},
+                        .judged = prepared->judged},
+                .plain = plain});
 }
 
 Outcome Session::continue_run() {
@@ -634,7 +652,7 @@ Outcome Session::continue_run() {
     if (auto refused = refuse_run()) {
         return std::move(*refused);
     }
-    return run({.prompt = after_resume(*open, {}), .run = std::move(*open)});
+    return run({.prompt = after_resume(*open, {}, lost_rules(*open)), .run = std::move(*open)});
 }
 
 Outcome Session::run_wake() {
@@ -751,7 +769,9 @@ Outcome Session::run(Work work) {
     // On the screen while someone is at the keyboard; otherwise a question ends the run (017).
     agent::Asking asking(
         asker_,
-        asker_ != nullptr && !work.wake ? agent::AskMode::screen : agent::AskMode::stop,
+        asker_ == nullptr || work.wake ? agent::AskMode::stop
+        : work.plain                   ? agent::AskMode::any_time
+                                       : agent::AskMode::screen,
         work.run.decided,
         begun,
         [this](std::string_view text) { return scrub_text(*scrubber_, text); },
@@ -788,7 +808,7 @@ Outcome Session::run(Work work) {
         return pins;
     };
     const auto mark = [&](const std::vector<std::string>& gaps) {
-        if (work.wake) {
+        if (work.wake || work.plain) {
             return;
         }
         auto pins = pinned();
@@ -811,10 +831,8 @@ Outcome Session::run(Work work) {
                                   .so_far = so_far()});
     };
     std::vector<agent::LocalTool> local{models_->with_catalog(hive_->task_tool()),
-                                        hive_->send_tool("main")};
-    if (judged) {
-        local.push_back(agent::done_when_tool(goal));
-    }
+                                        hive_->send_tool("main"),
+                                        agent::done_when_tool(goal, judged)};
     local.push_back(models_->with_catalog(staff_board_->tool()));
     local.push_back(asking.tool()); // in every mode: the tool block stays byte-stable
     agent::ToolSet all_tools(*main_tools_.toolbox, std::move(local));
@@ -885,6 +903,9 @@ Outcome Session::run(Work work) {
     staff_board_->instructed(project()->instructions.render());
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
+    if (work.plain) { // whatever it says ends its turn: news of a command wakes main later
+        spec.reported = [](std::string_view) { return true; };
+    }
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
     UncommittedProof proof(facts_, run_shell(), blocking_.get_executor(), repo_root_);
@@ -900,8 +921,14 @@ Outcome Session::run(Work work) {
                         .commands = &commands_,
                         .compactor = compactors_.back().get(),
                         .pins =
-                            [this, &goal, &decided] {
+                            [this, &goal, &decided, &work] {
                                 auto pins = goal.pins();
+                                if (work.plain) {
+                                    pins.message = std::move(pins.goal);
+                                    pins.goal.clear();
+                                } else if (work.run.judged) {
+                                    pins.rules = agent::run_rules(library_);
+                                }
                                 pins.todo = todo();
                                 pins.decisions = decision_lines(decided());
                                 return pins;
@@ -951,8 +978,13 @@ Outcome Session::run(Work work) {
             if (refused->paused) {
                 pause(); // the Esc holds for the run that waits, too
             }
+        } else if (work.plain && refused->exit != Exit::budget) {
+            refused->interrupted = std::exchange(refused->paused, false);
+            agent::add_user_text(history_, work.prompt);
+            end_message(refused->interrupted ? CutOff::esc : CutOff::closed);
+            save_end(refused->interrupted ? "stopped: Esc" : "stopped: lol was closed");
         } else if (refused->exit != Exit::budget) {
-            append_user(history_, work.prompt); // "the goal" that the next line speaks of
+            agent::add_user_text(history_, work.prompt); // "the goal" that the next line speaks of
             work.run.model = own_model;
             work.run.paused = refused->paused; // else the exit cut it short, and lol -c goes on
             set_unfinished(std::move(work.run));
@@ -981,7 +1013,16 @@ Outcome Session::run(Work work) {
         open.so_far.killed = true;
         set_unfinished(std::move(open));
     }
-    save_work(aside ? "" : "active");
+    if (work.plain) {
+        // A run's goal is kept on its own; the line stands in the conversation alone, which is
+        // else stored with the first tool result. The agent adds the same message to its own.
+        set_message(work.run.goal);
+        auto told = history_;
+        agent::add_user_text(told, work.prompt);
+        save_messages(told, work_state(), "active");
+    } else {
+        save_work(aside ? "" : "active");
+    }
 
     if (work.wake) {
         const std::scoped_lock lock(agent_mutex_);
@@ -1148,7 +1189,7 @@ Outcome Session::run(Work work) {
     if (!agent.heard() && !asked.empty()) {
         // An Esc before the first request. What goes on from here speaks of "the goal", so it has
         // to be in the conversation, as it is when the Esc comes a moment later.
-        append_user(history_, asked);
+        agent::add_user_text(history_, asked);
     }
     staff_board_->end_command();
     if (const auto models = ledger_->by_model(); !models.empty()) {
@@ -1176,7 +1217,13 @@ Outcome Session::run(Work work) {
     if (result.cause == Cause::human) {
         out.blocked = agent::first_line(out.report);
     }
-    out.paused = result.status == S::cancelled && !closing && !over_budget_;
+    const bool by_esc = result.status == S::cancelled && !closing && !over_budget_;
+    out.paused = by_esc && !work.plain;
+    out.interrupted = by_esc && work.plain;
+    if (out.interrupted) {
+        out.report.clear(); // the screen has what main said, and nothing of it is a report
+    }
+    out.not_proven = result.status == S::deferred && out.exit == Exit::stopped;
     const bool needs_input = result.status == S::asked && !over_budget_;
     if (needs_input) {
         out.exit = Exit::input;
@@ -1201,6 +1248,7 @@ Outcome Session::run(Work work) {
         // prefixed again.
         const auto why = agent::first_line(out.report, 80);
         status = out.paused                     ? "paused"
+                 : out.interrupted              ? "stopped: Esc"
                  : needs_input                  ? "stopped: needs input"
                  : closing                      ? "stopped: lol was closed"
                  : over_budget_                 ? "stopped: --max-cost"
@@ -1247,7 +1295,7 @@ Outcome Session::run(Work work) {
                     left.decided.begin(), older->decided.begin(), older->decided.end());
             }
             set_unfinished(std::move(left));
-        } else if (!work.wake) {
+        } else if (!work.wake && !work.plain) {
             set_unfinished(std::move(left));
         } else if (auto open = unfinished(); open && out.paused) {
             open->paused = true; // the Esc holds for the run that waits, too
@@ -1274,6 +1322,13 @@ Outcome Session::run(Work work) {
         }
         set_unfinished(std::move(open));
     }
+    if (work.plain) {
+        const bool whole = finished || needs_input; // its question is the end of what it said
+        end_message(whole             ? std::nullopt
+                    : out.interrupted ? std::optional{CutOff::esc}
+                    : closing         ? std::optional{CutOff::closed}
+                                      : std::optional{CutOff::failed});
+    }
     // Together or not at all: a run whose last messages did not fit on the disk is not done.
     // An Esc on news paused the run beside it, and so do questions asked on news: that is what
     // its status says from now on.
@@ -1287,13 +1342,14 @@ Outcome Session::run(Work work) {
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
         const auto changed_data = data_now();
-        const bool cut_short = out.paused || out.exit == Exit::budget;
-        // Without git there is nothing to commit to; `changed` names the files.
-        if (!repo_root_.empty() && (!out.report.empty() || cut_short)) {
+        const bool cut_short = by_esc || out.exit == Exit::budget;
+        // Without git there is nothing to commit to; `changed` names the files. A plain line owes
+        // neither a commit nor a push: the user says when.
+        if (!repo_root_.empty() && !work.plain && (!out.report.empty() || cut_short)) {
             lines.push_back(block_on(changes_left(
                 run_shell(), cwd_, work.run.user_work.value(), needs_input, changed_data)));
         }
-        if (!needs_input) { // else commits_left() has told them
+        if (!needs_input && !work.plain) { // else commits_left() has told them
             lines.push_back(block_on(unpushed()));
         }
         std::vector<std::string> changed_paths;

@@ -4,6 +4,8 @@
 // `/command` is one lol has; every `skill <name>` is a built-in skill. A prompt that promises
 // what is not there costs a refused call each time a model believes it.
 
+#include "lol/tools/skill.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <cctype>
@@ -209,20 +211,20 @@ std::vector<std::string> check_span(std::string_view span, const Tools& tools) {
 }
 
 std::set<std::string> commands() {
-    // The five of CLAUDE.md, and the REPL's own.
-    std::set<std::string> out{"model", "resume", "exit", "clear"};
+    // The seven of CLAUDE.md (four have a prompt), and the REPL's own.
+    std::set<std::string> out{"model", "effort", "resume", "exit", "clear"};
     for (const auto& e : fs::directory_iterator(repo_root() / "prompts" / "commands")) {
         out.insert(e.path().stem().string());
     }
     return out;
 }
 
-// What the skill tool loads: a built-in skill, else a built-in command's prompt
-// (src/lol/tools/skill.cpp, command_body).
+// What the skill tool loads: a built-in skill, else the prompt of one of the commands it knows
+// (src/lol/tools/skill.cpp, command_body): not every command, so asked, not listed from disk.
 std::set<std::string> skills() {
     std::set<std::string> out;
-    for (const auto& e : fs::directory_iterator(repo_root() / "prompts" / "commands")) {
-        out.insert(e.path().stem().string());
+    for (const auto& c : lol::tools::command_skills()) {
+        out.emplace(c.name);
     }
     for (const auto& e : fs::directory_iterator(repo_root() / "skills")) {
         if (fs::exists(e.path() / "SKILL.md")) {

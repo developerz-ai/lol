@@ -326,6 +326,9 @@ std::string to_json(const WorkState& state) {
             o["run"].as_object()["asked"] = true;
         }
     }
+    if (!state.message.empty()) {
+        o["message"] = state.message;
+    }
     json::array todo;
     for (const auto& item : state.todo) {
         json::object entry{{"text", item.text}, {"status", tools::name_of(item.status)}};
@@ -394,6 +397,7 @@ WorkState work_state_from(std::string_view text) {
             }
         }
     }
+    state.message = text_at(*o, "message");
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {
@@ -412,6 +416,26 @@ WorkState work_state_from(std::string_view text) {
     return state;
 }
 
+std::string cut_off_note(CutOff by) {
+    constexpr std::string_view kGoOn = "Go on with it only if the user's next message says so.";
+    switch (by) {
+    case CutOff::esc:
+        return std::format("<lol-reminder>The user stopped you here (Esc). {}</lol-reminder>",
+                           kGoOn);
+    case CutOff::closed:
+        return std::format(
+            "<lol-reminder>lol was closed here, before you were done: what your last step did may "
+            "be missing above, and its background commands and subagents ended with it. "
+            "{}</lol-reminder>",
+            kGoOn);
+    case CutOff::failed:
+        break;
+    }
+    return std::format("<lol-reminder>This was cut off here, before you were done. {}"
+                       "</lol-reminder>",
+                       kGoOn);
+}
+
 std::string after_stop(const Unfinished& run, std::string_view line) {
     if (run.asked) {
         return std::format("The user answers the questions you stopped to ask. The goal stands:\n"
@@ -425,8 +449,10 @@ std::string after_stop(const Unfinished& run, std::string_view line) {
                        line);
 }
 
-std::string after_resume(const Unfinished& run, std::string_view line) {
-    std::string out = std::format(
+std::string after_resume(const Unfinished& run, std::string_view line, std::string_view rules) {
+    std::string out{rules};
+    out += rules.empty() ? "" : "\n\n";
+    out += std::format(
         "lol was closed before this run was done. The workspace may have moved since: check it "
         "(git status, the PR, status.yml) before you act, then continue until the goal is met. "
         "Its background commands and subagents ended with it; their files, branches and "

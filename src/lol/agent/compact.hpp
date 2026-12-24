@@ -96,8 +96,9 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::int64_t min_tokens,
                                     std::pmr::memory_resource& arena);
 
-// What survives every compaction word for word: the goal, the done-when list, the judge's last
-// gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 § Compaction).
+// What survives every compaction word for word: a judged run's rules, the goal, the done-when list,
+// the judge's last gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 §
+// Compaction). Of a conversation, the line at work alone.
 // NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit fields
 struct Pins {
     std::string goal{};
@@ -115,10 +116,13 @@ struct Pins {
     std::vector<std::string> user_lines{};
     // The user's answers to `ask` (`Q: … A: …`), from the run's start on.
     std::vector<std::string> decisions{};
+    std::string rules{};   // run_rules(): they stood in the prompt that the summary replaces
+    std::string message{}; // the plain line at work, which is no goal
 
     [[nodiscard]] bool empty() const {
-        return goal.empty() && user_lines.empty() && decisions.empty() && todo.empty() &&
-               brief.empty() && plan_dir.empty() && done.empty() && ledger.empty();
+        return rules.empty() && goal.empty() && message.empty() && user_lines.empty() &&
+               decisions.empty() && todo.empty() && brief.empty() && plan_dir.empty() &&
+               done.empty() && ledger.empty();
     }
 
     [[nodiscard]] std::string render() const;

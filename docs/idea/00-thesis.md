@@ -1,21 +1,21 @@
 # 00 — Thesis
 
-**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks at the start, before its first change; then never again. Without you at the keyboard (`lol -p`) it stops and says what it needs instead of guessing.
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal (`/goal`); it plans, builds, verifies, ships, and tells you what it did. A line without one is a message, as in any coding agent ([027](../decisions/027-plain-line-is-a-message.md)). If only you can settle something, it asks at the start, before its first change; then never again. Without you at the keyboard (`lol -p`) it stops and says what it needs instead of guessing.
 
 ## Why another one
 | They do | lol does |
 |---|---|
 | Ask permission per tool call, per file, per command | Never. The repo's hygiene guards are the only brakes, and they redirect, never ask |
-| Stop when the model ends its turn, done or not | `/feature` runs until a judge confirms the goal is met (built-in `/goal`) |
+| Stop when the model ends its turn, done or not | `/goal` and `/feature` run until a judge confirms the goal is met |
 | One vendor, or one provider at a time | Profiles → providers → models. Mix any two in one run: Kimi K3 via the router's OpenRouter, GLM via z.ai |
-| 40 slash commands, settings screens, modes | 6 commands: `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort` |
+| 40 slash commands, settings screens, modes | 7 commands: `/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort` |
 | Their own config dir; ignore yours | Reads `.claude/`, `CLAUDE.md`, `AGENTS.md`, `.opencode/`, `.codex/`, as-is |
 | Node/Python runtime, 200 MB of deps, 1 s cold start | One static C++23 binary, ms startup, `lol update` swaps it in place |
 | Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |
 
 ## Who it's for
 - **Busy devs** who run AI on many repos and have no time to answer it.
-- **Newcomers**, who gain even more: they don't know how to steer an AI yet, and with lol they don't need to. Planning, proving, root-causing, shipping a PR and cleaning up are built into the system prompt, the skills and the judge. Plain words in, senior-engineer behaviour out. No prompt craft, no `/goal`, no CLAUDE.md required (lol reads the code when there is none).
+- **Newcomers**, who gain even more: they don't know how to steer an AI yet, and with lol they don't need to. Planning, proving, root-causing, shipping a PR and cleaning up are built into the system prompt, the skills and the judge. Plain words in, senior-engineer behaviour out. No prompt craft, no CLAUDE.md required (lol reads the code when there is none).
 
 ## Principles
 0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.

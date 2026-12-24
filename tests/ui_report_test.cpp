@@ -14,6 +14,11 @@ TEST_CASE("ui report: empty sections are left out", "[ui]") {
     CHECK(render_report(r, 80, Style{}) == V{"done · 3m · 0 tok"});
 }
 
+TEST_CASE("ui report: an answer ends in one line", "[ui]") {
+    const Report r{.elapsed = 24s, .tokens = 31'000};
+    CHECK(render_report(r, 100, Style{}) == std::vector<std::string>{"done · 24s · 31k tok"});
+}
+
 TEST_CASE("ui report: the done report", "[ui]") {
     Report r;
     r.elapsed = 41min;

@@ -1,5 +1,7 @@
 # 017 — Ask at the start, as often as it takes; without a user, stop and say what is missing
 
+Amended by [027](027-plain-line-is-a-message.md): this holds for a run (`/goal`, `/feature`, `/planx`, `/init`, `-p`). A plain line at the prompt may ask at any time.
+
 **Context.** [002](002-yolo-only.md) allowed one screen of up-front picks, once per run, in the REPL only; `-p`, `--json` and subagents had no `ask`, and a woken or continued run took the recommended options. Two things went wrong with that. One screen is often not enough: an answer (no, not the router; yes, a coding plan) raises the next question, and the model then guessed it. And a headless run that lacks something only a person has (a credential, a service, a decision the repo cannot settle) guessed too, and a script got a confident report built on a guess. The owner's words: "not just ask once, even multiple times, but at the start if in REPL. in -p if stuff not there or it cannot figure out it stops". Main is mostly an orchestrator: it is the one agent that talks to the user, plans, spawns and directs workers, reads their reports and decides. And lol is measured by shipped, verified work per dollar and per hour of the dev's attention ([00](../idea/00-thesis.md) § Principles 1): a guess the dev must undo, or a question that parks a run for hours, costs both.
 
 **Decision.**

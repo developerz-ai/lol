@@ -253,7 +253,7 @@ Session::~Session() {
                                     : store::Result<bool>{false};
             if (!unused) {
                 log::warn("unused session: {}", unused.error().message);
-            } else if (!*unused) {
+            } else if (!*unused && end_status_.empty()) { // else it says how its last line ended
                 if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
                     log::warn("session status: {}", ok.error().message);
                 }

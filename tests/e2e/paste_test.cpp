@@ -218,7 +218,7 @@ TEST_CASE("e2e: a long paste still queued at /exit is there whole for lol -c", "
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     repl.start();
-    repl.type("start");
+    repl.type("/goal start");
     REQUIRE(repl.reaches(gate));
     repl.press(paste(numbered(50, "\r")) + "\r");
     REQUIRE(repl.shows("queued  [pasted"));
@@ -334,11 +334,13 @@ TEST_CASE("e2e: /help lists the commands and asks no model", "[e2e]") {
     CHECK(repl.shows("/ship-it")); // the repo's own command, and its skill
     CHECK(repl.shows("Ships the shop"));
     CHECK(repl.shows("/refunds"));
+    CHECK(repl.out().find("/ship-it") < repl.out().find("/refunds")); // commands, then skills
     CHECK(repl.shows("/feature <goal>"));
-    CHECK(repl.shows("build it to done"));
+    CHECK(repl.shows("the same, straight to the build and the merged PR"));
     CHECK(repl.shows("the last tool calls, or all agents")); // its last rows, the keys
     repl.mark();
-    repl.type("/"); // Enter where Tab was meant
+    repl.press("\x1b[200~/\x1b[201~"); // pasted, no list is there to take from
+    repl.type("");
     CHECK(repl.shows("/feature <goal>"));
     CHECK(repl.asked().empty());
     CHECK(repl.quit());

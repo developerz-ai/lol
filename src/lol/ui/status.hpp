@@ -45,6 +45,7 @@ struct Cost {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct RunView {
     std::string goal{};
+    bool plain = false;                // a plain line, or no run yet: nothing has an ETA
     std::vector<std::string> models{}; // orchestrator first, then worker models
     std::string effort{};              // how much main's model thinks: `high`; empty = its default
     std::chrono::seconds elapsed{};

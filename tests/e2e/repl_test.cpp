@@ -232,9 +232,9 @@ TEST_CASE("e2e: the REPL never shows the provider key, from argv or from a reply
 
     auto lol = world.start(repo->root(), {"ARGV-PROMPT " + key}, /*pty=*/true);
     REQUIRE(lol.has_value());
-    const bool judged = lol->wait_for_output("judge: met", 60s);
+    const bool done = lol->wait_for_output("\x1b]2;✓ lol", 60s);
     INFO(lol->out());
-    REQUIRE(judged);
+    REQUIRE(done);
     CHECK(lol->out().contains("ARGV-PROMPT «redacted»"));
     CHECK(lol->out().contains("nothing to run «redacted»"));
     CHECK_FALSE(lol->out().contains(key));
@@ -308,7 +308,7 @@ TEST_CASE("e2e: main and an agent whose tool calls share an id are told apart", 
     const LolWorld world{(*provider)->base_url()};
     auto lol = world.start(repo->root(), {"go"}, /*pty=*/true);
     REQUIRE(lol.has_value());
-    const bool done = lol->wait_for_output("judge: met", 60s);
+    const bool done = lol->wait_for_output("\x1b]2;✓ lol", 60s);
     INFO(lol->out());
     INFO(model.misses_text());
     CHECK(done);

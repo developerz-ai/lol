@@ -561,10 +561,12 @@ std::vector<FileCommand> Session::file_commands() {
     }
     for (const auto& s : now->skills.skills) {
         if (!std::ranges::contains(out, s.name, &FileCommand::name)) {
-            out.push_back({.name = s.name, .takes = {}, .does = s.description});
+            out.push_back({.name = s.name, .takes = {}, .does = s.description, .skill = true});
         }
     }
-    std::ranges::sort(out, {}, &FileCommand::name);
+    std::ranges::sort(out, {}, [](const FileCommand& c) { // commands, then skills
+        return std::pair{c.skill, std::string_view{c.name}};
+    });
     return out;
 }
 

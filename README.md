@@ -26,7 +26,7 @@ A coding agent for your terminal that finishes without you: it plans, writes, te
 ```bash
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
-lol "add discount codes to the checkout"
+lol "/goal add discount codes to the checkout"
 ```
 The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64) or macOS 15 or newer on Apple silicon, `git`, OpenSSL 3 (not on a Mac), [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
 
@@ -35,7 +35,7 @@ The script checks the release's signature, then asks which provider to use. You 
 **[The guide](docs/guide/README.md)**: [first task](docs/guide/start.md) · [big tasks](docs/guide/big-tasks.md) · [when you walk away](docs/guide/long-runs.md) · [models and cost](docs/guide/models-and-cost.md) · [scripts](docs/guide/scripts.md) · [when something goes wrong](docs/guide/trouble.md)
 
 ## What is different
-- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your line and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
+- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your goal and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
 - **It doesn't need you there.** If only you can decide something, it asks before its first change, never after. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, `lol -c` does.
 - **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and merges only on green with no thread open. With no remote it stops at a commit.
 - **It splits big asks.** First a plan in your repo, then workers side by side, 4 at a time by default, each on its own files.
@@ -43,7 +43,7 @@ The script checks the release's signature, then asks which provider to use. You 
 - **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
 - **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
-Plain text is all you need. The six commands are for more control: `/planx` stops after the plan, `/feature` builds one, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
+**Or just talk to it.** All of that is `/goal`. A line without it is a message, as in any coding agent: a question gets its answer, a small edit gets done, and lol stops there. `/planx` stops after the plan, `/feature` goes straight to the build, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
 
 **Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL. `lol init router.example.com` signs you in, from a remote machine too. When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 

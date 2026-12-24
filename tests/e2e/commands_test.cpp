@@ -65,8 +65,8 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     repl.esc(); // leaves it as it was
     repl.type("/effort auto");
     CHECK(repl.shows("thinking: auto ("));
-    repl.type("/effort hi");
-    CHECK(repl.shows("/effort hi: it takes auto, off, low, medium or high"));
+    repl.type("/effort most");
+    CHECK(repl.shows("/effort most: it takes auto, off, low, medium or high"));
     repl.type("/effort high");
     // Its list does not say that it thinks, so nothing is sent, and the prompt claims nothing.
     CHECK(
@@ -98,7 +98,7 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     model.reasons();
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.reaches(here));
     repl.mark();
     repl.type("/usage");
@@ -224,7 +224,7 @@ TEST_CASE("e2e: /clear does not give --max-cost back", "[e2e]") {
     model.priced(1000).cached(100);
     Repl repl{model};
     repl.start({"--max-cost", "0.7"});
-    repl.type("say hello"); // the reply and the judge: $0.524
+    repl.type("/goal say hello"); // the reply and the judge: $0.524
     REQUIRE(repl.done());
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
@@ -284,7 +284,7 @@ TEST_CASE("e2e: !cmd never shows or sends the provider key", "[e2e]") {
     repl.type("!echo key=$ANTHROPIC_API_KEY");
     REQUIRE(repl.shows("(exit 0, "));
     repl.type("and?");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK_FALSE(repl.out().contains("e2e-not-a-real-key"));
     CHECK(repl.asked_with("e2e-not-a-real-key") == 0);
     CHECK(repl.quit());
@@ -336,7 +336,7 @@ TEST_CASE("e2e: @agent text reaches that agent and not main", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.reaches(here));
     // Tab learns the agents right after their first paint: by the second one it has them.
     REQUIRE(repl.shows("● worker:1"));
@@ -391,7 +391,7 @@ TEST_CASE("e2e: Esc pauses the run; nothing is asked until a line continues it",
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.mark();
     repl.esc();
@@ -427,7 +427,7 @@ TEST_CASE("e2e: a line queued before Esc continues the run at once", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.type("QUEUED-LINE use make");
     REQUIRE(repl.shows("⧗ queued  QUEUED-LINE"));
@@ -445,7 +445,7 @@ TEST_CASE("e2e: /goal replaces a paused run", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));
@@ -501,7 +501,7 @@ TEST_CASE("e2e: quitting while paused keeps the run; lol -c waits for a line", "
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));
@@ -525,7 +525,7 @@ TEST_CASE("e2e: a line that continues a paused run brings its @path along, in -p
     Repl repl{model};
     std::ofstream(repl.root() / "more.txt") << "CONTENT-MORE";
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));

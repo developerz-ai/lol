@@ -13,6 +13,8 @@
 namespace lol::agent {
 
 [[nodiscard]] provider::Message user_message(std::string text);
+// User turns never stand side by side: what comes after an unanswered one joins it.
+void add_user_text(provider::Messages& history, std::string text);
 
 [[nodiscard]] std::vector<const provider::ToolCall*>
 tool_calls_of(const provider::Message& message);

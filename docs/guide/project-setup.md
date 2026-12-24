@@ -78,7 +78,7 @@ url = "https://searx.example.com"   # your own SearXNG, and nobody else
 ## Changing them while lol runs
 No restart: lol notices what you edit.
 
-- A new or changed command works on your next line, and Tab shows it.
+- A new or changed command works on your next line, and shows in the list under `/`.
 - Your rules (`CLAUDE.md`, `AGENTS.md`, …), skills and `~/.lol/config.toml` count from your next message. If you edit a rules file while lol works, it is told at its next step, and keeps to the new text.
 - An agent file counts for the next helper lol starts.
 - MCP servers count from lol's next step.

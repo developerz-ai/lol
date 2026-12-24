@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+using lol::app::command_list;
 using lol::app::FileCommand;
 using lol::app::help_rows;
 
@@ -33,6 +34,31 @@ TEST_CASE("help: every command of lol's own has a row that says what it does", "
     std::ranges::for_each(lol::agent::kRunCommands, check);
     std::ranges::for_each(lol::agent::kHousekeeping, check);
     CHECK_FALSE(std::ranges::any_of(rows, [](const auto& r) { return r.contains("from files"); }));
+    CHECK(row_of(rows, "/goal ") ==
+          "   /goal <goal>       work until it is done: a judge checks before it ends");
+    CHECK(row_of(rows, "/feature ") ==
+          "   /feature <goal>    the same, straight to the build and the merged PR");
+}
+
+TEST_CASE("help: the list under the prompt has the most used first, then the files'", "[app]") {
+    const std::vector<FileCommand> files{
+        {.name = "ship", .takes = "<v>", .does = "Ship it. Use it on Fridays."},
+        {.name = "review", .takes = "", .does = "Reads the diff.", .skill = true},
+        {.name = "goal", .takes = "", .does = "A skill of that name.", .skill = true},
+        {.name = "od\x1b[2Jd", .takes = "", .does = "Cannot be typed."},
+        {.name = "two words", .takes = "", .does = "Nor can this."}};
+    const auto list = command_list(files);
+    std::vector<std::string> names;
+    for (const auto& c : list) {
+        names.push_back(c.name);
+    }
+    CHECK(std::vector(names.begin(), names.begin() + 8) ==
+          std::vector<std::string>{
+              "goal", "feature", "planx", "model", "effort", "resume", "status", "help"});
+    CHECK(std::vector(names.end() - 3, names.end()) ==
+          std::vector<std::string>{"exit", "ship", "review"});
+    CHECK(list[list.size() - 2].does == "Ship it"); // worded as in /help
+    CHECK(list[list.size() - 2].takes == "<v>");
 }
 
 TEST_CASE("help: a project's command shows its first sentence, made safe", "[app]") {

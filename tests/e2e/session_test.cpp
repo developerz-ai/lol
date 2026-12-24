@@ -188,12 +188,79 @@ TEST_CASE("session: Esc pauses the run; the next plain line goes on with the sam
     }
 }
 
+TEST_CASE("session: a plain line is no run: nothing is left of it, however it ends", "[app][e2e]") {
+    EscOnBash esc{"main"};
+    const Rig r({{Call{"t", "bash", R"({"command":"exec sleep 60"})"}}, {Say{"ANSWER"}}});
+    auto session = open_session(r.repo.root(), &esc);
+    esc.session = session.get();
+    const auto stopped = session->run_line("FIRST-LINE");
+    CHECK(stopped.interrupted);
+    CHECK_FALSE(stopped.paused);
+    CHECK_FALSE(stopped.not_proven);
+    CHECK(stopped.report.empty());
+    CHECK_FALSE(session->unfinished().has_value());
+    CHECK(session->recent().value().front().status == "stopped: Esc");
+
+    CHECK(session->run_line("NEXT-LINE").exit == app::Exit::done);
+    CHECK(session->recent().value().front().status == "done");
+    CHECK(r.requests_with("The user stopped you here (Esc).") == 1);
+    CHECK(r.requests_with("The goal stands") == 0);
+
+    const auto failed = session->run_line("ONE-MORE"); // the script has no answer: a 501
+    CHECK(failed.exit == app::Exit::config);
+    CHECK_FALSE(failed.interrupted);
+    CHECK_FALSE(session->unfinished().has_value());
+    CHECK(session->recent().value().front().status.starts_with("stopped: "));
+    CHECK(r.requests_with("You are the judge") == 0);
+    CHECK(session->continue_run().report.empty()); // nothing to go on with
+
+    session.reset(); // the list of /resume still says how it ended
+    const auto later = open_session(r.repo.root());
+    CHECK(later->recent().value().front().status.starts_with("stopped: "));
+}
+
+TEST_CASE("session: headless, a line without a command is a goal", "[app][e2e]") {
+    const Rig r({{report("finished")}});
+    cli::Run run;
+    run.headless = true;
+    const auto session = open_session(r.repo.root(), nullptr, run);
+    CHECK(session->run_line("THE-WORK").exit == app::Exit::done);
+    CHECK(r.requests_with("You are the judge") == 1);
+    CHECK(r.requests_with(R"(# /goal\n\nA run:)") == 1);
+}
+
+TEST_CASE("session: a plain goal that v1.7 left goes on, with the rules it had then",
+          "[app][e2e]") {
+    const Rig r({{Say{"hello"}}, {report("finished")}});
+    {
+        const auto session = open_session(r.repo.root());
+        REQUIRE(session->run_line("hi").exit == app::Exit::done);
+        auto db = store::Db::open(r.world.home() / ".lol" / "lol.db");
+        REQUIRE(db.has_value());
+        REQUIRE(store::sessions::set_run(*db,
+                                         session->id(),
+                                         R"({"run":{"goal":"OLD-GOAL","done_when":["it works"],)"
+                                         R"("gaps":[],"model":"","judged":true,"paused":false},)"
+                                         R"("todo":[]})"));
+    }
+    cli::Run again;
+    again.resume = "last";
+    const auto session = open_session(r.repo.root(), nullptr, again);
+    CHECK(session->continue_run().exit == app::Exit::done);
+    CHECK_FALSE(session->unfinished().has_value());
+    CHECK(r.requests_with("You are the judge") == 1);
+    CHECK(std::ranges::any_of(r.provider->requests(), [](const HttpRequest& q) {
+        const auto rules = q.body.find(R"(# /goal\n\nA run:)");
+        return rules < q.body.find(R"(Goal:\nOLD-GOAL)", rules);
+    }));
+}
+
 TEST_CASE("session: /goal replaces a paused run", "[app][e2e]") {
     EscOnBash esc{"main"};
     const Rig r(kPausedThenDone);
     const auto session = open_session(r.repo.root(), &esc);
     esc.session = session.get();
-    REQUIRE(session->run_line("OLD-GOAL").paused);
+    REQUIRE(session->run_line("/goal OLD-GOAL").paused);
     CHECK(session->run_line("/goal NEW-GOAL").exit == app::Exit::done);
     for (const auto& q : r.provider->requests()) {
         if (q.body.contains("You are the judge")) {
@@ -209,7 +276,7 @@ TEST_CASE("session: an Esc before the run starts leaves it paused, new or not", 
     const auto session = open_session(r.repo.root(), &esc);
     esc.session = session.get();
     session->cancel();
-    CHECK(session->run_line("FIRST").paused); // a new goal: the next line continues it
+    CHECK(session->run_line("/goal FIRST").paused); // a new goal: the next line continues it
     CHECK(r.requests_with("FIRST") == 0);
     session->clear_cancel();
     REQUIRE(session->run_line("SECOND").paused);
@@ -250,7 +317,7 @@ TEST_CASE("session: quitting right after Esc, while a command that ignores it is
             }
             session->cancel();
         });
-        CHECK(session->run_line("go").paused);
+        CHECK(session->run_line("/goal go").paused);
         esc.join();
     } // the kill still waits out its grace
     CHECK(std::filesystem::exists(up));
@@ -306,7 +373,7 @@ TEST_CASE("session: Esc stops a foreground subagent and its command", "[app][e2e
     const auto session = open_session(r.repo.root(), &esc);
     esc.session = session.get();
     const auto start = std::chrono::steady_clock::now();
-    CHECK(session->run_line("go").paused);
+    CHECK(session->run_line("/goal go").paused);
     CHECK(std::chrono::steady_clock::now() - start < 30s);
     session->stop_agents();
     CHECK(esc.failed.starts_with("worker"));
@@ -333,7 +400,7 @@ TEST_CASE("session: Esc stops a background subagent, a background command goes o
     const auto session = open_session(r.repo.root(), &esc);
     esc.session = session.get();
     const auto start = std::chrono::steady_clock::now();
-    CHECK(session->run_line("go").paused);
+    CHECK(session->run_line("/goal go").paused);
     session->stop_agents();
     CHECK(std::chrono::steady_clock::now() - start < 30s);
     CHECK(esc.failed.starts_with("worker"));
@@ -525,15 +592,13 @@ TEST_CASE("session: an Esc before a run starts does not lose the news of older w
     const auto session = open_session(r.repo.root());
     REQUIRE(session->run_line("start it").exit == app::Exit::done);
     session->cancel();
-    CHECK(session->run_line("never mind").paused);
+    CHECK(session->run_line("never mind").interrupted);
     session->clear_cancel();
     std::ofstream(pipe) << "LATE\n"; // the command ends now
     for (int i = 0; i < 2000 && !session->at_work().empty(); ++i) {
         std::this_thread::sleep_for(10ms);
     }
     REQUIRE(session->at_work().empty());
-    (void)session->run_wake(); // the run is paused: nothing goes to a model until a line
-    CHECK(r.requests_with("LATE\\n") == 0);
     CHECK(session->run_line("go on").exit == app::Exit::done);
     CHECK(r.requests_with("LATE\\n") >= 1);
 }
@@ -566,7 +631,7 @@ TEST_CASE("session: a run whose end cannot be saved is not marked done", "[app][
     REQUIRE(db->exec("CREATE TRIGGER full BEFORE INSERT ON messages "
                      "WHEN NEW.content_json LIKE '%THE-END%' "
                      "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
-    CHECK(session->run_line("THE-GOAL").exit == app::Exit::done);
+    CHECK(session->run_line("/goal THE-GOAL").exit == app::Exit::done);
     const auto id = session->id();
     for (const bool closed : {false, true}) {
         INFO("closed " << closed);
@@ -594,7 +659,7 @@ TEST_CASE("session: an Esc as news wakes main pauses the run that had stopped", 
             woken.release();
         }
     });
-    REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
+    REQUIRE(session->run_line("/goal THE-GOAL").exit == app::Exit::config);
     std::ofstream(pipe) << "LATE\n";
     REQUIRE(woken.try_acquire_for(20s));
     session->cancel();
@@ -623,7 +688,7 @@ TEST_CASE("session: news after a run that stopped does not mark that run done", 
             woken.release();
         }
     });
-    REQUIRE(session->run_line("THE-GOAL").exit == app::Exit::config);
+    REQUIRE(session->run_line("/goal THE-GOAL").exit == app::Exit::config);
     r.model.main({start, {report("heard it")}});
     std::ofstream(pipe) << "LATE\n";
     REQUIRE(woken.try_acquire_for(20s));

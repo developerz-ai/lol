@@ -95,7 +95,7 @@ TEST_CASE("e2e: /model opens the picker, switches the session and becomes the de
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
-    REQUIRE(lol->write("BEFORE-SWITCH say hello\r"));
+    REQUIRE(lol->write("/goal BEFORE-SWITCH say hello\r"));
     const bool first = lol->wait_for_output("judge: met", 30s);
     INFO(lol->out());
     REQUIRE(first);
@@ -119,7 +119,7 @@ TEST_CASE("e2e: /model opens the picker, switches the session and becomes the de
     CHECK(lol->wait_for_output("staff: every role on claude-e2e-two", 10s));
 
     const auto before = (*provider)->requests().size();
-    const bool second = enter(*lol, "AFTER-SWITCH go on", "second answer");
+    const bool second = enter(*lol, "/goal AFTER-SWITCH go on", "second answer");
     INFO(lol->out());
     REQUIRE(second);
     REQUIRE(lol->wait_for_output("judge: met", 30s, 2));
@@ -185,7 +185,7 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2));
-    const bool first = enter(*lol, "ORCHESTRATE with claude-e2e-two", "judge: met");
+    const bool first = enter(*lol, "/goal ORCHESTRATE with claude-e2e-two", "judge: met");
     INFO(lol->out());
     REQUIRE(first);
     CHECK(ran_on(**provider, 0, "ORCHESTRATE", "claude-e2e-one"));
@@ -198,7 +198,7 @@ TEST_CASE("e2e: set_models for the main agent says it waits, then the next messa
     REQUIRE(idle(*lol));
 
     const auto before = (*provider)->requests().size();
-    const bool second = enter(*lol, "NEXT-MESSAGE go on", "second answer");
+    const bool second = enter(*lol, "/goal NEXT-MESSAGE go on", "second answer");
     INFO(lol->out());
     REQUIRE(second);
     REQUIRE(lol->wait_for_output("judge: met", 30s, 2));

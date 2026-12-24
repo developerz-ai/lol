@@ -124,7 +124,7 @@ TEST_CASE("e2e: the picks: Esc pauses, and the run that goes on may still ask", 
     model.main({{Call{"t0", "ask", kTwo}}, {Call{"t1", "ask", kOther}}, {Say{report("BUILT")}}});
     model.judge({ScriptedModel::met()});
     Repl repl{model};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.shows("2 picks"));
     const auto asked = repl.asked().size();
     repl.mark();
@@ -151,7 +151,7 @@ TEST_CASE("e2e: the start phase stays over for the run in a later lol", "[e2e]")
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "work"};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.shows("2 picks"));
     repl.press("\x1b[C\r");
     REQUIRE(repl.reaches(here));
@@ -191,7 +191,7 @@ TEST_CASE("e2e: three rounds of picks reach the user; after a change ask is refu
                 {Say{report("BUILT")}}});
     model.judge({ScriptedModel::met()});
     Repl repl{model};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.shows("2 picks"));
     repl.press("\r");
     REQUIRE(repl.shows("Again?"));
@@ -309,7 +309,7 @@ void woken_run_asks(bool open) {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "news"};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.shows(open ? "no such thing" : "STARTED"));
     REQUIRE(repl.reaches(here));
     if (!open) {

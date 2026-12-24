@@ -108,6 +108,16 @@ TEST_CASE("ask: round after round in the start phase, refused once the work has 
     CHECK(asking.pending().empty());
 }
 
+TEST_CASE("ask: in a plain line it is open at any time", "[agent]") {
+    FakeAsker asker;
+    Asking asking{&asker, AskMode::any_time, {}, [] { return true; }, same};
+    const auto out = call(asking, kOne);
+    CHECK_FALSE(out.result.is_error);
+    CHECK_FALSE(out.ends_run);
+    CHECK(out.result.content == "1. Color?: red (chosen by the user)\n"); // and no word of a cutoff
+    CHECK(asker.asked == 1);
+}
+
 TEST_CASE("ask: with nobody at the keyboard the questions end the run, begun or not", "[agent]") {
     for (const bool begun : {false, true}) {
         INFO(begun);
@@ -129,12 +139,12 @@ TEST_CASE("ask: with nobody at the keyboard the questions end the run, begun or 
     CHECK(call(nobody, kOne).ends_run);
 }
 
-TEST_CASE("ask: its description keeps the cutoff the REPL's", "[agent]") {
+TEST_CASE("ask: its description says when it is open: a message, a run, nobody there", "[agent]") {
     FakeAsker asker;
     Asking asking{&asker, AskMode::screen, {}, not_yet, same};
     const auto text = asking.tool().def.description;
-    CHECK(text.contains("In the REPL only before your first change"));
-    CHECK(text.contains("with nobody there (-p), at any time"));
+    CHECK(text.contains("For a message at any time, in a run only before your first change"));
+    CHECK(text.contains("With nobody there (-p) at any time"));
 }
 
 TEST_CASE("ask: earlier picks stay with a run that goes on", "[agent]") {

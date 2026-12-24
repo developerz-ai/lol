@@ -48,13 +48,15 @@ public:
             return std::chrono::steady_clock::now();
         });
 
-    // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
-    // goal. `spent` is the session's total before it. One that goes on after a stop used `earlier`:
-    // its report counts that in, while view() and rows() are of what this lol sees of it.
+    // A new run: the last one's facts go. `command` is `goal`, `feature`, … or empty when the user
+    // typed none. `spent` is the session's total before it. One that goes on after a stop used
+    // `earlier`: its report counts that in, while view() and rows() are of what this lol sees of
+    // it. `plain`: no run but a plain line, which has no end that an ETA or a map could show.
     void begin(std::string goal,
                std::string_view command,
                const Ledger::Totals& spent,
-               Earlier earlier = {});
+               Earlier earlier = {},
+               bool plain = false);
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
     // A round of picks at the start of the run, added to the earlier ones, for the report.
@@ -149,6 +151,7 @@ private:
         std::vector<std::string> decided;
         std::string goal;
         std::string command;
+        bool plain = false;
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
         std::vector<tools::TodoItem> todo;

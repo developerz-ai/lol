@@ -353,7 +353,7 @@ TEST_CASE("e2e: /bug writes a report while a run works and asks no model", "[e2e
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("done at last")}}});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"wrap the gift"});
+    repl.start({"/goal wrap the gift"});
     REQUIRE(repl.reaches(here));
     repl.mark();
     repl.type("/bug the pane flickers");

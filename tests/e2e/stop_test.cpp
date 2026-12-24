@@ -104,7 +104,7 @@ TEST_CASE("e2e: Esc right after Enter keeps the goal and its files for the next 
     std::ofstream(repl.root() / "notes.txt") << "NOTE-CONTENT\n";
     repl.start();
     git.hold_next();
-    repl.type("THE-GOAL as in @notes.txt");
+    repl.type("/goal THE-GOAL as in @notes.txt");
     REQUIRE(git.held(repl)); // lol still records the checkout; the request goes out beside it
     repl.esc();
     git.release();
@@ -174,7 +174,7 @@ TEST_CASE("e2e: a summary that cannot be saved changes nothing", "[e2e]") {
     REQUIRE(db.exec("DROP TRIGGER full"));
     repl.mark();
     repl.type("SECOND-GOAL");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK(std::ranges::any_of(repl.asked(), [](const std::string& body) {
         return body.contains("FIRST-GOAL") && body.contains("SECOND-GOAL");
     }));
@@ -191,7 +191,7 @@ TEST_CASE("e2e: Esc before a run on news has started keeps the news for the next
     Repl repl{model};
     const SlowGit git{repl};
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.stopped());
     REQUIRE(repl.reaches(here));
     git.hold_next();
@@ -226,7 +226,7 @@ TEST_CASE("e2e: Esc on the agents of a failed run pauses it for lol -c too", "[e
     model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"never said"}}});
     Repl repl{model};
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.stopped());
     REQUIRE(repl.reaches(here));
     const auto asked = repl.asked().size();
@@ -269,7 +269,7 @@ TEST_CASE("e2e: a run whose end could not be saved is closed by the next save", 
     REQUIRE(db.exec("CREATE TRIGGER full BEFORE INSERT ON messages "
                     "WHEN NEW.content_json LIKE '%THE-END%' "
                     "BEGIN SELECT RAISE(ABORT, 'disk full'); END"));
-    repl.type("THE-GOAL");
+    repl.type("/goal THE-GOAL");
     REQUIRE(repl.done());
     const auto before = lol::store::sessions::get(db, 1);
     REQUIRE(before.has_value());
@@ -343,7 +343,7 @@ TEST_CASE("e2e: Esc after a failed run stops its background agents", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(here));
     repl.mark();
@@ -417,7 +417,7 @@ TEST_CASE("e2e: news about a failed run leaves the PRs it had opened on its reco
     std::filesystem::permissions(bin / "gh", std::filesystem::perms::owner_all);
     repl.world().path_first(bin);
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(here));
     auto db = open_db(repl);
@@ -451,7 +451,7 @@ TEST_CASE("e2e: Esc on a run the background work started leaves nothing that sta
     const Gate here_a{repl.root(), "a"};
     const Gate here_b{repl.root(), "b"};
     const Gate here_wake{repl.root(), "wake"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(here_a));
     REQUIRE(repl.reaches(here_b));
@@ -480,7 +480,7 @@ TEST_CASE("e2e: /compact asks nothing once --max-cost is spent", "[e2e]") {
     model.judge({ScriptedModel::met()});
     model.priced(1000); // the reply and the judge: $0.324
     Repl repl{model};
-    repl.start({"--max-cost", "0.3", "go"});
+    repl.start({"--max-cost", "0.3", "/goal go"});
     REQUIRE(repl.shows("stopped: budget"));
     REQUIRE(repl.stopped());
     const auto asked = repl.asked().size();
@@ -506,7 +506,7 @@ TEST_CASE("e2e: Esc stops a /compact, and a line typed meanwhile runs", "[e2e]")
     REQUIRE(repl.shows("⧗ queued  NEXT-LINE"));
     repl.esc();
     CHECK(repl.shows("/compact: stopped", 20s));
-    CHECK(repl.shows("judge: met"));
+    CHECK(repl.done());
     CHECK(repl.asked_with("NEXT-LINE") > 0);
     CHECK(repl.quit());
 }
@@ -573,7 +573,7 @@ TEST_CASE("e2e: a key split by colour codes is redacted all the same", "[e2e]") 
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     repl.start({"go"});
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     repl.mark();
     repl.press("\x0f"); // Ctrl-O: the last tool with its output
     CHECK(repl.shows("bash printf"));
@@ -584,7 +584,7 @@ TEST_CASE("e2e: a key split by colour codes is redacted all the same", "[e2e]") 
     CHECK(repl.shows("«redacted»"));
     repl.mark();
     repl.type("and?");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK_FALSE(lol::ui::text::sanitize(repl.out()).contains("e2e-not-a-real-key"));
     CHECK(repl.asked_with("«redacted»") > 0);
     for (auto body : repl.asked()) {
@@ -606,7 +606,7 @@ TEST_CASE("e2e: lines still queued at /exit are there for lol -c", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.reaches(here));
     repl.type("LEFT-LINE");
     REQUIRE(repl.shows("⧗ queued  LEFT-LINE"));

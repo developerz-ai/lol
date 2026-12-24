@@ -988,6 +988,22 @@ TEST_CASE("run: a judge that never gives a verdict defers the run with the reaso
     CHECK(result.report.contains("the judge gave no verdict (no JSON object"));
 }
 
+TEST_CASE("done_when: where nobody judges it records nothing and says so", "[agent][judge]") {
+    Goal goal("a message");
+    const auto tool = done_when_tool(goal, /*judged=*/false);
+    CHECK(tool.def.description == done_when_tool(goal).def.description); // one tool block for both
+    const auto out = run_co(
+        [](const LocalTool& t) -> asio::awaitable<CallOutcome> {
+            co_return co_await t.run(call("d", "done_when", {{"items", boost::json::array{"x"}}}),
+                                     CallContext{});
+        },
+        tool);
+    CHECK(out.result.is_error);
+    CHECK_FALSE(out.malformed);
+    CHECK(out.result.content.starts_with("not recorded: no judge reads this."));
+    CHECK(goal.pins().done_when.empty());
+}
+
 TEST_CASE("run: done_when rejects a malformed list", "[agent][judge]") {
     Goal goal("g");
     auto tool = done_when_tool(goal);

@@ -50,17 +50,17 @@ TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
     CHECK(complete("plain words", source).empty());
 }
 
-TEST_CASE("ui repl: completion for /commands, @agents and @paths", "[ui]") {
+TEST_CASE("ui repl: completion for @agents and @paths; commands have their list", "[ui]") {
     const lol::test::TempDir dir;
     test::touch(dir.path(), "src/lol/ui/repl.cpp");
     test::touch(dir.path(), "src/main.cpp");
     test::touch(dir.path(), ".hidden");
     test::touch(dir.path(), "README.md");
-    const CompletionSource source{.commands = {"planx", "feature", "model", "fix-ci"},
-                                  .agents = {"engine", "src-worker"},
-                                  .root = dir.path()};
+    const CompletionSource source{
+        .commands = {{.name = "feature"}}, .agents = {"engine", "src-worker"}, .root = dir.path()};
     using C = std::vector<Completion>;
-    CHECK(complete("/f", source) == C{{"/feature ", "/feature", 2}, {"/fix-ci ", "/fix-ci", 2}});
+    CHECK(complete("/f", source).empty());
+    CHECK(complete("/feature @src-", source) == C{{"@src-worker ", "@src-worker", 5}});
     CHECK(complete("@s", source) == C{{"@src-worker ", "@src-worker", 2}, {"@src/", "src/", 2}});
     CHECK(complete("see @src/", source) ==
           C{{"@src/lol/", "lol/", 5}, {"@src/main.cpp", "main.cpp", 5}});
@@ -69,13 +69,6 @@ TEST_CASE("ui repl: completion for /commands, @agents and @paths", "[ui]") {
     // `@READ me.txt` would attach another file, or none: a path ends at the space.
     test::touch(dir.path(), "READ me.txt");
     CHECK(complete("@READ", source) == C{{"@README.md", "README.md", 5}});
-    // A command's own words.
-    const CompletionSource words{.arguments = {{"effort", {"auto", "low", "high"}}}};
-    CHECK(complete("/effort ", words) ==
-          C{{"auto", "auto", 0}, {"low", "low", 0}, {"high", "high", 0}});
-    CHECK(complete("/effort hi", words) == C{{"high", "high", 2}});
-    CHECK(complete("/effort high ", words).empty());
-    CHECK(complete("/feature hi", words).empty());
 }
 
 namespace {
@@ -154,7 +147,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             if (Repl::create(screen, handler, pastes, {}).has_value()) {
                 return 12; // isocline is process-wide: a second prompt must be refused
             }
-            (*repl)->set_completions({.commands = {"feature", "planx", "model"}});
+            (*repl)->set_completions({.commands = {{.name = "feature"}, {.name = "planx"}}});
             (*repl)->remember("from\tthe shell"); // the editor cannot show a tab: its mark can
             // Nor a line this long, and behind a mark it would be no command any more: left out.
             (*repl)->remember("/feature " + std::string(1000, 'x'));
@@ -225,7 +218,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     REQUIRE(child.wait_raw());
 
     child.type("/fe\t");
-    child.type(" add tests\r");
+    child.type("add tests\r");
     REQUIRE(seen("[queued 5: command feature add tests]"));
     REQUIRE(child.wait_raw());
 
