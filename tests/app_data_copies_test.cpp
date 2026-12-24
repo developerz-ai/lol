@@ -114,6 +114,20 @@ TEST_CASE("data copies: of what did not change nothing is kept, nor said", "[app
     CHECK(below(r.root) == Names{"instance", "instance/app.sqlite"}); // no file beside it either
 }
 
+TEST_CASE("data copies: one that lies elsewhere by now is left alone", "[app]") {
+    // `~/.lol` was moved between the run and its resume.
+    Rig r;
+    const auto copies = copy_data(r.kept, r.root, {"instance/app.sqlite"});
+    const auto was = below(r.kept);
+    const auto moved = r.root / "moved" / "data";
+    keep_copies(moved, copies);
+    CHECK(settle(moved, copies, {}, true).empty());
+    CHECK(settle("data", copies, {}, true).empty()); // no way at all from one to the other
+    CHECK_FALSE(fs::exists(r.root / "moved"));
+    CHECK(below(r.kept) == was);
+    CHECK(posts(copies[0].copy) == 3);
+}
+
 TEST_CASE("data copies: a program that has the database open loses nothing", "[app]") {
     Rig r;
     auto app = open(r.file);

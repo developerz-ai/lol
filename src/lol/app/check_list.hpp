@@ -37,8 +37,9 @@ struct Standing {
 class CheckList {
 public:
     struct Check {
-        std::string command;
-        std::string line{}; // the bash call it was on, whole
+        std::string command; // cut to a name for a row
+        std::string whole{}; // and as it was run
+        std::string line{};  // the bash call it was on, whole
         int exit = 0;
         bool suite = false; // CheckFact::suite
         std::chrono::milliseconds took{};

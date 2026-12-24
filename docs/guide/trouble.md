@@ -44,7 +44,7 @@ So commit before you start, or let lol work somewhere else with `lol -w <name>`.
 ## Limits you will notice
 - **The judge is a model, and can be wrong.** It holds the report against what lol read, but a claim about something no command showed can pass. If a number or a name matters, check it, or ask lol to show where it comes from.
 - **Your provider sees what lol sees.** If a command prints a password or a file contains one, it is sent to the model. lol only keeps your provider keys out of its own logs, database and screen.
-- **The report can miss a check** whose result the shell line throws away (`make test || true`), or that runs inside a script.
+- **The report can miss a check** that runs inside a script. One whose result the shell line throws away (`make test || true`) it names, but cannot say how it ended.
 - **Linux and macOS on Apple silicon only**, and pull requests only on GitHub.
 - **On macOS, a company's own root certificate** that is only in the keychain is not seen: export it to a PEM file and set `SSL_CERT_FILE`.
 - **`lol update` from a build older than v0.1.0** (`lol -v` says `0.0.0-ci…`) can fail with `corrupt download: need buffers`. Run the [install line](start.md#install) again; it installs the latest version. From v0.1.0 on, `lol update` works: every release is checked against the previous release's updater before it is published.

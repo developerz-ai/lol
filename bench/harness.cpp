@@ -1703,14 +1703,15 @@ std::string value_in(const char* file, std::string_view key) {
 // published. An arm64 kernel names no model, there it is the architecture.
 std::string machine() {
     auto cpu = value_in("/proc/cpuinfo", "model name");
-    if (utsname host{}; cpu.empty() && ::uname(&host) == 0) {
-        cpu = std::string(std::string_view(host.machine));
+    auto system = value_in("/etc/os-release", "PRETTY_NAME");
+    if (utsname host{}; ::uname(&host) == 0) { // a Mac has neither file: "Darwin 25.1.0"
+        cpu = cpu.empty() ? std::string(std::string_view(host.machine)) : cpu;
+        system = system.empty() ? std::format("{} {}",
+                                              std::string_view(host.sysname),
+                                              std::string_view(host.release))
+                                : system;
     }
-    const auto system = value_in("/etc/os-release", "PRETTY_NAME");
-    return std::format("{}, {} cores, {}",
-                       cpu,
-                       std::thread::hardware_concurrency(),
-                       system.empty() ? "Linux" : system);
+    return std::format("{}, {} cores, {}", cpu, std::thread::hardware_concurrency(), system);
 }
 
 int run(std::span<char*> args) {

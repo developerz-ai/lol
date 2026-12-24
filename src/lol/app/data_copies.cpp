@@ -47,9 +47,14 @@ bool still_runs(const fs::path& run) {
     return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
 }
 
-// The directory that a run has under `under`, by one of its copies.
-fs::path run_of(const fs::path& copy, const fs::path& under) {
-    return under / *copy.lexically_relative(under).begin();
+// The directory that a run has under `under`, by one of its copies. nullopt: there is no copy, or
+// it lies elsewhere (`~/.lol` was moved since), which is nothing of lol's to write or delete.
+std::optional<fs::path> run_of(const fs::path& copy, const fs::path& under) {
+    const auto inside = copy.lexically_relative(under);
+    if (copy.empty() || inside.empty() || *inside.begin() == "..") {
+        return std::nullopt;
+    }
+    return under / *inside.begin();
 }
 
 // Deletes `file` and the directories above it that it leaves empty, up to `top`, which stays.
@@ -161,11 +166,10 @@ data_before(boost::asio::any_io_executor pool, fs::path under, fs::path root) {
 
 void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
     for (const auto& one : copies) {
-        if (!one.copy.empty()) {
-            const auto run = run_of(one.copy, under);
-            own(run);
+        if (const auto run = run_of(one.copy, under)) {
+            own(*run);
             std::error_code gone; // settle() tells it
-            fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
+            fs::last_write_time(*run, fs::file_time_type::clock::now(), gone);
         }
     }
 }
@@ -178,11 +182,12 @@ std::vector<DataCopy> settle(const fs::path& under,
     std::vector<DataCopy> out;
     for (const auto& one : copies) {
         std::error_code error;
-        if (over && !one.copy.empty()) {
-            fs::remove(run_of(one.copy, under) / kOwner, error);
+        const auto run = run_of(one.copy, under);
+        if (over && run) {
+            fs::remove(*run / kOwner, error);
         }
         if (std::ranges::find(changed, one.path) == changed.end()) {
-            if (over && !one.copy.empty()) {
+            if (over && run) {
                 drop(one.copy, under);
             }
             continue;

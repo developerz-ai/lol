@@ -261,6 +261,9 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
         std::filesystem::remove(f.assets / "SHA256SUMS.sig");
         std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
         CHECK(f.run() == 1);
+        // The second where ssh-keygen would have checked it, as in a release before v1.4.
+        CHECK((f.output().contains("SHA256SUMS.sig; check the network") ||
+               f.output().contains("needs OpenSSL 3 to verify who signed the release")));
     }
     SECTION("binary swapped, sums intact") {
         const auto evil = test::fake_binary("6.6.6");

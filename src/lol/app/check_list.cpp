@@ -171,6 +171,7 @@ std::vector<CheckList::Check> CheckList::checks() const {
     for (const auto& e : entries_) {
         if (e.check.exit) {
             out.push_back({.command = std::string{agent::first_line(e.check.command, kNameLength)},
+                           .whole = e.check.command,
                            .line = e.ran.line,
                            .exit = *e.check.exit,
                            .suite = e.check.suite,
@@ -254,10 +255,10 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
     const auto ended = [](const auto& check) {
         return std::format("{} (exit {})", check.command, check.exit);
     };
-    std::vector<std::string> green; // whole suites
+    std::vector<std::string> green; // whole suites, never by a name cut short: two may share it
     for (const auto& check : checks) {
         if (check.exit == 0 && check.suite && check.standing.still == Still::holds) {
-            green.push_back(what_runs(check.command));
+            green.push_back(what_runs(check.whole));
         }
     }
     const auto is_green = [&green](std::string_view command) {
@@ -287,7 +288,7 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
             (check.exit == 0 ? out.verified : out.failed)
                 .push_back(check.exit == 0 ? check.command : ended(check));
         } else if (still == Still::unknown ||
-                   (check.exit != 0 && check.suite && !is_green(check.command))) {
+                   (check.exit != 0 && check.suite && !is_green(check.whole))) {
             // A gate that was red, and that nobody ran again after the fix, is no small thing.
             out.unknown.push_back(ended(check) + standing_text(check.standing));
         } else {

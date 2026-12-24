@@ -350,6 +350,27 @@ TEST_CASE("guards: a physical cd goes through a link, any other drops it with it
     CHECK(t.refusal("cd -P -L build/link/.. && rm new.ts").empty());
 }
 
+TEST_CASE("guards: knowing a place the line asks for lets nothing of the user's go", "[guards]") {
+    // All of them end in files that only the shell knows, or are not where they seem to be.
+    Tree t;
+    put(t.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    fs::create_directories(t.work.root / "src/x/.git"); // git goes past it, to the user's src/
+    for (const auto* cmd : {"rm -rf \"$(git rev-parse --show-toplevel)/build\" $(git ls-files -o)",
+                            "root=$(pwd); git checkout -- \"$root/build\" $(git diff --name-only)",
+                            "rm -f $(pwd)/report-$(date +%Y).md",
+                            "out=$PWD/report-$(date +%Y).md; rm -f \"$out\"",
+                            "cd \"$dir\" && rm -f \"$(pwd)/new.ts\"",
+                            "cd - && rm -f \"$(pwd)/new.ts\"",
+                            "eval \"cd src\"; rm \"$(pwd)/new.ts\"",
+                            "clean() { r=$(pwd); rm -f \"$r/new.ts\"; }; cd src; clean",
+                            "cd src/x && rm -rf \"$(git rev-parse --show-toplevel)/src\"",
+                            "cd src && rm \"$(git rev-parse --show-toplevel)/calc.py\"",
+                            "cd src; here=$(pwd); cd ..; rm -rf \"$here/new.ts\""}) {
+        CAPTURE(cmd);
+        CHECK(t.refusal(cmd).contains("cannot see which files"));
+    }
+}
+
 TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards]") {
     const Tree t;
     CHECK(t.refusal("cd build && git clean -fdx").empty());
@@ -382,7 +403,19 @@ TEST_CASE("guards: the repository itself goes only with a copy kept", "[guards]"
                             "cd src && rm -rf ../.git/",
                             "rm -rf .g*",
                             "d=.git; rm -r \"$d\"",
-                            "bash -c 'rm -rf .git'"}) {
+                            "bash -c 'rm -rf .git'",
+                            "rm -rf $(git rev-parse --git-dir)",
+                            "rm -rf \"$(git rev-parse --absolute-git-dir)\"",
+                            "rm -rf `git rev-parse --git-common-dir`",
+                            "rm -rf \"$(git rev-parse --show-toplevel)/.git\"",
+                            "rm -rf $(git rev-parse --show-toplevel)/.git",
+                            "cd src && rm -rf \"$(git rev-parse --show-toplevel)/.git\"",
+                            "rm -rf \"$(pwd)/.git\"",
+                            "root=$(git rev-parse --show-toplevel); rm -rf \"$root/.git\"",
+                            "cd src && cd \"$(git rev-parse --show-toplevel)\" && rm -rf .git",
+                            "git=$PWD/.git && rm -rf \"$git\"",
+                            "rm -rf \"$( git rev-parse --git-dir 2>/dev/null )\"",
+                            "bash -c 'rm -rf \"$(pwd)/.git\"'"}) {
         CAPTURE(cmd);
         CHECK(unasked(cmd) == std::vector<std::string>{".git"});
     }
@@ -391,13 +424,26 @@ TEST_CASE("guards: the repository itself goes only with a copy kept", "[guards]"
                             "rm -rf * .gitignore",
                             "rm -rf .claude/worktrees/x",
                             "cd .claude/worktrees/x && rm .git",
-                            "rm -rf /tmp/clone/.git"}) {
+                            "rm -rf /tmp/clone/.git",
+                            "rm -rf \"$(git rev-parse --git-dir)/rebase-merge\"",
+                            "cd .claude/worktrees/x && rm -rf \"$(git rev-parse --git-dir)\"",
+                            "cd /tmp && rm -rf \"$(pwd)/.git\"",
+                            "echo \"$(git rev-parse --git-dir)\"",
+                            // Not known to be here: no copy, and no refusal either.
+                            "cd \"$(mktemp -d)\" && rm -rf \"$(pwd)\"",
+                            "rm -rf $(pwd)/$(cat list)",
+                            "rm -rf \"$(pwd)/$(cat list)\"",
+                            "rm -rf `pwd`/`cat list`",
+                            "find $(pwd)/build -name '*.o' -delete",
+                            "cd build && rm -rf \"$(pwd)\""}) {
         CAPTURE(cmd);
         CHECK(unasked(cmd).empty());
     }
     // The copy would go with it.
-    for (const auto& cmd :
-         {"rm -rf " + root.string(), "cd / && rm -rf " + root.parent_path().string()}) {
+    for (const auto& cmd : {"rm -rf " + root.string(),
+                            "cd / && rm -rf " + root.parent_path().string(),
+                            std::string("rm -rf \"$(git rev-parse --show-toplevel)\""),
+                            std::string("cd src && rm -rf $(git rev-parse --show-toplevel)")}) {
         CAPTURE(cmd);
         CHECK(t.refusal(cmd).contains("would delete the checkout as a whole"));
     }

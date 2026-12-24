@@ -33,18 +33,103 @@ namespace lol::guards {
 
 namespace {
 
+// What stands in a line for git's own answers (places_named), and for what only the shell knows:
+// variables of no shell.
+constexpr std::string_view kTopLevel = "LOL_GIT_TOPLEVEL";
+constexpr std::string_view kGitDir = "LOL_GIT_DIR";
+constexpr std::string_view kUnknown = "$LOL_UNKNOWN";
+
+// `line` with each `$(…)` and backtick pair that only asks where it is as a variable:
+// `rm -rf "$(git rev-parse --show-toplevel)/.git"` names the repository like `rm -rf .git` does.
+// Any other one makes its word unknown, also where the parser cuts it off (`rm -rf $(pwd)/$(x)`).
+std::string places_named(std::string_view line) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kAsked{{
+        {"pwd", "PWD"},
+        {"pwd -P", "PWD"},
+        {"git rev-parse --show-toplevel", kTopLevel},
+        {"git rev-parse --git-dir", kGitDir},
+        {"git rev-parse --absolute-git-dir", kGitDir},
+        {"git rev-parse --git-common-dir", kGitDir},
+    }};
+    static constexpr std::string_view kBlank = " \t\n";
+    constexpr std::string_view kQuiet = "2>/dev/null";
+    const auto trimmed = [](std::string_view s) {
+        s.remove_prefix(std::min(s.find_first_not_of(kBlank), s.size()));
+        return s.substr(0, s.find_last_not_of(kBlank) + 1);
+    };
+    std::string out;
+    bool ticked = false; // between two backticks of another command
+    while (!line.empty()) {
+        const auto at = std::min({line.find("$("), line.find('`'), line.size()});
+        out += line.substr(0, at);
+        line.remove_prefix(at);
+        if (line.empty()) {
+            break;
+        }
+        const std::size_t open = line.front() == '$' ? 2 : 1;
+        const auto close = line.find(open == 2 ? ')' : '`', open);
+        auto asks = ticked || close == std::string_view::npos
+                        ? std::string_view()
+                        : trimmed(line.substr(open, close - open));
+        if (asks.ends_with(kQuiet)) {
+            asks = trimmed(asks.substr(0, asks.size() - kQuiet.size()));
+        }
+        const auto* const known =
+            std::ranges::find(kAsked, asks, [](const auto& a) { return a.first; });
+        if (known != kAsked.end()) {
+            out += std::format("${{{}}}", known->second);
+            line.remove_prefix(close + 1);
+            continue;
+        }
+        ticked = ticked != (open == 1);
+        if (open == 2 || ticked) {
+            out += kUnknown;
+        }
+        out += line.substr(0, open);
+        line.remove_prefix(open);
+    }
+    return out;
+}
+
+// What `name` holds for a shell that stands in `dir`: `PWD`, and the two of places_named. nullopt:
+// another name, no repository, or a worktree's `.git`, a file that points elsewhere.
+std::optional<std::string> place(std::string_view name, const std::filesystem::path& dir) {
+    if (name == "PWD") {
+        return dir.string();
+    }
+    if (name != kTopLevel && name != kGitDir) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    for (auto at = dir;; at = at.parent_path()) {
+        const auto git = at / ".git";
+        const bool whole = std::filesystem::exists(git / "HEAD", ec); // git goes past an empty one
+        if (whole || std::filesystem::is_regular_file(git, ec)) {
+            return name == kTopLevel ? std::optional(at.string())
+                   : whole           ? std::optional(git.string())
+                                     : std::nullopt;
+        }
+        if (at == at.parent_path()) {
+            return std::nullopt;
+        }
+    }
+}
+
 // One command line, checked against what was uncommitted when the request started. Where it cannot
 // tell what a command would hit, it refuses: asking again by name costs a call, the other mistake
 // costs the user's work.
 class Keeper {
 public:
-    Keeper(const Where& where, const UserWork& work) : where_(where), work_(work) {}
+    // `sure`: a second look at a line that may run. Nothing in it is a guess: a word that only the
+    // shell knows, and what stands behind a `cd` to one, are passed over.
+    Keeper(const Where& where, const UserWork& work, bool sure = false)
+        : where_(where), work_(work), sure_(sure) {}
 
     [[nodiscard]] std::optional<Redirect> check(std::string_view command,
                                                 const Parsed& parsed,
                                                 const std::filesystem::path& cwd,
                                                 int depth) {
-        const auto outer = std::exchange(variables_, variables_of(parsed));
+        const auto outer = std::exchange(variables_, variables_of(parsed, cwd));
         auto refused = check_all(command, parsed, cwd, depth);
         variables_ = outer;
         return refused;
@@ -61,7 +146,7 @@ private:
                        const std::filesystem::path& cwd,
                        int depth) {
         const auto outer = variables_;
-        for (const auto& [name, values] : variables_of(parsed)) {
+        for (const auto& [name, values] : variables_of(parsed, cwd)) {
             add(variables_, name, values);
         }
         auto refused = check_all(command, parsed, cwd, depth);
@@ -158,9 +243,29 @@ private:
         return std::nullopt;
     }
 
+    // The value of `root=$PWD`, `git=$(git rev-parse --show-toplevel)/.git` in a shell in `cwd`.
+    // nullopt: it holds anything else that the shell expands.
+    static std::optional<Words> placed(std::string_view value, const std::filesystem::path& cwd) {
+        const bool braced = value.starts_with("${");
+        if (!braced && !value.starts_with('$')) {
+            return std::nullopt;
+        }
+        value.remove_prefix(braced ? 2 : 1);
+        const auto end = std::min(value.find_first_of(braced ? "}" : "/"), value.size());
+        std::error_code ec;
+        auto at = place(value.substr(0, end), std::filesystem::weakly_canonical(cwd, ec));
+        value.remove_prefix(std::min(end + (braced ? 1 : 0), value.size()));
+        if (ec || !at || value.find_first_of("$`") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        return Words{*at + std::string(value)};
+    }
+
     // The variables the line sets itself: `f=out.txt`, `for f in a b`. Set twice: any of them.
-    static Variables variables_of(const Parsed& parsed) {
+    [[nodiscard]] Variables variables_of(const Parsed& parsed,
+                                         const std::filesystem::path& cwd) const {
         Variables out;
+        bool moved = false; // a `cd` came before: where the shell stands is not known here
         const auto set = [&out](const std::string& name, const std::optional<Words>& values) {
             add(out, name, values);
         };
@@ -168,12 +273,16 @@ private:
             const auto& w = parsed.commands[at];
             const auto& expands = parsed.expands[at];
             const auto i = command_index(w);
+            moved = moved || (i < w.size() && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd"));
             const bool sets = i < w.size() && (w[i] == "export" || w[i] == "readonly" ||
                                                w[i] == "local" || w[i] == "declare");
             for (std::size_t k = 0; k < (sets ? w.size() : i); ++k) {
                 if (const auto eq = w[k].find('='); is_assignment(w[k])) {
+                    const auto value = w[k].substr(eq + 1);
                     set(w[k].substr(0, eq),
-                        expands[k] ? std::nullopt : std::optional(Words{w[k].substr(eq + 1)}));
+                        !expands[k]       ? std::optional(Words{value})
+                        : !sure_ || moved ? std::nullopt
+                                          : placed(value, cwd));
                 }
             }
             if (i + 2 < w.size() && w[i] == "for" && w[i + 2] == "in") {
@@ -225,8 +334,8 @@ private:
             std::optional<Words> values;
             if (const auto known = variables_.find(name); known != variables_.end()) {
                 values = known->second;
-            } else if (name == "PWD") {
-                values = Words{dir_.string()};
+            } else if (auto here = place(name, dir_)) {
+                values = Words{*std::move(here)};
             } else if (const char* set = std::getenv(name.c_str()); // NOLINT(concurrency-mt-unsafe)
                        set != nullptr) {
                 values = Words{set};
@@ -258,7 +367,9 @@ private:
             dir_ = from;
             const auto to = word ? spelled_out(*word) : std::nullopt;
             if (!to || to->size() != 1 || !literal_cd({"cd", to->front()})) {
-                next.push_back(from); // unknown: what follows is checked against where it was
+                if (!sure_ || both) {
+                    next.push_back(from); // unknown: what follows is checked against where it was
+                }
                 continue;
             }
             auto dir = cd_path(w, from, to->front());
@@ -981,6 +1092,9 @@ private:
     }
 
     Found unseen(std::string_view what) {
+        if (sure_) {
+            return std::nullopt;
+        }
         if (const auto kept = where_.scratch / kKeptDir;
             !where_.scratch.empty() && std::filesystem::is_directory(kept, ignored_) &&
             !std::filesystem::is_empty(kept, ignored_)) {
@@ -1102,6 +1216,7 @@ public:
 private:
     const Where& where_;
     const UserWork& work_;
+    bool sure_;
     std::filesystem::path dir_;
     // The names a walk looks at before it gives up.
     static constexpr int kWalked = 50'000;
@@ -1123,7 +1238,26 @@ Verdict keeps_user_work(std::string_view command,
     if (auto refused = keeper.check(command, parsed, where.cwd, 0)) {
         return *refused;
     }
-    return std::move(keeper).allow();
+    auto allow = std::move(keeper).allow();
+    // Once more with the places it asks for (`$(git rev-parse --git-dir)`) known, for what git has
+    // no copy of. That can only add a copy, or refuse the checkout as a whole: it lets nothing go.
+    const auto named = places_named(command);
+    if (named == command && !command.contains("PWD")) {
+        return allow;
+    }
+    const UserWork no_files{.root = work.root};
+    Keeper again(where, no_files, true);
+    if (auto refused = again.check(named, parse_commands(named), where.cwd, 0)) {
+        return *refused;
+    }
+    for (auto& file : std::move(again).allow().unasked) {
+        if (!std::ranges::contains(allow.keep, file) &&
+            !std::ranges::contains(allow.unasked, file)) {
+            allow.unasked.push_back(std::move(file));
+        }
+    }
+    std::ranges::sort(allow.unasked);
+    return allow;
 }
 
 namespace {

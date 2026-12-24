@@ -373,6 +373,18 @@ TEST_CASE("app board: a red gate that nobody ran again is told, a red test is no
     CHECK(report.verified == Rows{"make test"});
     CHECK(report.failed.empty());
     CHECK(report.unknown == Rows{"make lint (exit 2), before the last change: src/a.py"});
+    // Two whose names are the same where a row cuts them are two all the same.
+    const std::string in =
+        "make -C services/billing/adapters/internal/payments/providers/european ";
+    Rig two;
+    two.board.begin("g", "", {});
+    two.bash(in + "STRICT=1 lint", "exit=2 (3 ms)");
+    two.edit("src/a.py");
+    two.bash(in + "STRICT=1 test", "exit=0 (3 ms)");
+    report = two.board.report("done", {});
+    CHECK(report.verified.size() == 1);
+    REQUIRE(report.unknown.size() == 1);
+    CHECK(report.unknown[0].contains("(exit 2), before the last change: src/a.py"));
     // Of many the last few, and how many came before them.
     for (int i = 0; i < 7; ++i) {
         r.bash(std::format("make part{}", i), "exit=0 (3 ms)");

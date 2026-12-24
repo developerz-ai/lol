@@ -16,11 +16,11 @@ const PROBE = [
   '',
 ].join('\n');
 
-/** Homebrew's LLVM, the only compiler lol is built with on macOS (cmake/macos.cmake); not on PATH. */
-const BREW = [
-  '/opt/homebrew/opt/llvm@22/bin/clang++',
-  '/opt/homebrew/opt/llvm/bin/clang++',
-] as const;
+/** Where Homebrew puts LLVM, the only compiler lol is built with on macOS (cmake/macos.cmake): not
+ * on PATH. */
+export const BREW_LLVM = ['/opt/homebrew/opt/llvm@22/bin', '/opt/homebrew/opt/llvm/bin'] as const;
+
+const BREW = BREW_LLVM.map((bin) => `${bin}/clang++`);
 
 /** In order of preference; a distro's plain c++ is often GCC 13, so it comes last. */
 const DISTRO = [

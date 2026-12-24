@@ -7,6 +7,7 @@
 import type { Runner } from './exec';
 import { refuse } from './exit';
 import type { Which } from './pinned-tools';
+import { BREW_LLVM, installCxx } from './toolchain';
 
 /** CI's Clang: what Ubuntu 24.04, its runner, has. */
 export const LLVM_MAJOR = 19;
@@ -14,8 +15,12 @@ export const LLVM_MAJOR = 19;
 /** clang-tidy: 2.5 to 2.8 times as fast as 19 on lol's files, as it skips system headers. */
 export const TIDY_MAJOR = 22;
 
-/** Ubuntu has no clang-tidy of that major: it comes from LLVM's own repository. */
-export const TIDY_INSTALL = `ci/llvm-apt.sh ${TIDY_MAJOR} && sudo apt-get update && sudo apt-get install -y clang-tidy-${TIDY_MAJOR}`;
+/** The line that installs it. Ubuntu has none of that major: it comes from LLVM's own repository.
+ * On a Mac it comes with the compiler. */
+export const installTidy = (platform: string = process.platform): string =>
+  platform === 'darwin'
+    ? installCxx(platform)
+    : `ci/llvm-apt.sh ${TIDY_MAJOR} && sudo apt-get update && sudo apt-get install -y clang-tidy-${TIDY_MAJOR}`;
 
 /** The major version a tool reports (`... version 19.1.1 ...`), or undefined. */
 export const reportedMajor = (versionText: string): number | undefined => {
@@ -24,21 +29,25 @@ export const reportedMajor = (versionText: string): number | undefined => {
 };
 
 /**
- * The path of `clang-tidy-<its major>`, else of a `clang-tidy` that reports that major; otherwise
- * refuse (75) with the install line.
+ * The path of `clang-tidy-<its major>`, else of a `clang-tidy` that reports that major (on a Mac
+ * also Homebrew's, which is not on PATH); otherwise refuse (75) with the install line.
  */
 export async function clangTidy(
   runner: Runner,
   script: string,
   which: Which = Bun.which,
+  platform: string = process.platform,
 ): Promise<string> {
   const pinned = which(`clang-tidy-${TIDY_MAJOR}`);
   if (pinned !== null) return pinned;
-  const plain = which('clang-tidy');
-  if (plain !== null && reportedMajor((await runner([plain, '--version'])).stdout) === TIDY_MAJOR)
-    return plain;
-  const found = plain === null ? 'none on PATH' : 'another major on PATH';
+  const names = ['clang-tidy'];
+  if (platform === 'darwin') names.push(...BREW_LLVM.map((bin) => `${bin}/clang-tidy`));
+  const plain = names.map((name) => which(name)).filter((path) => path !== null);
+  for (const path of plain) {
+    if (reportedMajor((await runner([path, '--version'])).stdout) === TIDY_MAJOR) return path;
+  }
+  const found = plain.length === 0 ? 'none found' : 'another major found';
   throw refuse(
-    `${script}: clang-tidy ${TIDY_MAJOR} is what CI grades with (${found}): ${TIDY_INSTALL}`,
+    `${script}: clang-tidy ${TIDY_MAJOR} is what CI grades with (${found}): ${installTidy(platform)}`,
   );
 }

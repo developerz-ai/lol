@@ -182,7 +182,7 @@ ToolResult convert_result(const json::value& result, std::vector<Image>* more) {
             }
         }
     }
-    if (structured != nullptr && !says_all(texts, *structured)) {
+    if (structured != nullptr && !structured->is_null() && !says_all(texts, *structured)) {
         add(json::serialize(*structured));
     }
     if (content == nullptr && structured == nullptr && !o.empty()) {

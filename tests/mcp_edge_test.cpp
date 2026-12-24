@@ -372,6 +372,9 @@ TEST_CASE("mcp client: structured content is shown when the text does not hold i
     CHECK(shown(R"({"content":[{"type":"text","text":"[{\"n\": 1}, {\"n\": 2}]"}],)"
                 R"("structuredContent":{"result":[{"n":1},{"n":2}]}})") ==
           R"([{"n": 1}, {"n": 2}])");
+    // Some servers name it though they have none.
+    CHECK(shown(R"({"content":[{"type":"text","text":"done"}],"structuredContent":null})") ==
+          "done");
     // Words about such a value are not the value.
     CHECK(shown(R"({"content":[{"type":"text","text":"2 results"}],)"
                 R"("structuredContent":{"result":[{"n":1},{"n":2}]}})") ==
