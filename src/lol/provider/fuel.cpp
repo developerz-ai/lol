@@ -662,6 +662,14 @@ void FuelGauge::mark_exhausted(std::string_view provider,
     spent_.insert_or_assign({std::string{provider}, std::string{model}}, until);
 }
 
+void FuelGauge::forget(std::string_view provider) {
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = readings_.find(provider); it != readings_.end()) {
+        readings_.erase(it);
+    }
+    std::erase_if(spent_, [provider](const auto& s) { return s.first.first == provider; });
+}
+
 std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {
     const std::scoped_lock lock(mutex_);
     const auto it = readings_.find(provider);

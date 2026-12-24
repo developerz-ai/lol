@@ -84,6 +84,10 @@ public:
     bool gateway = false;      // its models have a billing class: it has a pool status too
     bool pool_hangs = false;   // that status never comes
     std::string pool_hangs_at; // the same for one of several
+    std::string pool = R"({"data":[{"id":"a","accounts":1,"available":1}]})";
+    unsigned pool_status = 200;
+    std::string credit = R"({"data":{"limit":50,"limit_remaining":41.7}})";
+    std::function<void()> on_account; // runs once, while what an account says is under way
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error;        // what arrives before an error of the script
@@ -98,7 +102,7 @@ public:
             co_return response(503, "down"); // every price below is the router's own
         }
         if (url.ends_with("/key")) {
-            co_return response(200, R"({"data":{"limit":50,"limit_remaining":41.7}})");
+            co_return said_now(200, credit);
         }
         if (url.contains("/providers")) {
             if (pool_hangs || (!pool_hangs_at.empty() && url.starts_with(pool_hangs_at))) {
@@ -106,7 +110,7 @@ public:
                                                   std::chrono::minutes{1});
                 co_await forever.async_wait(boost::asio::use_awaitable);
             }
-            co_return response(200, R"({"data":[{"id":"a","accounts":1,"available":1}]})");
+            co_return said_now(pool_status, pool);
         }
         if (url.contains("/models")) {
             if (hangs) {
@@ -151,6 +155,21 @@ public:
         (void)on_chunk(std::span<const char>(reply.body.data(), reply.body.size()));
         reply.body.clear();
         co_return reply;
+    }
+
+    // What `body` is now: on_account comes too late to change this answer.
+    net::Response said_now(unsigned status, std::string body) {
+        if (auto hook = std::exchange(on_account, nullptr)) {
+            hook();
+        }
+        return response(status, std::move(body));
+    }
+
+    // How often it was asked what is left.
+    [[nodiscard]] std::ptrdiff_t accounts_asked() const {
+        return std::ranges::count_if(requests, [](const net::Request& q) {
+            return q.url.ends_with("/key") || q.url.ends_with("/providers");
+        });
     }
 
     static bool has(const net::Request& request, std::string_view header) {
@@ -339,6 +358,120 @@ TEST_CASE("hub: a screen that gave up on a slow account leaves it to the refresh
     CHECK_FALSE(known.has_value());
     CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
     CHECK(run(hub.account("openrouter")));
+}
+
+TEST_CASE("hub: an account that has nothing to tell is not asked at every screen",
+          "[app][provider]") {
+    // Failure first: each /model asked again, and waited for it.
+    const auto asks = [](Rig& r) {
+        auto hub = r.hub(false);
+        REQUIRE(run(hub.models("openrouter")).has_value());
+        for (int i = 0; i < 3; ++i) {
+            CHECK_FALSE(run(hub.account("openrouter")));
+        }
+        CHECK(r.net.accounts_asked() == 1);
+        r.clock.advance(std::chrono::minutes{5});
+        CHECK_FALSE(run(hub.account("openrouter")));
+        CHECK(r.net.accounts_asked() == 2);
+    };
+    Rig uncapped;
+    uncapped.net.credit = R"({"data":{"limit":null,"limit_remaining":null}})";
+    asks(uncapped);
+    for (const unsigned status : {404U, 503U}) {
+        Rig r;
+        r.base = "https://router.example.com/v1";
+        r.net.gateway = true;
+        r.net.pool_status = status;
+        asks(r);
+    }
+}
+
+namespace {
+
+config::Provider keyed(std::string name, std::string url, std::string key) {
+    return {.name = std::move(name), .profile = "", .url = std::move(url), .key = std::move(key)};
+}
+
+} // namespace
+
+TEST_CASE("hub: what the old key's account said goes with the key", "[app][provider]") {
+    // Failure first: "$41.70 of $50 left" stayed over a new key without a cap until lol ended.
+    Rig r;
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& provider) { told.push_back(provider); };
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    REQUIRE(run(hub.account("openrouter")));
+    r.gauge.mark_exhausted("openrouter", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{24});
+
+    // Another provider comes: this one is as it was.
+    const auto other = keyed("other", "https://llm.example.com/v1", "not-a-key");
+    hub.reconfigure({keyed("openrouter", r.base, r.key), other}, {});
+    CHECK(must(r.gauge.reading("openrouter")).label == "$41.70 of $50 left");
+    CHECK(r.gauge.exhausted_until("openrouter", "z-ai/glm-5.3", r.clock.now()).has_value());
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 1);
+
+    r.net.credit = R"({"data":{"limit":null,"limit_remaining":null}})";
+    hub.reconfigure({keyed("openrouter", r.base, "another-key"), other}, {});
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+    // Nor is the new key out of quota because the old one was.
+    CHECK_FALSE(r.gauge.exhausted_until("openrouter", "z-ai/glm-5.3", r.clock.now()).has_value());
+    // Its owner reads it after the next reply, with no list in between.
+    told.clear();
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(told == std::vector<std::string>{"openrouter"});
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2); // at once, not when the old answer is 5 minutes old
+
+    // At another address there may be no such account: a list says so first.
+    r.net.credit = R"({"data":{"limit":9,"limit_remaining":9}})";
+    hub.reconfigure({keyed("openrouter", "https://llm.example.com/v1", "another-key"), other}, {});
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2);
+}
+
+TEST_CASE("hub: a provider that went and came back is asked again", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    REQUIRE(run(hub.account("openrouter")));
+    hub.reconfigure({}, {});
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+    CHECK_FALSE(run(hub.account("openrouter")));
+    hub.reconfigure({keyed("openrouter", r.base, r.key)}, {});
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2);
+}
+
+TEST_CASE("hub: an account read while the config changes is the new key's", "[app][provider]") {
+    // Failure first: the old key's sources were stored after the reload, as just read.
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    r.net.pool = R"({"data":[{"id":"zai","accounts":3,"available":3}]})";
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    r.net.on_account = [&] {
+        r.net.pool = R"({"data":[{"id":"kimi","accounts":2,"available":1}]})";
+        hub.reconfigure({keyed("openrouter", r.base, "another-key")}, {});
+    };
+    const auto [reader, waiter] = run(hub.account("openrouter") && hub.account("openrouter"));
+    CHECK(reader);
+    CHECK(waiter);
+    CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/2 ready");
+    CHECK(r.net.accounts_asked() == 2);
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2); // just read
+
+    // It is gone meanwhile: nothing is kept of it.
+    r.clock.advance(std::chrono::minutes{5});
+    r.net.on_account = [&] { hub.reconfigure({}, {}); };
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
 }
 
 TEST_CASE("models: one slow router holds no screen, and the others' accounts are there",

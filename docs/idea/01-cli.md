@@ -104,7 +104,8 @@ lol init router.example.com
 - A provider that is configured at the same scheme, host and port keeps its name and its URL and gets the new key in place of the old one; nothing else is asked. With several there, the one whose URL is the typed one is meant, else lol asks which.
 - Where there is no sign-in, the key is asked for, as by `lol init`.
 - lol asks again at the pace the router sets; a dropped connection or a router that is down does not end the wait, the code's time does. Denied, expired or Ctrl-C: one line says which, nothing is saved, exit 1. Exit 2 when the router's answers cannot be used (`app/connect.cpp`).
-- Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1.
+- Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1. `nohup` works: a signal lol was started to ignore stays ignored.
+- What another lol saved while this one asked or waited is kept, by the menu too: only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
 
 No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL.
 

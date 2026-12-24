@@ -127,6 +127,9 @@ class FuelGauge {
 public:
     void update(std::string_view provider, FuelReading reading);
     void mark_exhausted(std::string_view provider, std::string_view model, SystemTime until);
+    // Another key or URL goes by this name now: what the old one had left, or had used up, is no
+    // word on it.
+    void forget(std::string_view provider);
 
     [[nodiscard]] std::optional<FuelReading> reading(std::string_view provider) const;
     // The reset time while the model, or all the provider has (a gateway without an account), is

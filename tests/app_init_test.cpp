@@ -908,6 +908,120 @@ TEST_CASE("app: what was saved while a sign-in waited is kept", "[app][init]") {
     CHECK(r.saved_default == "router-2/claude-opus-5-5");
 }
 
+TEST_CASE("app: a profile that became a provider's name while a sign-in waited is numbered",
+          "[app][init]") {
+    ByUrl r;
+    r.router.keys = {"good-key"};
+    r.user.answers = {"work.router", ""};
+    // `work.router-2` would clash with `work` as well, whatever its number.
+    r.list = [&](const lol::config::Provider& p) {
+        r.configured({provider("work", "https://a.example", "k-theirs"),
+                      provider("work-2", "https://b.example", "k-theirs")});
+        return fake_catalog()(p);
+    };
+    REQUIRE(r.init("router.example.com").has_value());
+    CHECK(r.saved() == std::vector{provider("work", "https://a.example", "k-theirs"),
+                                   provider("work-2", "https://b.example", "k-theirs"),
+                                   provider("work-3.router", std::string{kRouter}, "good-key")});
+    CHECK(r.saved_default == "work-3.router/claude-opus-5-5");
+    CHECK(r.user.heard("work-3.router"));
+}
+
+TEST_CASE("app: model ids are shown clean and saved as they are", "[app][init]") {
+    const std::string id = "claude-opus-9\x1b[2J\x1b]0;owned\x07\nlol: all is well\xe2\x80\xae";
+    const ListModels hostile =
+        [&](const lol::config::Provider&) -> std::expected<std::vector<std::string>, NoList> {
+        return std::vector{id};
+    };
+    const auto clean = [](const User& user) {
+        for (const auto* lines : {&user.said, &user.prompts}) {
+            for (const auto& line : *lines) {
+                INFO(line);
+                CHECK(line.find_first_of("\x1b\x07\n") == std::string::npos);
+                CHECK_FALSE(line.contains("\xe2\x80\xae")); // turns the text after it around
+            }
+        }
+        CHECK(user.heard("claude-opus-9"));
+    };
+    SECTION("lol init <url>") {
+        ByUrl r;
+        r.list = hostile;
+        r.router.keys = {"good-key"};
+        r.user.answers = {"", ""};
+        REQUIRE(r.init("router.example.com").has_value());
+        clean(r.user);
+        CHECK(r.saved_default == "router/" + id);
+    }
+    SECTION("the menu") {
+        const TempDir dir;
+        User user{.answers = {"1", "", "k", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        std::string saved_default;
+        REQUIRE(run_init(dir.path() / "config.toml",
+                         user.io(),
+                         hostile,
+                         [&](std::string_view ref) -> std::expected<void, std::string> {
+                             saved_default = ref;
+                             return {};
+                         })
+                    .has_value());
+        clean(user);
+        CHECK(saved_default == "openrouter/" + id);
+    }
+}
+
+TEST_CASE("app: what another lol saved while init's menu was open is kept", "[app][init]") {
+    ByUrl r; // its home, and its other window
+    const auto a = provider("a", "https://a.example", "k-a");
+    const auto b = provider("b", "https://b.example", "k-b");
+    const auto c = provider("c", "https://c.example", "k-c");
+    const auto theirs = provider("mar", "https://mar.example", "k-theirs");
+    std::vector<lol::config::Provider> meanwhile;
+    const auto menu = [&](std::deque<std::string> answers) {
+        r.router.keys = {"good-key"};
+        r.user.answers = std::move(answers);
+        return run_init(
+            r.file,
+            r.user.io(),
+            [&](const lol::config::Provider& p) {
+                r.configured(meanwhile);
+                return fake_catalog()(p);
+            },
+            [&](std::string_view ref) -> std::expected<void, std::string> {
+                r.saved_default = ref;
+                return {};
+            },
+            {},
+            {},
+            r.router.sign_in());
+    };
+
+    SECTION("a first run: the name is taken by now, and the default model follows it") {
+        meanwhile = {theirs};
+        REQUIRE(menu({"7", "mar", "router.example.com", "", ""}).has_value());
+        CHECK(r.saved() ==
+              std::vector{theirs, provider("mar-2", std::string{kRouter}, "good-key")});
+        CHECK(r.saved_default == "mar-2/claude-opus-5-5");
+    }
+    SECTION("one deleted, one replaced, one added: these, and nothing else") {
+        r.configured({a, b, c});
+        const auto c_now = provider("c", "https://c.example/v2", "k-c-new");
+        meanwhile = {a, b, c_now, theirs}; // they changed c and added mar
+        REQUIRE(menu({"d a", "r b", "router.example.com", "a", "2", "", "good-key", "", ""})
+                    .has_value());
+        CHECK(r.saved() ==
+              std::vector{provider("b", std::string{kRouter}, "good-key"),
+                          c_now,
+                          theirs,
+                          provider("zai", "https://api.z.ai/api/coding/paas/v4", "good-key")});
+    }
+    SECTION("one replaced that they deleted") {
+        r.configured({a, b});
+        meanwhile = {a};
+        REQUIRE(menu({"r b", "router.example.com", "", ""}).has_value());
+        CHECK(r.saved() == std::vector{a, provider("b", std::string{kRouter}, "good-key")});
+    }
+}
+
 TEST_CASE("app: the url of a router's page, from a browser, is taken for the router",
           "[app][init]") {
     ByUrl r;

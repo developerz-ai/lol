@@ -7,6 +7,7 @@
 
 #include <boost/asio/awaitable.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -27,10 +28,17 @@ struct DeviceGrant {
     std::string token_url;
 };
 
+// How long one answer may take in all: a server that sends a byte now and then would hold lol past
+// any idle timeout.
+inline constexpr std::chrono::milliseconds kAnswerWithin{30'000};
+
 // Asks the origin of `provider`'s url (RFC 8414). nullopt: it has no such sign-in, so its key is
 // typed. An error: nobody answers there, or the sign-in is at another origin.
 [[nodiscard]] boost::asio::awaitable<std::expected<std::optional<DeviceGrant>, NoList>>
-find_sign_in(provider::Transport& transport, config::Provider provider, net::ProxyConfig proxy);
+find_sign_in(provider::Transport& transport,
+             config::Provider provider,
+             net::ProxyConfig proxy,
+             std::chrono::milliseconds answer_within = kAnswerWithin);
 
 // Why a sign-in gave no key.
 struct NoKey {
@@ -52,6 +60,7 @@ sign_in(provider::Transport& transport,
         provider::Clock& clock,
         DeviceGrant grant,
         std::string machine,
-        std::function<void(std::string_view line)> say);
+        std::function<void(std::string_view line)> say,
+        std::chrono::milliseconds answer_within = kAnswerWithin);
 
 } // namespace lol::app

@@ -108,13 +108,20 @@ std::string machine() {
 }
 
 // `task`, cancelled by a Ctrl-C (or a TERM, a closed ssh) instead of lol dying of it, so that it
-// can say how it ended. Afterwards those signals do what they did before.
+// can say how it ended. Afterwards these signals end lol again, as they did before.
 template <class T>
 asio::awaitable<T> until_signal(asio::awaitable<T> task) {
     const auto here = co_await asio::this_coro::executor;
     // Shared: a signal that comes as the task ends finds its handler queued, and this frame gone.
     auto stop = std::make_shared<asio::cancellation_signal>();
-    asio::signal_set signals(here, SIGINT, SIGTERM, SIGHUP);
+    asio::signal_set signals(here);
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+        struct sigaction set{};
+        // One that lol was started to ignore (`nohup`, a script's `&`) stays ignored.
+        if (::sigaction(sig, nullptr, &set) != 0 || set.sa_handler != SIG_IGN) {
+            signals.add(sig);
+        }
+    }
     signals.async_wait([stop](const boost::system::error_code& ec, int) {
         if (!ec) {
             stop->emit(asio::cancellation_type::terminal);

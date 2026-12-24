@@ -246,6 +246,23 @@ TEST_CASE("ui model picker: with one source in all its models show at once", "[u
     CHECK(q.key(key(KeyKind::esc)) == FormState::cancelled); // nothing to go back to
 }
 
+TEST_CASE("ui model picker: a long title leaves room for what is typed", "[ui]") {
+    // Failure first: at 40 columns the title took the row, and nothing typed was to be seen.
+    const Whose far{"personal", "anthropic-oauth", "Claude (router-at-home)", kSub};
+    ModelPicker p{{model(far, "claude-opus-5.6"), model(kZai, "glm-5.4")}, {}};
+    p.key(key(KeyKind::enter));
+    CHECK(screen(p, 60).front().starts_with(" /model · personal · Claude (router-at-…  ❯"));
+    type(p, "opus");
+    for (std::size_t width = 20; width <= 120; ++width) {
+        INFO(width);
+        CHECK(screen(p, width).front().contains("  ❯ opus"));
+        CHECK(text::width(screen(p, width).front()) <= width);
+    }
+    CHECK(screen(p, 40).front() == " /model · personal…  ❯ opus");
+    CHECK(
+        screen(p, 80).front().starts_with(" /model · personal · Claude (router-at-home)  ❯ opus"));
+}
+
 TEST_CASE("ui model picker: one profile needs no heading", "[ui]") {
     ModelPicker p{{model(kZai, "glm-5.4"), model(kChatGpt, "gpt-6.2-sol")}, {}};
     CHECK(screen(p).at(1) == " ▸   ChatGPT   subscription");

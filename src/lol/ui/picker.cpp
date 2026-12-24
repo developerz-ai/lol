@@ -126,9 +126,12 @@ std::size_t rows_for_models(std::size_t screen_rows) noexcept {
 
 std::string
 title_row(std::string_view title, std::string_view query, std::size_t width, const Style& style) {
-    return " " + style.paint(Tone::bold, show::one_line(title)) + "  " +
-           style.paint(Tone::green, "❯") + " " +
-           text::truncate(text::sanitize(query), width > 20 ? width - 20 : 1);
+    constexpr std::size_t kBetween = 5; // the blanks and the mark in ` title  ❯ typed`
+    constexpr std::size_t kTyped = 16;  // columns a long title leaves to what is typed
+    const auto room = width > kBetween ? width - kBetween : 1;
+    const auto name = text::truncate(show::one_line(title), room - std::min(kTyped, room / 2));
+    return " " + style.paint(Tone::bold, name) + "  " + style.paint(Tone::green, "❯") + " " +
+           text::truncate(text::sanitize(query), room - text::width(name));
 }
 
 std::optional<std::size_t> digit(const Key& key) noexcept {

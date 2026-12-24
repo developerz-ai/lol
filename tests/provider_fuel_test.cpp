@@ -588,6 +588,14 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
     g.mark_exhausted("y", "m", now + std::chrono::minutes{5});
     CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::minutes{5});
     CHECK_FALSE(g.exhausted_until("y", "other", now).has_value()); // served by other accounts
+
+    // Another key under the same name starts anew; the other provider stays as it was.
+    g.mark_exhausted("x", "m", now + std::chrono::hours{2});
+    g.forget("x");
+    g.forget("nobody");
+    CHECK_FALSE(g.reading("x").has_value());
+    CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
+    CHECK(g.exhausted_until("y", "m", now).has_value());
 }
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {

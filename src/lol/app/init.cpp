@@ -2,6 +2,7 @@
 
 #include "lol/net/url.hpp"
 #include "lol/provider/endpoint.hpp"
+#include "lol/ui/format.hpp"
 #include "lol/ui/model_list.hpp"
 #include "lol/ui/pastes.hpp"
 
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <string_view>
@@ -95,10 +97,11 @@ bool valid_name(std::string_view name) {
     });
 }
 
+// The ids are a server's words: clean on the terminal, as they are in what is saved.
 std::string listing(const std::vector<std::string>& models) {
     std::string out;
     for (std::size_t i = 0; i < models.size() && i < 3; ++i) {
-        out += (i ? ", " : "") + models[i];
+        out += (i ? ", " : "") + ui::show::one_line(models[i]);
     }
     if (models.size() > 3) {
         out += ", …";
@@ -465,13 +468,24 @@ std::expected<Checked, Error> add_provider(const InitIo& io,
                    preset->url.empty() ? KeyFrom::router : KeyFrom::typing);
 }
 
-// `name`, numbered when it is taken.
+// `name`, numbered when it cannot be saved: at its end, or, when it is the profile that clashes
+// with a provider's name, there (`work-2.router`), as no number at the end would change that.
 std::string free_name(const config::Config& cfg, const std::string& name) {
-    auto free = name;
-    for (int n = 2; name_problem(cfg, free); ++n) {
-        free = std::format("{}-{}", name, n);
+    if (!name_problem(cfg, name)) {
+        return name;
     }
-    return free;
+    const auto dot = std::min(name.find('.'), name.size());
+    // Each provider can be in the way of one number, so one of these is free.
+    for (std::size_t n = 2; n <= cfg.providers.size() + 2; ++n) {
+        for (const auto at : {name.size(), dot}) {
+            auto numbered = name;
+            numbered.insert(at, std::format("-{}", n));
+            if (!name_problem(cfg, numbered)) {
+                return numbered;
+            }
+        }
+    }
+    return name; // config::save says why not
 }
 
 // What to call the provider at `url`: a preset's name, else the first word of its host that says
@@ -570,7 +584,8 @@ std::expected<std::string, Error> ask_default(const InitIo& io,
                                               const std::vector<Checked>& checked) {
     const auto suggestion = suggest_default(checked.front().models);
     while (true) {
-        auto typed = ask(io, std::format("  default model [{}] > ", suggestion));
+        auto typed =
+            ask(io, std::format("  default model [{}] > ", ui::show::one_line(suggestion)));
         if (!typed) {
             return typed;
         }
@@ -668,6 +683,54 @@ std::expected<config::Config, Error> load(const std::filesystem::path& config_fi
     return std::move(*loaded);
 }
 
+struct Saved {
+    config::Config config;
+    // The added providers that had to take another name, by the one they were given.
+    std::map<std::string, std::string, std::less<>> renamed;
+};
+
+// Saves what this run changed, `before` to `mine`, in the file as it is now: the questions, and a
+// sign-in, take minutes, and another lol may have saved meanwhile.
+std::expected<Saved, Error> save_changes(const std::filesystem::path& config_file,
+                                         const InitIo& io,
+                                         const config::Config& before,
+                                         const config::Config& mine) {
+    auto now = load(config_file);
+    if (!now) {
+        return std::unexpected(now.error());
+    }
+    Saved out{.config = std::move(*now), .renamed = {}};
+    auto& providers = out.config.providers;
+    const auto has = [](const config::Config& cfg, const std::string& name) {
+        return std::ranges::contains(cfg.providers, name, &config::Provider::name);
+    };
+    std::erase_if(providers,
+                  [&](const auto& p) { return has(before, p.name) && !has(mine, p.name); });
+    for (const auto& p : mine.providers) {
+        if (std::ranges::contains(before.providers, p)) {
+            continue; // not this run's to change
+        }
+        const auto there = std::ranges::find(providers, p.name, &config::Provider::name);
+        if (has(before, p.name) && there != providers.end()) {
+            *there = p;
+            continue;
+        }
+        auto name = free_name(out.config, p.name);
+        if (name != p.name) {
+            io.say(std::format(
+                "  {}: saved as {}", name_problem(out.config, p.name).value_or(p.name), name));
+            out.renamed.emplace(p.name, name);
+        }
+        auto added = unkeyed(std::move(name), p.url);
+        added.key = p.key;
+        providers.push_back(std::move(added));
+    }
+    if (auto saved = config::save(config_file, out.config); !saved) {
+        return std::unexpected(setup_error(saved.error().message, saved.error().fix));
+    }
+    return out;
+}
+
 std::string saved_at(const std::filesystem::path& config_file) {
     return std::format("  ✓ saved {} (0600) — run `lol` in any repo", config_file.string());
 }
@@ -695,7 +758,8 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
     if (!loaded) {
         return std::unexpected(loaded.error());
     }
-    config::Config cfg = std::move(*loaded);
+    const config::Config before = std::move(*loaded);
+    auto cfg = before;
     const auto default_provider = current_default.substr(0, current_default.find('/'));
     const auto serves_default = [&](const config::Provider& p) {
         return p.name == default_provider;
@@ -800,11 +864,17 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
     }
 
     const bool all_in_env = fresh && cfg.providers.empty(); // no config to write
-    if (auto saved =
-            all_in_env ? std::expected<void, config::Error>{} : config::save(config_file, cfg);
-        !saved) {
-        return std::unexpected(
-            Error{.exit = Exit::config, .message = saved.error().message, .fix = {}});
+    if (!all_in_env) {
+        auto saved = save_changes(config_file, io, before, cfg);
+        if (!saved) {
+            return std::unexpected(saved.error());
+        }
+        cfg = std::move(saved->config);
+        const auto slash = std::min(default_ref.find('/'), default_ref.size());
+        if (const auto other = saved->renamed.find(std::string_view{default_ref}.substr(0, slash));
+            other != saved->renamed.end()) {
+            default_ref.replace(0, slash, other->second);
+        }
     }
     const bool default_gone =
         default_was_here && std::ranges::none_of(cfg.providers, serves_default);
@@ -854,27 +924,20 @@ std::expected<void, Error> init_url(const std::filesystem::path& config_file,
     if (!got) {
         return std::unexpected(got.error());
     }
-    // Read again: the sign-in took minutes, and another `lol init` may have saved meanwhile.
-    auto cfg = load(config_file);
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    auto& provider = got->provider;
-    const auto old = std::ranges::find(cfg->providers, provider.name, &config::Provider::name);
-    if (target->known && old != cfg->providers.end()) {
-        *old = provider;
+    auto mine = *before;
+    if (target->known) {
+        *std::ranges::find(mine.providers, got->provider.name, &config::Provider::name) =
+            got->provider;
     } else {
-        if (const auto name = free_name(*cfg, provider.name); name != provider.name) {
-            io.say(std::format("  {} is taken by now: this one is {}", provider.name, name));
-            auto key = std::move(provider.key);
-            provider = unkeyed(name, std::move(provider.url));
-            provider.key = std::move(key);
-        }
-        cfg->providers.push_back(provider);
+        mine.providers.push_back(got->provider);
     }
     // Before the last question: whatever becomes of that, the key is not lost.
-    if (auto saved = config::save(config_file, *cfg); !saved) {
-        return std::unexpected(setup_error(saved.error().message, saved.error().fix));
+    const auto saved = save_changes(config_file, io, *before, mine);
+    if (!saved) {
+        return std::unexpected(saved.error());
+    }
+    if (const auto other = saved->renamed.find(got->provider.name); other != saved->renamed.end()) {
+        got->provider.name = other->second;
     }
     std::string default_ref;
     if (!target->known) {

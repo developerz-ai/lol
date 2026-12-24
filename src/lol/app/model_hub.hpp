@@ -124,8 +124,8 @@ public:
     [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
     refresh(std::string_view provider_name);
     // For a screen about to show it: what is left on the account of a listed provider that tells
-    // it, asked now when nothing is known yet or that was minutes ago. True when it is known. Given
-    // up on, it is left to refresh().
+    // it, asked now unless it was in the last minutes, whatever came of it then. True when it is
+    // known. Given up on, it is left to refresh().
     [[nodiscard]] boost::asio::awaitable<bool> account(std::string provider_name);
 
     // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
@@ -181,10 +181,15 @@ private:
     boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref,
                                                                          bool alone);
     // What is left on the provider's account into the fuel gauge (provider::read_account); a
-    // failure is logged, never fatal. Who asks while it is read waits for that answer.
-    boost::asio::awaitable<void> read_account(const provider::Endpoint& endpoint);
+    // failure is logged, never fatal. Who asks while it is read waits for that answer. When a
+    // reload changes the entry meanwhile, that answer is dropped and the new key's account read.
+    boost::asio::awaitable<void> read_account(std::string provider_name);
+    boost::asio::awaitable<std::expected<std::optional<provider::FuelReading>, provider::Error>>
+    ask_account(std::string_view provider_name);
     // It tells that, and was last asked minutes ago.
     [[nodiscard]] bool account_due(std::string_view provider_name) const;
+    // It was asked in the last minutes, and answered or failed.
+    [[nodiscard]] bool account_read(std::string_view provider_name) const;
 
     // The providers, the chains over them and their generation, published as one: a request
     // reads one snapshot, never providers of one config and chains of another.
@@ -298,6 +303,10 @@ private:
     struct Account {
         provider::SystemTime asked{};    // last, and it answered or failed
         std::shared_ptr<Done> reading{}; // while it is asked; closed when that ends
+
+        [[nodiscard]] bool due(provider::SystemTime now) const {
+            return now - asked >= std::chrono::minutes{5};
+        }
     };
 
     std::map<std::string, Account, std::less<>> accounts_;     // providers that say what is left

@@ -1,5 +1,5 @@
 // `lol init <url>` with the real binary against a router that signs in (decision 026): with nobody
-// at a terminal, and with a Ctrl-C while it waits.
+// at a terminal, and with a Ctrl-C or a hangup while it waits.
 #include "support/fake_provider.hpp"
 #include "support/lol.hpp"
 #include "support/temp_dir.hpp"
@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -23,13 +24,15 @@ namespace {
 
 constexpr std::string_view kKey = "mar_live_e2e0123456789";
 
-// A router whose person approves at the second ask, or never.
+// A router whose person approves at the second ask, or once `approves` is set.
 struct Router {
     std::shared_ptr<std::atomic<int>> asks = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<bool>> approves;
     std::unique_ptr<FakeProvider> server;
 
-    explicit Router(bool approves) {
-        auto started = FakeProvider::start([asks = asks, approves](const HttpRequest& request) {
+    explicit Router(bool approving) : approves(std::make_shared<std::atomic<bool>>(approving)) {
+        auto started = FakeProvider::start([asks = asks,
+                                            approves = approves](const HttpRequest& request) {
             const auto origin = "http://" + request.header("host");
             if (request.target == "/.well-known/oauth-authorization-server") {
                 return HttpResponse{
@@ -49,7 +52,7 @@ struct Router {
                                         origin)};
             }
             if (request.target == "/v1/connect/token") {
-                if (++*asks < 2 || !approves) {
+                if (++*asks < 2 || !*approves) {
                     return HttpResponse{.status = 400,
                                         .body = R"({"error":"authorization_pending"})"};
                 }
@@ -129,4 +132,32 @@ TEST_CASE("e2e: Ctrl-C while lol init waits for a sign-in says so and saves noth
     CHECK(lol->out().contains("\nlol: init cancelled; nothing saved"));
     CHECK(lol->out().contains("fix: lol init " + router.server->base_url()));
     CHECK_FALSE(std::filesystem::exists(world.home() / ".lol" / "config.toml"));
+}
+
+TEST_CASE("e2e: lol init that was told to ignore a hangup signs in through one", "[e2e]") {
+    const Router router{false};
+    const TempDir cwd{"connect"};
+    LolWorld world{router.server->base_url()};
+    world.set("ANTHROPIC_API_KEY=");
+    // As `nohup lol init <url> &` starts it.
+    auto lol = Child::spawn(SpawnOptions{.argv = {"/bin/sh",
+                                                  "-c",
+                                                  "trap '' HUP; exec \"$0\" \"$@\"",
+                                                  lol_binary().string(),
+                                                  "init",
+                                                  router.server->base_url()},
+                                         .cwd = cwd.path(),
+                                         .env = world.env(),
+                                         .stdin_data = {}});
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->read_until(30s, [&] { return router.asks->load() > 0; }));
+    lol->signal(SIGHUP);
+    const int before = router.asks->load();
+    CHECK(lol->read_until(30s, [&] { return router.asks->load() > before; }));
+    *router.approves = true;
+    const auto exit = lol->wait(30s);
+    INFO(lol->err());
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+    CHECK(text_of(world.home() / ".lol" / "config.toml").contains(kKey));
 }

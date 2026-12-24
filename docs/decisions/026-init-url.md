@@ -6,7 +6,7 @@
 
 - **It is an argument of `lol init`, not a new subcommand**: `lol login` keeps naming `lol init`. Any other server has no such sign-in, so there the url leads to the key prompt, and one command is right for every provider.
 - **A provider that is configured at that origin gets the new key in place of the old one**, and nothing else is asked. So the `fix:` line for a missing or refused key is this command with its url.
-- **What the server says is not trusted.** The endpoints must be at the origin that was typed. The link must be https, or on this machine, and in plain characters, as it goes to a terminal. The key may hold only what a bearer token can: a config key that starts with `!` is a command.
+- **What the server says is not trusted.** The endpoints must be at the origin that was typed. The link must be https, or on this machine, and in plain characters, as it goes to a terminal. The key may hold only what a bearer token can: a config key that starts with `!` is a command. Whatever else it says, a model's id too, is shown without control characters.
 
 **Why not the alternatives.**
 - *A redirect to localhost*, as most CLIs sign in: it needs a browser on the machine lol runs on.

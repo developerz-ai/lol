@@ -6,13 +6,23 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <cstddef>
 #include <expected>
 #include <format>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -62,6 +72,87 @@ net::Response granted(std::string_view key = kKey) {
     return response(200, std::format(R"({{"access_token":"{}","token_type":"Bearer"}})", key));
 }
 
+// The size of a page of a web app, or of a proxy's error with its picture in it.
+std::string big_page() {
+    return "<!doctype html>" + std::string(std::size_t{200} << 10U, 'x');
+}
+
+DeviceGrant grant_at_origin() {
+    return {.origin = std::string{kOrigin},
+            .device_url = "https://router.example.com/v1/connect/device",
+            .token_url = "https://router.example.com/v1/connect/token"};
+}
+
+// Answers as scripted, but the request with this index (from 0) drips: its answer is not whole
+// before 5 s, and what comes then is of no use. Cut off, it says so as net does.
+class DrippingWeb final : public lol::provider::Transport {
+public:
+    explicit DrippingWeb(std::size_t drips) : drips_(drips) {}
+
+    FakeTransport web;
+    std::function<void()> on_drip = [] {};
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request request) override {
+        return stream(std::move(request), {});
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request request, net::OnChunk on_chunk) override {
+        if (asked_++ != drips_) {
+            co_return co_await web.stream(std::move(request), std::move(on_chunk));
+        }
+        boost::asio::steady_timer drip(co_await boost::asio::this_coro::executor, 5s);
+        on_drip();
+        boost::system::error_code cut;
+        co_await drip.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, cut));
+        if (cut) {
+            co_return std::unexpected(net_error(net::Code::cancelled, "cancelled"));
+        }
+        co_return response(418, "at last");
+    }
+
+private:
+    std::size_t drips_;
+    std::size_t asked_ = 0;
+};
+
+// Answers as scripted, whatever `on_ask` (told the request's index, from 0) does meanwhile.
+class PressingWeb final : public lol::provider::Transport {
+public:
+    FakeTransport web;
+    std::function<void(std::size_t)> on_ask = [](std::size_t) {};
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    request(net::Request request) override {
+        return stream(std::move(request), {});
+    }
+
+    boost::asio::awaitable<std::expected<net::Response, net::Error>>
+    stream(net::Request request, net::OnChunk on_chunk) override {
+        auto answer = co_await web.stream(std::move(request), std::move(on_chunk));
+        on_ask(web.requests.size() - 1);
+        co_return answer;
+    }
+};
+
+// Sleeps to the end, whatever `on_sleep` does meanwhile.
+class PressingClock final : public lol::provider::Clock {
+public:
+    std::function<void()> on_sleep = [] {};
+
+    [[nodiscard]] lol::provider::SystemTime now() const override { return clock_.now(); }
+
+    boost::asio::awaitable<bool> sleep_for(std::chrono::milliseconds duration) override {
+        const bool slept = co_await clock_.sleep_for(duration);
+        on_sleep();
+        co_return slept;
+    }
+
+private:
+    FakeClock clock_;
+};
+
 // One sign-in against scripted answers.
 struct Rig {
     boost::asio::io_context io;
@@ -80,13 +171,10 @@ struct Rig {
     std::expected<std::string, NoKey> sign_in() {
         return lol::test::net::run(
             io,
-            lol::app::sign_in(web,
-                              clock,
-                              {.origin = std::string{kOrigin},
-                               .device_url = "https://router.example.com/v1/connect/device",
-                               .token_url = "https://router.example.com/v1/connect/token"},
-                              "me@laptop",
-                              [this](std::string_view line) { said.emplace_back(line); }));
+            lol::app::sign_in(
+                web, clock, grant_at_origin(), "me@laptop", [this](std::string_view line) {
+                    said.emplace_back(line);
+                }));
     }
 
     // How it ended after this answer to the start.
@@ -143,7 +231,7 @@ TEST_CASE("app: a sign-in asks slower when told to, and again after a lost conne
     r.web.push(response(200, started()));
     r.web.push(error("slow_down"));
     r.web.push(net_error(net::Code::closed, "connection closed"));
-    r.web.push(response(502, "<html>bad gateway</html>"));
+    r.web.push(response(502, big_page())); // however large it is
     r.web.push(error("too_many_requests", 429));
     r.web.push(granted());
     CHECK(r.sign_in() == std::string{kKey});
@@ -188,17 +276,94 @@ TEST_CASE("app: a sign-in that was denied or ran out says which", "[app][connect
 }
 
 TEST_CASE("app: Ctrl-C ends a sign-in, waiting or asking", "[app][connect]") {
-    Rig r;
-    r.web.push(response(200, started()));
     SECTION("waiting") {
+        Rig r;
+        r.web.push(response(200, started()));
         r.clock.cancel_from = 0;
+        const auto key = r.sign_in();
+        REQUIRE_FALSE(key.has_value());
+        CHECK(key.error().end == NoKey::End::stopped);
     }
-    SECTION("asking") {
-        r.web.push(net_error(net::Code::cancelled, "cancelled"));
+    for (const std::size_t asking : {0U, 1U}) { // to start it, and whether it is approved
+        INFO("request " << asking);
+        boost::asio::io_context io;
+        boost::asio::cancellation_signal ctrl_c;
+        DrippingWeb slow{asking};
+        slow.web.push(response(200, started()));
+        slow.on_drip = [&] {
+            boost::asio::post(io, [&] { ctrl_c.emit(boost::asio::cancellation_type::terminal); });
+        };
+        FakeClock clock;
+        auto ended = boost::asio::co_spawn(
+            io,
+            lol::app::sign_in(slow, clock, grant_at_origin(), "me@laptop", [](std::string_view) {}),
+            boost::asio::bind_cancellation_slot(ctrl_c.slot(), boost::asio::use_future));
+        io.run();
+        const auto key = ended.get();
+        REQUIRE_FALSE(key.has_value());
+        CHECK(key.error().end == NoKey::End::stopped);
     }
-    const auto key = r.sign_in();
+}
+
+TEST_CASE("app: Ctrl-C as an answer comes, or as a wait ends, is a Ctrl-C too", "[app][connect]") {
+    boost::asio::io_context io;
+    boost::asio::cancellation_signal ctrl_c;
+    PressingWeb web;
+    web.web.push(response(200, started()));
+    web.web.push(granted());
+    PressingClock clock;
+    const auto press = [&] { ctrl_c.emit(boost::asio::cancellation_type::terminal); };
+    SECTION("the start's") {
+        web.on_ask = [&](std::size_t n) { return n == 0 ? press() : void(); };
+    }
+    SECTION("the key's") {
+        web.on_ask = [&](std::size_t n) { return n == 1 ? press() : void(); };
+    }
+    SECTION("the wait's") {
+        clock.on_sleep = press;
+    }
+    auto ended = boost::asio::co_spawn(
+        io,
+        lol::app::sign_in(web, clock, grant_at_origin(), "me@laptop", [](std::string_view) {}),
+        boost::asio::bind_cancellation_slot(ctrl_c.slot(), boost::asio::use_future));
+    io.run();
+    const auto key = ended.get();
     REQUIRE_FALSE(key.has_value());
     CHECK(key.error().end == NoKey::End::stopped);
+}
+
+TEST_CASE("app: an answer that drips is cut off, and asked for again", "[app][connect]") {
+    boost::asio::io_context io;
+    FakeClock clock;
+    const auto sign_in_through = [&](DrippingWeb& slow) {
+        return lol::test::net::run(
+            io,
+            lol::app::sign_in(
+                slow, clock, grant_at_origin(), "me@laptop", [](std::string_view) {}, 20ms));
+    };
+    SECTION("while it waits: as a lost connection") {
+        DrippingWeb slow{1};
+        slow.web.push(response(200, started()));
+        slow.web.push(granted());
+        CHECK(sign_in_through(slow) == std::string{kKey});
+        CHECK(clock.sleeps.size() == 2);
+    }
+    SECTION("the start, and the question whether there is a sign-in: said") {
+        DrippingWeb start{0};
+        const auto key = sign_in_through(start);
+        REQUIRE_FALSE(key.has_value());
+        CHECK(key.error().end == NoKey::End::failed);
+        CHECK(key.error().why.contains("no whole answer"));
+        DrippingWeb find{0};
+        const auto grant = lol::test::net::run(
+            io,
+            find_sign_in(find,
+                         {.name = "r", .profile = {}, .url = std::string{kOrigin}, .key = {}},
+                         net::ProxyConfig{},
+                         20ms));
+        REQUIRE_FALSE(grant.has_value());
+        CHECK(grant.error().why.contains("no whole answer"));
+    }
 }
 
 TEST_CASE("app: a router that refuses to start a sign-in is quoted, in one clean line",
@@ -228,7 +393,7 @@ TEST_CASE("app: a start that cannot be used shows nothing of it", "[app][connect
     CHECK(why(response(200, R"({"device_code":7,"user_code":"A","expires_in":600})"))
               .contains("no device code"));
     CHECK(why(response(302, "")).contains("302")); // a redirect is not followed
-    CHECK(why(response(200, std::string(std::size_t{65} << 10U, ' '))).contains("64 KiB"));
+    CHECK(why(response(200, big_page())).contains("no device code"));
     for (const auto* times : {R"("interval":5)",
                               R"("expires_in":0)",
                               R"("expires_in":-600)",
@@ -344,6 +509,9 @@ TEST_CASE("app: any other server has no sign-in, so its key is typed", "[app][co
           response(401, R"({"error":{"message":"no key"}})"),
           response(500, ""),
           response(200, "<!doctype html><title>console</title>"),
+          response(200, big_page()), // a web app that answers every path with itself
+          response(404, big_page()),
+          response(200, metadata() + std::string(std::size_t{65} << 10U, ' ') + "x"),
           response(200, "null"),
           response(200, R"({"grant_types_supported":["authorization_code"]})"),
           response(200,
@@ -355,10 +523,21 @@ TEST_CASE("app: any other server has no sign-in, so its key is typed", "[app][co
         Rig r;
         r.web.push(answer);
         const auto grant = r.find();
-        INFO(answer.status << " " << answer.body);
+        INFO(answer.status << " " << answer.body.substr(0, 200));
         REQUIRE(grant.has_value());
         CHECK_FALSE(grant->has_value());
         CHECK(r.web.requests.size() == 1);
+    }
+}
+
+TEST_CASE("app: an answer net cannot read is no sign-in, and no reason to refuse the server",
+          "[app][connect]") {
+    for (const auto code : {net::Code::too_large, net::Code::protocol}) {
+        Rig r;
+        r.web.push(net_error(code, "unknown Content-Encoding"));
+        const auto grant = r.find();
+        REQUIRE(grant.has_value());
+        CHECK_FALSE(grant->has_value());
     }
 }
 

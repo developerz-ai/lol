@@ -32,7 +32,7 @@ What that covers: a configured key in what models, tools and messages produce. A
 | Start | `POST` to the device endpoint: `client_id=lol`, `client_name=lol <version>`, `device_name=user@host` | the link: https (or http on this machine), one line of plain ASCII, at most 512 bytes, no `user@`. The code: at most 32 such characters. `expires_in` above 0, taken as 30 min at most. `interval`: 5 s when it is missing or below 1, 60 s at most |
 | Ask until it is approved | `POST` to the token endpoint, each `interval` | `slow_down` or a 429 adds 5 s. A 5xx or a lost connection is asked again until the code expires. The key: 8 to 4096 characters of a bearer token (RFC 6750), so never a `$VAR` or a `!command` |
 
-Forms go out, JSON comes back, 64 KiB of it at most, and no redirect is followed.
+Forms go out, JSON comes back, and no redirect is followed. An answer counts up to 64 KiB, and must be whole within 30 s: a larger one is a web page, so there is no sign-in; a slower one is a lost connection.
 
 Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)), and `[fallback]`: full refs mapped to the refs that stand in when one fails (§ Mixing, [decision 016](../decisions/016-provider-failover-words.md)). `search` and `fallback` cannot name a provider. Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
 

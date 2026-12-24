@@ -5,11 +5,18 @@
 #include "lol/provider/error.hpp"
 #include "lol/version.hpp"
 
+#include <boost/asio/cancel_after.hpp>
+#include <boost/asio/cancellation_state.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/json/object.hpp>
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 #include <boost/system/error_code.hpp>
+#include <boost/system/system_error.hpp>
 #include <boost/url/encode.hpp>
 #include <boost/url/rfc/unreserved_chars.hpp>
 
@@ -45,33 +52,55 @@ constexpr seconds kMaxInterval{60};
 constexpr seconds kSlowDown{5};
 constexpr seconds kMaxLifetime{30 * 60};
 
-// One request, its answer bounded. No redirect is followed: no other host answers for the one
-// that was typed, or gets the code.
-asio::awaitable<std::expected<net::Response, net::Error>> exchange(provider::Transport& transport,
-                                                                   net::Request request) {
+// The awaiting coroutine was cancelled: its next wait would throw.
+bool is_stopped(const asio::cancellation_state& state) {
+    return state.cancelled() != asio::cancellation_type::none;
+}
+
+// One request, its answer bounded in time and size. Too large, a 2xx comes without its body, as it
+// is no answer of a sign-in, and an error with the start of it: the status is what counts. No
+// redirect is followed: no other host answers for the one that was typed, or gets the code.
+asio::awaitable<std::expected<net::Response, net::Error>>
+exchange(provider::Transport& transport, net::Request request, std::chrono::milliseconds within) {
     request.headers.push_back({.name = "Accept", .value = "application/json"});
     request.follow_redirects = false;
-    request.idle_timeout = seconds{30};
     std::string body;
-    bool whole = true;
-    auto response = co_await transport.stream(std::move(request), [&](std::span<const char> chunk) {
-        whole = body.size() + chunk.size() <= kMaxAnswer;
-        if (!whole) {
+    const auto collect = [&body](std::span<const char> chunk) {
+        if (chunk.size() > kMaxAnswer - body.size()) {
+            body.clear();
             return net::Next::stop;
         }
         body.append(chunk.data(), chunk.size());
         return net::Next::more;
-    });
+    };
+    std::expected<net::Response, net::Error> response =
+        std::unexpected(net::make_error(net::Code::cancelled, {}));
+    try {
+        response = co_await asio::co_spawn(co_await asio::this_coro::executor,
+                                           transport.stream(std::move(request), collect),
+                                           asio::cancel_after(within, asio::use_awaitable));
+    } catch (const boost::system::system_error& e) {
+        if (e.code() != asio::error::operation_aborted) {
+            throw;
+        }
+    }
+    if (is_stopped(
+            co_await asio::this_coro::cancellation_state)) { // also when it came all the same
+        co_return std::unexpected(net::make_error(net::Code::cancelled, "cancelled"));
+    }
+    if (!response && response.error().code == net::Code::cancelled) {
+        co_return std::unexpected(
+            net::make_error(net::Code::timeout,
+                            std::format("no whole answer within {} s",
+                                        std::chrono::ceil<seconds>(within).count())));
+    }
     if (!response) {
         co_return response;
-    }
-    if (!whole || response->body.size() > kMaxAnswer) {
-        co_return std::unexpected(
-            net::make_error(net::Code::too_large, "the answer is over 64 KiB"));
     }
     if (response->status / 100 == 2) { // any other status has its body in the response
         response->body = std::move(body);
     }
+    response->body.resize(std::min(response->body.size(), kMaxAnswer));
     co_return response;
 }
 
@@ -225,7 +254,10 @@ std::string time_of(seconds time) {
 } // namespace
 
 asio::awaitable<std::expected<std::optional<DeviceGrant>, NoList>>
-find_sign_in(provider::Transport& transport, config::Provider provider, net::ProxyConfig proxy) {
+find_sign_in(provider::Transport& transport,
+             config::Provider provider,
+             net::ProxyConfig proxy,
+             std::chrono::milliseconds answer_within) {
     const auto url = net::parse_url(provider.url);
     if (!url) {
         co_return std::unexpected(
@@ -233,7 +265,10 @@ find_sign_in(provider::Transport& transport, config::Provider provider, net::Pro
     }
     auto request =
         provider::http_get(url->origin() + "/.well-known/oauth-authorization-server", {});
-    const auto response = co_await exchange(transport, std::move(request));
+    const auto response = co_await exchange(transport, std::move(request), answer_within);
+    if (!response && provider::kind_of(response.error().code) == provider::ErrorKind::broken) {
+        co_return std::nullopt; // it answered: whether it is a provider, its key will tell
+    }
     if (!response) {
         co_return std::unexpected(no_list(
             provider,
@@ -284,13 +319,14 @@ sign_in(provider::Transport& transport,
         provider::Clock& clock,
         DeviceGrant grant,
         std::string machine,
-        std::function<void(std::string_view line)> say) {
+        std::function<void(std::string_view line)> say,
+        std::chrono::milliseconds answer_within) {
     const auto client = std::format("lol {}", kVersion).substr(0, kMaxName);
     machine.resize(std::min(machine.size(), kMaxName));
     auto start =
         form_post(grant.device_url,
                   {{"client_id", kClientId}, {"client_name", client}, {"device_name", machine}});
-    const auto started = co_await exchange(transport, std::move(start));
+    const auto started = co_await exchange(transport, std::move(start), answer_within);
     if (!started) {
         co_return std::unexpected(started.error().code == net::Code::cancelled
                                       ? stopped()
@@ -319,12 +355,13 @@ sign_in(provider::Transport& transport,
     std::string trouble; // the last failure, when that is what the wait ended on
     while (true) {
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - clock.now());
-        if (!co_await clock.sleep_for(std::clamp<std::chrono::milliseconds>(
-                left, std::chrono::milliseconds{0}, interval))) {
+        const bool slept = co_await clock.sleep_for(
+            std::clamp<std::chrono::milliseconds>(left, std::chrono::milliseconds{0}, interval));
+        if (!slept || is_stopped(co_await asio::this_coro::cancellation_state)) {
             co_return std::unexpected(stopped());
         }
         const bool last = clock.now() >= until; // approved in its last seconds, it still counts
-        const auto answer = co_await exchange(transport, poll);
+        const auto answer = co_await exchange(transport, poll, answer_within);
         if (!answer) {
             const auto& error = answer.error();
             if (error.code == net::Code::cancelled) {
