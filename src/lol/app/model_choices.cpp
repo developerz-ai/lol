@@ -3,6 +3,7 @@
 #include "lol/agent/context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <map>
 #include <utility>
@@ -18,6 +19,12 @@ std::string own_name(std::string_view provider) {
 
 bool costs_nothing(const provider::ModelInfo& info) {
     return info.pricing && info.pricing->in == 0 && info.pricing->out == 0 && !info.price_varies;
+}
+
+// `z-ai/glm-5.3:free`, `kilo-auto/free`, `solar-mini-4-5-free`.
+bool named_free(std::string_view id) {
+    return std::ranges::any_of(std::array{":free", "/free", "-free"},
+                               [id](std::string_view end) { return id.ends_with(end); });
 }
 
 } // namespace
@@ -49,7 +56,7 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
             }
             // A router bills by the account: a free model of a metered one costs nothing all the
             // same.
-            if (choice.billing == "metered" && m.id.ends_with(":free")) {
+            if (choice.billing == "metered" && named_free(m.id)) {
                 choice.billing = "free";
             }
             out.push_back(std::move(choice));

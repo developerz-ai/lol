@@ -112,17 +112,23 @@ TEST_CASE("model choices: a router's :free model is free though its account is m
     provider::ModelInfo metered{.billing = "metered", .source = "kilo"};
     facts.infos["router/z-ai/glm-5.3:free"] = metered;
     facts.infos["router/z-ai/glm-5.4"] = metered;
-    const app::ModelListing listing{
-        .providers = {{.name = "router",
-                       .profile = "",
-                       .url = "https://router.example.com",
-                       .models = {{.id = "z-ai/glm-5.3:free"}, {.id = "z-ai/glm-5.4"}}}},
-        .failed = {},
-        .without_list = {}};
+    facts.infos["router/kilo-auto/free"] = metered;
+    facts.infos["router/acme/carefree"] = metered;
+    const app::ModelListing listing{.providers = {{.name = "router",
+                                                   .profile = "",
+                                                   .url = "https://router.example.com",
+                                                   .models = {{.id = "z-ai/glm-5.3:free"},
+                                                              {.id = "z-ai/glm-5.4"},
+                                                              {.id = "kilo-auto/free"},
+                                                              {.id = "acme/carefree"}}}},
+                                    .failed = {},
+                                    .without_list = {}};
     const auto rows = app::model_choices(listing, facts.of());
-    REQUIRE(rows.size() == 2);
+    REQUIRE(rows.size() == 4);
     CHECK(rows[0].billing == "free");
     CHECK(rows[1].billing == "metered");
+    CHECK(rows[2].billing == "free");
+    CHECK(rows[3].billing == "metered"); // a word that ends so says nothing
 }
 
 TEST_CASE("model choices: a source is billed as most of its models when the router does not say",
