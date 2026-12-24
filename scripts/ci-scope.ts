@@ -18,7 +18,9 @@ CI's changes job: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
   taken=<url>   on a push to main whose tree is the one its PR's green run graded: that run, and
                 legs is []; empty otherwise
 With LOL_WARM=true (warm.yml) legs is the other half of a taken verdict: the legs with a cache to fill.
-Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, LOL_PUSH_BEFORE, LOL_WARM; gh for the PR run.
+Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, GITHUB_HEAD_REF, GITHUB_REPOSITORY,
+LOL_PUSH_BEFORE, LOL_WARM; gh for the PR's runs.
+On a later push to a PR the change is what came after the head its last green run graded.
 A path it does not know runs every build leg; an error of its own runs every leg.
 
 Exit codes: 0 always once the workflow's legs are read · 1 ci.yml has no leg`;
@@ -96,7 +98,77 @@ export async function takenVerdict(
     : undefined;
 }
 
-/** The scope of the change in `root` against its base (CI's, or origin/main on a laptop). */
+/** How many green runs of the PR are asked about: an older one holds an older main. */
+const EARLIER_RUNS = 5;
+
+/**
+ * On a later push to a PR: the newest green run on an earlier head of it that answered for this
+ * tree but for what was pushed since, else undefined. All must hold: the PR is one into main from
+ * this repository, and never had another base; the earlier head h contains this run's base (HEAD^1),
+ * so what its run graded was h's own tree, whatever main was then; this head (HEAD^2) contains h; h
+ * is the head of this PR alone; a pull_request run of ci.yml on h succeeded.
+ */
+export async function gradedBefore(
+  runner: Runner,
+  root: string,
+  env: Env,
+): Promise<{ readonly head: string; readonly url: string } | undefined> {
+  const repo = env['GITHUB_REPOSITORY'] ?? '';
+  const branch = env['GITHUB_HEAD_REF'] ?? '';
+  const pr = /^refs\/pull\/(\d+)\/merge$/.exec(env['GITHUB_REF'] ?? '')?.[1];
+  if (env['GITHUB_EVENT_NAME'] !== 'pull_request' || env['GITHUB_BASE_REF'] !== 'main')
+    return undefined;
+  if (repo === '' || branch === '' || pr === undefined) return undefined;
+  const rev = async (spec: string): Promise<string> =>
+    (await runner(['git', 'rev-parse', '--verify', '--quiet', spec], { cwd: root })).stdout.trim();
+  const base = await rev('HEAD^1');
+  const head = await rev('HEAD^2');
+  if (base === '' || head === '') return undefined;
+  const contains = async (older: string, newer: string): Promise<boolean> => {
+    const r = await ghJson(runner, root, `repos/${repo}/compare/${older}...${newer}`);
+    const status = (r as { status?: string } | undefined)?.status;
+    return status === 'ahead' || status === 'identical';
+  };
+  const list = (await ghJson(
+    runner,
+    root,
+    `repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=pull_request&status=success&per_page=${EARLIER_RUNS}`,
+  )) as
+    | {
+        workflow_runs?: {
+          head_sha?: string;
+          html_url?: string;
+          conclusion?: string;
+          head_repository?: { full_name?: string };
+        }[];
+      }
+    | undefined;
+  for (const run of list?.workflow_runs ?? []) {
+    const h = run.head_sha ?? '';
+    if (!/^[0-9a-f]{40}$/.test(h) || run.html_url === undefined) continue;
+    if (run.conclusion !== 'success' || run.head_repository?.full_name !== repo) continue;
+    if (!(await contains(base, h)) || !(await contains(h, head))) continue;
+    const sharing = await ghJson(runner, root, `repos/${repo}/commits/${h}/pulls`);
+    if (!Array.isArray(sharing) || sharing.length !== 1) return undefined;
+    if (String((sharing[0] as { number?: number }).number) !== pr) return undefined;
+    const events = await ghJson(runner, root, `repos/${repo}/issues/${pr}/events?per_page=100`);
+    // 100 events may be not all of them.
+    if (!Array.isArray(events) || events.length >= 100) return undefined;
+    if ((events as { event?: string }[]).some((e) => e.event === 'base_ref_changed'))
+      return undefined;
+    const fetched = await runner(['git', 'fetch', '--quiet', '--depth=1', 'origin', h], {
+      cwd: root,
+      timeoutMs: 60_000,
+    });
+    return fetched.code === 0 ? { head: h, url: run.html_url } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The scope of the change in `root` against its base: CI's, on a later push to a PR the head its
+ * last green run graded (gradedBefore), or origin/main on a laptop.
+ */
 export async function scopeHere(
   runner: Runner,
   root: string,
@@ -105,7 +177,8 @@ export async function scopeHere(
 ): Promise<CiScope> {
   try {
     const git = new Git(runner, root);
-    const base = await git.changeBase(env);
+    const graded = await gradedBefore(runner, root, env);
+    const base = graded?.head ?? (await git.changeBase(env));
     const read = (p: string): string | undefined => {
       try {
         return readFileSync(join(root, p), 'utf8');
@@ -113,13 +186,14 @@ export async function scopeHere(
         return undefined;
       }
     };
-    return ciScope(legs, {
+    const scope = ciScope(legs, {
       event: env['GITHUB_EVENT_NAME'] ?? 'local',
       changed: base === undefined ? undefined : await git.changedFiles(base),
       deleted: base === undefined ? [] : await git.deletedFiles(base),
       sources: await git.sources(),
       gate: gateFiles(read),
     });
+    return graded === undefined ? scope : { ...scope, why: `${scope.why}; since ${graded.url}` };
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     return everyLeg(legs, `scope failed (${text.split('\n')[0]})`);
