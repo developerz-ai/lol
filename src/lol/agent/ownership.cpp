@@ -416,6 +416,18 @@ std::optional<std::string> Ownership::last_writer(const std::filesystem::path& p
     return w ? std::optional<std::string>(std::move(w->agent)) : std::nullopt;
 }
 
+std::map<std::string, std::uint64_t> Ownership::left_by_others(std::string_view agent,
+                                                               std::uint64_t since) const {
+    const std::scoped_lock lock(mu_);
+    std::map<std::string, std::uint64_t> out;
+    for (const auto& [rel, write] : writers_) {
+        if (write.seq > since && write.agent != agent && write.landed) {
+            out.emplace(rel, *write.landed);
+        }
+    }
+    return out;
+}
+
 std::uint64_t Ownership::writes() const {
     std::scoped_lock lock(mu_);
     return writes_;

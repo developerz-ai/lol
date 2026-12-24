@@ -140,12 +140,9 @@ bool is_final(std::span<const std::string> words, int depth) {
                (exec != args.end() && is_final({std::next(exec), args.end()}, depth));
     }
     if (name == "bash" || name == "sh" || name == "zsh") {
-        return depth < 3 && has_flag(args, 'c') &&
-               std::ranges::any_of(
-                   args,
-                   [&](const auto& w) {
-                       return w.contains(' ') && !final_commands(w, depth + 1).empty();
-                   });
+        return depth < 3 && has_flag(args, 'c') && std::ranges::any_of(args, [&](const auto& w) {
+                   return w.contains(' ') && !final_commands(w, depth + 1).empty();
+               });
     }
     static constexpr std::array<std::string_view, 8> kPublishers{
         "npm", "pnpm", "yarn", "bun", "cargo", "docker", "podman", "gem"};

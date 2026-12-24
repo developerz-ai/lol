@@ -69,6 +69,10 @@ public:
     // last_write()'s agent.
     [[nodiscard]] std::optional<std::string> last_writer(const std::filesystem::path& path,
                                                          std::uint64_t since = 0) const;
+    // The files whose last write since then was another agent's than `agent`, repo-relative, with
+    // the fingerprint it left; not one whose result is not known.
+    [[nodiscard]] std::map<std::string, std::uint64_t> left_by_others(std::string_view agent,
+                                                                      std::uint64_t since) const;
     // How many writes authorize() has allowed so far: a run's audit starts counting here.
     [[nodiscard]] std::uint64_t writes() const;
 

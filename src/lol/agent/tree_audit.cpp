@@ -163,6 +163,18 @@ asio::awaitable<Changes> changes_between(Shell& shell,
             changed.insert(p);
         }
     }
+    // What another agent's edit left and is there no more, also where git has nothing to list:
+    // after `git checkout` the file is as it was committed.
+    const auto root = fs::weakly_canonical(ownership.root());
+    const auto top = fs::weakly_canonical(after.top);
+    for (const auto& [rel, left] : ownership.left_by_others(agent, since)) {
+        const auto p = (root / rel).lexically_relative(top).generic_string();
+        const bool elsewhere = p.starts_with("..") || p.starts_with(".claude/worktrees/");
+        if (!elsewhere && !changed.contains(p) && !std::ranges::contains(committed, p) &&
+            left != entry_fingerprint(top / p)) {
+            changed.insert(p);
+        }
+    }
     Changes out;
     for (const auto& p : changed) {
         const auto abs = after.top / p;
