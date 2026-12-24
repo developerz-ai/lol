@@ -21,8 +21,8 @@ struct ModelChoice {
     std::string profile{};
     std::string provider{};
     std::string model{};
-    // Whose accounts serve it: `openai-oauth`, `openrouter`. With none on any model of a provider
-    // its list is plain names.
+    // Whose accounts serve it: `openai-oauth`; of a provider that is no gateway, its own name. With
+    // none on any model of a provider its list is plain names.
     std::string source{};
     std::string billing{};            // `subscription`, `metered`, `free`
     std::string family{};             // `glm`
