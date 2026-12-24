@@ -15,18 +15,25 @@ You need not choose: without a choice lol starts on the newest model of the stro
 model: glm → work/glm-5.4 · saved as the default
 staff: every role on glm-5.4
 ```
-Part of a name is enough. `/model` alone opens a list. Behind a router it says whose accounts serve a model, what is left of them, and what each model holds and costs:
+Part of a name is enough. `/model` alone opens a list of whose accounts you can use, in every profile: how each is paid, and what is left of it.
 ```
- /model · model  ❯                                    intel: Epoch AI, CC BY 4.0
+ /model  ❯                                             Enter: its models · type: search all 196
+   work
+ ▸ ✓ ChatGPT      subscription   2 of 2 ready · week 53% used, resets Sun 00:01
+     z.ai         subscription   ready
+     Claude       subscription   needs login
+     OpenRouter   API            $185 of $200 left, resets 1 Jan
+   personal
+     Claude       subscription   5 of 7 ready · 2 need login · week 58% used
+```
+Enter opens the models of one, Esc comes back. What serves nothing now stays in the list, dim, and says why. Behind each model stands what it holds and costs:
+```
+ /model · work · ChatGPT  ❯                           intel: Epoch AI, CC BY 4.0
                 model                      context   $ in / out per M      intel
-   subscription · openai-oauth · 2 of 2 ready · 5h 38% used, resets 14:05
+   subscription · ChatGPT · 2 of 2 ready · week 53% used, resets Sun 00:01
  ▸ ✓ gpt        gpt-6.2-sol                   400k   sub ($1.25 / $10)       168
-   subscription · zai · cooling until 13:13
-     glm        glm-5.4                       200k   sub ($0.60 / $2.20)     157
-   API · openrouter · 2 of 2 ready · $3.10 today
-     claude     …/claude-opus-5.5               1M   $5 / $25                171
 ```
-`sub` means that your plan pays; the price beside it is what the API would ask. `intel` is a public capability score, higher is better. Type to search, words in any order: `glm`, `opus 5.5`, `free qwen`, `sub`, `cheap`. A provider with hundreds of models, like OpenRouter, shows the best of each family until you type.
+`sub` means that your plan pays; the price beside it is what the API would ask. `intel` is a public capability score, higher is better. Type to search the models of all profiles, words in any order: `glm`, `opus 5.5`, `free qwen`, `personal opus`, `sub`, `cheap`. A source with hundreds of models, like OpenRouter, shows the best of each family until you type. A budget in dollars comes from a multi-ai-router that tells it; an older one shows the share that is used.
 
 `lol models` prints the plain list. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
 

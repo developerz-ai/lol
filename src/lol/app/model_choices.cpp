@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <iterator>
 #include <map>
 #include <utility>
@@ -27,6 +28,38 @@ bool named_free(std::string_view id) {
                                [id](std::string_view end) { return id.ends_with(end); });
 }
 
+std::string profile_of(const config::CatalogProvider& p) {
+    return p.profile.empty() ? "default" : p.profile;
+}
+
+// What the sources of `p` are called. Two gateways of one profile may both have a Claude: then
+// each source says which one it is behind.
+class SourceNames {
+public:
+    SourceNames(const ModelListing& listing,
+                const ModelListFacts& facts,
+                const config::CatalogProvider& p)
+        : provider_(own_name(p.name)) {
+        const auto rival = [&](const config::CatalogProvider& other) {
+            return other.profile == p.profile && other.name != p.name &&
+                   std::ranges::any_of(other.models, [&](const auto& m) {
+                       const auto info = facts.info(other.name, m.id);
+                       return info && !info->source.empty();
+                   });
+        };
+        alone_ = std::ranges::none_of(listing.providers, rival);
+    }
+
+    [[nodiscard]] std::string of(std::string_view source) const {
+        const auto name = ui::source_name(source);
+        return alone_ ? std::string{name} : std::format("{} ({})", name, provider_);
+    }
+
+private:
+    std::string provider_;
+    bool alone_ = true;
+};
+
 } // namespace
 
 std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
@@ -34,16 +67,19 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
     std::vector<ui::ModelChoice> out;
     for (const auto& p : listing.providers) {
         const bool sells = provider::sells_credit(p.url);
+        const SourceNames names{listing, facts, p};
         for (const auto& m : p.models) {
             const auto info = facts.info(p.name, m.id).value_or(provider::ModelInfo{});
             const std::string_view meant =
                 info.stands_for.empty() ? std::string_view{m.id} : info.stands_for;
             const auto score = facts.scores.find(meant);
+            const auto source = facts.scrub(info.source);
             ui::ModelChoice choice{
-                .profile = p.profile.empty() ? "default" : p.profile,
+                .profile = profile_of(p),
                 .provider = p.name,
                 .model = m.id,
-                .source = info.source.empty() ? own_name(p.name) : facts.scrub(info.source),
+                .source = source.empty() ? own_name(p.name) : source,
+                .name = source.empty() ? std::string{} : names.of(source),
                 .billing = info.billing,
                 .family = agent::model_family(meant),
                 .context = static_cast<std::uint64_t>(std::max<std::int64_t>(info.context, 0)),
@@ -75,17 +111,23 @@ model_sources(const ModelListing& listing, const ModelListFacts& facts, provider
         }
         if (account->sources.empty()) {
             // The key's credit is what a paid model spends: it says nothing of the free ones.
-            out.push_back({.provider = p.name,
+            out.push_back({.profile = profile_of(p),
+                           .provider = p.name,
                            .id = own_name(p.name),
                            .billing = provider::sells_credit(p.url) ? "metered" : "",
                            .state = facts.scrub(account->label)});
             continue;
         }
+        const SourceNames names{listing, facts, p};
         for (const auto& source : source_facts(account->sources)) {
-            out.push_back({.provider = p.name,
-                           .id = facts.scrub(source.id),
+            const auto id = facts.scrub(source.id);
+            out.push_back({.profile = profile_of(p),
+                           .provider = p.name,
+                           .id = id,
+                           .name = names.of(id),
                            .billing = source.billing,
-                           .state = facts.scrub(ui::source_state(source, now))});
+                           .state = facts.scrub(ui::source_state(source, now)),
+                           .idle = source.accounts > 0 && source.ready == 0});
         }
     }
     return out;
@@ -104,7 +146,11 @@ std::vector<ui::SourceFacts> source_facts(std::span<const provider::PoolSource> 
                               .disabled = s.disabled,
                               .back_at = s.back_at};
         for (const auto& w : s.windows) {
-            facts.windows.push_back({.name = w.name, .used = w.used, .resets_at = w.resets_at});
+            facts.windows.push_back({.name = w.name,
+                                     .used = w.used,
+                                     .resets_at = w.resets_at,
+                                     .limit_usd = w.limit_usd,
+                                     .left_usd = w.left_usd});
         }
         if (s.usage) {
             facts.tokens_today = s.usage->tokens;

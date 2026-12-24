@@ -100,6 +100,8 @@ void a_day_later_only(Repl& repl, std::size_t kept) {
         auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db");
         REQUIRE(db.has_value());
         REQUIRE(lol::store::kv::set(*db, "maintenance_at", "0"));
+        // The job's own stamp too: a lol before this one that lived long enough has set it.
+        REQUIRE(lol::store::kv::set(*db, "maintenance_at.sessions", "0"));
     }
     repl.start();
     CHECK(repl.reads_until(20s, [&] { return rows(repl.world()).size() == kept + 1; }));

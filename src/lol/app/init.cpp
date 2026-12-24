@@ -1,6 +1,8 @@
 #include "lol/app/init.hpp"
 
 #include "lol/net/url.hpp"
+#include "lol/provider/endpoint.hpp"
+#include "lol/ui/format.hpp"
 #include "lol/ui/model_list.hpp"
 #include "lol/ui/pastes.hpp"
 
@@ -14,6 +16,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <format>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -48,7 +52,10 @@ constexpr std::array<Preset, 7> kPresets{{
      .label = "ollama (local)",
      .url = "http://localhost:11434/v1",
      .key_hint = {}},
-    {.name = {}, .label = "other (any URL)", .url = {}, .key_hint = {}},
+    {.name = {},
+     .label = "other (any URL: a router signs you in, else a key)",
+     .url = {},
+     .key_hint = {}},
 }};
 
 Error cancelled() {
@@ -66,10 +73,15 @@ std::string trim(std::string_view s) {
     return std::string{s};
 }
 
+// The input ended with a question open.
+Error no_answer(const InitIo& io) {
+    return io.unattended ? *io.unattended : cancelled();
+}
+
 std::expected<std::string, Error> ask(const InitIo& io, std::string_view prompt) {
     auto line = io.ask(prompt);
     if (!line) {
-        return std::unexpected(cancelled());
+        return std::unexpected(no_answer(io));
     }
     return trim(*line);
 }
@@ -85,10 +97,11 @@ bool valid_name(std::string_view name) {
     });
 }
 
+// The ids are a server's words: clean on the terminal, as they are in what is saved.
 std::string listing(const std::vector<std::string>& models) {
     std::string out;
     for (std::size_t i = 0; i < models.size() && i < 3; ++i) {
-        out += (i ? ", " : "") + models[i];
+        out += (i ? ", " : "") + ui::show::one_line(models[i]);
     }
     if (models.size() > 3) {
         out += ", …";
@@ -143,7 +156,8 @@ std::expected<Checked, NoList> check(const InitIo& io,
     if (models && models->empty()) {
         models = std::unexpected(
             NoList{.why = "the provider lists no models",
-                   .look = "on a server of your own, load one first (ollama pull <model>)",
+                   .look = "a server of your own must load one first (ollama pull <model>), a "
+                           "router needs an account this key may use",
                    .change = {},
                    .key = false});
     }
@@ -155,8 +169,31 @@ std::expected<Checked, NoList> check(const InitIo& io,
     return Checked{.provider = std::move(provider), .models = std::move(*models)};
 }
 
-bool is_url(std::string_view text) {
-    return text.starts_with("https://") || text.starts_with("http://");
+// The url a line stands for, or why it is none. A bare host is https, on this machine http, where
+// a server has no certificate. A single word is no host: it may be a key in the wrong place, and
+// looking it up would send it to a name server.
+std::expected<std::string, std::string> full_url(std::string_view typed) {
+    std::string url{typed};
+    if (!typed.contains("://")) {
+        const auto host = typed.substr(0, typed.find('/'));
+        if (!host.contains('.') && !host.contains(':') && host != "localhost") {
+            return std::unexpected("not a URL: it takes that of an OpenAI- or Anthropic-compatible "
+                                   "API, such as https://router.example.com");
+        }
+        const auto here = "http://" + url;
+        url = provider::check_endpoint({.base_url = here}) ? here : "https://" + url;
+    }
+    if (const auto parsed = net::parse_url(url); !parsed) {
+        return std::unexpected(parsed.error().message);
+    }
+    if (!provider::check_endpoint({.base_url = url})) {
+        return std::unexpected("http:// would send the key in clear text: use https:// (http:// is "
+                               "for a server on this machine)");
+    }
+    while (url.ends_with('/')) {
+        url.pop_back();
+    }
+    return url;
 }
 
 // Asks for a url; Enter keeps `now`, where there is one.
@@ -170,25 +207,101 @@ std::expected<std::string, Error> ask_url(const InitIo& io, std::string_view now
         if (typed->empty() && !now.empty()) {
             return std::string{now};
         }
-        if (is_url(*typed)) {
-            return std::move(*typed);
+        auto url = full_url(*typed);
+        if (url) {
+            return std::move(*url);
         }
-        io.say("  an http(s):// URL of an OpenAI- or Anthropic-compatible endpoint");
+        io.say("  " + url.error());
     }
 }
 
-// Asks for the key until the live check passes, and for the url again when that, not the key, is
-// what failed: a wrong url would refuse every key. The name is fixed by then. `-` is keyless
-// whatever the default.
-std::expected<Checked, Error> ask_key(const InitIo& io,
+// `provider` with the key its router gave lol, checked. nullopt: there is no sign-in at its origin.
+std::optional<std::expected<Checked, NoKey>> sign_in_at(const InitIo& io,
+                                                        const ListModels& list_models,
+                                                        const SignIn& sign_in,
+                                                        config::Provider provider) {
+    const auto failed = [](std::string why, std::string look) {
+        return std::unexpected(
+            NoKey{.end = NoKey::End::failed, .why = std::move(why), .look = std::move(look)});
+    };
+    auto found = sign_in.find(provider);
+    if (!found) {
+        return failed(std::format("{}: {}", provider.name, found.error().why),
+                      std::move(found.error().look));
+    }
+    const std::optional<DeviceGrant> grant = std::move(*found);
+    if (!grant) {
+        return std::nullopt;
+    }
+    auto key = sign_in.key(*grant);
+    if (!key) {
+        return std::unexpected(std::move(key.error()));
+    }
+    provider.key = std::move(*key);
+    auto checked = check(io, list_models, provider, provider.name);
+    if (!checked && !checked.error().key && provider.url != grant->origin) {
+        // The url of a page of the router, from a browser: its API is at the origin.
+        provider.url = grant->origin;
+        checked = check(io, list_models, provider, provider.name);
+    }
+    if (!checked) {
+        return failed(std::format("signed in at {}, but the key does not work", grant->origin),
+                      std::move(checked.error().look));
+    }
+    return std::move(*checked);
+}
+
+// Where the key of a provider comes from.
+enum class KeyFrom : std::uint8_t {
+    typing,
+    router, // its url was typed: a sign-in there comes first, a key is typed where there is none
+};
+
+// What a sign-in that gave no key means for the whole `lol init`.
+enum class AfterNoKey : std::uint8_t { ask_url, end };
+
+// A key that passes the live check. The url is asked for again when that, not the key, is what
+// failed: a wrong url would refuse every key. The name is fixed by then. `-` is keyless whatever
+// the default.
+std::expected<Checked, Error> get_key(const InitIo& io,
                                       const ListModels& list_models,
+                                      const SignIn& sign_in,
                                       config::Provider provider,
-                                      KeyDefault fallback) {
+                                      KeyDefault fallback,
+                                      KeyFrom from,
+                                      AfterNoKey after = AfterNoKey::ask_url) {
     std::string typed; // what `fallback` keeps after a change of the url
     while (true) {
+        if (from == KeyFrom::router && sign_in.find) {
+            if (auto got = sign_in_at(io, list_models, sign_in, provider)) {
+                if (*got) {
+                    return std::move(**got);
+                }
+                const auto& none = got->error();
+                if (after == AfterNoKey::end || none.end == NoKey::End::stopped) {
+                    return std::unexpected(
+                        Error{.exit = none.end == NoKey::End::failed ? Exit::config : Exit::stopped,
+                              .message = none.why + "; nothing saved",
+                              .fix = none.look.empty() ? init_command(provider.url) : none.look});
+                }
+                io.say("  ✗ " + none.why);
+                if (!none.look.empty()) {
+                    io.say("  " + none.look);
+                }
+                auto url = ask_url(io, provider.url);
+                if (!url) {
+                    return std::unexpected(url.error());
+                }
+                if (!same_origin(provider.url, *url)) { // Enter hands no key to another server
+                    fallback = {};
+                }
+                provider.url = std::move(*url);
+                continue;
+            }
+        }
         auto key = io.ask_secret(fallback.prompt());
         if (!key) {
-            return std::unexpected(cancelled());
+            return std::unexpected(no_answer(io));
         }
         provider.key = trim(*key);
         if (provider.key == "-") {
@@ -213,6 +326,7 @@ std::expected<Checked, Error> ask_key(const InitIo& io,
         // Offered again only where it was sent before: Enter hands no key to another server.
         typed = same_origin(provider.url, *url) ? provider.key : std::string{};
         fallback = {.keep = typed, .hint = {}};
+        from = *url == provider.url ? KeyFrom::typing : KeyFrom::router;
         provider.url = std::move(*url);
     }
 }
@@ -272,8 +386,46 @@ const Preset* preset_of(std::string_view choice) {
     return found;
 }
 
-std::expected<Checked, Error>
-add_provider(const InitIo& io, const ListModels& list_models, const config::Config& cfg) {
+// Asks for a name until it can be saved. Enter takes `fallback`, where there is one, and so does
+// the end of a script's input. A name in `known` is taken as it is, however it would clash.
+std::expected<std::string, Error> ask_name(const InitIo& io,
+                                           const config::Config& cfg,
+                                           std::string_view prompt,
+                                           std::string_view fallback,
+                                           std::span<const config::Provider> known = {}) {
+    while (true) {
+        auto typed = ask(io, prompt);
+        if (!typed && (!io.unattended || fallback.empty())) {
+            return typed;
+        }
+        auto name = typed && !typed->empty() ? *typed : std::string{fallback};
+        if (std::ranges::contains(known, name, &config::Provider::name)) {
+            return name;
+        }
+        if (name.empty()) {
+            continue;
+        }
+        if (!valid_name(name)) {
+            io.say("  use letters, digits, '_' or '-' (profile.name for a profile)");
+        } else if (const auto problem = name_problem(cfg, name)) {
+            io.say(std::format("  {}: pick another name, or replace it", *problem));
+        } else {
+            return name;
+        }
+    }
+}
+
+config::Provider unkeyed(std::string name, std::string url) {
+    const auto dot = name.find('.');
+    auto profile = dot == std::string::npos ? std::string{} : name.substr(0, dot);
+    return {
+        .name = std::move(name), .profile = std::move(profile), .url = std::move(url), .key = {}};
+}
+
+std::expected<Checked, Error> add_provider(const InitIo& io,
+                                           const ListModels& list_models,
+                                           const SignIn& sign_in,
+                                           const config::Config& cfg) {
     std::string menu = "  provider ";
     for (std::size_t i = 0; i < kPresets.size(); ++i) {
         menu += std::format(" {} {}", i + 1, kPresets[i].label);
@@ -292,27 +444,14 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
         }
     }
 
-    std::string name;
-    while (name.empty()) {
-        auto typed = ask(io,
+    auto name = ask_name(io,
+                         cfg,
                          preset->name.empty() ? std::string{"  name      > "}
-                                              : std::format("  name [{}] > ", preset->name));
-        if (!typed) {
-            return std::unexpected(typed.error());
-        }
-        name = typed->empty() ? std::string{preset->name} : *typed;
-        if (name.empty()) {
-            continue;
-        }
-        if (!valid_name(name)) {
-            io.say("  use letters, digits, '_' or '-' (profile.name for a profile)");
-            name.clear();
-        } else if (const auto problem = name_problem(cfg, name)) {
-            io.say(std::format("  {}: pick another name, or replace it", *problem));
-            name.clear();
-        }
+                                              : std::format("  name [{}] > ", preset->name),
+                         preset->name);
+    if (!name) {
+        return std::unexpected(name.error());
     }
-
     std::string url{preset->url};
     if (url.empty()) {
         auto typed = ask_url(io, {});
@@ -321,15 +460,106 @@ add_provider(const InitIo& io, const ListModels& list_models, const config::Conf
         }
         url = std::move(*typed);
     }
-    const auto dot = name.find('.');
-    return ask_key(
-        io,
-        list_models,
-        config::Provider{.name = name,
-                         .profile = dot == std::string::npos ? std::string{} : name.substr(0, dot),
-                         .url = url,
-                         .key = {}},
-        KeyDefault{.keep = {}, .hint = preset->key_hint});
+    return get_key(io,
+                   list_models,
+                   sign_in,
+                   unkeyed(std::move(*name), std::move(url)),
+                   KeyDefault{.keep = {}, .hint = preset->key_hint},
+                   preset->url.empty() ? KeyFrom::router : KeyFrom::typing);
+}
+
+// `name`, numbered when it cannot be saved: at its end, or, when it is the profile that clashes
+// with a provider's name, there (`work-2.router`), as no number at the end would change that.
+std::string free_name(const config::Config& cfg, const std::string& name) {
+    if (!name_problem(cfg, name)) {
+        return name;
+    }
+    const auto dot = std::min(name.find('.'), name.size());
+    // Each provider can be in the way of one number, so one of these is free.
+    for (std::size_t n = 2; n <= cfg.providers.size() + 2; ++n) {
+        for (const auto at : {name.size(), dot}) {
+            auto numbered = name;
+            numbered.insert(at, std::format("-{}", n));
+            if (!name_problem(cfg, numbered)) {
+                return numbered;
+            }
+        }
+    }
+    return name; // config::save says why not
+}
+
+// What to call the provider at `url`: a preset's name, else the first word of its host that says
+// something, `local` for this machine.
+std::string name_for(const config::Config& cfg, const net::Url& url, const Preset* preset) {
+    std::string name{preset == nullptr ? std::string_view{} : preset->name};
+    if (name.empty() && !net::is_ip_literal(url.host) && url.host != "localhost") {
+        std::string_view host = url.host;
+        for (const std::string_view common : {"api.", "www."}) {
+            if (host.starts_with(common) && std::ranges::count(host, '.') > 1) {
+                host.remove_prefix(common.size());
+            }
+        }
+        name = host.substr(0, host.find('.'));
+    }
+    if (!valid_name(name)) {
+        name = "local";
+    }
+    return free_name(cfg, name);
+}
+
+// The provider `lol init <url>` is about: one that is configured at that origin, or a new one.
+struct Target {
+    config::Provider provider;
+    std::string_view key_hint{}; // of a new one
+    bool known = false;
+};
+
+std::expected<Target, Error>
+target_of(const InitIo& io, const config::Config& cfg, const std::string& url) {
+    std::vector<config::Provider> there;
+    std::ranges::copy_if(cfg.providers, std::back_inserter(there), [&](const auto& p) {
+        return same_origin(p.url, url);
+    });
+    if (there.size() == 1) {
+        return Target{.provider = there.front(), .known = true};
+    }
+    // The url as it is configured names one of several at its origin.
+    if (std::ranges::count(there, url, &config::Provider::url) == 1) {
+        return Target{.provider = *std::ranges::find(there, url, &config::Provider::url),
+                      .known = true};
+    }
+    const auto parsed = net::parse_url(url);
+    if (!parsed) { // full_url read it before
+        return std::unexpected(setup_error(parsed.error().message));
+    }
+    const auto* const preset =
+        std::ranges::find_if(kPresets, [&](const Preset& p) { return same_origin(p.url, url); });
+    const bool is_preset = preset != kPresets.end();
+    std::string prompt;
+    std::string fallback;
+    if (there.empty()) {
+        fallback = name_for(cfg, *parsed, is_preset ? preset : nullptr);
+        prompt = std::format("  name [{}], or profile.name to keep accounts apart > ", fallback);
+    } else {
+        std::string names;
+        for (const auto& p : there) {
+            names += (names.empty() ? "" : ", ") + p.name;
+        }
+        io.say(std::format("  {} has {}", shown_origin(*parsed), names));
+        prompt = "  which one gets a new key? its name, or a new one > ";
+    }
+    auto name = ask_name(io, cfg, prompt, fallback, there);
+    if (!name) {
+        return std::unexpected(name.error());
+    }
+    if (const auto one = std::ranges::find(there, *name, &config::Provider::name);
+        one != there.end()) {
+        return Target{.provider = *one, .known = true};
+    }
+    // A bare host of a preset stands for its API, which is not at the root.
+    const bool whole = !is_preset || parsed->target != "/";
+    return Target{.provider = unkeyed(std::move(*name), whole ? url : std::string{preset->url}),
+                  .key_hint = is_preset ? preset->key_hint : std::string_view{}};
 }
 
 // Resolves the typed default against the checked catalogs: `provider/model` exact, whichever
@@ -347,6 +577,23 @@ std::optional<std::string> resolve_default(std::string_view typed,
         }
     }
     return std::nullopt;
+}
+
+// Asks for the default model; Enter takes the strongest of the first provider checked.
+std::expected<std::string, Error> ask_default(const InitIo& io,
+                                              const std::vector<Checked>& checked) {
+    const auto suggestion = suggest_default(checked.front().models);
+    while (true) {
+        auto typed =
+            ask(io, std::format("  default model [{}] > ", ui::show::one_line(suggestion)));
+        if (!typed) {
+            return typed;
+        }
+        if (auto ref = resolve_default(typed->empty() ? suggestion : *typed, checked)) {
+            return std::move(*ref);
+        }
+        io.say(std::format("  {} is not served by the providers checked now", *typed));
+    }
 }
 
 // Drops what was checked for `name` this run: a deleted provider must not be offered as the
@@ -423,12 +670,9 @@ std::string suggest_default(std::span<const std::string> models) {
     return {};
 }
 
-std::expected<void, Error> run_init(const std::filesystem::path& config_file,
-                                    const InitIo& io,
-                                    const ListModels& list_models,
-                                    const SaveDefault& save_default,
-                                    std::string_view current_default,
-                                    std::span<const config::Provider> from_env) {
+namespace {
+
+std::expected<config::Config, Error> load(const std::filesystem::path& config_file) {
     auto loaded = config::load(config_file);
     if (!loaded) {
         return std::unexpected(
@@ -436,7 +680,86 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                   .message = loaded.error().message,
                   .fix = std::format("fix or move {}, then: lol init", config_file.string())});
     }
-    config::Config cfg = std::move(*loaded);
+    return std::move(*loaded);
+}
+
+struct Saved {
+    config::Config config;
+    // The added providers that had to take another name, by the one they were given.
+    std::map<std::string, std::string, std::less<>> renamed;
+};
+
+// Saves what this run changed, `before` to `mine`, in the file as it is now: the questions, and a
+// sign-in, take minutes, and another lol may have saved meanwhile.
+std::expected<Saved, Error> save_changes(const std::filesystem::path& config_file,
+                                         const InitIo& io,
+                                         const config::Config& before,
+                                         const config::Config& mine) {
+    auto now = load(config_file);
+    if (!now) {
+        return std::unexpected(now.error());
+    }
+    Saved out{.config = std::move(*now), .renamed = {}};
+    auto& providers = out.config.providers;
+    const auto has = [](const config::Config& cfg, const std::string& name) {
+        return std::ranges::contains(cfg.providers, name, &config::Provider::name);
+    };
+    std::erase_if(providers,
+                  [&](const auto& p) { return has(before, p.name) && !has(mine, p.name); });
+    for (const auto& p : mine.providers) {
+        if (std::ranges::contains(before.providers, p)) {
+            continue; // not this run's to change
+        }
+        const auto there = std::ranges::find(providers, p.name, &config::Provider::name);
+        if (has(before, p.name) && there != providers.end()) {
+            *there = p;
+            continue;
+        }
+        auto name = free_name(out.config, p.name);
+        if (name != p.name) {
+            io.say(std::format(
+                "  {}: saved as {}", name_problem(out.config, p.name).value_or(p.name), name));
+            out.renamed.emplace(p.name, name);
+        }
+        auto added = unkeyed(std::move(name), p.url);
+        added.key = p.key;
+        providers.push_back(std::move(added));
+    }
+    if (auto saved = config::save(config_file, out.config); !saved) {
+        return std::unexpected(setup_error(saved.error().message, saved.error().fix));
+    }
+    return out;
+}
+
+std::string saved_at(const std::filesystem::path& config_file) {
+    return std::format("  ✓ saved {} (0600) — run `lol` in any repo", config_file.string());
+}
+
+std::expected<void, Error> store_default(const SaveDefault& save_default, std::string_view ref) {
+    if (auto stored = save_default(ref); !stored) {
+        return std::unexpected(
+            Error{.exit = Exit::config,
+                  .message = std::format("saving the default model: {}", stored.error()),
+                  .fix = "/model in the REPL"});
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<void, Error> run_init(const std::filesystem::path& config_file,
+                                    const InitIo& io,
+                                    const ListModels& list_models,
+                                    const SaveDefault& save_default,
+                                    std::string_view current_default,
+                                    std::span<const config::Provider> from_env,
+                                    const SignIn& sign_in) {
+    auto loaded = load(config_file);
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+    const config::Config before = std::move(*loaded);
+    auto cfg = before;
     const auto default_provider = current_default.substr(0, current_default.find('/'));
     const auto serves_default = [&](const config::Provider& p) {
         return p.name == default_provider;
@@ -457,7 +780,7 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
         }
         for (bool wanted = checked.empty();; wanted = true) {
             if (wanted) {
-                auto added = add_provider(io, list_models, cfg);
+                auto added = add_provider(io, list_models, sign_in, cfg);
                 if (!added) {
                     return std::unexpected(added.error());
                 }
@@ -490,7 +813,7 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
             const auto it = std::ranges::find_if(cfg.providers,
                                                  [&](const auto& p) { return p.name == target; });
             if (verb == "a" && target.empty()) {
-                auto added = add_provider(io, list_models, cfg);
+                auto added = add_provider(io, list_models, sign_in, cfg);
                 if (!added) {
                     return std::unexpected(added.error());
                 }
@@ -511,8 +834,14 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                 // the old credential to whatever server the new url names.
                 const auto keep = same_origin(it->url, replacement.url) ? std::string_view{it->key}
                                                                         : std::string_view{};
-                auto ok =
-                    ask_key(io, list_models, replacement, KeyDefault{.keep = keep, .hint = {}});
+                // The url it has is no reason to sign in again: this is where a key of one's own
+                // is typed.
+                auto ok = get_key(io,
+                                  list_models,
+                                  sign_in,
+                                  replacement,
+                                  KeyDefault{.keep = keep, .hint = {}},
+                                  replacement.url == it->url ? KeyFrom::typing : KeyFrom::router);
                 if (!ok) {
                     return std::unexpected(ok.error());
                 }
@@ -527,36 +856,31 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
 
     std::string default_ref;
     if (!checked.empty()) {
-        const auto suggestion = suggest_default(checked.front().models);
-        while (default_ref.empty()) {
-            auto typed = ask(io, std::format("  default model [{}] > ", suggestion));
-            if (!typed) {
-                return std::unexpected(typed.error());
-            }
-            auto ref = resolve_default(typed->empty() ? suggestion : *typed, checked);
-            if (ref) {
-                default_ref = std::move(*ref);
-            } else {
-                io.say(std::format("  {} is not served by the providers checked now", *typed));
-            }
+        auto picked = ask_default(io, checked);
+        if (!picked) {
+            return std::unexpected(picked.error());
         }
+        default_ref = std::move(*picked);
     }
 
     const bool all_in_env = fresh && cfg.providers.empty(); // no config to write
-    if (auto saved =
-            all_in_env ? std::expected<void, config::Error>{} : config::save(config_file, cfg);
-        !saved) {
-        return std::unexpected(
-            Error{.exit = Exit::config, .message = saved.error().message, .fix = {}});
+    if (!all_in_env) {
+        auto saved = save_changes(config_file, io, before, cfg);
+        if (!saved) {
+            return std::unexpected(saved.error());
+        }
+        cfg = std::move(saved->config);
+        const auto slash = std::min(default_ref.find('/'), default_ref.size());
+        if (const auto other = saved->renamed.find(std::string_view{default_ref}.substr(0, slash));
+            other != saved->renamed.end()) {
+            default_ref.replace(0, slash, other->second);
+        }
     }
     const bool default_gone =
         default_was_here && std::ranges::none_of(cfg.providers, serves_default);
     if (!default_ref.empty() || default_gone) {
-        if (auto stored = save_default(default_ref); !stored) {
-            return std::unexpected(
-                Error{.exit = Exit::config,
-                      .message = std::format("saving the default model: {}", stored.error()),
-                      .fix = "/model in the REPL"});
+        if (auto stored = store_default(save_default, default_ref); !stored) {
+            return stored;
         }
     }
     if (all_in_env) {
@@ -566,9 +890,68 @@ std::expected<void, Error> run_init(const std::filesystem::path& config_file,
                            "the env (ANTHROPIC_API_KEY, OPENROUTER_API_KEY, …)",
                            config_file.string()));
     } else {
-        io.say(std::format("  ✓ saved {} (0600) — run `lol` in any repo", config_file.string()));
+        io.say(saved_at(config_file));
     }
     return {};
+}
+
+std::expected<void, Error> init_url(const std::filesystem::path& config_file,
+                                    std::string_view typed,
+                                    const InitIo& io,
+                                    const ListModels& list_models,
+                                    const SaveDefault& save_default,
+                                    const SignIn& sign_in) {
+    const auto url = full_url(typed);
+    if (!url) {
+        return std::unexpected(setup_error(
+            "init: " + url.error(), "lol init https://… (your router's or provider's address)"));
+    }
+    const auto before = load(config_file);
+    if (!before) {
+        return std::unexpected(before.error());
+    }
+    const auto target = target_of(io, *before, *url);
+    if (!target) {
+        return std::unexpected(target.error());
+    }
+    auto got = get_key(io,
+                       list_models,
+                       sign_in,
+                       target->provider,
+                       KeyDefault{.keep = target->provider.key, .hint = target->key_hint},
+                       KeyFrom::router,
+                       AfterNoKey::end);
+    if (!got) {
+        return std::unexpected(got.error());
+    }
+    auto mine = *before;
+    if (target->known) {
+        *std::ranges::find(mine.providers, got->provider.name, &config::Provider::name) =
+            got->provider;
+    } else {
+        mine.providers.push_back(got->provider);
+    }
+    // Before the last question: whatever becomes of that, the key is not lost.
+    const auto saved = save_changes(config_file, io, *before, mine);
+    if (!saved) {
+        return std::unexpected(saved.error());
+    }
+    if (const auto other = saved->renamed.find(got->provider.name); other != saved->renamed.end()) {
+        got->provider.name = other->second;
+    }
+    std::string default_ref;
+    if (!target->known) {
+        const std::vector<Checked> checked{std::move(*got)};
+        if (auto picked = ask_default(io, checked)) {
+            default_ref = std::move(*picked);
+        } else if (io.unattended) { // on a terminal a Ctrl-D leaves the default as it was
+            default_ref = std::format(
+                "{}/{}", checked.front().provider.name, suggest_default(checked.front().models));
+        }
+    }
+    io.say(saved_at(config_file));
+    return default_ref.empty() ? std::expected<void, Error>{}
+                               : store_default(save_default, default_ref);
 }
 
 namespace {

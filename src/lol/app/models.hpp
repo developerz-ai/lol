@@ -15,6 +15,7 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/json/object.hpp>
 
+#include <chrono>
 #include <expected>
 #include <functional>
 #include <mutex>
@@ -79,6 +80,8 @@ struct ModelsDeps {
     boost::asio::thread_pool& blocking;      // waits for them
     std::function<std::string()> main_model; // any thread; ties go to its profile
     bool priced_only = false;                // --max-cost
+    // How long the screen waits for what is left on the accounts, however many are asked.
+    std::chrono::milliseconds accounts_wait{1500};
 };
 
 // All but with_catalog()'s tool block the calling thread, never an io thread.
@@ -92,6 +95,7 @@ public:
         , blocking_(deps.blocking)
         , main_model_(std::move(deps.main_model))
         , priced_only_(deps.priced_only)
+        , accounts_wait_(deps.accounts_wait)
         , resolver_(hub_) {
         resolver_.refresh_with([this](std::string ref) {
             return read_catalogs(*this, std::vector<std::string>{std::move(ref)});
@@ -108,6 +112,10 @@ public:
     // the caller will match; one the cached lists lack has the providers asked once more.
     [[nodiscard]] ModelListing list(std::string_view only = {},
                                     std::span<const std::string> wanted = {});
+    // Before a screen shows how the accounts of the listed providers stand: each that tells it is
+    // asked, all at once, unless it answered in the last minutes. One that takes too long is not
+    // waited for: it shows the next time.
+    void read_accounts(const ModelListing& listing);
     // The provider a full ref names; empty when `text` is no full ref.
     [[nodiscard]] std::string provider_of(std::string_view text) const;
     // `opus`, `glm 5.4 from z.ai` or a full ref → `provider/model`; ties go to the profile in use.
@@ -128,6 +136,8 @@ public:
 
     [[nodiscard]] const agent::ModelResolver& resolver() const { return resolver_; }
 
+    [[nodiscard]] std::string profile_in_use() const;
+
 private:
     using ToolRun = decltype(agent::LocalTool::run);
     static boost::asio::awaitable<agent::CallOutcome>
@@ -138,7 +148,6 @@ private:
                                                              std::vector<std::string> wanted);
     [[nodiscard]] ModelListing list_once(std::string_view only);
     [[nodiscard]] std::vector<std::string> fuzzy_names(const boost::json::object& args) const;
-    [[nodiscard]] std::string profile_in_use() const;
 
     ModelHub& hub_;
     const provider::Catalog& catalog_;
@@ -147,6 +156,7 @@ private:
     boost::asio::thread_pool& blocking_;
     std::function<std::string()> main_model_;
     bool priced_only_;
+    std::chrono::milliseconds accounts_wait_;
     CatalogResolver resolver_;
 };
 

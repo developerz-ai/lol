@@ -1,4 +1,5 @@
 #include "lol/app/bug_report.hpp"
+#include "lol/app/connect.hpp"
 #include "lol/app/guard.hpp"
 #include "lol/app/init.hpp"
 #include "lol/app/io_context.hpp"
@@ -16,12 +17,14 @@
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/paths.hpp"
+#include "lol/store/process.hpp"
 #include "lol/ui/format.hpp"
 #include "lol/update/github_http.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
 #include "lol/version.hpp"
 
+#include <termios.h>
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -32,6 +35,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/signal_set.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/use_future.hpp>
@@ -39,6 +43,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -93,6 +98,37 @@ void close_home() {
                                 failed.message()),
                     "");
     }
+}
+
+// This machine, as the page of a sign-in names it.
+std::string machine() {
+    const char* user = std::getenv("USER"); // NOLINT(concurrency-mt-unsafe)
+    return user == nullptr || *user == '\0' ? store::hostname()
+                                            : std::format("{}@{}", user, store::hostname());
+}
+
+// `task`, cancelled by a Ctrl-C (or a TERM, a closed ssh) instead of lol dying of it, so that it
+// can say how it ended. Afterwards these signals end lol again, as they did before.
+template <class T>
+asio::awaitable<T> until_signal(asio::awaitable<T> task) {
+    const auto here = co_await asio::this_coro::executor;
+    // Shared: a signal that comes as the task ends finds its handler queued, and this frame gone.
+    auto stop = std::make_shared<asio::cancellation_signal>();
+    asio::signal_set signals(here);
+    for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+        struct sigaction set{};
+        // One that lol was started to ignore (`nohup`, a script's `&`) stays ignored.
+        if (::sigaction(sig, nullptr, &set) != 0 || set.sa_handler != SIG_IGN) {
+            signals.add(sig);
+        }
+    }
+    signals.async_wait([stop](const boost::system::error_code& ec, int) {
+        if (!ec) {
+            stop->emit(asio::cancellation_type::terminal);
+        }
+    });
+    co_return co_await asio::co_spawn(
+        here, std::move(task), asio::bind_cancellation_slot(stop->slot(), asio::use_awaitable));
 }
 
 // What `lol models` and `lol init` need of the network: one io thread, the HTTPS client with the
@@ -168,6 +204,26 @@ public:
     }
 
     store::Db& kv() { return kv_db_; }
+
+    SignIn sign_in(std::function<void(std::string_view line)> say) {
+        return {.find =
+                    [this](const config::Provider& p) {
+                        return block_on(find_sign_in(transport_, p, proxy()));
+                    },
+                .key =
+                    [this, say = std::move(say)](const DeviceGrant& grant) {
+                        auto key = block_on(
+                            until_signal(app::sign_in(transport_, clock_, grant, machine(), say)));
+                        if (::isatty(STDIN_FILENO) != 0) {
+                            // An Enter typed while it waited is no answer to the next question.
+                            ::tcflush(STDIN_FILENO, TCIFLUSH);
+                            if (!key && key.error().end == NoKey::End::stopped) {
+                                std::fputc('\n', stderr); // what is said next is not behind the ^C
+                            }
+                        }
+                        return key;
+                    }};
+    }
 
 private:
     static asio::awaitable<std::expected<void, provider::Error>> bounded_refresh(ModelHub& hub,
@@ -357,7 +413,7 @@ int run_use(const cli::Use& use) {
     return 0;
 }
 
-int run_init_command() {
+int run_init_command(const cli::Init& init) {
     close_home();
     auto path = config::default_path(config::process_env());
     if (!path) {
@@ -376,31 +432,40 @@ int run_init_command() {
         return code(Exit::config);
     }
     const auto from_env = config::all_providers({}, config::process_env());
-    if (from_env.empty()) {
+    if (from_env.empty() || !init.url.empty()) {
         k.warm();
     }
-    auto done = run_init(
-        *path,
-        terminal_io(),
-        [&k](const config::Provider& p) { return k.live_ids(p); },
+    auto io = terminal_io();
+    if (::isatty(STDIN_FILENO) == 0) { // nobody to ask: a second `lol init` would end the same way
+        io.unattended =
+            init.url.empty()
+                ? Error{.exit = Exit::stopped,
+                        .message = "init cancelled; nothing saved",
+                        .fix = "run it in a terminal; a script needs no init, only a key: export "
+                               "ANTHROPIC_API_KEY=… (or OPENAI_API_KEY, OPENROUTER_API_KEY, "
+                               "ZAI_API_KEY)"}
+                : Error{.exit = Exit::stopped,
+                        .message = "there is no terminal to type the answer in; nothing saved",
+                        .fix = std::format("run it in a terminal (over ssh: ssh -t): lol init {}",
+                                           init.url)};
+    }
+    const ListModels list_models = [&k](const config::Provider& p) { return k.live_ids(p); };
+    const SaveDefault save_default =
         [&k](std::string_view ref) -> std::expected<void, std::string> {
-            auto ok = ref.empty() ? store::kv::erase(k.kv(), "default_model")
-                                  : store::kv::set(k.kv(), "default_model", ref);
-            if (!ok) {
-                return std::unexpected(ok.error().message);
-            }
-            return {};
-        },
-        saved->value_or(""),
-        from_env);
+        auto ok = ref.empty() ? store::kv::erase(k.kv(), "default_model")
+                              : store::kv::set(k.kv(), "default_model", ref);
+        if (!ok) {
+            return std::unexpected(ok.error().message);
+        }
+        return {};
+    };
+    const auto sign_in = k.sign_in(io.say);
+    const auto done =
+        init.url.empty()
+            ? run_init(*path, io, list_models, save_default, saved->value_or(""), from_env, sign_in)
+            : init_url(*path, init.url, io, list_models, save_default, sign_in);
     if (!done) {
-        // The input ended, and there is nobody to ask: a second `lol init` would end the same way.
-        const bool unattended = done.error().exit == Exit::stopped && ::isatty(STDIN_FILENO) == 0;
-        print_error(done.error().message,
-                    unattended ? "run it in a terminal; a script needs no init, only a key: export "
-                                 "ANTHROPIC_API_KEY=… (or OPENAI_API_KEY, OPENROUTER_API_KEY, "
-                                 "ZAI_API_KEY)"
-                               : done.error().fix);
+        print_error(done.error().message, done.error().fix);
         return code(done.error().exit);
     }
     return 0;

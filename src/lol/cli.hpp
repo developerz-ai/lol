@@ -21,7 +21,9 @@ struct Update {
     bool pre = false; // --pre: consider pre-releases
 };
 
-struct Init {};
+struct Init {
+    std::string url; // of the one provider to add, or to give a new key; empty: the menu
+};
 
 struct Models {
     std::string profile;

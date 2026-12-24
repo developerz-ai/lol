@@ -1,0 +1,80 @@
+ /model  ❯                                                                                                    Enter: its models · type: search all 202
+   work
+ ▸ ✓ Kilo         free           ready
+   home
+     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
+     Kimi         subscription   disabled
+     MiniMax      subscription   disabled
+     z.ai         subscription   disabled
+     Gemini       API            2 of 2 ready
+     NVIDIA       API            ready
+     OpenRouter   API            $185 of $200 left, resets 1 Jan
+     Kilo         free           ready
+
+ /model  ❯                                                  Enter: its models · type: search all 202
+   work
+ ▸ ✓ Kilo         free           ready
+   home
+     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
+     Kimi         subscription   disabled
+     MiniMax      subscription   disabled
+     z.ai         subscription   disabled
+     Gemini       API            2 of 2 ready
+     NVIDIA       API            ready
+     OpenRouter   API            $185 of $200 left, resets 1 Jan
+     Kilo         free           ready
+
+ /model  ❯          Enter: its models · type: search all 202
+   work
+ ▸ ✓ Kilo         free   ready
+   home
+     Claude       sub    5 of 7 ready · 2 need login
+     ChatGPT      sub    cooling until Sat 21:58
+     Kimi         sub    disabled
+     MiniMax      sub    disabled
+     z.ai         sub    disabled
+     Gemini       API    2 of 2 ready
+     NVIDIA       API    ready
+     OpenRouter   API    $185 of $200 left, resets 1 Jan
+     Kilo         free   ready
+
+ /model  ❯                                                  Enter: its models · type: search all 202
+   work
+ ▸ ✓ Kilo         free           ready
+   home
+     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
+     Kimi         subscription   disabled
+     MiniMax      subscription   disabled
+   ↓ 5 more: z.ai, Gemini, NVIDIA, OpenRouter, Kilo
+
+ /model · home · Claude  ❯ 
+              model               context   $ in / out per M
+   subscription · Claude · 5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+ ▸   claude   claude-opus-5-6          1M   sub
+              claude-opus-5-5          1M   sub
+              claude-haiku-5-5         1M   sub
+              claude-sonnet-5-5        1M   sub
+              claude-fable-5-2         1M   sub
+              claude-fable-5-1         1M   sub
+              claude-opus-5            1M   sub
+              claude-fable-5           1M   sub
+              claude-sonnet-5          1M   sub
+              claude-opus-4-8          1M   sub
+              claude-opus-4-7          1M   sub
+              claude-opus-4-6          1M   sub
+     +8 more: type to search
+
+ /model  ❯ glm
+           model                   $ in / out per M
+   work · free · Kilo
+ ▸ ✓ glm   z-ai/glm-5.3:free       free
+           ~z-ai/glm-latest:free   free
+   home · API · NVIDIA · ready
+     glm   z-ai/glm-5.3-flash
+   home · free · Kilo
+     glm   z-ai/glm-5.3:free       free
+           ~z-ai/glm-latest:free   free
+

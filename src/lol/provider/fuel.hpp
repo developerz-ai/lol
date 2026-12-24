@@ -34,6 +34,9 @@ struct PoolWindow {
     std::string name{};
     double used = 0; // 0..1, the mean of the accounts that report it
     std::optional<SystemTime> resets_at{};
+    // A cap on spending, in USD, and what is left of it: both or neither.
+    std::optional<double> limit_usd{};
+    std::optional<double> left_usd{};
 
     bool operator==(const PoolWindow&) const = default;
 };
@@ -103,9 +106,9 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 // "available", "needs_reauth", "cooling": [{"cooldown_until": "<RFC 3339>" | null}]}]} →
 // "pool 4/5 ready, 1 needs login", the earliest cooldown as the reset, and each source by itself:
 // {"active", "cooling_down", "exhausted", "disabled"} and, from a newer router, {"billing":
-// {"<class>": accounts}, "windows": [{"window", "used", "resets_at"}], "usage": {"requests",
-// "tokens", "cost_usd"}}. What is missing or makes no sense stays unsaid; the label counts every
-// account, of the sources the first 64 are kept. nullopt: no accounts.
+// {"<class>": accounts}, "windows": [{"window", "used", "resets_at", "limit_usd", "left_usd"}],
+// "usage": {"requests", "tokens", "cost_usd"}}. What is missing or makes no sense stays unsaid; the
+// label counts every account, of the sources the first 64 are kept. nullopt: no accounts.
 [[nodiscard]] std::optional<FuelReading> reading_from_router_providers(std::string_view body);
 // A gateway's name for a source, a billing class or a window at the length lol keeps: it reaches
 // the screen. The model list and the pool both cut by it, so a source has one name in both.
@@ -124,6 +127,9 @@ class FuelGauge {
 public:
     void update(std::string_view provider, FuelReading reading);
     void mark_exhausted(std::string_view provider, std::string_view model, SystemTime until);
+    // Another key or URL goes by this name now: what the old one had left, or had used up, is no
+    // word on it.
+    void forget(std::string_view provider);
 
     [[nodiscard]] std::optional<FuelReading> reading(std::string_view provider) const;
     // The reset time while the model, or all the provider has (a gateway without an account), is

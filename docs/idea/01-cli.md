@@ -17,7 +17,7 @@ lol --max-cost <usd>        stop at this spend (off unless passed)
 lol --max-turns <n>         stop after n model turns (off unless passed)
 lol --width <n>             at most n subagents at once (default: sized to the machine, 05)
 lol -- <prompt…>            everything after -- is the prompt, also words that start with -
-lol init                    set up lol: add providers (url + key), checks each, pick the default model
+lol init [url]              set up lol: add providers (url + key), checks each, pick the default model; with a url: sign in to the router there, or give its key (§ Install)
 lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr)
 lol use [profile]           new sessions start on this profile, in every repo; alone: the profiles, the one in use marked (02 § Profiles)
 lol update [--pre]          self-update from GitHub Releases (signed SHA256SUMS checked, atomic rename; --pre: pre-releases too)
@@ -39,7 +39,7 @@ Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end 
 | `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
 | `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/feature` continues its loop ([04](04-commands.md)) |
-| `/model [ref]` | pick profile → provider → model (fuzzy picker, or type a name: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
+| `/model [ref]` | pick whose accounts (of every profile), then the model; typing searches every model (or name one: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
 | `/effort [level]` | how much main and the workers think, also in the run in flight: `off`, `low`, `medium`, `high`, or `auto` for lol's own pick; alone a slider; until lol exits ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
@@ -71,7 +71,7 @@ lol init
 `lol init` is the one interactive moment, and you start it yourself:
 ```
 lol init
-  provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL)
+  provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL: a router signs you in, else a key)
   > 7
   name      > mar
   url       > https://router.example.com
@@ -82,16 +82,34 @@ lol init
   default model [claude-opus-5-5] >
   ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
 ```
-- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL. A provider is picked by its number or its name. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
+- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL, and a router there signs you in as below. A provider is picked by its number or its name. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
 - Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
 - Its answers can come through a pipe. When the input ends too early and there is no terminal, it says that a script needs no init, only a key, and exits 1.
 - Skippable: a key in the env (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, …) works with no init at all.
 - A key that is already in the shell is no question: with no config yet, `lol init` checks it (`✓ $OPENROUTER_API_KEY: 214 models (…)`) and asks only for another provider and the default model. Without another provider it writes no config.
 - `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
 
+**`lol init <url>`** is the short way for one provider ([decision 026](../decisions/026-init-url.md)). A router that has a sign-in gives lol a key of its own, and the browser can be on any machine:
+```
+lol init router.example.com
+  name [router], or profile.name to keep accounts apart >
+  sign in to let lol in:
+    https://router.example.com/connect?code=WDJB-MJHT
+  the page shows the code WDJB-MJHT · valid for 10 min · waiting…
+  ✓ router: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
+  default model [claude-opus-5-5] >
+  ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
+```
+- A bare host is https, on this machine http. `http://` to any other host is refused, as everywhere in lol: the key would go out in clear text.
+- A provider that is configured at the same scheme, host and port keeps its name and its URL and gets the new key in place of the old one; nothing else is asked. With several there, the one whose URL is the typed one is meant, else lol asks which.
+- Where there is no sign-in, the key is asked for, as by `lol init`.
+- lol asks again at the pace the router sets; a dropped connection or a router that is down does not end the wait, the code's time does. Denied, expired or Ctrl-C: one line says which, nothing is saved, exit 1. Exit 2 when the router's answers cannot be used (`app/connect.cpp`).
+- Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1. `nohup` works: a signal lol was started to ignore stays ignored.
+- What another lol saved while this one asked or waited is kept, by the menu too: only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
+
 No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL.
 
-**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a refused key names its variable or its entry in `lol init`, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
+**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol init <its url>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
  A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Bug reports

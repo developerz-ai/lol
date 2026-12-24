@@ -16,6 +16,14 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.6 to 1.7
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol init <url>` signs you in to a router**: it prints a link and a code, you open the link in any browser, log in to the router and pick what lol may use, and lol fetches its own key. It works over ssh. Any other provider, or a [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) before 2.100, is asked for its key as before. A router that is already configured gets the new key in place of the old one, which is also the cure for a key that is missing or refused ([Providers](providers.md)).
+- **`/model` starts with whose accounts there are**, over all your profiles: each subscription with how full it is, each API key with what is left of its budget. Enter opens the models of one, Esc goes back, and typing searches every model at once.
+- **`/usage` and `/model` call the vendors by name**: `ChatGPT` where it said `openai-oauth`. Both words find it.
+- **A profile you have not used yet shows how its accounts stand** the first time `/model` opens; it used to show nothing until the second.
+
 ## From 1.5 to 1.6
 Your config, your sessions and your repos' `.claude/` are kept.
 

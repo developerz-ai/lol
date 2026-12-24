@@ -111,10 +111,16 @@ struct Subcommand {
 };
 
 constexpr std::array kSubcommands{
-    Subcommand{.name = "init", .usage = "usage: lol init", .help = R"(usage: lol init
+    Subcommand{.name = "init", .usage = "usage: lol init [url]", .help = R"(usage: lol init [url]
 
-  Add providers (URL + key) and pick the default model.
-  Saved to ~/.lol/config.toml, mode 0600; run it again to change or remove one.
+  lol init                      add providers (URL + key), pick the default model;
+                                run it again to change or remove one
+  lol init router.example.com   sign in to a router: open the link it prints, in
+                                any browser, and approve. Any other provider is
+                                asked for its key. One that is configured there
+                                gets the new key in place of the old one.
+
+  Saved to ~/.lol/config.toml, mode 0600.
 
   A key in the environment needs no init: ANTHROPIC_API_KEY, OPENAI_API_KEY,
   OPENROUTER_API_KEY, ZAI_API_KEY.
@@ -262,10 +268,10 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
     if (sub.name == "use") {
         return Use{.profile = std::string{rest.empty() ? std::string_view{} : rest.front()}};
     }
-    if (!rest.empty()) { // init
-        return usage_error(sub, "takes no arguments");
+    if (rest.size() > 1 || (rest.size() == 1 && rest.front().starts_with('-'))) { // init
+        return usage_error(sub, "takes one URL, no flags");
     }
-    return Init{};
+    return Init{.url = std::string{rest.empty() ? std::string_view{} : rest.front()}};
 }
 
 } // namespace
@@ -450,7 +456,7 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
   lol --width <n>         at most n subagents at once (default: by machine)
-  lol init                add providers (URL + key), pick the default model
+  lol init [url]          add providers (URL + key); a url: sign in to a router
   lol models [profile]    list the models each provider serves
   lol use [profile]       start on another profile's model, in every repo
   lol update [--pre]      update lol (--pre: to a test version too)

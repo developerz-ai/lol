@@ -1,6 +1,7 @@
 #include "lol/ui/model_list.hpp"
 
 #include "lol/ui/format.hpp"
+#include "lol/ui/list_view.hpp"
 #include "lol/ui/sources.hpp"
 #include "lol/ui/text.hpp"
 
@@ -178,7 +179,7 @@ ModelList::Entry ModelList::entry_of(const ModelChoice& model) {
         .intel = m.intel ? std::format("{:.0f}", *m.intel) : std::string{},
         .score = m.intel,
         .version = model_version(m.model),
-        .names = {spell(m.model), spell(m.family), spell(m.source)},
+        .names = {spell(m.model), spell(m.family), spell(m.source), spell(m.name)},
         .tags = {spell(billing_word(m.billing)).text},
         .bare = spell(bare_name(m.model)).text,
         .current = m.current,
@@ -191,28 +192,42 @@ ModelList::Entry ModelList::entry_of(const ModelChoice& model) {
 
 ModelList::ModelList(std::span<const ModelChoice> models, std::span<const Source> sources) {
     entries_.reserve(models.size());
+    std::vector<std::string_view> profiles; // as they come
     // Whose, by what is paid first: subscriptions, API, free.
-    std::map<std::tuple<int, std::string_view, std::string_view>, std::vector<std::size_t>> blocks;
+    using Key = std::tuple<std::size_t, int, std::string_view, std::string_view, std::string_view>;
+    std::map<Key, std::vector<std::size_t>> blocks;
     for (std::size_t i = 0; i < models.size(); ++i) {
         const auto& m = models[i];
         entries_.push_back(entry_of(m));
-        blocks[{billing_rank(m.billing), m.billing, m.source}].push_back(i);
+        const auto profile =
+            static_cast<std::size_t>(std::ranges::find(profiles, m.profile) - profiles.begin());
+        if (profile == profiles.size()) {
+            profiles.emplace_back(m.profile);
+        }
+        blocks[{profile, billing_rank(m.billing), m.billing, m.source, m.provider}].push_back(i);
     }
     for (const auto& [key, members] : blocks) {
-        const auto& [rank, billing, id] = key;
-        const auto& provider = models[members.front()].provider;
-        Block block{.name = show::one_line(billing_word(billing)), .size = members.size()};
-        if (!id.empty()) {
-            block.name += (block.name.empty() ? "" : " · ") + show::one_line(id);
+        const auto& first = models[members.front()];
+        Block block{.name = {}, .size = members.size()};
+        const auto say = [&block](std::string_view word) {
+            block.name += (block.name.empty() || word.empty() ? "" : " · ") + show::one_line(word);
+        };
+        if (profiles.size() > 1) {
+            say(first.profile);
+            for (const auto i : members) {
+                entries_[i].names.push_back(spell(first.profile));
+            }
         }
+        say(billing_word(first.billing));
+        say(first.name.empty() ? first.source : first.name);
         if (block.name.empty()) {
             block.name = "other";
         }
         // Its state once: `$3.10 today` over what is free would be wrong.
         const auto same = [&](const Source& s) {
-            return s.provider == provider && s.id == id &&
-                   (s.billing == billing ||
-                    !blocks.contains({billing_rank(s.billing), s.billing, id}));
+            const Key said{std::get<0>(key), billing_rank(s.billing), s.billing, s.id, s.provider};
+            return s.provider == first.provider && s.id == first.source &&
+                   (s.billing == first.billing || !blocks.contains(said));
         };
         if (const auto s = std::ranges::find_if(sources, same); s != sources.end()) {
             block.state = show::one_line(s->state);
@@ -523,31 +538,25 @@ std::vector<std::string> ModelList::render(std::string head,
                                            std::size_t width,
                                            std::size_t max_rows,
                                            const Style& style) const {
-    struct Line {
-        enum class Kind : std::uint8_t { heading, model, more } kind;
-        std::size_t block;
-        std::size_t n = 0; // which of found.rows, or how many more
-    };
-
-    std::vector<Line> lines;
+    using Kind = ListLine::Kind;
+    std::vector<ListLine> lines;
     std::size_t marked = 0; // its line
     std::size_t shown = 0;  // of the block
     const auto block_of = [&](std::size_t n) { return entries_[found.rows[n]].block; };
     for (std::size_t n = 0; n < found.rows.size(); ++n) {
         const auto block = block_of(n);
         if (n == 0 || block != block_of(n - 1)) {
-            lines.push_back({.kind = Line::Kind::heading, .block = block});
+            lines.push_back({.kind = Kind::heading, .group = block});
             shown = 0;
         }
         if (n == found.marked) {
             marked = lines.size();
         }
-        lines.push_back({.kind = Line::Kind::model, .block = block, .n = n});
+        lines.push_back({.kind = Kind::row, .group = block, .n = n});
         ++shown;
         const bool ends = n + 1 == found.rows.size() || block != block_of(n + 1);
         if (ends && !found.searched && shown < blocks_[block].size) {
-            lines.push_back(
-                {.kind = Line::Kind::more, .block = block, .n = blocks_[block].size - shown});
+            lines.push_back({.kind = Kind::more, .group = block, .n = blocks_[block].size - shown});
         }
     }
 
@@ -569,34 +578,12 @@ std::vector<std::string> ModelList::render(std::string head,
         out.push_back(std::move(labels).line());
     }
 
-    // The lines in view: down to the marked one, or to the `+N more` right under it.
-    const auto in_view = [&](std::size_t most) {
-        const bool more_below =
-            most > 2 && marked + 1 < lines.size() && lines[marked + 1].kind == Line::Kind::more;
-        const auto until = marked + (more_below ? 2 : 1);
-        auto next = until > most ? until - most : 0;
-        std::vector<Line> view;
-        if (most > 1 && lines[next].kind != Line::Kind::heading) {
-            ++next; // for the heading of what is in view, unless another block starts right here
-            if (lines[next].kind != Line::Kind::heading) {
-                view.push_back({.kind = Line::Kind::heading, .block = lines[next].block});
-            }
-        }
-        for (; next < lines.size() && view.size() < most; ++next) {
-            view.push_back(lines[next]);
-        }
-        return std::pair{std::move(view), std::span{lines}.subspan(next)};
-    };
-    auto [view, below] = in_view(room);
-    if (!below.empty() && room > 2) {
-        std::tie(view, below) = in_view(room - 1); // the last row names what is cut off
-    }
-
+    const auto [view, below] = lines_in_view(lines, marked, room);
     const Entry* above = nullptr; // the row over this one
     for (const auto& line : view) {
-        const auto& block = blocks_[line.block];
+        const auto& block = blocks_[line.group];
         switch (line.kind) {
-        case Line::Kind::heading: {
+        case Kind::heading: {
             auto text = "   " + style.paint(Tone::bold,
                                             text::truncate(block.name, width > 3 ? width - 3 : 1));
             const auto used = 3 + text::width(block.name) + 3;
@@ -608,14 +595,14 @@ std::vector<std::string> ModelList::render(std::string head,
             above = nullptr;
             break;
         }
-        case Line::Kind::model: {
+        case Kind::row: {
             const auto& e = entries_[found.rows[line.n]];
             const bool names_family = above == nullptr || above->family != e.family;
             out.push_back(row(e, cols, names_family, line.n == found.marked, style));
             above = &e;
             break;
         }
-        case Line::Kind::more:
+        case Kind::more:
             out.push_back(
                 style.paint(Tone::dim,
                             text::truncate(std::string(kLead, ' ') +
@@ -625,18 +612,18 @@ std::vector<std::string> ModelList::render(std::string head,
         }
     }
     if (!below.empty() && room > 2) {
-        const auto models = std::ranges::count(below, Line::Kind::model, &Line::kind);
+        const auto models = std::ranges::count(below, Kind::row, &ListLine::kind);
         std::string names;
         const auto name = [&](std::size_t block) {
             names += (names.empty() ? "" : ", ") + blocks_[block].name;
         };
         for (const auto& line : below) {
-            if (line.kind == Line::Kind::heading) {
-                name(line.block);
+            if (line.kind == Kind::heading) {
+                name(line.group);
             }
         }
-        if (below.front().kind != Line::Kind::heading) {
-            name(below.front().block); // the one in view goes on
+        if (below.front().kind != Kind::heading) {
+            name(below.front().group); // the one in view goes on
         }
         out.push_back(style.paint(
             Tone::dim, text::truncate(std::format("   ↓ {} more: {}", models, names), width)));

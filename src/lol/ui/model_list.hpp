@@ -10,20 +10,20 @@
 #include <string_view>
 #include <vector>
 
-// The models `/model` lists for a provider whose models have a source (a gateway, OpenRouter): in
-// blocks, by who serves them and how that is paid, families together, the best first; and the
-// search over them. Pure: what is typed in, rows out (docs/idea/10-ui.md § The model list).
+// The models `/model` lists, of one source or of all: in blocks, by who serves them and how that is
+// paid, families together, the best first; and the search over them. Pure: what is typed in, rows
+// out (docs/idea/10-ui.md § The model list).
 namespace lol::ui {
 
-// One model a profile can serve; `/model` walks profile → provider → model.
+// One model a profile can serve.
 // NOLINTBEGIN(readability-redundant-member-init)
 struct ModelChoice {
     std::string profile{};
     std::string provider{};
     std::string model{};
-    // Whose accounts serve it: `openai-oauth`; of a provider that is no gateway, its own name. With
-    // none on any model of a provider its list is plain names.
+    // Whose accounts serve it: `openai-oauth`; of a provider that is no gateway, its own name.
     std::string source{};
+    std::string name{};               // what `source` is called (source_name()); empty: as it is
     std::string billing{};            // `subscription`, `metered`, `free`
     std::string family{};             // `glm`
     std::uint64_t context = 0;        // in tokens; 0 = unknown
@@ -33,12 +33,15 @@ struct ModelChoice {
     bool current = false;          // in use now
 };
 
-// How one source stands, for the heading of its block.
+// How one source stands, for its row and the heading of its block.
 struct Source {
+    std::string profile{};
     std::string provider{}; // lol's name of the gateway it is behind
     std::string id{};
+    std::string name{};    // as ModelChoice::name
     std::string billing{}; // of its blocks the one that shows the state; without it all do
     std::string state{};   // source_state()
+    bool idle = false;     // none of its accounts serves now; `state` says why
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -60,7 +63,8 @@ public:
 
     // Nothing typed: every block, its best models, the one in use marked. Else every word must
     // match, in any order, the best match first and marked: a word may start a part of the id, the
-    // family or the source (`opus`, `6.3`, `glm5.4`), stand inside one, or have one slip in it
+    // family, the source's id or name, or of several profiles the profile's (`opus`, `6.3`,
+    // `glm5.4`), stand inside one, or have one slip in it
     // (`cladue`), and else be scattered over the id; the worse kinds only when nothing matches
     // better. `sub`, `api`, `free` and `cheap` filter. Then the more capable, then the newer.
     [[nodiscard]] Found find(std::string_view query) const;
@@ -94,7 +98,7 @@ private:
         std::string intel{};
         std::optional<double> score{}; // the index itself
         std::vector<int> version{};
-        std::vector<Spelled> names{};    // the id first, then its family and its source
+        std::vector<Spelled> names{};    // the id first, then its family, its source, …
         std::vector<std::string> tags{}; // `subscription`, `api`, `free`, `cheap`
         std::string bare{};              // the id without its vendor, spelled
         std::size_t block = 0;
@@ -103,7 +107,7 @@ private:
     };
 
     struct Block {
-        std::string name{}; // `API · openrouter`
+        std::string name{}; // `API · OpenRouter`, of several profiles `work · API · OpenRouter`
         std::string state{};
         std::size_t size = 0;
     };

@@ -2,9 +2,11 @@
 
 #include "lol/config/config.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/net/url.hpp"
 #include "lol/provider/error.hpp"
 
 #include <string>
+#include <string_view>
 
 namespace lol::app {
 
@@ -25,5 +27,12 @@ struct NoList {
 // what lol's own requests go through.
 [[nodiscard]] NoList
 no_list(const config::Provider& provider, provider::Error error, const net::ProxyConfig& proxy);
+
+// Scheme, host and port, as one would type them: the scheme's own port left out.
+[[nodiscard]] std::string shown_origin(const net::Url& url);
+
+// The command that gives the provider at `url` a new key: `lol init https://router.example.com`.
+// Without what the url may hold of a credential (userinfo, query).
+[[nodiscard]] std::string init_command(std::string_view url);
 
 } // namespace lol::app

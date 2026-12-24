@@ -29,3 +29,4 @@ One record per one-way door. Format: context · decision · consequences · date
 | [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |
 | [024](024-lol-use.md) | `lol use <profile>` switches the one default model to another profile, for every repo; the repo's org decides nothing |
 | [025](025-effort.md) | Sixth command: `/effort` sets how much main and the workers think, at once and until lol exits |
+| [026](026-init-url.md) | `lol init <url>` signs in to a router with the OAuth device grant, from a machine without a browser; anywhere else it asks for a key |

@@ -1,11 +1,9 @@
 #include "lol/app/provider_fix.hpp"
 
 #include "lol/config/env_profile.hpp"
-#include "lol/net/url.hpp"
 #include "lol/provider/endpoint.hpp"
 
 #include <format>
-#include <string_view>
 #include <utility>
 
 namespace lol::app {
@@ -16,31 +14,17 @@ bool from_env(const config::Provider& p) {
     return p.profile == config::kEnvProfile;
 }
 
-// Scheme, host and port, as one would type them: the scheme's own port left out.
-std::string shown(const net::Url& url) {
-    auto out = url.origin();
-    const std::string_view usual = url.tls ? ":443" : ":80";
-    if (out.ends_with(usual)) {
-        out.resize(out.size() - usual.size());
-    }
-    return out;
-}
-
-// Where a provider gets another key or url: `lol init` lists only those of config.toml.
-std::string edit(const config::Provider& p) {
-    return from_env(p) ? "lol init" : std::format("lol init, then: r {}", p.name);
-}
-
 std::string change_key(const config::Provider& p) {
+    const auto again = init_command(p.url);
     return p.key.starts_with('$')
-               ? std::format("export {}=… (a key that works), or: {}", p.key.substr(1), edit(p))
-               : edit(p);
+               ? std::format("export {}=… (a key that works), or: {}", p.key.substr(1), again)
+               : again;
 }
 
 // Empty for a provider of the environment whose url is fixed (OpenRouter, Z.ai).
 std::string change_url(const config::Provider& p) {
     if (!from_env(p)) {
-        return edit(p);
+        return std::format("lol init, then: r {}", p.name);
     }
     const bool anthropic = p.key.starts_with("$ANTHROPIC_");
     if (!anthropic && p.key != "$OPENAI_API_KEY") {
@@ -68,17 +52,35 @@ void see_to_network(NoList& out, const config::Provider& p, const net::ProxyConf
     } else if (*through) { // its origin only: a proxy's url can hold a password
         out.look = std::format("lol went through the proxy {}: check HTTPS_PROXY, or go around "
                                "it: export NO_PROXY={}",
-                               shown(**through),
+                               shown_origin(**through),
                                url->host);
     } else if (!url->tls) {
-        out.look = std::format("start the server at {} (ollama: ollama serve)", shown(*url));
+        out.look = std::format("start the server at {} (ollama: ollama serve)", shown_origin(*url));
         out.change = change_url(p);
     } else {
-        out.look = std::format("check the network and the url: curl -I {}", shown(*url));
+        out.look = std::format("check the network and the url: curl -I {}", shown_origin(*url));
     }
 }
 
 } // namespace
+
+std::string shown_origin(const net::Url& url) {
+    auto out = url.origin();
+    const std::string_view usual = url.tls ? ":443" : ":80";
+    if (out.ends_with(usual)) {
+        out.resize(out.size() - usual.size());
+    }
+    return out;
+}
+
+std::string init_command(std::string_view url) {
+    const auto at = net::parse_url(url);
+    if (!at) {
+        return "lol init";
+    }
+    const auto path = at->target.substr(0, at->target.find('?'));
+    return std::format("lol init {}{}", shown_origin(*at), path == "/" ? "" : path);
+}
 
 std::string NoList::fix() const {
     return look.empty() || change.empty() ? look + change : std::format("{}, or: {}", look, change);

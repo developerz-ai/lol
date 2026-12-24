@@ -21,10 +21,10 @@
 #include <chrono>
 #include <exception>
 #include <format>
+#include <map>
 #include <optional>
 #include <random>
 #include <ranges>
-#include <set>
 #include <utility>
 
 namespace lol::app {
@@ -287,11 +287,13 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
     auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
                                                             .fallbacks = std::move(chains),
                                                             .generation = config_->generation + 1});
-    // Changed or gone: its connections, key, list and learned limits are of the old entry.
-    std::set<std::string, std::less<>> changed;
+    // Changed or gone: its connections, key, list, account and learned limits are of the old entry.
+    std::map<std::string, bool, std::less<>> changed; // → still at the same URL
     for (const auto& old : config_->providers) {
-        if (std::ranges::find(next->providers, old) == next->providers.end()) {
-            changed.insert(old.name);
+        const auto now = std::ranges::find(next->providers, old.name, &config::Provider::name);
+        const bool there = now != next->providers.end();
+        if (!there || *now != old) {
+            changed.emplace(old.name, there && now->url == old.url);
         }
     }
     // A router's key is its members' refs, `a/x|b/y`.
@@ -319,10 +321,19 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
         }
     }
     std::erase_if(learned_, [&](const auto& limit) { return touched(limit.first); });
-    for (const auto& name : changed) {
+    for (const auto& [name, same_url] : changed) {
         resolved_keys_.erase(name);
         if (const auto it = listed_.find(name); it != listed_.end()) {
             listed_.erase(it);
+        }
+        // What was read of its account goes, and what is being read is dropped (read_account()).
+        deps_.gauge.forget(name);
+        if (const auto it = accounts_.find(name); it != accounts_.end()) {
+            if (same_url) {
+                it->second = {}; // the same server, so it tells: the new key's is due
+            } else {
+                accounts_.erase(it);
+            }
         }
     }
     // A route over untouched entries stays current; routes are found by their chain, so a chain
@@ -495,8 +506,9 @@ ModelHub::listing(std::string_view provider_name) {
         co_return listed;
     }
     // OpenRouter says what is left of the key's credit, a gateway how many of its accounts are
-    // ready. Only the screen shows it, so no list and no request waits for it.
-    if (provider::sells_credit(ep->base_url) ||
+    // ready (one that lists nothing may be a gateway without any). Only the screen shows it, so no
+    // list and no request waits for it.
+    if (provider::sells_credit(ep->base_url) || listed->models.empty() ||
         std::ranges::any_of(listed->models, [](const auto& m) { return !m.billing.empty(); })) {
         const std::scoped_lock lock(mutex_);
         accounts_.try_emplace(std::string{provider_name});
@@ -508,24 +520,92 @@ ModelHub::listing(std::string_view provider_name) {
 }
 
 bool ModelHub::account_due(std::string_view provider_name) const {
-    constexpr std::chrono::minutes kAge{5};
     const std::scoped_lock lock(mutex_);
     const auto it = accounts_.find(provider_name);
-    return it != accounts_.end() && deps_.clock.now() - it->second >= kAge;
+    return it != accounts_.end() && it->second.due(deps_.clock.now());
 }
 
-boost::asio::awaitable<void> ModelHub::read_account(const provider::Endpoint& endpoint) {
-    {
-        const std::scoped_lock lock(mutex_);
-        accounts_[endpoint.name] = deps_.clock.now(); // asked, whatever comes of it
+bool ModelHub::account_read(std::string_view provider_name) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = accounts_.find(provider_name);
+    return it != accounts_.end() && !it->second.due(deps_.clock.now());
+}
+
+boost::asio::awaitable<bool> ModelHub::account(std::string provider_name) {
+    if (account_due(provider_name)) {
+        co_await read_account(provider_name);
     }
-    auto reading = co_await provider::read_account(deps_.transport, endpoint);
-    if (!reading) {
-        log::warn("{}: account not read: {}", endpoint.name, provider::describe(reading.error()));
-        co_return;
+    const auto reading = deps_.gauge.reading(provider_name);
+    co_return reading && reading->account;
+}
+
+boost::asio::awaitable<std::expected<std::optional<provider::FuelReading>, provider::Error>>
+ModelHub::ask_account(std::string_view provider_name) {
+    const auto ep = co_await endpoint(provider_name, "");
+    if (!ep) {
+        co_return std::unexpected(ep.error());
     }
-    if (auto& got = *reading; got.has_value()) {
-        deps_.gauge.update(endpoint.name, std::move(got).value());
+    co_return co_await provider::read_account(deps_.transport, *ep);
+}
+
+boost::asio::awaitable<void> ModelHub::read_account(std::string provider_name) {
+    for (;;) {
+        const auto mine = std::make_shared<Done>(co_await asio::this_coro::executor);
+        std::shared_ptr<Done> busy;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (!std::ranges::contains(
+                    config_->providers, provider_name, &config::Provider::name)) {
+                co_return;
+            }
+            auto& reading = accounts_[provider_name].reading;
+            busy = reading;
+            if (!busy) {
+                reading = mine;
+            }
+        }
+        if (busy) {
+            (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
+            if (account_read(provider_name)) {
+                co_return;
+            }
+            continue; // that one was given up on, or was of an old key: this one asks
+        }
+        std::exception_ptr stopped;
+        std::expected<std::optional<provider::FuelReading>, provider::Error> said;
+        try {
+            said = co_await ask_account(provider_name); // with the key the config has from here on
+        } catch (const std::exception&) {
+            stopped = std::current_exception();
+        }
+        const asio::cancellation_state esc = co_await asio::this_coro::cancellation_state;
+        const bool given_up =
+            stopped || (!said && esc.cancelled() != asio::cancellation_type::none);
+        bool current = false; // else a reload changed the entry: this was the old key's
+        {
+            const std::scoped_lock lock(mutex_);
+            const auto it = accounts_.find(provider_name);
+            current = it != accounts_.end() && it->second.reading == mine;
+            if (current) {
+                it->second.reading.reset();
+                if (!given_up) {
+                    it->second.asked = deps_.clock.now(); // whatever came of it
+                }
+                if (said && *said) {
+                    deps_.gauge.update(provider_name, **said);
+                }
+            }
+        }
+        mine->close();
+        if (stopped) {
+            std::rethrow_exception(stopped);
+        }
+        if (!said && !given_up) {
+            log::warn("{}: account not read: {}", provider_name, provider::describe(said.error()));
+        }
+        if (current) {
+            co_return;
+        }
     }
 }
 
@@ -546,7 +626,7 @@ ModelHub::refresh(std::string_view provider_name) {
     }
     auto refreshed = co_await deps_.catalog.refresh(*ep);
     if (account_due(provider_name)) {
-        co_await read_account(*ep);
+        co_await read_account(std::string{provider_name});
     }
     co_return refreshed;
 }
@@ -774,9 +854,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 waiting.reset();
                 log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
                 if (provider::gateway_verdict(error)) {
-                    if (auto ep = co_await endpoint(ref->provider, ref->model)) {
-                        co_await read_account(*ep); // the screen can say how the pool stands
-                    }
+                    co_await read_account(ref->provider); // the screen says how the pool stands
                 }
                 waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
             }

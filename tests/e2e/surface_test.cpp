@@ -43,7 +43,7 @@ TEST_CASE("e2e: a subcommand's -h is its help with exit 0; an extra argument is 
         CHECK(ran->exit.code == 0);
         CHECK(ran->out.starts_with(std::string{"usage: lol "} + sub));
     }
-    for (const auto& args : {std::vector<std::string>{"init", "now"},
+    for (const auto& args : {std::vector<std::string>{"init", "now", "then"},
                              std::vector<std::string>{"models", "work", "home"},
                              std::vector<std::string>{"update", "--beta"}}) {
         const auto ran = world.world().run(world.root(), args);
@@ -53,6 +53,12 @@ TEST_CASE("e2e: a subcommand's -h is its help with exit 0; an extra argument is 
         CHECK(ran->err.contains("usage: lol " + args.front()));
         CHECK(ran->out.empty());
     }
+    // One word is no address: refused before anything is looked up, as it may be a key.
+    const auto word = world.world().run(world.root(), {"init", "now"});
+    REQUIRE(word.has_value());
+    INFO(show(*word));
+    CHECK(word->exit.code == 2);
+    CHECK(word->out.empty());
     CHECK(world.asked().empty()); // help and usage ask no model
 }
 

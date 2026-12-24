@@ -24,10 +24,14 @@ If one of these is set in your shell, you are done. `lol init` checks the key an
 | OpenRouter | `OPENROUTER_API_KEY` |
 | z.ai | `ZAI_API_KEY` |
 
-For anything else, a router or a local server too, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works ([recipes](providers.md)):
+Have a router? Give `lol init` its address and sign in; there is no key to copy ([how](providers.md#pool-your-subscriptions-and-keys)):
+```bash
+lol init router.example.com
+```
+For anything else, a local server too, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works ([recipes](providers.md)):
 ```
 $ lol init
-  provider  1 openrouter 2 z.ai 3 anthropic 4 openai 5 deepseek 6 ollama (local) 7 other (any URL)
+  provider  1 openrouter 2 z.ai 3 anthropic 4 openai 5 deepseek 6 ollama (local) 7 other (any URL: a router signs you in, else a key)
   > 7
   name      > work
   url       > http://127.0.0.1:18093
@@ -39,7 +43,7 @@ $ lol init
 ```
 The key is not shown while you type. Three things can stand in for it: `$MY_KEY` (an environment variable), `!pass show my-key` (a command that prints it) and `-` (none, for a server that needs no key). Enter takes what the brackets show. If the URL turns out to be wrong, or nothing answers there, `lol init` says so and asks for the URL again.
 
-Run `lol init` again to add, replace or delete a provider. The file it replaces stays as `config.toml.bak`.
+Run `lol init` again to add, replace or delete a provider, or `lol init <url>` to give the one at that URL a new key. The file it replaces stays as `config.toml.bak`.
 
 `lol -h` lists every command and flag, and a mistyped one gets the right one named; `init`, `models`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
 

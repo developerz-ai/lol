@@ -350,6 +350,45 @@ TEST_CASE("a gateway's providers: what a server may get wrong is left out, never
     CHECK(cut.windows.at(0).name == cut.id);
 }
 
+TEST_CASE("a gateway's providers: what is left of a budget in dollars, never a made-up sum",
+          "[provider][fuel]") {
+    const auto window = [](std::string_view money) {
+        const auto r = must(reading_from_router_providers(std::format(
+            R"({{"data":[{{"id":"openrouter","accounts":1,"available":1,"windows":[
+                {{"window":"spend_limit","accounts":1,"used":0.25{}}}]}}]}})",
+            money)));
+        return r.sources.at(0).windows.at(0);
+    };
+    const PoolWindow share{.name = "spend_limit", .used = 0.25};
+    for (const auto* hostile : {"", // an older router
+                                R"(,"limit_usd":null,"left_usd":null)",
+                                R"(,"limit_usd":200)",
+                                R"(,"left_usd":150)",
+                                R"(,"limit_usd":"200","left_usd":"150")",
+                                R"(,"limit_usd":200,"left_usd":-1)",
+                                R"(,"limit_usd":-200,"left_usd":0)",
+                                R"(,"limit_usd":0,"left_usd":0)",
+                                R"(,"limit_usd":200,"left_usd":201)", // more than there was
+                                R"(,"limit_usd":1e300,"left_usd":1)",
+                                R"(,"limit_usd":1e999,"left_usd":1)",
+                                R"(,"limit_usd":[200],"left_usd":{"usd":150})",
+                                R"(,"limit_usd":true,"left_usd":false)"}) {
+        CAPTURE(hostile);
+        CHECK(window(hostile) == share);
+    }
+    // No JSON at all, so no reading: nothing is taken from half of it.
+    CHECK_FALSE(reading_from_router_providers(
+                    R"({"data":[{"id":"a","accounts":1,"windows":[{"window":"w","used":0.1,
+                        "limit_usd":NaN,"left_usd":1}]}]})")
+                    .has_value());
+
+    const auto money = window(R"(,"limit_usd":200,"left_usd":150.5)");
+    CHECK(money.limit_usd == 200.0);
+    CHECK(money.left_usd == 150.5);
+    CHECK(money.used == 0.25);
+    CHECK(window(R"(,"limit_usd":200,"left_usd":0)").left_usd == 0.0);
+}
+
 TEST_CASE("a gateway's providers: no more is kept than a pool can have, and all is counted",
           "[provider][fuel]") {
     // Failure first: every reading() copied as many as fit into a body.
@@ -549,6 +588,14 @@ TEST_CASE("fuel gauge", "[provider][fuel]") {
     g.mark_exhausted("y", "m", now + std::chrono::minutes{5});
     CHECK(g.exhausted_until("y", "m", now) == now + std::chrono::minutes{5});
     CHECK_FALSE(g.exhausted_until("y", "other", now).has_value()); // served by other accounts
+
+    // Another key under the same name starts anew; the other provider stays as it was.
+    g.mark_exhausted("x", "m", now + std::chrono::hours{2});
+    g.forget("x");
+    g.forget("nobody");
+    CHECK_FALSE(g.reading("x").has_value());
+    CHECK_FALSE(g.exhausted_until("x", "m", now).has_value());
+    CHECK(g.exhausted_until("y", "m", now).has_value());
 }
 
 TEST_CASE("fuel fetches", "[provider][fuel]") {

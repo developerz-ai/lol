@@ -167,7 +167,7 @@ private:
     bool housekeeping(const std::string& name, const std::string& args);
     void choose_model(const std::string& text);
     [[nodiscard]] std::string staff_text() const;
-    std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing);
+    std::expected<ui::ModelChoice, ui::Error> pick_model(ModelListing listing);
     // `scores` outlives the facts.
     [[nodiscard]] ModelListFacts list_facts(const provider::ScoreIndex& scores) const;
     void resume(const std::string& args);

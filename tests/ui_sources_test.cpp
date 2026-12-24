@@ -116,6 +116,38 @@ TEST_CASE("ui sources: what is left and what was used", "[ui]") {
               now()) == "ready · Opus week 99% used, resets Mon 09:00 · lunar month 100% · 5h 10%");
 }
 
+TEST_CASE("ui sources: a budget says what is left of it in money, else its share", "[ui]") {
+    SourceFacts key{.accounts = 1,
+                    .ready = 1,
+                    .windows = {{.name = "spend_limit", .used = 0.07, .resets_at = at(31, 23, 0)}}};
+    CHECK(source_state(key, now()) == "ready · spend limit 7% used, resets 31 Dec");
+    auto& budget = key.windows.front();
+    budget.limit_usd = 200;
+    CHECK(source_state(key, now()).contains("7% used")); // half of it says nothing
+    budget.left_usd = 185.07;
+    CHECK(source_state(key, now()) == "$185 of $200 left, resets 31 Dec");
+    budget.left_usd = 3.1;
+    budget.limit_usd = 12.5;
+    budget.resets_at = at(25, 1, 0);
+    CHECK(source_state(key, now()) == "$3.10 of $12.50 left, resets tomorrow 01:00");
+    budget.left_usd = 0;
+    budget.resets_at.reset();
+    CHECK(source_state(key, now()) == "ready · $0 of $12.50 left");
+    budget.left_usd = 3.1;
+    key.accounts = 2;
+    CHECK(source_state(key, now()) == "1 of 2 ready · $3.10 of $12.50 left");
+    const std::vector<SourceFacts> usage{key};
+    CHECK(source_rows(usage, now(), 80, Style{}).back().contains("$3.10 of $12.50 left"));
+}
+
+TEST_CASE("ui sources: a source has the name people know, an unknown one its id", "[ui]") {
+    CHECK(source_name("openai-oauth") == "ChatGPT");
+    CHECK(source_name("anthropic-oauth") == "Claude");
+    CHECK(source_name("zai") == "z.ai");
+    CHECK(source_name("acme-llm") == "acme-llm");
+    CHECK(source_name("").empty());
+}
+
 TEST_CASE("ui sources: the pool as rows", "[ui]") {
     const auto all = pool();
     std::string out;

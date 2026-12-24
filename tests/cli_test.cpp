@@ -30,6 +30,23 @@ TEST_CASE("cli: bad arguments are errors", "[cli]") {
     CHECK_FALSE(parse(Args{"--json", "hi"}).has_value());
 }
 
+TEST_CASE("cli: init takes one url", "[cli]") {
+    using lol::cli::parse;
+    const auto url = [](const Args& args) {
+        const auto parsed = parse(args);
+        REQUIRE(parsed.has_value());
+        REQUIRE(std::holds_alternative<lol::cli::Init>(*parsed));
+        return std::get<lol::cli::Init>(*parsed).url;
+    };
+    CHECK(url({"init"}).empty());
+    CHECK(url({"init", "router.example.com"}) == "router.example.com");
+    for (const auto& args : {Args{"init", "router.example.com", "work"}, Args{"init", "--yes"}}) {
+        const auto parsed = parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().message == "init takes one URL, no flags\nusage: lol init [url]");
+    }
+}
+
 TEST_CASE("cli: a mistyped flag names the one that was meant", "[cli]") {
     const auto why = [](const Args& args) {
         const auto parsed = lol::cli::parse(args);
@@ -92,7 +109,7 @@ TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
 
 TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") {
     using lol::cli::parse;
-    for (const auto& args : {Args{"init", "now"},
+    for (const auto& args : {Args{"init", "now", "then"},
                              Args{"models", "work", "home"},
                              Args{"update", "--nope"},
                              Args{"update", "--pre", "x"}}) {
