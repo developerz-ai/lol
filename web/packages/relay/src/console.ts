@@ -170,6 +170,10 @@ export async function* setUp(
   }
   log(`${member.me.login} is set up from the console`);
 
+  // The relay made it for them, so their servers do not know it yet.
+  if (document.key === undefined && member.shownKey.source === 'made') {
+    yield { line: `key  ${member.shownKey.publicKey}`, bad: false };
+  }
   if (document.key !== undefined) {
     yield await attempt('key', async () => {
       const { privateKey } = readInput('key.set', { privateKey: document.key });

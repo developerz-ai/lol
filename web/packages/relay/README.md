@@ -63,6 +63,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 - Run it again with more, or with changes. A provider with the same name, or a server with the same address, user and port, is brought up to date; what is not in the document stays.
 - It prints a line for each thing and waits up to 60 s for the servers. It ends with 1 when something was refused; the rest is done all the same.
 - The key counts as the member's own: the relay never takes it off a server.
+- Without `key` they keep the one the relay made for them. Its public half is the first line that is printed: it belongs in `~/.ssh/authorized_keys` of their servers.
 - It needs the running relay, and talks to it through a socket file that only the container's own user can open. No port leads there. Keep the document out of the arguments and out of a history: it holds keys.
 
 ## Its name and certificate

@@ -170,6 +170,8 @@ test('a server that does not come is told with its reason, after a minute at mos
     boxes: ['7', '8', '9'].map((n) => ({ host: `203.0.113.${n}` })),
   });
   expect(said).toEqual([
+    // The relay's own for them: it has to get onto their servers.
+    `key  ${world.store.of('gh:1').key().publicKey}`,
     '8  It does not [31m answer. Look at it.',
     '7  It does not [31m answer. Look at it. The relay goes on trying.',
     '9  is being set up',
