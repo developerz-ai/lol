@@ -22,5 +22,5 @@ jobs:
     permissions: # what ci.yml's jobs name, the ones that do not run here too: GitHub asks for it
       contents: read
       pull-requests: read
-      actions: read
+      actions: write
       issues: write

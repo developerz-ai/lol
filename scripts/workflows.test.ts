@@ -326,6 +326,19 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
     expect(lint).not.toMatch(/vcpkg|apt-tools|bin\/setup/);
   });
 
+  test('red lint ends a pull request run, and a green one waits for nothing', () => {
+    const jobs = (Bun.YAML.parse(ci) as { jobs: Record<string, { needs?: string | string[] }> })
+      .jobs;
+    expect(jobs['stop']?.needs).toBe('lint');
+    const stop = jobBody(ci, 'stop');
+    expect(stop).toContain("failure() && github.event_name == 'pull_request'");
+    expect(stop).toContain('github.event.pull_request.head.repo.full_name == github.repository');
+    expect(stop).toMatch(/^ {6}actions: write\b/m);
+    expect(stop).toContain('gh run cancel "$GITHUB_RUN_ID"');
+    const waits = Object.keys(jobs).filter((id) => [jobs[id]?.needs ?? []].flat().includes('stop'));
+    expect(waits).toEqual([]);
+  });
+
   /** The required check's exit code for these job results. */
   async function verdict(over: Record<string, string>): Promise<number> {
     const body = jobBody(ci, 'check').split('run: |\n')[1] ?? '';

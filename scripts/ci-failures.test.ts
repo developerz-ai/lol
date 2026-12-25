@@ -186,6 +186,25 @@ test('each failed job: conclusion, the steps that did not succeed, stage, cause,
   expect(w.out.at(-1)).toBe('bin/ci-failures: #7 at aaaaaaaaa: 3 failed job(s)\n');
 });
 
+test('what `stop` has ended is not reported; a leg red by itself is, and one cancelled otherwise', async () => {
+  const lint: Job = { ...setup, id: '110', name: 'lint' };
+  const report = async (stop: string): Promise<string | undefined> => {
+    const w = world([
+      lint,
+      tsan,
+      cancelled,
+      { ...setup, id: '111', name: 'stop', conclusion: stop },
+    ]);
+    expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);
+    expect(w.text()).toContain('lint (ci) · failure · repro: bin/ci lint\n');
+    expect(w.text()).toContain('bin/check (tsan) (ci) · failure');
+    return w.out.at(-1);
+  };
+  expect(await report('success')).toBe('bin/ci-failures: #7 at aaaaaaaaa: 2 failed job(s)\n');
+  expect(await report('cancelled')).toBe('bin/ci-failures: #7 at aaaaaaaaa: 2 failed job(s)\n');
+  expect(await report('skipped')).toBe('bin/ci-failures: #7 at aaaaaaaaa: 3 failed job(s)\n');
+});
+
 test('a timed-out job with nothing recognised shows its last lines; nothing failed is exit 0', async () => {
   const w = world([timedOut]);
   expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);
