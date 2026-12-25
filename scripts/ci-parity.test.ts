@@ -29,6 +29,7 @@ const NOT_LEGS: Record<string, string> = {
   'web-verdict':
     "folds the web legs' documents into the verdict bin/check --only web gives on one machine",
   check: 'the one required check: aggregates the legs',
+  stop: 'ends a pull request run whose lint is red: grades nothing',
   nightly: 'files an issue when the nightly is red or missing: grades nothing',
 };
 
@@ -51,7 +52,9 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
 
   test('the required check waits for every job that grades a PR', () => {
     const needs = /needs: \[(.*)\]/.exec(jobBody(workflow, 'check'))?.[1]?.split(', ') ?? [];
-    const grading = jobIds(workflow).filter((id) => !['check', 'nightly', 'fuzz'].includes(id));
+    const grading = jobIds(workflow).filter(
+      (id) => !['check', 'nightly', 'fuzz', 'stop'].includes(id),
+    );
     expect(needs.sort()).toEqual(grading.sort());
     // And reads each one's result.
     for (const id of needs)

@@ -19,7 +19,7 @@ export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--json] [--save
 
 Every failed, cancelled or timed-out job of the newest run of each workflow on the PR's head (no
 argument: the checked-out branch's PR), or of one run; the jobs of the attempt it read, never a
-later one:
+later one. Not the jobs that ci's \`stop\` cancelled because lint was red. For each:
   <job> (<workflow>) · <conclusion> · repro: bin/ci <leg>
     step <name>: <conclusion>   each step that neither succeeded nor was skipped
     bin/check: <stage> is red after …
@@ -170,8 +170,15 @@ export async function ciFailures(
   const failures: Failure[] = [];
   for (const r of runs) {
     // The attempt read above, pinned: a re-run started since is another attempt's jobs.
-    const failed = (await deps.gh.jobsOf(r.id, r.attempt)).filter((j) => FAILED.has(j.conclusion));
-    for (const j of failed) failures.push(await readJob(deps, r, j, pr));
+    const jobs = await deps.gh.jobsOf(r.id, r.attempt);
+    // Red lint ends the run (ci.yml's `stop`): what was cancelled with it has nothing to say. Where
+    // `stop` was skipped, someone else cancelled. It may have ended itself with the rest.
+    const stopped = jobs.some(
+      (j) => j.name === 'stop' && ['success', 'cancelled'].includes(j.conclusion),
+    );
+    for (const j of jobs)
+      if (FAILED.has(j.conclusion) && !(stopped && j.conclusion === 'cancelled'))
+        failures.push(await readJob(deps, r, j, pr));
   }
   if (options.json) deps.write(`${JSON.stringify(failures, null, 2)}\n`);
   else for (const f of failures) deps.write(show(f));
