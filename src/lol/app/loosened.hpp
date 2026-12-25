@@ -28,7 +28,7 @@ struct Loosened {
 [[nodiscard]] boost::asio::awaitable<std::optional<Loosened>>
 loosened_since(ProcessShell& shell, std::filesystem::path cwd, std::string commit);
 
-// In the report: a codemod that skips a thousand tests is told in a screenful.
+// Files in the report: a codemod that skips a thousand tests is told in a screenful.
 inline constexpr std::size_t kLoosenedShown = 40;
 // Of a run that was cut short, whose reader asks first whether the work is safe.
 inline constexpr std::size_t kLoosenedWhenCut = 3;
@@ -47,9 +47,10 @@ inline constexpr std::size_t kLoosenedJudged = 400;
                                                                 std::optional<Loosened> before,
                                                                 std::size_t most = kLoosenedJudged);
 
-// Those rows for a reader: a line for each file, the files with a check that is off first. It opens
-// with the worst in the file, then says the rest, each kind with the number of its places:
+// Those rows for a reader: a line for each file, the files with a check that is off first, at most
+// `most` of them and then how many more. It opens with the worst in the file, then says the rest,
+// each kind with the number of its places:
 // `- a.test.js:5 test skipped (.skip), 3 places; 2 existing assertions changed or removed`.
-[[nodiscard]] std::string by_file(std::string_view rows);
+[[nodiscard]] std::string by_file(std::string_view rows, std::size_t most = kLoosenedShown);
 
 } // namespace lol::app

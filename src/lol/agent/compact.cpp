@@ -444,13 +444,13 @@ bool leave_out_last_output(provider::Messages& history, std::string_view why) {
     if (history.empty() || std::ranges::none_of(history.back().parts, result)) {
         return false;
     }
-    auto& parts = history.edit(history.size() - 1).parts;
-    std::erase_if(parts, [](const auto& p) { return std::holds_alternative<provider::Image>(p); });
+    auto& last = history.edit(history.size() - 1);
+    (void)drop_images(last, "");
     auto note = std::format("[output left out: {}. The call ran, and what it did stands. Do not "
                             "read the same text again: take another source or a part of it, or go "
                             "on without it.]",
                             why);
-    for (auto& part : parts) {
+    for (auto& part : last.parts) {
         if (auto* r = std::get_if<provider::ToolResult>(&part)) {
             const auto lasts = lasting_in(r->content, false);
             r->content = std::exchange(note, "[left out too]");

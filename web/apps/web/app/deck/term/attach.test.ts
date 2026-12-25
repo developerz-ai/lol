@@ -219,3 +219,37 @@ test('closed by the page', () => {
   expect(it.log).toEqual(['open 80x24', 'close 1']);
   expect(it.states).toHaveLength(1);
 });
+
+test('what is typed before it is there arrives with it, and only then', () => {
+  const it = stage();
+  it.terminal.type('l');
+  it.terminal.size(small);
+  it.terminal.type('s\r');
+  expect(it.log).toEqual(['open 80x24']);
+  it.sinks[0]?.open();
+  it.terminal.type('x');
+  expect(it.log).toEqual(['open 80x24', 'write 1 ls\r', 'write 1 x']);
+});
+
+test('into a line that broke nothing is typed: what runs there may be another by now', () => {
+  const it = stage();
+  it.terminal.size(small);
+  it.sinks[0]?.open();
+  it.say(0, '$ ');
+  it.sinks[0]?.end(offline);
+  it.terminal.type('rm x\r');
+  it.timers.at(-1)?.fn();
+  it.terminal.type('rm y\r');
+  it.sinks[1]?.open();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
+});
+
+test('typed before a refusal is not kept for the next try', () => {
+  const it = stage({ code: 'busy', message: 'The server takes no more.' });
+  it.terminal.type('ls\r');
+  it.terminal.size(small);
+  expect(it.last()).toMatchObject({ at: 'ended' });
+  it.terminal.again();
+  it.sinks[1]?.open();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
+});

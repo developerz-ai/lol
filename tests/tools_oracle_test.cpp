@@ -220,9 +220,33 @@ std::string ignores_as_git(std::uint64_t seed) {
 // ---- the two grep engines against each other ----------------------------------------------------
 
 std::string text_line(Dice& d) {
-    static constexpr std::array<std::string_view, 22> kWords{
-        "foo", "bar", "foobar", "Foo", "a", "b1", "42",          "x_y",   "(int a)", "a[i]", "$x",
-        "f.o", "end", ";",      "{",   "}", "\t", "caf\xC3\xA9", "\"q\"", "//",      "a-b",  "--"};
+    static constexpr std::array<std::string_view, 27> kWords{"foo",
+                                                             "bar",
+                                                             "foobar",
+                                                             "Foo",
+                                                             "a",
+                                                             "b1",
+                                                             "42",
+                                                             "x_y",
+                                                             "(int a)",
+                                                             "a[i]",
+                                                             "$x",
+                                                             "f.o",
+                                                             "end",
+                                                             ";",
+                                                             "{",
+                                                             "}",
+                                                             "\t",
+                                                             "caf\u00e9",
+                                                             "\"q\"",
+                                                             "//",
+                                                             "a-b",
+                                                             "--",
+                                                             "f\u00e9o",
+                                                             "\u00c9t\u00e9",
+                                                             "foo\u2014bar",
+                                                             "\u043c\u0438\u0440",
+                                                             "\U0001F600"};
     std::string out;
     for (auto n = d.below(7); n > 0; --n) {
         out += d.of(kWords);
@@ -242,28 +266,30 @@ std::string text_file(Dice& d, std::size_t lines) {
 }
 
 std::string regex_of(Dice& d) {
-    static constexpr std::array<std::string_view, 30> kAtoms{
-        "foo",   "bar",      "a",        "Foo",    "42",  "\\d+",      "\\w+",   "\\s",
-        "[a-f]", "[^a-z ]+", ".",        ".*",     "o+",  "fo?",       "\\bfoo", "bar\\b",
-        "^",     "$",        "^foo",     "foo$",   ";$",  "(foo|bar)", "f.o",    "f\\.o",
-        "o{2}",  "\\$x",     "a\\[i\\]", "end|42", "x_y", "\\(int"};
+    static constexpr std::array<std::string_view, 42> kAtoms{"foo",        "bar",
+                                                             "a",          "Foo",
+                                                             "42",         "\\d+",
+                                                             "\\w+",       "\\s",
+                                                             "[a-f]",      "[^a-z ]+",
+                                                             ".",          ".*",
+                                                             "o+",         "fo?",
+                                                             "\\bfoo",     "bar\\b",
+                                                             "^",          "$",
+                                                             "^foo",       "foo$",
+                                                             ";$",         "(foo|bar)",
+                                                             "f.o",        "f\\.o",
+                                                             "o{2}",       "\\$x",
+                                                             "a\\[i\\]",   "end|42",
+                                                             "x_y",        "\\(int",
+                                                             "\\W",        "[^\\W\\d]+",
+                                                             "\\B.",       "f\u00e9?o",
+                                                             "\u00e9",     "[\u00e8-\u00ea]",
+                                                             "[^\u00e9]o", "[\u0430-\u044f]+",
+                                                             "^.{3}\\b",   ".\u2014.",
+                                                             "\\bt\u00e9", "[^\\x00-\\x7f]"};
     std::string out(d.of(kAtoms));
     if (d.one_in(3)) {
         out += d.of(kAtoms);
-    }
-    return out;
-}
-
-// What is known to differ is left out. In ignore files rg is not git: a lone `!` shows it all that
-// was hidden, and it has no `[[:alpha:]]`. Characters beyond ASCII under a class or a dot: without
-// rg a match goes by bytes (00 § Limits). A .gitignore between the cwd and the path, in no
-// repository: rg is not told of it.
-std::string as_rg_reads(const std::string& rules) {
-    std::string out;
-    for (const auto part : std::views::split(rules, '\n')) {
-        const std::string_view line(part);
-        const bool differs = line == "!" || line == "!\r" || line.contains("[:");
-        out += differs ? "" : std::format("{}\n", line);
     }
     return out;
 }
@@ -283,10 +309,7 @@ std::string engines_agree(std::uint64_t seed) {
         "a.c", "b.h", "a.txt", "z", ".hid", "a-b.c", "a.C", "README.md"};
     const auto pattern = regex_of(d);
     for (std::size_t i = 0; i < 12; ++i) {
-        auto text = text_file(d, 14);
-        if (pattern.find_first_of("\\[.") != std::string::npos) {
-            std::erase_if(text, [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
-        }
+        const auto text = text_file(d, 14);
         std::string file(d.of(kDirs));
         file += d.of(kFiles);
         (void)put(h.dir, file, text);
@@ -298,10 +321,10 @@ std::string engines_agree(std::uint64_t seed) {
         std::filesystem::create_directories(h.dir / ".git/refs");
     }
     if (d.one_in(2)) {
-        (void)put(h.dir, ".gitignore", as_rg_reads(ignore_file(d)));
+        (void)put(h.dir, ".gitignore", ignore_file(d));
     }
     if (repo && d.one_in(2)) {
-        (void)put(h.dir, "src/.gitignore", as_rg_reads(ignore_file(d)));
+        (void)put(h.dir, "src/.gitignore", ignore_file(d));
     }
     boost::json::object args{{"pattern", pattern}};
     if (d.one_in(3)) {
@@ -433,6 +456,8 @@ std::string edits_as_the_model(std::uint64_t seed) {
         std::size_t from = 0;
         std::size_t n = 0;
         std::string with;
+
+        bool operator==(const Cut&) const = default;
     };
 
     // Each edit a run of the file; what it does is counted by hand, one character after another.
@@ -477,6 +502,8 @@ std::string edits_as_the_model(std::uint64_t seed) {
         return {};
     }
     std::ranges::sort(cuts, {}, &Cut::from);
+    const auto twice = std::ranges::unique(cuts); // the same edit sent again is that edit
+    cuts.erase(twice.begin(), twice.end());
     for (std::size_t i = 1; i < cuts.size(); ++i) {
         if (cuts[i].from < cuts[i - 1].from + cuts[i - 1].n) {
             refused = true;

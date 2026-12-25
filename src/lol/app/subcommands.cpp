@@ -11,9 +11,11 @@
 #include "lol/app/run.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/net/https_client.hpp"
 #include "lol/net/proxy.hpp"
+#include "lol/provider/fuel.hpp"
 #include "lol/provider/net_transport.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/paths.hpp"
@@ -189,7 +191,15 @@ public:
                 return std::unexpected(std::move(ok.error()));
             }
         }
-        return ids(p);
+        auto listed = ids(p);
+        if (listed && config::at_openrouter(p.url)) { // which lists its models to anybody
+            const auto taken =
+                with_hub(p, [&](ModelHub& hub) { return known_there(transport_, hub, p.name); });
+            if (!taken) {
+                return std::unexpected(taken.error());
+            }
+        }
+        return listed;
     }
 
     // However old the list is: `lol use` works offline.
@@ -245,6 +255,23 @@ private:
             co_return std::unexpected(
                 provider::Error{.kind = provider::ErrorKind::cancelled, .message = e.what()});
         }
+    }
+
+    // Whether the account behind `name`'s key refuses it. Any other trouble proves nothing.
+    static asio::awaitable<std::expected<void, provider::Error>>
+    known_there(provider::NetTransport& transport, ModelHub& hub, std::string name) {
+        const auto at = co_await hub.endpoint(name, {});
+        if (!at) {
+            co_return std::unexpected(at.error());
+        }
+        const auto account = co_await provider::read_account(transport, *at);
+        if (!account && account.error().status == 401) {
+            co_return std::unexpected(provider::Error{.kind = provider::ErrorKind::http,
+                                                      .status = 401,
+                                                      .message = "the key was refused",
+                                                      .provider = name});
+        }
+        co_return std::expected<void, provider::Error>{};
     }
 
     template <class Ask>

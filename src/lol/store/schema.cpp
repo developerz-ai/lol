@@ -192,7 +192,23 @@ ALTER TABLE kv_by_rowid RENAME TO kv;
 )sql");
 }
 
-constexpr std::array<Migration, 6> kMigrations{&v1, &v2, &v3, &v4, &v5, &v6};
+// v7: the lines a person entered at the prompt, for ↑ in a later lol: `messages` mixes them with
+// what lol wrote, and has no command. The order is the id's, so no clock can shuffle it. `repo` is
+// sessions.scope, but a worktree of lol's counts as its repository.
+void v7(SQLite::Database& db) {
+    db.exec(R"sql(
+CREATE TABLE typed (
+    id            INTEGER PRIMARY KEY,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    repo          TEXT    NOT NULL,
+    line_json     TEXT    NOT NULL               -- its pieces, typed and pasted
+);
+CREATE INDEX typed_by_repo ON typed(repo);
+CREATE INDEX typed_by_session ON typed(session_id);
+)sql");
+}
+
+constexpr std::array<Migration, 7> kMigrations{&v1, &v2, &v3, &v4, &v5, &v6, &v7};
 
 } // namespace
 

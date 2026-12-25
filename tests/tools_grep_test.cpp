@@ -5,11 +5,13 @@
 #include "lol/tools/walk.hpp"
 
 #include "support/tools_fakes.hpp"
+#include <sys/stat.h>
 
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <format>
 #include <string>
@@ -609,8 +611,11 @@ TEST_CASE("grep: files over 5 MiB are named as not searched, by either engine", 
         const auto r = h.call(grep_tool(), {{"pattern", "needle"}});
         INFO(with_rg << ": " << r.content);
         CHECK(r.content == "src/y.txt\n1:needle\n"
-                           "[1 files over 5 MiB not searched: big.log (search one with bash: "
-                           "`grep -n <pattern> <file>`)]");
+                           "[1 files over 5 MiB not searched: big.log (name one as the path to "
+                           "search it)]");
+        // Named, it is searched: without rg the note came again, with bash as the way out.
+        const auto named = h.call(grep_tool(), {{"pattern", "needle"}, {"path", "big.log"}});
+        CHECK(named.content == "big.log\n2:needle");
     });
 }
 
@@ -682,6 +687,52 @@ TEST_CASE("grep {refs}: a name that starts or ends on a non-ASCII letter is a wh
         r = h.call(grep_tool(), {{"refs", "\u00e9t\u00e9"}});
         CHECK(r.content == "b.py\n1:\u00e9t\u00e9 = 1");
     });
+}
+
+TEST_CASE("grep: a character is one, whatever its bytes, by either engine", "[tools][grep]") {
+    // The fallback matched bytes: `f.o` did not find `f\u00e9o`, `\\w+` stopped at the accent,
+    // `\\b` stood inside `caf\u00e9`, and `[\u0430-\u044f]` was no range.
+    ToolHarness h;
+    (void)put(h.dir, "a.txt", "f\u00e9o\nfoo\nf\u2014o\n");
+    (void)put(h.dir, "b.txt", "\u043f\u0440\u0438\u0432\u0435\u0442 \u041c\u0418\u0420\n");
+    (void)put(h.dir, "c.txt", std::string("caf\u00e9 \U0001F600 na\u00efve x\xFFy\n"));
+    const std::vector<std::array<std::string, 2>> cases{
+        {"f.o", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
+        {"f[^x]o", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
+        {"f\\wo", "a.txt\n1:f\u00e9o\n2:foo"},
+        {"f\\Wo", "a.txt\n3:f\u2014o"},
+        {"f[\\w]o", "a.txt\n1:f\u00e9o\n2:foo"},
+        {"^.{3}$", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
+        {"f[\u00e8-\u00ea]o", "a.txt\n1:f\u00e9o"},
+        {"^f\u00e9?o{1}$", "a.txt\n1:f\u00e9o"},
+        {"caf\\b", "no matches"},
+        {"\\bcaf\u00e9\\b", "c.txt\n1:caf\u00e9 \U0001F600 na\u00efve x\xFFy"},
+        {"^[\u0430-\u044f]+ [\u0410-\u042f]{3}$",
+         "b.txt\n1:\u043f\u0440\u0438\u0432\u0435\u0442 \u041c\u0418\u0420"},
+    };
+    with_each_engine([&](bool with_rg) {
+        for (const auto& [pattern, found] : cases) {
+            const auto r = h.call(grep_tool(), {{"pattern", pattern}});
+            INFO(with_rg << " " << pattern << ": " << r.content);
+            CHECK(r.content == found);
+        }
+        const auto r = h.call(
+            grep_tool(),
+            {{"pattern", "\u041f\u0420\u0418.\u0415\u0422 \u043c"}, {"case_insensitive", true}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content.starts_with("b.txt\n1:"));
+    });
+}
+
+TEST_CASE("grep: what is neither a file nor a directory is refused, not waited on",
+          "[tools][grep]") {
+    // rg read a FIFO until its minute of silence was over.
+    ToolHarness h;
+    const auto fifo = h.dir / "pipe";
+    REQUIRE(::mkfifo(fifo.c_str(), 0600) == 0);
+    const auto r = h.call(grep_tool(), {{"pattern", "x"}, {"path", "pipe"}});
+    CHECK(r.is_error);
+    CHECK(r.content == "pipe is neither a file nor a directory");
 }
 
 TEST_CASE("grep: `$` matches at the end of a CRLF line, by either engine", "[tools][grep]") {
@@ -835,6 +886,28 @@ TEST_CASE("grep: a line of .gitignore that is no pattern is skipped, as git does
     });
 }
 
+TEST_CASE(
+    "grep: a line of an ignore file that rg reads its own way is read git's, by either engine",
+    "[tools][grep]") {
+    // To rg a lone `!` brings back every name, and `[[:digit:]]` is no class.
+    for (const auto* ignore : {"*.log\n!\n", "*.log\nrun[[:digit:]].ts\n"}) {
+        ToolHarness h;
+        REQUIRE_FALSE(h.call(bash_tool(), {{"command", "git init -q"}}).is_error);
+        (void)put(h.dir, "src/.gitignore", ignore);
+        (void)put(h.dir, "src/a.ts", "needle\n");
+        (void)put(h.dir, "src/a.log", "needle\n");
+        (void)put(
+            h.dir, std::string(ignore).contains("run") ? "src/run1.ts" : "src/x.log", "needle\n");
+        with_each_engine([&](bool with_rg) {
+            for (const auto* path : {"src", "."}) {
+                const auto r = h.call(grep_tool(), {{"pattern", "needle"}, {"path", path}});
+                INFO(with_rg << " " << path << " " << ignore << r.content);
+                CHECK(r.content == "src/a.ts\n1:needle");
+            }
+        });
+    }
+}
+
 TEST_CASE("grep: outside a repo the cwd's .gitignore holds below a glob's directory too",
           "[tools][grep]") {
     ToolHarness h;
@@ -984,6 +1057,8 @@ TEST_CASE("required_literal: what every match holds, or nothing it is not sure o
         {"foo{2}", "fo"},
         {"a{b", ""},
         {"((a)b)", ""},
+        {"caf\u00e9?x", "caf"}, // the `?` is for both bytes of the letter
+        {"\u00e9t\u00e9", "\u00e9t\u00e9"},
     };
     for (const auto& [pattern, want] : rows) {
         INFO(pattern);

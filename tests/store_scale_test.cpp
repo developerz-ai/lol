@@ -3,7 +3,9 @@
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/maintenance.hpp"
+#include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 
 #include "support/store_fakes.hpp"
@@ -89,7 +91,7 @@ std::vector<std::string> whole_reads(Db& db, const std::string& sql) {
         const auto name = step.substr(5, step.find(' ', 5) - 5);
         // The tables, and the names the statements give them.
         for (const std::string_view grows :
-             {"sessions", "messages", "messages_archive", "usage", "s", "o", "a"}) {
+             {"sessions", "messages", "messages_archive", "usage", "typed", "s", "o", "a"}) {
             if (name == grows) {
                 out.push_back(step);
             }
@@ -119,6 +121,8 @@ void a_day(Db& db, const FakeClock& clock, const Paths& paths, std::int64_t old)
                                .cost_usd = {}},
                               clock.at()));
     }
+    REQUIRE(typed::add(db, id, "/r1", "[]"));
+    REQUIRE(typed::lines(db, "/r1"));
     REQUIRE(sessions::set_run(db, id, "{}"));
     REQUIRE(sessions::set_status(db, id, "done"));
     REQUIRE(sessions::set_title(db, id, "t"));
@@ -157,7 +161,7 @@ void check_plans(Db& db, const std::vector<std::string>& statements) {
 }
 
 // `sessions` top-level ones and a fifth more subagents, over 40 repos and a year up to `now`, with
-// `messages` and `usage` rows each.
+// `messages` and `usage` rows each, and a typed line for each message.
 void fill(Db& db, TimePoint now, int sessions, int messages, int usage) {
     constexpr std::int64_t kYearMs = std::int64_t{365} * 86'400'000;
     const auto start = to_ms(now) - kYearMs;
@@ -177,6 +181,9 @@ void fill(Db& db, TimePoint now, int sessions, int messages, int usage) {
         " INSERT INTO usage (session_id, profile, provider, model, tokens_in, tokens_out,"
         " tokens_cached, cost_usd, at)"
         " SELECT i / {4} + 1, 'p', 'v', 'm' || (i % 7), 1, 1, 1, 0.5, {1} + i / {4} * {2} FROM n;"
+        "INSERT INTO typed (session_id, repo, line_json)"
+        " SELECT m.session_id, s.scope, m.content_json FROM messages m"
+        " JOIN sessions s ON s.id = m.session_id ORDER BY m.id;"
         "COMMIT",
         sessions,
         start,
@@ -210,7 +217,7 @@ TEST_CASE("scale: what a deleted session takes with it is found by an index", "[
     const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db").value();
     int children = 0;
-    for (const char* table : {"sessions", "messages", "messages_archive", "usage"}) {
+    for (const char* table : {"sessions", "messages", "messages_archive", "usage", "typed"}) {
         INFO(table);
         SQLite::Statement keys(db.raw(),
                                "SELECT \"from\" FROM pragma_foreign_key_list(?) WHERE"
@@ -226,7 +233,7 @@ TEST_CASE("scale: what a deleted session takes with it is found by an index", "[
         index.bind(2, keys.getColumn(0).getString());
         CHECK(index.executeStep());
     }
-    CHECK(children == 4);
+    CHECK(children == 5);
 }
 
 TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small", "[store][slow]") {
@@ -269,8 +276,19 @@ TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small"
           }) <= 1'000);
     CHECK(steps_of([&] { REQUIRE(usage::newest(db, id)); }) <= 1'000);
     CHECK(steps_of([&] { REQUIRE(usage::since(db, id, 0)); }) <= 1'000);
-    CHECK(steps_of([&] { REQUIRE(sessions::latest(db, "/r1", 1)); }) <= 15'000);
+    // On the way to a new session's first request.
+    CHECK(steps_of([&] { REQUIRE(sessions::latest(db, "/r1", 1).value().size() == 1); }) <= 200);
+    CHECK(sessions::latest(db, "/r1", 1).value().front().id ==
+          sessions::latest(db, "/r1").value().front().id);
+    // Asked before each run; by the lock files, not the sessions.
+    const auto locks = paths_of(dir).locks();
+    const auto open = SessionLock::acquire(locks, 7).value();
+    CHECK(steps_of([&] { REQUIRE(sessions::held(db, locks).value().size() == 1); }) <= 200);
     CHECK(steps_of([&] { REQUIRE(messages::list(db, 77).value().size() == 100); }) <= 3'000);
+    // ↑, with 500,000 lines of 40 repos there, and in a repo that has none.
+    CHECK(steps_of([&] { REQUIRE(typed::lines(db, "/r1").value().size() == typed::kLines); }) <=
+          3'000);
+    CHECK(steps_of([&] { REQUIRE(typed::lines(db, "/none").value().empty()); }) <= 200);
 
     // And retention over a year of one repo leaves its week, its 4 and its unfinished runs, and
     // the bill whole.

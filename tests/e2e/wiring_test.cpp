@@ -16,6 +16,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -979,17 +980,11 @@ TEST_CASE("e2e: a codemod that loosens many gates gets a report section of one s
     const auto& out = result.out;
     REQUIRE(out.contains("Gate loosened by this run:"));
     const auto from = out.find("Gate loosened by this run:");
-    const auto to = out.find("- … and", from);
-    REQUIRE(to != std::string::npos);
-    const auto section = out.substr(from, to - from); // the first one, should it show twice
-    std::size_t lines = 0;
-    for (auto at = section.find("\n- calc.sh:"); at != std::string::npos;
-         at = section.find("\n- calc.sh:", at + 1)) {
-        ++lines;
-    }
-    CHECK(lines == 40);
-    CHECK(out.substr(to).starts_with("- … and 10 more: `git diff -U0 "));
-    CHECK(out.substr(to).contains("` and the untracked files show every one"));
+    // One line for the file, with the number of places in it.
+    const auto section = out.substr(from, out.find("\n\n", from) - from);
+    CHECK(section.contains("\n- calc.sh:"));
+    CHECK(section.contains(" lint rule disabled (NOLINT), 50 places"));
+    CHECK(std::ranges::count(section, '\n') <= 2);
 }
 
 TEST_CASE("e2e: a finished run is not done again when lol dies in its last git call", "[e2e]") {

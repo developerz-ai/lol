@@ -11,9 +11,11 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/concurrent_channel.hpp>
+#include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/readable_pipe.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -60,6 +62,9 @@ constexpr std::chrono::milliseconds kStuck{2000};       // a request without new
 constexpr std::chrono::milliseconds kMaxSettle{8000};   // after load, however busy the page is
 constexpr std::size_t kSomeText = 200;                  // less: a spinner, a challenge
 constexpr std::chrono::milliseconds kGrace{500};
+constexpr std::size_t kMaxOutline = 16UZ * 1024;  // of a page
+constexpr std::size_t kMaxOutlines = 36UZ * 1024; // of one call: it stays under a result's cap
+constexpr std::size_t kShownPictures = 4;         // of one call; more are saved and named
 // Chrome takes its DevTools calls on fd 3 and answers on fd 4 (--remote-debugging-pipe): no port,
 // so nothing else on the machine can drive it. A Child has pipes on 0, 1 and 2, so the shell moves
 // them and becomes the browser.
@@ -604,7 +609,6 @@ look_in(Wire& w, Opened& o, std::string url, Viewport viewport) {
     look.title = std::move(title);
     look.final_url = std::move(href);
     if (const auto* nodes = tree->if_contains("nodes"); nodes != nullptr && nodes->is_array()) {
-        constexpr std::size_t kMaxOutline = 16UZ * 1024;
         look.outline = ax_outline(nodes->get_array(), kMaxOutline);
     }
     look.png_base64 = std::string(str_at(*shot, "data"));
@@ -979,7 +983,49 @@ void list(std::string& out, std::string_view what, const std::vector<std::string
 
 } // namespace
 
-asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ctx) {
+namespace {
+
+struct Seen {
+    std::string text;
+    std::string png_base64{}; // empty: the page could not be looked at
+    std::string saved{};      // where the picture is, or why it is not on disk
+};
+
+// What a page showed, its picture saved as `png`. Of its outline at most `room` bytes.
+Seen describe(const LookAt& page,
+              std::expected<Look, std::string> got,
+              const std::filesystem::path& png,
+              std::size_t room) {
+    if (!got) {
+        return {.text = std::format("## {}\nerror: {}", page.url, got.error())};
+    }
+    auto outline = std::move(got->outline);
+    if (outline.size() > room) {
+        outline.resize(outline.rfind('\n', room) + 1); // npos + 1: no line fits
+        outline += std::format("[outline cut at {} KB]", room / 1024);
+    }
+    Seen seen{.text = std::format(
+                  "## {}\ntitle: {}\nviewport: {}×{}{}\n\noutline:\n{}",
+                  got->final_url.empty() ? page.url : got->final_url,
+                  got->title,
+                  page.viewport.width,
+                  page.viewport.height,
+                  page.viewport.mobile ? " (phone)" : "",
+                  outline.empty() ? "(empty: nothing on the page has a role or a name)" : outline)};
+    list(seen.text, "console errors", got->errors);
+    list(seen.text, "failed requests", got->failed);
+    std::error_code ec;
+    std::filesystem::create_directories(png.parent_path(), ec);
+    const auto saved = ec ? std::expected<void, std::string>(std::unexpected(ec.message()))
+                          : write_private(png, png_bytes(got->png_base64));
+    seen.saved = saved ? png.string() : std::format("not saved: {}", saved.error());
+    seen.png_base64 = std::move(got->png_base64);
+    return seen;
+}
+
+} // namespace
+
+asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
     auto exe = find_browser();
     if (exe.empty()) {
         SpawnHooks hooks{.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit};
@@ -989,42 +1035,69 @@ asio::awaitable<ToolResult> run_look(std::string url, Viewport viewport, Ctx& ct
             no_browser("no Chrome or Chromium", "install --with-deps chromium", rooted)));
     }
     const auto dir = ctx.scratch_dir / "web";
-    const auto id = std::format("{:016x}", hash_bytes(std::format("{}\n{}", url, ctx.call_id)));
+    const auto id = [&ctx](const LookAt& page) {
+        return std::format(
+            "{:016x}",
+            hash_bytes(std::format("{}\n{}\n{}", page.url, page.viewport.width, ctx.call_id)));
+    };
     // One limit for the whole look (decision 018): the browser's start counts against the page.
-    const auto deadline = std::chrono::steady_clock::now() + Browser::kPageLimit;
+    const auto began = std::chrono::steady_clock::now();
     auto browser = co_await Browser::launch(
         {.exe = std::move(exe),
-         .profile_dir = dir / ("chrome-" + id),
+         .profile_dir = dir / ("chrome-" + id(pages.front())),
          .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
          .secret_env = ctx.services.secret_env});
     if (!browser) {
-        co_return fail(std::format("## {}\nerror: {}", url, browser.error()));
+        co_return fail(std::format("## {}\nerror: {}", pages.front().url, browser.error()));
     }
-    auto got = co_await (*browser)->look(url, viewport, deadline);
+    // The pages side by side, as many as there are tabs; those that wait for one get their own 20
+    // s.
+    const auto ex = co_await asio::this_coro::executor;
+    using Op = decltype(asio::co_spawn(ex, (*browser)->look({}, kDesktop, began), asio::deferred));
+    std::vector<Op> looks;
+    looks.reserve(pages.size());
+    for (const auto& page : pages) {
+        const auto turn = static_cast<int>(looks.size() / Browser::kTabs) + 1;
+        looks.push_back(asio::co_spawn(
+            ex,
+            (*browser)->look(page.url, page.viewport, began + turn * Browser::kPageLimit),
+            asio::deferred));
+    }
+    auto [order, errors, got] =
+        co_await asio::experimental::make_parallel_group(std::move(looks))
+            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    for (const auto& e : errors) {
+        if (e) {
+            std::rethrow_exception(e); // cancelled: the Browser goes with this frame
+        }
+    }
     co_await (*browser)->close();
-    if (!got) {
-        co_return fail(std::format("## {}\nerror: {}", url, got.error()));
+    ToolResult result;
+    result.is_error = true;
+    std::vector<Image> pictures;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        auto seen = describe(pages[i],
+                             std::move(got[i]),
+                             dir / (id(pages[i]) + ".png"),
+                             std::min(kMaxOutline, kMaxOutlines / pages.size()));
+        result.content += result.content.empty() ? "" : "\n\n";
+        result.content += seen.text;
+        if (seen.png_base64.empty()) {
+            continue;
+        }
+        result.is_error = false; // one page that was seen is a result to read
+        const bool shown = pictures.size() < kShownPictures;
+        result.content += std::format(
+            "\n\nscreenshot: {}{}", seen.saved, shown ? "" : " (not shown here: `read` it)");
+        if (shown) {
+            pictures.push_back({.media_type = "image/png", .base64 = std::move(seen.png_base64)});
+        }
     }
-    std::string out = std::format("## {}\ntitle: {}\nviewport: {}×{}{}",
-                                  got->final_url.empty() ? url : got->final_url,
-                                  got->title,
-                                  viewport.width,
-                                  viewport.height,
-                                  viewport.mobile ? " (phone)" : "");
-    out += "\n\noutline:\n";
-    out +=
-        got->outline.empty() ? "(empty: nothing on the page has a role or a name)" : got->outline;
-    list(out, "console errors", got->errors);
-    list(out, "failed requests", got->failed);
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const auto png = dir / (id + ".png");
-    auto saved = ec ? std::expected<void, std::string>(std::unexpected(ec.message()))
-                    : write_private(png, png_bytes(got->png_base64));
-    out += std::format("\n\nscreenshot: {}",
-                       saved ? png.string() : std::format("not saved: {}", saved.error()));
-    auto result = ok(std::move(out));
-    result.image = Image{.media_type = "image/png", .base64 = std::move(got->png_base64)};
+    if (!pictures.empty()) {
+        result.image = std::move(pictures.front());
+        pictures.erase(pictures.begin());
+        result.more_images = std::move(pictures);
+    }
     co_return result;
 }
 

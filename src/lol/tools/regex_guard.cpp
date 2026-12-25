@@ -1,10 +1,15 @@
 #include "lol/tools/regex_guard.hpp"
 
+#include "lol/simd/utf8.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <format>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lol::tools::search {
@@ -162,7 +167,7 @@ std::string required_literal(std::string_view p) {
         run.clear();
     };
     for (std::size_t i = 0; i < p.size();) {
-        std::optional<char> literal;
+        std::string_view literal;
         switch (p[i]) {
         case '|': // one side or the other
         case ')':
@@ -197,22 +202,23 @@ std::string required_literal(std::string_view p) {
                 if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
                     return {}; // `\Q`, `\x41`, a back-reference
                 }
-                literal = c;
+                literal = p.substr(i + 1, 1);
             }
             i += 2;
             break;
         }
-        default:
-            literal = p[i++];
+        default: // a character whole: a quantifier after `é` is for both its bytes
+            literal = p.substr(i, std::max(simd::character_at(p.substr(i)).size, 1UZ));
+            i += literal.size();
         }
         bool repeats = false;
         bool unbounded = false;
         const auto quantified = i < p.size() ? quantifier(p, i, repeats, unbounded) : 0;
         const bool once = quantified == 0 || p[i] == '+'; // else it may be there no time at all
-        if (literal && once) {
-            run += *literal;
+        if (once) {
+            run += literal;
         }
-        if (!literal || quantified > 0) {
+        if (literal.empty() || quantified > 0) {
             end_run();
         }
         i += quantified;
@@ -222,6 +228,124 @@ std::string required_literal(std::string_view p) {
     }
     end_run();
     return best;
+}
+
+namespace {
+
+// What `\w` leaves out from U+0080 on: punctuation, symbols, emoji, private use. The few such
+// characters inside the blocks of single scripts count as letters.
+constexpr std::array<std::pair<char32_t, char32_t>, 38> kNoLetters{{
+    {0x80, 0xA9},     {0xAB, 0xB4},     {0xB6, 0xB9},       {0xBB, 0xBF},     {0xD7, 0xD7},
+    {0xF7, 0xF7},     {0x2C2, 0x2C5},   {0x2D2, 0x2DF},     {0x2000, 0x200B}, {0x200E, 0x203E},
+    {0x2041, 0x2053}, {0x2055, 0x2070}, {0x2074, 0x207E},   {0x2080, 0x208E}, {0x20A0, 0x20CF},
+    {0x2100, 0x2101}, {0x2103, 0x2106}, {0x2190, 0x24B5},   {0x24EA, 0x2BFF}, {0x2E00, 0x2E7F},
+    {0x3000, 0x3004}, {0x3008, 0x3020}, {0x3030, 0x3030},   {0x303D, 0x3040}, {0x30FB, 0x30FB},
+    {0x3200, 0x33FF}, {0x4DC0, 0x4DFF}, {0xD800, 0xF8FF},   {0xFE10, 0xFE19}, {0xFE30, 0xFE32},
+    {0xFE35, 0xFE4C}, {0xFE50, 0xFE6F}, {0xFEFF, 0xFF0F},   {0xFF1A, 0xFF20}, {0xFF3B, 0xFF3E},
+    {0xFF40, 0xFF40}, {0xFF5B, 0xFF65}, {0x1F000, 0x1FAFF},
+}};
+
+bool is_letter(char32_t code) {
+    const auto* const after =
+        std::ranges::upper_bound(kNoLetters, code, {}, &std::pair<char32_t, char32_t>::first);
+    return after == kNoLetters.begin() || std::prev(after)->second < code;
+}
+
+// For a search that ignores case: Latin, Greek and Cyrillic.
+char32_t lower_of(char32_t c) {
+    if ((c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) ||
+        (c >= 0x410 && c <= 0x42F)) {
+        return c + 0x20;
+    }
+    if (c >= 0x400 && c <= 0x40F) {
+        return c + 0x50;
+    }
+    const bool even = (c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177);
+    const bool odd = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E);
+    return (even && c % 2 == 0) || (odd && c % 2 == 1) ? c + 1 : c;
+}
+
+constexpr std::size_t kMostOwn = 31; // each needs a slot and one for the gap after it
+
+} // namespace
+
+bool is_ascii(std::string_view s) noexcept {
+    return std::ranges::none_of(s, [](char c) { return static_cast<unsigned char>(c) >= 0x80U; });
+}
+
+// Two bytes a slot from 0x80 on: a letter, or not.
+char Alphabet::byte_of(char32_t code) const {
+    code = ignore_case_ ? lower_of(code) : code;
+    const auto at = std::ranges::lower_bound(own_, code);
+    const auto slot = (2 * (at - own_.begin())) + (at != own_.end() && *at == code ? 1 : 0);
+    return static_cast<char>(0x80 + (2 * slot) + (is_letter(code) ? 0 : 1));
+}
+
+void Alphabet::narrow(std::string_view text, Narrow& out) const {
+    out.text.clear();
+    out.at.clear();
+    for (std::size_t i = 0; i < text.size();) {
+        out.at.push_back(static_cast<std::uint32_t>(i));
+        if (static_cast<unsigned char>(text[i]) < 0x80U) {
+            out.text.push_back(text[i++]);
+            continue;
+        }
+        const auto [code, size] = simd::character_at(text.substr(i));
+        out.text.push_back(size == 0 ? '\xFF' : byte_of(code)); // 0xFF: part of no character
+        i += std::max(size, 1UZ);
+    }
+    out.at.push_back(static_cast<std::uint32_t>(text.size()));
+}
+
+std::optional<Alphabet> Alphabet::of(std::string_view pattern, bool ignore_case) {
+    Alphabet out;
+    out.ignore_case_ = ignore_case;
+    for (std::size_t i = 0; i < pattern.size();) {
+        const auto [code, size] = simd::character_at(pattern.substr(i));
+        if (size > 1) {
+            out.own_.push_back(ignore_case ? lower_of(code) : code);
+        }
+        i += std::max(size, 1UZ);
+    }
+    std::ranges::sort(out.own_);
+    out.own_.erase(std::ranges::unique(out.own_).begin(), out.own_.end());
+    if (out.own_.size() > kMostOwn) {
+        return std::nullopt;
+    }
+    // What `\w` and `\W` hold, as parts of a class.
+    std::string word = "\\w";
+    std::string no_word = "\\x00-/:-@\\[-\\^`{-\\x7F";
+    for (std::size_t slot = 0; slot <= 2 * out.own_.size(); ++slot) {
+        word.push_back(static_cast<char>(0x80 + (2 * slot)));
+        no_word.push_back(static_cast<char>(0x81 + (2 * slot)));
+    }
+    Narrow narrowed;
+    out.narrow(pattern, narrowed);
+    const std::string_view p = narrowed.text;
+    std::size_t class_ends = 0; // of the class `i` is in
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        if (p[i] == '[' && i >= class_ends) {
+            class_ends = class_end(p, i);
+        }
+        if (p[i] != '\\' || i + 1 >= p.size()) {
+            out.pattern_ += p[i];
+            continue;
+        }
+        const char c = p[++i];
+        const bool in_class = i < class_ends;
+        if (c == 'w') {
+            out.pattern_ += in_class ? word : std::format("[{}]", word);
+        } else if (c == 'W') {
+            out.pattern_ += in_class ? no_word : std::format("[{}]", no_word);
+        } else if (c == 'b' && !in_class) {
+            out.pattern_ += std::format("(?:(?<=[{0}])(?![{0}])|(?<![{0}])(?=[{0}]))", word);
+        } else if (c == 'B' && !in_class) {
+            out.pattern_ += std::format("(?:(?<=[{0}])(?=[{0}])|(?<![{0}])(?![{0}]))", word);
+        } else {
+            out.pattern_ += {'\\', c};
+        }
+    }
+    return out;
 }
 
 std::expected<void, std::string> check_regex(std::string_view p) {

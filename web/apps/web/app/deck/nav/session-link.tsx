@@ -3,13 +3,13 @@
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
-import { createMemo, Show } from 'solid-js';
+import { createEffect, createMemo, Show } from 'solid-js';
 import { SessionStateView } from '../parts/session-state';
 import { goalOf, terminalName } from '../parts/state';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { useNav } from './nav';
-import { placeOfShell } from './new-terminal';
+import { inView, placeOfShell } from './new-terminal';
 import { linkOf, type Place } from './place';
 import styles from './sidebar.module.scss';
 import { walk } from './walk';
@@ -29,13 +29,13 @@ export function SessionLink(props: {
     const one = session();
     return one?.kind === 'shell' ? placeOfShell(one) : { at: 'session', session: props.id };
   });
-  const here = (): 'page' | undefined => {
-    const now = nav.place();
-    if (now.at !== 'session') return undefined;
-    // On a task's page its row is lit, or that of the shell which is in front there.
-    const front = now.tab !== undefined && deck.session(now.tab) ? now.tab : now.session;
-    return front === props.id ? 'page' : undefined;
-  };
+  const here = (): 'page' | undefined =>
+    inView(deck, nav.place())?.id === props.id ? 'page' : undefined;
+  let row: HTMLElement | undefined;
+  // With many of them the list scrolls: the one in view is seen there, however one came to it.
+  createEffect(here, (is) => {
+    if (is !== undefined && props.waits !== true) row?.scrollIntoView?.({ block: 'nearest' });
+  });
   return (
     <Show when={session()}>
       {(one) => (
@@ -47,6 +47,9 @@ export function SessionLink(props: {
               { [styles.beside ?? '']: one().beside !== null, [styles.waits ?? '']: props.waits },
             ] as string[]
           }
+          ref={(el) => {
+            row = el;
+          }}
           data-row
           onKeyDown={(event) => {
             walk(event);

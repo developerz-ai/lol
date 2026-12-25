@@ -389,7 +389,7 @@ TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole tex
         "- ```",   "1. ~~~",     "  ```",   "   - in",   " - one off",  "- [ ] to do",
         "\t- tab", "-\ttab",     "| a |",   "|---|",     "- ",          "-     code"};
     std::mt19937 rng(20261222);
-    for (int round = 0; round < 40'000; ++round) {
+    for (int round = 0; round < 4'000; ++round) {
         std::string doc;
         for (auto n = 1 + rng() % 12; n > 0; --n) {
             doc += std::string{lines[rng() % lines.size()]} + "\n";

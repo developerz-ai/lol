@@ -1,6 +1,9 @@
 #include "lol/tools/edit_match.hpp"
 
+#include "lol/simd/simd.hpp"
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/regex_guard.hpp"
 #include "lol/tools/result.hpp"
 
 #include <algorithm>
@@ -13,9 +16,9 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 
 namespace lol::tools::edit {
@@ -48,60 +51,67 @@ std::vector<Line> split_lines(std::string_view text) {
     return lines;
 }
 
+std::string_view text_of(std::string_view s, const Line& l) {
+    return s.substr(l.begin, l.end - l.begin);
+}
+
 bool is_space(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
 }
 
-std::string rstrip(std::string_view s) {
+std::string_view rstrip(std::string_view s) {
     while (!s.empty() && is_space(s.back())) {
         s.remove_suffix(1);
     }
-    return std::string(s);
+    return s;
 }
 
-std::string collapse(std::string_view s) {
-    std::string out;
+std::string_view trim(std::string_view s) {
+    while (!s.empty() && is_space(s.front())) {
+        s.remove_prefix(1);
+    }
+    return rstrip(s);
+}
+
+// Whether two lines are the same word for word: the blanks around them do not count, and a run of
+// blanks inside is as good as any other.
+bool same_words(std::string_view a, std::string_view b) {
+    a = trim(a);
+    b = trim(b);
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        const bool blank = is_space(a[i]);
+        if (blank != is_space(b[j]) || (!blank && a[i] != b[j])) {
+            return false;
+        }
+        for (++i; blank && is_space(a[i]);) { // a trimmed line ends on no blank
+            ++i;
+        }
+        for (++j; blank && is_space(b[j]);) {
+            ++j;
+        }
+    }
+    return i == a.size() && j == b.size();
+}
+
+// Equal for lines that are same_words.
+std::uint64_t hash_words(std::string_view s) {
+    std::uint64_t h = 0;
     bool space = false;
-    for (const char c : s) {
+    for (const char c : trim(s)) {
         if (is_space(c)) {
-            space = !out.empty();
+            space = true;
             continue;
         }
-        if (space) {
-            out.push_back(' ');
-            space = false;
-        }
-        out.push_back(c);
+        h = (h + (space ? 0x100U : 0U) + static_cast<unsigned char>(c)) * 0x9E3779B185EBCA87ULL;
+        h ^= h >> 32U;
+        space = false;
     }
-    return out;
+    return h;
 }
 
-// Decodes one UTF-8 code point at s[i]; returns {code point, byte length}. Invalid bytes decode
-// as themselves with length 1 (never folded).
-std::pair<char32_t, std::size_t> decode(std::string_view s, std::size_t i) {
-    const auto c = static_cast<unsigned char>(s[i]);
-    auto cont = [&](std::size_t k) {
-        return i + k < s.size() && (static_cast<unsigned char>(s[i + k]) & 0xC0U) == 0x80U;
-    };
-    auto byte = [&](std::size_t k) {
-        return static_cast<char32_t>(static_cast<unsigned char>(s[i + k]) & 0x3FU);
-    };
-    if (c < 0x80U) {
-        return {c, 1};
-    }
-    if ((c & 0xE0U) == 0xC0U && cont(1)) {
-        return {(static_cast<char32_t>(c & 0x1FU) << 6U) | byte(1), 2};
-    }
-    if ((c & 0xF0U) == 0xE0U && cont(1) && cont(2)) {
-        return {(static_cast<char32_t>(c & 0x0FU) << 12U) | (byte(1) << 6U) | byte(2), 3};
-    }
-    if ((c & 0xF8U) == 0xF0U && cont(1) && cont(2) && cont(3)) {
-        return {(static_cast<char32_t>(c & 0x07U) << 18U) | (byte(1) << 12U) | (byte(2) << 6U) |
-                    byte(3),
-                4};
-    }
-    return {0xFFFD, 1};
-}
+constexpr char kNothing = '\x01'; // fold_char: a character nobody sees
 
 char fold_char(char32_t cp) noexcept {
     switch (cp) {
@@ -138,6 +148,13 @@ char fold_char(char32_t cp) noexcept {
     case 0x202F:
     case 0x3000:
         return ' ';
+    case 0x00AD:
+    case 0x200B:
+    case 0x200C:
+    case 0x200D:
+    case 0x2060:
+    case 0xFEFF:
+        return kNothing;
     default:
         return '\0';
     }
@@ -146,7 +163,7 @@ char fold_char(char32_t cp) noexcept {
 // Folded text + for every folded byte the raw offset it came from (one extra entry: the end).
 struct Folded {
     std::string text;
-    std::vector<std::size_t> origin;
+    std::vector<std::uint32_t> origin; // an edit planned in RAM is of a file of a few MiB
     bool changed = false;
 };
 
@@ -155,20 +172,24 @@ Folded fold(std::string_view s) {
     f.text.reserve(s.size());
     f.origin.reserve(s.size() + 1);
     for (std::size_t i = 0; i < s.size();) {
-        const auto [cp, len] = decode(s, i);
-        if (const char c = len > 1 ? fold_char(cp) : '\0'; c != '\0') {
-            f.text.push_back(c);
-            f.origin.push_back(i);
-            f.changed = true;
-        } else {
+        const bool plain = static_cast<unsigned char>(s[i]) < 0x80U;
+        const auto [code, size] =
+            plain ? simd::Character{.code = 0, .size = 1} : simd::character_at(s.substr(i));
+        const auto len = std::max(size, 1UZ); // a byte that starts no character is itself
+        const char c = plain ? '\0' : fold_char(code);
+        f.changed = f.changed || c != '\0';
+        if (c == '\0') {
             for (std::size_t k = 0; k < len; ++k) {
                 f.text.push_back(s[i + k]);
-                f.origin.push_back(i + k);
+                f.origin.push_back(static_cast<std::uint32_t>(i + k));
             }
+        } else if (c != kNothing) {
+            f.text.push_back(c);
+            f.origin.push_back(static_cast<std::uint32_t>(i));
         }
         i += len;
     }
-    f.origin.push_back(s.size());
+    f.origin.push_back(static_cast<std::uint32_t>(s.size()));
     return f;
 }
 
@@ -177,47 +198,58 @@ std::vector<Span> find_all(std::string_view text, std::string_view needle) {
     if (needle.empty()) {
         return out;
     }
-    std::size_t pos = 0;
-    while ((pos = text.find(needle, pos)) != std::string_view::npos) {
-        out.push_back({.begin = pos, .end = pos + needle.size()});
-        pos += needle.size();
+    for (std::size_t pos = 0;;) {
+        const auto at = simd::find_literal(text.substr(pos), needle);
+        if (at == simd::kNpos) {
+            return out;
+        }
+        out.push_back({.begin = pos + at, .end = pos + at + needle.size()});
+        pos += at + needle.size();
     }
-    return out;
 }
 
-template <typename Norm>
-std::vector<Span> find_lines(std::string_view text, std::string_view old, Norm norm) {
+// Every run of whole lines of `text` that are, one for one, the `same` as those of `old`. One pass
+// (Knuth-Morris-Pratt over lines) and nothing kept of the text: a file of 100,000 lines that all
+// look like the first of `old` costs no more than any other.
+std::vector<Span> find_lines(std::string_view text,
+                             std::string_view old,
+                             const std::function<bool(std::string_view, std::string_view)>& same) {
     const bool old_nl = old.ends_with('\n');
     if (old_nl) {
         old.remove_suffix(1);
     }
-    std::vector<std::string> want;
-    bool any = false;
+    std::vector<std::string_view> want;
     for (const auto& l : split_lines(old)) {
-        want.push_back(norm(old.substr(l.begin, l.end - l.begin)));
-        any = any || !want.back().empty();
+        want.push_back(text_of(old, l));
     }
     if (old.ends_with('\n')) {
         want.emplace_back(); // `a\n\n`: the blank last line is part of what must match
     }
-    if (old.empty() || !any) {
+    if (std::ranges::all_of(want, [](std::string_view line) { return trim(line).empty(); })) {
         return {};
     }
-    const auto lines = split_lines(text);
-    std::vector<std::string> have;
-    have.reserve(lines.size());
-    for (const auto& l : lines) {
-        have.push_back(norm(text.substr(l.begin, l.end - l.begin)));
+    const auto n = want.size();
+    std::vector<std::size_t> shorter(n, 0); // of want[0..i], the longest start that also ends it
+    const auto next = [&](std::size_t matched, std::string_view line) {
+        while (matched > 0 && !same(line, want[matched])) {
+            matched = shorter[matched - 1];
+        }
+        return same(line, want[matched]) ? matched + 1 : 0;
+    };
+    for (std::size_t i = 1; i < n; ++i) {
+        shorter[i] = next(shorter[i - 1], want[i]);
     }
     std::vector<Span> out;
-    const auto n = want.size();
-    for (std::size_t i = 0; i + n <= lines.size();) {
-        if (std::equal(want.begin(), want.end(), have.begin() + static_cast<std::ptrdiff_t>(i))) {
-            const auto& last = lines[i + n - 1];
-            out.push_back({.begin = lines[i].begin, .end = old_nl ? last.next : last.end});
-            i += n;
-        } else {
-            ++i;
+    std::vector<std::size_t> starts(n); // of the last n lines, line i at i % n
+    std::size_t matched = 0;
+    for (std::size_t at = 0, i = 0; at < text.size(); ++i) {
+        const auto end = std::min(text.find('\n', at), text.size());
+        starts[i % n] = at;
+        matched = next(matched, text.substr(at, end - at));
+        at = std::min(end + 1, text.size());
+        if (matched == n) {
+            out.push_back({.begin = starts[(i + 1) % n], .end = old_nl ? at : end});
+            matched = 0;
         }
     }
     return out;
@@ -237,16 +269,6 @@ std::string lower(std::string_view s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return out;
-}
-
-std::string_view trim(std::string_view s) {
-    while (!s.empty() && is_space(s.front())) {
-        s.remove_prefix(1);
-    }
-    while (!s.empty() && is_space(s.back())) {
-        s.remove_suffix(1);
-    }
-    return s;
 }
 
 } // namespace
@@ -276,7 +298,7 @@ std::optional<Match> find(std::string_view text, std::string_view old) {
         std::erase_if(spans, [&](Span s) { return too_large(text, s, old); });
         return spans;
     };
-    {
+    if (!search::is_ascii(text) || !search::is_ascii(old)) {
         const auto ft = fold(text);
         const auto fo = fold(old);
         if (ft.changed || fo.changed) {
@@ -289,10 +311,11 @@ std::optional<Match> find(std::string_view text, std::string_view old) {
             }
         }
     }
-    if (auto k = keep(find_lines(text, old, rstrip)); !k.empty()) {
+    if (auto k = keep(find_lines(text, old, [](auto a, auto b) { return rstrip(a) == rstrip(b); }));
+        !k.empty()) {
         return Match{.rung = Rung::trailing_ws, .spans = std::move(k)};
     }
-    if (auto k = keep(find_lines(text, old, collapse)); !k.empty()) {
+    if (auto k = keep(find_lines(text, old, same_words)); !k.empty()) {
         return Match{.rung = Rung::whitespace, .spans = std::move(k)};
     }
     return std::nullopt;
@@ -363,67 +386,118 @@ keep_typography(std::string_view matched, std::string_view old, std::string_view
     return out;
 }
 
-std::optional<Reindented>
+namespace {
+
+std::string_view lead_of(std::string_view line) {
+    return line.substr(0, line.find_first_not_of(" \t"));
+}
+
+bool all(std::string_view s, char c) {
+    return s.find_first_not_of(c) == std::string_view::npos;
+}
+
+// How the indentation of a line of `old` becomes that of the file's.
+struct Shift {
+    enum class Kind : std::uint8_t { add, remove, to_tabs, to_spaces };
+    Kind kind = Kind::add;
+    std::string_view run{}; // added or removed
+    std::size_t width = 0;  // of a tab, in spaces
+
+    [[nodiscard]] std::optional<std::string> of(std::string_view lead) const {
+        switch (kind) {
+        case Kind::add:
+            return std::string(run).append(lead);
+        case Kind::remove:
+            return lead.starts_with(run) ? std::optional(std::string(lead.substr(run.size())))
+                                         : std::nullopt;
+        case Kind::to_tabs:
+            return all(lead, ' ') && lead.size() % width == 0
+                       ? std::optional(std::string(lead.size() / width, '\t'))
+                       : std::nullopt;
+        case Kind::to_spaces:
+            return all(lead, '\t') ? std::optional(std::string(lead.size() * width, ' '))
+                                   : std::nullopt;
+        }
+        return std::nullopt;
+    }
+};
+
+// The indentation of a line of the file and of the same line in `old`.
+struct Leads {
+    std::string_view file;
+    std::string_view old;
+};
+
+// The one shift that is right for every line. nullopt: there is none.
+std::optional<Shift> shift_for(std::span<const Leads> lines) {
+    std::vector<Shift> tries;
+    if (!lines.empty()) {
+        const auto [f, o] = lines.front();
+        if (f.ends_with(o)) {
+            tries.push_back({.kind = Shift::Kind::add, .run = f.substr(0, f.size() - o.size())});
+        } else if (o.ends_with(f)) {
+            tries.push_back({.kind = Shift::Kind::remove, .run = o.substr(0, o.size() - f.size())});
+        }
+    }
+    const auto both = std::ranges::find_if(
+        lines, [](const Leads& l) { return !l.file.empty() && !l.old.empty(); });
+    if (both != lines.end()) {
+        const auto [f, o] = *both;
+        if (all(f, '\t') && all(o, ' ')) {
+            tries.push_back({.kind = Shift::Kind::to_tabs, .width = o.size() / f.size()});
+        } else if (all(f, ' ') && all(o, '\t')) {
+            tries.push_back({.kind = Shift::Kind::to_spaces, .width = f.size() / o.size()});
+        }
+    }
+    const auto right = std::ranges::find_if(tries, [&](const Shift& shift) {
+        return (shift.width > 0 || shift.kind < Shift::Kind::to_tabs) &&
+               std::ranges::all_of(lines,
+                                   [&](const Leads& l) { return shift.of(l.old) == l.file; });
+    });
+    return right == tries.end() ? std::nullopt : std::optional(*right);
+}
+
+} // namespace
+
+std::optional<std::string>
 reindent(std::string_view matched, std::string_view old, std::string_view replacement) {
-    const auto lead = [](std::string_view line) {
-        return line.substr(0, line.find_first_not_of(" \t"));
-    };
-    const auto blank = [](std::string_view line) { return trim(line).empty(); };
     const auto file_lines = split_lines(matched);
     const auto old_lines = split_lines(old);
-    // The one run every non-blank line differs by: added (the file = run + old) or removed.
-    std::optional<std::string_view> added;
-    std::optional<std::string_view> removed;
-    bool first = true;
+    std::vector<Leads> leads;
     for (std::size_t i = 0; i < file_lines.size() && i < old_lines.size(); ++i) {
-        const auto f = matched.substr(file_lines[i].begin, file_lines[i].end - file_lines[i].begin);
-        const auto o = old.substr(old_lines[i].begin, old_lines[i].end - old_lines[i].begin);
-        if (blank(f) || blank(o)) {
-            continue;
-        }
-        const auto lf = lead(f);
-        const auto lo = lead(o);
-        const auto add =
-            lf.ends_with(lo) ? std::optional(lf.substr(0, lf.size() - lo.size())) : std::nullopt;
-        const auto remove =
-            lo.ends_with(lf) ? std::optional(lo.substr(0, lo.size() - lf.size())) : std::nullopt;
-        if (first) {
-            added = add;
-            removed = remove;
-            first = false;
-        } else {
-            if (added != add) {
-                added.reset();
-            }
-            if (removed != remove) {
-                removed.reset();
-            }
-        }
-        if (!added && !removed) {
-            return std::nullopt;
+        const auto o = text_of(old, old_lines[i]);
+        if (!trim(o).empty()) {
+            leads.push_back({.file = lead_of(text_of(matched, file_lines[i])), .old = lead_of(o)});
         }
     }
-    Reindented out;
-    if (added && !added->empty()) {
-        out.shift = std::string(*added);
-    } else if (removed && !removed->empty()) {
-        out.unshift = std::string(*removed);
-    } else {
-        out.text = std::string(replacement);
-        return out;
+    auto shift = shift_for(leads);
+    // Quoted from its first word on, with every later line as the file has it: `old` starts after
+    // the indentation of its first line, and so does `new`.
+    std::string_view before_first;
+    const auto as_it_is = [](const Leads& l) { return l.file == l.old; };
+    if (!shift && !old.starts_with('\n') && lead_of(old).empty() && lead_of(replacement).empty() &&
+        std::ranges::all_of(leads | std::views::drop(1), as_it_is)) {
+        before_first = lead_of(matched);
+        shift = Shift{};
     }
+    if (!shift) {
+        return std::nullopt;
+    }
+    std::string out;
     for (const auto& l : split_lines(replacement)) {
-        auto line = replacement.substr(l.begin, l.next - l.begin);
-        if (!blank(replacement.substr(l.begin, l.end - l.begin))) {
-            if (!out.shift.empty()) {
-                out.text += out.shift;
-            } else if (line.starts_with(out.unshift)) {
-                line.remove_prefix(out.unshift.size());
-            } else {
-                return std::nullopt; // a line of `new` less indented than the run to remove
+        const auto line = text_of(replacement, l);
+        const auto lead = lead_of(line);
+        if (!trim(line).empty()) {
+            const auto with = shift->of(lead);
+            if (!with) {
+                return std::nullopt; // a line of `new` that this shift says nothing about
             }
+            out += l.begin == 0 ? before_first : "";
+            out += *with;
+            out += replacement.substr(l.begin + lead.size(), l.next - l.begin - lead.size());
+        } else {
+            out += replacement.substr(l.begin, l.next - l.begin);
         }
-        out.text += line;
     }
     return out;
 }
@@ -476,7 +550,7 @@ public:
         double best = 0;
         std::optional<std::size_t> at;
         for (std::size_t i = 0; i < lines.size(); ++i) {
-            const auto line = text.substr(lines[i].begin, lines[i].end - lines[i].begin);
+            const auto line = text_of(text, lines[i]);
             if (line.size() > longest || line.size() < want.size() / 3) {
                 continue;
             }
@@ -538,11 +612,30 @@ Region region_of(std::string_view text,
                  std::span<const Line> lines,
                  std::string_view old,
                  std::span<const Line> old_lines) {
-    std::unordered_map<std::string, std::vector<std::size_t>> where;
+    // One pass over the file with the few lines of `old` in hand, not one over `old` with every
+    // line of the file in a map.
+    struct Wanted {
+        std::uint64_t hash = 0;
+        std::size_t line = 0;        // of `old`
+        std::size_t seen = 0;        // how often the file has it
+        std::vector<std::size_t> at; // where, up to kMaxLineOccurrences
+    };
+
+    const auto old_line = [&](std::size_t j) { return text_of(old, old_lines[j]); };
+    std::vector<Wanted> wanted;
+    for (std::size_t j = 0; j < old_lines.size(); ++j) {
+        if (const auto line = old_line(j); !trim(line).empty()) {
+            wanted.push_back({.hash = hash_words(line), .line = j, .at = {}});
+        }
+    }
+    std::ranges::stable_sort(wanted, {}, &Wanted::hash);
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        auto n = collapse(text.substr(lines[i].begin, lines[i].end - lines[i].begin));
-        if (!n.empty()) {
-            where[std::move(n)].push_back(i);
+        const auto line = text_of(text, lines[i]);
+        // The first of those `old` has twice stands for them all.
+        const auto it = std::ranges::lower_bound(wanted, hash_words(line), {}, &Wanted::hash);
+        if (it != wanted.end() && same_words(line, old_line(it->line)) &&
+            ++it->seen <= kMaxLineOccurrences) {
+            it->at.push_back(i);
         }
     }
     Region out;
@@ -550,38 +643,36 @@ Region region_of(std::string_view text,
     std::map<std::ptrdiff_t, std::size_t> votes;
     std::vector<std::size_t> absent; // lines of `old` the file does not have
     std::size_t work = 0;
-    for (std::size_t j = 0; j < old_lines.size() && work < kMaxVoteWork; ++j) {
-        const auto n =
-            collapse(old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin));
-        if (n.empty()) {
-            continue;
-        }
-        const auto it = where.find(n);
-        if (it == where.end()) {
-            absent.push_back(j);
+    for (const auto& each : wanted) {
+        const auto& in_file = *std::ranges::lower_bound(wanted, each.hash, {}, &Wanted::hash);
+        if (in_file.seen == 0) {
+            absent.push_back(each.line);
             continue;
         }
         // A line that occurs everywhere says nothing about where `old` was meant to go, and voting
         // with it costs lines × occurrences: such lines are skipped, and the work is bounded.
-        if (it->second.size() > kMaxLineOccurrences) {
+        if (in_file.seen > kMaxLineOccurrences) {
             out.too_common = true;
             continue;
         }
-        work += it->second.size();
-        if (const auto weight = telling(n) * kUnit / it->second.size(); weight > 0) {
-            for (const auto i : it->second) {
-                votes[static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(j)] += weight;
-            }
+        const auto weight = telling(old_line(each.line)) * kUnit / in_file.seen;
+        if (weight == 0 || (work += in_file.seen) > kMaxVoteWork) {
+            continue;
+        }
+        for (const auto i : in_file.at) {
+            votes[static_cast<std::ptrdiff_t>(i) - static_cast<std::ptrdiff_t>(each.line)] +=
+                weight;
         }
     }
     constexpr std::size_t kTries = 3;
-    std::ranges::stable_sort(absent, std::greater{}, [&](std::size_t j) {
-        return old_lines[j].end - old_lines[j].begin;
+    std::ranges::sort(absent, [&](std::size_t a, std::size_t b) { // the longest first
+        const auto [x, y] = std::pair(old_line(a).size(), old_line(b).size());
+        return x != y ? x > y : a < b;
     });
     absent.resize(std::min(absent.size(), kTries));
     LineLike like;
     for (const auto j : absent) {
-        const auto want = old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin);
+        const auto want = old_line(j);
         if (const auto i = like.find(text, lines, want)) {
             // Half a vote: like it, not it.
             votes[static_cast<std::ptrdiff_t>(*i) - static_cast<std::ptrdiff_t>(j)] +=
@@ -596,13 +687,14 @@ Region region_of(std::string_view text,
 
 } // namespace
 
-std::string miss_hint(std::string_view text, std::string_view old, std::string_view new_text) {
+std::string miss_hint(std::string_view text,
+                      std::string_view old,
+                      std::string_view new_text,
+                      std::string_view other) {
     const auto lines = split_lines(text);
     const auto old_lines = split_lines(old);
     const auto [region, too_common] = region_of(text, lines, old, old_lines);
-    const auto line_text = [&](std::size_t i) {
-        return text.substr(lines[i].begin, lines[i].end - lines[i].begin);
-    };
+    const auto line_text = [&](std::size_t i) { return text_of(text, lines[i]); };
     const auto shown = [&](std::size_t i) {
         const auto line = line_text(i);
         const auto head = utf8_prefix(line, kHintLineChars);
@@ -627,6 +719,13 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
             elsewhere = std::format("(`new` is in the file at line {}, another place)\n", first);
         }
     }
+    if (!region && !other.empty()) {
+        return std::format(
+            "`old` is not in this file but in {}: send it there, in a call of its own", other);
+    }
+    if (!other.empty()) {
+        elsewhere += std::format("(`old` as you sent it is in {})\n", other);
+    }
     if (!region) {
         return too_common ? "`old` not found, and its lines are too common in the file to "
                             "locate a region; read the file again around the place you mean"
@@ -637,8 +736,7 @@ std::string miss_hint(std::string_view text, std::string_view old, std::string_v
     const auto differs = [&](std::size_t j) {
         const auto i = *region + static_cast<std::ptrdiff_t>(j);
         return i < 0 || i >= static_cast<std::ptrdiff_t>(lines.size()) ||
-               collapse(line_text(static_cast<std::size_t>(i))) !=
-                   collapse(old.substr(old_lines[j].begin, old_lines[j].end - old_lines[j].begin));
+               !same_words(line_text(static_cast<std::size_t>(i)), text_of(old, old_lines[j]));
     };
     std::size_t first = 0;
     while (first + 1 < old_lines.size() && !differs(first)) {
@@ -694,10 +792,6 @@ std::optional<ShownLine> shown_line(std::string_view line, std::string_view mark
     }
     // an empty line whose trailing space was dropped
     return line == ":" ? std::optional(out) : std::nullopt;
-}
-
-std::string_view text_of(std::string_view s, const Line& l) {
-    return s.substr(l.begin, l.end - l.begin);
 }
 
 // An `old` read as lines shown with their numbers.
@@ -947,7 +1041,7 @@ std::size_t omission_placeholder(std::string_view content) {
     std::size_t n = 0;
     for (const auto& l : split_lines(content)) {
         ++n;
-        auto line = trim(content.substr(l.begin, l.end - l.begin));
+        auto line = trim(text_of(content, l));
         bool comment = false;
         for (const auto c : kComment) {
             if (line.starts_with(c)) {
@@ -1002,7 +1096,7 @@ std::size_t pasted_read_prefix(std::string_view content) {
     std::uint64_t last = 0;
     for (const auto& l : split_lines(content)) {
         ++n;
-        const auto v = number(content.substr(l.begin, l.end - l.begin));
+        const auto v = number(text_of(content, l));
         if (v && run > 0 && *v == last + 1) {
             ++run;
         } else if (v) {

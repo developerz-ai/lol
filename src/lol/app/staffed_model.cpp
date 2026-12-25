@@ -68,6 +68,12 @@ std::string StaffedModel::acting(std::string_view ref, std::string_view agent) {
     if (deps_.staff.barred(ref)) {
         return main;
     }
+    {
+        const std::scoped_lock lock(mutex_);
+        if (on_main_.contains(agent)) {
+            return main;
+        }
+    }
     if (!dearer(ref)) {
         return std::string{ref};
     }
@@ -125,6 +131,21 @@ void StaffedModel::say_stands_in(const std::string& ref, const provider::Error& 
                              deps_.staff.running().main));
 }
 
+void StaffedModel::leave_to_main(const std::string& ref,
+                                 const std::string& agent,
+                                 const provider::Error& why) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!on_main_.insert(agent).second) {
+            return;
+        }
+    }
+    deps_.notice(std::format("{}: {} goes on with {}",
+                             provider::describe(why),
+                             agent.empty() ? ref : agent,
+                             deps_.staff.running().main));
+}
+
 void StaffedModel::give_up(std::string_view ref, std::string_view why) {
     if (!deps_.staff.picked(ref) || !deps_.staff.bar(std::string{ref})) {
         return;
@@ -146,12 +167,18 @@ StaffedModel::stream(const provider::Request& request, provider::EventSink& sink
         say_who_plans(sent.model);
     }
     auto reply = co_await deps_.model.stream(sent, sink);
+    const bool declined = !reply && provider::refuses_content(reply.error());
     const bool refused = !reply && account_refused(reply.error());
     if (!reply && deps_.staff.picked(sent.model) &&
-        (refused || pick_to_blame(reply.error(), sent))) {
-        // Down for now (a 5xx, a 429, no connection), or not paid for: main answers this call, the
-        // pick stays.
-        if (refused) {
+        (declined || refused || pick_to_blame(reply.error(), sent))) {
+        // Down for now (a 5xx, a 429, no connection), not paid for, or not willing to read this:
+        // main answers this call, the pick stays.
+        if (declined) {
+            leave_to_main(sent.model, sent.agent, reply.error());
+            if (reply.error().output_started) {
+                sink.on_restart(); // what came of that reply is void
+            }
+        } else if (refused) {
             say_stands_in(sent.model, reply.error());
         } else if (!provider::is_retryable(reply.error())) {
             give_up(sent.model,
@@ -181,6 +208,7 @@ void StaffedModel::begin_run() {
     told_ = false;
     planning_ = false;
     refused_.clear();
+    on_main_.clear();
 }
 
 double StaffedModel::spent_above() const {

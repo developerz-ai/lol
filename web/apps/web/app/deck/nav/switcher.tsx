@@ -74,10 +74,18 @@ export function Switcher(props: {
     on,
     run: () => opener.open(box),
   });
+  /** What is on a server is what one knows it by, more than its name. */
+  const worksOn = (box: DeckId): string => {
+    const names = deck.sessionIds(box).map((one) => deck.session(one)?.name ?? '');
+    return names.length === 0 ? t('deck.switch.free') : [...new Set(names)].join(', ');
+  };
   const targets = createMemo((): readonly Target[] => {
     if (props.pick !== undefined) {
-      const servers = online().map((box) => terminalOn(box, boxName(box), ''));
-      return servers.map((server) => ({ ...server, kind: 'box' }));
+      return online().map((box) => ({
+        ...terminalOn(box, boxName(box), ''),
+        kind: 'box',
+        more: worksOn(box),
+      }));
     }
     const sessions = new Set([
       ...deck.needs(),

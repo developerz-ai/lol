@@ -154,6 +154,16 @@ test('a script gives its output, its errors and its exit code', async () => {
   expect(ran).toEqual({ code: 7, out: 'in', err: "it's" });
 });
 
+test('of what a script complains the end is kept', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const { err } = await box.line.run('head -c 200000 /dev/zero | tr "\\0" x >&2; echo why >&2');
+  expect(err.length).toBe(4000);
+  expect(err).toEndWith('why');
+});
+
 test('a script that does not end in time is let go', async () => {
   await using sshd = await startSshd();
   using box = testLine(sshd);
@@ -184,6 +194,48 @@ test('more channels than one connection allows go over a second one', async () =
   expect(sshd.connections()).toBe(3);
   await all.promise;
   expect(heard.toSorted()).toEqual([0, 1, 2, 3, 4].map((i) => `${i} here\n`));
+  for (const pipe of pipes) pipe.close();
+});
+
+test('while somebody is there a channel is open ahead, and it takes nobody else a place', async () => {
+  await using sshd = await startSshd({ maxSessions: 1 });
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  box.line.watch(true);
+  while (sshd.commands.length < 1) await Bun.sleep(5);
+  // The one channel this server gives is that one: a script that needs another cannot run here.
+  for (const n of ['1', '2', '3']) expect((await box.line.run(`echo ${n}`)).out).toBe(`${n}\n`);
+  expect(sshd.connections()).toBe(1);
+  box.line.watch(false);
+  const channel = await box.line.terminal('echo mine', [], { cols: 80, rows: 24 });
+  channel.close();
+  expect(sshd.connections()).toBeLessThanOrEqual(2);
+});
+
+test("a connection made for one script is nobody else's", async () => {
+  await using sshd = await startSshd({ maxSessions: 2 });
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const alone = box.line.runAnew('until [ -e "$HOME/go" ]; do sleep 0.02; done');
+  while (sshd.connections() < 2 || sshd.commands.length < 1) await Bun.sleep(5);
+  let ended = false;
+  const pipes = await Promise.all(
+    [1, 2, 3].map(() =>
+      box.line.pipe('cat', [], {
+        data: () => undefined,
+        end: () => {
+          ended = true;
+        },
+      }),
+    ),
+  );
+  await sshd.write('go', '');
+  await alone;
+  while (sshd.connections() > 2) await Bun.sleep(5); // its own is gone
+  await box.line.run('true');
+  expect(ended).toBe(false);
   for (const pipe of pipes) pipe.close();
 });
 

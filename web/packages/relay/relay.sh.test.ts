@@ -17,8 +17,10 @@ interface Machine {
 const DOCKER = `
 case "$1" in
   exec) echo '${LINK}' ;;
-  inspect) [ -e "$HOME/old" ] && cat "$HOME/old" || exit 1 ;;
-  run) for a; do [ "$last" = --env-file ] && sed 's/^/env /' "$a" >>"$HOME/log"; last=$a; done ;;
+  inspect)
+    [ -e "$HOME/old" ] || exit 1
+    case "$3" in *.Image*) [ -e "$HOME/ran" ] && echo sha256:new || echo sha256:old ;; *) cat "$HOME/old" ;; esac ;;
+  run) echo >"$HOME/ran"; for a; do [ "$last" = --env-file ] && sed 's/^/env /' "$a" >>"$HOME/log"; last=$a; done ;;
 esac`;
 
 const run = async ({ programs = {}, env = {}, args = [] }: Machine = {}, old?: string) => {
@@ -105,6 +107,10 @@ test('installs, waits for https and prints the join link', async () => {
     '-p 0.0.0.0:80:80 -p 0.0.0.0:443:443 -p 0.0.0.0:443:443/udp -v lol-relay:/data',
   );
   expect(started).toEndWith('ghcr.io/developerz-ai/lol-relay:latest');
+  // It holds keys: whoever gets into it finds nothing to write to, and no right to become root.
+  expect(started).toContain('--read-only --tmpfs /tmp --cap-drop ALL');
+  expect(started).toContain('--security-opt no-new-privileges');
+  expect(log.some((line) => line.startsWith('docker rmi'))).toBe(false);
   expect(started).not.toContain('a b$c'); // seen by everybody in the list of processes
   expect(log).toContain('env RELAY_HOST=relay.example.com');
   expect(log).toContain('env RELAY_PASSWORD=a b$c');
@@ -122,7 +128,9 @@ test('run again it updates in place: its own ports, the same settings', async ()
   );
   expect(code).toBe(0);
   const steps = log.filter((line) => /^docker (pull|rm|run)/.test(line)).map((l) => l.slice(0, 11));
-  expect(steps).toEqual(['docker pull', 'docker rm -', 'docker run ']);
+  expect(steps).toEqual(['docker pull', 'docker rm -', 'docker run ', 'docker rmi ']);
+  // A quarter of a gigabyte at each update, on a small server.
+  expect(log).toContain('docker rmi sha256:old');
   expect(log.filter((line) => line.startsWith('env '))).toEqual([
     'env RELAY_HOST=old.example.com',
     'env RELAY_NAME=new name',

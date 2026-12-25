@@ -35,7 +35,6 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -146,7 +145,7 @@ public:
     // The NUL that starts a commit stands where a line starts: no line of a diff has one there.
     static constexpr const char* kFormat = "--format=%x00%H %P%n%B%x00";
 
-    explicit Outgoing(const config::Scrubber* known) : known_(known) { changes_.emplace(known); }
+    explicit Outgoing(const config::Scrubber* known) : known_(known) {}
 
     // False: no more is needed.
     bool feed(std::string_view chunk) {
@@ -206,7 +205,7 @@ private:
     // All of them were read: those of the commit whose head came last.
     void read_changes() {
         const auto hits = std::move(*changes_).finish();
-        changes_.emplace(known_);
+        changes_ = std::make_unique<guards::SecretScanner>(known_);
         if (hits.empty()) {
             return;
         }
@@ -223,7 +222,8 @@ private:
     }
 
     const config::Scrubber* known_;
-    std::optional<guards::SecretScanner> changes_;
+    std::unique_ptr<guards::SecretScanner> changes_ = // of the commit being read
+        std::make_unique<guards::SecretScanner>(known_);
     std::string head_; // `<commit> <parents>`, then the message
     bool in_head_ = false;
     bool line_starts_ = true;
@@ -542,9 +542,8 @@ GitStop::unsent(const guards::GitAsk& ask,
         std::ranges::copy(std::array{"--not", "--remotes", "--"}, std::back_inserter(argv));
         return run_git(std::move(argv), cwd, env, Lines([&](std::string_view line) {
                            std::int64_t at = 0;
-                           const auto* const end = line.data() + line.size();
-                           const auto* const id = std::from_chars(line.data(), end, at).ptr + 1;
-                           if (std::string hash(id, end);
+                           (void)std::from_chars(line.data(), line.data() + line.size(), at);
+                           if (std::string hash(line.substr(line.find(' ') + 1));
                                at >= spec_.since || made.contains(hash)) {
                                out.push_back(std::move(hash));
                            } else {

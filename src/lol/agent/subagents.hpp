@@ -61,8 +61,8 @@ public:
 
 // 0: the machine decides (machine_width()); `--width N` caps it instead.
 inline constexpr std::size_t kDefaultWidth = 0;
-// A worker on a cheap pick that is sent back this often has failed its check as often: the
-// planner's model goes on from its findings, instead of more cheap attempts.
+// A worker on a cheap pick that has failed its check this often (Hive::failed_last): the planner's
+// model goes on from its findings, instead of more cheap attempts.
 inline constexpr int kFailedChecks = 2;
 // Finished members whose agent stays in memory; the others keep a short report and come back
 // from their saved history on a follow-up.
@@ -188,7 +188,6 @@ public:
 
 private:
     struct Member;
-    using Gate = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
     using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
 
     Hive(boost::asio::any_io_executor executor, HiveDeps deps, HiveSetup setup);
@@ -205,6 +204,11 @@ private:
     // do it.
     boost::asio::awaitable<void> restack_each(const PrEntry& entry,
                                               const Worktrees::MergedPr& merged);
+
+    // Who runs, `width` at once, and who waits for a slot. A Turn is one agent's place in it, then
+    // its slot; its destructor leaves the line, or hands the slot to the next.
+    class Line;
+    class Turn;
 
     // A worktree's place under the cap while its spawn runs; given back in the destructor.
     class Reservation {
@@ -279,6 +283,7 @@ private:
     struct Awaited;
     static boost::asio::awaitable<void> run_beside(std::shared_ptr<Hive> self,
                                                    std::shared_ptr<Member> member,
+                                                   std::unique_ptr<Turn> turn,
                                                    std::string brief,
                                                    std::string parent,
                                                    std::shared_ptr<void> held,
@@ -314,10 +319,20 @@ private:
         bool ok = false;
     };
 
-    // The planner's model takes over a worker that lol picked; the caller holds mu_.
+    // Did the last round of an idle member fail, as far as lol can tell? New work for one that did
+    // its last slice is no failure, and no reason for a dearer model.
+    [[nodiscard]] bool failed_last(const Member& member) const;
+    // The planner's model takes over a worker that lol picked; it is not at work.
     void escalate(Member& member);
+    // `task {model}` in a follow-up: the member goes on with that model, and main is told what
+    // StaffBoard::for_job() has to say of it.
+    boost::asio::awaitable<std::expected<void, std::string>> restaff(std::shared_ptr<Member> member,
+                                                                     std::string pick);
+    // The user hears of a model far dearer than main as the first agent runs on it.
+    void say_price(const Member& member);
 
-    boost::asio::awaitable<Report> run_member(std::shared_ptr<Member> member, std::string brief);
+    boost::asio::awaitable<Report>
+    run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std::string brief);
     // The report of a lone agent. Unset: main is wanted (the user wrote, or lol has word of an
     // agent that hangs) and goes on; the agent works on in the background.
     boost::asio::awaitable<std::optional<Report>>
@@ -345,7 +360,7 @@ private:
     boost::asio::any_io_executor executor_;
     HiveDeps deps_;
     HiveSetup setup_;
-    Gate gate_; // one slot per running member, the width
+    std::unique_ptr<Line> line_; // outlives every Turn: they are held by runs that hold the hive
     Done done_;
     mutable std::mutex mu_;
     std::map<std::string, std::shared_ptr<Member>, std::less<>> members_;
@@ -359,6 +374,7 @@ private:
     std::uint64_t finished_ = 0;                   // orders members by when their last run ended
     std::set<std::string, std::less<>> opening_;   // worktrees whose spawn is under way
     std::set<std::string, std::less<>> unmatched_; // role files' models nothing matched: said once
+    std::set<std::string, std::less<>> priced_;    // models whose price the user heard of
     std::map<std::string, std::uint64_t, std::less<>> told_; // changed path → its bytes when told
     std::optional<Environment> env_;
     std::mutex roles_mutex_;

@@ -365,8 +365,16 @@ private:
     std::shared_ptr<Job> job_;
 };
 
-bool runs_a_check(const Words& command) {
-    return !only_answers(command) && weigh_one(command) != Weight::light;
+bool runs_a_check(const Words& command, std::span<const std::string> gate_commands) {
+    std::string line;
+    for (const auto& word : command) {
+        line += (line.empty() ? "" : " ") + word;
+    }
+    return !only_answers(command) &&
+           (weigh_one(command) != Weight::light ||
+            std::ranges::any_of(gate_commands, [&line](const std::string& gate) {
+                return !gate.empty() && line.starts_with(gate);
+            }));
 }
 
 // `pipe_codes`: a build or a test whose last pipe had more than one command also says how each of
@@ -374,7 +382,10 @@ bool runs_a_check(const Words& command) {
 // `make test | tail` ends with 0 however the tests went. One that stands further ahead on the line
 // has the codes of the whole line told (line_codes.hpp).
 // `prelude`: what stops it before git commits or pushes (git_stop.hpp).
-std::string wrap(std::string_view command, bool pipe_codes, std::string_view prelude) {
+std::string wrap(std::string_view command,
+                 bool pipe_codes,
+                 std::span<const std::string> gate_commands,
+                 std::string_view prelude) {
     // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
     // so `cd sub; exit 0` reports it too; bash keeps the command's own exit status.
     constexpr std::string_view kCodes =
@@ -386,7 +397,10 @@ std::string wrap(std::string_view command, bool pipe_codes, std::string_view pre
     // last backslash, would take that line for its own.
     constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
     const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
-    const auto noted = last ? note_codes(command, runs_a_check) : std::string();
+    const auto is_check = [gate_commands](const Words& words) {
+        return runs_a_check(words, gate_commands);
+    };
+    const auto noted = last ? note_codes(command, is_check) : std::string();
     return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}{}\n{}{}",
                        !pipe_codes     ? std::string_view()
                        : noted.empty() ? kCodes
@@ -757,7 +771,8 @@ asio::awaitable<ToolResult> run_bash(const Args& args, Ctx& ctx, std::int64_t st
     const auto weight = weigh(command, svc.bash.gate_commands);
     const bool heavy = weight != Weight::light;
     // Not in its own argv: `pkill -f <pattern>` matched the line it stood in, and ended the call.
-    env.push_back("__LOL_RUN=" + wrap(command, heavy, stop ? stop->prelude(stops) : ""));
+    env.push_back("__LOL_RUN=" +
+                  wrap(command, heavy, svc.bash.gate_commands, stop ? stop->prelude(stops) : ""));
     std::vector<std::string> argv{"bash", "-c", R"(eval "unset __LOL_RUN; $__LOL_RUN")"};
     std::unique_ptr<HeavyLease> lease;
     std::chrono::steady_clock::duration waited_in_queue{};

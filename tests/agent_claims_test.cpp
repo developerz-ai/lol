@@ -143,9 +143,10 @@ TEST_CASE("corrections: what a report leaves out is not wrong", "[agent][judge]"
     const auto evidence = ran("Changed: src/api.js");
     CHECK(comes_to(evidence,
                    {.wrong = "Changed: src/api.js",
-                    .right = "Changed: src/api.js, tests/api.test.js, __pycache__/a.pyc"}) ==
+                    .right = "Changed: src/api.js, plus generated __pycache__ files"}) ==
           "Changed: src/api.js");
-    CHECK(comes_to(evidence, {.wrong = "Changed: src/api.js", .right = "Changed: src/api.js, red"})
+    CHECK(comes_to(ran("Verified: 23 passed"),
+                   {.wrong = "23 passed", .right = "23 passed, 2 failed", .call = 3})
               .starts_with("sent back"));
 }
 

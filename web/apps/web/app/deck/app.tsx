@@ -19,7 +19,7 @@ import { BoxPage } from './box/box-page';
 import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { type Nav, NavContext, useNav } from './nav/nav';
-import { createOpener, OpenerContext } from './nav/new-terminal';
+import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
@@ -37,6 +37,7 @@ import { ToastRegion, useToast } from './parts/toast';
 import { DeckContext, useDeck } from './store/context';
 import { quiet } from './store/relay';
 import type { Deck, DeckId } from './store/types';
+import { EarlyKeys } from './term/early-keys';
 
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
 const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
@@ -79,7 +80,14 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
 /** One place that opens terminals, for every button and key that asks for one. */
 function Opening(props: { readonly children: JSX.Element }): JSX.Element {
   const opener = createOpener(useDeck(), useNav(), useToast());
-  return <OpenerContext value={opener}>{props.children}</OpenerContext>;
+  return (
+    <OpenerContext value={opener}>
+      {props.children}
+      <Show when={opener.opening() !== undefined}>
+        <EarlyKeys early={opener.early} place={COMING} />
+      </Show>
+    </OpenerContext>
+  );
 }
 
 function Frame(): JSX.Element {

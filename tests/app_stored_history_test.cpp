@@ -84,6 +84,29 @@ TEST_CASE("stored history: what was saved comes back as it was", "[app]") {
     CHECK_FALSE(back.changed);
 }
 
+TEST_CASE("stored history: a line that was typed comes back as typed, without keys", "[app]") {
+    using Line = std::vector<ui::Pastes::Piece>;
+    const std::string key = "configured-key-value";
+    const config::Scrubber scrubber(std::vector<std::string>{key});
+    const auto again = [&](const Line& line) {
+        return app::typed_from_json(app::typed_to_json(line, scrubber));
+    };
+    const Line line{{.text = "why \"this\"?\n\t"}, {.text = "row 1\nrow 2\n", .pasted = true}};
+    CHECK(again(line) == line);
+    CHECK(again({{.text = "/goal fix it"}}) == Line{{.text = "/goal fix it"}});
+    CHECK(again({{.text = "use "}, {.text = "k=" + key + "\n", .pasted = true}}) ==
+          Line{{.text = "use "}, {.text = "k=«redacted»\n", .pasted = true}});
+    // Begun by hand, and the rest of it pasted: no half of it stays.
+    CHECK(again({{.text = "use " + key.substr(0, 9)}, {.text = key.substr(9), .pasted = true}}) ==
+          Line{{.text = "use «redacted»", .pasted = true}});
+    // Not a line this lol knows.
+    for (const auto* bad :
+         {"", "[]", "{}", "[1]", "[{\"typed\":1}]", "[{\"drawn\":\"x\"}]", "[{"}) {
+        INFO(bad);
+        CHECK_FALSE(app::typed_from_json(bad));
+    }
+}
+
 TEST_CASE("stored history: a call that ends it is answered when a row before was lost", "[app]") {
     auto said = conversation();
     said.push_back(user("again"));

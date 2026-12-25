@@ -229,7 +229,10 @@ async function scriptsStage(c: Ctx): Promise<void> {
   });
   // The tests make build dirs of their own: this run's seat is not theirs.
   const env = { LOL_BUILD_SUFFIX: undefined };
-  await c.steps.step('scripts tests', ['bun', 'test', '--parallel', 'scripts'], {
+  // Bun's own limit of 5 s a test is for a quiet machine: beside a build, one that starts a few
+  // programs takes longer and is not red for it. One that hangs still ends.
+  const tests = ['bun', 'test', '--parallel', '--timeout', '30000', 'scripts'];
+  await c.steps.step('scripts tests', tests, {
     cwd: c.root,
     env,
   });

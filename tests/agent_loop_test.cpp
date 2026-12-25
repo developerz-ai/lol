@@ -547,9 +547,10 @@ TEST_CASE(
                                         "silent]\nlistening",
                                         true}}));
     CAPTURE(news);
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
     rig.provider.respond([&, n = 0](const auto&) mutable {
         if (++n == 1) {
-            rig.tools.reminders("main")->push(std::string(news));
+            rig.tools.news->push(std::string(news));
         }
         return FakeProvider::Reply(say(std::string(n == 1 ? kDone : "it ended")));
     });

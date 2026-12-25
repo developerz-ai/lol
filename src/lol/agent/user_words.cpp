@@ -202,6 +202,22 @@ void UserWords::heard(std::string_view text) {
     }
 }
 
+bool UserWords::named(std::string_view ref) const {
+    const auto said = parts_of(text_);
+    const auto slash = ref.rfind('/');
+    const auto model = parts_of(ref.substr(slash + 1)); // npos + 1 == 0
+    if (std::ranges::any_of(model, [&](const Part& p) {
+            return !names_a_kind(p.word) && std::ranges::contains(said, p.word, &Part::word);
+        })) {
+        return true;
+    }
+    if (slash == std::string_view::npos) {
+        return false;
+    }
+    const auto vendor = ref.substr(0, slash);
+    return !vendor_said(said, vendor.substr(vendor.rfind('/') + 1)).empty();
+}
+
 std::optional<UserWords::Reading> UserWords::without_guess(std::string_view name) const {
     // "zai/glm-4.6", "glm 4.6 from z.ai": the model's own name, and who serves it.
     std::vector<std::string_view> vendors;

@@ -19,10 +19,11 @@ using OnSwitch =
 
 // Sends `request` to each of `models` in turn (none: to request.model alone) and returns the first
 // answer. The next model is asked only when the last failed the way a ref's fallback chain moves
-// on for: before any output, a 429, 5xx, no connection, 401/403/404 or no credit
-// (provider::can_fail_over). Else, or after the last, its error. The same request goes to each,
-// never copied: only its `model` changes, left on the one that answered, as is `answered`, when
-// given. The caller keeps `request` alive until this is done.
+// on for: refused content, or before any output a 429, 5xx, no connection, 401/403/404 or no credit
+// (provider::can_fail_over). Else, or after the last, its error. Never one that has just failed at
+// it, standing in for the model before it. The same request goes to each, never copied: only its
+// `model` changes, left on the one that answered, as is `answered`, when given. The caller keeps
+// `request` alive until this is done.
 [[nodiscard]] boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
 stream_through(Model& model,
                provider::Request& request,

@@ -89,8 +89,8 @@ struct Services {
     web::SearchBackend* search = nullptr;
     forge::GhRunner* gh = nullptr;
     // Every process group a tool starts, reported so a restart after lol was SIGKILLed can kill
-    // what it left: on_spawn right after the spawn (returns a token), on_exit with that token once
-    // the group is gone. Null: nothing is reported. Neither may throw.
+    // what it left: on_spawn before the program runs (returns a token), on_exit with that token
+    // once the group is gone. Null: nothing is reported. Neither may throw.
     std::function<std::uint64_t(pid_t pgid, std::string_view cmd)> on_spawn{};
     std::function<void(std::uint64_t token)> on_exit{};
     // What was uncommitted when the current request started; bash refuses to lose it. Asked before

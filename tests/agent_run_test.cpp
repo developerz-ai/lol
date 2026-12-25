@@ -54,6 +54,7 @@ struct Rig {
     Messages history_after{};
     std::shared_ptr<Mailbox> inbox = std::make_shared<Mailbox>();
     std::function<std::chrono::steady_clock::time_point()> now{};
+    std::chrono::milliseconds judge_backoff = 1ms;
 
     explicit Rig(std::string text = "make the tests pass") : goal(std::move(text)) {
         shell.on("git diff --numstat", 0, "");
@@ -93,7 +94,7 @@ RunResult drive_rig(Rig& rig, std::string prompt) {
             EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
             ev.use_ledger(&r.ledger);
             Judging judging{judge, ev, r.commands};
-            judging.judge_backoff = 1ms;
+            judging.judge_backoff = r.judge_backoff;
             judging.end_wait = 5ms;
             if (r.now) {
                 judging.now = r.now;
@@ -404,6 +405,27 @@ TEST_CASE("run: beside gaps that say what owes them, the others go", "[agent][ru
     CHECK(kept.contains(std::format("Gaps:\n- {}\n- {}\nContinue.", item, quote)));
     // A judge that does not know the form may still be right.
     CHECK(sent({"reject NaN too"}).contains("- reject NaN too"));
+}
+
+TEST_CASE("run: a judge is waited for when its provider is down, not when it talks nonsense",
+          "[agent][run]") {
+    // Seen: 30 s of pauses between five answers that came at once and held no verdict.
+    Rig rig;
+    rig.judge_backoff = 1h;
+    rig.model.push(say(std::string(kReport)));
+    rig.judge_model.respond(
+        [](const auto&) { return FakeProvider::Reply(say("no verdict in here")); });
+    CHECK(drive_rig(rig, "go").status == RunResult::Status::deferred);
+    CHECK(rig.judge_model.requests().size() == kJudgeTries);
+
+    Rig down;
+    down.judge_backoff = 30ms;
+    down.model.push(say(std::string(kReport)));
+    down.judge_model.push(FakeProvider::Reply(std::unexpected(fake_error(503, "overloaded"))));
+    down.judge_model.push(say(verdict(true)));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(drive_rig(down, "go").status == RunResult::Status::met);
+    CHECK(std::chrono::steady_clock::now() - start >= 30ms);
 }
 
 TEST_CASE("run: a judge that never answers defers the run, its work kept", "[agent][run]") {

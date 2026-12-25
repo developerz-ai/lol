@@ -61,6 +61,12 @@ TEST_CASE("read: binary file is refused with its size", "[tools][read]") {
     const auto r = read(h, "blob.bin");
     CHECK(r.is_error);
     CHECK(has(r.content, "binary file (5 bytes)"));
+    // What PowerShell's `>` writes: text, with the command that shows it.
+    put(h.dir, "w.txt", std::string("\xFF\xFEh\0i\0", 6));
+    const auto utf16 = read(h, "w.txt");
+    CHECK(utf16.is_error);
+    CHECK(has(utf16.content, "is UTF-16 text (6 bytes)"));
+    CHECK(has(utf16.content, "iconv -f UTF-16"));
 }
 
 TEST_CASE("read: numbered lines relative to cwd, BOM and CR hidden", "[tools][read]") {

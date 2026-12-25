@@ -4,62 +4,60 @@
 #include "lol/store/process.hpp"
 #include "lol/store/procs.hpp"
 
-#include <cerrno>
+#include <algorithm>
 #include <csignal>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace lol::app {
 
 namespace {
 
-bool group_alive(pid_t pgid) {
-    return ::kill(-pgid, 0) == 0 || errno == EPERM;
-}
-
-bool wait_gone(pid_t pgid, std::chrono::milliseconds budget) {
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    while (group_alive(pgid)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
+// Ends process groups, all at once: how long it takes, and how old the look is that found them
+// ours, does not grow with how many there are. Returns those that are still there.
+std::vector<pid_t> end_groups(std::vector<pid_t> groups, std::chrono::milliseconds grace) {
+    const auto send = [&groups](int signal) {
+        std::erase_if(groups, [signal](pid_t pgid) {
+            // Never lol's own group (0) or every process (1). Gone (ESRCH), or no longer a group
+            // lol may signal (EPERM: another user's, which no lol of ours started).
+            return pgid <= 1 || ::kill(-pgid, signal) != 0;
+        });
+    };
+    const auto wait = [&](std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        for (send(0); !groups.empty() && std::chrono::steady_clock::now() < deadline; send(0)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds{20});
-    }
-    return true;
+    };
+    send(SIGTERM);
+    wait(grace);
+    send(SIGKILL);
+    wait(std::chrono::seconds{1});
+    return groups;
 }
 
 } // namespace
 
-bool kill_group(pid_t pgid, std::chrono::milliseconds grace) {
-    if (pgid <= 1) {
-        return false; // never signal "every process" or init's group
-    }
-    if (::kill(-pgid, SIGTERM) != 0) {
-        // Gone (ESRCH), or no longer a group lol may signal (EPERM: another user's, which no
-        // lol of ours started): either way nothing of ours is left to kill.
-        return errno == ESRCH || errno == EPERM;
-    }
-    if (wait_gone(pgid, grace)) {
-        return true;
-    }
-    ::kill(-pgid, SIGKILL);
-    return wait_gone(pgid, std::chrono::seconds{1});
-}
-
-std::expected<std::vector<Reaped>, std::string> reap_orphans(store::Db& db,
-                                                             std::chrono::milliseconds grace) {
+std::expected<void, std::string> reap_orphans(store::Db& db, std::chrono::milliseconds grace) {
     // Without the boot, a row of an earlier one looks like this one's: its pid may be anyone's now.
     const auto booted = store::boot_time();
     if (!booted) {
         log::warn("reap: the boot time cannot be read from /proc/stat: nothing is signalled");
-        return std::vector<Reaped>{};
+        return {};
     }
     auto orphans = store::procs::orphans(db, *booted);
     if (!orphans) {
         return std::unexpected(orphans.error().message);
     }
-    std::vector<Reaped> reaped;
+    std::vector<pid_t> groups;
+    groups.reserve(orphans->size());
     for (const auto& p : *orphans) {
-        if (!kill_group(p.pgid, grace)) {
+        groups.push_back(p.pgid);
+    }
+    const auto left = end_groups(std::move(groups), grace);
+    for (const auto& p : *orphans) {
+        if (std::ranges::contains(left, p.pgid)) {
             log::warn("reap: group {} ({}) survived SIGKILL", p.pgid, p.cmd);
             continue; // keep the row: the next start tries again
         }
@@ -67,9 +65,8 @@ std::expected<std::vector<Reaped>, std::string> reap_orphans(store::Db& db,
             return std::unexpected(ok.error().message);
         }
         log::info("reaped group {} left by pid {}: {}", p.pgid, p.owner.pid, p.cmd);
-        reaped.push_back(Reaped{.pgid = p.pgid, .cmd = p.cmd});
     }
-    return reaped;
+    return {};
 }
 
 } // namespace lol::app

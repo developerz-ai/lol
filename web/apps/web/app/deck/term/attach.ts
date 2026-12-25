@@ -70,6 +70,9 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
   let callOff = (): void => {};
   let paused = true;
   let unpause = (): void => {};
+  /** Typed before it was there for the first time. Later it is not kept: another screen is there. */
+  let early = '';
+  let live = false;
   let told = false;
   let untell = (): void => {};
 
@@ -77,8 +80,24 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
     if (size !== null) handle?.size(size.cols, size.rows);
   };
 
+  const type = (text: string): void => {
+    if (!live) {
+      if (!written && !ended && way) early += text;
+      return;
+    }
+    untell();
+    told = TELLS.includes(text.at(-1));
+    if (told) {
+      untell = later(() => {
+        told = false;
+      }, TOLD_MS);
+    }
+    handle?.write(text);
+  };
+
   const over = (why: Problem | undefined, code: number | undefined): void => {
     ended = true;
+    early = '';
     // The code of a shell is that of its last command: after `exit` it is nobody's failure.
     if (why === undefined && (code === undefined || code === 0 || told)) onState({ at: 'left' });
     else onState({ at: 'ended', why: why ?? null, code: code ?? null });
@@ -94,7 +113,11 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       open() {
         if (mine !== turn) return;
         fresh = written;
+        live = true;
         onState({ at: 'live' });
+        const text = early;
+        early = '';
+        if (text !== '') type(text);
       },
       data(bytes, drawn) {
         if (mine !== turn) return;
@@ -107,6 +130,7 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         if (mine !== turn) return;
         turn += 1;
         handle = null;
+        live = false;
         if (why?.code === 'offline') {
           onState({ at: 'lost' });
           callOff = later(start, RETRY_MS);
@@ -133,23 +157,16 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         paused = true;
       }, PAUSE_MS);
     },
-    type(text) {
-      if (handle === null) return;
-      untell();
-      told = TELLS.includes(text.at(-1));
-      if (told) {
-        untell = later(() => {
-          told = false;
-        }, TOLD_MS);
-      }
-      handle.write(text);
-    },
+    type,
     way(now) {
       if (now === way) return;
       way = now;
       if (ended) return;
-      if (!now) onState({ at: 'lost' });
-      else if (handle === null) start();
+      if (!now) {
+        live = false;
+        early = '';
+        onState({ at: 'lost' });
+      } else if (handle === null) start();
     },
     again() {
       ended = false;

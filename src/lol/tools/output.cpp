@@ -9,9 +9,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <span>
 #include <system_error>
 #include <utility>
 
@@ -25,6 +28,9 @@ constexpr std::size_t kLineEnd = 1UZ * 1024;         // of which this much is th
 constexpr std::size_t kMaxPartialLine = 64UZ * 1024; // a newline-free stream is broken here
 constexpr std::size_t kSpillBuffer = 64UZ * 1024;    // pending log bytes before a write(2)
 constexpr int kMaxLogSuffix = 1000;                  // fresh_log: `<stem>.2.log` … then an error
+constexpr std::size_t kSlack = 64UZ * 1024;          // let go of in one go, not line by line
+constexpr std::size_t kFailures = 20;                // lines of a gap shown, and kept of each kind
+constexpr std::size_t kFailureBytes = 160;           // of each
 
 // The last `n` bytes of `line`, from a character's first byte on.
 std::string_view line_end(std::string_view line, std::size_t n) {
@@ -44,11 +50,159 @@ std::string cut_line(std::string_view start, std::string_view end) {
     return out;
 }
 
-std::string cut_line(std::string line) {
-    return line.size() > kMaxLineInRam ? cut_line(line, line) : line;
+// Every word of a failure starts with one of these pairs of letters.
+const simd::MultiLiteral& failure_starts() {
+    static const simd::MultiLiteral kStarts(std::vector<std::string>{
+        "er", "Er", "ER", "fa", "Fa", "FA", "pa", "Pa", "PA", "as", "As", "AS", "un", "\xE2\x9C"});
+    return kStarts;
+}
+
+bool is(std::string_view text, std::size_t at, int (*kind)(int)) {
+    return at < text.size() && kind(static_cast<unsigned char>(text[at])) != 0;
+}
+
+// `word`, in lower case, stands at `at` in any case.
+bool stands_at(std::string_view line, std::size_t at, std::string_view word) {
+    const auto text = line.substr(at, word.size());
+    return std::ranges::equal(text, word, [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == b;
+    });
+}
+
+// `no errors`, `0 failed`, `failures: 0`: `from` and `to` are the word's ends.
+bool counts_none(std::string_view line, std::size_t from, std::size_t to) {
+    const auto before = line.substr(0, from);
+    if (before.ends_with("no ") || before.ends_with("without ") ||
+        (before.ends_with("expected ") && !before.ends_with("unexpected ")) ||
+        (before.ends_with("0 ") &&
+         (before.size() == 2 || !is(before, before.size() - 3, std::isdigit)))) {
+        return true;
+    }
+    auto after = line.substr(to);
+    if (!after.starts_with(':') && !after.starts_with('=')) {
+        return false;
+    }
+    after.remove_prefix(after.starts_with(": ") ? 2 : 1);
+    return after.starts_with('0') && !is(after, 1, std::isdigit);
+}
+
+// Whether a word of a failure starts at `at`, one of failure_starts().
+bool failure_at(std::string_view line, std::size_t at) {
+    constexpr std::array<std::string_view, 4> kMarks{"✕", "✖", "✗", "✘"};
+    const auto rest = line.substr(at);
+    if (rest.starts_with('\xE2')) {
+        return std::ranges::any_of(kMarks, [rest](auto mark) { return rest.starts_with(mark); });
+    }
+    if (rest.starts_with("ERR!") || rest.starts_with("undefined reference")) {
+        return true; // npm's, the linker's
+    }
+    // Part of a name (`strerror`, `on-error`, `src/error`) is no word, `TypeError` is.
+    const bool camel = is(line, at, std::isupper) && is(line, at + 1, std::islower);
+    if (at > 0 && (std::string_view("_-/.\\").contains(line[at - 1]) ||
+                   (!camel && is(line, at - 1, std::isalnum)))) {
+        return false;
+    }
+    if (rest.starts_with("FAIL") && !is(rest, 4, std::isalnum) &&
+        !rest.substr(4).starts_with('_')) {
+        return true; // Go's and Jest's
+    }
+
+    struct Word {
+        std::string_view text;
+        bool stem; // `assertion`, `panicked`
+    };
+
+    constexpr std::array<Word, 6> kWords{{{"error", false},
+                                          {"failed", false},
+                                          {"failure", false},
+                                          {"fatal", true},
+                                          {"panic", true},
+                                          {"assert", true}}};
+    const auto word =
+        std::ranges::find_if(kWords, [&](const Word& w) { return stands_at(line, at, w.text); });
+    if (word == kWords.end()) {
+        return false;
+    }
+    auto end = at + word->text.size();
+    while (word->stem && is(line, end, std::isalpha)) {
+        ++end;
+    }
+    end += end < line.size() && (line[end] == 's' || line[end] == 'S') ? 1U : 0U;
+    const auto next = line.substr(end);
+    const bool name = is(next, 0, std::isalnum) || next.starts_with('_') || next.starts_with('-') ||
+                      next.starts_with('/') || (next.starts_with('.') && is(next, 1, std::isalnum));
+    return !name && !counts_none(line, at, end);
 }
 
 } // namespace
+
+bool tells_failure(std::string_view line) {
+    const auto& starts = failure_starts();
+    for (auto at = starts.find(line); at != simd::kNpos; at = starts.find(line, at + 1)) {
+        if (failure_at(line, at)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool names_place(std::string_view line) {
+    for (auto c = line.find(':'); c != std::string_view::npos; c = line.find(':', c + 1)) {
+        if (!is(line, c + 1, std::isdigit)) {
+            continue;
+        }
+        const auto before = line.find_last_of(" \t(\"'", c);
+        const auto start = before == std::string_view::npos ? 0 : before + 1;
+        const auto path = line.substr(start, c - start);
+        const auto dot = path.rfind('.');
+        if (dot != std::string_view::npos && dot > 0 && dot + 1 < path.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void OutputCapture::Failures::look(std::string_view text, std::uint64_t first) {
+    const auto& starts = failure_starts();
+    std::size_t counted = 0; // `first` is the number of the line that starts here
+    for (auto at = starts.find(text); at != simd::kNpos;) {
+        if (placed.size() >= kFailures && others.size() >= kFailures) {
+            return;
+        }
+        if (!failure_at(text, at)) {
+            at = starts.find(text, at + 1);
+            continue;
+        }
+        const auto nl = at == 0 ? std::string_view::npos : text.rfind('\n', at - 1);
+        const auto from = nl == std::string_view::npos ? 0 : nl + 1;
+        const auto line = text.substr(from, text.find('\n', at) - from);
+        first += static_cast<std::uint64_t>(
+            std::ranges::count(text.substr(counted, from - counted), '\n'));
+        counted = from;
+        auto& kind = names_place(line) ? placed : others;
+        const auto shown = line.substr(0, simd::utf8_floor(line, kFailureBytes));
+        // The same words again (a retry, a test run's own summary) say nothing more.
+        if (kind.size() < kFailures && !std::ranges::contains(kind, shown, &Failure::line)) {
+            kind.push_back({.number = first, .line = std::string(shown)});
+        }
+        at = starts.find(text, std::min(from + line.size(), text.size()));
+    }
+}
+
+std::string OutputCapture::Failures::text(std::size_t max_lines) const {
+    auto all = placed;
+    all.resize(std::min(all.size(), max_lines));
+    all.insert(all.end(),
+               others.begin(),
+               others.begin() +
+                   static_cast<std::ptrdiff_t>(std::min(others.size(), max_lines - all.size())));
+    std::ranges::sort(all, {}, &Failure::number);
+    std::string out;
+    for (const auto& f : all) {
+        out += std::format("  {}: {}\n", f.number, f.line);
+    }
+    return out;
+}
 
 OutputCapture::OutputCapture(std::filesystem::path spill_path)
     : OutputCapture(std::move(spill_path), Limits{}) {
@@ -80,11 +234,13 @@ bool OutputCapture::feed(std::string_view raw) {
             head_.clear();
             tail_.clear();
             line_.clear();
+            gone_ = {};
             return true; // the first binary bytes are output too
         }
     }
     raw_bytes_ += raw.size();
     sanitize(raw);
+    trim_tail();
     flush_spill(); // the log is read live (`read` on a running task), not only after finish()
     if (!pending_cr_ && line_.size() > reach_) {
         reach_ = line_.size();
@@ -103,12 +259,14 @@ void OutputCapture::finish() {
     pending_cr_ = false;
     if (!line_.empty() || partial_) {
         end_line();
+        trim_tail();
     }
+    finished_ = true;
     flush_spill();
 }
 
 void OutputCapture::start_spill() {
-    if (spill_ || binary_) {
+    if (logs_ || binary_) {
         return; // already logging (everything is in it), or binary (nothing to log)
     }
     // Opening the log writes every line held so far; a failure is kept in spill_error_ and
@@ -250,22 +408,27 @@ bool OutputCapture::in_escape(unsigned char c) {
 
 bool OutputCapture::novel(std::string_view line) {
     const auto h = hash_bytes(line);
-    if (std::ranges::find(recent_, h) != recent_.end()) {
+    const auto bucket = [this](std::uint64_t hash) -> std::uint16_t& {
+        return buckets_.at(hash % buckets_.size());
+    };
+    // Most new lines share their bucket with none: only the others are looked for.
+    const auto held = std::min<std::uint64_t>(new_lines_, kNovelty);
+    if (bucket(h) > 0 && std::ranges::contains(std::span(recent_).first(held), h)) {
         return false;
     }
-    recent_.push_back(h);
-    if (recent_.size() > limits_.novelty_window) {
-        recent_.pop_front();
+    auto& oldest = recent_.at(new_lines_++ % kNovelty);
+    if (held == kNovelty) {
+        --bucket(oldest);
     }
+    oldest = h;
+    ++bucket(h);
     return true;
 }
 
 // A newline-free stream: the piece goes to the spill as is, so the full log keeps the line whole.
 void OutputCapture::spill_partial() {
-    if (!spill_) {
-        cut_line_ = true;
-        overflow_to_disk();
-    }
+    cut_line_ = true;
+    overflow_to_disk();
     write_spill(line_);
     if (!partial_) {
         partial_head_.assign(line_, 0, kMaxLineInRam);
@@ -293,62 +456,77 @@ void OutputCapture::end_line() {
         line_.clear();
         partial_ = false;
         last_line_ = std::exchange(partial_head_, {});
-        auto shown = cut_line(last_line_, std::exchange(partial_end_, {}));
-        if (novel(shown)) {
-            saw_novel_ = true;
-        }
-        push_line(std::move(shown), false);
+        const auto shown = cut_line(last_line_, std::exchange(partial_end_, {}));
+        saw_novel_ = novel(shown) || saw_novel_;
+        push_line(shown + "\n");
         return;
     }
     if (on_line_) {
         on_line_(line_);
     }
-    if (novel(line_)) {
-        saw_novel_ = true;
+    // The line before once more: a loop that prints one line for ever is worth no look further.
+    if (line_ != last_line_) {
+        saw_novel_ = novel(line_) || saw_novel_;
+        last_line_.assign(line_, 0, kMaxLineInRam);
     }
-    last_line_.assign(line_, 0, std::min(line_.size(), kMaxLineInRam));
-    push_line(std::exchange(line_, {}), true);
-}
-
-void OutputCapture::push_line(std::string line, bool to_spill) {
-    if (spill_ && to_spill) {
-        write_spill(line);
-        write_spill("\n");
-    }
-    if (to_spill && line.size() > kMaxLineInRam && !spill_) {
+    const bool cut = line_.size() > kMaxLineInRam;
+    if (cut) {
         cut_line_ = true;
         overflow_to_disk();
-        write_spill(line);
-        write_spill("\n");
     }
-    if (to_spill) {
-        line = cut_line(std::move(line)); // else its start and end already
+    const auto shown = cut ? cut_line(line_, line_) + "\n" : std::string();
+    line_ += '\n';
+    write_spill(line_);
+    push_line(cut ? shown : line_);
+    line_.clear();
+}
+
+// One more line, its newline with it, of what is shown; the log has it already, or gets it with the
+// head and the tail.
+void OutputCapture::push_line(std::string_view line) {
+    if (!head_full_ && head_.size() + line.size() <= limits_.head_bytes) {
+        head_ += line;
+        ++head_lines_;
+        return;
     }
-    if (!head_full_) {
-        if (head_size_ + line.size() + 1 <= limits_.head_bytes) {
-            head_size_ += line.size() + 1;
-            head_.push_back(std::move(line));
-            return;
+    head_full_ = true;
+    tail_ += line;
+    ++tail_lines_;
+    if (tail_.size() > limits_.tail_bytes + kSlack) {
+        trim_tail();
+    }
+}
+
+// Lets go of the lines before the last tail_lines and tail_bytes, all of them in one go: what a
+// command prints between two reads is passed over once, never line by line. The newest one stays,
+// whatever its size.
+void OutputCapture::trim_tail() {
+    if (tail_.size() <= limits_.tail_bytes && tail_lines_ <= limits_.tail_lines) {
+        return;
+    }
+    const std::string_view text = tail_;
+    const auto last = text.size() < 2 ? std::string_view::npos : text.rfind('\n', text.size() - 2);
+    auto from = last == std::string_view::npos ? 0 : last + 1; // the newest line's start
+    std::uint64_t lines = 1;                                   // that stay
+    for (; from > 0 && lines < limits_.tail_lines; ++lines) {
+        const auto nl = from < 2 ? std::string_view::npos : text.rfind('\n', from - 2);
+        const auto start = nl == std::string_view::npos ? 0 : nl + 1;
+        if (text.size() - start > limits_.tail_bytes) {
+            break;
         }
-        head_full_ = true;
+        from = start;
     }
-    tail_size_ += line.size() + 1;
-    tail_.push_back(std::move(line));
-    while (tail_.size() > limits_.tail_lines || tail_size_ > limits_.tail_bytes) {
-        if (!spill_) {
-            overflow_to_disk();
-        }
-        if (elided_lines_ == 0) {
-            first_elided_line_ = head_.size() + 1;
-        }
-        tail_size_ -= tail_.front().size() + 1;
-        tail_.pop_front();
-        ++elided_lines_;
+    if (from == 0) {
+        return;
     }
+    overflow_to_disk();
+    gone_.look(text.substr(0, from), head_lines_ + elided_lines_ + 1);
+    elided_lines_ += std::exchange(tail_lines_, lines) - lines;
+    tail_.erase(0, from);
 }
 
 void OutputCapture::overflow_to_disk() {
-    if (spill_ || !spill_error_.empty()) {
+    if (logs_ || !spill_error_.empty()) {
         return;
     }
     std::error_code ec;
@@ -395,14 +573,9 @@ void OutputCapture::overflow_to_disk() {
     // Whatever the umask, and for a log an older lol left open. Best effort: a file system without
     // modes still gets the log.
     static_cast<void>(::fchmod(spill_.get(), 0600));
-    for (const auto& l : head_) {
-        write_spill(l);
-        write_spill("\n");
-    }
-    for (const auto& l : tail_) {
-        write_spill(l);
-        write_spill("\n");
-    }
+    logs_ = true;
+    write_spill(head_);
+    write_spill(tail_);
 }
 
 void OutputCapture::flush_spill() {
@@ -421,43 +594,43 @@ void OutputCapture::flush_spill() {
         rest.remove_prefix(static_cast<std::size_t>(n));
     }
     spill_buf_.clear();
+    if (finished_) {
+        spill_.reset(); // an ended task is kept for its text, not with a descriptor
+    }
 }
 
 void OutputCapture::write_spill(std::string_view text) {
-    if (!spill_) {
+    if (!spill_ || logged_ >= limits_.log_bytes) {
         return;
     }
+    logged_ += text.size();
     spill_buf_ += text;
     if (spill_buf_.size() >= kSpillBuffer) {
         flush_spill();
     }
 }
 
-std::string OutputCapture::render() const {
+std::string OutputCapture::render(bool failed) const {
     if (binary_) {
         return std::format("[binary output, {} bytes]", raw_bytes_);
     }
     std::string out;
-    out.reserve(head_size_ + tail_size_ + 256);
-    for (const auto& l : head_) {
-        out += l;
-        out += '\n';
-    }
+    out.reserve(head_.size() + tail_.size() + 4096);
+    out += head_;
     if (elided_lines_ > 0) {
-        out += std::format("… {} lines elided; read {} offset={}\n",
+        const auto why = failed ? gone_.text(kFailures) : std::string();
+        out += std::format("… {} lines elided (from line {} of the log){}\n{}",
                            elided_lines_,
-                           spill_path_.string(),
-                           first_elided_line_);
+                           head_lines_ + 1,
+                           why.empty() ? "" : "; of them:",
+                           why.empty() ? why : why + "…\n");
     }
-    for (const auto& l : tail_) {
-        out += l;
-        out += '\n';
-    }
+    out += tail_;
     if (partial_) {
         out += cut_line(partial_head_, partial_end_ + line_);
         out += '\n';
     } else if (!line_.empty()) {
-        out += cut_line(line_);
+        out += line_.size() > kMaxLineInRam ? cut_line(line_, line_) : line_;
         out += '\n';
     }
     if (truncated()) {
@@ -477,47 +650,76 @@ std::string OutputCapture::log_note() const {
     if (!spill_error_.empty()) {
         return std::format("full output not saved: {}", spill_error_);
     }
-    return std::format("full output: {}", spill_path_.string());
+    return logged_ < limits_.log_bytes
+               ? std::format("full output: {}", spill_path_.string())
+               : std::format("the output's first {} MB: {}", logged_ >> 20U, spill_path_.string());
 }
 
 std::string OutputCapture::tail_text(std::size_t max_lines, std::size_t max_bytes) const {
     if (binary_) {
         return render();
     }
-    std::vector<std::string_view> picked;
-    std::size_t bytes = 0;
-    auto take = [&](std::string_view l) {
-        if (picked.size() >= max_lines || bytes + l.size() + 1 > max_bytes) {
-            return false;
-        }
-        bytes += l.size() + 1;
-        picked.push_back(l);
-        return true;
-    };
     // The newest line may be over the budget by itself: its end is shown, never nothing.
-    const std::string_view newest = !line_.empty()   ? std::string_view(line_)
-                                    : !tail_.empty() ? std::string_view(tail_.back())
-                                    : !head_.empty() ? std::string_view(head_.back())
-                                                     : std::string_view();
+    const auto lines = [](std::string_view text) { // without the newline that ends the last
+        return text.ends_with('\n') ? text.substr(0, text.size() - 1) : text;
+    };
+    const auto newest_of = [](std::string_view text) {
+        const auto nl = text.rfind('\n');
+        return nl == std::string_view::npos ? text : text.substr(nl + 1);
+    };
+    const auto newest = !line_.empty()   ? std::string_view(line_)
+                        : !tail_.empty() ? newest_of(lines(tail_))
+                                         : newest_of(lines(head_));
     if (max_lines > 0 && newest.size() >= max_bytes) {
         return std::string(line_end(newest, max_bytes));
     }
-    bool more = line_.empty() || take(line_);
-    for (auto it = tail_.rbegin(); more && it != tail_.rend(); ++it) {
-        more = take(*it);
-    }
-    for (auto it = head_.rbegin(); more && it != head_.rend(); ++it) {
-        more = take(*it);
-    }
     std::string out;
-    for (auto it = picked.rbegin(); it != picked.rend(); ++it) {
-        out += *it;
-        out += '\n';
+    std::size_t taken = 0;
+    // From the end on: the unfinished line, the tail, the head. False once one did not fit.
+    const auto take = [&](std::string_view text) {
+        auto from = text.size();
+        while (from > 0 && taken < max_lines) {
+            const auto nl = from < 2 ? std::string_view::npos : text.rfind('\n', from - 2);
+            const auto start = nl == std::string_view::npos ? 0 : nl + 1;
+            if (out.size() + text.size() - start > max_bytes) {
+                break;
+            }
+            from = start;
+            ++taken;
+        }
+        out.insert(0, text.substr(from));
+        return from == 0;
+    };
+    if (take(line_.empty() ? std::string() : line_ + '\n') && take(tail_)) {
+        (void)take(head_);
     }
-    if (!out.empty()) {
-        out.pop_back();
+    return std::string(lines(out));
+}
+
+std::string OutputCapture::failures_before(std::size_t shown, std::size_t max_lines) const {
+    if (binary_) {
+        return {};
     }
-    return out;
+    // The lines held, less the last `shown`: the tail's own, then the head's.
+    const auto less_last = [&shown](std::string_view text) {
+        for (; shown > 0 && !text.empty(); --shown) {
+            const auto nl =
+                text.size() < 2 ? std::string_view::npos : text.rfind('\n', text.size() - 2);
+            text = text.substr(0, nl == std::string_view::npos ? 0 : nl + 1);
+        }
+        return text;
+    };
+    shown -= !line_.empty() && shown > 0 ? 1U : 0U;
+    const auto tail = less_last(tail_);
+    const auto head = elided_lines_ > 0 ? std::string_view(head_) : less_last(head_);
+    Failures all;
+    all.look(head, 1);
+    for (const auto& [from, to] :
+         {std::pair{&gone_.placed, &all.placed}, std::pair{&gone_.others, &all.others}}) {
+        to->insert(to->end(), from->begin(), from->end());
+    }
+    all.look(tail, head_lines_ + elided_lines_ + 1);
+    return all.text(max_lines);
 }
 
 } // namespace lol::tools

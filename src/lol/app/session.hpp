@@ -51,6 +51,7 @@
 #include "lol/store/paths.hpp"
 #include "lol/store/session_lock.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/store/typed.hpp"
 #include "lol/store/usage.hpp"
 #include "lol/tools/fs.hpp"
 #include "lol/tools/mcp/config.hpp"
@@ -58,6 +59,7 @@
 #include "lol/tools/tasks.hpp"
 #include "lol/tools/watch.hpp"
 #include "lol/tools/web/search.hpp"
+#include "lol/ui/pastes.hpp"
 
 #include <termios.h>
 
@@ -108,6 +110,8 @@ struct Launch {
     std::optional<termios> terminal{};
     // Hears the session too, from its first event on, beside the `ui` of Session::open.
     agent::Observer* link = nullptr;
+    // Session::first_typed() of the one before it in this process.
+    std::optional<std::int64_t> first_typed{};
 };
 
 // How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).
@@ -268,6 +272,14 @@ public:
     // Totals per model since `since`, deleted sessions included. Any thread.
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
     usage_since(store::TimePoint since);
+
+    // A line the user entered at the prompt, for ↑ in a later lol: stored with the next save, or as
+    // the session closes.
+    void typed(std::span<const ui::Pastes::Piece> line);
+    // Those entered in this repository before this process stored its first, newest first.
+    [[nodiscard]] std::vector<std::vector<ui::Pastes::Piece>> typed_before();
+    // The first line this process stored: the prompt's history has it and all after it.
+    [[nodiscard]] std::optional<std::int64_t> first_typed();
 
     // What the open run used before now, for the board that shows it from here on; nothing without
     // one, or when `line` begins another. Between two runs.
@@ -465,6 +477,8 @@ private:
     [[nodiscard]] WorkState work_state();
     // Stores work_state() with the session, and its status when given.
     void save_work(std::string_view status = {});
+    // Commits, and the lines typed since the last save with it (under db_mutex_).
+    store::Result<void> commit_with_typed(store::Txn txn);
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 
@@ -571,6 +585,10 @@ private:
     // late on_exit never locks a dead mutex.
     std::mutex db_mutex_;
     std::map<std::uint64_t, pid_t> spawned_; // guarded by db_mutex_
+    // Lines not stored yet. A lock of its own, held for no call: the REPL's thread never waits for
+    // lol.db to take a line. Taken after db_mutex_.
+    std::mutex typed_mutex_;
+    std::vector<std::string> typed_;
 
     Launch launch_;
     std::filesystem::path cwd_;

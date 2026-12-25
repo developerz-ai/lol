@@ -350,12 +350,10 @@ base_ref(const fs::path& root, const std::string& named, const RunCommand& run) 
     return std::nullopt;
 }
 
-bool has_own_commits(const fs::path& tree, const std::string& branch, const RunCommand& run) {
-    auto log = git(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
-    if (!log || log->exit != 0) {
-        return false; // no reflog to tell: kept
-    }
-    return std::ranges::count(log->out, '\n') >= 2;
+Begun work_begun(const fs::path& tree, const std::string& branch, const RunCommand& run) {
+    const auto log = git(run, tree, {"reflog", "show", "--format=%H", "refs/heads/" + branch});
+    const auto entries = log && log->exit == 0 ? std::ranges::count(log->out, '\n') : 0;
+    return entries == 0 ? Begun::unknown : entries == 1 ? Begun::no : Begun::yes;
 }
 
 std::expected<std::optional<std::string>, Error>

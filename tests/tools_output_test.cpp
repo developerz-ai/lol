@@ -87,6 +87,111 @@ TEST_CASE("overflow keeps head and tail and spills everything to the log", "[too
     CHECK(c.lines() == 100);
 }
 
+TEST_CASE("what a long output shows stays under one result's cap", "[tools][output]") {
+    // Over it the executor cut the shown part once more, to 10 KB that pointed at a file of that
+    // part alone.
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    for (int i = 1; i <= 20'000; ++i) {
+        c.feed(std::format("src/file{}.cpp:{}: error: {}\n", i, i, std::string(120, 'x')));
+    }
+    c.finish();
+    CHECK(c.render(true).size() < 32UZ * 1024);
+    CHECK(c.render(true).size() < lol::tools::kResultCapBytes);
+    CHECK(c.render(true).ends_with("full output: " + (dir / "x.log").string()));
+}
+
+TEST_CASE("of a failed command the lines left out that say why are shown", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log",
+                    OutputCapture::Limits{.head_bytes = 40, .tail_bytes = 60, .tail_lines = 2});
+    for (int i = 1; i <= 100; ++i) {
+        c.feed(i == 40   ? std::string("src/a.cpp:12:3: error: no member named 'x'\n")
+               : i == 41 ? std::string("2 warnings and 1 error generated.\n")
+               : i == 42 ? std::string("src/a.cpp:12:3: error: no member named 'x'\n") // once more
+                         : std::format("[{}/100] Building CXX object src/error.cpp.o\n", i));
+    }
+    c.finish();
+    const auto failed = c.render(true);
+    CHECK(failed.contains("lines elided (from line 1 of the log); of them:\n"
+                          "  40: src/a.cpp:12:3: error: no member named 'x'\n"
+                          "  41: 2 warnings and 1 error generated.\n…\n"));
+    CHECK_FALSE(c.render().contains("no member")); // it ended well: nothing to explain
+    // of a background task: ahead of the last lines its reminder shows
+    CHECK(c.failures_before(20, 1) == "  40: src/a.cpp:12:3: error: no member named 'x'\n");
+}
+
+TEST_CASE("a line that tells of a failure is told from one that only has the word",
+          "[tools][output]") {
+    using lol::tools::tells_failure;
+    for (const std::string_view line : {"src/a.cpp:3:1: error: expected ';'",
+                                        "error[E0308]: mismatched types",
+                                        "TypeError: x is not a function",
+                                        "OSError: [Errno 2]",
+                                        "ERROR: relation does not exist",
+                                        "FAILED tests/test_a.py::test_x - assert 1 == 2",
+                                        "--- FAIL: TestParse (0.00s)",
+                                        "10 failed, 3 passed",
+                                        "thread 'main' panicked at src/main.rs:4:5",
+                                        "a.out: main.c:3: main: Assertion `x' failed.",
+                                        "fatal: not a git repository",
+                                        "unexpected error",
+                                        "npm ERR! code ELIFECYCLE",
+                                        "main.o: undefined reference to `f'",
+                                        "  ✗ renders the page",
+                                        "##[error]Process completed with exit code 1."}) {
+        INFO(line);
+        CHECK(tells_failure(line));
+    }
+    for (const std::string_view line : {"[3/9] Building CXX object src/error.cpp.o",
+                                        "g++ -Werror -Wfatal-errors -c a.cpp",
+                                        "test_error_codes ... ok",
+                                        "0 failed, 12 passed",
+                                        "12 passed; 0 failed; 0 ignored",
+                                        "Failures: 0, Errors: 0",
+                                        "failed=0 errors=0",
+                                        "Found no errors",
+                                        "ok: an expected failure",
+                                        "1 xfailed",
+                                        "PASS src/errors/failed.test.ts",
+                                        "drop pass: patterns under unary"}) {
+        INFO(line);
+        CHECK_FALSE(tells_failure(line));
+    }
+}
+
+TEST_CASE("the log of a loop gone wild stops at its limit, and says so", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log", OutputCapture::Limits{.log_bytes = 2UZ << 20U});
+    const auto block = [] {
+        std::string out;
+        for (int i = 0; i < 1000; ++i) {
+            out += std::format("line {} {}\n", i, std::string(90, 'x'));
+        }
+        return out;
+    }();
+    for (int i = 0; i < 50; ++i) {
+        c.feed(block);
+    }
+    c.feed("the last line\n");
+    c.finish();
+    CHECK(std::filesystem::file_size(dir / "x.log") < 3UZ << 20U);
+    CHECK(c.render().contains("\nthe last line\nthe output's first 2 MB: "));
+}
+
+TEST_CASE("a line is new when it is not among the last 256 new ones", "[tools][output]") {
+    lol::test::TempDir dir;
+    OutputCapture c(dir / "x.log");
+    for (int round = 0; round < 3; ++round) { // 256 lines in turn: known, however often
+        for (int i = 0; i < 256; ++i) {
+            CHECK(c.feed(std::format("poll {}\n", i)) == (round == 0));
+        }
+    }
+    CHECK(c.feed("one more\n")); // the oldest is forgotten for it
+    CHECK(c.feed("poll 0\n"));
+    CHECK_FALSE(c.feed("poll 2\n"));
+}
+
 TEST_CASE("ANSI escapes are stripped and carriage-return redraws collapse", "[tools][output]") {
     lol::test::TempDir dir;
     OutputCapture c(dir / "x.log");

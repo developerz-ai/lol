@@ -23,6 +23,7 @@ import type { DeckId } from '../store/types';
 import { namer, type PaneId } from './desk';
 import styles from './desk.module.scss';
 import { createDesk } from './desk-state';
+import { EarlyKeys } from './early-keys';
 import { Panes } from './panes';
 import { panesOf } from './split';
 import { Terminal } from './terminal';
@@ -73,13 +74,20 @@ export function Desk(props: DeskProps): JSX.Element {
     asked: () => props.asked,
     go: (pane) => props.onGo(pane),
     empty: () => props.onEmpty(),
-    start: async (like) => {
+    start: async (like, fresh) => {
       const session = untrack(() => known(like));
       const input =
         session === undefined
           ? { box: props.of, dir: '~', kind: 'shell' as const }
           : shellBy(session);
-      return (await deck.call(input.box, 'session.start', input)).id;
+      try {
+        const { id } = await deck.call(input.box, 'session.start', input);
+        opener.early.moved(fresh, id);
+        return id;
+      } catch (error) {
+        opener.early.drop(fresh);
+        throw error;
+      }
     },
     end: (pane) =>
       deck.call(pane, 'session.close', { session: pane }).catch((error: unknown) => {
@@ -253,12 +261,20 @@ export function Desk(props: DeskProps): JSX.Element {
           ) : (
             <Show
               when={!desk.isComing(pane)}
-              fallback={<p class={styles.coming}>{t('term.opening')}</p>}
+              fallback={
+                <div class={styles.coming}>
+                  <Show when={is.focused()}>
+                    <EarlyKeys early={opener.early} place={pane} />
+                  </Show>
+                  {t('term.opening')}
+                </div>
+              }
             >
               <Terminal
                 session={sessionOf(pane)}
                 shown={is.shown()}
                 focused={is.focused()}
+                early={opener.early}
                 shell={pane === 'term' ? undefined : shellOf(pane)}
               />
             </Show>

@@ -250,4 +250,6 @@ describeStage(
       expect(it.text('main aside')).not.toContain('w7');
     });
   },
+  // The room is counted in letters, and the micro-DOM has no styles to ask.
+  { globals: { getComputedStyle: () => ({ fontSize: '16px' }) } },
 );

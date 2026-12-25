@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CI_SCRIPT_JOBS, WORKFLOW } from './ci';
 import { flagBool, flagRepo, flagString, onlyFlags, parseArgs } from './lib/args';
-import { Causes, cleanLine } from './lib/ci-log';
+import { Causes, cleanLine, saysNothing } from './lib/ci-log';
 import { run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Gh, type JobInfo, needGh, type RunInfo } from './lib/gh';
@@ -26,7 +26,7 @@ later one:
     the cause, deduped, at most 40 lines: compiler and clang-tidy errors (file:line: message),
     Catch2 FAILED blocks (assertion and expansion), ctest's failed list, sanitizer reports (the
     report line, three frames, SUMMARY), bin/setup missing: lines, GitHub's error annotations;
-    else what the stage itself printed as its errors; else the log's last 15 lines
+    else what the stage itself printed as its errors; else the failed step's last 15 lines
     rerun: gh run rerun <run> --job <job>
 It says what failed, never whether a re-run would pass: that is your call. Logs are read per
 invocation, streamed and dropped (only the lines above are kept); nothing is cached.
@@ -53,7 +53,7 @@ export interface Failure {
   readonly steps: JobInfo['steps'];
   readonly stage: string;
   readonly cause: readonly string[];
-  /** The log's last lines: shown when no cause was recognised. */
+  /** The failed step's last lines (else the log's): shown when no cause was recognised. */
   readonly tail: readonly string[];
   readonly repro: string;
   /** Where --save wrote the log, '' without it. */
@@ -132,7 +132,13 @@ const show = (f: Failure): string => {
   const lines = [
     ...f.steps.map((s) => `step ${s.name}: ${s.conclusion}`),
     ...(f.stage === '' ? [] : [f.stage]),
-    ...(f.cause.length > 0 ? f.cause : ['(no cause recognised; the log ends:)', ...f.tail]),
+    ...f.cause,
+    ...(f.cause.every(saysNothing)
+      ? [
+          `(no cause recognised; the ${f.cause.length > 0 ? 'failed step' : 'log'} ends:)`,
+          ...f.tail,
+        ]
+      : []),
     `rerun: gh run rerun ${f.run} --job ${f.job}`,
     ...(f.log === '' ? [] : [`log: ${f.log}`]),
   ].map((l) => `  ${printable(l)}`);

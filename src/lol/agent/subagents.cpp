@@ -10,6 +10,7 @@
 #include "lol/prompt/render.hpp"
 #include "lol/store/heavy.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/heavy.hpp"
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -63,6 +64,11 @@ constexpr std::array kOwnNames = {
 };
 
 constexpr std::string_view kPlanFiles = "docs/plans/**";
+
+// The two words of a plan's `Model` cell, which `task {model}` takes as they are: the role's own
+// model, the planner's (docs/idea/05 § Roles → models).
+constexpr std::string_view kCheap = "cheap";
+constexpr std::string_view kStrong = "strong";
 
 bool read_only_role(std::string_view role) {
     return role == "explore" || role == "review" || role == "advisor";
@@ -344,7 +350,7 @@ struct Hive::Member {
     std::vector<std::string> files; // as claimed: under its worktree's directory there
     std::string shared;             // what of `files` stayed with others when it last claimed them
     std::vector<std::string> models;
-    std::string guess; // `task {model}` with a version nobody said: what lol took instead
+    std::string note; // what main has to know of its `task {model}`, a line
     std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
     std::string brief;  // what it works on now: its own compactions keep it word for word
     std::string system; // prompts/subagent.md, rendered at its spawn
@@ -359,7 +365,11 @@ struct Hive::Member {
     fs::path saved;           // its history while evicted
     std::uint64_t prefix = 0; // and what it was sent behind (Agent::prefix)
     std::shared_ptr<const provider::Messages> parked; // that history until its file is complete
-    int sent_back = 0;                                // follow-ups: how often its work did not pass
+    int failed = 0;                                   // rounds that did not pass (failed_last)
+    bool ended = false;                               // its last run came to its own end,
+    bool passed = false;                              // and its report was no failure of its own
+    std::uint64_t reported = 0;                       // the command log's newest entry by then
+    int landed = 0;                                   // the last PR its reports called merged
     int unanswered = 0;                               // main's messages since it last said anything
     std::chrono::steady_clock::time_point started{};  // its run
 
@@ -395,6 +405,74 @@ HiveSetup by_machine(HiveSetup setup) {
 }
 
 } // namespace
+
+class Hive::Line {
+public:
+    explicit Line(std::size_t width) : free_(width) {}
+
+private:
+    friend class Turn;
+    using Place = std::pair<int, std::uint64_t>; // its rank, and when it came
+
+    std::mutex mu_;
+    std::size_t free_; // more than none only while nobody waits
+    std::uint64_t came_ = 0;
+    std::map<Place, Turn*> waiting_; // the next one first; one that is stopped leaves the middle
+};
+
+class Hive::Turn {
+public:
+    // The lowest `rank` goes first, and of equals the one that came first.
+    Turn(Line& line, const asio::any_io_executor& ex, int rank) : line_(line), called_(ex, 1) {
+        const std::scoped_lock lock(line_.mu_);
+        place_ = {rank, ++line_.came_};
+        if (line_.free_ > 0) {
+            --line_.free_;
+            has_slot_ = true;
+        } else {
+            line_.waiting_.emplace(place_, this);
+        }
+    }
+
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    Turn(Turn&&) = delete;
+    Turn& operator=(Turn&&) = delete;
+
+    ~Turn() {
+        const std::scoped_lock lock(line_.mu_);
+        if (!has_slot_) {
+            line_.waiting_.erase(place_);
+        } else if (line_.waiting_.empty()) {
+            ++line_.free_;
+        } else {
+            auto& next = *line_.waiting_.begin()->second;
+            line_.waiting_.erase(line_.waiting_.begin());
+            next.has_slot_ = true;
+            next.called_.try_send(boost::system::error_code{}); // posts: nothing of its runs here
+        }
+    }
+
+    // Returns with the slot. False: `leave` ended the wait before.
+    asio::awaitable<bool> comes(asio::cancellation_slot leave) {
+        if (!has_slot()) {
+            (void)co_await called_.async_receive(
+                asio::bind_cancellation_slot(leave, asio::as_tuple(asio::use_awaitable)));
+        }
+        co_return has_slot();
+    }
+
+private:
+    [[nodiscard]] bool has_slot() const {
+        const std::scoped_lock lock(line_.mu_);
+        return has_slot_;
+    }
+
+    Line& line_;
+    Line::Place place_;
+    bool has_slot_ = false; // under line_.mu_
+    Done called_;
+};
 
 Hive::Reservation::Reservation(Hive& hive, std::string worktree)
     : hive_(hive), worktree_(std::move(worktree)) {
@@ -454,7 +532,7 @@ Hive::Hive(asio::any_io_executor executor, HiveDeps deps, HiveSetup setup)
     : executor_(executor)
     , deps_(std::move(deps))
     , setup_(by_machine(std::move(setup)))
-    , gate_(executor, std::max<std::size_t>(1, setup_.width))
+    , line_(std::make_unique<Line>(std::max<std::size_t>(1, setup_.width)))
     , done_(executor, 1)
     , roles_(std::make_shared<const imports::RoleCatalog>(std::move(deps_.roles))) {
 }
@@ -799,6 +877,7 @@ Hive::await_report(std::shared_ptr<Member> member, std::shared_ptr<Awaited> awai
 
 asio::awaitable<void> Hive::run_beside(std::shared_ptr<Hive> self,
                                        std::shared_ptr<Member> member,
+                                       std::unique_ptr<Turn> turn,
                                        std::string brief,
                                        std::string parent,
                                        std::shared_ptr<void> held,
@@ -808,7 +887,7 @@ asio::awaitable<void> Hive::run_beside(std::shared_ptr<Hive> self,
     asio::co_spawn(member->agent->strand(), watch(self, member, parent, watching), asio::detached);
     Report report;
     try {
-        report = co_await self->run_member(member, std::move(brief));
+        report = co_await self->run_member(member, std::move(turn), std::move(brief));
     } catch (const std::exception& e) { // a fault of lol's own: this agent's end, not lol's
         report.text = std::format("agent {} failed inside lol: {}", member->name, e.what());
         self->rest(member);
@@ -1380,17 +1459,19 @@ Hive::spawn(const boost::json::object& args) {
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     // An advisor answers a hard question: the planner's (strongest) model.
-    member->models = deps_.staff.models_for(advises              ? std::string_view("plan")
-                                            : read_only || plans ? std::string_view(role)
-                                                                 : "worker");
-    if (const auto pick = arg_string(args, "model"); !pick.empty()) {
+    const auto kind = advises              ? std::string_view("plan")
+                      : read_only || plans ? std::string_view(role)
+                                           : std::string_view("worker");
+    const auto pick = arg_string(args, "model");
+    member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
+    if (!pick.empty() && pick != kStrong && pick != kCheap) {
         co_await deps_.staff.read_lists_for(pick);
-        const auto meant = deps_.staff.named(pick);
-        if (!meant) {
-            co_return std::unexpected(std::format("model {}: {}", pick, meant.error()));
+        auto job = deps_.staff.for_job(pick, kind);
+        if (!job) {
+            co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
         }
-        lead_with(member->models, meant->ref);
-        member->guess = meant->guessed ? meant->how + "\n" : std::string{};
+        lead_with(member->models, job->ref);
+        member->note = std::move(job->note);
     } else if (role_def != nullptr) {
         co_await use_role_model(*role_def, member->models);
     }
@@ -1469,6 +1550,9 @@ Hive::spawn(const boost::json::object& args) {
     if (!read_only && !plans) {
         deps_.staff.worked(member->models.front()); // whoever judges is of another family
     }
+    if (!plans) { // who plans, and for how much at most, is told as it begins
+        say_price(*member);
+    }
     co_return held;
 }
 
@@ -1483,24 +1567,34 @@ asio::awaitable<std::string> Hive::pr_report(std::shared_ptr<Member> member, std
         co_return body;
     }
     const auto sha = co_await head_of(member->cwd);
-    std::string prs;
-    bool landed = false;
-    for (const auto& e : deps_.ledger->entries()) {
-        if (same_commit(sha, e.head_sha)) {
-            prs += std::format("{}PR {}", prs.empty() ? "" : "\n", ledger_line(e));
-            landed = landed || e.state == "merged";
-        }
+    auto own = deps_.ledger->entries();
+    const auto elsewhere = [&](const PrEntry& e) { return !same_commit(sha, e.head_sha); };
+    const bool at_head = !std::ranges::all_of(own, elsewhere);
+    if (at_head) {
+        std::erase_if(own, elsewhere);
+    } else {
+        // The forge moves a head itself (its update button, `pr_write merge`), and the worktree has
+        // no such commit: then the last PR it opened, once.
+        std::erase_if(own, [&](const PrEntry& e) {
+            return e.by != member->name || e.number <= member->landed;
+        });
+        own.erase(own.begin(), own.end() - (own.empty() ? 0 : 1));
     }
-    if (landed) {
-        const std::scoped_lock lock(mu_);
-        member->hold.reset();
+    std::string prs;
+    for (const auto& e : own) {
+        prs += std::format("{}PR {}", prs.empty() ? "" : "\n", ledger_line(e));
+        if (e.state == "merged") {
+            const std::scoped_lock lock(mu_);
+            member->landed = e.number;
+            member->hold.reset();
+        }
     }
     if (prs.empty()) {
         co_return body; // no PR of its head: what it says is all there is
     }
     // Work left over (partial, blocked): the cause and what collided stay whole beside the PR.
     const auto status = status_line(body);
-    if (!status.starts_with("Status: done")) {
+    if (!at_head || outcome(body) != "done") { // or work that is in no PR yet
         co_return std::format("{}\n\n{}", prs, body);
     }
     // Done: its status line, and what lol itself noted (an audit, an unbacked claim), stay.
@@ -1562,8 +1656,8 @@ std::string Hive::close_mail(const Member& member) {
     return out;
 }
 
-asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, std::string brief) {
-    auto& gate = gate_;
+asio::awaitable<Hive::Report>
+Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std::string brief) {
     const auto not_started = [&](const std::string& why) {
         auto text = std::format("agent {} {}{}", member->name, why, close_mail(*member));
         rest(member);
@@ -1577,30 +1671,9 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     if (dropped()) {
         co_return not_started(kDropped);
     }
-    const auto [queued] = co_await gate.async_send( // a stop ends its wait
-        boost::system::error_code{},
-        asio::bind_cancellation_slot(member->leave_line.slot(),
-                                     asio::as_tuple(asio::use_awaitable)));
-    if (queued) {
-        co_return not_started(kDropped); // it holds no slot, so it gives none back
-    }
-
-    struct Slot {
-        Gate& gate;
-
-        explicit Slot(Gate& g) : gate(g) {}
-
-        Slot(const Slot&) = delete;
-        Slot& operator=(const Slot&) = delete;
-        Slot(Slot&&) = delete;
-        Slot& operator=(Slot&&) = delete;
-
-        ~Slot() {
-            gate.try_receive([](boost::system::error_code) {});
-        }
-    } slot{gate};
-
-    if (dropped()) { // just as its turn came: its files may be another's by now
+    // A stop ends its wait; one just as its turn came counts too: its files may be another's by
+    // now.
+    if (!co_await turn->comes(member->leave_line.slot()) || dropped()) {
         co_return not_started(kDropped);
     }
 
@@ -1685,8 +1758,12 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     // One that lol had to stop did not finish: main would take its slice for done.
     const bool ended =
         finished && finished->status == TurnEnd::Status::end_turn && !finished->stopped;
+    // `blocked` names a cause outside of it: a key, a collision.
+    bool passed = ended && (outcome(body) == "done" || outcome(body) == "blocked");
     if (ended && !member->read_only) {
-        body += unbacked(*member, body);
+        const auto rejected = unbacked(*member, body);
+        passed = passed && rejected.empty();
+        body += rejected;
     }
     body += unread;
 
@@ -1777,11 +1854,44 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
     {
         const std::scoped_lock lock(mu_);
         member->summary = std::string(utf8_prefix(report, kSummaryBytes));
+        member->ended = ended;
+        member->passed = passed;
+        member->reported = last_call();
     }
     rest(member);
     counted.reset(); // after it rests: a hive that runs nothing has nobody busy
     co_await evict_idle();
     co_return Report{std::move(report), ended};
+}
+
+bool Hive::failed_last(const Member& member) const {
+    if (deps_.commands == nullptr) {
+        return true; // not known counts
+    }
+    if (!member.ended) {
+        return false; // an Esc, or its model was gone: that says nothing of what it can do
+    }
+    if (!member.passed) {
+        return true;
+    }
+    // A test or a build of main's came out red since, or a reviewer found something.
+    if (std::ranges::any_of(
+            deps_.commands->last(CommandLog::kRecordsKept), [&](const CommandRecord& r) {
+                return r.seq > member.reported && r.agent == "main" && r.tool == "bash" &&
+                       r.exit_code != 0 && tools::is_heavy(r.command, {});
+            })) {
+        return true;
+    }
+    const std::scoped_lock lock(mu_);
+    return std::ranges::any_of(members_, [&](const auto& kv) {
+        const auto& m = *kv.second;
+        if (m.role != "review" || m.busy || m.finished < member.finished) {
+            return false;
+        }
+        const auto at = m.summary.find("Findings:");
+        return at != std::string::npos &&
+               !trim_chars(std::string_view{m.summary}.substr(at + 9), " ").starts_with("none");
+    });
 }
 
 void Hive::escalate(Member& member) {
@@ -1793,11 +1903,62 @@ void Hive::escalate(Member& member) {
     member.models = models;
     member.agent->use_models(models);
     deps_.staff.worked(models.front());
-    deps_.observer.on_notice(std::format("{} failed its check {} times on {}: {} takes over",
+    const auto price = deps_.staff.far_dearer(models.front());
+    deps_.observer.on_notice(std::format("{} failed its check {} times on {}: {} takes over{}",
                                          member.name,
                                          kFailedChecks,
                                          from,
-                                         models.front()));
+                                         models.front(),
+                                         price.empty() ? price : std::format(" ({})", price)));
+}
+
+asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<Member> member,
+                                                                std::string pick) {
+    if (pick.empty() || pick == kCheap) {
+        co_return std::expected<void, std::string>{}; // it stays where it is
+    }
+    auto models = member->models;
+    if (pick == kStrong) {
+        models = deps_.staff.strong();
+    } else {
+        co_await deps_.staff.read_lists_for(pick);
+        if (const auto meant = deps_.staff.named(pick);
+            meant && meant->ref == member->agent->model()) {
+            co_return std::expected<void, std::string>{};
+        }
+        auto job =
+            deps_.staff.for_job(pick, member->advises || member->plans ? "plan" : member->role);
+        if (!job) {
+            co_return std::unexpected(std::format("model {}: {}", pick, job.error()));
+        }
+        lead_with(models, job->ref);
+        member->note = std::move(job->note);
+    }
+    if (models.front() == member->agent->model()) {
+        co_return std::expected<void, std::string>{};
+    }
+    member->models = models;
+    if (!member->read_only && !member->plans) {
+        deps_.staff.worked(models.front());
+    }
+    member->agent->use_models(std::move(models));
+    say_price(*member);
+    co_return std::expected<void, std::string>{};
+}
+
+void Hive::say_price(const Member& member) {
+    const auto& model = member.models.front();
+    const auto price = deps_.staff.far_dearer(model);
+    if (price.empty()) {
+        return;
+    }
+    {
+        const std::scoped_lock lock(mu_);
+        if (!priced_.insert(model).second) {
+            return;
+        }
+    }
+    deps_.observer.on_notice(std::format("{} runs on {}: {}", member.name, model, price));
 }
 
 void Hive::merged(PrEntry entry) {
@@ -1898,12 +2059,19 @@ asio::awaitable<void> Hive::restack_each(const PrEntry& entry, const Worktrees::
         } else {
             auto done = co_await deps_.worktrees->restack(t.member->cwd, entry.base, merged);
             if (done && done->starts_with("not stacked")) {
-                if (same_commit(co_await head_of(t.member->cwd), entry.head_sha)) {
-                    const std::scoped_lock lock(mu_);
-                    for (const auto& [n, m] : members_) {
-                        if (m->worktree == worktree) {
-                            m->hold.reset(); // its own PR landed: pruning may have the worktree
-                        }
+                // By its head, or by who opened it: the forge may have moved the head.
+                bool landed = same_commit(co_await head_of(t.member->cwd), entry.head_sha);
+                std::vector<Member*> there;
+                const std::scoped_lock lock(mu_);
+                for (const auto& [n, m] : members_) {
+                    if (m->worktree == worktree) {
+                        landed = landed || n == entry.by;
+                        there.push_back(m.get());
+                    }
+                }
+                for (auto* m : there) {
+                    if (landed) {
+                        m->hold.reset(); // its own PR landed: pruning may have the worktree
                     }
                 }
                 continue;
@@ -2051,7 +2219,10 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         // Per call: a follow-up without `thinking` is back on the tier and role default.
         member->thinking = *thinking;
         member->agent->use_thinking(*thinking); // between its runs: it is not busy
-        if (++member->sent_back == kFailedChecks && !member->read_only) {
+        if (auto ok = co_await restaff(member, arg_string(call.args, "model")); !ok) {
+            co_return error(call, ok.error());
+        }
+        if (!member->read_only && failed_last(*member) && ++member->failed == kFailedChecks) {
             escalate(*member);
         }
     } else {
@@ -2073,7 +2244,8 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
 
     // Asked for, but the model will not get it (the router sends reasoning only to one that
     // reasons): said once, here.
-    auto notes = std::exchange(member->guess, {});
+    auto notes = std::exchange(member->note, {});
+    notes += notes.empty() ? "" : "\n";
     if (thinking->value_or(provider::Reasoning::off) != provider::Reasoning::off) {
         const auto& model = member->models.front();
         if (const auto limits = co_await deps_.model.limits(model); limits.reasons != true) {
@@ -2107,10 +2279,19 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
     const auto box = deps_.post.box(parent);
     auto held = box ? Mailbox::expect(box) : nullptr;
     const auto awaited = background ? nullptr : std::make_shared<Awaited>(executor_);
-    asio::co_spawn(
-        member->agent->strand(),
-        run_beside(shared_from_this(), member, std::move(brief), parent, std::move(held), awaited),
-        asio::detached);
+    // It takes its place in the line here, in main's order. A slice under way goes first: what is
+    // left of it waits longest, and its prompt cache goes cold. Then what others' slices hang on, a
+    // reader's findings or a plan; then the rest as main wrote them.
+    const int rank = !spawned ? 0 : member->read_only || member->plans ? 1 : 2;
+    asio::co_spawn(member->agent->strand(),
+                   run_beside(shared_from_this(),
+                              member,
+                              std::make_unique<Turn>(*line_, member->agent->strand(), rank),
+                              std::move(brief),
+                              parent,
+                              std::move(held),
+                              awaited),
+                   asio::detached);
     if (awaited) {
         if (auto report = co_await await_report(member, awaited, box.get())) {
             co_return CallOutcome{

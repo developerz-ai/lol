@@ -1,11 +1,13 @@
 // What keeps lol's own picks safe: main takes over from one that fails, and what picks dearer
 // than main spend is bounded. Models the user named pass through.
 
+#include "lol/agent/failover.hpp"
 #include "lol/app/staffed_model.hpp"
 
 #include "support/agent_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <map>
@@ -264,4 +266,93 @@ TEST_CASE("staffed model: a reply that was cut off is billed, and counts toward 
     }
     CHECK_THAT(rig.model.spent_above(), Catch::Matchers::WithinAbs(1.0, 1e-6));
     CHECK(rig.model.acting("r/smart", "plan") == "r/main");
+}
+
+TEST_CASE("staffed model: a pick that refuses the content leaves that agent to main, and stays",
+          "[app][staff]") {
+    // Failure first: "does not work here (HTTP 403)", and out for the whole run.
+    Rig rig;
+    auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.output_started = GENERATE(false, true);
+    refusal.provider = "r";
+    refusal.model = "cheap";
+    rig.hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    for (int i = 0; i < 2; ++i) { // what it refused is in each later request of that agent, too
+        CHECK(rig.ask("r/cheap", "worker:a").has_value());
+    }
+    CHECK(rig.ask("r/cheap", "worker:b").has_value());
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/main", "r/cheap"});
+    CHECK_FALSE(rig.staff.barred("r/cheap"));
+    REQUIRE(rig.notices.size() == 1);
+    CHECK(rig.notices[0].starts_with("r/cheap: refused the content"));
+    CHECK(rig.notices[0].ends_with(": worker:a goes on with r/main"));
+    rig.model.begin_run();
+    CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap");
+}
+
+TEST_CASE("staffed model: main is not asked again for what it has just refused in a pick's place",
+          "[app][staff]") {
+    // The agent's list is the pick, then main, who has stood in for it already. Failure first: the
+    // same request went to main twice, and was billed twice.
+    Rig rig;
+    for (const auto* model : {"cheap", "main"}) {
+        auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+        refusal.provider = "r";
+        refusal.model = model;
+        rig.hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    }
+    provider::Request request;
+    request.agent = "worker:a";
+    std::vector<std::string> switched;
+    const auto reply = run_co(
+        [](app::StaffedModel& m, provider::Request& req, std::vector<std::string>& to)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            provider::NullSink sink;
+            co_return co_await stream_through(
+                m, req, sink, {"r/cheap", "r/main"}, nullptr, [&to](auto, auto next, const auto&) {
+                    to.emplace_back(next);
+                });
+        },
+        rig.model,
+        request,
+        switched);
+    CHECK_FALSE(reply.has_value());
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main"});
+    CHECK(switched.empty());
+}
+
+TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
+          "[app][staff]") {
+    struct Restarts final : provider::EventSink {
+        int restarts = 0;
+
+        void on_event(const provider::StreamEvent& /*event*/) override {}
+
+        void on_restart() override { ++restarts; }
+    };
+
+    FakeProvider hub;
+    RecordingObserver observer;
+    auto refusal = fake_error(200, R"({"error":{"code":"content_filter","message":"no"}})");
+    refusal.kind = provider::ErrorKind::stream;
+    refusal.output_started = true;
+    hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
+    hub.push(say("ok"));
+    provider::Request request;
+    Restarts sink;
+    const auto reply = run_co(
+        [](FakeProvider& m, provider::Request& req, Restarts& out, Observer& told)
+            -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+            co_return co_await stream_through(
+                m, req, out, {"r/a", "r/b", "r/c"}, nullptr, failover_notice(told));
+        },
+        hub,
+        request,
+        sink,
+        observer);
+    CHECK(reply.has_value());
+    CHECK(sink.restarts == 1); // a 503 had shown nothing
+    CHECK(observer.notices ==
+          Refs{"▶ failover: r/a → r/b (content refused)", "▶ failover: r/b → r/c (503)"});
 }

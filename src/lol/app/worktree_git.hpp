@@ -93,9 +93,9 @@ base_ref(const std::filesystem::path& root, const std::string& named, const RunC
 // Did the branch ever get a commit of its own? Its reflog has the creation, then one entry per
 // commit, merge or reset: a single entry is a branch made and never worked on, whose head is an
 // ancestor of the base only because it was cut from it.
-[[nodiscard]] bool has_own_commits(const std::filesystem::path& tree,
-                                   const std::string& branch,
-                                   const RunCommand& run);
+enum class Begun { no, yes, unknown }; // unknown: no reflog to tell
+[[nodiscard]] Begun
+work_begun(const std::filesystem::path& tree, const std::string& branch, const RunCommand& run);
 
 // A commit made on no branch: in this worktree's own history of HEAD (its reflog, which goes with
 // it), in no ref's and not in its branch's. What a rebase made on its way is not one.

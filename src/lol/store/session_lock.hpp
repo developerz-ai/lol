@@ -1,9 +1,11 @@
 #pragma once
 
+#include "lol/os/fd.hpp"
 #include "lol/store/error.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <vector>
 
 namespace lol::store {
 
@@ -22,11 +24,16 @@ public:
     // takes nothing). Retention asks it so a window idle in a long tool call keeps its session.
     [[nodiscard]] static bool held(const std::filesystem::path& locks_dir, std::int64_t session_id);
 
+    // The ids of all sessions held right now, lowest first. It looks at the lock files, of which
+    // there are a few, however many sessions lol.db has.
+    [[nodiscard]] static Result<std::vector<std::int64_t>>
+    all_held(const std::filesystem::path& locks_dir);
+
     // Whether this process is the one that holds the session (the pid in its file is ours).
     [[nodiscard]] static bool held_by_me(const std::filesystem::path& locks_dir,
                                          std::int64_t session_id);
 
-    SessionLock(SessionLock&& other) noexcept;
+    SessionLock(SessionLock&&) noexcept = default;
     SessionLock& operator=(SessionLock&&) = delete;
     SessionLock(const SessionLock&) = delete;
     SessionLock& operator=(const SessionLock&) = delete;
@@ -35,9 +42,9 @@ public:
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
 
 private:
-    SessionLock(std::filesystem::path path, int fd);
+    SessionLock(std::filesystem::path path, os::Fd fd);
     std::filesystem::path path_;
-    int fd_;
+    os::Fd fd_; // empty once moved from
 };
 
 } // namespace lol::store

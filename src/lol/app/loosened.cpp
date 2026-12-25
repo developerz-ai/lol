@@ -246,7 +246,7 @@ int rank(std::string_view what) {
 
 } // namespace
 
-std::string by_file(std::string_view rows) {
+std::string by_file(std::string_view rows, std::size_t most) {
     struct Kind {
         std::string_view what;
         std::string_view line; // `:5`, of the first; empty for a whole file
@@ -295,6 +295,14 @@ std::string by_file(std::string_view rows) {
         std::ranges::stable_sort(file.kinds, {}, worst);
     }
     std::ranges::stable_sort(files, {}, [&](const File& f) { return worst(f.kinds.front()); });
+    if (files.size() > most) {
+        rest = std::format("- … and {} more file{}{}{}",
+                           files.size() - most,
+                           files.size() - most == 1 ? "" : "s",
+                           rest.empty() ? "" : "\n",
+                           rest);
+        files.resize(most);
+    }
     std::string out;
     for (const auto& file : files) {
         const auto line = file.kinds.front().line;

@@ -240,7 +240,7 @@ TEST_CASE("update installs a newer release atomically", "[update]") {
     const auto& updated = std::get<Updated>(*r);
     CHECK(updated.from == "0.1.0");
     CHECK(updated.to == "0.2.0");
-    CHECK(describe(*r) == "lol 0.1.0 → 0.2.0\n## What's changed\n* feat: faster\n");
+    CHECK(describe(*r) == "lol 0.1.0 → 0.2.0\n## What's changed\n\n* feat: faster\n");
     CHECK(test::read_file(f.exe) == release.binary);
     CHECK(test::listing(f.dir) == std::vector<std::string>{"lol"});
     const auto perms = std::filesystem::status(f.exe).permissions();

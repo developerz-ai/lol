@@ -52,7 +52,11 @@ bool hides_a_check(const Parsed& line, const std::function<bool(const Words&)>& 
            (told < 2 || !line.pipes(told - 2))) {
         --told;
     }
-    return std::ranges::any_of(line.commands | std::views::take(told), is_check);
+    return std::ranges::any_of(line.commands | std::views::take(told), [&](Words words) {
+        words.erase(words.begin(),
+                    words.begin() + static_cast<std::ptrdiff_t>(guards::command_index(words)));
+        return !words.empty() && is_check(words);
+    });
 }
 
 // `npx`, `A=` for an assignment; what the row could not hold is `command`, and so is `> file`.

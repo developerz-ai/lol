@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -141,7 +140,13 @@ public:
 private:
     Roots roots_;
     tools::FileWatch watch_;
-    std::map<std::string, std::uint64_t> shown_; // path → hash of the text the model has of it
+
+    struct Shown {
+        std::string path;
+        std::uint64_t text = 0; // its hash; 0: the model has no text of it
+    };
+
+    std::vector<Shown> shown_;
 };
 
 struct CommandDef {

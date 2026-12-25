@@ -22,7 +22,9 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
     ledger.upsert({.number = 3, .state = "open"});
     ledger.upsert({.number = 7, .head_sha = "abc1234def", .ci = "pending"});
     ledger.upsert({.number = 7, .head_sha = "fff9999aaa", .ci = "green"}); // pushed again
-    ledger.upsert({.number = 7, .state = "merged", .merged_at = "2026-12-18T10:00:00Z"});
+    ledger.upsert({.number = 7, .by = "worker:a"});
+    ledger.upsert(
+        {.number = 7, .state = "merged", .merged_at = "2026-12-18T10:00:00Z", .by = "main"});
     ledger.upsert({.number = 7, .state = "merged"});
     ledger.upsert({.number = 0, .state = "merged"}); // names no PR
     CHECK(merged == std::vector<int>{7});
@@ -33,6 +35,7 @@ TEST_CASE("ledger: upsert merges what each tool saw, and a merge is announced on
     CHECK(e.base == "main");
     CHECK(e.head_sha == "fff9999aaa");
     CHECK(e.gate_cmd == "bin/check");
+    CHECK(e.by == "worker:a"); // who opened it, whoever merges it
     CHECK(e.review_round == 1);
     CHECK(e.gate_sha == "abc1234def"); // the head it was opened with
     // Pushed since without a new gate: the old pass proves the old head only.
@@ -54,7 +57,8 @@ TEST_CASE("ledger: it survives run_json, and what does not parse is left out", "
               .head_sha = "abc",
               .state = "open",
               .gate_exit = 2,
-              .dependents = {6, 7}};
+              .dependents = {6, 7},
+              .by = "worker:a"};
     e.reviews.push_back({.head_sha = "abc", .reviewer_model = "m", .findings = 3, .open = 1});
     const auto json = to_json({e});
     auto back = pr_entries_from(boost::json::parse(boost::json::serialize(json)));

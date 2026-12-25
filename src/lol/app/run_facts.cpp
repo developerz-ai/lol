@@ -858,6 +858,7 @@ std::vector<agent::PrEntry> RunFacts::prs_acted_locked(const Pending& pending,
             entry->merged_at = now_iso();
         } else if (did == PrAct::Did::opened) {
             entry = with_gate_locked(pending.agent, std::move(*entry));
+            entry->by = pending.agent;
         }
         if (did != PrAct::Did::asked) {
             note_pr_locked(entry->number, did == PrAct::Did::merged);

@@ -910,8 +910,14 @@ TEST_CASE("install.sh takes its files along when its terminal is closed", "[upda
     const auto tmpdir = f.tmp.path() / "tmpdir";
     std::filesystem::create_directory(tmpdir);
     std::filesystem::permissions(tmpdir, std::filesystem::perms::owner_all);
-    // curl runs in a $(...) of the installer's: its parent's parent is the installer.
-    f.fake("curl", "kill -HUP \"$(/bin/ps -o ppid= -p $PPID | /usr/bin/tr -d ' ')\"; exit 1");
+    // curl's parent is the installer, or a $(...) of it: the outer one that runs this script.
+    f.fake("curl",
+           std::format("up=$(/bin/ps -o ppid= -p $PPID | tr -d ' ')\n"
+                       "case $(/bin/ps -o args= -p \"$up\") in\n"
+                       "*'{}'*) kill -HUP \"$up\" ;;\n"
+                       "*) kill -HUP $PPID ;;\n"
+                       "esac\nexit 1",
+                       f.script.string()));
     CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1", "TMPDIR=" + tmpdir.string()}) != 0);
     INFO(f.output());
     CHECK(f.output().contains("downloading"));

@@ -990,7 +990,7 @@ std::vector<tools::Watched> skill_paths(const Roots& roots) {
 InstructionEdits::InstructionEdits(const Roots& roots, const InstructionSet& set)
     : roots_(roots), watch_(instruction_files(roots, set)) {
     for (const auto& one : set.always()) {
-        shown_.insert_or_assign(one.path, fnv1a(one.body));
+        shown_.push_back({.path = one.path, .text = fnv1a(one.body)});
     }
 }
 
@@ -998,7 +998,11 @@ std::vector<std::string> InstructionEdits::reminders() {
     std::vector<std::string> out;
     for (const auto& path : watch_.changed()) {
         const auto shown = path.string();
-        const auto had = shown_.extract(shown); // back in once it is told
+        auto known = std::ranges::find(shown_, shown, &Shown::path);
+        if (known == shown_.end()) {
+            known = shown_.insert(known, {.path = shown});
+        }
+        const auto had = std::exchange(known->text, 0); // set again once it is told
         if (is_dir(path)) {
             out.push_back(std::format(
                 "the instruction files in {} changed since this run began; read them: they apply "
@@ -1032,9 +1036,8 @@ std::vector<std::string> InstructionEdits::reminders() {
             continue;
         }
         std::set<std::uint64_t> alone; // as discovery took it, but for what another file said first
-        const auto now = fnv1a(dedup_paragraphs(*text, alone));
-        shown_.insert_or_assign(shown, now);
-        if (!had.empty() && had.mapped() == now) {
+        known->text = fnv1a(dedup_paragraphs(*text, alone));
+        if (known->text == had) {
             continue;
         }
         out.push_back(std::format(

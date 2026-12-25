@@ -248,7 +248,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          key: vcpkg-${{ matrix.cc }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
           restore-keys: vcpkg-${{ matrix.cc }}-
       # This PR's (or branch's) newest entry first, then main's: a PR may restore its base's caches. A
       # leg that has none yet starts from another one's of its compiler.
@@ -836,7 +836,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-clang-19-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**') }}
+          key: vcpkg-clang-19-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/**') }}
           restore-keys: vcpkg-clang-19-
       # Its own objects: fuzzing instruments all of lol for coverage. One part saves them for all.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

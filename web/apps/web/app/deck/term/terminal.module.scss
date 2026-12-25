@@ -58,11 +58,9 @@
   }
 }
 
+// Below the last rows and not over them: they tell why it is over.
 .over {
-  position: absolute;
-  inset-inline: 0;
-  inset-block-end: var(--term-below);
-  z-index: t.z(raised);
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

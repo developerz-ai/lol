@@ -11,14 +11,14 @@ width 100
  \e[36m●\e[39m \e[36manalysis  \e[39m   \e[35mglm\e[39m                        running goldens and incremental-fa…\e[2m   22m   187k\e[22m
  \e[32m✓\e[39m \e[32mci        \e[39m   \e[35mglm\e[39m                        \e[2mdone: ASan 6 shards, macOS nightly \e[22m\e[2m   26m   201k\e[22m
 width 60
- \e[36m●\e[39m \e[36mgraph-lite\e[39m   \e[2mwork/\e[22m\e[35mclaude-opus-5-5\e[39m\e[2m[1m]\e[22m       \e[2m   27m   239k\e[22m
- \e[36m●\e[39m \e[36mengine    \e[39m   \e[35mglm\e[39m                            \e[2m   26m   217k\e[22m
- \e[33m◐\e[39m \e[35mmcp       \e[39m   \e[35mglm\e[39m                            \e[2m   23m   188k\e[22m
- \e[36m●\e[39m \e[36manalysis  \e[39m   \e[35mglm\e[39m                            \e[2m   22m   187k\e[22m
- \e[32m✓\e[39m \e[32mci        \e[39m   \e[35mglm\e[39m                            \e[2m   26m   201k\e[22m
+ \e[36m●\e[39m \e[36mgraph-lite\e[39m   checking huge page grants      \e[2m   27m   239k\e[22m
+ \e[36m●\e[39m \e[36mengine    \e[39m   generating goldens for engine_…\e[2m   26m   217k\e[22m
+ \e[33m◐\e[39m \e[35mmcp       \e[39m   waiting: build blocked on grap…\e[2m   23m   188k\e[22m
+ \e[36m●\e[39m \e[36manalysis  \e[39m   running goldens and incrementa…\e[2m   22m   187k\e[22m
+ \e[32m✓\e[39m \e[32mci        \e[39m   \e[2mdone: ASan 6 shards, macOS nig…\e[22m\e[2m   26m   201k\e[22m
 width 30
- \e[36m●\e[39m \e[36mgraph-lite\e[39m
- \e[36m●\e[39m \e[36mengine\e[39m
- \e[33m◐\e[39m \e[35mmcp\e[39m
- \e[36m●\e[39m \e[36manalysis\e[39m
- \e[32m✓\e[39m \e[32mci\e[39m
+ \e[36m●\e[39m \e[36mgraph-lite    \e[39m\e[2m   27m   239k\e[22m
+ \e[36m●\e[39m \e[36mengine        \e[39m\e[2m   26m   217k\e[22m
+ \e[33m◐\e[39m \e[35mmcp           \e[39m\e[2m   23m   188k\e[22m
+ \e[36m●\e[39m \e[36manalysis      \e[39m\e[2m   22m   187k\e[22m
+ \e[32m✓\e[39m \e[32mci            \e[39m\e[2m   26m   201k\e[22m

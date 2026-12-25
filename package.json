@@ -4,7 +4,7 @@
   "type": "module",
   "description": "The bin/ scripts' logic: Bun + TypeScript, dev tooling only (nothing ships in lol)",
   "scripts": {
-    "test": "bun test scripts",
+    "test": "bun test --parallel --timeout 30000 scripts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "biome check scripts"
   },

@@ -104,6 +104,13 @@ std::string not_text(const std::filesystem::path& path, std::string_view head, s
                            path.string(),
                            (path.parent_path() / path.stem()).string());
     }
+    if (head.starts_with("\xFF\xFE") || head.starts_with("\xFE\xFF")) {
+        return std::format("{} is UTF-16 text ({} bytes); not shown, `iconv -f UTF-16 -t UTF-8 {}` "
+                           "prints it",
+                           path.string(),
+                           size,
+                           path.string());
+    }
     return std::format("{} is a binary file ({} bytes); not shown", path.string(), size);
 }
 
@@ -227,8 +234,8 @@ image_result(const std::filesystem::path& path, std::string_view type, std::stri
 }
 
 // "did you mean" for a path that does not exist: the nearest existing path (near.hpp).
-std::string missing(const std::filesystem::path& path) {
-    if (const auto near = nearest_path(path)) {
+std::string missing(const std::filesystem::path& path, const std::filesystem::path& cwd) {
+    if (const auto near = nearest_path(path, cwd)) {
         return std::format("{} does not exist; did you mean {}?", path.string(), near->string());
     }
     return std::format("{} does not exist", path.string());
@@ -237,10 +244,10 @@ std::string missing(const std::filesystem::path& path) {
 ToolResult listing(const std::filesystem::path& dir) {
     std::error_code ec;
     std::vector<std::string> names;
-    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-        auto name = e.path().filename().string();
-        std::error_code tec;
-        if (e.is_directory(tec) && !e.is_symlink(tec)) {
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        auto name = it->path().filename().string();
+        std::error_code unknown;
+        if (it->symlink_status(unknown).type() == std::filesystem::file_type::directory) {
             name += '/';
         }
         names.push_back(std::move(name));
@@ -665,37 +672,18 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                               "{}\n{}\n{}", ctx.repo_root.string(), range, path.string())));
 
     // Written whole to a file of this call's own, then renamed in: a concurrent read of the same
-    // diff only ever sees a complete file. Created 0600 here (a patch may hold private lines) and
-    // owned by this frame: a failed or cancelled call leaves nothing behind.
-    struct OwnedTemp {
-        std::string path;
-        OwnedTemp() = default;
-        OwnedTemp(const OwnedTemp&) = delete;
-        OwnedTemp& operator=(const OwnedTemp&) = delete;
-        OwnedTemp(OwnedTemp&&) = delete;
-        OwnedTemp& operator=(OwnedTemp&&) = delete;
-
-        ~OwnedTemp() {
-            if (!path.empty()) {
-                (void)::unlink(path.c_str());
-            }
-        }
-    };
-
-    OwnedTemp temp;
-    {
-        std::string name = saved.string() + ".XXXXXX";
-        const int fd = ::mkostemp(name.data(), O_CLOEXEC); // mode 0600, whatever the umask
-        if (fd < 0) {
-            co_return fail(std::format("{}: {}", name, std::generic_category().message(errno)));
-        }
-        (void)::close(fd);
-        temp.path = std::move(name);
+    // diff only ever sees a complete file. Mode 0600 whatever the umask: a patch may hold private
+    // lines.
+    std::string name = saved.string() + ".XXXXXX";
+    if (!UniqueFd(::mkostemp(name.data(), O_CLOEXEC))) {
+        co_return fail(std::format("{}: {}", name, std::generic_category().message(errno)));
     }
+    TempFile temp(std::move(name));
     static constexpr std::string_view kDiffToFile =
         R"(exec git diff --no-color --no-ext-diff "$1" -- "$2" > "$3")";
     auto spec = git_spec(
-        ctx, {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), temp.path});
+        ctx,
+        {"sh", "-c", std::string(kDiffToFile), "sh", range, path.string(), temp.path().string()});
     auto out = co_await run_command(std::move(spec), 64UZ * 1024, kGitDeadline);
     if (!out) {
         co_return fail(out.error());
@@ -707,11 +695,11 @@ read_diff(const Args& args, Ctx& ctx, std::string range, std::int64_t offset, st
                                    out->exit_code,
                                    out->err));
     }
-    if (::rename(temp.path.c_str(), saved.c_str()) != 0) {
+    if (::rename(temp.path().c_str(), saved.c_str()) != 0) {
         co_return fail(
             std::format("{}: {}", saved.string(), std::generic_category().message(errno)));
     }
-    temp.path.clear(); // renamed in: no longer ours to remove
+    temp.keep();
     const auto header =
         std::format("diff {} -- {} (saved to {}):\n", range, path.string(), saved.string());
     if (std::filesystem::file_size(saved, ec) == 0 && !ec) {
@@ -817,7 +805,7 @@ boost::asio::awaitable<ToolResult> run_read(const Args& args, Ctx& ctx) {
     std::error_code ec;
     const auto status = std::filesystem::status(path, ec);
     if (!std::filesystem::exists(status)) {
-        co_return fail(missing(path));
+        co_return fail(missing(path, ctx.cwd));
     }
     if (std::filesystem::is_directory(status)) {
         co_return listing(path);

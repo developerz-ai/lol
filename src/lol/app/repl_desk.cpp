@@ -285,6 +285,7 @@ void ReplDesk::submit(ui::Input input) {
     if (link_ != nullptr) {
         link_->say(typed_text(input));
     }
+    session_.typed(input.pieces); // none for argv's prompt: run_session() stored it
     switch (input.kind) {
     case K::shell:
         shell(input.text);
@@ -1102,14 +1103,14 @@ std::optional<std::size_t> ReplDesk::choose(std::string title,
         say(keys.error().message);
         return std::nullopt;
     }
-    set_picking(true);
     ui::Choice choice{std::move(title), std::move(ends), std::move(options), now};
     // A question of main's waits only so long: the slider must not hide it.
-    const auto picked = ui::run_choice(screen_, **keys, choice, style_, [this] {
-        return picks_.waiting() > 0 || wanted_elsewhere();
-    });
-    screen_.set_frame({});
-    set_picking(false);
+    const auto picked = [&] {
+        const Picking mine{*this};
+        return ui::run_choice(screen_, **keys, choice, style_, [this] {
+            return picks_.waiting() > 0 || wanted_elsewhere();
+        });
+    }();
     if (!picked && picked.error().code != ui::Code::cancelled) {
         say(picked.error().message);
     }
@@ -1172,11 +1173,8 @@ std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(ModelListing list
         return std::unexpected(std::move(keys.error()));
     }
     LeavingKeys leaving(**keys, [this] { return wanted_elsewhere(); });
-    set_picking(true);
-    auto picked = ui::run_model_picker(screen_, leaving, choices, sources, style_);
-    screen_.set_frame({});
-    set_picking(false);
-    return picked;
+    const Picking mine{*this};
+    return ui::run_model_picker(screen_, leaving, choices, sources, style_);
 }
 
 void ReplDesk::set_picking(bool on) {
@@ -1205,10 +1203,11 @@ void ReplDesk::resume(const std::string& args) {
         }
         --index;
     } else if (recent->size() > 1) {
-        set_picking(true);
-        const auto picked =
-            pick_session(screen_, style_, *recent, {}, [this] { return wanted_elsewhere(); });
-        set_picking(false);
+        const auto picked = [&] {
+            const Picking mine{*this};
+            return pick_session(
+                screen_, style_, *recent, {}, [this] { return wanted_elsewhere(); });
+        }();
         if (!picked) {
             say("/resume: " + picked.error().message);
             return;

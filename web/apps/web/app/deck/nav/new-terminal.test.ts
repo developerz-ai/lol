@@ -13,7 +13,9 @@ const SESSIONS = [
   session('r/3', { kind: 'shell', box: 'r/b', dir: '/etc' }),
 ];
 
-const deck = (states: Readonly<Record<string, Box['state']>> = { 'r/a': 'online', 'r/b': 'online' }) => ({
+const deck = (
+  states: Readonly<Record<string, Box['state']>> = { 'r/a': 'online', 'r/b': 'online' },
+) => ({
   session: (id: string) => SESSIONS.find((each) => each.id === id),
   box: (id: string) => ({ state: states[id] }) as Box,
   boxIds: () => Object.keys(states),

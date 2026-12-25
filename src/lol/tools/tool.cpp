@@ -163,6 +163,7 @@ constexpr std::array kArgAliases{
 constexpr std::array kValueAliases{
     Alias{"completed", "done"},
     Alias{"cancelled", "dropped"},
+    Alias{"mobile", "phone"},
 };
 
 // Arguments other harnesses send that lol has no use for, on a tool whose schema has `instead`:
@@ -844,6 +845,43 @@ repair(const Registry& registry, std::string_view name, const json::value& raw_a
     return Repaired{.tool = *tool, .args = std::move(args->args), .note = std::move(args->note)};
 }
 
+namespace {
+
+// web's `look` as models send it: true, a list of sizes, or the address, which belongs into `urls`.
+void repair_look(json::object& args) {
+    const auto* look = args.if_contains("look");
+    if (look == nullptr) {
+        return;
+    }
+    if (look->is_bool()) {
+        if (look->get_bool()) {
+            args["look"] = "desktop";
+        } else {
+            args.erase("look");
+        }
+        return;
+    }
+    if (const auto* sizes = look->if_array(); sizes != nullptr && !sizes->empty()) {
+        args["look"] = sizes->size() == 1 ? sizes->front() : json::value("both");
+        return;
+    }
+    const auto* text = look->if_string();
+    if (text == nullptr || text->find_first_of(".:/") == json::string::npos) {
+        return;
+    }
+    json::value address = *text;
+    args["look"] = "desktop";
+    auto* urls = args.if_contains("urls");
+    if (urls == nullptr) {
+        args["urls"] = json::array{std::move(address)};
+    } else if (auto* list = urls->if_array();
+               list != nullptr && !std::ranges::contains(*list, address)) {
+        list->push_back(std::move(address));
+    }
+}
+
+} // namespace
+
 std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::value& raw_args) {
     json::value v = raw_args;
     if (v.is_string()) {
@@ -892,6 +930,9 @@ std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::
         }
     }
     auto args = coerce_object(std::move(raw), t.schema);
+    if (t.name == "web") {
+        repair_look(args);
+    }
     if (auto valid = validate(t.schema, args); !valid) {
         return std::unexpected(corrected(t, valid.error(), json::value(args)));
     }

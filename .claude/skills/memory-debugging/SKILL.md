@@ -14,6 +14,8 @@ description: "Use for a leak, crash, segfault, data race, UB, sanitizer report, 
 | growth over a long run | soak | `bin/soak --steps 3000`: RSS, fds and lol.db must stop growing |
 | RSS budget | bench | `heavy bench/run.sh` (budgets: `bench/budgets.json`, the `perf-budgets` skill) |
 
+The `cmake` and `ctest` lines above need `export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}` once in the shell; the `bin/` scripts find it themselves.
+
 ## Rules
 1. Reproduce with a test first; it must fail under the sanitizer before the fix.
 2. The fix is ownership (RAII, an arena, `unique_ptr` with a deleter), never a manual free in business code.

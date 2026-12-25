@@ -15,7 +15,7 @@ The logic is Bun TypeScript in `scripts/` (tests beside each module); `bin/*` ar
 
 | When | Run |
 |---|---|
-| a session starts, or a build fails for no reason in the diff | `bin/doctor` (`--prune` drops worktrees whose PR merged, keeping any branch whose commits are nowhere else) |
+| a session starts, or a build fails for no reason in the diff | `bin/doctor` (`--prune` drops worktrees whose PR merged, keeping any branch whose commits are nowhere else, old run logs and unused caches) |
 | while editing | `bin/test --changed` (or `bin/test -L <module>`) |
 | before pushing | `bin/check <paths you touched>` (79 = pass) |
 | CI red on one leg | `bin/ci <leg>` reproduces it exactly; the job's last lines list every failing file |

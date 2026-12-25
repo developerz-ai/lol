@@ -207,6 +207,9 @@ describe('Steps', () => {
   });
 
   test('a step in a terminal shows how far it is, then leaves one line; to a pipe it is silent', async () => {
+    // The command goes on when its first line was on the screen, however slow the machine is.
+    const drew = join(root, 'drew');
+    const command = `echo "[1/2] a.cpp"; until [ -e '${drew}' ]; do sleep 0.02; done; echo "[2/2] b.cpp"`;
     const said = async (columns: number): Promise<string> => {
       const text: string[] = [];
       const s = new Steps({
@@ -214,14 +217,17 @@ describe('Steps', () => {
         root,
         run,
         env: { LOL_LOGS: join(root, 'progress') },
-        write: (t) => text.push(t),
+        write: (t) => {
+          text.push(t);
+          if (t.includes('a.cpp')) writeFileSync(drew, '');
+        },
         columns,
       });
-      await s.step('build', ['sh', '-c', 'echo "[1/2] a.cpp"; sleep 0.4; echo "[2/2] b.cpp"']);
+      await s.step('build', ['sh', '-c', command]);
       return text.join('');
     };
     const drawn = (await said(80)).replaceAll('\r\x1b[K', '<');
-    expect(drawn).toMatch(/^< {2}build 0s · \[1\/2\] a\.cpp.*< {2}build 0s\n$/);
+    expect(drawn).toMatch(/^< {2}build \d+s · \[1\/2\] a\.cpp.*< {2}build \d+s\n$/);
     expect(await said(0)).toBe('');
     expect(readFileSync(join(root, 'progress/01-build.log'), 'utf8')).toContain('[2/2] b.cpp');
   });

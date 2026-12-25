@@ -160,6 +160,7 @@ namespace {
 struct NoteLine {
     std::string_view text;
     bool starts_block; // a heading, a list item, or the first line after a blank one
+    bool after_blank;
 };
 
 bool is_heading(std::string_view line) {
@@ -191,7 +192,9 @@ std::string notes_head(std::string_view notes, std::size_t max_lines, std::strin
         }
         // An indented line after a blank one continues the list item above it.
         const bool paragraph = after_blank && !line.starts_with(' ') && !line.starts_with('\t');
-        lines.push_back({line, paragraph || is_heading(line) || is_list_item(line)});
+        lines.push_back({.text = line,
+                         .starts_block = paragraph || is_heading(line) || is_list_item(line),
+                         .after_blank = after_blank});
         after_blank = false;
     }
     std::size_t keep = lines.size();
@@ -211,11 +214,12 @@ std::string notes_head(std::string_view notes, std::size_t max_lines, std::strin
     }
     std::string out;
     for (std::size_t i = 0; i < keep; ++i) {
+        out += lines[i].after_blank && i > 0 ? "\n" : ""; // markdown still: a blank line means one
         out += lines[i].text;
         out += '\n';
     }
     if (keep < lines.size()) {
-        out += std::format("…full notes: {}\n", page);
+        out += std::format("\n…full notes: {}\n", page);
     }
     return out;
 }

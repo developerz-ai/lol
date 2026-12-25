@@ -75,10 +75,12 @@ Steps of 4 px (`t.space(1…16)`). Inside a group 4 to 8, between groups 16 to 2
 
 | From | Shape |
 |---|---|
-| 0 | one column, header with the way back, bar with Servers, Switch, New task at the bottom; a task's page has its composer there instead |
-| `md` 768 | sidebar with every server and its tasks; dialogs instead of sheets |
+| 0 | one column, header with the way back, bar with Servers, Switch, Terminal, New task at the bottom; a task's page has its composer there instead. A server folds here as in the sidebar; every terminal is a tab |
+| `md` 768 | sidebar with every server, its tasks and terminals, or folded to a rail of icons; terminals side by side; dialogs instead of sheets |
 | `lg` 1024 | a server's block has two columns: its meters, its tasks; a task is one line instead of two |
-| `xl` 1280 | a task's page gets its rail; a server's page two columns |
+| `xl` 1280 | a server's page gets two columns |
+
+A task's rail goes by the room of its own pane, 976 px, and not by the window: a terminal may stand beside it.
 
 The same places at every width. Heights in `dvh`; everything at an edge adds `t.safe-area-inset`. A page scrolls in `main`, never sideways; a long name is cut with its whole text in `title`.
 
@@ -88,9 +90,9 @@ The same places at every width. Heights in `dvh`; everything at an edge adds `t.
 
 Everything has them: hover (only `hover: hover`), pressed (1 px down), focus-visible, disabled (45 %), busy (a ring over the faded words, keeps place and focus), empty (which nothing it is, and the next step), refused (`<Trouble>`: the relay's words and its fix).
 
-- **Old data is shown, not hidden**: after a reload or offline the last known state is on screen at once, its age in words, its figures grey. No spinner over a page that knows something, no skeleton.
+- **Old data is shown, not hidden**: after a reload or offline the last known state is on screen at once, its age in words, its figures grey. No spinner over a page that knows something, no skeleton. A page that wakes with its laptop connects at once and says nothing of it unless that fails.
 - **A problem stands where the thing is**: an offline server in its block, a lost relay as one line on top. A toast only for what has no place, three at a time, the rest in line.
-- **What cannot be taken back is asked once more**, in a dialog (`Confirm`) that names the thing, says what is lost and has the focus on the way out: ending a task or a terminal, taking off a server, a relay or a provider, a new key, the account, a server or a relay that shows another identity than before. It closes when it is done; when it is refused it stays, with the reason.
+- **What cannot be taken back is asked once more**, in a dialog (`Confirm`) that names the thing, says what is lost and has the focus on the way out: ending a task, or a terminal in which something runs, taking off a server, a relay or a provider, a new key, the account, a server or a relay that shows another identity than before. It closes when it is done; when it is refused it stays, with the reason.
 
 ## Motion
 
@@ -109,6 +111,7 @@ They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does 
 | `SelectField`, `Choice` (`Radio`, segmented), `Switch` | kit | the chosen part is shaded, not filled: it is not the button |
 | `TextField` | ours | the kit's `Field` makes the input anew when an error appears: focus and typed text are gone |
 | `Tabs` | ours | the kit's makes every panel anew when a tab is added: a second terminal would end the first |
+| the panes (`term/panes.tsx`) | ours | placed by four shares each, in one flat list: a split, a close or a drag moves boxes and makes no terminal anew. The one with the keys has a line of ink on top, the line between two is a hairline with room around it for a hand |
 | `Empty` | ours | the kit's is a dashed card in the middle, with words as a string only |
 | `CopyCode` | ours | marks the text when the clipboard refuses; the kit's says nothing |
 | the switcher | ours | reads out the row that is picked, and shows the state of a task in it |

@@ -1240,6 +1240,63 @@ TEST_CASE("task: a model version main made up is the family the user named, and 
     CHECK_FALSE(out.substr(out.find("\n--\n")).contains("no version"));
 }
 
+TEST_CASE("task: a model far dearer than main is told of with its price, or not taken",
+          "[agent][subagents][staff]") {
+    Hive_ h;
+    h.staff.main_is("main-m");
+    h.staff.offer({.main = Pick{.ref = "main-m", .family = "main", .score = {}, .price = 0.4},
+                   .plan = "smart-m",
+                   .worker = "cheap-m",
+                   .explore = "cheap-m",
+                   .compact = "cheap-m",
+                   .judges = {},
+                   .choices = {Pick{.ref = "step-m", .family = "step", .score = {}, .price = 6}},
+                   .plan_price = 16});
+    h.staff.run_on(h.staff.base());
+    h.staff.rates_from([](std::string_view ref) -> std::optional<StaffBoard::Rate> {
+        return StaffBoard::Rate{.price = ref == "smart-m"  ? 16
+                                         : ref == "step-m" ? 6
+                                         : ref == "main-m" ? 0.4
+                                                           : 0.01};
+    });
+    h.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto run = [](std::shared_ptr<Hive> hive) -> asio::awaitable<std::vector<std::string>> {
+        std::vector<std::string> out;
+        for (const auto* model : {"smart-m", "cheap", "strong", "strong"}) {
+            const auto done = co_await task(hive, {{"prompt", "x"}, {"model", model}});
+            out.push_back(done.result.content);
+        }
+        // A follow-up goes on with the model it names: failure first, it was passed over in
+        // silence.
+        for (const auto* model : {"step-m", "", "smart-m"}) {
+            const auto done =
+                co_await task(hive, {{"id", "worker:2"}, {"prompt", "again"}, {"model", model}});
+            out.push_back(done.result.content);
+        }
+        co_return out;
+    };
+    const auto out = with_hive(h, run);
+    std::vector<std::string> asked;
+    for (const auto& r : h.provider.requests()) {
+        asked.push_back(r.model);
+    }
+    // Failure first: the first ran on smart-m, and "cheap" and "strong" matched no model.
+    CHECK(asked == std::vector<std::string>{
+                       "step-m", "cheap-m", "smart-m", "smart-m", "step-m", "smart-m", "smart-m"});
+    CHECK(out.at(0).starts_with("smart-m costs 40x main's price, and the user did not ask for it: "
+                                "step-m does this job."));
+    CHECK(out.at(1).starts_with("agent worker:2 · "));
+    CHECK(out.at(2).starts_with("agent worker:3 · "));
+    CHECK(out.at(6).starts_with("agent worker:2 · ")); // where its failed checks had brought it
+    // Each dear model once, for the user, and who takes over.
+    CHECK(
+        h.observer.notices ==
+        std::vector<std::string>{"worker:1 runs on step-m: 15x main's price",
+                                 "worker:3 runs on smart-m: 40x main's price",
+                                 "worker:2 failed its check 2 times on step-m: smart-m takes over "
+                                 "(40x main's price)"});
+}
+
 TEST_CASE("audit: a file lol itself prints into is nobody's change", "[agent][subagents]") {
     TempDir dir;
     const auto err = dir.path() / "err.txt";

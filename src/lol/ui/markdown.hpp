@@ -94,9 +94,6 @@ public:
     void set_width(std::size_t width) noexcept { width_ = width; }
 
 private:
-    // The lines of `markdown`, which comes next.
-    [[nodiscard]] std::pair<std::vector<std::string>, ListEnd>
-    rendered(std::string_view markdown) const;
     [[nodiscard]] std::vector<std::string> render(std::string_view markdown, bool list_goes_on);
     // Takes the complete lines of the open code block out of the buffer, up to its closing fence.
     void feed_code(std::vector<std::string>& out);

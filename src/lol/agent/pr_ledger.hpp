@@ -44,13 +44,14 @@ struct PrEntry {
     std::vector<int> dependents{}; // PRs stacked on it
     std::vector<PrReview> reviews{};
     std::string url{}; // as gh or GitHub said it
+    std::string by{};  // the agent that opened it; empty: nobody of this run, or not known
 
     bool operator==(const PrEntry&) const = default;
 };
 
 // One line: `#12 merged base=main head=abc1234 gate="bin/check"→0 ci=green round=2 merged=…
-// …`; a gate that ran on another head than the current one says `(stale: ran on <sha>)`.
-// deps=#13,#14 reviews=1 (open 0 @abc1234)`. Used by compaction pins, the hand-over, the judge.
+// deps=#13,#14 reviews=1 (…)`; a gate that ran on another head than the current one says
+// `(stale: ran on <sha>)`. Used by compaction pins, the hand-over, the judge.
 [[nodiscard]] std::string ledger_line(const PrEntry& entry);
 
 // Thread-safe: every agent of a run writes to it from its own strand.

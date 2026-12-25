@@ -129,13 +129,14 @@ std::unique_ptr<RunBoard> watch(Session& session) {
 std::expected<std::unique_ptr<ReplDesk::Next>, ui::Error>
 run_session(Window& w, Session& session, RunBoard& board, const std::string& prompt) {
     ui::Repl* editor = nullptr;
-    const auto open = [&w](std::optional<std::int64_t> id, cli::Run run) {
+    const auto open = [&w, &session](std::optional<std::int64_t> id, cli::Run run) {
         return Session::open(Launch{.run = std::move(run),
                                     .cwd = w.cwd,
                                     .pick = {},
                                     .resume_id = id,
                                     .terminal = w.terminal,
-                                    .link = w.link},
+                                    .link = w.link,
+                                    .first_typed = session.first_typed()},
                              &w.out);
     };
     ReplDesk desk(
@@ -163,7 +164,8 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
     }
     editor = repl->get();
     if (!prompt.empty()) {
-        editor->remember(session.scrubber().scrub(prompt)); // as it stands on the screen
+        // As it stands on the screen.
+        session.typed(editor->remember(session.scrubber().scrub(prompt)));
     }
     desk.begin(prompt);
     // `lol "/clear"` goes on in another session at once; `lol "/exit"` quits before the editor.

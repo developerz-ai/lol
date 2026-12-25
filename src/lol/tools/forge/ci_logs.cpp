@@ -2,15 +2,18 @@
 
 #include "lol/tools/forge/ci_logs.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/fs.hpp"
+#include "lol/tools/output.hpp"
 #include "lol/tools/services.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <deque>
+#include <expected>
 #include <format>
 #include <system_error>
 #include <utility>
@@ -22,7 +25,7 @@ namespace asio = boost::asio;
 
 namespace {
 
-constexpr std::size_t kMaxErrorLines = 300;
+constexpr std::size_t kLineBytes = 500; // of a line shown: a minified script is one of 200 KB
 
 std::string_view strip_stamp(std::string_view line) {
     // "2026-12-14T10:00:00.1234567Z message"
@@ -33,56 +36,6 @@ std::string_view strip_stamp(std::string_view line) {
         }
     }
     return line;
-}
-
-bool interesting(std::string_view line) {
-    static constexpr std::array<std::string_view, 4> kWords{"error", "failed", "panic", "assert"};
-    // Words that only look like a failure: a zero count in a summary, an expected failure, a
-    // compiler flag. Blanked before the words are looked for.
-    static constexpr std::array<std::string_view, 13> kQuiet{" 0 failed",
-                                                             " 0 errors",
-                                                             " 0 error",
-                                                             "failed: 0",
-                                                             "failures: 0",
-                                                             "errors: 0",
-                                                             "failed=0",
-                                                             "errors=0",
-                                                             "xfailed",
-                                                             "xfail",
-                                                             "expected failure",
-                                                             "-werror",
-                                                             "error_reporting"};
-    if (line.find("✗") != std::string_view::npos) {
-        return true;
-    }
-    std::string l = " ";
-    l += line;
-    std::ranges::transform(
-        l, l.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    for (const auto q : kQuiet) {
-        for (auto at = l.find(q); at != std::string::npos; at = l.find(q, at)) {
-            l.replace(at, q.size(), q.size(), ' ');
-        }
-    }
-    return std::ranges::any_of(kWords,
-                               [&l](std::string_view w) { return l.find(w) != std::string::npos; });
-}
-
-// Names a place in a file: `src/a.cpp:12`, `(tests/b.py:40)`.
-bool names_place(std::string_view line) {
-    for (auto c = line.find(':'); c != std::string_view::npos; c = line.find(':', c + 1)) {
-        if (c + 1 == line.size() || std::isdigit(static_cast<unsigned char>(line[c + 1])) == 0) {
-            continue;
-        }
-        const auto start = line.find_last_of(" \t(\"'", c);
-        const auto path = line.substr(start == std::string_view::npos ? 0 : start + 1,
-                                      c - (start == std::string_view::npos ? 0 : start + 1));
-        const auto dot = path.rfind('.');
-        if (dot != std::string_view::npos && dot > 0 && dot + 1 < path.size()) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // How surely an error line is the error: GitHub's annotation, then a compiler's or test
@@ -107,6 +60,7 @@ struct FailedJob {
     std::int64_t run_id = 0;
     std::int64_t id = 0;
     std::string name;
+    bool over = true; // its log is whole
 };
 
 constexpr int kMaxJobPages = 20; // 2000 jobs in one run
@@ -161,7 +115,10 @@ asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
                                                : name_matches(name, filter);
             const auto* id = at(j, {"id"});
             if (wanted && id != nullptr && id->is_int64()) {
-                out.push_back(FailedJob{.run_id = run, .id = id->as_int64(), .name = name});
+                out.push_back(FailedJob{.run_id = run,
+                                        .id = id->as_int64(),
+                                        .name = name,
+                                        .over = !str_at(j, {"conclusion"}).empty()});
             }
         }
         seen += static_cast<std::int64_t>(jobs->as_array().size());
@@ -176,7 +133,8 @@ asio::awaitable<std::expected<std::vector<FailedJob>, std::string>> jobs_of_run(
 
 } // namespace
 
-std::string digest_log(std::string_view log, std::size_t context, std::size_t tail) {
+std::string
+digest_log(std::string_view log, std::size_t context, std::size_t tail, std::size_t most) {
     std::vector<std::string_view> lines;
     while (!log.empty()) {
         const auto nl = log.find('\n');
@@ -192,7 +150,7 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
     bool matched = false;
     std::vector<std::size_t> hits; // error lines above the tail
     for (std::size_t i = 0; i < lines.size(); ++i) {
-        if (interesting(lines[i])) {
+        if (tells_failure(lines[i])) {
             matched = true;
             if (i < from) {
                 hits.push_back(i);
@@ -216,7 +174,7 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         for (auto k = lo; k <= hi; ++k) {
             fresh += keep[k] ? 0U : 1U;
         }
-        if (kept + fresh > kMaxErrorLines) {
+        if (kept + fresh > most) {
             ++dropped;
             continue;
         }
@@ -226,6 +184,10 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         kept += fresh;
     }
     std::string out = "error lines:\n";
+    const auto show = [&out](std::string_view line) {
+        out += line.substr(0, simd::utf8_floor(line, kLineBytes));
+        out += line.size() > kLineBytes ? "…\n" : "\n";
+    };
     bool any = false;
     for (std::size_t i = 0; i < from; ++i) {
         if (!keep[i]) {
@@ -234,22 +196,20 @@ std::string digest_log(std::string_view log, std::size_t context, std::size_t ta
         if (any && !keep[i - 1]) {
             out += "…\n";
         }
-        out += lines[i];
-        out += '\n';
+        show(lines[i]);
         any = true;
     }
     if (dropped > 0) {
         out += std::format("… {} more error lines not shown: the full log has them\n", dropped);
     }
     if (!matched) {
-        out += "(none matched error|failed|panic|assert|✗)\n";
+        out += "(none matched error|failed|fatal|panic|assert|FAIL|✗)\n";
     } else if (!any) {
         out += "(all in the last lines below)\n";
     }
     out += std::format("last {} lines:\n", lines.size() - from);
     for (auto i = from; i < lines.size(); ++i) {
-        out += lines[i];
-        out += '\n';
+        show(lines[i]);
     }
     if (!out.empty() && out.back() == '\n') {
         out.pop_back();
@@ -356,7 +316,7 @@ Blame blame(std::string_view log, const std::vector<std::string>& changed) {
         // about why.
         const bool end_of_step = low.contains("##[error]") && low.contains("exit code");
         // jest and Go name the file on a line of `FAIL` alone, rustfmt after "Diff in".
-        const bool tells = interesting(line) || names(line, "FAIL") ||
+        const bool tells = tells_failure(line) || names(line, "FAIL") ||
                            low.starts_with("diff in ") || names_outage(low);
         if (!end_of_step && tells) {
             errors.push_back(low);
@@ -417,7 +377,10 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             const bool wanted =
                 filter.empty() ? c.state == CheckState::failure : name_matches(c.name, filter);
             if (wanted && c.run_id != 0) {
-                jobs.push_back(FailedJob{.run_id = c.run_id, .id = c.job_id, .name = c.name});
+                jobs.push_back(FailedJob{.run_id = c.run_id,
+                                         .id = c.job_id,
+                                         .name = c.name,
+                                         .over = c.state != CheckState::pending});
             } else if (wanted) {
                 elsewhere += std::format("\n\n== {} (not GitHub Actions: no log here)\n{}{}",
                                          c.name,
@@ -434,19 +397,34 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
     const auto dir = ctx.scratch_dir / "ci";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+    // All jobs share what one result may show: past it the executor cuts to the two ends, and the
+    // jobs in the middle are gone.
+    const auto share = std::max<std::size_t>(jobs.size(), 1);
+    const auto most = std::max<std::size_t>(300 / share, 30);
+    const auto tail = std::max<std::size_t>(100 / share, 15);
     for (const auto& job : jobs) {
-        auto log = co_await run_raw(
-            *gh, std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id), ctx.cwd);
+        // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
+        const auto path =
+            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
+        // The log of a job that is over never changes, and a re-run has an id of its own.
+        std::expected<std::string, std::string> log = std::unexpected(std::string());
+        if (job.over) {
+            log = read_file(path);
+        }
+        const bool saved = log.has_value();
+        if (!saved) {
+            log = co_await run_raw(
+                *gh, std::format("repos/{{owner}}/{{repo}}/actions/jobs/{}/logs", job.id), ctx.cwd);
+        }
         out += std::format("\n\n== {} (run {}, job {})\n", job.name, job.run_id, job.id);
         if (!log) {
             out += "log unavailable: " + log.error();
             continue;
         }
-        out += digest_log(*log);
-        // The job id keeps names that sanitize alike (`lint (a)`, `lint [a]`) apart.
-        const auto path =
-            dir / std::format("{}-{}-{}.log", job.run_id, job.id, safe_name(job.name));
-        if (ec) {
+        out += digest_log(*log, 5, tail, most);
+        if (saved) {
+            out += "\nfull log: " + path.string();
+        } else if (ec) {
             out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
         } else if (auto w = write_private(path, *log); !w) {
             out += "\nfull log not saved: " + w.error();

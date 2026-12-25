@@ -214,6 +214,7 @@
   },
   "switch": {
     "folder": "new task in this folder",
+    "free": "nothing on it",
     "none": "Nothing fits “{typed}”.",
     "open": "Switch to a task, server or folder",
     "pick": "New terminal on which server?",

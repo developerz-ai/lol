@@ -27,8 +27,8 @@ export interface DeskInput {
   readonly go: (pane: PaneId) => void;
   /** The last one went. */
   readonly empty: () => void;
-  /** Starts a shell in the folder that `like` is in; answers its id. */
-  readonly start: (like: PaneId) => Promise<DeckId>;
+  /** Starts a shell in the folder that `like` is in; answers its id. `fresh`: what waits for it. */
+  readonly start: (like: PaneId, fresh: PaneId) => Promise<DeckId>;
   /** Ends a shell on its server. */
   readonly end: (pane: DeckId) => Promise<unknown>;
   readonly fail: (error: unknown) => void;
@@ -154,7 +154,7 @@ export const createDesk = (input: DeskInput): DeskState => {
     setComing({ pane: fresh, known: new Set(untrack(input.listed)) });
     setAhead(fresh);
     try {
-      const made = await input.start(like);
+      const made = await input.start(like, fresh);
       const next = untrack(kept).map((tree) => renamed(tree, fresh, made));
       setKept(next);
       keepDesk(store, of, next);

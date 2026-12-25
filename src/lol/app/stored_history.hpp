@@ -3,10 +3,13 @@
 #include "lol/config/scrub.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/store/sessions.hpp"
+#include "lol/ui/pastes.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lol::app {
@@ -32,6 +35,14 @@ struct StoredHistory {
 // beside one names its file, so a resumed run can read it again).
 [[nodiscard]] provider::Message stored_form(const provider::Message& message,
                                             const config::Scrubber& scrubber);
+
+// A line entered at the prompt as lol.db keeps it: `[{"typed":"why? "},{"pasted":"row 1\n…"}]`,
+// keys scrubbed.
+[[nodiscard]] std::string typed_to_json(std::span<const ui::Pastes::Piece> line,
+                                        const config::Scrubber& scrubber);
+
+// nullopt: not such a line (a newer lol's, a damaged one).
+[[nodiscard]] std::optional<std::vector<ui::Pastes::Piece>> typed_from_json(std::string_view json);
 
 [[nodiscard]] store::Tokens tokens_of(const provider::Usage& u);
 

@@ -42,6 +42,8 @@ constexpr std::size_t kMinSecret = 4;
 constexpr std::string_view kRedacted = "[redacted]";
 // How long the notifications/cancelled for an abandoned request may take.
 constexpr auto kCancelNotice = milliseconds(2'000);
+constexpr std::int64_t kInvalidParams = -32602;
+constexpr std::size_t kMaxReason = 600; // of the server's words about them
 
 bool iequals(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [](char x, char y) {
@@ -246,8 +248,13 @@ public:
                 if (in->error) {
                     // The server's own text is never forwarded: it may echo a credential that no
                     // redaction can recognise (a short token, a derived value). Code and method.
+                    // But for what is wrong with the arguments: those the agent sent itself.
                     auto error = *in->error;
-                    error.message = method;
+                    const auto why = redact(std::move(error.message));
+                    error.message =
+                        error.code == kInvalidParams && !why.empty()
+                            ? std::format("{}: {}", method, utf8_prefix(why, kMaxReason))
+                            : method;
                     answer = std::unexpected(std::move(error));
                 } else {
                     answer = std::move(in->result);

@@ -513,7 +513,7 @@ bool merged_branch(const fs::path& root, const std::string& branch, const RunCom
         return false; // nothing to tell merged by: joined, as before
     }
     const auto merged = worktrees::landed(run, root, "refs/heads/" + branch, *base);
-    return merged && *merged && worktrees::has_own_commits(root, branch, run);
+    return merged && *merged && worktrees::work_begun(root, branch, run) == worktrees::Begun::yes;
 }
 
 // A worktree that exists, before its submodules and its setup: what is still to be done, as no mark

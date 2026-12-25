@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import {
   ctestArgs,
   ctestStep,
   e2eSelection,
+  narrowed,
   needTestedLabels,
   untestedLabels,
 } from './ctest';
@@ -63,6 +64,51 @@ test("a module whose only cases the run's filter leaves out is untested: red", a
   expect((got as ScriptExit).message).toContain('[store]');
   expect(calls.at(-1)).toContain('-LE');
   expect(await needTestedLabels(run, '/r', 'debug', ['net', 'store'], 'bin/check')).toBeUndefined();
+});
+
+describe('narrowed: a module where only test files changed runs those files', () => {
+  const json = shown([
+    { name: 'app title: a', labels: ['app'] },
+    { name: 'app title: "b", quoted', labels: ['app'] },
+    { name: 'app worktree: slow to run', labels: ['app'] },
+    { name: 'net: a', labels: ['net'] },
+    { name: 'app walk: a minute', labels: ['app', 'slow'] },
+  ]);
+  const title =
+    'TEST_CASE("app title: a", "[app]") {}\nTEST_CASE("app title: \\"b\\", quoted", "[app]") {}';
+  const pick = (modules: string[], files: Record<string, string>) =>
+    narrowed(json, modules, new Map(Object.entries(files)), 'slow|e2e|fuzz');
+
+  test('the cases of the file, and every case of a module that changed otherwise', () => {
+    expect(pick([], { 'tests/app_title_test.cpp': title })).toEqual({
+      modules: [],
+      select: ['-I', '0,0,0,1,2'],
+    });
+    expect(pick(['net'], { 'tests/app_title_test.cpp': title }).select).toEqual([
+      '-I',
+      '0,0,0,1,2,4',
+    ]);
+  });
+
+  test('a module that runs whole anyway is not narrowed', () => {
+    expect(pick(['app'], { 'tests/app_title_test.cpp': title })).toEqual({
+      modules: ['app'],
+      select: ['-L', '^(app)$'],
+    });
+  });
+
+  test('whatever cannot be told by name runs the whole module, never nothing', () => {
+    for (const source of [
+      `${title}\nTEST_CASE("app title: ctest does not list it", "[app]") {}`,
+      `${title}\nSCENARIO("no name of its own", "[app]") {}`,
+      'TEST_CASE("app walk: a minute", "[app][slow]") {}', // which the inner loop leaves out
+      '// no case at all',
+    ])
+      expect(pick(['net'], { 'tests/app_title_test.cpp': source })).toEqual({
+        modules: ['app', 'net'],
+        select: ['-L', '^(app|net)$'],
+      });
+  });
 });
 
 test('a target the run did not build is not graded: its _NOT_BUILT placeholder is excluded', () => {

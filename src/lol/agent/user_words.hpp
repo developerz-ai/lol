@@ -30,6 +30,10 @@ public:
     // user named neither its family nor its vendor.
     [[nodiscard]] std::optional<Reading> without_guess(std::string_view name) const;
 
+    // The user named the family of the model `ref`, or its vendor; the router it comes through is
+    // neither.
+    [[nodiscard]] bool named(std::string_view ref) const;
+
 private:
     std::string text_; // newest last
     std::string rules_;

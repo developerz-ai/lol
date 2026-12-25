@@ -245,6 +245,7 @@ Session::~Session() {
     // mark the live window's session done.
     if (session_id_ != 0 && lock_) {
         const std::scoped_lock lock(db_mutex_);
+        bool deleted = false;
         // Else the status says how its run ended, or that its end is not in lol.db.
         if (!unfinished_ && end_saved_) {
             // Opened and left without a word: nothing to come back to (07 § Retention).
@@ -257,6 +258,14 @@ Session::~Session() {
                 if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
                     log::warn("session status: {}", ok.error().message);
                 }
+            }
+            deleted = unused.value_or(false);
+        }
+        if (!deleted && !typed_.empty()) { // no thread is left that could add one
+            auto txn = store::Txn::begin(*db_);
+            if (auto ok = txn ? commit_with_typed(std::move(*txn)) : std::unexpected(txn.error());
+                !ok) {
+                log::warn("typed lines: {}", ok.error().message);
             }
         }
     }

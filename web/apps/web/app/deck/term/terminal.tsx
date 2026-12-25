@@ -13,6 +13,8 @@ import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
 import { type Attached, type AttachState, attach } from './attach';
 import { browserHost, later, onHand, onReturn, onTheme } from './browser-host';
+import type { Early } from './early';
+import { EarlyKeys } from './early-keys';
 import { chosenFont, keepFont } from './font';
 import { KeyBar } from './key-bar';
 import { onCovered } from './keyboard';
@@ -26,6 +28,8 @@ export interface TerminalProps {
   readonly shown: boolean;
   /** It has the keys: one of those that are shown. */
   readonly focused: boolean;
+  /** What was typed for it before it was there. */
+  readonly early: Early;
   /** What becomes of a shell that is over. Unset for lol's own terminal, which is opened again. */
   readonly shell?:
     | {
@@ -161,6 +165,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
       () => paper.dispose(),
     );
     terminal.way(online());
+    terminal.type(props.early.take(props.session));
     setScreen(paper);
   };
 
@@ -261,6 +266,9 @@ export function Terminal(props: TerminalProps): JSX.Element {
           el = node;
         }}
       />
+      <Show when={props.shown && props.focused && screen() === null && state().at === 'opening'}>
+        <EarlyKeys early={props.early} place={props.session} />
+      </Show>
       <div role="status">
         <Switch>
           <Match when={note() !== null}>

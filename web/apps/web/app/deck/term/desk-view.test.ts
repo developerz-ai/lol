@@ -1,7 +1,7 @@
 // Tabs, panes and what `exit` does, as a browser runs them, over xterm without a screen.
 import { expect, test } from '@ultimat3/testing';
 import { fakeXterm } from '../../../test/fake-xterm';
-import { describeStage, type Driver } from '../../../test/stage';
+import { type Driver, describeStage } from '../../../test/stage';
 import { ROOMY } from '../parts/media';
 
 const TASK = 'home/1';

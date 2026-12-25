@@ -116,6 +116,14 @@ public:
     // Main's ` then ` fallbacks from words: the first ref and those that stand in for it.
     using Chain = std::function<std::expected<void, std::string>(std::span<const std::string>)>;
 
+    // What a model costs the user.
+    struct Rate {
+        double price = 0;      // price_at_mix()
+        bool paid_for = false; // by a subscription, whatever a token would cost
+    };
+
+    using Rates = std::function<std::optional<Rate>(std::string_view ref)>;
+
     StaffBoard(Staff base, const ModelResolver& resolver, Persist persist);
 
     // `current`: with the running command's words. `base`: what the next command starts with.
@@ -139,6 +147,8 @@ public:
     [[nodiscard]] std::vector<std::string> compact_now() const;
     // Where main's ` then ` fallbacks go; without it, words that name some are refused.
     void chain_main(Chain chain);
+    // What the models cost, as far as is known; asked from any thread.
+    void rates_from(Rates rates);
     // The current command finished: a `command`-scoped override ends.
     void end_command();
 
@@ -182,6 +192,24 @@ public:
     // guess: the family is looked up as the user said it (UserWords), once. Named again after
     // main read that, it stands: main may know better ("the cheapest glm").
     [[nodiscard]] std::expected<Named, std::string> named(std::string_view name);
+
+    // The model of one job, `task {model}`: named(), but a model far dearer than main that is not
+    // the role's own nor on the short list, and that the user named in no way, is main's own idea.
+    // The list's top does the job then (a plan stays the planner's), and `note` says so, with the
+    // price (docs/idea/04 § Auto staff). `role`: as models_for() takes it.
+    struct Job {
+        std::string ref;
+        std::string note{}; // what main has to know of it, a line; empty: nothing
+    };
+
+    [[nodiscard]] std::expected<Job, std::string> for_job(std::string_view name,
+                                                          std::string_view role);
+    // The models of a plan's `strong` seat: the planner's, but the workers' when the user's words
+    // named those and no planner.
+    [[nodiscard]] std::vector<std::string> strong();
+    // "40x main's price" of a model far dearer than main (kNearPrice), "" of any other.
+    [[nodiscard]] std::string far_dearer(std::string_view ref) const;
+
     // Reads the providers' lists when named() needs them for one of `names`: a full ref needs none.
     [[nodiscard]] boost::asio::awaitable<void> read_lists_for(std::string names) const;
 
@@ -220,6 +248,7 @@ private:
     const ModelResolver& resolver_;
     Persist persist_;
     Chain chain_;
+    Rates rates_;
     mutable std::mutex mu_;
     Words base_;
     std::optional<Words> command_;

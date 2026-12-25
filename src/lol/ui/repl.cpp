@@ -387,15 +387,10 @@ const std::string& Repl::on_paste(std::string_view bytes, std::string_view input
     return pasted_;
 }
 
-void Repl::remember(std::string_view line) {
-    auto text = clean_paste(line);
-    if (!shows_whole(text)) {
-        if (classify(text, {}).kind != Input::Kind::prompt) {
-            return; // behind a mark it would be a command no more
-        }
-        text = pastes_.keep(std::move(text));
-    }
+std::vector<Pastes::Piece> Repl::remember(std::string_view line) {
+    const auto text = as_pasted(line);
     ic_history_add(text.c_str());
+    return pastes_.pieces(text);
 }
 
 std::string Repl::as_pasted(std::string_view line) {
@@ -594,6 +589,7 @@ std::expected<void, Error> Repl::run() {
         input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
                                                       : pastes_.expand_marked(input.text);
         input.typed = trim(line);
+        input.pieces = pastes_.pieces(input.typed);
         input.sent = sent_.has_value();
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};

@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from './exec';
 import { EXIT, red, ScriptExit } from './exit';
+import { moduleOf } from './includes';
 import { ctestResult, type StepOptions, type Steps } from './log';
 
 /**
@@ -24,14 +25,15 @@ interface ShownTest {
   readonly properties?: readonly { readonly name: string; readonly value: unknown }[];
 }
 
+const labelsOf = (t: ShownTest): string[] =>
+  (t.properties ?? []).flatMap((p) =>
+    p.name === 'LABELS' && Array.isArray(p.value) ? p.value.map(String) : [],
+  );
+
 /** The labels of `wanted` that no test in `ctest --show-only=json-v1` carries. */
 export function untestedLabels(json: string, wanted: readonly string[]): string[] {
   const tests = (JSON.parse(json) as { tests?: ShownTest[] }).tests ?? [];
-  const seen = new Set<string>();
-  for (const t of tests)
-    for (const p of t.properties ?? [])
-      if (p.name === 'LABELS' && Array.isArray(p.value))
-        for (const label of p.value) seen.add(String(label));
+  const seen = new Set(tests.flatMap(labelsOf));
   return wanted.filter((l) => !seen.has(l));
 }
 
@@ -104,6 +106,54 @@ export function casesIn(
 const CASE_MACRO =
   /\b(?:(?:TEST_CASE\w*|SCENARIO\w*|TEMPLATE_\w*TEST_CASE\w*)\s*\(|Catch::AutoReg\b)/g;
 
+/** The names of a source's cases; undefined when it has one that caseNames cannot name. */
+function allNames(source: string): string[] | undefined {
+  const names = caseNames(source);
+  const macros = [...uncommented(source).matchAll(CASE_MACRO)].length;
+  return names.length < macros ? undefined : names;
+}
+
+export interface Narrowed {
+  /** The modules that run whole. */
+  readonly modules: readonly string[];
+  readonly select: readonly string[];
+}
+
+/**
+ * The ctest selection of `modules` and of single test files (`files`: path to source), which can
+ * break nothing but their own cases: a module where only such files changed runs those cases, not
+ * all of it (461 in [app]). Whole it runs when a case cannot be told by its name, or when every one
+ * is a kind the run leaves out (`leftOut`, ctest's -LE): the change is never green untested.
+ */
+export function narrowed(
+  json: string,
+  modules: readonly string[],
+  files: ReadonlyMap<string, string>,
+  leftOut: string,
+): Narrowed {
+  const labels = ((JSON.parse(json) as { tests?: ShownTest[] }).tests ?? []).map(labelsOf);
+  const out = new RegExp(leftOut);
+  const runs = (n: number): boolean => !labels[n - 1]?.some((l) => out.test(l));
+  const whole = new Set(modules);
+  const own = new Set<number>();
+  for (const [path, source] of files) {
+    const module = moduleOf(path);
+    if (module === undefined || whole.has(module)) continue;
+    const { numbers, missing } = casesIn(json, '', allNames(source) ?? ['']);
+    if (missing.length > 0 || !numbers.some(runs)) whole.add(module);
+    else for (const n of numbers) own.add(n);
+  }
+  const sorted = [...whole].sort();
+  if (own.size === 0) return { modules: sorted, select: ['-L', `^(${sorted.join('|')})$`] };
+  labels.forEach((of, i) => {
+    if (of.some((l) => whole.has(l))) own.add(i + 1);
+  });
+  return {
+    modules: sorted,
+    select: ['-I', `0,0,0,${[...own].sort((a, b) => a - b).join(',')}`],
+  };
+}
+
 /** The name prefix of the end-to-end suite's ctest cases (tests/e2e/CMakeLists.txt). */
 const E2E_PREFIX = 'e2e/';
 
@@ -131,9 +181,9 @@ export async function e2eSelection(
   const sources = scope.map((f) => readFileSync(join(root, f), 'utf8'));
   // A case caseNames cannot name (SCENARIO, TEMPLATE_TEST_CASE, an AutoReg per recorded replay, …):
   // the whole suite, never a silent nothing.
-  const macros = sources.flatMap((s) => [...uncommented(s).matchAll(CASE_MACRO)]).length;
-  const names = sources.flatMap(caseNames);
-  if (names.length < macros) return ['-L', 'e2e'];
+  const each = sources.map(allNames);
+  if (each.includes(undefined)) return ['-L', 'e2e'];
+  const names = each.flatMap((n) => n ?? []);
   if (names.length === 0) return undefined;
   const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
   if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);

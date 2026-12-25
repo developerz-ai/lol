@@ -632,22 +632,145 @@ TEST_CASE("edit: whitespace rung shifts new by the file's indentation, or refuse
                one_edit(p, "    def g():\n        return 1\n", "    def g():\n        return 2\n"));
     REQUIRE_FALSE(r.is_error);
     CHECK(slurp(h.dir, "b.py") == "def g():\n    return 2\n");
-    // Tabs in the file, spaces in old: refused with the lines to copy.
+    // Tabs in the file, spaces in old: tabs in what is written.
     p = put(h.dir, "c.py", "\tif x:\n\t\ty()\n");
     read_it(h, p);
     r = h.call(lol::tools::edit_tool(),
                one_edit(p, "    if x:\n        y()\n", "    if x:\n        z()\n"));
-    CHECK(r.is_error);
-    CHECK(has(r.content, "no uniform way"));
-    CHECK(has(r.content, "1: \tif x:"));
-    CHECK(slurp(h.dir, "c.py") == "\tif x:\n\t\ty()\n");
-    // Lines shifted by different amounts: refused, nothing written.
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "c.py") == "\tif x:\n\t\tz()\n");
+    // Lines shifted by different amounts: refused with the lines to copy, nothing written.
     p = put(h.dir, "d.py", "def f():\n    return 1\n");
     read_it(h, p);
     r = h.call(lol::tools::edit_tool(),
                one_edit(p, "def f():\n  return 1\n", "def f():\n    return 2\n"));
     CHECK(r.is_error);
+    CHECK(has(r.content, "no uniform way"));
+    CHECK(r.content.ends_with("copy them exactly:\n2:     return 1"));
     CHECK(slurp(h.dir, "d.py") == "def f():\n    return 1\n");
+}
+
+TEST_CASE("edit: an old that an earlier edit of the call writes changes what that one writes",
+          "[tools][edit]") {
+    // Seen in a run: edit 2 replaced a part of the test edit 1 had just added, and both were lost.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def a():\n    pass\n");
+    read_it(h, p);
+    const auto two = [&p](std::string_view old, std::string_view with) {
+        return json::object{
+            {"path", p.string()},
+            {"edits",
+             json::array{json::object{{"old", "    pass\n"},
+                                      {"new", "    pass\n\ndef b():\n    check(13)\n"}},
+                         json::object{{"old", old}, {"new", with}}}}};
+    };
+    auto r = h.call(lol::tools::edit_tool(), two("check(14)", "check(15)"));
+    CHECK(r.is_error); // in neither: a miss like any other
+    CHECK(slurp(h.dir, "a.py") == "def a():\n    pass\n");
+    r = h.call(lol::tools::edit_tool(), two("    check(13)", "    check(14)"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.content == "ok: 1 edits, +4 −1\nedit 2 changed what edit 1 writes");
+    CHECK(slurp(h.dir, "a.py") == "def a():\n    pass\n\ndef b():\n    check(14)\n");
+}
+
+TEST_CASE("edit: an old that is in another file the agent saw names that file", "[tools][edit]") {
+    // Seen in two runs: one edit of four was for another file. "none of its lines occur in the
+    // file; read the file again" sent the agent to read what it had read.
+    ToolHarness h;
+    const auto cli = put(h.dir, "src/cli.py", "import setup\nrun()\n");
+    const auto setup = put(h.dir, "setup.py", "entry_points={'x': ['a.b:main']},\r\nz\r\n");
+    read_it(h, setup);
+    read_it(h, cli);
+    auto r =
+        h.call(lol::tools::edit_tool(), one_edit(cli, "entry_points={'x': ['a.b:main']},\nz", "y"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content ==
+          "edit 1: `old` is not in this file but in setup.py: send it there, in a call "
+          "of its own");
+    r = h.call(lol::tools::edit_tool(), one_edit(cli, "entry_points={'y'", "y"));
+    CHECK(has(r.content, "`old` not found"));
+    // Close to a place in this file too: both are said.
+    const auto twin = put(h.dir, "src/twin.py", "import setup\nrun(verbose=True)\n");
+    read_it(h, twin);
+    r = h.call(lol::tools::edit_tool(), one_edit(cli, "import setup\nrun(verbose=True)", "y"));
+    CHECK(has(r.content, "the closest region is lines 1-2"));
+    CHECK(has(r.content, "\n(`old` as you sent it is in src/twin.py)\n"));
+}
+
+TEST_CASE("edit: an omission placeholder in new is refused, one that was there stays",
+          "[tools][edit]") {
+    // write refused it, edit put it in the place of the code it stood for.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.ts", "f() {\n  a();\n  b();\n}\n// ... rest of the API\ng();\n");
+    read_it(h, p);
+    auto r = h.call(lol::tools::edit_tool(),
+                    one_edit(p, "  a();\n  b();\n", "  // ... existing code ...\n  c();\n"));
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content.starts_with("edit 1: line 1 of new is an omission placeholder"));
+    r = h.call(lol::tools::edit_tool(),
+               one_edit(p, "// ... rest of the API\ng();", "// ... rest of the API\nh();"));
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.ts").ends_with("// ... rest of the API\nh();\n"));
+}
+
+TEST_CASE("edit: the same edit sent twice is that edit", "[tools][edit]") {
+    // "edits 1 and 2 overlap; merge them into one edit": one turn more for nothing.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "one\ntwo\n");
+    read_it(h, p);
+    auto args = one_edit(p, "two", "2");
+    auto& edits = args["edits"].as_array();
+    const json::value again = edits.front();
+    edits.push_back(again);
+    const auto r = h.call(lol::tools::edit_tool(), args);
+    INFO(r.content);
+    CHECK(r.content == "ok: 1 edits, +1 −1");
+    CHECK(slurp(h.dir, "a.txt") == "one\n2\n");
+}
+
+TEST_CASE("edit: a loose match in a file not read shows the lines to copy", "[tools][edit]") {
+    // "read it first" cost a read and one more edit; the lines that differ are enough for the edit.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.py", "def f():\n    x = 1  \n    return x\n");
+    const auto edit =
+        one_edit(p, "def f():\n    x = 1\n    return x\n", "def f():\n    return 1\n");
+    auto r = h.call(lol::tools::edit_tool(), edit);
+    INFO(r.content);
+    CHECK(r.is_error);
+    CHECK(r.content ==
+          "edit 1: only a unique exact match may edit this file: you have not read it. "
+          "These lines are different in the file, copy them exactly:\n2:     x = 1  ");
+    CHECK_FALSE(
+        h.call(lol::tools::edit_tool(),
+               one_edit(p, "def f():\n    x = 1  \n    return x\n", "def f():\n    return 1\n"))
+            .is_error);
+    CHECK(slurp(h.dir, "a.py") == "def f():\n    return 1\n");
+}
+
+TEST_CASE("edit: a regex takes a character whole, whatever its bytes", "[tools][edit]") {
+    // `caf.` matched one byte of the é and left the other: the file was no text any more.
+    ToolHarness h;
+    const auto p = put(h.dir, "a.txt", "caf\u00e9 \u2014 na\u00efve\r\ncafe\r\n");
+    const auto regex = [&](std::string_view old, std::string_view with) {
+        return h.call(lol::tools::edit_tool(),
+                      json::object{{"path", p.string()},
+                                   {"edits",
+                                    json::array{json::object{
+                                        {"old", old}, {"new", with}, {"regex", true}}}}});
+    };
+    auto r = regex("caf(.)", "tea$1");
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea\u00e9 \u2014 na\u00efve\r\nteae\r\n");
+    CHECK_FALSE(regex("\\b(\\w+)ve\\b", "[$1|$&]").is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea\u00e9 \u2014 [na\u00ef|na\u00efve]\r\nteae\r\n");
+    CHECK_FALSE(regex("[^\\x00-\\x7f]", "?").is_error);
+    CHECK(slurp(h.dir, "a.txt") == "tea? ? [na?|na?ve]\r\nteae\r\n");
 }
 
 TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical", "[tools][edit]") {

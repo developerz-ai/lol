@@ -172,7 +172,8 @@ boost::json::value to_json(const agent::StaffPicks& picks) {
     boost::json::object o{{"plan", picks.plan},
                           {"worker", picks.worker},
                           {"explore", picks.explore},
-                          {"compact", picks.compact}};
+                          {"compact", picks.compact},
+                          {"plan_price", picks.plan_price}};
     if (picks.main) {
         o["main"] = pick_json(*picks.main);
     }
@@ -200,7 +201,8 @@ std::optional<agent::StaffPicks> picks_from_json(const boost::json::value& v) {
                             .explore = std::string{json::string_at(*o, "explore")},
                             .compact = std::string{json::string_at(*o, "compact")},
                             .judges = {},
-                            .choices = {}};
+                            .choices = {},
+                            .plan_price = json::number_at(*o, "plan_price").value_or(0)};
     for (const auto* role : {&picks.plan, &picks.worker, &picks.explore, &picks.compact}) {
         if (role->empty()) {
             return std::nullopt;

@@ -3,6 +3,7 @@ import type { Input, Session } from '@web/protocol';
 import { createContext, createSignal, useContext } from 'solid-js';
 import type { Toasts } from '../parts/toast';
 import type { Deck, DeckId } from '../store/types';
+import { createEarly, type Early } from '../term/early';
 import type { Nav } from './nav';
 import type { Place } from './place';
 
@@ -50,7 +51,12 @@ export const placeOfShell = (shell: Session): Place =>
     ? { at: 'session', session: shell.id }
     : { at: 'session', session: shell.beside, tab: shell.id };
 
+/** Where its keys are kept until it has a session. */
+export const COMING = 'coming';
+
 export interface Opener {
+  /** What was typed for terminals that are on their way, this one and those of a split. */
+  readonly early: Early;
   /** The server where one is on its way. */
   opening(): DeckId | undefined;
   /** On this server, or on the one in view; where none is it asks which. */
@@ -59,17 +65,24 @@ export interface Opener {
 
 export const createOpener = (deck: Deck, nav: Nav, toast: Pick<Toasts, 'fail'>): Opener => {
   const [opening, setOpening] = createSignal<DeckId | undefined>();
+  const early = createEarly();
   const start = async (input: NewShell): Promise<void> => {
+    const before = document.activeElement as HTMLElement | null;
     setOpening(input.box);
     try {
-      nav.go(placeOfShell(await deck.call(input.box, 'session.start', input)));
+      const shell = await deck.call(input.box, 'session.start', input);
+      early.moved(COMING, shell.id);
+      nav.go(placeOfShell(shell));
     } catch (error) {
+      early.drop(COMING);
       toast.fail(error);
+      before?.focus?.();
     } finally {
       setOpening(undefined);
     }
   };
   return {
+    early,
     opening,
     open: (box) => {
       if (opening() !== undefined) return;

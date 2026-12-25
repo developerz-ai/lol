@@ -6,19 +6,19 @@ import { problemIn, refuse } from '../../problem';
 import { afterMark, BOOT, ptyCommand, scriptBytes } from './command';
 import { connect, type Failure, type Opened } from './connect';
 import { type Gate, gate as theGate } from './gate';
+import { type ChannelOptions, LATE, OFFLINE, OPEN_WITHIN_MS, Trunk } from './trunk';
 
 /** Seconds between tries after a loss. The last one goes on. */
 const PAUSES = [1, 2, 5, 10, 20, 30, 60, 120, 300];
-/** sshd's `MaxSessions` is 10; a little room for the user's own settings. */
-const CHANNELS = 8;
 /** Connections to one box, all its terminals and events together. */
 const MAX_TRUNKS = 6;
 /** What a script may answer, where the caller does not say more. */
 const MAX_OUTPUT = 256 * 1024;
 /** After a box was let go for talking too much, the pauses begin here. */
 const LOUD_TRIES = 4;
+/** What of a script's complaints is worth more than its cost. */
+const MAX_WORDS = 4000;
 const RUN_TIMEOUT_MS = 30_000;
-const SPARE_IDLE_MS = 30_000;
 /** Scripts that stay end when they hear nothing for five minutes: see `leash` in the scripts. */
 const STILL_HERE_MS = 60_000;
 const STEADY_MS = 60_000;
@@ -101,23 +101,6 @@ export interface PipeSink {
   readonly quiet?: true;
 }
 
-interface Trunk extends Pick<Opened, 'client' | 'hangUp'> {
-  used: number;
-  room: number;
-  idle?: ReturnType<typeof setTimeout>;
-}
-
-interface ChannelOptions {
-  readonly pty?: { readonly cols: number; readonly rows: number };
-  /** This connection and no other. */
-  readonly on?: Trunk;
-  /** For the server to open it. */
-  readonly timeoutMs?: number;
-}
-
-const LATE = () => refuse('timeout', 'The server took too long to answer.');
-const OFFLINE = () => refuse('offline', 'The server is not connected right now.');
-
 export class Line {
   readonly #target: LineTarget;
   readonly #events: LineEvents;
@@ -134,6 +117,7 @@ export class Line {
   /** Rises with every `open`, `reconnect` and `close`: what an older one still does is dropped. */
   #turn = 0;
   readonly #leashed = new Set<ClientChannel>();
+  #watched = false;
 
   constructor(target: LineTarget, events: LineEvents, options: LineOptions = {}) {
     this.#target = target;
@@ -175,10 +159,7 @@ export class Line {
     const trunks = this.#trunks;
     this.#trunks = [];
     this.#leashed.clear();
-    for (const { hangUp, idle } of trunks) {
-      clearTimeout(idle);
-      hangUp();
-    }
+    for (const trunk of trunks) trunk.hangUp();
   }
 
   async #dial(given: OpenWith = {}): Promise<{ opened: Opened } | { failure: Failure }> {
@@ -254,12 +235,12 @@ export class Line {
     if (performance.now() - this.#since > STEADY_MS) this.#tries = 0;
   }
 
-  #hold({ client, hangUp }: Opened, turn: number, first: boolean): Trunk {
-    const trunk: Trunk = { client, hangUp, used: 0, room: CHANNELS };
+  /** The first one is the line itself; the others are for more channels. */
+  #hold(opened: Opened, turn: number, first: boolean): void {
+    const trunk = new Trunk(opened, !first);
     this.#trunks.push(trunk);
-    client.on('error', () => undefined); // 'close' follows and is what counts
-    client.on('close', () => {
-      clearTimeout(trunk.idle);
+    if (first) trunk.keepOneAhead(this.#watched);
+    trunk.onClose(() => {
       this.#trunks = this.#trunks.filter((other) => other !== trunk);
       if (!first || turn !== this.#turn) return;
       this.#drop();
@@ -270,128 +251,78 @@ export class Line {
       );
       this.#again(this.#turn);
     });
-    return trunk;
+  }
+
+  /** While somebody looks at the box, the next thing they ask of it finds a channel open. */
+  watch(on: boolean): void {
+    this.#watched = on;
+    this.#trunks[0]?.keepOneAhead(on);
   }
 
   /** One more connection, one at a time, for channels the others have no room for. */
   #widen(): Promise<void> {
+    const turn = this.#turn;
     this.#spare ??= this.#another()
-      .then(() => undefined)
+      .then((opened) => this.#hold(opened, turn, false))
       .finally(() => {
         this.#spare = null;
       });
     return this.#spare;
   }
 
-  async #another(): Promise<Trunk> {
+  async #another(): Promise<Opened> {
     const turn = this.#turn;
     const dialed = await this.#dial();
     if ('failure' in dialed) {
       const { code, message, fix } = dialed.failure.why;
       throw refuse(code, message, fix);
     }
-    if (turn !== this.#turn) {
-      dialed.opened.hangUp();
-      throw OFFLINE();
-    }
-    return this.#hold(dialed.opened, turn, false);
+    if (turn === this.#turn) return dialed.opened;
+    dialed.opened.hangUp();
+    throw OFFLINE();
   }
 
-  /** Runs a script on a connection made for it, so signed in with the key there is now. */
+  /** Runs a script on a connection made for it alone, so signed in with the key there is now. */
   async runAnew(script: string, options: RunOptions = {}): Promise<Ran> {
     if (!this.up) throw OFFLINE();
-    const trunk = await this.#another();
+    const trunk = new Trunk(await this.#another(), false);
     try {
-      return await this.#run(script, options, trunk);
+      const open = async (how: ChannelOptions) =>
+        (await trunk.channel(BOOT, how)) ?? Promise.reject(OFFLINE());
+      return await this.#run(script, options, open);
     } finally {
       trunk.hangUp();
     }
   }
 
   /** A channel for `command`, on a connection that has room for it. */
-  async #channel(
-    command: string,
-    { pty, on, timeoutMs = RUN_TIMEOUT_MS }: ChannelOptions = {},
-  ): Promise<ClientChannel> {
+  async #channel(command: string, options: ChannelOptions = {}): Promise<ClientChannel> {
     for (;;) {
       if (!this.up) throw OFFLINE();
-      const trunk = on ?? this.#trunks.find((each) => each.used < each.room);
-      if (trunk === undefined) {
-        if (this.#trunks.length >= MAX_TRUNKS) {
-          throw refuse('busy', 'Too much is open on this server at once. Close a terminal first.');
-        }
+      const trunk = this.#trunks.find((each) => each.hasRoom(command));
+      if (trunk !== undefined) {
+        const channel = await trunk.channel(command, options);
+        if (channel !== null) return channel;
+      } else if (this.#trunks.length < MAX_TRUNKS) {
         await this.#widen();
-        continue;
+      } else {
+        throw refuse('busy', 'Too much is open on this server at once. Close a terminal first.');
       }
-      trunk.used += 1;
-      clearTimeout(trunk.idle);
-      const channel = await new Promise<ClientChannel | 'full' | 'lost' | 'late'>((resolve) => {
-        let late = false;
-        const timer = setTimeout(() => {
-          late = true;
-          resolve('late');
-        }, timeoutMs);
-        const options =
-          pty === undefined
-            ? {}
-            : { pty: { term: 'xterm-256color', cols: pty.cols, rows: pty.rows } };
-        try {
-          trunk.client.exec(command, options, (error, opened) => {
-            clearTimeout(timer);
-            if (!late) return resolve(error ? ('reason' in error ? 'full' : 'lost') : opened);
-            // Nobody waits for it any more.
-            const free = (): void => {
-              trunk.used -= 1;
-            };
-            if (error) return free();
-            opened.on('close', free);
-            opened.close();
-          });
-        } catch {
-          clearTimeout(timer);
-          resolve('lost'); // ssh2 throws for a socket that has just closed
-        }
-      });
-      // Its place stays taken: the server may still open it.
-      if (channel === 'late') throw LATE();
-      if (channel === 'lost') {
-        trunk.used -= 1;
-        throw OFFLINE();
-      }
-      if (channel === 'full') {
-        // This server allows fewer than ten: no more than are open now, from here on.
-        trunk.used -= 1;
-        if (trunk.used === 0) {
-          throw refuse(
-            'no_channel',
-            'The server lets nobody run a command over SSH.',
-            'Look for ForceCommand, MaxSessions or a restricted key in its sshd settings.',
-          );
-        }
-        trunk.room = trunk.used;
-        continue;
-      }
-      channel.on('close', () => {
-        trunk.used -= 1;
-        // Only a spare one that is still there: the channels of one that was cut close after it.
-        if (trunk.used > 0 || this.#trunks.indexOf(trunk) < 1) return;
-        trunk.idle = setTimeout(trunk.hangUp, SPARE_IDLE_MS);
-      });
-      return channel;
     }
   }
 
   /** Runs a script to its end. Throws only when it could not run or did not end in time. */
   run(script: string, options: RunOptions = {}): Promise<Ran> {
-    return this.#run(script, options);
+    return this.#run(script, options, (how) => this.#channel(BOOT, how));
   }
 
-  async #run(script: string, options: RunOptions, on?: Trunk): Promise<Ran> {
+  async #run(
+    script: string,
+    options: RunOptions,
+    open: (how: ChannelOptions) => Promise<ClientChannel>,
+  ): Promise<Ran> {
     const timeoutMs = options.timeoutMs ?? RUN_TIMEOUT_MS;
-    const channel = await this.#channel(BOOT, {
-      ...(on === undefined ? {} : { on }),
-      timeoutMs: Math.min(timeoutMs, RUN_TIMEOUT_MS),
-    });
+    const channel = await open({ timeoutMs: Math.min(timeoutMs, OPEN_WITHIN_MS) });
     return new Promise((resolve, reject) => {
       const out: Buffer[] = [];
       const err: Buffer[] = [];
@@ -421,7 +352,8 @@ export class Line {
         resolve({
           code,
           out: Buffer.concat(out).toString('utf8'),
-          err: Buffer.concat(err).toString('utf8').trim(),
+          // The end says why. It is shown to a person, and kept with a step of the setup.
+          err: Buffer.concat(err).toString('utf8').trim().slice(-MAX_WORDS),
         });
       });
       channel.write(scriptBytes(script, options.args));

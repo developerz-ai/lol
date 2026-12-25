@@ -35,10 +35,13 @@ TEST_CASE("near: closest first, typos before prefixes, exact left out", "[tools]
 TEST_CASE("near: a missing path is mended one component at a time", "[tools][near]") {
     const TempDir t;
     (void)put(t, "src/tools/walk.cpp", "x");
-    CHECK(nearest_path(t / "src/tool/walk.cpp") == t / "src/tools/walk.cpp");
-    CHECK(nearest_path(t / "src/tools/wlak.cpp") == t / "src/tools/walk.cpp");
-    CHECK_FALSE(nearest_path(t / "qqqqqq/x"));
-    CHECK_FALSE(nearest_path(t / "src")); // it exists: nothing to mend
+    CHECK(nearest_path(t / "src/tool/walk.cpp", t.path()) == t / "src/tools/walk.cpp");
+    CHECK(nearest_path(t / "src/tools/wlak.cpp", t.path()) == t / "src/tools/walk.cpp");
+    CHECK_FALSE(nearest_path(t / "qqqqqq/x", t.path()));
+    CHECK_FALSE(nearest_path(t / "src", t.path())); // it exists: nothing to mend
+    // the right path from the wrong place: a `/` too many, or from the top after a `cd src`
+    CHECK(nearest_path("/src/tools/walk.cpp", t.path()) == t / "src/tools/walk.cpp");
+    CHECK(nearest_path(t / "src/src/tools/walk.cpp", t / "src") == t / "src/tools/walk.cpp");
 }
 
 TEST_CASE("near: a glob is taken as the search under its root means it", "[tools][near]") {

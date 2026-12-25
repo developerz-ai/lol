@@ -309,14 +309,12 @@ TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none 
         test::FakeClock clock;
         CHECK(screen.tick(clock.now) == false);
         REQUIRE(screen.begin_input());
-        sink.vt().feed("go\r\n"); // the terminal's own echo
         REQUIRE(screen.end_input());
-        REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // so this is there
+        REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // the terminal's echo has it already
         REQUIRE(screen.print(V{"the answer"}, Voice::prose));
         REQUIRE(screen.begin_input());
         REQUIRE(screen.print(V{"more of it"}, Voice::more));
-        CHECK(sink.vt().transcript() ==
-              V{"banner", "❯ go", "", "the answer", "❯", "more of it", "❯"});
+        CHECK(sink.bytes() == "banner\n❯ \nthe answer\n❯ \nmore of it\n❯ ");
         // A question shows once, not at each second it still waits.
         const auto before = sink.bytes().size();
         for (const int left : {60, 59, 58}) {

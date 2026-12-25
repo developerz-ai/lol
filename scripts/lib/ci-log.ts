@@ -40,6 +40,14 @@ const STAGE = /^bin\/check: .*(?: is red after | refused to grade )/;
 const BOUNDARY = /^bin\/check: |^##\[/;
 const SETUP_MISSING = /^bin\/setup: missing: /;
 const GH_ERROR = /^##\[error\]/;
+/** The runner's own lines, and those a step begins with: `Run …`, its inputs, its environment. */
+const RUNNER = /^##\[/;
+const STEP_BEGINS = /^##\[group\]Run /;
+const GROUP_ENDS = /^##\[endgroup\]/;
+
+/** The runner's word for a red step: that it is red, not why. */
+export const saysNothing = (cause: string): boolean =>
+  /^Process completed with exit code \d+\.$/.test(cause);
 
 /** Heads remembered for dedupe once the cause is full: enough for the digest's repeats. */
 const SEEN_CAP = 1000;
@@ -75,8 +83,11 @@ export class Causes {
   /** The indented lines just read: before a red stage's verdict they are bin/check's digest of it. */
   private digest: string[] = [];
   stage = '';
-  /** The log's last lines (clipped), for a job whose cause no extractor recognised. */
-  private readonly last: string[] = [];
+  /** The last lines the step printed itself (clipped), for a cause no extractor recognised. */
+  private last: string[] = [];
+  /** Those of the first step that went red: more steps follow it (a cache is saved). */
+  private red: readonly string[] | undefined;
+  private stepBegins = false;
 
   /** A new cause: undefined when it repeats one, or when the cause is full (then counted). */
   private open(head: string): Group | undefined {
@@ -103,10 +114,7 @@ export class Causes {
   push(raw: string): void {
     const line = cleanLine(raw.slice(0, LINE_CHARS)).replace(CHECKOUT, '');
     const text = line.trim();
-    if (text !== '') {
-      this.last.push(clip(text));
-      if (this.last.length > TAIL) this.last.shift();
-    }
+    this.keepLast(text);
     if (this.followCatch(text) || this.followSanitizer(text) || this.followCtest(text)) return;
     this.followBun(line, text);
     if (STAGE.test(text)) {
@@ -143,6 +151,18 @@ export class Causes {
       return;
     }
     if (COMPILER.test(text)) this.open(text);
+  }
+
+  private keepLast(text: string): void {
+    if (STEP_BEGINS.test(text)) {
+      this.last = [];
+      this.stepBegins = true;
+    } else if (GROUP_ENDS.test(text)) this.stepBegins = false;
+    else if (GH_ERROR.test(text) && saysNothing(text.replace(GH_ERROR, '')))
+      this.red ??= [...this.last];
+    if (text === '' || this.stepBegins || RUNNER.test(text)) return;
+    this.last.push(clip(text));
+    if (this.last.length > TAIL) this.last.shift();
   }
 
   /**
@@ -237,9 +257,9 @@ export class Causes {
     return group;
   }
 
-  /** The log's last non-empty lines, at most TAIL. */
+  /** The last non-empty lines, at most TAIL, of the step that went red, else of the log. */
   tail(): string[] {
-    return [...this.last];
+    return [...(this.red ?? this.last)];
   }
 
   /** The cause, a line each, capped: a "… N more" line says what the cap left out. */

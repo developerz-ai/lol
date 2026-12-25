@@ -37,6 +37,8 @@ Added with an address (`root@203.0.113.7`, several lines at once). The relay sig
 | github | `gh` signed in: from another box of the same member, or by a code the page shows |
 | workspace | `~/workspace` |
 
+A lost connection comes back by itself, after longer and longer pauses. A box that is there and says nothing for 90 seconds (out of memory, a disk that hangs) counts as offline too, with that as the reason. While a page shows a box, one shell waits on it for the next request, so that this has one way to go and not three; it goes with the page.
+
 ## Work
 A **session** is a lol or a plain shell in its own tmux window on a socket of its own (`tmux -L lol`), so it outlives the browser, the relay and the network. Two tasks run on a box at a time by default (`limit`): a server is out of CPU and memory long before a model is out of tokens. The next one waits in the box's queue and starts by itself.
 
@@ -52,11 +54,11 @@ One row per box: CPU, memory, disk, and under it each session with its repo, its
 ## The sidebar
 On every page from 768 px on, the same at each. It answers "what runs where, and who waits for me" without a click, and starts work in one.
 
-- **Two buttons on top**: new task, new terminal, on the server in view. Where none is in view, one picks it.
+- **Two buttons on top**: new task, new terminal, on the server in view. Where none is in view, one picks it, from a list that says what is on each.
 - **Then what waits for a person**, by name. Not on the page of all servers, whose first lines are the same.
 - **Then each server**, in its own order: its tasks with the percent or a word, under a task the terminals opened beside it, then its other terminals, named by the program that runs in them, else by their folder. CPU, memory and disk are not there; a server that is away, without access, or whose disk or memory is full says so in two words.
-- A server's row has the same two buttons (under a mouse when it is there, on a touch screen always) and an arrow that folds it. Folded it says how many run and whether one waits. The sidebar as a whole folds to a rail of icons, which leaves the width to terminals. Both are kept in the browser.
-- **Keyboard**: up and down walk it, left and right fold and unfold. A phone has no sidebar: the page of all servers is it, with the same buttons and arrows, and the bar at the bottom has both buttons.
+- A server's row has the same two buttons (under a mouse when it is there, on a touch screen always) and an arrow that folds it. Folded it says how many run and whether one waits, and still shows the one in view: that one is never hidden, and a long list scrolls to it. The sidebar as a whole folds to a rail of icons, which leaves the width to terminals. Both are kept in the browser.
+- **Keyboard**: up and down walk it, left and right fold and unfold. A phone has no sidebar: the page of all servers is it, with the same buttons and folded the same way, and the bar at the bottom has both buttons.
 
 A new terminal opens in the folder of what is in view on that server (where a shell is by now, not where it began), beside the task when that is a task; else at home. A new task has the folder filled in that was used last on that server, before the server has answered.
 
@@ -68,6 +70,7 @@ Each terminal is a tmux session of its own. Which stand side by side is the page
 - **Keys**, the same everywhere, also inside a terminal, where every other key is the shell's: `Alt+Shift+` with `T` new terminal, `N` new task, `R` split to the right, `D` split down, an arrow to the pane on that side, `+` and `-` for a larger or smaller pane, `X` close, `B` the sidebar. A line between panes takes the focus and the arrow keys as well.
 - **`exit` closes the pane at once**, as Ctrl-D does. The neighbour gets its room and the focus; after the last pane one is where one came from. The code a shell ends with is that of its last command, so after `exit` it is nobody's failure.
 - **A shell that ended by itself with an error stays**, with its last screen and the reason, and Enter starts a new one in the same folder. One whose connection was lost says so and comes back by itself; Enter tries now.
+- **What is typed before a new terminal is there arrives in it**, and never in the one that had the keys before. Into a connection that was lost nothing is typed: another screen may be there when it is back.
 - Closing one by hand asks only while a program runs in it.
 
 ## Care of the box

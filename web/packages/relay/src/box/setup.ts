@@ -16,10 +16,16 @@ export interface Outcome {
 }
 
 const SKIPPED = 10;
+const MAX_DETAIL = 500;
 
 export const outcomeOf = ({ code, out, err }: Ran): Outcome => ({
   state: code === 0 ? 'done' : code === SKIPPED ? 'skipped' : 'failed',
-  detail: out.trim().split('\n').at(-1) || err.split('\n').at(-1) || `It ended with ${code}.`,
+  // With every change of the box it goes to each page: a line, whatever is said there.
+  detail: (
+    out.trim().split('\n').at(-1) ||
+    err.split('\n').at(-1) ||
+    `It ended with ${code}.`
+  ).slice(0, MAX_DETAIL),
 });
 
 /** A step that is one script. The others need something of the relay: a key, providers, a token. */

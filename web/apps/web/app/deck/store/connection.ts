@@ -75,6 +75,10 @@ const RENEW_SOONEST_MS = 30_000;
 /** Silent this long, a connection is asked whether it is still there; that long it may take. */
 const SILENT_MS = 45_000;
 const PROBE_MS = 5000;
+/** The same when somebody has just come back to it: they wait for the answer. */
+const WAKE_PROBE_MS = 2500;
+/** A machine that is off says nothing at all: a connect is given up after this. */
+const CONNECT_MS = 15_000;
 
 interface Waiting {
   readonly name: Call;
@@ -120,8 +124,20 @@ export class Connection {
   /** The network is back or somebody looks: now, not at the end of a pause. */
   wake(): void {
     if (this.#stopped || this.#state === 'refused') return;
-    if (this.#state === 'online') this.#probe();
-    else if (this.#cancelRetry !== undefined) this.#connect();
+    const silent = this.#in.host.now() - this.#heardAt;
+    this.#tries = 0;
+    if (this.#state === 'online') {
+      if (silent <= SILENT_MS + PROBE_MS) {
+        this.#probe(WAKE_PROBE_MS);
+        return;
+      }
+      // Silent for longer than the timers allow: they slept, and the connection with them.
+      this.#become('connecting');
+    } else if (this.#cancelRetry === undefined && silent <= CONNECT_MS) {
+      return;
+    }
+    this.#drop();
+    this.#connect();
   }
 
   stop(): void {
@@ -200,8 +216,7 @@ export class Connection {
       if (code === CLOSED_FOR_TOKEN) this.#access = undefined;
       this.#lose();
     };
-    // Nothing at all, not even a refusal: a machine that is off, a wrong address behind a firewall.
-    this.#watchdog(PROBE_MS * 3);
+    this.#watchdog(CONNECT_MS);
   }
 
   #hello(): void {
@@ -342,15 +357,15 @@ export class Connection {
   #listen(): void {
     this.#cancelProbe = this.#in.host.later(() => {
       this.#cancelProbe = undefined;
-      if (this.#in.host.now() - this.#heardAt >= SILENT_MS) this.#probe();
+      if (this.#in.host.now() - this.#heardAt >= SILENT_MS) this.#probe(PROBE_MS);
       else this.#listen();
     }, SILENT_MS);
   }
 
-  #probe(): void {
+  #probe(ms: number): void {
     const token = this.#access?.token;
     if (token === undefined) return;
-    this.#watchdog(PROBE_MS);
+    this.#watchdog(ms);
     void this.call('renew', { token }).then(
       () => {
         this.#cancelProbe?.();

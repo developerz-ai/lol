@@ -218,6 +218,10 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     };
     CHECK(said("./check.sh 2>&1 | tail -1; true") == "[exit codes: check.sh 3 | tail 0; true 0]");
     CHECK(said("./check.sh || true") == "[exit codes: check.sh 3 || true 0]");
+    // The repo's own gate, whatever it is called.
+    std::filesystem::copy_file(h.dir / "check.sh", h.dir / "gate");
+    h.services.bash.gate_commands = {"./gate"};
+    CHECK(said("./gate | tail -1; true") == "[exit codes: gate 3 | tail 0; true 0]");
     CHECK(said("X=1 ./check.sh 0 | cat && A=2; false\ncat <<'EOF' | cat # both\nx; y\nEOF") ==
           "[exit codes: check.sh 0 | cat 0 && A= 0; false 1; cat 0 | cat 0]");
     // What did not run says so, whatever stands around it.

@@ -55,6 +55,9 @@ private:
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
     void say_stands_in(const std::string& ref, const provider::Error& why);
+    // What `ref` refused stays in `agent`'s conversation: main goes on with it.
+    void
+    leave_to_main(const std::string& ref, const std::string& agent, const provider::Error& why);
 
     Deps deps_;
     const StaffLimits limits_;
@@ -64,6 +67,7 @@ private:
     bool told_ = false;             // the notice that a limit is reached
     bool planning_ = false;         // the one that says who plans
     std::set<std::string> refused_; // whose account was refused in this run, each told once
+    std::set<std::string, std::less<>> on_main_; // agents whose content a pick refused
 };
 
 } // namespace lol::app

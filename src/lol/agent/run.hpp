@@ -108,9 +108,9 @@ struct Judging {
     // How long the first wait for what still runs lasts, each one after it twice as long: one that
     // keeps printing and never reports (a server) would hold the run for ever.
     std::chrono::milliseconds end_wait{std::chrono::minutes{10}};
-    // A judge reply that fails is asked again after this, doubling, kJudgeTries times in all; one
-    // that is cut at once, with more room (Judge::cuts). A judge that cannot answer defers the run,
-    // never fails it.
+    // A judge whose provider fails is asked again after this, doubling, kJudgeTries times in all;
+    // one whose reply holds no verdict, or was cut, at once, the cut one with more room
+    // (Judge::cuts). A judge that cannot answer defers the run, never fails it.
     std::chrono::milliseconds judge_backoff{std::chrono::seconds{2}};
     // The staff's strongest model: a piece that ran out of rungs goes to it once before it is
     // deferred (ladder rung 3, 03 § The escalation ladder). Empty or unset: none.

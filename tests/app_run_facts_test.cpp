@@ -449,6 +449,20 @@ TEST_CASE("run facts: a gate that another agent overruled goes as it stands now"
     CHECK(pr.gate_exit == 1); // in the same checkout: not the 0 main saw
 }
 
+TEST_CASE("run facts: a PR is the one's who opened it, whoever merges it", "[app][ledger]") {
+    RunFacts facts{"/repo"};
+    facts.read_with(std::make_unique<app::test::FakeTrees>());
+    facts.begin({});
+    ran(facts,
+        "worker:a",
+        with_args("1", "bash", {{"command", "gh pr create --fill"}}),
+        "exit=0 (1 s)\nhttps://github.com/o/r/pull/12");
+    ran(facts, "main", with_args("2", "bash", {{"command", "gh pr merge 12"}}), "exit=0 (1 s)");
+    ran(facts, "main", with_args("3", "bash", {{"command", "gh pr merge 9"}}), "exit=0 (1 s)");
+    CHECK(facts.ledger().find(12).value_or(agent::PrEntry{}).by == "worker:a");
+    CHECK(facts.ledger().find(9).value_or(agent::PrEntry{}).by.empty()); // nobody said who did
+}
+
 TEST_CASE("run facts: a PR goes with the gate that ran last, a red one too", "[app][ledger]") {
     RunFacts facts{"/repo"};
     facts.read_with(std::make_unique<app::test::FakeTrees>());

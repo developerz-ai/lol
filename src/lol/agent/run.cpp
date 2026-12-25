@@ -252,8 +252,8 @@ private:
     bool moved_ = false;
 };
 
-// The judge's verdict, asked again after a cut or failed reply with a growing pause: never a
-// failed run. Unset: Esc. An error: it never answered.
+// The judge's verdict, asked again after a reply that is none, with a growing pause where the
+// provider failed: never a failed run. Unset: Esc. An error: it never answered.
 boost::asio::awaitable<std::optional<std::expected<Verdict, Failure>>>
 verdict_of(Agent& agent,
            Judging& judging,
@@ -263,7 +263,8 @@ verdict_of(Agent& agent,
     std::expected<Verdict, Failure> verdict = std::unexpected(Failure{});
     auto pause = judging.judge_backoff;
     for (int attempt = 0; attempt < kJudgeTries && !agent.cancelled(); ++attempt) {
-        if (attempt > 0 && judging.judge.cuts() == 0) { // a cut reply is no outage: no pause
+        // A reply that was cut, or held no verdict, is no outage: no pause makes the next better.
+        if (attempt > 0 && verdict.error().cause == Failure::Cause::provider) {
             (void)co_await on_behalf(agent, sleep_for(pause));
             pause *= 2;
             if (agent.cancelled()) {
@@ -277,7 +278,9 @@ verdict_of(Agent& agent,
         if (judged && *judged) {
             co_return std::move(*judged);
         }
-        verdict = std::unexpected(judged ? judged->error() : Failure{.message = judged.error()});
+        verdict = std::unexpected(
+            judged ? judged->error()
+                   : Failure{.message = judged.error(), .cause = Failure::Cause::provider});
         const auto cause = verdict.error().cause;
         if (cause == Failure::Cause::human || cause == Failure::Cause::content ||
             judging.judge.cuts() >= kJudgeCuts) {

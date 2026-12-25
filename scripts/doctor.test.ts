@@ -434,11 +434,11 @@ describe('what runs leave behind', () => {
     root = mkdtempSync(join(tmpdir(), 'lol-doctor-left-'));
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
-  /** A file of `bytes` at `path`, it and the directories down to it last touched `days` ago. */
-  const file = (path: string, days: number, bytes = 1): void => {
+  /** A file at `path`, it and the directories down to it last touched `days` ago. */
+  const file = (path: string, days: number): void => {
     const at = new Date(Date.now() - days * DAY);
     mkdirSync(dirname(join(root, path)), { recursive: true });
-    writeFileSync(join(root, path), Buffer.alloc(bytes, 1));
+    writeFileSync(join(root, path), 'x');
     for (let p = path; p !== '.' && p !== 'tmp/lol'; p = dirname(p))
       utimesSync(join(root, p), at, at);
   };
@@ -473,14 +473,20 @@ describe('what runs leave behind', () => {
   });
 
   test('what somebody made there is never removed: big and idle, its line; small, a sum', async () => {
-    file('tmp/lol/clone/deep/objects', 3, 101 * 2 ** 20);
-    file('tmp/lol/in use/objects', 3, 101 * 2 ** 20);
+    file('tmp/lol/clone/deep/objects', 3);
+    file('tmp/lol/in use/objects', 3);
     file('tmp/lol/in use/new.txt', 0);
     utimesSync(join(root, 'tmp/lol/in use'), new Date(0), new Date(0)); // only the file is new
     file('tmp/lol/a.log', 3);
     file('tmp/lol/b.log', 3);
     file('tmp/lol/today.log', 0);
-    const { text, fixes } = await said((r) => scratchDir(r, run, root, true));
+    // Files of 101 MiB for the disk's sake only in du's answer.
+    const large: Runner = async (argv, options) => {
+      const r = await run(argv, options);
+      const grown = r.stdout.replace(/^\d+(?=\t.*\/(clone|in use)$)/gm, String(101 * 1024));
+      return argv[0] === 'du' ? { ...r, stdout: grown } : r;
+    };
+    const { text, fixes } = await said((r) => scratchDir(r, large, root, true));
     expect(fixes).toBe(1);
     expect(text).toMatch(/FIX {3}tmp\/lol\/clone \(101M\), .*2 days: rm -rf 'tmp\/lol\/clone'$/m);
     expect(text).toMatch(/note {2}2 small ones in tmp\/lol .*2 days/);

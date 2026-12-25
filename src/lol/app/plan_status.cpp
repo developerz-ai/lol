@@ -529,9 +529,10 @@ std::string review_map(std::string_view old, const agent::PrEntry& pr) {
     const auto& last = pr.reviews.back();
     std::string reviewers;
     for (const auto& r : pr.reviews) {
-        const auto& who = r.reviewer_model.empty() ? std::string("unknown") : r.reviewer_model;
+        // In its quotes: `z/glm-5` is no part of `z/glm-5.2`.
+        const auto who = yaml_quoted(r.reviewer_model.empty() ? "unknown" : r.reviewer_model);
         if (!reviewers.contains(who)) {
-            reviewers += (reviewers.empty() ? "" : ", ") + yaml_quoted(who);
+            reviewers += (reviewers.empty() ? "" : ", ") + who;
         }
     }
     map.set("head", yaml_quoted(last.head_sha));

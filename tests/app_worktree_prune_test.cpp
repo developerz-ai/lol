@@ -910,6 +910,36 @@ TEST_CASE("app: a worktree never committed to is not merged, only cut from the b
     CHECK(std::filesystem::exists(fresh->path));
 }
 
+TEST_CASE("app: a worktree nobody ever committed in goes to the trash after two weeks, if clean",
+          "[app][worktree]") {
+    Pruning p;
+    const auto opened = [&p](const std::string& name) {
+        const auto wt = ensure_worktree(p.root, name, p.git.runner(), p.git.runner());
+        REQUIRE(wt.has_value());
+        return wt->path;
+    };
+    // Failure first: a worker that failed at once left its checkout and its build dir for good.
+    const auto given_up = opened("given-up");
+    cmake_tree(given_up / "build/debug", {"out"});
+    const auto noted = opened("noted");
+    write_file(noted / "NOTES", "mine\n");
+    const auto edited = opened("edited");
+    write_file(edited / "README.md", "an edit\n");
+    const auto unknown = opened("unknown");
+    std::filesystem::remove(p.root / ".git/logs/refs/heads/lol/unknown");
+
+    const auto now = std::chrono::system_clock::now();
+    CHECK(p.prune({.now = now + std::chrono::days{13}}).quarantined.empty());
+    const auto r = p.prune({.now = now + std::chrono::days{15}});
+    REQUIRE(r.quarantined.size() == 1);
+    CHECK(listed(r, given_up));
+    CHECK(std::filesystem::exists(r.quarantined.front() / "build/debug/out")); // whole, for a day
+    CHECK(p.kept_why(r, noted) == "untracked NOTES would be lost");
+    CHECK(p.kept_why(r, edited) == "changed README.md would be lost");
+    CHECK(p.kept_why(r, unknown).contains("has no commits of its own yet"));
+    CHECK(ensure_worktree(p.root, "given-up", p.git.runner(), p.git.runner()).has_value());
+}
+
 namespace {
 
 // Counts the setups that waited for a heavy slot.

@@ -1,4 +1,6 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { readFacts } from './facts';
+import { runStep } from './setup';
 import { furnish, online, startHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
@@ -90,6 +92,15 @@ test('what a member may follow and read at once is counted, and given back', asy
   expect(told.filter((each) => each.status === 'rejected')).toHaveLength(1);
 });
 
+test('a server that says too much about itself is cut short', async () => {
+  const line = (out: string) => ({ run: async () => ({ code: 0, out, err: '' }) });
+  const long = 'x'.repeat(100_000);
+  const facts = await readFacts(line(`${`${long}\0`.repeat(11)}\0`));
+  expect(JSON.stringify(facts).length).toBeLessThan(3000);
+  const { detail } = await runStep(line(long), 'lol');
+  expect(detail).toHaveLength(500);
+});
+
 test('a server that says nothing any more, though it is there, is offline and says why', async () => {
   await using sshd = await startSshd();
   await furnish(sshd);
@@ -110,7 +121,7 @@ test('a disk or a tmux that hangs does not hold up the rest of a look', async ()
   await sshd.shell(`kill -STOP ${pid}`);
   await sshd.write(
     'bin/stat',
-    '#!/bin/sh\n[ "$1" = -f ] && [ "$2" = -c ] && [ "$3" != "${3#@disk}" ] && exec sleep 100\nexec /usr/bin/stat "$@"\n',
+    '#!/bin/sh\ncase "$3" in @disk*) exec sleep 100 ;; esac\nexec /usr/bin/stat "$@"\n',
     0o755,
   );
   await using it = startHost(sshd);

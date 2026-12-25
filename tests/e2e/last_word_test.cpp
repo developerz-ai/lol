@@ -147,8 +147,7 @@ TEST_CASE("e2e: a run the judge gave no verdict on says how to have it proven", 
     ScriptedModel model{kModel};
     model.main({{Say{report("BUILT")}}});
     model.judge({"no verdict in here"});
-    auto r = rig(model);
-    r.world.set("LOL_TEST_CLOCK_SPEED=20"); // the judge is asked again after waits, 30 s in all
+    const auto r = rig(model);
     const auto ran = r.world.run(r.repo.root(), {"-p", "--json", "--max-turns", "40", "GOAL"});
     REQUIRE(ran.has_value());
     INFO(show(*ran));

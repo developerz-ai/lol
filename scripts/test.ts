@@ -1,15 +1,17 @@
 // bin/test: the inner loop. Debug build (PCH when on, a ccache shared by every worktree, mold),
 // then the fast tests. Builds and test runs queue through heavy on a shared box by themselves.
 
+import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { refuseNearMiss } from './lib/args';
 import { build, configure, provenCxx, useSeat } from './lib/cmake';
-import { ctestArgs, ctestStep, e2eSelection, needTestedLabels } from './lib/ctest';
+import { ctestArgs, ctestStep, e2eSelection, narrowed, needTestedLabels } from './lib/ctest';
 import { run } from './lib/exec';
-import { EXIT, main } from './lib/exit';
+import { EXIT, main, red } from './lib/exit';
 import { Git } from './lib/git';
 import { Holds } from './lib/holds';
+import { moduleOf } from './lib/includes';
 import { ctestResult, Steps } from './lib/log';
 import { e2eScope, FAST, targetsFor, testScope } from './lib/scope';
 import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
@@ -17,8 +19,9 @@ import { jobs, needCxx, needTools, needVcpkg } from './lib/toolchain';
 export const HELP = `Usage: bin/test [--changed] [ctest args]
   (none)       every test but the slow, e2e and fuzz-corpus ones: -LE "slow|e2e|fuzz"
   --changed    only the modules changed against origin/main (committed or not), plus every module
-               whose sources include a changed header; every fast test when a changed file
-               belongs to no module (src/main.cpp, CMake, prompts/, ...); slow and e2e skipped;
+               whose sources include a changed header; of a module where only test files changed,
+               those files' cases; every fast test when a changed file belongs to no module
+               (src/main.cpp, CMake, prompts/, ...); slow and e2e skipped;
                a change no test here can see (docs, bin/, scripts/, web/: bin/check <its paths>
                runs web/'s own) builds nothing; a changed
                tests/e2e/*_test.cpp builds lol_e2e_tests and runs that file's cases (every e2e
@@ -49,6 +52,10 @@ export function testArgs(argv: readonly string[]): { changed: boolean; ctest: st
   return { changed, ctest: argv.slice(changed ? 1 : 0) };
 }
 
+/** A file of unit tests: nothing includes it, so only its own cases can tell it changed. */
+export const isUnitTest = (file: string): boolean =>
+  /^tests\/[^/]+_test\.cpp$/.test(file) && moduleOf(file) !== undefined;
+
 /** The e2e cases' ctest selection: the caller's filters narrow it too, never ignored. */
 export const e2eArgs = (select: readonly string[], argv: readonly string[]): string[] => [
   ...select,
@@ -68,8 +75,8 @@ if (import.meta.main) {
     using holds = new Holds({ script: SCRIPT, root, run, steps });
 
     // The scope comes first: a change no test can see builds nothing.
-    let select: string[] = [];
-    let labels: readonly string[] = [];
+    /** Whole modules, and test files whose module changed in nothing else; undefined: every fast test. */
+    let part: { modules: readonly string[]; files: readonly string[] } | undefined;
     let fast = true;
     let e2e: readonly string[] | 'all' = [];
     if (changed) {
@@ -80,23 +87,29 @@ if (import.meta.main) {
       } else {
         const files = await git.changedFiles(base);
         const deleted = await git.deletedFiles(base);
-        const scope = testScope(files, await git.sources(), deleted);
+        const tests = files.filter(isUnitTest);
+        const scope = testScope(
+          files.filter((f) => !isUnitTest(f)),
+          await git.sources(),
+          deleted,
+        );
         e2e = e2eScope(files, deleted);
-        if (scope.kind === 'none' && e2e.length === 0) {
-          await steps.summary('green', 'no module changed: nothing built, no tests run');
-          return EXIT.ok;
-        }
-        if (scope.kind === 'none') fast = false;
-        else if (scope.kind === 'all') steps.note(`${scope.because}: every fast test`);
-        else {
-          labels = scope.labels;
-          select = ['-L', `^(${labels.join('|')})$`];
+        if (scope.kind === 'all') steps.note(`${scope.because}: every fast test`);
+        else part = { modules: scope.kind === 'labels' ? scope.labels : [], files: tests };
+        if (part !== undefined && part.modules.length + part.files.length === 0) {
+          fast = false;
+          if (e2e.length === 0) {
+            await steps.summary('green', 'no module changed: nothing built, no tests run');
+            return EXIT.ok;
+          }
         }
       }
     }
     const userArgs = argv.length > 0 && !changed;
-    const chosen = userArgs ? argv : [...FAST, ...select, ...argv];
-    const fastTargets = fast ? (targetsFor(chosen, userArgs) ?? []) : [];
+    const chosen = userArgs ? argv : [...FAST, ...argv];
+    const fastTargets = fast
+      ? (targetsFor(part === undefined ? chosen : ['-L'], userArgs) ?? [])
+      : [];
     const targets = userArgs
       ? undefined
       : e2e.length > 0
@@ -119,9 +132,20 @@ if (import.meta.main) {
     ];
     const passed: string[] = [];
     if (fast) {
-      await needTestedLabels(run, root, 'debug', labels, SCRIPT, [...FAST, ...argv]);
+      let select: readonly string[] = [];
+      if (part !== undefined) {
+        const sources = part.files.map((f) => [f, readFileSync(join(root, f), 'utf8')] as const);
+        const shown = await run(['ctest', '--preset', 'debug', '--show-only=json-v1'], {
+          cwd: root,
+        });
+        if (shown.code !== 0)
+          throw red(`${SCRIPT}: ctest --show-only failed: ${shown.stderr.trim()}`);
+        const picked = narrowed(shown.stdout, part.modules, new Map(sources), FAST[1]);
+        await needTestedLabels(run, root, 'debug', picked.modules, SCRIPT, [...FAST, ...argv]);
+        select = picked.select;
+      }
       const options = { cwd: root, env: await holds.testEnv(), heavy: true };
-      await ctestStep(steps, run, root, 'debug', 'tests', ctest(chosen), options);
+      await ctestStep(steps, run, root, 'debug', 'tests', ctest([...chosen, ...select]), options);
       passed.push((await ctestResult(steps.logFor('tests') ?? '')).passed);
     }
     const e2eSelect = await e2eSelection(run, root, 'debug', e2e, SCRIPT);

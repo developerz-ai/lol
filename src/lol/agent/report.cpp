@@ -8,7 +8,9 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <functional>
 #include <optional>
+#include <ranges>
 #include <utility>
 
 namespace lol::agent {
@@ -148,38 +150,43 @@ bool changed_nothing(std::string_view report) {
                                [&](std::string_view no) { return opens.starts_with(no); });
 }
 
-// Whether `later` tells all of what `earlier` told, as things stand now. A report does when it
-// still names two of three things the other named, and is no stub beside it; an answer when it has
-// every number of the other, and its words or everything it named.
-bool replaces(std::string_view later, std::string_view earlier) {
-    const auto all = left_out({}, earlier).size();
-    const auto gone = left_out(later, earlier).size();
-    if (is_final_report(earlier)) {
-        return is_final_report(later) && !changed_nothing(later) && gone * 3 <= all &&
-               later.size() * 2 >= earlier.size();
-    }
-    if (later.size() >= earlier.size() && gone == 0) {
-        return true;
-    }
-    const auto told = words_of(earlier);
-    const auto tells = words_of(later);
-    return !is_final_report(later) && said_in(told, tells) >= 60 &&
-           std::ranges::all_of(told, [&](const auto& word) {
-               return std::ranges::none_of(word, digit) || tells.contains(word);
-           });
+bool variable(std::string_view name) { // `FEE_MODE`, not `test_fee.py`
+    return name.contains('_') && !name.contains('.');
 }
 
 // The variables that `earlier` named and `later` does not: the user may have to set one. PRs have a
 // row of lol's own.
 std::string variables_left(std::string_view later, std::string_view earlier) {
     std::string out;
-    for (const auto name : left_out(later, earlier)) {
-        if (name.contains('_') && !name.contains('.')) {
-            out +=
-                std::format("{}{}", out.empty() ? "\nAlso named earlier in the run: " : ", ", name);
-        }
+    for (const auto name : left_out(later, earlier) | std::views::filter(variable)) {
+        out += std::format("{}{}", out.empty() ? "\nAlso named earlier in the run: " : ", ", name);
     }
     return out;
+}
+
+// Whether `later` tells all of what `earlier` told, as things stand now. A report does when it
+// still names two of three things the other named, and is no stub beside it; an answer when it has
+// every number of the other, and its words or everything it named.
+bool replaces(std::string_view later, std::string_view earlier) {
+    const auto gone = left_out(later, earlier);
+    if (is_final_report(earlier)) {
+        const auto count = [](const auto& names) { // variables_left() tells those
+            return std::ranges::count_if(names, std::not_fn(variable));
+        };
+        return is_final_report(later) && !changed_nothing(later) &&
+               count(gone) * 3 <= count(left_out({}, earlier)) &&
+               later.size() * 2 >= earlier.size();
+    }
+    const bool as_much = later.size() >= earlier.size() && gone.empty();
+    if (is_final_report(later)) {
+        return as_much;
+    }
+    const auto told = words_of(earlier);
+    const auto tells = words_of(later);
+    return (as_much || said_in(told, tells) >= 60) &&
+           std::ranges::all_of(told, [&](const auto& word) {
+               return std::ranges::none_of(word, digit) || tells.contains(word);
+           });
 }
 
 } // namespace

@@ -23,7 +23,7 @@ struct Span {
 // The ladder, loosest last. A looser rung only runs when every stricter one found nothing.
 enum class Rung : std::uint8_t {
     exact,       // byte for byte
-    typographic, // curly quotes, dashes, NBSP folded to ASCII, one char to one char
+    typographic, // curly quotes, dashes, NBSP folded to ASCII; characters nobody sees left out
     trailing_ws, // whole lines, trailing whitespace ignored
     whitespace,  // whole lines, indentation and inner whitespace runs ignored
 };
@@ -41,17 +41,11 @@ struct Match {
 [[nodiscard]] std::optional<Match> find(std::string_view text, std::string_view old);
 
 // After a whitespace-rung match of `old` on `matched` (the file's lines, line for line): `new`
-// with the indentation shifted as the file's differs from `old`'s, when that difference is one
-// leading run for every non-blank line (`old` written dedented, or indented one level too deep).
-// nullopt when it is not uniform (tabs against spaces, lines shifted by different amounts): the
-// caller refuses rather than guess.
-struct Reindented {
-    std::string text;
-    std::string shift;   // the leading run added ("" when none was)
-    std::string unshift; // the leading run removed
-};
-
-[[nodiscard]] std::optional<Reindented>
+// indented as the file is, when one rule turns the indentation of every line of `old` into the
+// file's: one run added (`old` written dedented) or removed, or tabs for so many spaces each, or
+// back. `old` may start after the indentation of its first line. nullopt when there is no such rule
+// (lines shifted by different amounts): the caller refuses rather than guess.
+[[nodiscard]] std::optional<std::string>
 reindent(std::string_view matched, std::string_view old, std::string_view replacement);
 
 // After a typographic-rung match of `old` on `matched`: `new` with the file's own bytes kept
@@ -85,9 +79,12 @@ find_unnumbered(std::string_view text, std::string_view old, std::string_view re
 
 // Why an edit missed, phrased as the next move: "already applied" when `new_text` is where `old`
 // was meant to go (or nothing says where that is), else the numbered lines (at most 12) around
-// what differs in the region `old` comes closest to, so the next `old` needs no read.
-[[nodiscard]] std::string
-miss_hint(std::string_view text, std::string_view old, std::string_view new_text);
+// what differs in the region `old` comes closest to, so the next `old` needs no read. `other`: a
+// file that does hold `old`, named (empty: none is known).
+[[nodiscard]] std::string miss_hint(std::string_view text,
+                                    std::string_view old,
+                                    std::string_view new_text,
+                                    std::string_view other = {});
 
 // 1-based line number of a byte offset.
 [[nodiscard]] std::size_t line_of(std::string_view text, std::size_t offset);

@@ -80,7 +80,7 @@ TEST_CASE("ui panel: a name is cut only when the action needs the room", "[ui]")
     CHECK(panel(rows, kNow, 48, Style{}).front() ==
           " ● worker:checko…   read a.py          0s      0");
     // No room for the action: then what it would have had is the name's.
-    CHECK(panel(rows, kNow, 36, Style{}).front() == " ● worker:checkout.py    0s      0");
+    CHECK(panel(rows, kNow, 36, Style{}).front() == " ● worker:checkout.py      0s      0");
     for (const std::size_t width : {60UZ, 72UZ, 100UZ, 200UZ}) {
         for (const auto& row : panel(rows, kNow, width, Style{})) {
             CHECK(text::width(row) <= width);

@@ -34,6 +34,28 @@ std::vector<UsageTotal> read_totals(SQLite::Statement& q) {
     return out;
 }
 
+// A subagent's use counts in every session above it.
+void add_to_ancestors(Db& db, const UsageRow& row, TimePoint now) {
+    auto ancestors = db.stmt(
+        "UPDATE sessions SET tokens_subs = tokens_subs + ?1 + ?2 + ?3,"
+        " updated_at = " LOL_USED_AT(
+            "?4") ","
+                  " cost_usd = CASE WHEN ?5 IS NULL THEN cost_usd ELSE COALESCE(cost_usd, 0) + "
+                  "?5 END"
+                  " WHERE id IN ("
+                  "  WITH RECURSIVE up(id) AS ("
+                  "    SELECT parent_id FROM sessions WHERE id = ?6"
+                  "    UNION SELECT s.parent_id FROM sessions s JOIN up ON s.id = up.id)"
+                  "  SELECT id FROM up WHERE id IS NOT NULL)");
+    ancestors->bind(1, row.tokens.in);
+    ancestors->bind(2, row.tokens.out);
+    ancestors->bind(3, row.tokens.cached);
+    ancestors->bind(4, to_ms(now));
+    bind_cost(*ancestors, 5, row.cost_usd);
+    ancestors->bind(6, row.session_id);
+    ancestors->exec();
+}
+
 } // namespace
 
 Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
@@ -53,7 +75,7 @@ Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
             " updated_at = " LOL_USED_AT("?4") ","
                                                " cost_usd = CASE WHEN ?5 IS NULL THEN cost_usd"
                                                "            ELSE COALESCE(cost_usd, 0) + ?5 END"
-                                               " WHERE id = ?6");
+                                               " WHERE id = ?6 RETURNING parent_id");
         own->bind(1, row.tokens.in);
         own->bind(2, row.tokens.out);
         own->bind(3, row.tokens.cached);
@@ -61,28 +83,14 @@ Result<void> record(Db& db, const UsageRow& row, TimePoint now) {
         bind_cost(*own, 5, row.cost_usd);
         own->bind(6, row.session_id);
         own->bind(7, row.subagent ? 1 : 0);
-        if (own->exec() == 0) {
+        if (!own->executeStep()) {
             return fail(Code::not_found, std::format("session {} does not exist", row.session_id));
         }
-
-        auto ancestors = db.stmt(
-            "UPDATE sessions SET tokens_subs = tokens_subs + ?1 + ?2 + ?3,"
-            " updated_at = " LOL_USED_AT(
-                "?4") ","
-                      " cost_usd = CASE WHEN ?5 IS NULL THEN cost_usd ELSE COALESCE(cost_usd, 0) + "
-                      "?5 END"
-                      " WHERE id IN ("
-                      "  WITH RECURSIVE up(id) AS ("
-                      "    SELECT parent_id FROM sessions WHERE id = ?6"
-                      "    UNION SELECT s.parent_id FROM sessions s JOIN up ON s.id = up.id)"
-                      "  SELECT id FROM up WHERE id IS NOT NULL)");
-        ancestors->bind(1, row.tokens.in);
-        ancestors->bind(2, row.tokens.out);
-        ancestors->bind(3, row.tokens.cached);
-        ancestors->bind(4, to_ms(now));
-        bind_cost(*ancestors, 5, row.cost_usd);
-        ancestors->bind(6, row.session_id);
-        ancestors->exec();
+        const bool child = !own->getColumn(0).isNull();
+        own->reset();
+        if (child) {
+            add_to_ancestors(db, row, now);
+        }
 
         auto insert = db.stmt("INSERT INTO usage (session_id, profile, provider, model, "
                               "tokens_in, tokens_out, tokens_cached, cost_usd, at) "

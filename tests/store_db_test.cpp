@@ -129,6 +129,25 @@ TEST_CASE("reopening an up-to-date DB keeps its data", "[store]") {
     CHECK(kv::get(*db, "k").value() == "v");
 }
 
+TEST_CASE("closing writes nothing: an exit never waits for another lol", "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    auto other = Db::open(path).value(); // the last one to close tidies the WAL away
+    const auto version = [&] { return other.raw().execAndGet("PRAGMA data_version").getInt(); };
+    int before = 0;
+    {
+        auto db = Db::open(path).value();
+        REQUIRE(db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n"
+                        " WHERE i < 2000) INSERT INTO sessions (cwd, scope, created_at, updated_at)"
+                        " SELECT '/r', '/r', i, i FROM n"));
+        // What SQLite plans by an index it would like to have looked at.
+        REQUIRE(db.raw().execAndGet("SELECT COUNT(*) FROM sessions WHERE parent_id = 7").getInt() ==
+                0);
+        before = version();
+    }
+    CHECK(version() == before);
+}
+
 TEST_CASE("a transaction rolls back unless committed", "[store]") {
     const TempDir dir;
     auto db = Db::open(dir.path() / "lol.db");

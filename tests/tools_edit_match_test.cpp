@@ -65,6 +65,61 @@ TEST_CASE("find: indentation and inner whitespace ignored", "[tools][edit_match]
     CHECK(slice(text, m.spans[0]) == "if (x) {\n        return   y;\n}");
 }
 
+TEST_CASE("find: characters nobody sees do not hide a match", "[tools][edit_match]") {
+    // A zero-width space, a soft hyphen: the hint showed a line that looks just like `old`.
+    const std::string text = "a = foo\xE2\x80\x8B"
+                             "bar();\nco\xC2\xAD"
+                             "operate();\n";
+    const auto m = must(find(text, "foobar();"));
+    CHECK(m.rung == Rung::typographic);
+    CHECK(text.substr(m.spans.at(0).begin, m.spans.at(0).end - m.spans.at(0).begin) ==
+          "foo\xE2\x80\x8B"
+          "bar();");
+    CHECK(must(find(text, "cooperate();")).spans.size() == 1);
+    CHECK(must(find("foobar();\n",
+                    "foo\xE2\x80\x8B"
+                    "bar();"))
+              .spans.size() == 1);
+    CHECK_FALSE(find(text, "\xE2\x80\x8B\xE2\x80\x8B"));
+}
+
+TEST_CASE("find: lines that start like `old` over and over", "[tools][edit_match]") {
+    // The match starts inside a run that looked like its start.
+    const auto m = must(find("  a\n  a\n  a\n  b\n  a\n", "a \na\nb\n"));
+    REQUIRE(m.spans.size() == 1);
+    CHECK(m.spans[0].begin == 4);
+    CHECK(m.spans[0].end == 16);
+    CHECK(must(find(" x\n y\n x\n y\n", "x\ny\n")).spans.size() == 2);
+    // Lines of `old` times lines of the file, 3 billion comparisons, would not end in a test's
+    // time.
+    std::string text;
+    std::string old;
+    for (int i = 0; i < 120'000; ++i) {
+        text += " x\n";
+        old += i < 25'000 ? "x\n" : "";
+    }
+    CHECK_FALSE(find(text, old + "y\n"));
+    CHECK(must(find(text + " y\n", old + "y\n")).spans.size() == 1);
+}
+
+TEST_CASE("reindent: one rule for every line, or none", "[tools][edit_match]") {
+    // Tabs in the file, spaces in `old`, and back.
+    CHECK(reindent("\tif x:\n\t\ty()\n",
+                   "    if x:\n        y()\n",
+                   "    if x:\n\n        z()\n") == "\tif x:\n\n\t\tz()\n");
+    CHECK(reindent("  a {\n    b\n", "\ta {\n\t\tb\n", "\ta {\n\t\t\tc\n") == "  a {\n      c\n");
+    CHECK_FALSE(reindent("\tx\n", "    x\n", "      y\n")); // no whole tab
+    // Quoted from its first word on, every later line as it is.
+    CHECK(reindent("    def f():\n        return 1\n",
+                   "def f():\n        return 1 \n",
+                   "def f():\n        x = 2\n        return x\n") ==
+          "    def f():\n        x = 2\n        return x\n");
+    // Lines moved by different amounts say nothing about a new one.
+    CHECK_FALSE(reindent("a:\n    b\n      c\n", "a:\n  b\n  c\n", "a:\n  d\n"));
+    CHECK_FALSE(reindent("def f():\n    b\n", "def f():\n  b\n", "def f():\n    c\n"));
+    CHECK(reindent("    a\n  b\n", "  a\nb\n", "  a\n    b\n") == "    a\n      b\n");
+}
+
 TEST_CASE("find: exact wins over looser rungs", "[tools][edit_match]") {
     CHECK(must(find("a  b\na b\n", "a b")).rung == Rung::exact);
 }

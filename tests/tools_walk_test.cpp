@@ -65,7 +65,16 @@ TEST_CASE("wildmatch refuses what git refuses", "[tools][walk]") {
         {.pattern = "[abc", .path = "b", .match = false}, // unterminated class is a literal '['
         {.pattern = "*.log", .path = "b.log", .match = true},
         {.pattern = "a/**/b", .path = "a/b", .match = true},
-        {.pattern = "[z-a]", .path = "z", .match = true}, // the range is empty, its start is not
+        {.pattern = "[z-a]", .path = "z", .match = true},    // the range is empty, its start is not
+        {.pattern = "a[/]b", .path = "a/b", .match = false}, // no class holds a '/'
+        {.pattern = "a[/]b", .path = "a[/]b", .match = false},
+        {.pattern = "a[/x]b", .path = "axb", .match = true},
+        {.pattern = "a\\/b", .path = "a/b", .match = true},
+        {.pattern = "a/**", .path = "a", .match = false}, // below it, not the directory
+        {.pattern = "**/a/*/**/c", .path = "a/a/b/a/x/y/c", .match = true},
+        {.pattern = "**/a/*/**/c", .path = "a/b/a/c", .match = true},
+        {.pattern = "**/a/*/**/c", .path = "b/a/c", .match = false},
+        {.pattern = "**/b/**/c.ts", .path = "b/x/b/d.ts", .match = false},
         {.pattern = "a/**/b", .path = "a/x/y/b", .match = true},
         {.pattern = "**/foo", .path = "foo", .match = true},
         {.pattern = "**/foo", .path = "x/y/foo", .match = true},
@@ -88,6 +97,14 @@ TEST_CASE("wildmatch with many stars and a missing suffix stays polynomial", "[t
     CHECK_FALSE(wildmatch("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", path));
     CHECK_FALSE(wildmatch("**/*a*a*a*a*a*a*a*a*a*a*a*a*b", "x/y/" + path));
     CHECK(wildmatch("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a", path));
+    std::string deep;
+    std::string pattern;
+    for (int i = 0; i < 400; ++i) {
+        deep += "a/";
+        pattern += i % 8 == 0 ? "**/a/" : "";
+    }
+    CHECK_FALSE(wildmatch(pattern + "b", deep + "c"));
+    CHECK(wildmatch(pattern + "c", deep + "c"));
 }
 
 TEST_CASE("expand_braces refuses past its budget instead of materialising it", "[tools][walk]") {
@@ -386,12 +403,12 @@ TEST_CASE("walk: build output is pruned unless git tracks it, and the prune is s
     // no git information (outside a repo): every prunable is pruned
     const auto [none, none_pruned] = run(nullptr);
     CHECK(none == std::vector<std::string>{".gitignore"});
-    CHECK(none_pruned == std::vector<std::string>{"build", "sub/dist", "vendor"});
+    CHECK(none_pruned.names == std::vector<std::string>{"build", "sub/dist", "vendor"});
     // git tracks build/ and one bundle: those are walked; the rest stays out and is named
     const auto [some, some_pruned] = run(
         std::make_shared<const Tracked>(Tracked{.dirs = {"build"}, .files = {"web/lib.min.js"}}));
     CHECK(some == std::vector<std::string>{".gitignore", "build/tracked.cpp", "web/lib.min.js"});
-    CHECK(some_pruned == std::vector<std::string>{"sub/dist", "vendor"});
+    CHECK(some_pruned.names == std::vector<std::string>{"sub/dist", "vendor"});
     CHECK(pruned_note(some_pruned).starts_with("2 dirs pruned: sub/dist, vendor"));
     CHECK(pruned_note({}).empty());
 }
@@ -636,4 +653,42 @@ TEST_CASE("walk: every kept file is prepared once, whatever the directory's size
         CHECK(right == 301);
         CHECK(prepared.load() == 301);
     }
+}
+
+TEST_CASE("walk: of the files an ignore file hides, a count and the first five are kept",
+          "[tools][walk]") {
+    // Every hidden path was held and sorted, to name five: 40,000 `.o` files beside the sources
+    // were 40,000 strings.
+    boost::asio::thread_pool pool(4);
+    const TempDir t;
+    std::filesystem::create_directories(t / ".git");
+    (void)put(t, ".gitignore", "*.o\n");
+    for (int i = 0; i < 400; ++i) {
+        (void)put(t, std::format("d{}/{:03}.o", i % 7, i), "x");
+    }
+    for (const std::size_t threads : {1UZ, 0UZ}) {
+        const auto stats = walk(WalkOptions{.root = t.path(),
+                                            .name_ignored = true,
+                                            .pool = pool.get_executor(),
+                                            .threads = threads},
+                                [](const WalkEntry&) { return true; });
+        CHECK(stats.ignored.count == 400);
+        CHECK(stats.ignored.names ==
+              std::vector<std::string>{"d0/000.o", "d0/007.o", "d0/014.o", "d0/021.o", "d0/028.o"});
+        CHECK(stats.ignored.list() ==
+              "d0/000.o, d0/007.o, d0/014.o, d0/021.o, d0/028.o and 395 more");
+    }
+}
+
+TEST_CASE("walk: the newest files of many are kept, the others only counted", "[tools][walk]") {
+    NewestFiles newest(3);
+    for (const std::int64_t mtime : {5, 1, 9, 7, 9, 2, 8}) {
+        newest.add(std::format("{}-{}", mtime, newest.seen()), mtime);
+    }
+    CHECK(newest.seen() == 7);
+    const auto kept = newest.take();
+    REQUIRE(kept.size() == 3);
+    CHECK(kept[0].path == "9-2"); // those of one time by path
+    CHECK(kept[1].path == "9-4");
+    CHECK(kept[2].path == "8-6");
 }

@@ -512,7 +512,7 @@ std::expected<void, Error> Screen::open(std::optional<std::size_t> cursor_row) {
     if (!options_.live) {
         open_ = true;
         closed_ = false;
-        TerminalGuard::knows_escapes(false);
+        TerminalGuard::no_escapes();
         return append(std::exchange(early_, {}));
     }
     resized();

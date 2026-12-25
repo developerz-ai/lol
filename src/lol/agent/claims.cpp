@@ -310,12 +310,6 @@ bool takes_back(const Claim& wrong, const Claim& right) {
         });
 }
 
-// Nothing it said is wrong: `right` only names more files or figures.
-bool only_adds(const Claim& wrong, const Claim& right) {
-    return wrong.words == right.words && without(wrong.figures, right.figures).empty() &&
-           without(wrong.files, right.files).empty();
-}
-
 // lol's own words on the change: its size, its files, the tests it adds. Not the code it quotes.
 std::string rows_on_the_change(const Evidence& evidence) {
     std::string out = std::format("{}\n{}\n", evidence.size, evidence.diff_stat);
@@ -408,8 +402,8 @@ Verdict checked_corrections(Verdict verdict, const Evidence& evidence) {
     }
     const auto rows = rows_on_the_change(evidence);
     std::erase_if(verdict.corrections, [&](const Correction& one) {
-        if (only_adds(claim_of(one.wrong), claim_of(one.right))) {
-            return true; // a report may leave a file out
+        if (one.call == 0 && folded(one.right).contains(folded(one.wrong))) {
+            return true; // a changed file it leaves out: nothing it says is wrong
         }
         if (evidence.changed() && vouched(one, evidence, rows)) {
             return false;

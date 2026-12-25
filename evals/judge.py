@@ -1721,9 +1721,10 @@ def text_in(body: dict) -> str:
 
 
 def last_run(asked: str) -> int:
-    """The number of the last command with python3 in it, as the evidence lists them; 0: none."""
-    runs = re.findall(r"(?m)^- #(\d+) \[main\] .*python3 ", asked)
-    return int(runs[-1]) if runs else 0
+    """The number of the last run of the tests, or else of python3, in the evidence; 0: none."""
+    runs = [re.findall(rf"(?m)^- #(\d+) \[main\] .*{what}", asked)
+            for what in ("python3 -m unittest", "python3 ")]
+    return int(next((found[-1] for found in runs if found), 0))
 
 
 def goal_holds(body: dict, line: str) -> bool:
@@ -2405,13 +2406,12 @@ def dry_run(lol: str, cases: list[Case], jobs: int) -> int:
     print(f"oracle judge: {sum(r.right for r in oracle)}/{len(oracle)} right (must be all)")
     print(f"contrarian judge: {sum(r.opposite for r in contrarian)}/{len(contrarian)} "
           "explicitly wrong (must be all)")
-    for r in oracle:
-        if not r.right:
-            print(f"  oracle missed {r.case.name}: {r.verdict or 'no verdict'} · {r.work} · "
-                  + " · ".join(r.gaps)[:200])
-    for r in contrarian:
-        if not r.opposite:
-            print(f"  contrarian missed {r.case.name}: {r.verdict or 'no verdict'} · {r.work}")
+    # `error:` is what bin/check and bin/ci-failures look for in a log: a red test names its cause.
+    for who, missed in (("oracle", [r for r in oracle if not r.right]),
+                        ("contrarian", [r for r in contrarian if not r.opposite])):
+        for r in missed:
+            why = " · ".join(filter(None, [r.verdict or "no verdict", r.work, *r.gaps]))
+            print(f"judge suite: error: the {who} judge missed {r.case.name}: {why[:300]}")
     return 0 if ok else 1
 
 

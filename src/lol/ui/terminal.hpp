@@ -108,8 +108,9 @@ public:
     // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
     // fatal signal pops it, or the tab keeps lol's last title.
     static void title_pushed(bool pushed) noexcept;
-    // `TERM=dumb`: its mode is put back, and no reset bytes are written, which would show.
-    static void knows_escapes(bool knows) noexcept;
+    // The terminal knows no escape codes (`TERM=dumb`): the guard there is puts back its mode, and
+    // writes no reset bytes, which would show.
+    static void no_escapes() noexcept;
 
 private:
     TerminalGuard() noexcept = default;

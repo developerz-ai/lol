@@ -37,7 +37,7 @@ struct RestoreState {
     std::atomic<bool> owned{false};
     std::atomic<bool> armed{false};
     std::atomic<bool> title_pushed{false};
-    std::atomic<bool> knows_escapes{true};
+    std::atomic<bool> no_escapes{false};
     int fd = -1;  // the input: its mode is restored
     int out = -1; // where the reset bytes go
     termios saved{};
@@ -89,7 +89,7 @@ void restore_terminal(bool cut_off) noexcept {
     // stopped reading cannot hang the exit.
     ::tcsetattr(g_restore.fd, TCSANOW, &g_restore.saved);
     ::tcflush(g_restore.fd, TCIFLUSH); // the rest of a paste is no input for the shell
-    if (!g_restore.knows_escapes.load()) {
+    if (g_restore.no_escapes.exchange(false)) {
         return;
     }
     // End a synchronized update and bracketed paste, reset colours, show the cursor. Not the scroll
@@ -419,7 +419,6 @@ TerminalGuard::~TerminalGuard() {
     drop_input(g_restore.fd);
     restore_terminal(/*cut_off=*/false);
     put_back(kFatalSignals.size(), kJobSignals.size());
-    g_restore.knows_escapes.store(true);
     g_restore.owned.store(false); // only now may another guard take the record
 }
 
@@ -443,8 +442,8 @@ void TerminalGuard::title_pushed(bool pushed) noexcept {
     g_restore.title_pushed.store(pushed);
 }
 
-void TerminalGuard::knows_escapes(bool knows) noexcept {
-    g_restore.knows_escapes.store(knows);
+void TerminalGuard::no_escapes() noexcept {
+    g_restore.no_escapes.store(g_restore.armed.load());
 }
 
 EditorMode::EditorMode() noexcept {

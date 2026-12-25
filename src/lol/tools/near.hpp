@@ -25,10 +25,11 @@ near_distance(std::string_view a, std::string_view b, std::size_t limit);
 [[nodiscard]] std::vector<std::string>
 nearest(std::string_view want, std::span<const std::string> candidates, std::size_t n = 3);
 
-// For a path that does not exist: the deepest existing ancestor, then for each missing component
-// the nearest entry there. nullopt when a component has no near entry.
+// For a path that does not exist: the same one from the cwd or a directory above it (`/src/a.cpp`
+// for `src/a.cpp`; `src/a.cpp` after a `cd src`), else the deepest existing ancestor and for each
+// missing component the nearest entry there. nullopt when a component has no near entry.
 [[nodiscard]] std::optional<std::filesystem::path>
-nearest_path(const std::filesystem::path& missing);
+nearest_path(const std::filesystem::path& missing, const std::filesystem::path& cwd);
 
 // What a glob that starts with `/` starts from: `glob` and `edit {paths}` take it as any path,
 // grep as .gitignore does.

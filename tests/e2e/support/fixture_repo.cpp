@@ -43,6 +43,8 @@ std::vector<std::string> git_env(const std::filesystem::path& home) {
         std::format("PATH={}", hermetic_path()),
         std::format("HOME={}", home.string()),
         "GIT_CONFIG_NOSYSTEM=1",
+        // No repository above the temp directory: it may lie in a checkout.
+        std::format("GIT_CEILING_DIRECTORIES={}", home.parent_path().string()),
         std::format("GIT_CONFIG_GLOBAL={}", (home / ".gitconfig").string()),
         "GIT_AUTHOR_NAME=lol e2e",
         "GIT_AUTHOR_EMAIL=e2e@example.com",

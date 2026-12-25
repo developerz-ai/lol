@@ -76,6 +76,11 @@ public:
     void interrupt() override;
     void key(ui::ReplKey key) override;
     [[nodiscard]] std::optional<std::string> recall() override;
+
+    [[nodiscard]] std::vector<std::vector<ui::Pastes::Piece>> earlier() override {
+        return session_.typed_before();
+    }
+
     [[nodiscard]] bool busy() const override;
 
     [[nodiscard]] bool pick(ui::PicksKey key) override { return picks_.key(key); }
@@ -149,6 +154,25 @@ private:
         Claim& operator=(const Claim&) = delete;
         Claim(Claim&&) = delete;
         Claim& operator=(Claim&&) = delete;
+
+    private:
+        ReplDesk& desk_;
+    };
+
+    // A picker has the frame rows for as long as this lives; then they are the ticker's again.
+    class Picking {
+    public:
+        explicit Picking(ReplDesk& desk) : desk_(desk) { desk_.set_picking(true); }
+
+        ~Picking() {
+            desk_.screen_.set_frame({});
+            desk_.set_picking(false);
+        }
+
+        Picking(const Picking&) = delete;
+        Picking& operator=(const Picking&) = delete;
+        Picking(Picking&&) = delete;
+        Picking& operator=(Picking&&) = delete;
 
     private:
         ReplDesk& desk_;

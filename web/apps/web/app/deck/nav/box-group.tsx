@@ -1,18 +1,16 @@
 // One server of the sidebar: its row with what can be started there, and what runs on it.
 
 import type { JSX } from '@solidjs/web';
-import { Icon } from '@ultimat3/ui';
-import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, createUniqueId, For, Show } from 'solid-js';
 import { IconButton } from '../parts/button';
-import { isRunning, needsYou } from '../parts/state';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
+import { FoldArrow, Folded } from './fold';
 import { useNav } from './nav';
-import { useOpener } from './new-terminal';
+import { inView, useOpener } from './new-terminal';
 import { linkOf } from './place';
 import { SessionLink } from './session-link';
 import { useSide } from './side';
@@ -42,6 +40,12 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
     deck.sessionIds(props.id).flatMap((id) => [id, ...deck.beside(id)]),
   );
   const isShut = (): boolean => side.isShut(props.id);
+  /** Folded it still shows the one in view: where one is is never hidden. */
+  const shown = createMemo((): readonly DeckId[] => {
+    if (!isShut()) return rows();
+    const here = inView(deck, nav.place())?.id;
+    return here !== undefined && rows().includes(here) ? [here] : [];
+  });
   const trouble = (): string | undefined => {
     const state = box()?.state;
     if (state === 'offline') return t('deck.box.offline');
@@ -49,14 +53,6 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
     const worst = box()?.care.alerts.find((alert) => alert.level === 'bad');
     return worst === undefined ? undefined : t(ALERT_WORDS[worst.kind]);
   };
-  /** Of what is folded away. */
-  const summary = createMemo(() => {
-    const sessions = rows().map((id) => deck.session(id));
-    return {
-      waits: sessions.some((one) => one !== undefined && needsYou(one)),
-      runs: sessions.filter((one) => one?.kind === 'lol' && isRunning(one)).length,
-    };
-  });
   const here = (): 'page' | undefined => {
     const place = nav.place();
     return place.at === 'box' && place.box === props.id ? 'page' : undefined;
@@ -72,17 +68,8 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   return (
     <div class={styles.group}>
       <div class={styles.box}>
-        <Show when={rows().length > 0} fallback={<span class={styles.fold} />}>
-          <button
-            type="button"
-            class={[styles.fold, { [styles.open ?? '']: !isShut() }] as string[]}
-            aria-label={t(isShut() ? 'deck.side.show' : 'deck.side.hide', { name: name() })}
-            aria-expanded={isShut() ? 'false' : 'true'}
-            aria-controls={listId}
-            onClick={() => side.shut(props.id, !isShut())}
-          >
-            <Icon glyph={iconChevronRight} />
-          </button>
+        <Show when={rows().length > 0} fallback={<span class={styles.unfolded} />}>
+          <FoldArrow id={props.id} controls={listId} />
         </Show>
         <a
           class={styles.link}
@@ -98,19 +85,19 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
           aria-current={here()}
         >
           <span class={styles.name}>{name()}</span>
-          <Show when={isShut() && summary().waits}>
-            <span class={styles.dab} title={t('deck.needs.title')} />
-          </Show>
           <Show
             when={trouble()}
             fallback={
-              <span class={styles.dim}>
-                {box()?.state === 'setup'
-                  ? t('deck.box.settingUp')
-                  : isShut() && summary().runs > 0
-                    ? t('deck.side.runs', { count: summary().runs })
-                    : ''}
-              </span>
+              <Show
+                when={box()?.state === 'setup'}
+                fallback={
+                  <Show when={isShut()}>
+                    <Folded id={props.id} />
+                  </Show>
+                }
+              >
+                <span class={styles.dim}>{t('deck.box.settingUp')}</span>
+              </Show>
             }
           >
             {(says) => <span class={[styles.dim, styles.bad] as string[]}>{says()}</span>}
@@ -134,10 +121,8 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
           </span>
         </Show>
       </div>
-      <div id={listId} hidden={isShut()}>
-        <Show when={!isShut()}>
-          <For each={rows()}>{(id) => <SessionLink id={id} onKey={fold} />}</For>
-        </Show>
+      <div id={listId} hidden={shown().length === 0}>
+        <For each={shown()}>{(id) => <SessionLink id={id} onKey={fold} />}</For>
       </div>
     </div>
   );

@@ -485,6 +485,18 @@ describe("clang-tidy's results are cached per leg (CI4)", () => {
   });
 });
 
+// A key that leaves one out hits the archives of before the change "exactly": every run then builds
+// the packages anew and saves none.
+test('the key of the packages names all that decides them: manifest, ports and triplets', () => {
+  const hashes = [...ci.matchAll(/key: vcpkg-(?!clone).*hashFiles\((.*?)\) \}\}/g)];
+  expect(hashes.length).toBe(3); // the build legs, macOS, the fuzz run
+  for (const [, files = ''] of hashes) {
+    for (const f of ['vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**'])
+      expect(files).toContain(`'${f}'`);
+    expect(files).toMatch(/'ci\/triplets\/(\*\*|arm64-osx\.cmake)'/);
+  }
+});
+
 test("macOS's packages have a key of their own: release.yml saves them without Catch2", () => {
   const key = (body: string): string =>
     /key: (vcpkg-macos-[a-z-]*)/.exec(step(body, 'Restore vcpkg packages'))?.[1] ?? '';

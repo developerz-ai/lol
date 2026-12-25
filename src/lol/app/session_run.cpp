@@ -1443,14 +1443,9 @@ Outcome Session::run(Work work) {
                 below += (below.empty() ? "\n\n" : "\n") + line;
             }
         }
-        if (const auto rows =
-                block_on(loosened_rows(*shell_,
-                                       cwd_,
-                                       run_start(),
-                                       before.loosened,
-                                       cut_short ? kLoosenedWhenCut : kLoosenedShown));
-            !rows.empty()) {
-            below += "\n\nGate loosened by this run:\n" + by_file(rows);
+        if (const auto rows = block_on(loosened()); !rows.empty()) {
+            below += "\n\nGate loosened by this run:\n" +
+                     by_file(rows, cut_short ? kLoosenedWhenCut : kLoosenedShown);
         }
         if (!below.empty()) {
             if (cut_short) {

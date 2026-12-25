@@ -366,6 +366,7 @@ export class Host implements BoxHost {
   watch(on: boolean): void {
     if (this.#watched !== on) this.#probe?.fast(on);
     this.#watched = on;
+    this.#line.watch(on);
   }
 
   setup(): void {

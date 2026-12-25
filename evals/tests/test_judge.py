@@ -1065,6 +1065,17 @@ class UsageTest(unittest.TestCase):
         self.assertIn("passed the cap", err)
         self.assertIn("judged right 1/1", out.getvalue())
 
+    def test_a_red_dry_run_names_the_case_and_why(self):
+        # Seen: red in CI, and no line of the log said which case.
+        said = judge.Result(judge.CASES[0], "not_met", ["nobody read it"], False)
+        out = io.StringIO()
+        with (mock.patch.object(judge, "run_all", return_value=[said]),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(judge.dry_run("lol", [said.case], 1), 1)
+        self.assertIn(f": error: the oracle judge missed {said.case.name}: not_met · nobody read it",
+                      out.getvalue())
+        self.assertNotIn("the contrarian judge missed", out.getvalue())
+
     def test_no_lol_is_a_usage_error(self):
         code, err = self.run_main("--dry-run", "--lol", "/nonexistent/lol")
         self.assertEqual(code, 64)

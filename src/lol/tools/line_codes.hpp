@@ -14,7 +14,8 @@ namespace lol::tools {
 // ends in a row like `[exit codes: npm 1 | tail 0; git 0]`, `-` for a command that did not run.
 // Empty where nothing is hidden: every check stands where the line's own code, or that of its last
 // pipe, tells. Empty too for a line that is not straight (a loop, a function, a subshell): which
-// of its commands ran, and how often, is not known before.
+// of its commands ran, and how often, is not known before. `is_check` gets the words of a command
+// from its program on.
 [[nodiscard]] std::string note_codes(std::string_view line,
                                      const std::function<bool(const guards::Words&)>& is_check);
 

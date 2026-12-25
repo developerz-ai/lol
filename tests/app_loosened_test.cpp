@@ -579,15 +579,16 @@ TEST_CASE("loosened: the judge gets each file, the report a screenful", "[app][s
 
 TEST_CASE("app loosened: the report has a line for each file, the worst first", "[app]") {
     // Seen: eight lines for four files whose tests the request itself had replaced.
-    CHECK(by_file("- spec/add.spec.js:1 existing test it stores removed or renamed\n"
-                  "- spec/add.spec.js:1 4 existing assertions changed or removed\n"
-                  "- a b/x:y.test.js:12 1 existing assertion changed or removed\n"
-                  "- a b/x:y.test.js:30 test skipped (.skip)\n"
-                  "- a b/x:y.test.js:41 test skipped (.skip)\n"
-                  "- a b/x:y.test.js:50 test skipped (.skip), in a new test\n"
-                  "- .eslintrc:3 lint rule disabled (eslint-disable)\n"
-                  "- new files: not all scanned: git's list of them passed 8 MiB\n"
-                  "- … and 7 more: `git diff -U0 1234` and the untracked files show every one") ==
+    CHECK(lol::app::by_file(
+              "- spec/add.spec.js:1 existing test it stores removed or renamed\n"
+              "- spec/add.spec.js:1 4 existing assertions changed or removed\n"
+              "- a b/x:y.test.js:12 1 existing assertion changed or removed\n"
+              "- a b/x:y.test.js:30 test skipped (.skip)\n"
+              "- a b/x:y.test.js:41 test skipped (.skip)\n"
+              "- a b/x:y.test.js:50 test skipped (.skip), in a new test\n"
+              "- .eslintrc:3 lint rule disabled (eslint-disable)\n"
+              "- new files: not all scanned: git's list of them passed 8 MiB\n"
+              "- … and 7 more: `git diff -U0 1234` and the untracked files show every one") ==
           "- a b/x:y.test.js:30 test skipped (.skip), 2 places; 1 existing assertion changed or "
           "removed; test skipped (.skip), in a new test\n"
           "- .eslintrc:3 lint rule disabled (eslint-disable)\n"
@@ -595,8 +596,11 @@ TEST_CASE("app loosened: the report has a line for each file, the worst first", 
           "- spec/add.spec.js:1 existing test it stores removed or renamed; 4 existing assertions "
           "changed or removed\n"
           "- … and 7 more: `git diff -U0 1234` and the untracked files show every one");
+    CHECK(lol::app::by_file("- a.js:1 test skipped (.skip)\n- b.js:1 test skipped (.skip)\n"
+                            "- c.js:1 test skipped (.skip)\n- c.js:9 test skipped (.skip)",
+                            1) == "- a.js:1 test skipped (.skip)\n- … and 2 more files");
     for (const std::string_view alone :
          {"", "- a.test.js:1 test skipped (.skip)", "Cannot tell what this run changed: 12: why"}) {
-        CHECK(by_file(alone) == alone);
+        CHECK(lol::app::by_file(alone) == alone);
     }
 }

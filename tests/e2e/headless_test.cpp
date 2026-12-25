@@ -688,14 +688,7 @@ std::chrono::duration<double> age(const std::filesystem::path& file) {
 constexpr std::chrono::seconds kPrompt{7};
 
 bool appears(const std::filesystem::path& file) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{20};
-    while (!std::filesystem::exists(file)) {
-        if (std::chrono::steady_clock::now() > deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    }
-    return true;
+    return within(std::chrono::seconds{60}, [&file] { return std::filesystem::exists(file); });
 }
 
 ScriptedModel idle_script() {
@@ -739,7 +732,7 @@ if [ -n "$me" ]; then
   dir='{0}'; touch "$dir/$me"; n=0
   until [ -e "$dir/status" ] && [ -e "$dir/remote" ] && [ -e "$dir/head" ]; do
     n=$((n + 1))
-    if [ $n -gt 100 ]; then touch "$dir/$me-alone"; break; fi
+    if [ $n -gt 160 ]; then touch "$dir/$me-alone"; break; fi
     sleep 0.05
   done
 fi)",

@@ -115,9 +115,13 @@ private:
 // per node that has a role worth naming, at most `max` bytes.
 [[nodiscard]] std::string ax_outline(const boost::json::array& nodes, std::size_t max);
 
-// web with `urls` (one) and `look` (args already validated): the look as a tool result, the
-// screenshot attached and saved under <scratch>/web.
-[[nodiscard]] boost::asio::awaitable<ToolResult>
-run_look(std::string url, Viewport viewport, Ctx& ctx);
+struct LookAt {
+    std::string url;
+    Viewport viewport;
+};
+
+// web with `urls` and `look`: what each of `pages` (at least one) showed as one tool result, the
+// screenshots saved under <scratch>/web and the first four attached.
+[[nodiscard]] boost::asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx);
 
 } // namespace lol::tools::web

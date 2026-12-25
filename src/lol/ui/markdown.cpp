@@ -322,9 +322,9 @@ std::string_view attr(const MD_ATTRIBUTE& a) {
 
 class Renderer {
 public:
-    // `list`: the text begins with the next item of the one that stopped there.
-    Renderer(std::size_t width, const Style& style, const std::optional<ListEnd>& list)
-        : width_(width), style_(style), above_(list), goes_on_(list) {
+    // `above`: something stands over the text. `list`: it begins with the next item of that one.
+    Renderer(std::size_t width, const Style& style, bool above, const std::optional<ListEnd>& list)
+        : width_(width), style_(style), above_(above), goes_on_(list) {
         if (list) {
             number_ = list->number;
             blank_pending_ = list->blank;
@@ -354,14 +354,13 @@ public:
             begin_block();
             lists_.push_back({});
             break;
-        case MD_BLOCK_OL:
+        case MD_BLOCK_OL: {
             flush_leaf();
+            const auto start = goes_on_ ? number_ : static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start;
             begin_block();
-            lists_.push_back(
-                {.ordered = true,
-                 .next = std::exchange(number_, std::nullopt)
-                             .value_or(static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start)});
+            lists_.push_back({.ordered = true, .next = start});
             break;
+        }
         case MD_BLOCK_LI: {
             flush_leaf();
             const auto* li = static_cast<MD_BLOCK_LI_DETAIL*>(detail);
@@ -903,9 +902,9 @@ private:
     std::string info_; // the open code block's info string
     Leaf leaf_ = Leaf::none;
     bool blank_pending_ = false;
-    bool above_;   // something stands over the text: a list
-    bool goes_on_; // the text's first block is the rest of it
-    std::optional<unsigned> number_;
+    bool above_;          // something stands over the text
+    bool goes_on_;        // the text's first block is the rest of it
+    unsigned number_ = 1; // of its first item
     unsigned next_number_ = 1;
 };
 
@@ -1108,12 +1107,13 @@ struct Blocks {
     ListEnd list_end;
 };
 
-// render_markdown(), of a text that may go on with the list before it.
+// render_markdown(), of a text that has another above it, and may go on with a list of that.
 Blocks render_blocks(std::string_view markdown,
                      std::size_t width,
                      const Style& style,
+                     bool above,
                      const std::optional<ListEnd>& list) {
-    Renderer r{width, style, list};
+    Renderer r{width, style, above, list};
     MD_PARSER parser{};
     parser.abi_version = 0;
     // A terminal shows no HTML: a tag is text, and what is under it is markdown as anywhere else.
@@ -1144,7 +1144,7 @@ Blocks render_blocks(std::string_view markdown,
 
 std::vector<std::string>
 render_markdown(std::string_view markdown, std::size_t width, const Style& style) {
-    return render_blocks(markdown, width, style, std::nullopt).lines;
+    return render_blocks(markdown, width, style, /*above=*/false, std::nullopt).lines;
 }
 
 void BlockScanner::scan(std::string_view markdown) noexcept {
@@ -1249,17 +1249,8 @@ MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
     : width_(width), style_(style) {
 }
 
-std::pair<std::vector<std::string>, ListEnd>
-MarkdownStream::rendered(std::string_view markdown) const {
-    auto [lines, end] = render_blocks(markdown, width_, style_, list_);
-    if (!lines.empty() && !list_ && emitted_) {
-        lines.insert(lines.begin(), std::string{});
-    }
-    return {std::move(lines), end};
-}
-
 std::vector<std::string> MarkdownStream::render(std::string_view markdown, bool list_goes_on) {
-    auto [lines, end] = rendered(markdown);
+    auto [lines, end] = render_blocks(markdown, width_, style_, emitted_, list_);
     emitted_ = emitted_ || !lines.empty();
     list_ = list_goes_on ? std::optional{end} : std::nullopt;
     return lines;
@@ -1268,20 +1259,21 @@ std::vector<std::string> MarkdownStream::render(std::string_view markdown, bool 
 std::vector<std::string> MarkdownStream::preview() const {
     // Rendered whole at every look, so not without an end: a block this long is no text to read.
     constexpr std::size_t kMost = 8192;
+    std::string_view open = buffer_;
     if (code_) {
-        if (buffer_.find_first_not_of(code_->first.first) == std::string::npos) {
+        if (open.find_first_not_of(code_->first.first) == std::string_view::npos) {
             return {}; // empty, or what may close it
         }
         auto colours = code_->second;
         std::vector<std::string> lines(emitted_ && !code_shown_ ? 1 : 0);
-        lines.push_back(colours.line(text::sanitize(std::string_view{buffer_}.substr(0, kMost))));
+        lines.push_back(colours.line(text::sanitize(open.substr(0, kMost))));
         return lines;
     }
-    if (buffer_.size() > kMost) {
-        const auto tail = std::string_view{buffer_}.substr(buffer_.size() - kMost);
-        return {text::sanitize(tail.substr(std::min(tail.find_first_of(" \n"), tail.size())))};
+    if (open.size() > kMost) { // its last words
+        open.remove_prefix(open.size() - kMost);
+        open.remove_prefix(std::min(open.find_first_of(" \n"), open.size()));
     }
-    return rendered(as_if_ended(buffer_)).first;
+    return render_blocks(as_if_ended(open), width_, style_, emitted_, list_).lines;
 }
 
 std::vector<std::string> MarkdownStream::feed(std::string_view delta) {

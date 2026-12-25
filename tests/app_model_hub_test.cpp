@@ -545,6 +545,7 @@ TEST_CASE("models: a provider whose list hangs holds up the others' for a moment
                                    .on_stale = [&](const std::string& p) { later.push_back(p); },
                                    .list_wait = std::chrono::milliseconds{100}}};
     app::LiveScrubber scrubber;
+    scrubber.use({});
     boost::asio::io_context io;
     boost::asio::thread_pool blocking{1};
     app::Models models{app::ModelsDeps{.hub = hub,

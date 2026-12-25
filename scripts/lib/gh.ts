@@ -2,6 +2,7 @@
 // a fake. Each read is one call; a failed call ends the script naming the command, never reads as
 // "nothing there".
 
+import { existsSync } from 'node:fs';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, refuse, ScriptExit } from './exit';
 import { patient } from './quota';
@@ -731,10 +732,18 @@ export class Gh {
 
   /** A job's whole log, raw (colour codes kept: the reader strips them), written to `file`. */
   async jobLog(job: string, file: string): Promise<void> {
-    await this.call(
-      ['api', '--allow-escape-sequences', `repos/{owner}/{repo}/actions/jobs/${job}/logs`],
-      { logFile: file },
-    );
+    const path = `repos/{owner}/{repo}/actions/jobs/${job}/logs`;
+    // What gh says of a failure goes to the file too: run() keeps no output it logs.
+    const said = async (): Promise<string> =>
+      existsSync(file) ? await Bun.file(file).slice(0, 4096).text() : '';
+    // A gh of today refuses colour codes without the flag; an older one does not know the flag.
+    let got = await this.exec(['api', '--allow-escape-sequences', path], { logFile: file });
+    if (got.code !== 0 && (await said()).startsWith('unknown flag:'))
+      got = await this.exec(['api', path], { logFile: file });
+    if (got.code !== 0) {
+      const why = (await said()).split('\n').find((l) => l.trim() !== '') ?? got.stderr.trim();
+      throw new ScriptExit(EXIT.red, `gh api ${path} failed (${got.code}): ${why}`);
+    }
   }
 
   /** The failed jobs of an Actions run, with how many steps each recorded. */

@@ -332,6 +332,41 @@ void StaffBoard::chain_main(Chain chain) {
     chain_ = std::move(chain);
 }
 
+void StaffBoard::rates_from(Rates rates) {
+    const std::scoped_lock lock(mu_);
+    rates_ = std::move(rates);
+}
+
+std::string StaffBoard::far_dearer(std::string_view ref) const {
+    Rates rates;
+    std::string main;
+    {
+        const std::scoped_lock lock(mu_);
+        rates = rates_;
+        main = running_.main;
+    }
+    const auto theirs = rates && ref != main ? rates(ref) : std::nullopt;
+    const auto mine = theirs ? rates(main) : std::nullopt;
+    if (!mine || theirs->price <= 0) {
+        return {}; // not known, or free
+    }
+    if (mine->price <= 0 || (mine->paid_for && !theirs->paid_for)) {
+        return std::format("${:.2g} per million tokens beside a main that costs nothing more",
+                           theirs->price);
+    }
+    const auto times = theirs->price / mine->price;
+    return times > kNearPrice ? std::format("{:.0f}x main's price", times) : std::string{};
+}
+
+std::vector<std::string> StaffBoard::strong() {
+    const bool workers_named = [&] {
+        const std::scoped_lock lock(mu_);
+        const auto& said = (command_ ? *command_ : base_).said;
+        return said.contains("worker") && !said.contains("plan");
+    }();
+    return models_for(workers_named ? "worker" : "plan");
+}
+
 std::string StaffBoard::model_for(std::string_view role) {
     return models_for(role).front();
 }
@@ -530,6 +565,55 @@ std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view
         }
     }
     return std::unexpected(std::move(found.error()));
+}
+
+std::expected<StaffBoard::Job, std::string> StaffBoard::for_job(std::string_view name,
+                                                                std::string_view role) {
+    auto meant = named(name);
+    if (!meant) {
+        return std::unexpected(std::move(meant.error()));
+    }
+    Job job{.ref = std::move(meant->ref),
+            .note = meant->guessed ? std::move(meant->how) : std::string{}};
+    const auto price = far_dearer(job.ref);
+    if (price.empty()) {
+        return job;
+    }
+    const std::scoped_lock lock(mu_);
+    const auto& words = command_ ? *command_ : base_;
+    const bool said = std::ranges::any_of(words.said, [&](std::string_view by) {
+        return std::ranges::contains(role_of(words.staff, by).all(), job.ref);
+    });
+    if (said || words_.named(job.ref)) {
+        return job;
+    }
+    auto instead = role == "plan" ? filled(words).plan.first() : words.staff.main;
+    if (const auto& main = picks_.main; main && picks_hold(words)) {
+        if (std::ranges::contains(picks_.judges, job.ref, &Pick::ref)) {
+            return job;
+        }
+        double top = main->price;
+        for (const auto& step : picks_.choices) {
+            if (step.ref == job.ref) {
+                return job; // main was shown it, with its price
+            }
+            if (role != "plan" && step.price > top && usable(step.ref)) {
+                top = step.price;
+                instead = step.ref;
+            }
+        }
+    }
+    if (instead == job.ref) {
+        return job;
+    }
+    job.note = std::format("{} costs {}, and the user did not ask for it: {} does this job. What "
+                           "fails its check twice goes to the planner's model by itself; a plan's "
+                           "`strong` seat, or the user's word for the strongest: model \"strong\"",
+                           job.ref,
+                           price,
+                           instead);
+    job.ref = std::move(instead);
+    return job;
 }
 
 boost::asio::awaitable<void> StaffBoard::read_lists_for(std::string names) const {

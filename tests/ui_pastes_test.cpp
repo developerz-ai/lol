@@ -3,6 +3,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
+#include <vector>
 
 using namespace lol::ui;
 
@@ -42,6 +43,24 @@ TEST_CASE("ui pastes: only a whole mark of a real paste stands for its text", "[
     CHECK_FALSE(shows_whole("see " + mark));
     const auto second = pastes.keep("about " + mark);
     CHECK(pastes.expand(second) == "about " + mark);
+}
+
+TEST_CASE("ui pastes: a line comes apart into what was typed and what was pasted", "[ui]") {
+    using Pieces = std::vector<Pastes::Piece>;
+    Pastes pastes;
+    const auto log = pastes.keep("one\ntwo\n");
+    const auto spec = pastes.keep("about " + log);
+    CHECK(pastes.pieces("").empty());
+    CHECK(pastes.pieces("fix it") == Pieces{{.text = "fix it"}});
+    // By hand, or cut: typed text, whatever it looks like.
+    CHECK(pastes.pieces("[pasted #1: 2 lines]") == Pieces{{.text = "[pasted #1: 2 lines]"}});
+    const auto cut = log.substr(0, log.size() - 1);
+    CHECK(pastes.pieces(cut + " x") == Pieces{{.text = cut + " x"}});
+    // Side by side, and one that holds the mark of another.
+    CHECK(pastes.pieces(log + spec) ==
+          Pieces{{.text = "one\ntwo\n", .pasted = true}, {.text = "about " + log, .pasted = true}});
+    CHECK(pastes.pieces("see " + log + " and") ==
+          Pieces{{.text = "see "}, {.text = "one\ntwo\n", .pasted = true}, {.text = " and"}});
 }
 
 TEST_CASE("ui pastes: characters that reorder text are sent as pasted, and never shown", "[ui]") {
