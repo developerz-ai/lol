@@ -73,6 +73,10 @@ public:
     // The files all its agents changed by `edit` and `write`, before it last stopped too, without
     // those of is_scratch().
     [[nodiscard]] std::vector<FileChange> files() const;
+    // The pages among them (on_a_page()) that are still there and that no agent looked at since
+    // they changed: by `web {look}`, a browser's screenshot or a picture it made and read. What a
+    // run changed before it last stopped is not among them.
+    [[nodiscard]] std::vector<std::string> unseen_pages() const;
     // Its checks as the closing report tells them. One from before it last stopped, that was not
     // run again, proves nothing of the files as they are now.
     [[nodiscard]] CheckRows check_rows() const;
@@ -185,6 +189,8 @@ private:
     void note_result_locked(std::string_view agent,
                             const provider::ToolCall& call,
                             const provider::ToolResult& result);
+    // The call put a page before the agent's eyes.
+    [[nodiscard]] bool shows_a_page(const provider::ToolCall& call) const;
     void note_file_locked(const std::string& path, bool written);
     void note_pr_locked(int number, bool merged);
 
@@ -193,6 +199,7 @@ private:
     mutable std::mutex mutex_;
     PlanProgress plan_;
     std::vector<FileChange> files_;
+    std::vector<std::string> unseen_pages_;
     std::vector<PastCheck> earlier_checks_;
     std::size_t commands_ = 0;
     bool begun_ = false;                                           // work_begun()

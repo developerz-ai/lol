@@ -26,7 +26,8 @@ export type Sheet =
       readonly dir?: string | undefined;
     }
   | { readonly name: 'add-box'; readonly relay?: string | undefined }
-  | { readonly name: 'switch' }
+  /** `pick`: for a new terminal, where no server is in view. */
+  | { readonly name: 'switch'; readonly pick?: 'terminal' | undefined }
   | { readonly name: 'keys' };
 
 const SECTIONS: readonly SettingsSection[] = ['relays', 'providers', 'key', 'look', 'account'];

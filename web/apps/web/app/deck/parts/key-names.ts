@@ -3,8 +3,16 @@
 /** Apple keyboards have a command key; everybody else holds control. */
 export const isApple = (platform: string): boolean => /mac|iphone|ipad/i.test(platform);
 
-const APPLE: Readonly<Record<string, string>> = { mod: '⌘', alt: '⌥', shift: '⇧', enter: '↵' };
+const ARROWS = { left: '←', right: '→', up: '↑', down: '↓', arrows: '← ↑ → ↓', plus: '+', minus: '−' };
+const APPLE: Readonly<Record<string, string>> = {
+  ...ARROWS,
+  mod: '⌘',
+  alt: '⌥',
+  shift: '⇧',
+  enter: '↵',
+};
 const OTHER: Readonly<Record<string, string>> = {
+  ...ARROWS,
   mod: 'Ctrl',
   alt: 'Alt',
   shift: 'Shift',

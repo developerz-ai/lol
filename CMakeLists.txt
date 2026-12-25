@@ -236,6 +236,7 @@ if(LOL_BUILD_TESTS)
   find_package(Catch2 3 CONFIG REQUIRED)
   include(cmake/discover_tests.cmake)
   file(GLOB LOL_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*_test.cpp)
+  include(cmake/test_part.cmake) # CI's gcc-14 legs build a part of them each (LOL_TEST_PART)
   add_executable(lol_tests ${LOL_TEST_SOURCES})
   target_include_directories(lol_tests PRIVATE tests)
   target_link_libraries(lol_tests PRIVATE lol_core Catch2::Catch2WithMain)
@@ -339,7 +340,9 @@ if(LOL_BUILD_TESTS)
   set_tests_properties(unknown_flag_fails PROPERTIES WILL_FAIL TRUE)
 
   # The real binary against a recorded provider, fixture repos in temp dirs: label e2e.
-  add_subdirectory(tests/e2e)
+  if(LOL_TEST_PART_E2E)
+    add_subdirectory(tests/e2e)
+  endif()
 endif()
 
 # ---- precompiled headers (cmake/pch.cmake) -----------------------------------------------

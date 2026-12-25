@@ -404,7 +404,9 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   if (has('tidy')) {
     // Alone (a CI tidy leg), only the generated headers are needed, not the whole build.
     if (!has('asan'))
-      await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], 'generated headers');
+      await build(c.steps, c.root, 'asan', ['generated/lol/embedded.hpp'], {
+        name: 'generated headers',
+      });
     const files = await tidyFiles(c, 'asan', shard);
     if (files.length === 0) c.steps.note('clang-tidy: no C++ in scope');
     else await runTidy(c, buildName('asan'), files);

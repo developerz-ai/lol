@@ -107,6 +107,9 @@ private:
 // depth is the depth discovery reads it to.
 [[nodiscard]] std::vector<tools::Watched> instruction_paths(const Roots& roots,
                                                             const InstructionSet& set);
+// Of those, what `set` names: the files it loaded, and what a config imports.
+[[nodiscard]] std::vector<tools::Watched> found_instructions(const Roots& roots,
+                                                             const InstructionSet& set);
 // The instruction files alone, never a config that names some (opencode.json, .aider.conf.yml):
 // the only ones whose text goes to the model as an edit reminder. The files a config imports are
 // instructions too (their text is in the prompt): `set`'s loaded and declared files are in it.

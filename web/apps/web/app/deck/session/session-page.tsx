@@ -1,5 +1,5 @@
-// A task's page: its head, and below it the agent or a terminal. What can be done with a task is
-// here, so that its head, its report and its keys do the same.
+// A task's page: its head, and below it the agent and its terminals. What can be done with a task
+// is here, so that its head, its report and its keys do the same.
 import type { JSX } from '@solidjs/web';
 import type { Session } from '@web/protocol';
 import { createMemo, createSignal, Show } from 'solid-js';
@@ -17,7 +17,7 @@ import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
-import { SessionTabs, type TabsHandle } from '../term/tabs';
+import { Desk, type DeskHandle } from '../term/desk-view';
 import { type Actions, ActionsContext } from './actions';
 import { type AgentHandle, AgentView } from './agent-view';
 import styles from './session-page.module.scss';
@@ -35,7 +35,7 @@ const Facts = (props: { readonly session: Session }): JSX.Element => {
     const { session } = props;
     return [
       deck.box(session.box)?.name,
-      session.kind === 'shell' ? undefined : money(t, session.costUsd, session.costEstimated),
+      money(t, session.costUsd, session.costEstimated),
       session.model === null ? undefined : modelName(session.model),
     ]
       .filter((each) => each !== undefined)
@@ -58,10 +58,8 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
   const [asking, setAsking] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   let agent: AgentHandle | undefined;
-  let tabs: TabsHandle | undefined;
+  let desk: DeskHandle | undefined;
   const session = createMemo(() => deck.session(id));
-  /** A memo: a session changes every second, and the view below is made anew when this does. */
-  const isShell = createMemo(() => session()?.kind === 'shell' || session()?.external === true);
   /** The relay has not said yet what there is. */
   const early = (): boolean => {
     const state = deck.relayOf(id)?.state();
@@ -108,32 +106,25 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
     stop: () => {
       void act(() => deck.call(id, 'session.esc', { session: id }));
     },
-    terminal: () => tabs?.terminal(),
+    terminal: () => desk?.enter('term'),
     close: () => {
       const one = session();
-      if (one !== undefined && (isRunning(one) || one.state === 'queued' || isShell())) {
+      if (one !== undefined && (isRunning(one) || one.state === 'queued')) {
         setAsking(true);
       } else void act(end);
     },
   };
 
   const items = (one: Session): readonly MenuItem[] => [
-    ...(isShell() || isRunning(one) || one.state === 'queued' || one.state === 'ended'
+    ...(isRunning(one) || one.state === 'queued' || one.state === 'ended'
       ? []
       : [{ label: t('session.head.again'), onSelect: actions.again }]),
     {
       label: t('session.head.server', { box: deck.box(one.box)?.name ?? '' }),
       onSelect: () => nav.go({ at: 'box', box: one.box }),
     },
-    ...(one.external
-      ? []
-      : [{ label: t('session.head.close'), onSelect: actions.close, danger: isRunning(one) }]),
+    { label: t('session.head.close'), onSelect: actions.close, danger: isRunning(one) },
   ];
-  const lost = (one: Session): string => {
-    if (one.state === 'queued') return t('session.close.queued');
-    if (isShell()) return t('session.close.shell');
-    return t('session.close.running');
-  };
 
   return (
     <Show
@@ -165,24 +156,26 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
               actions={<Menu label={t('session.head.menu')} items={items(one())} />}
             />
             <div class={styles.body}>
-              <SessionTabs
-                session={id}
-                agent={
-                  isShell()
-                    ? undefined
-                    : (handle) => {
-                        tabs = handle;
-                        return (
-                          <AgentView
-                            id={id}
-                            busy={busy()}
-                            ref={(it) => {
-                              agent = it;
-                            }}
-                          />
-                        );
-                      }
-                }
+              <Desk
+                of={id}
+                task={id}
+                panes={['agent', 'term', ...deck.beside(id)]}
+                asked={props.tab}
+                // Going back leaves the task, not the tab.
+                onGo={(tab) => nav.go({ at: 'session', session: id, tab }, { replace: true })}
+                onEmpty={() => nav.back()}
+                agent={(handle) => {
+                  desk = handle;
+                  return (
+                    <AgentView
+                      id={id}
+                      busy={busy()}
+                      ref={(it) => {
+                        agent = it;
+                      }}
+                    />
+                  );
+                }}
               />
             </div>
           </div>
@@ -193,7 +186,7 @@ export function SessionPage(props: SessionPageProps): JSX.Element {
               onConfirm={end}
               onClose={() => setAsking(false)}
             >
-              {lost(one())}
+              {one().state === 'queued' ? t('session.close.queued') : t('session.close.running')}
             </Confirm>
           </Show>
         </ActionsContext>

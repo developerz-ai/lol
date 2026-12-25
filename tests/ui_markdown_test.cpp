@@ -323,12 +323,12 @@ TEST_CASE("ui markdown: code keeps its blanks, in a block, a sentence and a tabl
 TEST_CASE("ui markdown: a code block shows line by line, not when it closes", "[ui]") {
     MarkdownStream stream{80, Style{.color = true}};
     CHECK(stream.feed("Look:\n```cpp\nint") == V{"Look:"});
-    CHECK(stream.pending() == "int"); // previewed where it will be
+    CHECK(stream.preview() == V{"", "\x1b[35mint\x1b[39m"}); // where it will be, as it will look
     CHECK(stream.feed(" x;\n/* a\n") == V{"", "\x1b[35mint\x1b[39m x;", "\x1b[2m/* a\x1b[22m"});
-    CHECK(stream.pending().empty());
+    CHECK(stream.preview().empty());
     CHECK(stream.feed("b */ y;\n``") == V{"\x1b[2mb */\x1b[22m y;"}); // the comment goes on
     CHECK(stream.feed("`\nAfter").empty());
-    CHECK(stream.pending() == "After");
+    CHECK(stream.preview() == V{"", "After"});
     CHECK(stream.finish() == V{"", "After"});
 }
 
@@ -383,11 +383,15 @@ TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole tex
         "",       "",           "```",     "```sh",     "~~~~",        "a `b  c` **d**",
         "<pre>",  "</pre>",     "<!-- e",  "-->",       "<script>",    "<details>",
         "<div>",  "  <b>f</b>", "<?php",   "<![CDATA[", "<https://x>", "- item",
-        "  more", "    four",   "> quote", "# Title",   "two  ",       "---"};
+        "  more", "    four",   "> quote", "# Title",   "two  ",       "---",
+        "- item", "- next",     "-",       "- - -",     "* star",      "  - nested",
+        "1. one", "1. two",     "7. sev",  "1) paren",  "   deep",     "10. ten",
+        "- ```",  "1. ~~~",     "  ```",   "   - in",   " - one off",  "- [ ] to do",
+        "\t- tab", "-\ttab",    "| a |",   "|---|",     "- ",          "-     code"};
     std::mt19937 rng(20261222);
-    for (int round = 0; round < 2000; ++round) {
+    for (int round = 0; round < 40'000; ++round) {
         std::string doc;
-        for (auto n = 1 + rng() % 8; n > 0; --n) {
+        for (auto n = 1 + rng() % 12; n > 0; --n) {
             doc += std::string{lines[rng() % lines.size()]} + "\n";
         }
         INFO(doc);
@@ -402,11 +406,11 @@ TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui
     std::size_t held = 0;
     for (int i = 0; i < 20'000; ++i) {
         lines += stream.feed("int f() { return 1; }").size();
-        held = std::max(held, stream.pending().size());
+        held = std::max(held, stream.preview().size());
         lines += stream.feed("\n").size();
     }
     CHECK(lines == 20'000);
-    CHECK(held == 21);
+    CHECK(held == 1);
 }
 
 TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]") {
@@ -416,8 +420,14 @@ TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]"
     CHECK(complete_prefix("para\n\n") == 6); // a blank line ends a paragraph at once
     CHECK(complete_prefix("para\n\nnext\n") == 6);
     CHECK(complete_prefix("- a\n\n") == 0);        // a list waits for the next line
-    CHECK(complete_prefix("- a\n\n- b\n") == 0);   // a loose list goes on
-    CHECK(complete_prefix("1. a\n\n1. b\n") == 0); // so does a `1.` `1.` list
+    CHECK(complete_prefix("- a\n- b\n") == 4);     // which ends the item over it
+    CHECK(complete_prefix("- a\n\n- b\n") == 5);   // in a loose list too
+    CHECK(complete_prefix("1. a\n\n1. b\n") == 6); // and in a `1.` `1.` list
+    CHECK(complete_prefix("- a\n  - b\n  - c\n") == 0);  // nested ones are part of theirs
+    CHECK(complete_prefix("10. a\n   - b\n") == 0);       // another list, for md4c to find
+    CHECK(complete_prefix("- a\n```\n- b\n") == 4);        // code, not an item
+    CHECK(complete_prefix("- ```\n  a\n  ```\n- b\n") == 16);
+    CHECK(complete_prefix("- a\n- - -\n") == 0); // a rule
     CHECK(complete_prefix("- a\n\n  more of a\n\nafter\n") == 18);
     CHECK(complete_prefix("# Title\nbody") == 8);
     CHECK(complete_prefix("```\ncode\n\nmore\n") == 0); // a blank line inside a fence is not an end
@@ -465,14 +475,67 @@ TEST_CASE("ui markdown: a long unfinished line is not rescanned on every delta",
     CHECK(scanner.done() == 5002); // the paragraph and its blank line
 }
 
-TEST_CASE("ui markdown: the open block stays raw until it completes", "[ui]") {
+TEST_CASE("ui markdown: an item of a list is out when the next one starts", "[ui]") {
     MarkdownStream stream{80, Style{}};
-    CHECK(stream.feed("Some **bold").empty());
-    CHECK(stream.pending() == "Some **bold");
-    CHECK(stream.feed("** text\n").empty());
-    const auto done = stream.feed("\nNext");
-    CHECK(done == V{"Some bold text"});
-    CHECK(stream.pending() == "Next");
-    CHECK(stream.finish() == V{"", "Next"});
-    CHECK(stream.pending().empty());
+    CHECK(stream.feed("Steps:\n1. one\n").empty());
+    CHECK(stream.feed("   - deeper\n1. two").empty());
+    CHECK(stream.feed("\n") == V{"Steps:", "1. one", "   • deeper"});
+    CHECK(stream.preview() == V{"2. two"});
+    CHECK(stream.feed("1. three\n") == V{"2. two"});
+    CHECK(stream.feed("\nAfter it.\n\n") == V{"3. three", "", "After it."});
+    CHECK(stream.finish().empty());
+    // However long the list is, no more than an item is held.
+    std::size_t held = 0;
+    std::size_t lines = 0;
+    for (int i = 0; i < 5'000; ++i) {
+        lines += stream.feed("- an item of a list\n").size();
+        held = std::max(held, stream.preview().size());
+    }
+    CHECK(lines == 4'999);
+    CHECK(held == 1);
+}
+
+TEST_CASE("ui markdown: what is open shows as it will stand", "[ui]") {
+    // The preview of every beginning of a text is what the whole of that text renders to, so
+    // nothing moves or changes its look when a block is done.
+    const auto shown = [](std::string_view text) {
+        MarkdownStream stream{80, Style{.color = true}};
+        auto lines = stream.feed(text);
+        std::ranges::copy(stream.preview(), std::back_inserter(lines));
+        return test::joined(lines);
+    };
+    const auto whole = [](std::string_view text) {
+        return test::joined(render_markdown(text, 80, Style{.color = true}));
+    };
+    CHECK(shown("Some **bold").contains("\x1b[1mbold\x1b[0m"));
+    for (const auto& [text, as] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"a **b", "a **b**"},
+             {"a **b ", "a **b**"},
+             {"a **", "a"},
+             {"a **b*", "a **b**"},
+             {"a **b `c", "a **b `c`**"},
+             {"a `b *c", "a `b *c`"},
+             {"a ``b`", "a ``b``"},
+             {"a [b](http://x.y/z", "a [b](http://x.y/z)"},
+             {"3 * 4 and *.cpp", "3 * 4 and *.cpp"},
+             {"\\*a", "\\*a"},
+             {"Text\n-", "Text"}, // no heading
+             {"## ", ""},
+             {"| a | b", ""}, // no table yet
+             {"| a | b |\n|--", ""},
+             {"| a | b |\n|--|--|\n| 1", "| a | b |\n|--|--|\n| 1 |"},
+             {"- one\n- **tw", "- one\n- **tw**"},
+             {"x\n\n1", "x"},
+             {"x\n\ny", "x\n\ny"},
+             {"```cpp\nint a;\nint", "```cpp\nint a;\nint\n```"},
+             {"a\n\n```cpp\nint", "a\n\n```cpp\nint\n```"},
+             {"```sh\nls\n``", "```sh\nls\n```"}}) {
+        INFO(text);
+        CHECK(shown(text) == whole(as));
+    }
+    MarkdownStream stream{80, Style{}};
+    CHECK(stream.preview().empty());
+    (void)stream.feed(std::string(100'000, 'x')); // no text to read: its end, as it is
+    REQUIRE(stream.preview().size() == 1);
+    CHECK(stream.preview().front().size() <= 8192);
 }

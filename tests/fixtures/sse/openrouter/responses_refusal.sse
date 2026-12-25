@@ -1,0 +1,4 @@
+data: {"type":"response.created","response":{"id":"gen-1","object":"response","status":"in_progress","output":[]},"sequence_number":0}
+
+data: {"type":"response.failed","response":{"id":"gen-1","object":"response","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"The model declined to respond"},"error_type":"refusal"},"sequence_number":1}
+

@@ -1,14 +1,15 @@
-// A terminal on a session, filling what holds it. It stays as it is while another tab is in
-// front: `active` says which one is seen.
+// A terminal on a session, filling what holds it. It stays as it is while it is not seen.
 
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconCheck } from '@ultimat3/ui/icons/check';
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from 'solid-js';
 import { Button } from '../parts/button';
+import { Keys } from '../parts/keys';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
+import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
 import { type Attached, type AttachState, attach } from './attach';
 import { browserHost, later, onHand, onReturn, onTheme } from './browser-host';
@@ -22,8 +23,20 @@ import { useXterm } from './xterm-source';
 
 export interface TerminalProps {
   readonly session: DeckId;
-  /** The tab in front. */
-  readonly active: boolean;
+  readonly shown: boolean;
+  /** It has the keys: one of those that are shown. */
+  readonly focused: boolean;
+  /** What becomes of a shell that is over. Unset for lol's own terminal, which is opened again. */
+  readonly shell?:
+    | {
+        /** Somebody left it, or has read why it broke. */
+        readonly left: () => void;
+        /** It ended with an error and stays to be read. */
+        readonly broke: () => void;
+        /** One in its place, in the same folder. */
+        readonly anew: () => void;
+      }
+    | undefined;
 }
 
 /** While a window is dragged or a keyboard opens the size changes with every frame. */
@@ -31,6 +44,11 @@ const SIZE_MS = 90;
 const SAID_MS = 1600;
 
 type Note = 'copied' | 'refused' | null;
+
+/** The server has no such shell any more; for any other reason the same one is opened again. */
+const GONE: ReadonlySet<string> = new Set(['not_found', 'not_running']);
+/** SIGKILL. On a small machine it is mostly the kernel, out of memory. */
+const KILLED = 137;
 
 export function Terminal(props: TerminalProps): JSX.Element {
   const deck = useDeck();
@@ -76,7 +94,24 @@ export function Terminal(props: TerminalProps): JSX.Element {
     );
   });
 
+  const became = (next: AttachState): void => {
+    if (next.at === 'left' && props.shell !== undefined) {
+      props.shell.left();
+      return;
+    }
+    setState(next.at === 'left' ? { at: 'ended', why: null, code: null } : next);
+    if (next.at === 'ended') props.shell?.broke();
+  };
+  const failed = (error: unknown): void => {
+    setState({ at: 'ended', why: problemOf(error), code: null });
+  };
+
   const typed = (text: string): void => {
+    const { at } = state();
+    if (at === 'lost' || at === 'ended') {
+      if (text === '\r') again();
+      return;
+    }
     const held = sticky();
     attached?.type(held === 'off' ? text : withCtrl(text));
     if (held !== 'off' && text.length === 1) setSticky(spent(held));
@@ -89,7 +124,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
     const terminal = attach({
       open: (size, sink) => deck.terminal(props.session, size, sink),
       paper: { write: (bytes, drawn) => paper.write(bytes, drawn), wipe: () => paper.wipe() },
-      onState: setState,
+      onState: became,
       later,
     });
     const paper = openScreen({
@@ -116,7 +151,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
       () => sizes.disconnect(),
       onTheme(() => paper.restyle()),
       onReturn(() => {
-        if (props.active) terminal.claim();
+        if (props.shown) terminal.claim();
       }),
       onHand(frame, () => terminal.here()),
       onCovered(frame, visualViewport, (pixels) => {
@@ -131,23 +166,28 @@ export function Terminal(props: TerminalProps): JSX.Element {
 
   // xterm comes when a terminal is looked at for the first time, not before.
   createEffect(
-    () => props.active,
-    (active) => {
-      if (!active || begun || el === undefined || root === undefined) return;
+    () => props.shown,
+    (shown) => {
+      if (!shown || begun || el === undefined || root === undefined) return;
       begun = true;
-      begin(el, root).catch((error: unknown) => setState({ at: 'ended', why: problemOf(error) }));
+      begin(el, root).catch(failed);
     },
   );
   createEffect(
-    () => ({ paper: screen(), active: props.active }),
-    ({ paper, active }) => {
+    () => ({ paper: screen(), shown: props.shown }),
+    ({ paper, shown }) => {
       if (paper === null) return;
-      paper.show(active);
-      if (!active) return;
+      paper.show(shown);
+      if (!shown) return;
       paper.fit(font);
       attached?.claim();
-      // On a phone the keyboard would come up over what one wants to read.
-      if (!hand) paper.focus();
+    },
+  );
+  createEffect(
+    () => (props.shown && props.focused ? screen() : null),
+    // On a phone the keyboard would come up over what one wants to read.
+    (paper) => {
+      if (!hand) paper?.focus();
     },
   );
   createEffect(online, (way) => attached?.way(way));
@@ -159,17 +199,42 @@ export function Terminal(props: TerminalProps): JSX.Element {
 
   const why = (): string => {
     const now = state();
-    return now.at === 'ended' && now.why !== null ? now.why.message : t('term.ended');
+    if (now.at !== 'ended') return '';
+    if (now.why !== null) return now.why.message;
+    if (now.code === KILLED) return t('term.killed');
+    return now.code === null ? t('term.ended') : t('term.endedCode', { code: now.code });
   };
   const fix = (): string | undefined => {
     const now = state();
     return now.at === 'ended' ? now.why?.fix : undefined;
   };
+  const isGone = (): boolean => {
+    const now = state();
+    return (
+      props.shell !== undefined &&
+      now.at === 'ended' &&
+      (now.code !== null || GONE.has(now.why?.code ?? ''))
+    );
+  };
+  /** What lies between here and the server is tried now, not at the end of its pause. */
+  const wake = (): void => {
+    const relay = deck.relayOf(props.session);
+    const box = deck.session(props.session)?.box;
+    if (relay?.state() === 'lost') relay.retry();
+    else if (box !== undefined && deck.box(box)?.state === 'offline') {
+      void deck.call(box, 'box.reconnect', { box }).catch(quiet);
+    }
+  };
   const again = (): void => {
+    if (isGone()) {
+      props.shell?.anew();
+      return;
+    }
+    if (state().at === 'lost') wake();
     // xterm itself did not come: everything from the start.
     if (attached === null && el !== undefined && root !== undefined) {
       setState({ at: 'opening' });
-      begin(el, root).catch((error: unknown) => setState({ at: 'ended', why: problemOf(error) }));
+      begin(el, root).catch(failed);
     } else attached?.again();
     if (!hand) screen()?.focus();
   };
@@ -232,7 +297,14 @@ export function Terminal(props: TerminalProps): JSX.Element {
           <p class={styles.why}>
             {why()} <Show when={fix()}>{(text) => <span class={styles.fix}>{text()}</span>}</Show>
           </p>
-          <Button onClick={again}>{t('term.again')}</Button>
+          <Show when={isGone()}>
+            <Button kind="quiet" onClick={() => props.shell?.left()}>
+              {t('deck.close')}
+            </Button>
+          </Show>
+          <Button onClick={again}>
+            {isGone() ? t('term.anew') : t('term.again')} <Keys combo="enter" />
+          </Button>
         </div>
       </Show>
     </div>

@@ -232,6 +232,15 @@ bool reader_gone(int fd) noexcept {
     return ::poll(&out, 1, 0) == 1 && (out.revents & (POLLHUP | POLLERR)) != 0;
 }
 
+bool peer_closed(int socket) noexcept {
+    pollfd in{.fd = socket, .events = POLLIN, .revents = 0}; // the end comes as POLLHUP beside it
+    return ::poll(&in, 1, 0) == 1 && (in.revents & (POLLHUP | POLLERR)) != 0;
+}
+
+std::optional<std::chrono::milliseconds> last_heard(int /*socket*/) noexcept {
+    return std::nullopt;
+}
+
 void notice_when_gone(int socket, int idle_s, int every_s, unsigned gone_after_ms) noexcept {
     const auto set = [socket](int option, int value) {
         (void)::setsockopt(socket, IPPROTO_TCP, option, &value, sizeof value);
@@ -317,18 +326,41 @@ std::chrono::nanoseconds from_ticks(std::uint64_t ticks) {
 
 } // namespace
 
-std::map<pid_t, Process> processes() {
+namespace {
+
+std::map<pid_t, Process> told_by(const std::vector<kinfo_proc>& found) {
     std::map<pid_t, Process> out;
-    for (const auto& r : records(KERN_PROC_ALL, 0)) {
+    for (const auto& r : found) {
         const pid_t pid = r.kp_proc.p_pid;
         const pid_t session = ::getsid(pid); // the record holds a kernel address for it
-        out.emplace(pid,
-                    Process{.ppid = r.kp_eproc.e_ppid,
-                            .pgrp = r.kp_eproc.e_pgid,
-                            .session = session < 0 ? 0 : session,
-                            .zombie = r.kp_proc.p_stat == SZOMB,
-                            .started = micros(r.kp_proc.p_starttime)});
+        out.emplace(
+            pid,
+            Process{.ppid = r.kp_eproc.e_ppid,
+                    .pgrp = r.kp_eproc.e_pgid,
+                    .session = session < 0 ? 0 : session,
+                    .zombie = r.kp_proc.p_stat == SZOMB,
+                    .started = micros(r.kp_proc.p_starttime),
+                    // Its end is a NUL, or that of the field.
+                    .name = std::string(static_cast<const char*>(r.kp_proc.p_comm),
+                                        ::strnlen(static_cast<const char*>(r.kp_proc.p_comm),
+                                                  std::min(sizeof r.kp_proc.p_comm, 15UZ)))});
     }
+    return out;
+}
+
+} // namespace
+
+std::map<pid_t, Process> processes() {
+    return told_by(records(KERN_PROC_ALL, 0));
+}
+
+std::map<pid_t, Process> group_of(pid_t pgid) {
+    return told_by(records(KERN_PROC_PGRP, pgid));
+}
+
+std::map<pid_t, Process> session_of(pid_t leader) {
+    auto out = processes();
+    std::erase_if(out, [leader](const auto& p) { return p.second.session != leader; });
     return out;
 }
 

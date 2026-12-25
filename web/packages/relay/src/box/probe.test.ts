@@ -168,6 +168,13 @@ test('a line that says nothing, or nonsense, is passed over', () => {
   expect(JSON.stringify(odd)).not.toContain('javascript');
 });
 
+test('a shell whose folder another user alone may see has none', () => {
+  expect(readSeen('{"t":"front","id":"ab","dir":"","runs":"sudo"}')).toEqual({
+    ...{ t: 'front', id: 'ab', dir: null, runs: 'sudo' },
+  });
+  expect(readSeen('{"t":"front","id":"a.b","dir":"/x","runs":null}')).toBeNull();
+});
+
 test('a text that is too long is cut, and one with no end is not kept', () => {
   const goal = 'g'.repeat(100_000);
   const line = { t: 'session', id: 'ab', dir: '/x', goal, meta: { dir: '/x', kind: 'lol' } };

@@ -1,9 +1,10 @@
 # Tag vX.Y.Z (or vX.Y.Z-rc.N, published as a pre-release) on main → static musl binaries for
 # linux x86_64 + aarch64, an Ed25519-signed SHA256SUMS, build provenance, a GitHub Release, then
-# install.sh + `lol update` checked against the published release on four distros per arch, then the
-# branch v1, which is the GitHub Action (major). Before
-# signing, the shipped x86_64 binary meets the bench budgets (bench); before publishing, the
-# previous release's own `lol update` must take the new files (old-update).
+# install.sh + `lol update` checked against the published release on four distros per arch. Only
+# then is it the latest one, which install.sh and `lol update` give to people, and the branch v1,
+# which is the GitHub Action (major). Before publishing, the shipped x86_64 binary meets the bench
+# budgets (bench), and the previous release's own `lol update` takes the new files (old-update).
+# A job that failed can be run again (gh run rerun --failed): what is done already is left as it is.
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
@@ -60,12 +61,22 @@ jobs:
     permissions:
       contents: read
       actions: read # ci.yml's verdict on the tagged commit
+    outputs:
+      latest: ${{ steps.before.outputs.latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false } # origin/main and the annotated tag object
       - run: sh ci/release-preflight.sh "$GITHUB_REF_NAME"
         env:
           GH_TOKEN: ${{ github.token }}
+      # What most people run now: its own `lol update` has to reach this one.
+      - name: The release before this one
+        id: before
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
   build:
     needs: preflight
@@ -316,7 +327,7 @@ jobs:
           CXX: g++-14 # the harness is C++23 (<print>)
 
   # The budgets of docs/idea/12-architecture.md on the binary that ships (bench/run.sh): a metric
-  # over its budget stops the release before anything is signed, unless docs/idea/00-thesis.md
+  # over its budget stops the release before it is published, unless docs/idea/00-thesis.md
   # § Limits names it with a number. Budgets only: the baseline was recorded on another machine.
   # x86_64, where the budgets were set. Locally: bin/ci release-bench, after ci/build-musl.sh.
   bench:
@@ -347,59 +358,52 @@ jobs:
 
   sign:
     if: startsWith(github.ref, 'refs/tags/v') # the only job with the signing key
-    needs: [build, build-macos, bench]
+    needs: [build, build-macos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "{linux,macos}-*", path: dist, merge-multiple: true } # not the symbols
-      # One candidate set per gzip level, each with its own signed SHA256SUMS: which ones the
-      # previous release's `lol update` takes is known only by running it (old-update), and it
-      # runs where this key is not. lol 0.1.0 refuses some streams that gzip -9 writes. The
-      # .tar.gz files are the same in every set, so they travel once.
-      - name: Candidates, checksums + Ed25519 signatures
+      - name: Checksums + Ed25519 signatures
         env:
           LOL_RELEASE_SIGNING_KEY: ${{ secrets.LOL_RELEASE_SIGNING_KEY }}
         run: |
           test -n "$LOL_RELEASE_SIGNING_KEY" || { echo "secret LOL_RELEASE_SIGNING_KEY is not set" >&2; exit 1; }
           key="$RUNNER_TEMP/release-key.pem"
-          ( umask 077; printf '%s\n' "$LOL_RELEASE_SIGNING_KEY" > "$key" )
           trap 'shred -u "$key"' EXIT
+          ( umask 077; printf '%s\n' "$LOL_RELEASE_SIGNING_KEY" > "$key" )
           # The key that verifies is the one install.sh (and pubkey.hpp) ships: prove they match.
           sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' install.sh | tr -d "'" | sed 's/^pubkey=//' > "$RUNNER_TEMP/pub.pem"
           sed -n "s/^ssh_pubkey='\(.*\)'$/lol namespaces=\"lol-release\" \1/p" install.sh > "$RUNNER_TEMP/signers"
-          for level in 9 8 7 6 5 4 3 2 1; do
-            c="candidates/$level"
-            mkdir -p "$c"
-            cp install.sh dist/*.tar.gz "$c/"
-            for target in linux-x86_64 linux-aarch64 macos-aarch64; do
-              gzip -dc "dist/lol-$target.gz" | gzip "-$level" -n > "$c/lol-$target.gz"
-            done
-            ( cd "$c" && sha256sum -- *.gz install.sh > SHA256SUMS )
-            openssl pkeyutl -sign -rawin -inkey "$key" -in "$c/SHA256SUMS" -out "$c/SHA256SUMS.sig"
-            openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in "$c/SHA256SUMS" -sigfile "$c/SHA256SUMS.sig"
-            # The same key's SSH signature, for a Mac: its openssl checks no Ed25519 (install.sh).
-            sh ci/ssh-sign.sh "$key" "$c/SHA256SUMS" > "$c/SHA256SUMS.sshsig"
-            ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I lol -n lol-release -s "$c/SHA256SUMS.sshsig" < "$c/SHA256SUMS"
-            rm "$c"/*.tar.gz
+          cp install.sh dist/
+          sign=$PWD/ci/ssh-sign.sh
+          cd dist
+          for target in linux-x86_64 linux-aarch64 macos-aarch64; do
+            test -s "lol-$target.gz" && test -s "lol-$target.tar.gz"
           done
-          mv dist/*.tar.gz candidates/
-          cmp candidates/9/lol-linux-x86_64.gz dist/lol-linux-x86_64.gz # gzip -9n is what build wrote
-          cat candidates/9/SHA256SUMS
+          sha256sum -- *.gz install.sh > SHA256SUMS
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+          # The same key's SSH signature, for a Mac: its openssl checks no Ed25519 (install.sh).
+          sh "$sign" "$key" SHA256SUMS > SHA256SUMS.sshsig
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/signers" -I lol -n lol-release -s SHA256SUMS.sshsig < SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: candidates
-          path: candidates
+          name: release
+          path: dist
           compression-level: 0 # gzip files
-          retention-days: 1
+          retention-days: 5 # for a rerun of a job that failed
           if-no-files-found: error
 
   old-update:
     # The previous release's own binary runs its own `lol update` against a fake GitHub serving
-    # each candidate set: no copy of its code, so whatever its updater does is what is checked.
+    # this one: no copy of its code, so whatever its updater does is what is checked. lol 0.1.0
+    # refused some streams that gzip -9 writes.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: sign
+    needs: [preflight, sign]
     strategy:
       fail-fast: true
       matrix:
@@ -417,50 +421,29 @@ jobs:
           bun-version: 1.5.0
           no-cache: true # a tag's cache is restored by no other run
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: candidates, path: candidates }
-      - name: The previous release's lol update takes which candidates
+        with: { name: release, path: dist }
+      - name: The previous release's lol update takes this one
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
+          PREV: ${{ needs.preflight.outputs.latest }}
         run: |
-          levels="9 8 7 6 5 4 3 2 1"
-          # A failed lookup fails the step: it must never read as "no earlier release".
-          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
-            --json tagName --jq '.[].tagName')
-          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
-          if [ -n "$prev" ]; then
-            assets=$(gh release view "$prev" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-            printf '%s\n' "$assets" | grep -qxF "lol-$TARGET.gz" || prev= # it had no build for this target
-          fi
           # macOS's own openssl is LibreSSL: no pkeyutl -rawin.
           ! command -v brew >/dev/null || PATH="$(brew --prefix openssl@3)/bin:$PATH"
-          if [ -z "$prev" ]; then
-            echo "::notice::no earlier release for $TARGET: every candidate passes"
-            for l in $levels; do echo "candidates/$l"; done > "passed-$TARGET"
-          else
-            mkdir old && cd old
-            gh release download "$prev" --repo "$GITHUB_REPOSITORY" -p "lol-$TARGET.gz" -p SHA256SUMS -p SHA256SUMS.sig
-            git show "$prev:install.sh" | sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' | tr -d "'" | sed 's/^pubkey=//' > pub.pem
-            openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
-            shasum -a 256 -c --ignore-missing SHA256SUMS
-            gzip -dc "lol-$TARGET.gz" > lol && chmod 755 lol
-            cd ..
-            # Exit 1 when it takes none: the run stops before anything is published.
-            set --
-            for l in $levels; do set -- "$@" "candidates/$l"; done
-            bun scripts/old-update.ts --old old/lol --tag "$GITHUB_REF_NAME" "$@" > "passed-$TARGET"
-          fi
-          cat "passed-$TARGET"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: passed-${{ matrix.target }}
-          path: passed-${{ matrix.target }}
-          retention-days: 1
+          mkdir old && cd old
+          gh release download "$PREV" --repo "$GITHUB_REPOSITORY" -p "lol-$TARGET.gz" -p SHA256SUMS -p SHA256SUMS.sig
+          git show "$PREV:install.sh" | sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' | tr -d "'" | sed 's/^pubkey=//' > pub.pem
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+          shasum -a 256 -c --ignore-missing SHA256SUMS
+          gzip -dc "lol-$TARGET.gz" > lol && chmod 755 lol
+          cd ..
+          bun scripts/old-update.ts --old old/lol --tag "$GITHUB_REF_NAME" dist
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v') # it and `major` are the only jobs with write access
-    needs: old-update
+    needs: [old-update, bench]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write # create the release
       actions: write # dispatch the Pages rebuild
@@ -470,24 +453,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false } # release notes read the commits since the previous tag
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: candidates, path: candidates }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: passed-*, path: passed, merge-multiple: true }
-      - name: The first candidate every arch's old lol takes
-        run: |
-          for level in 9 8 7 6 5 4 3 2 1; do
-            for target in linux-x86_64 linux-aarch64 macos-aarch64; do
-              grep -qx "candidates/$level" "passed/passed-$target" || continue 2
-            done
-            echo "gzip -$level"
-            mv "candidates/$level" dist
-            mv candidates/*.tar.gz dist/
-            cat dist/SHA256SUMS
-            ( cd dist && sha256sum -c --strict SHA256SUMS ) # what was signed is what ships
-            exit 0
-          done
-          echo "no gzip level is taken by the previous release on every target" >&2
-          exit 1
+        with: { name: release, path: dist }
+      - name: What was signed is what ships
+        run: cd dist && sha256sum -c --strict SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.gz
@@ -495,16 +463,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            # An earlier attempt of this job got this far: the same files, or it is no rerun.
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -O - | cmp - dist/SHA256SUMS
+            exit
+          fi
           # A tag whose run failed was never published: its changes belong in these notes.
           gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,isDraft \
             --jq '.[] | select(.isDraft | not) | .tagName' > "$RUNNER_TEMP/published"
           git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r -d '\n' git tag -d --
           sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
-          pre=""
-          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          # Not the latest yet: nobody is given it before `verify` (major).
+          case "$GITHUB_REF_NAME" in *-*) as=--prerelease ;; *) as=--latest=false ;; esac
+          # gh uploads to a draft and publishes that: no release without all its files.
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --title "lol ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag $pre
+            --title "lol ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag "$as"
       - name: Rebuild the site (changelog)
+        continue-on-error: true # the next push to main shows it as well
         env:
           GH_TOKEN: ${{ github.token }}
         # A release made with github.token fires no `release` workflow event; a dispatch does run.
@@ -512,7 +487,7 @@ jobs:
 
   verify:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: publish
+    needs: [preflight, publish]
     strategy:
       fail-fast: false
       matrix:
@@ -525,16 +500,11 @@ jobs:
         with: { persist-credentials: false }
       - name: install.sh + lol update on ${{ matrix.image }}, and from the previous release
         env:
-          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
+          PREV: ${{ needs.preflight.outputs.latest }}
         run: |
-          # The full release before this one, as most people run it: its `lol update` must reach this.
-          # A failed lookup fails the step: it must never read as "no earlier release".
-          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
-            --json tagName --jq '.[].tagName')
-          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
           image=$(sh ci/pull-image.sh "${{ matrix.image }}")
-          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV="$prev" -e GITHUB_TOKEN "$image" sh -euc '
+          docker run --rm -v "$PWD:/src:ro" -e TAG="$GITHUB_REF_NAME" -e PREV -e GITHUB_TOKEN "$image" sh -euc '
             # Minimal images: give each the downloader (alpine: busybox wget) and the OpenSSL 3
             # install.sh needs. Never LOL_SKIP_SIGNATURE: the signature is what this job proves.
             case "$(. /etc/os-release && echo "$ID")" in
@@ -548,23 +518,22 @@ jobs:
             lol=$HOME/.local/bin/lol
             "$lol" -v
             test "$("$lol" -v)" = "lol ${TAG#v}"
-            case "$TAG" in *-*) pre=--pre ;; *) pre= ;; esac
-            "$lol" update $pre | tee /tmp/update.out
+            # --pre: it is the newest release, and not yet the latest.
+            "$lol" update --pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
-            if [ -z "$PREV" ]; then echo "no earlier release to update from"; exit 0; fi
             HOME=/tmp/prev LOL_VERSION="$PREV" sh /src/install.sh >/tmp/prev.out 2>&1 || { cat /tmp/prev.out; exit 1; }
             old=/tmp/prev/.local/bin/lol
             test "$("$old" -v)" = "lol ${PREV#v}"
-            HOME=/tmp/prev "$old" update $pre
+            HOME=/tmp/prev "$old" update --pre
             test "$("$old" -v)" = "lol ${TAG#v}"
-            HOME=/tmp/prev "$old" update $pre | tee /tmp/update.out
+            HOME=/tmp/prev "$old" update --pre | tee /tmp/update.out
             grep -q "is up to date" /tmp/update.out
           '
 
   # The same on a Mac as Apple ships it: no PATH but the system's, so LibreSSL, bash 3.2, no timeout.
   verify-macos:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: publish
+    needs: [preflight, publish]
     strategy:
       fail-fast: false
       matrix:
@@ -576,20 +545,13 @@ jobs:
         with: { persist-credentials: false }
       - name: install.sh + lol update on ${{ matrix.runner }}, and from the previous release
         env:
-          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }} # read-only; runners share IPs, so anonymous API calls hit the rate limit
-        run: |
-          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 50 \
-            --json tagName --jq '.[].tagName')
-          prev=$(printf '%s\n' "$tags" | grep -vxF "$GITHUB_REF_NAME" | head -1 || true)
-          if [ -n "$prev" ]; then
-            assets=$(gh release view "$prev" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-            printf '%s\n' "$assets" | grep -qxF lol-macos-aarch64.gz || prev=
-          fi
-          TAG="$GITHUB_REF_NAME" PREV="$prev" sh ci/verify-macos.sh
+          PREV: ${{ needs.preflight.outputs.latest }}
+        run: TAG="$GITHUB_REF_NAME" sh ci/verify-macos.sh
 
-  # developerz-ai/lol@v1, the GitHub Action: its branch follows the full releases, each once it
-  # installs everywhere (docs/decisions/023-github-action.md).
+  # Once it installs everywhere, a full release is what people get: `latest` for install.sh and
+  # `lol update`, the branch v1 for developerz-ai/lol@v1 (docs/decisions/023-github-action.md). v1
+  # first: git refuses to move it back, so a tag of an older commit never becomes the latest.
   major:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: [verify, verify-macos]
@@ -602,3 +564,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0 } # zizmor: ignore[artipacked] the next step pushes with this token
       - run: sh ci/release-major.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+      - run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

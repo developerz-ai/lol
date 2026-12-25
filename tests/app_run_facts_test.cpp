@@ -12,6 +12,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -490,4 +491,68 @@ TEST_CASE("run facts: a command timed before and after an edit, not over a scrat
     r.end("main", r.start("main", "edit", {{"path", "/repo/report.py"}}), "edited /repo/report.py");
     report("exit=0 (200 ms)");
     CHECK(r.facts->timings() == std::vector<std::string>{"python3 report.py 33 s → 0.2 s"});
+}
+
+TEST_CASE("run facts: a page that nobody looked at since it changed is named", "[app]") {
+    // Seen in three runs: new pages, no browser on the machine, "Deferred: none" in the report.
+    const lol::test::TempDir dir;
+    RunFacts facts{dir.path()};
+    facts.begin({});
+    int n = 0;
+    const auto done = [&](std::string name, boost::json::object args, bool error = false) {
+        auto c = call(std::to_string(++n), std::move(name));
+        c.args = std::move(args);
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", result(c.id, error));
+    };
+    using Paths = std::vector<std::string>;
+    std::filesystem::create_directories(dir / "templates");
+    for (const auto* const file : {"templates/a.html", "style.css", "gone.css", "app.py"}) {
+        std::ofstream(dir / file) << "x";
+        done("write", {{"path", file}});
+    }
+    std::filesystem::remove(dir / "gone.css");
+    done("edit", {{"path", (dir / "style.css").string()}}); // the same file, named another way
+    CHECK(facts.unseen_pages() == Paths{"templates/a.html", "style.css"});
+    CHECK(facts.files().size() == 4);
+
+    done("web", {{"urls", "http://127.0.0.1:5000"}, {"look", "phone"}}, true); // no browser here
+    done("web", {{"urls", "http://127.0.0.1:5000"}});                          // its text alone
+    done("read", {{"path", "logo.png"}});
+    CHECK(facts.unseen_pages().size() == 2);
+    const std::vector<std::pair<std::string, boost::json::object>> looks{
+        {"web", {{"urls", "http://127.0.0.1:5000"}, {"look", "phone"}}},
+        {"mcp", {{"server", "browser"}, {"tool", "browser_take_screenshot"}}},
+        {"read", {{"path", "tmp/shot.png"}}}};
+    for (const auto& [name, args] : looks) {
+        CAPTURE(name);
+        done(name, args);
+        CHECK(facts.unseen_pages().empty());
+        done("edit", {{"path", "style.css"}}); // and changed again
+        CHECK(facts.unseen_pages() == Paths{"style.css"});
+    }
+    facts.begin({});
+    CHECK(facts.unseen_pages().empty());
+}
+
+TEST_CASE("run facts: a check in the scratchpad has no row beside one of the user's files",
+          "[app]") {
+    // Seen under a green run: `unknown  cd /tmp/…/scratchpad/… && npx playwright … (exit 0), not
+    // known whether it still holds: this folder is not in a git repository`.
+    RunFacts facts{"/repo"};
+    facts.begin({});
+    int n = 0;
+    const auto ran = [&](std::string line, std::string said) {
+        auto c = call(std::to_string(++n), "bash");
+        c.args = {{"command", std::move(line)}};
+        facts.on_tool("main", c);
+        facts.on_tool_result("main", {.call_id = c.id, .content = std::move(said)});
+    };
+    ran("cd /tmp/lol-1/scratchpad/4f && npm test", "exit=0 (3 ms)");
+    ran("cd /tmp/lol-1/scratchpad/4f && for i in 1 2; do make test; done", "exit=0 (3 ms)");
+    CHECK(facts.check_rows().unknown.size() == 2); // all there is
+    ran("npm test", "exit=0 (3 ms)");
+    const auto rows = facts.check_rows().unknown;
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].starts_with("npm test (exit 0)"));
 }

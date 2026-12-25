@@ -7,7 +7,7 @@ import type {
   Defaults,
   Dir,
   LinkEvent,
-  Problem,
+  Push,
   Reclaim,
   Session,
   SessionKind,
@@ -100,10 +100,13 @@ export interface Follow extends Flow {
   readonly todo: readonly TodoItem[];
 }
 
+/** What `term.end` says of the end. */
+export type TermEnd = Omit<Extract<Push, { readonly t: 'term.end' }>, 't' | 'term'>;
+
 export interface TermSink {
   data(bytes: Uint8Array): void;
   /** Once, and nothing after it. Not called for `Terminal.close()`. */
-  end(why?: Problem): void;
+  end(how: TermEnd): void;
 }
 
 export interface Terminal extends Flow {
@@ -115,6 +118,8 @@ export interface Terminal extends Flow {
 
 export interface StartSession {
   readonly dir: string;
+  /** A session here whose folder of now is taken, `dir` when nobody can tell. */
+  readonly like?: string;
   readonly kind: SessionKind;
   readonly line?: string;
   readonly model?: string;

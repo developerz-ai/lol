@@ -104,9 +104,87 @@ TEST_CASE("app screen: a 300 KB open code block streams in linear time, its tail
     }
     // Each delta used to hand the whole open block to the preview: about a minute at -O2.
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{10});
+    s.out.show_open();
     REQUIRE(s.screen.paint_now());
     CHECK(std::ranges::any_of(s.sink.vt().screen(),
                               [](const auto& row) { return row.contains("LAST_LINE"); }));
+}
+
+TEST_CASE("app screen: a delta costs the same at the end of a reply as at its start", "[app]") {
+    // Bytes to the terminal for each kilobyte of a reply that comes a few words at a time, a frame
+    // for each fifth delta: no part of it is written more than about twice, however long it is.
+    const auto written = [](std::string_view unit) {
+        ui::test::VtSink sink{40, 100};
+        ui::Screen screen{sink, {.size = {.rows = 40, .cols = 100}, .style = {}, .sync = false}};
+        app::ScreenObserver out{screen, ui::Style{}, 100};
+        REQUIRE(screen.open(1));
+        std::vector<double> per_part;
+        for (int part = 0; part < 10; ++part) {
+            const auto before = sink.bytes().size();
+            std::size_t text = 0;
+            for (int n = 0; text < 20'000; ++n) {
+                const auto delta = unit.substr((static_cast<std::size_t>(n) * 24) % unit.size(), 24);
+                out.on_text("main", delta);
+                text += delta.size();
+                if (n % 5 == 0) {
+                    out.show_open();
+                    REQUIRE(screen.paint_now());
+                }
+            }
+            per_part.push_back(static_cast<double>(sink.bytes().size() - before) /
+                               static_cast<double>(text));
+        }
+        return per_part;
+    };
+    for (const std::string_view unit :
+         {"A sentence of the reply that says what was done and why.\n\n",
+          "- an item of a list that never ends, with some words in it\n",
+          "```cpp\nint value = compute(first, second, third);\nreturn value;\n```\n"}) {
+        INFO(unit);
+        const auto parts = written(unit);
+        CHECK(parts.back() < 3.0);
+        CHECK(parts.back() < parts.front() * 1.2);
+    }
+}
+
+TEST_CASE("app screen: what is open shows once a frame, and moves nothing when it is done",
+          "[app]") {
+    Scrollback s;
+    REQUIRE(s.screen.print(std::vector<std::string>{"❯ go"}, ui::Voice::asked));
+    s.out.on_text("main", "Two **things");
+    CHECK_FALSE(s.shows("things")); // not before the next frame
+    s.out.show_open();
+    REQUIRE(s.screen.paint_now());
+    const auto open = s.sink.vt().transcript();
+    CHECK(open.at(1).empty());
+    CHECK(open.at(2) == "Two things");
+    const auto painted = s.sink.bytes().size();
+    s.out.show_open(); // nothing came: nothing is rendered again
+    REQUIRE(s.screen.paint_now());
+    CHECK(s.sink.bytes().size() == painted);
+    s.out.on_text("main", "**:\n\n");
+    CHECK(s.sink.vt().transcript().at(2) == "Two things:");
+    s.out.on_text("main", "- one\n- two");
+    s.out.on_usage("main", "m", {});
+    s.starts("main", "rm -rf old");
+    s.ends("main");
+    s.out.on_text("main", "Done.");
+    s.out.end_run();
+    s.out.show_all({"done · 3s"});
+    auto rows = s.sink.vt().transcript();
+    rows.resize(12);
+    CHECK(rows == std::vector<std::string>{"❯ go",
+                                           "",
+                                           "Two things:",
+                                           "",
+                                           "• one",
+                                           "• two",
+                                           "",
+                                           "  ✓ bash rm -rf old",
+                                           "",
+                                           "Done.",
+                                           "",
+                                           "done · 3s"});
 }
 
 TEST_CASE("app screen: replies wrap at the width the window has now", "[app]") {

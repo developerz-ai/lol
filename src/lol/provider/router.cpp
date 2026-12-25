@@ -12,6 +12,10 @@ Error cancelled() {
     return Error{.kind = ErrorKind::cancelled, .message = "cancelled while waiting to retry"};
 }
 
+// A server that asks for this long a wait is no hiccup: the next model answers meanwhile, or the
+// caller waits, who says so on the screen.
+constexpr std::chrono::minutes kQuickWait{1};
+
 constexpr double kPerMillion = 1'000'000.0;
 constexpr double kCacheWriteMarkup = 1.25;
 constexpr double kHourWriteMarkup = 2.0;
@@ -169,6 +173,31 @@ std::int64_t Router::likely_cached(const Target& target, const Request& request)
     return it->second.cached;
 }
 
+bool Router::still_refuses(const Target& target, const Request& request) const {
+    const std::scoped_lock lock(gaps_->mutex);
+    const auto it = gaps_->by_agent.find(agent_key(request));
+    return it != gaps_->by_agent.end() &&
+           std::ranges::any_of(it->second.refusals, [&](const Refusal& r) {
+               return r.provider == target.provider->name() && r.model == target.model &&
+                      request.messages.holds(r.newest);
+           });
+}
+
+void Router::note_refusal(const Target& target, const Request& request) {
+    if (!request.cache || request.messages.empty()) {
+        return; // a one-shot call: no conversation goes on from it
+    }
+    const std::scoped_lock lock(gaps_->mutex);
+    auto& refusals = gaps_->by_agent[agent_key(request)].refusals;
+    std::erase_if(refusals, [&](const Refusal& r) {
+        return r.newest.expired() ||
+               (r.provider == target.provider->name() && r.model == target.model);
+    });
+    refusals.push_back({.provider = target.provider->name(),
+                        .model = target.model,
+                        .newest = request.messages.watch(request.messages.size() - 1)});
+}
+
 bool Router::waits_long(std::string_view agent) {
     const std::scoped_lock lock(gaps_->mutex);
     const auto it = gaps_->by_agent.find(agent);
@@ -239,6 +268,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         add(stand_ins);
 
         std::vector<const Target*> skipped{};
+        std::vector<const Target*> refusers{}; // of this conversation: asked if nobody else can be
+        bool nobody_else = false;
         std::optional<std::pair<const Target*, SystemTime>> passed_over{}; // the first not asked
         while (!pass.empty()) {
             for (const auto* target : pass) {
@@ -251,6 +282,13 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         passed_over.emplace(target, *until);
                     }
                     continue;
+                }
+                if (!nobody_else && still_refuses(*target, request)) {
+                    refusers.push_back(target);
+                    continue;
+                }
+                if (last && last->output_started) {
+                    sink.on_restart(); // refused in mid-reply: the next one starts anew
                 }
                 if (deps_.listener != nullptr) {
                     if (last) {
@@ -298,7 +336,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         // call a model that is out of fuel.
                         deps_.gauge.mark_exhausted(name, target->model, *reset);
                     }
-                    if (error.output_started || error.kind == ErrorKind::cancelled) {
+                    if (refuses_content(error)) {
+                        note_refusal(*target, request);
+                    } else if (error.output_started || error.kind == ErrorKind::cancelled) {
                         co_return std::unexpected(std::move(error)); // never retry after output
                     }
                     if (reset) { // a wait, not a failure: no retries
@@ -307,13 +347,13 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         last = std::move(error);
                         break;
                     }
+                    const auto told = retry_after(error.headers, now);
                     if (!is_retryable(error) || attempt == kBackoff.size() ||
-                        gateway_verdict(error)) {
+                        gateway_verdict(error) || told >= kQuickWait) {
                         last = std::move(error);
                         break;
                     }
-                    const auto delay =
-                        backoff(kBackoff.at(attempt), retry_after(error.headers, now));
+                    const auto delay = backoff(kBackoff.at(attempt), told);
                     if (!co_await deps_.clock.sleep_for(delay)) {
                         co_return std::unexpected(cancelled());
                     }
@@ -336,6 +376,11 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 }
             }
             if (!pass.empty()) {
+                continue;
+            }
+            if (!failed && !earliest_reset && !refusers.empty()) {
+                nobody_else = true;
+                pass = std::exchange(refusers, {});
                 continue;
             }
             // The backoffs took time: a target skipped for fuel may have its quota back. Give

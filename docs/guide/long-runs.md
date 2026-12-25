@@ -49,8 +49,4 @@ When a conversation outgrows the model's window, lol sums up the older part, as 
 
 One case fools it: a provider that answers one certain request with a 5xx every time looks like one that is down, so the run waits. The line that says so names the status.
 
-How it is proven: `bin/soak` runs a run of days in minutes (a clock 2000 times faster, outages,
-cut replies, a usage limit, dozens of compactions, a kill -9 and `lol -c`) and checks that every
-step ran (once, but for the one in flight at the kill), that the goal and todo list survived every
-compaction, that memory and open files stay flat and that `lol.db` stays small. CI runs it with
-90 steps.
+How it is proven: `bin/soak` runs a run of days in minutes, through outages, cut replies, a usage limit, dozens of summaries and a `kill -9`, and checks that every step ran, that the goal survived, and that memory, open files and `lol.db` stay small. CI does it for every change to the code.

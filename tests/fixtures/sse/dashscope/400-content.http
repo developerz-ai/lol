@@ -1,0 +1,4 @@
+HTTP/1.1 400 Bad Request
+content-type: application/json
+
+{"error":{"code":"data_inspection_failed","param":null,"message":"Input data may contain inappropriate content.","type":"data_inspection_failed"},"id":"chatcmpl-1","request_id":"1"}

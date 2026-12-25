@@ -23,7 +23,7 @@ const stage = () => {
     },
     asked: () => void typed.push('asked'),
     answered: () => void typed.push(`answered after ${text.length}`),
-    end: (why) => {
+    end: ({ why }) => {
       ends += 1;
       reasons.push(why?.code);
     },

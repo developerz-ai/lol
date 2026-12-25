@@ -69,6 +69,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
   'session.start': t.object({
     box: id,
     dir: t.string.min(1).max(4096),
+    like: id.optional(),
     kind: t.enum(['lol', 'shell']),
     line: text.optional(),
     model: t.string.min(1).max(200).optional(),

@@ -61,7 +61,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Ctrl-D | on an empty prompt: quit |
 | `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word |
 | `@<agent> text` | message one running subagent directly (e.g. `@worker:src/net use the pool`) |
-| `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it |
+| `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it. It has no terminal: one that asks for a password (`sudo`) fails at once |
 
 ## Output
 Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). A plain line ends with its answer. A run's final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.

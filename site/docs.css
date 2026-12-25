@@ -1,0 +1,58 @@
+/* The guide, the design docs, the changelog and the page for a wrong address: a text, the list
+   beside it, and the search. */
+.typed { font-weight: 700; }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+blockquote { margin: 0 0 1rem; padding: 0 0 0 1rem; border-left: 3px solid var(--mark); }
+hr { border: 0; border-top: 1px solid var(--rule); margin: 2rem 0; }
+.prose { min-width: 0; max-width: 46rem; }
+.prose > h1 { font-size: clamp(1.8rem, 1.4rem + 1.6vw, 2.4rem); }
+.code { position: relative; }
+.code button { position: absolute; top: 0.5rem; right: 0.5rem; padding: 0.3rem 0.65rem; font: 600 0.8rem var(--sans); cursor: pointer; color: inherit; background: var(--paper); border: 1px solid var(--dim); border-radius: 4px; }
+.code button:hover { background: var(--mark); color: var(--on-mark); }
+.anchor { display: inline-block; color: var(--dim); text-decoration: none; padding: 0 0.4rem; opacity: 0; }
+:is(h2, h3, h4):hover .anchor, .anchor:focus { opacity: 1; }
+:target { text-decoration: underline 0.2em var(--mark); text-underline-offset: 0.25em; }
+.search { position: relative; }
+.search kbd { position: absolute; top: 0.7rem; right: 0.75rem; display: none; font: 0.85rem/1.5 var(--mono); padding: 0 0.45rem; color: var(--dim); border: 1px solid var(--rule); border-radius: 4px; pointer-events: none; }
+.search input { width: 100%; font: inherit; padding: 0.5rem 0.75rem; color: inherit; background: var(--paper); border: 1px solid var(--dim); border-radius: 4px; }
+.search input::placeholder { color: var(--dim); opacity: 1; }
+.search p { margin: 0.5rem 0 0; font-size: 0.9rem; }
+main > .search { max-width: 46rem; margin-bottom: 1.25rem; }
+.search ol { list-style: none; margin: 0; padding: 0; }
+.search li a { display: block; padding: 0.55rem 0.25rem; border-bottom: 1px solid var(--rule); text-decoration: none; font-size: 0.9rem; line-height: 1.4; }
+.search li strong, .search li span { display: block; overflow-wrap: anywhere; }
+.search.open + .toc { display: none; }
+.toc { font-size: 0.925rem; }
+.toc summary { cursor: pointer; padding: 0.5rem 0; }
+.toc ol { list-style: none; margin: 0; padding: 0; }
+.toc a { display: block; padding: 0.3rem 0; text-decoration: none; overflow-wrap: anywhere; }
+.toc a[aria-current="page"] { font-weight: 700; }
+/* The heading that is being read, where the browser knows how to tell. */
+.toc ol:not(:has(ol)) { scroll-target-group: auto; }
+.toc a:target-current { font-weight: 700; }
+.toc ol ol { margin: 0 0 0.4rem; padding-left: 0.9rem; border-left: 3px solid var(--mark); }
+.step { display: flex; justify-content: space-between; gap: 1.5rem; margin: 3rem 0 1rem; padding-top: 1rem; border-top: 1px solid var(--rule); font-weight: 700; }
+.step [rel="prev"]::before { content: "← "; }
+.step [rel="next"]::after { content: " →"; }
+
+@media (hover: hover) {
+  .search input:placeholder-shown:not(:focus) + kbd { display: block; }
+  .code button { opacity: 0; }
+  .code:hover button, .code button:focus-visible { opacity: 1; }
+}
+/* Narrow: the text comes first, and the list is a line that stays at the top. */
+@media (width < 60rem) {
+  html { scroll-padding-block-start: 4rem; }
+  .side { display: contents; }
+  .toc { position: sticky; top: 0; z-index: 1; margin: 0.75rem -1.25rem 1.25rem; padding-inline: 1.25rem; background: var(--paper); border-bottom: 1px solid var(--rule); }
+  .toc[open] { max-height: 80vh; overflow-y: auto; }
+  .toc summary { position: sticky; top: 0; background: var(--paper); }
+}
+@media (width >= 60rem) {
+  .docs { display: grid; gap: 3rem; grid-template-columns: 15.5rem minmax(0, 1fr); }
+  .side { position: sticky; top: 1.5rem; align-self: start; max-height: calc(100vh - 3rem); overflow-y: auto; margin: -6px; padding: 0 6px 6px; }
+  .side .search { position: sticky; top: 0; z-index: 1; padding-block: 6px 0.75rem; background: var(--paper); }
+  .side .search kbd { top: calc(0.7rem + 6px); }
+  .toc[open] summary { display: none; }
+}

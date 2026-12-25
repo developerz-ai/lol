@@ -219,9 +219,7 @@ void append_rows(std::vector<std::string>& rows, std::string_view line, std::siz
         parts.emplace_back();
     }
     for (const auto part : parts) {
-        for (auto& r : text::split_cols(part, cols)) {
-            rows.push_back(std::move(r));
-        }
+        std::ranges::move(text::styled_rows(part, cols), std::back_inserter(rows));
     }
 }
 
@@ -298,8 +296,13 @@ Screen::Fit Screen::fit() const {
     const auto fixed = (input_active_ ? 1 + f.block : 0) + 1; // prompt block, frame rule
     f.room = max_live > fixed ? max_live - fixed : 0;
     f.frame = shown_frame(f.room);
-    f.preview = std::min({preview_.size(), kPreviewMaxRows, f.room - f.frame.size()});
+    f.preview = std::min({preview_.size(), preview_most(), f.room - f.frame.size()});
     return f;
+}
+
+std::size_t Screen::preview_most() const {
+    constexpr std::size_t kAlways = 6;
+    return std::max(kAlways, options_.size.rows / 2);
 }
 
 std::size_t Screen::frame_room() const {
@@ -338,7 +341,7 @@ std::vector<std::string> Screen::live_rows(std::span<const std::string> preview,
     std::vector<std::string> rows;
     rows.reserve(preview.size() + 1 + in.size() + 1 + frame.size());
     for (const auto& row : preview) {
-        rows.push_back(st.paint(Tone::dim, fit_row(row)));
+        rows.push_back(fit_row(row));
     }
     if (input_active_) {
         rows.push_back(rule);
@@ -456,20 +459,23 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
     };
     std::size_t at = 0;
     for (const auto& [line, takes] : lines.all) {
-        for (std::size_t i = 0; i < takes; ++i) {
-            out += erase(at + i);
+        const auto linked = options_.links.linked(line);
+        // A row that stands there already, as the preview, is not written twice. One of a line of
+        // several is: only so the terminal knows that they are one line.
+        if (takes != 1 || at >= was || linked != line ||
+            fit_row(line) != fit_row(drawn_preview_[at])) {
+            for (std::size_t i = 0; i < takes; ++i) {
+                out += erase(at + i);
+            }
+            out += cup(top + at, 1);
+            out += linked;
         }
-        out += cup(top + at, 1);
-        out += options_.links.linked(line);
         at += takes;
     }
     auto preview = shown_preview(shown);
-    const auto dimmed = [&](const std::string& row) {
-        return options_.style.paint(Tone::dim, fit_row(row));
-    };
     for (const auto& row : preview) {
-        out += at < was ? changed(dimmed(drawn_preview_[at]), dimmed(row), top + at)
-                        : cup(top + at, 1) + dimmed(row);
+        out += at < was ? changed(fit_row(drawn_preview_[at]), fit_row(row), top + at)
+                        : cup(top + at, 1) + fit_row(row);
         ++at;
     }
     const auto frame_top = top + above + to_frame;
@@ -503,6 +509,12 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
 
 std::expected<void, Error> Screen::open(std::optional<std::size_t> cursor_row) {
     const std::scoped_lock lock{mutex_};
+    if (!options_.live) {
+        open_ = true;
+        closed_ = false;
+        TerminalGuard::knows_escapes(false);
+        return append(std::exchange(early_, {}));
+    }
     resized();
     const auto rows = options_.size.rows;
     placed_ = cursor_row.has_value();
@@ -523,6 +535,9 @@ std::expected<void, Error> Screen::close() {
     resized();
     open_ = false;
     closed_ = true;
+    if (!options_.live) {
+        return {};
+    }
     const auto rows = options_.size.rows;
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_);
     const auto erase = placed_ ? erase_from(top) : erase_up(cursor_down_.value_or(cursor_down()));
@@ -535,20 +550,66 @@ std::expected<void, Error> Screen::close() {
     return emit(title + erase + "\x1b[?25h");
 }
 
-std::expected<void, Error> Screen::print(std::span<const std::string> lines) {
+bool Screen::parted(Voice voice, std::string_view first) const {
+    if (blank_last_ || first.empty()) {
+        return false;
+    }
+    switch (voice) {
+    case Voice::plain:
+    case Voice::asked:
+        break;
+    case Voice::event:
+        return last_ == Voice::block || last_ == Voice::prose;
+    case Voice::block:
+        return last_ != Voice::plain && last_ != Voice::asked;
+    case Voice::prose:
+        return last_ != Voice::plain;
+    case Voice::more:
+        return last_ != Voice::plain && last_ != Voice::prose;
+    }
+    return false;
+}
+
+std::expected<void, Error> Screen::print(std::span<const std::string> lines, Voice voice) {
     const std::scoped_lock lock{mutex_};
-    std::vector<std::string> safe;
-    safe.reserve(lines.size());
+    if (lines.empty() || closed_) {
+        return {};
+    }
+    std::vector<std::string> safe(parted(voice, lines.front()) ? 1 : 0);
+    safe.reserve(safe.size() + lines.size());
     std::ranges::transform(lines, std::back_inserter(safe), text::printable);
-    if (!open_ && !closed_) {
+    last_ = voice == Voice::more ? Voice::prose : voice;
+    blank_last_ = safe.back().empty();
+    if (!open_) {
         std::ranges::move(safe, std::back_inserter(early_));
         return {};
     }
-    if (!open_ || safe.empty()) {
-        return {};
+    if (!options_.live) { // which has echoed what was asked
+        return voice == Voice::asked ? std::expected<void, Error>{} : append(safe);
     }
     resized();
     return update(safe);
+}
+
+std::expected<void, Error> Screen::append(std::span<const std::string> lines) {
+    std::string out = input_active_ ? "\n" : ""; // the prompt's row stays as it is
+    for (const auto& line : lines) {
+        out += line + "\n";
+    }
+    return emit(out + (input_active_ ? options_.prompt_marker : ""));
+}
+
+std::expected<bool, Error> Screen::append_frame(std::size_t rows) {
+    const auto shown = std::span{frame_}.first(rows);
+    std::string says;
+    for (const auto& row : shown) {
+        std::ranges::copy_if(
+            row, std::back_inserter(says), [](char c) { return c < '0' || c > '9'; });
+    }
+    if (rows == 0 || says == std::exchange(appended_, says)) {
+        return false;
+    }
+    return append(shown).transform([] { return true; });
 }
 
 void Screen::learn_link(std::string name, std::string url) {
@@ -556,17 +617,16 @@ void Screen::learn_link(std::string name, std::string url) {
     options_.links.learn(std::move(name), std::move(url));
 }
 
-void Screen::set_preview(std::span<const std::string> lines) {
+void Screen::set_preview(std::span<const std::string> lines, Voice voice) {
     const std::scoped_lock lock{mutex_};
-    std::vector<std::string> rows;
-    for (const auto& l : lines) {
-        if (!l.empty()) { // nothing open: no preview row
-            append_rows(rows, text::sanitize(l), window().cols);
-        }
+    const auto cols = window().cols;
+    std::vector<std::string> rows(!lines.empty() && parted(voice, lines.front()) ? 1 : 0);
+    for (const auto& line : lines) {
+        const auto safe = text::printable(line);
+        append_rows(rows, safe, cols);
     }
-    if (rows.size() > kPreviewMaxRows) {
-        rows.erase(rows.begin(),
-                   rows.begin() + static_cast<std::ptrdiff_t>(rows.size() - kPreviewMaxRows));
+    if (const auto most = preview_most(); rows.size() > most) {
+        rows.erase(rows.begin(), rows.end() - static_cast<std::ptrdiff_t>(most));
     }
     preview_ = std::move(rows);
 }
@@ -585,7 +645,7 @@ std::expected<void, Error> Screen::set_list(const CommandList& list) {
     }
     list_ = list;
     resized();
-    return open_ ? update({}) : std::expected<void, Error>{};
+    return open_ && options_.live ? update({}) : std::expected<void, Error>{};
 }
 
 bool Screen::shows_list() const {
@@ -623,6 +683,13 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
     if (!open_) {
         return false;
     }
+    if (!options_.live) {
+        return append_frame(held_);
+    }
+    // A frame is worth nothing to a terminal that still has older ones to take.
+    if (const auto ready = sink_.caught_up(); !ready || !*ready) {
+        return ready;
+    }
     const bool moved = resized();
     const auto shown = fit();
     const bool pending = layout_dirty_ || shown.frame != drawn_frame_ ||
@@ -644,6 +711,9 @@ std::expected<void, Error> Screen::paint_now() {
     if (!open_) {
         return {};
     }
+    if (!options_.live) {
+        return append_frame(frame_.size()).transform([](bool) {});
+    }
     return paint_locked();
 }
 
@@ -654,6 +724,13 @@ std::expected<void, Error> Screen::bell() {
 
 std::expected<void, Error> Screen::begin_input() {
     const std::scoped_lock lock{mutex_};
+    if (!options_.live) {
+        input_active_ = open_;
+        return open_ ? emit(options_.prompt_marker) : std::expected<void, Error>{};
+    }
+    if (auto r = sink_.catch_up(); !r) {
+        return r;
+    }
     resized();
     cursor_down_ = cursor_down_.value_or(cursor_down());
     input_active_ = true;
@@ -669,6 +746,9 @@ std::expected<void, Error> Screen::begin_input() {
 
 std::expected<std::size_t, Error> Screen::editor_draws(std::string_view input, std::size_t rows) {
     const std::scoped_lock lock{mutex_};
+    if (auto r = sink_.catch_up(); !r) {
+        return std::unexpected(std::move(r.error()));
+    }
     resized();
     if (input_cols_ != options_.size.cols) { // it lays it out anew, from where its cursor went
         editor_ = input_rows(input_, input_cols_).cursor;
@@ -699,6 +779,10 @@ std::expected<void, Error> Screen::give_rows(std::size_t rows) {
 
 std::expected<void, Error> Screen::end_input() {
     const std::scoped_lock lock{mutex_};
+    if (!options_.live) {
+        input_active_ = false;
+        return {};
+    }
     resized();
     cursor_down_ = cursor_down_.value_or(cursor_down()) + 1; // the editor ended its last row
     input_active_ = false;
@@ -772,7 +856,7 @@ bool Screen::resized() {
 std::expected<void, Error> Screen::relayout() {
     const std::scoped_lock lock{mutex_};
     resized();
-    return open_ ? redraw({}, input_active_ ? Cursor::keep : Cursor::end)
+    return open_ && options_.live ? redraw({}, input_active_ ? Cursor::keep : Cursor::end)
                  : std::expected<void, Error>{};
 }
 

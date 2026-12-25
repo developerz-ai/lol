@@ -46,7 +46,7 @@ export interface RunTmpOptions {
 }
 
 /** Removes a tree whatever its modes: a test killed half-way leaves unlistable directories. */
-function removeTree(path: string): void {
+export function removeTree(path: string): void {
   const options = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 } as const;
   try {
     rmSync(path, options);

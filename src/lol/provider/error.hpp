@@ -62,6 +62,13 @@ struct Error {
 // would be waited for without end.
 [[nodiscard]] bool out_of_credit(const Error& error);
 
+// The provider's filter, or the model itself, declined what the request holds: a word of the
+// user's, or, far more often, a page or a file a tool brought in. No key, money or wait changes
+// that, and the same bytes get the same answer: another model, or a request without that part, may
+// not. Said with a 403, a 400, inside a stream, or as the reply's stop reason (Provider::stream
+// makes that an error too).
+[[nodiscard]] bool refuses_content(const Error& error);
+
 // One request larger than the key may send in a minute: OpenAI (429) and Groq (413), "Request too
 // large for … on tokens per min (TPM): Limit 30000, Requested 45123". No wait makes it fit, a
 // shorter one does (is_context_overflow).
@@ -76,8 +83,10 @@ struct Error {
 // The same, after output had started: the reply is lost, and asking again can bring it whole.
 [[nodiscard]] bool is_cut_off(const Error& error);
 
-// The same call can work elsewhere: auth, payment, not-found, plus everything retryable; never
-// what a gateway marked not retryable (the call ends at once with its sentence).
+// The same call can work elsewhere: refused content, auth, payment, not-found, plus everything
+// retryable; never what a gateway marked not retryable (the call ends at once with its sentence).
+// Before any output, but for refused content: what came of that reply is void, and whoever asks the
+// next model says so (EventSink::on_restart).
 [[nodiscard]] bool can_fail_over(const Error& error);
 
 // What a gateway that serves many accounts (multi-ai-router) says of its own refusal, in the
@@ -96,10 +105,14 @@ struct GatewayVerdict {
 // more; nothing else about the request was wrong.
 [[nodiscard]] bool refuses_thinking(const Error& error);
 
-// "mar/glm-5.4: 402 http — out of credits (credits_exhausted)": one line for the user, with the
+// "mar/glm-5.4: 402 — out of credits (credits_exhausted)": one line for the user, with the
 // provider's own message and code taken out of its JSON body, control characters removed, cut to
-// 300 bytes.
+// 300 bytes. refuses_content(): "mar/glm-5.4: refused the content — …", whatever the status.
 [[nodiscard]] std::string describe(const Error& error);
+
+// Why in a word or two, for a line that names the model already: "503", "content refused",
+// "connect timed out".
+[[nodiscard]] std::string in_brief(const Error& error);
 
 // Replaces `secret` with "[redacted]": everywhere when 8 characters or longer, as a standalone
 // token when shorter. Bodies and headers a provider sends back may echo the key; every Error

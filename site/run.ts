@@ -124,18 +124,20 @@ function lastScreen({ rows, lines }: Screen): string {
 }
 
 // How long each frame stays, in ms: as recorded, but at most `most`, so a minute of work plays in
-// a few seconds, and a frame where only numbers move (a clock, tokens) flies by at `least`.
-export function pace({ rows, frames }: Screen, most = 260, least = 30): number[] {
+// a few seconds, and a frame where only numbers move (a clock, tokens) flies by at `least`. A line
+// that has just come stays `read`, or it is gone before the eye has found it.
+export function pace({ rows, frames }: Screen, most = 260, least = 30, read = least): number[] {
   const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => still(rows[i] as string)).join("\n")}`;
   return frames.map((f, i) => {
     const next = frames[i + 1];
-    if (!next) return most;
-    return words(f) === words(next) ? least : Math.min(most, Math.max(least, next[0] - f[0]));
+    const floor = f[1] > (frames[i - 1]?.[1] ?? 0) ? read : least;
+    if (!next) return Math.max(most, floor);
+    return words(f) === words(next) ? floor : Math.max(floor, Math.min(most, next[0] - f[0]));
   });
 }
 
 export function screenHtml(screen: Screen, name: string): string {
-  const delays = pace(screen);
+  const delays = pace(screen, 260, 30, 450);
   const frames = screen.frames.map(([, ...rest], i) => [delays[i], ...rest]);
   const live = new Set(screen.frames.flatMap((f) => f.slice(2)));
   const rows = screen.rows.map((row, i) => (live.has(i) ? rowHtml(row) : ""));

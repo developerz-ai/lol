@@ -22,6 +22,13 @@
   }
 }
 
+// The sidebar is a rail of icons: the width is a terminal's.
+.narrow {
+  @include t.respond-to(md) {
+    grid-template-columns: t.space(12) minmax(0, 1fr);
+  }
+}
+
 .main {
   position: relative;
   display: flex;

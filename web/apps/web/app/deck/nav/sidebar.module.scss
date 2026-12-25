@@ -18,9 +18,18 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: t.space(3);
+  gap: t.space(2);
   min-block-size: t.space(12);
-  padding-inline: t.space(4) t.space(3);
+  padding-inline: t.space(4) t.space(2);
+}
+
+// The two things one comes for, one press each.
+.start {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: t.space(2);
+  padding: t.space(1) t.space(2) t.space(2);
 }
 
 .brand {
@@ -43,6 +52,7 @@
   justify-content: space-between;
   min-inline-size: 0;
   min-block-size: t.space(8);
+  text-align: start;
   padding-inline: t.space(3) t.space(2);
   border: t.stroke(hairline) solid t.role('line');
   border-radius: t.radius(md);
@@ -69,7 +79,7 @@
 }
 
 .group {
-  padding-block-start: t.space(3);
+  padding-block-start: t.space(2);
 }
 
 .link {
@@ -105,12 +115,97 @@
   flex: 1;
 }
 
+// A server: the arrow that folds it, its name, and over the end of the row what can be started.
 .box {
-  font-weight: t.weight(semibold);
+  position: relative;
+  display: flex;
+  align-items: center;
+
+  > .link {
+    flex: 1;
+    min-inline-size: 0;
+    padding-inline-start: t.space(1);
+    font-weight: t.weight(semibold);
+  }
+}
+
+.fold {
+  @include t.focus-ring($offset: 0);
+
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: t.space(5);
+  block-size: t.rem(28px);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg-muted');
+  font-size: t.rem(12px);
+  cursor: pointer;
+
+  > :first-child {
+    @include t.transition(transform);
+  }
+
+  &:hover {
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(36px);
+    block-size: t.touch(target);
+  }
+}
+
+.open > :first-child {
+  transform: rotate(90deg);
+}
+
+.tools {
+  flex: none;
+  display: flex;
+
+  // Under a mouse they lie over the end of the row while it is there; the keyboard finds them too.
+  @media (hover: hover) and (pointer: fine) {
+    position: absolute;
+    inset-inline-end: t.rem(1px);
+    border-radius: t.radius(md);
+    background: t.role('surface');
+    opacity: 0;
+
+    .box:hover &,
+    .box:focus-within & {
+      opacity: 1;
+    }
+  }
 }
 
 .session {
-  padding-inline-start: t.space(4);
+  padding-inline-start: t.space(6);
+}
+
+.waits {
+  padding-inline-start: t.space(2);
+}
+
+.beside {
+  padding-inline-start: t.space(10);
+}
+
+.icon {
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.dab {
+  @include t.marked;
+
+  flex: none;
+  inline-size: t.rem(10px);
+  block-size: t.rem(10px);
+  border-radius: t.radius(sm);
 }
 
 .goal {
@@ -154,4 +249,16 @@
 
   flex: none;
   padding: t.space(3) t.space(2) t.space(2);
+}
+
+.rail {
+  @include t.column(t.space(2));
+
+  flex: 1;
+  align-items: center;
+  padding-block: t.space(3) t.space(2);
+}
+
+.below {
+  margin-block-start: auto;
 }

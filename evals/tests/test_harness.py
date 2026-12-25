@@ -1005,6 +1005,32 @@ class TestHarness(unittest.TestCase):
         self.assertIn("| lol (b) | 0/1 |", text)
 
 
+class TestSession(unittest.TestCase):
+    """A command's children end with it: by /proc, and by ps where there is none (macOS)."""
+
+    def ends(self) -> None:
+        leader = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE,
+                                  text=True, start_new_session=True)
+        try:
+            child = int(leader.stdout.readline())
+            self.assertEqual(sorted(harness.session_members(leader.pid)),
+                             sorted([leader.pid, child]))
+            harness.kill_tree(leader.pid)
+            self.assertEqual(leader.stdout.read(), "", "it ends when nobody holds it any more")
+        finally:
+            leader.kill()
+            leader.wait()
+            leader.stdout.close()
+
+    def test_by_proc(self):
+        self.ends()
+
+    def test_by_ps(self):
+        there = os.path.isdir
+        with mock.patch("os.path.isdir", lambda path: path != "/proc" and there(path)):
+            self.ends()
+
+
 class TestCommittedTasks(unittest.TestCase):
     def test_the_task_set_is_valid(self):
         tasks = harness.load_tasks(harness.TASKS_DIR)

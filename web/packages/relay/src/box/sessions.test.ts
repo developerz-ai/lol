@@ -1,5 +1,6 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
-import { startBox } from './testing/box';
+import { quote } from './ssh/command';
+import { startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
 // Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
@@ -217,6 +218,49 @@ test('closing sends /exit, takes the shells beside it along, and frees the place
   await expect(box.sessions.end(lol.id)).rejects.toThrow('not there any more');
 });
 
+/** Types a line into a shell there, as a terminal of the page would. */
+const type = (box: TestBox, id: string, line: string) =>
+  box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} ${quote(line)} Enter`);
+
+test('a shell is named by where it is now and by what runs in front', async () => {
+  await using box = await startBox();
+  const odd = `it's "odd" \\ {"t":"gone"}`;
+  await box.sshd.shell(`mkdir -p ${quote(odd)}`);
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  const at = await box.until(id, (s) => s.runs === null);
+  expect(at.name).toBe('~');
+  await type(box, id, `cd ${quote(odd)}`);
+  expect((await box.until(id, (s) => s.name === odd)).dir).toBe(`${box.sshd.home}/${odd}`);
+  await type(box, id, 'cd ~/workspace/acme/shop && sleep 100');
+  expect(await box.until(id, (s) => s.runs === 'sleep')).toMatchObject({ name: 'acme/shop' });
+  // A script of the shell's own kind is work too: nobody may take it for the prompt.
+  await box.sshd.write('work.sh', 'sleep 100; true\n');
+  await box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} C-c`);
+  await box.until(id, (s) => s.runs === null);
+  await type(box, id, 'bash ~/work.sh');
+  await box.until(id, (s) => s.runs === 'bash');
+  // A relay that starts anew knows it again.
+  await box.again();
+  await box.until(id, (s) => s.runs === 'bash' && s.name === 'acme/shop');
+});
+
+test('a split starts where the other one is now, and neither ends with the other', async () => {
+  await using box = await startBox();
+  const lol = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  const first = await box.sessions.start({ dir: '~', kind: 'shell', beside: lol.id });
+  await type(box, first.id, 'mkdir -p deep/er && cd deep/er && touch there');
+  while ((await box.sshd.read('deep/er/there')) === null) await Bun.sleep(5);
+  const like = { dir: '~', kind: 'shell', like: first.id } as const;
+  const split = await box.sessions.start({ ...like, beside: first.id });
+  expect(split).toMatchObject({ name: 'deep/er', beside: lol.id });
+  // Its folder is gone meanwhile: the one that was given is taken.
+  await box.sshd.shell('rm -r deep');
+  expect((await box.sessions.start(like)).name).toBe('~');
+  await type(box, first.id, 'exit');
+  await box.untilGone(first.id);
+  expect(box.gone).toEqual([first.id]);
+});
+
 test('a shell the user leaves is off the list by itself', async () => {
   await using box = await startBox();
   const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
@@ -229,11 +273,13 @@ test('a new relay finds what the old one started, and tmux sessions of the user'
   await using box = await startBox();
   const lol = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
   await box.until(lol.id, 'working');
-  await box.sshd.shell(`tmux new-session -d -s "my work" -c "$HOME/workspace"`);
+  await box.sshd.shell(`tmux new-session -d -s "it's my work" -c "$HOME/workspace"`);
   const sessions = await box.again();
   const [ours, other] = sessions.list();
   expect(ours).toMatchObject({ id: lol.id, state: 'working', goal: 'working' });
-  expect(other).toMatchObject({ external: true, goal: 'my work', name: 'workspace' });
-  expect(sessions.tmux(other?.id ?? '')).toEqual({ name: 'my work', ours: false });
+  expect(other).toMatchObject({ external: true, goal: "it's my work", name: 'workspace' });
+  expect(sessions.tmux(other?.id ?? '')).toEqual({ name: "it's my work", ours: false });
+  const beside = await sessions.start({ dir: '~', kind: 'shell', like: other?.id ?? '' });
+  expect(beside.name).toBe('workspace');
   await expect(sessions.end(other?.id ?? '')).rejects.toThrow('not started by lol');
 });

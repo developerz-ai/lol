@@ -1037,6 +1037,27 @@ TEST_CASE("router: retry-after 0 keeps the ladder, and the spread differs by rol
     }
 }
 
+TEST_CASE("router: a server that asks for a long wait is left to the next model, or to the caller",
+          "[provider][router]") {
+    // Failure first: a 503 with `retry-after: 3600` was an hour of silence inside the call.
+    World w;
+    const auto closed = response(503, "maintenance", {{"retry-after", "3600"}});
+    w.transport.push(closed);
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm-5.4"}, {&w.second, "z-ai/glm-5.4"}});
+    NullSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.clock.sleeps.empty());
+
+    w.transport.push(closed);
+    w.transport.push(closed);
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(is_retryable(r.error()));
+    CHECK(retry_after(r.error().headers, w.clock.now()) == seconds{3600});
+    CHECK(w.clock.sleeps.empty());
+}
+
 TEST_CASE("router: a retry-after past the longest park is no wait, the ladder is",
           "[provider][router]") {
     World w;

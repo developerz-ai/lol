@@ -6,6 +6,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,8 +30,10 @@ struct Exit {
 };
 
 // One child process in its own session (setsid), so it and everything it starts share a
-// session id the leftovers test can scan for. The destructor SIGKILLs the whole process group
-// and reaps the child, so a failing assertion never leaks a process.
+// session id the leftovers test can scan for. What it writes is read from its start, whatever the
+// test waits for: a program stands still once its terminal or pipe is full, and a Mac's terminal
+// is full after a screenful. The destructor SIGKILLs the whole process group and reaps the child,
+// so a failing assertion never leaks a process.
 class Child {
 public:
     [[nodiscard]] static std::expected<Child, std::string> spawn(const SpawnOptions& options);
@@ -41,21 +44,20 @@ public:
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
 
-    [[nodiscard]] pid_t pid() const { return pid_; }
+    [[nodiscard]] pid_t pid() const;
 
-    [[nodiscard]] const std::string& out() const { return out_; }
+    // What it has written, as of the last call that waited or read.
+    [[nodiscard]] const std::string& out() const;
+    [[nodiscard]] const std::string& err() const;
 
-    [[nodiscard]] const std::string& err() const { return err_; }
-
-    // Reads output until `needle` shows up on stdout (or the terminal), the child's output ends,
-    // or the timeout passes. True when the needle was seen.
-    // Until `needle` appeared `times` times in the output so far.
+    // Until `needle` is `times` times on stdout (or the terminal): false when the child's output
+    // ended or `timeout` passed first.
     [[nodiscard]] bool wait_for_output(std::string_view needle,
                                        std::chrono::milliseconds timeout,
                                        std::size_t times = 1);
 
-    // Reads output until `done` holds or `limit` passed; its last answer. For what shows up
-    // elsewhere (a file, a request): a child nobody reads blocks once its pipe is full.
+    // Until `done` holds or `limit` passed; its last answer. Asked again whenever output came, and
+    // every 20 ms for what shows up elsewhere (a file, a request).
     [[nodiscard]] bool read_until(std::chrono::milliseconds limit,
                                   const std::function<bool()>& done);
 
@@ -80,19 +82,10 @@ public:
     void signal(int sig) const;
 
 private:
-    Child() = default;
-    void pump(std::chrono::milliseconds budget);
-    bool try_reap(int options);
-    void close_fds() noexcept;
-    void kill_and_reap() noexcept;
+    class Process;
+    explicit Child(std::unique_ptr<Process> process);
 
-    pid_t pid_ = -1;
-    int in_fd_ = -1;  // stdin pipe, or the pty master in pty mode
-    int out_fd_ = -1; // stdout pipe, or the pty master (dup) in pty mode
-    int err_fd_ = -1; // stderr pipe; -1 in pty mode
-    std::string out_;
-    std::string err_;
-    std::optional<Exit> exit_;
+    std::unique_ptr<Process> process_;
 };
 
 // Runs a command to completion; stdout and stderr captured. For git and fixture setup.

@@ -86,6 +86,9 @@ public:
     // to it; unset when the line hides it (`x | tail`, `x || true`).
     [[nodiscard]] std::optional<int> of(std::size_t i) const;
 
+    // The bash tool saw that the line never came to command `i`.
+    [[nodiscard]] bool left_out(std::size_t i) const { return !codes_.empty() && codes_[i] < 0; }
+
     // The commands that `&&` and `|` join to `i`, `i` among them: [first, last).
     [[nodiscard]] std::pair<std::size_t, std::size_t> list_of(std::size_t i) const;
 
@@ -111,6 +114,8 @@ private:
     void read_printed(int exit, std::string_view output);
 
     std::span<const Command> commands_;
+    std::vector<int>
+        codes_; // of each command, where the bash tool told them all; -1: it did not run
     std::vector<List> lists_;
     std::vector<bool> pipefail_; // by command: a `|` behind it hands its failure on
 };

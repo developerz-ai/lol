@@ -46,6 +46,8 @@ const LOL_AGAIN_MS = 30 * 60_000;
 
 const HOST_KEY = 'hostkey';
 const FACTS = 'facts';
+const RECENT = 'recent';
+const MOST_RECENT = 8;
 
 export interface HostOptions extends LineOptions {
   /** The address of lol's installer. */
@@ -86,6 +88,7 @@ export class Host implements BoxHost {
   /** The key was put there with the password, and is tried now. */
   #trusted = false;
   readonly #follows = new Set<Following>();
+  #recent: NonNullable<Box['recent']>;
   #lolAgain: ReturnType<typeof setTimeout> | undefined;
 
   constructor(env: BoxEnv, events: BoxEvents, options: HostOptions = {}) {
@@ -98,6 +101,7 @@ export class Host implements BoxHost {
     const { notes } = env;
     const facts = notes.get(FACTS);
     if (facts !== null) this.#facts = JSON.parse(facts) as Facts;
+    this.#recent = JSON.parse(notes.get(RECENT) ?? '[]') as NonNullable<Box['recent']>;
     this.#line = new Line(
       {
         address: () => env.dial(this.#spec.host),
@@ -155,6 +159,7 @@ export class Host implements BoxHost {
       ...(this.#why === undefined ? {} : { why: this.#why }),
       ...(this.#facts === undefined ? {} : { facts: this.#facts }),
       ...(this.#vitals === undefined ? {} : { vitals: this.#vitals }),
+      recent: this.#recent,
       setup: this.#steps.list(),
       care: this.#keeper.care(),
     };
@@ -326,7 +331,6 @@ export class Host implements BoxHost {
     this.#closed = true;
     this.#over();
     for (const follow of this.#follows) follow.close();
-    this.#follows.clear();
     this.#line.close();
     this.#share.leave();
   }
@@ -419,7 +423,26 @@ export class Host implements BoxHost {
       throw refuse('no_lol', detail ?? 'lol could not be installed there.', 'Run the setup again.');
     }
     await this.#steps.synced(); // lol reads its providers once, when it starts
-    return this.#sessions.start(input);
+    try {
+      const session = await this.#sessions.start(input);
+      // Where a split happened to be is nobody's choice of a folder.
+      if (input.like === undefined) this.#remember(session.dir, session.name);
+      return session;
+    } catch (error) {
+      if (problemIn(error)?.code === 'no_dir') this.#remember(this.#sessions.absolute(input.dir));
+      throw error;
+    }
+  }
+
+  /** The folder comes first from now on, or is no more when it has no name. */
+  #remember(path: string, name?: string): void {
+    const others = this.#recent.filter((one) => one.path !== path);
+    this.#recent = [...(name === undefined ? [] : [{ path, name }]), ...others].slice(
+      0,
+      MOST_RECENT,
+    );
+    this.#env.notes.set(RECENT, JSON.stringify(this.#recent));
+    this.#tell();
   }
 
   say(session: string, text: string): Promise<void> {
@@ -452,8 +475,8 @@ export class Host implements BoxHost {
 
   async follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow> {
     const { id } = this.#sessions.place(session);
-    const left = this.#share.follow();
-    if (left === null) {
+    const giveBack = this.#share.follow();
+    if (giveBack === null) {
       throw refuse('busy', 'Too many sessions are open in your pages. Close one first.');
     }
     const lost = (): void => {
@@ -461,6 +484,10 @@ export class Host implements BoxHost {
       setTimeout(() => {
         if (turn === this.#turn) this.#go(follow);
       }, this.#againMs);
+    };
+    const left = (): void => {
+      giveBack();
+      this.#follows.delete(follow);
     };
     const budget = this.#share.events;
     const follow: Following = new Following(this.#line, id, from, sink, { lost, budget, left });
@@ -475,9 +502,8 @@ export class Host implements BoxHost {
   }
 
   #go(follow: Following): void {
-    if (follow.closed) this.#follows.delete(follow);
     // Offline again: the next connection goes on with it.
-    else void follow.connect().catch(() => undefined);
+    void follow.connect().catch(() => undefined);
   }
 
   earlier(session: string, before: number): ReturnType<BoxHost['earlier']> {
@@ -486,7 +512,14 @@ export class Host implements BoxHost {
   }
 
   terminal(session: string, cols: number, rows: number, sink: TermSink): Promise<Terminal> {
-    return openTerminal(this.#line, this.#sessions.tmux(session), cols, rows, sink);
+    return openTerminal(this.#line, this.#sessions.tmux(session), cols, rows, {
+      data: (bytes) => sink.data(bytes),
+      end: (how) => {
+        sink.end(how);
+        // It is over there: off the list at once, not at the next look.
+        if (how.code !== undefined) this.#probe?.now();
+      },
+    });
   }
 
   upload(

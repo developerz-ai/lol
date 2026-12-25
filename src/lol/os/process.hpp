@@ -51,6 +51,14 @@ namespace lol::os {
 // Whether nobody reads the pipe, terminal or socket `fd` writes to any more.
 [[nodiscard]] bool reader_gone(int fd) noexcept;
 
+// Whether the other end of the connection `socket` has closed its side, whatever it sent before
+// that is still unread.
+[[nodiscard]] bool peer_closed(int socket) noexcept;
+
+// How long ago the other end of the TCP connection `socket` was last heard, its answers to the
+// kernel's own questions (notice_when_gone) included. nullopt: the kernel does not say (macOS).
+[[nodiscard]] std::optional<std::chrono::milliseconds> last_heard(int socket) noexcept;
+
 // When the other end of the TCP connection `socket` counts as gone: asked after `idle_s` of silence
 // and then every `every_s`, it has answered neither that nor what was sent for `gone_after_ms`.
 // Best effort: a connection without it still works.
@@ -71,10 +79,17 @@ struct Process {
     pid_t session = 0;
     bool zombie = false;
     std::uint64_t started = 0; // with the pid, what tells it from a later process of that number
+    std::string name{};        // of its program, as the kernel keeps it: 15 bytes at most
 };
 
-// Every process this user may see, by pid.
+// Every process this user may see, by pid. Each costs Linux a file to open and format: 20 ms on a
+// busy machine.
 [[nodiscard]] std::map<pid_t, Process> processes();
+
+// Those of them in the group `pgid`, or in the session that `leader` leads: some thirty
+// times cheaper, as the others are asked only for their number.
+[[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
+[[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
 
 // What a process has used so far, the children it waited for included.
 struct Usage {

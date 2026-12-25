@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <format>
+#include <optional>
 #include <utility>
 
 namespace lol::agent {
@@ -15,10 +16,10 @@ namespace {
 
 constexpr std::array<std::string_view, 3> kRequired{"Changed", "Verified", "Deferred"};
 
-// "Changed: …" anywhere, "1. **Changed**: …", or the word alone on its line ("## Changed").
-// Generous: a report that is missed makes `-p` wait for a server it left running. Not
-// `Last-Changed:`.
-bool has_section(std::string_view report, std::string_view name) {
+// What stands behind `name` as a section of the report: "Changed: …" anywhere, "1. **Changed**: …",
+// or the word alone on its line ("## Changed"). Generous: a report that is missed makes `-p` wait
+// for a server it left running. Not `Last-Changed:`.
+std::optional<std::string_view> section(std::string_view report, std::string_view name) {
     constexpr std::string_view kMarks = " \t\r*_";
     for (auto at = report.find(name); at != report.npos; at = report.find(name, at + 1)) {
         const char before = at == 0 ? '\n' : report[at - 1];
@@ -27,16 +28,20 @@ bool has_section(std::string_view report, std::string_view name) {
         }
         const auto next = report.find_first_not_of(kMarks, at + name.size());
         if (next != report.npos && report[next] == ':') {
-            return true;
+            return report.substr(next + 1);
         }
         const auto line = report.rfind('\n', at) + 1; // npos + 1 = 0: the first line
         const bool first =
             report.substr(line, at - line).find_first_not_of(" \t#*_-") == report.npos;
         if (first && (next == report.npos || report[next] == '\n')) {
-            return true;
+            return report.substr(std::min(next, report.size()));
         }
     }
-    return false;
+    return std::nullopt;
+}
+
+bool has_section(std::string_view report, std::string_view name) {
+    return section(report, name).has_value();
 }
 
 bool letter(char c) {
@@ -131,6 +136,51 @@ bool blank(std::string_view text) {
     return text.find_first_not_of(" \t\r\n") == text.npos;
 }
 
+// `Changed: nothing this round`, `Changed: none since the last report`: it is about that round.
+bool changed_nothing(std::string_view report) {
+    constexpr std::array<std::string_view, 5> kNothing{
+        "nothing", "none", "no change", "no code", "no file"};
+    auto body = section(report, "Changed").value_or("");
+    body.remove_prefix(std::min(body.find_first_not_of(" \t\r\n*_#-"), body.size()));
+    const auto opens = folded(body.substr(0, 16));
+    return std::ranges::any_of(kNothing,
+                               [&](std::string_view no) { return opens.starts_with(no); });
+}
+
+// Whether `later` tells all of what `earlier` told, as things stand now. A report does when it
+// still names two of three things the other named, and is no stub beside it; an answer when it has
+// every number of the other, and its words or everything it named.
+bool replaces(std::string_view later, std::string_view earlier) {
+    const auto all = left_out({}, earlier).size();
+    const auto gone = left_out(later, earlier).size();
+    if (is_final_report(earlier)) {
+        return is_final_report(later) && !changed_nothing(later) && gone * 3 <= all &&
+               later.size() * 2 >= earlier.size();
+    }
+    if (later.size() >= earlier.size() && gone == 0) {
+        return true;
+    }
+    const auto told = words_of(earlier);
+    const auto tells = words_of(later);
+    return !is_final_report(later) && said_in(told, tells) >= 60 &&
+           std::ranges::all_of(told, [&](const auto& word) {
+               return std::ranges::none_of(word, digit) || tells.contains(word);
+           });
+}
+
+// The variables that `earlier` named and `later` does not: the user may have to set one. PRs have a
+// row of lol's own.
+std::string variables_left(std::string_view later, std::string_view earlier) {
+    std::string out;
+    for (const auto name : left_out(later, earlier)) {
+        if (name.contains('_') && !name.contains('.')) {
+            out +=
+                std::format("{}{}", out.empty() ? "\nAlso named earlier in the run: " : ", ", name);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 bool is_final_report(std::string_view text) {
@@ -167,58 +217,28 @@ bool ends_with_report(const provider::Message& reply) {
 }
 
 void Report::add(std::string said) {
-    if (blank(said)) {
-        return;
+    if (blank(said) || (kept() && in_sentences(last_).contains(in_sentences(said)))) {
+        return; // what was said before the last word may be what this takes back: that is news
     }
     const bool report = is_final_report(said);
-    if (kept()) {
-        // What was said before the last word may be what this takes back.
-        const auto since = text_.rfind(kSince);
-        const auto last = std::string_view(text_).substr(since == text_.npos ? 0 : since);
-        if (in_sentences(last).contains(in_sentences(said))) {
-            return;
-        }
-    }
-    const auto told = words_of(text_);
-    const auto tells = words_of(said);
-    // An answer is given again only with every number in it; in a report they move on.
-    const bool as_much = report || (!whole_ && std::ranges::all_of(told, [&](const auto& word) {
-                             return std::ranges::none_of(word, digit) || tells.contains(word);
-                         }));
-    const bool again = !report && said_in(told, tells) >= 60;
-    if (!kept() ||
-        (as_much && (again || (said.size() >= text_.size() && left_out(said, text_).empty())))) {
+    last_ = said;
+    if (!kept() || replaces(said, standing_)) {
+        const auto left = whole_ && report ? variables_left(said, text_) : std::string{};
         text_ = std::move(said);
+        text_ += left;
+        standing_ = text_;
         whole_ = report;
         return;
     }
-    text_ += kSince;
-    text_ += said;
-    whole_ = whole_ || report;
-}
-
-void Report::rewrite(std::string said, std::span<const std::string> gaps) {
-    if (!is_final_report(said)) {
+    if (report && !changed_nothing(said)) {
+        standing_ = said;
+        text_ = std::format("{}{}{}", said, kBefore, text_);
+        whole_ = true;
         return;
     }
-    const auto in_a_gap = [&](std::string_view name) {
-        return std::ranges::any_of(gaps, [&](const std::string& gap) {
-            return std::ranges::contains(left_out(said, gap), name);
-        });
-    };
-    std::string names; // PRs and variables: the user acts on those
-    for (const auto name : left_out(said, text_)) {
-        // The `#25` of a gap is a call of the run, which nobody can look up.
-        if ((name.starts_with('#') && !in_a_gap(name)) ||
-            (name.contains('_') && !name.contains('.'))) {
-            names += std::format("{}{}", names.empty() ? "" : ", ", name);
-        }
-    }
-    if (!names.empty()) {
-        said += std::format("\nAlso named earlier in the run: {}", names);
-    }
-    text_ = std::move(said);
-    whole_ = true;
+    // Under what it is about, and over the older ones.
+    const auto older = text_.find(kBefore, standing_.size());
+    text_.insert(older == text_.npos ? text_.size() : older, std::format("{}{}", kSince, said));
 }
 
 Report report_before_stop(const provider::Messages& history, std::string_view goal) {

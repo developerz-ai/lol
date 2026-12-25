@@ -1,4 +1,4 @@
-<!-- The release notes print the next section as it stands: what a user sees, one line per change.
+<!-- First time here? CONTRIBUTING.md is short. The release notes print the next section as it stands: what a user sees, one line per change.
 Delete it when nothing changes for them. -->
 ## What changes for a user
 

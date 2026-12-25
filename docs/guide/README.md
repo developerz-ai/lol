@@ -1,6 +1,6 @@
 # Using lol
 
-Talk to lol as to any coding agent, or give it a goal, big or small, and walk away. These pages say how, and what you find when you come back.
+Talk to lol as to any coding agent, or give it a goal, big or small, and walk away. These pages say how, and what you find when you come back. New here? [Start](start.md): four steps to a first merged pull request.
 
 ## Short answers
 | You ask | Answer |
@@ -19,7 +19,7 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 ## Pages
 | Page | Read it to |
 |---|---|
-| [Start](start.md) | install lol, give it a key, run a first task |
+| [Start](start.md) | go from the install to a first merged pull request |
 | [Big tasks](big-tasks.md) | set a goal, follow it, read the report |
 | [When you walk away](long-runs.md) | know what a run does about outages, limits, sleep and restarts |
 | [Models and cost](models-and-cost.md) | pick models, see what was spent, set a limit |

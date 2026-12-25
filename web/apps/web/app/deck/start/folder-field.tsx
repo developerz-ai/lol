@@ -49,9 +49,10 @@ export function FolderField(props: FolderFieldProps): JSX.Element {
     setOpen(false);
   };
   const words = (): string => {
-    if (props.dirs === undefined) return t('start.folderLoading', { box: props.box });
-    if (props.chosen.length === 0) return t('start.folderPick');
-    return props.chosen.map(nameOf).join(', ');
+    if (props.chosen.length > 0) return props.chosen.map(nameOf).join(', ');
+    return props.dirs === undefined
+      ? t('start.folderLoading', { box: props.box })
+      : t('start.folderPick');
   };
   const note = (): string => {
     const [one] = props.chosen;

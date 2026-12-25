@@ -1,4 +1,5 @@
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, expect, spyOn, test } from 'bun:test';
+import { frontOf } from '../testing/front';
 import { testLine } from '../testing/line';
 import { closeLeft, makeTestKey, startSshd } from '../testing/sshd';
 
@@ -240,6 +241,43 @@ test('what a server does not take in is kept up to a megabyte, and then refused'
   expect(pipe.write('y'.repeat(part.length))).toBe(false);
   await sshd.write('go', '');
   pipe.close();
+});
+
+test('a server that never hangs up keeps no socket open here', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  box.line.close();
+  await front.released();
+});
+
+test('a server that stands still ends what is asked of it in time', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  front.stand();
+  await expect(box.line.run('true', { timeoutMs: 50 })).rejects.toThrow('too long');
+});
+
+test('one that was steady for a while and is let go has no old pauses to pay for', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd, { pauses: [9999, 9999, 9999, 9999, 0, 9999] });
+  const why = { code: 'too_loud', message: 'It sends too much.' };
+  using clock = spyOn(performance, 'now');
+  let now = 0;
+  clock.mockImplementation(() => now);
+  box.line.open();
+  await box.next();
+  for (let month = 0; month < 3; month += 1) {
+    now += 30 * 24 * 60 * 60_000;
+    box.line.letGo(why);
+    expect(await box.next()).toBe('down too_loud');
+    expect(await box.next()).toBe('up key');
+  }
 });
 
 test('one that is let go comes back later, after longer and longer pauses', async () => {

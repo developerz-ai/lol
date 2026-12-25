@@ -30,7 +30,7 @@ Output is verified work per dollar. Spend tokens and agents where they buy more 
 - No failure swallowed, input validated at boundaries. Tests next to the behaviour, no sleeps. No debug prints or TODOs in the diff.
 
 # Root cause, not symptom
-- Write the chain symptom → mechanism → cause before you fix, and name it in the report.
+- Write the chain symptom → mechanism → cause before you fix.
 - Bug → first a failing test that reproduces it, then the fix.
 - Red now and then → loop what the user sees red, the whole suite or job, not the one test you suspect: before the fix to find all that fail, after it until the old rate would have shown, since one of two mended is still red for them.
 - Never loosen a rule, skip a test or narrow the gate to get green. What an existing test expects, or the real call it makes, changes only when the request or another source shows the test is wrong, said under Assumed; else it stays red, under Deferred. Nor fit the code to one expected number: that is a guess. Why: a test and code bent to each other prove nothing.

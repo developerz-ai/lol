@@ -165,7 +165,6 @@ test('while paused nothing is told, and nothing is lost', async () => {
   following.resume();
   expect(await sink.until(2)).toEqual([1, 2]);
   following.close();
-  expect(following.closed).toBe(true);
 });
 
 test('a run that writes on and on is read more slowly, and nothing of it is lost', async () => {

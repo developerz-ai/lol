@@ -3,6 +3,7 @@
 #if defined(__linux__)
 
 #include "lol/os/fd.hpp"
+#include "lol/os/file.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -69,6 +70,20 @@ bool reader_gone(int fd) noexcept {
     return ::poll(&out, 1, 0) == 1 && (out.revents & (POLLHUP | POLLERR)) != 0;
 }
 
+bool peer_closed(int socket) noexcept {
+    pollfd in{.fd = socket, .events = POLLRDHUP, .revents = 0};
+    return ::poll(&in, 1, 0) == 1 && (in.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+}
+
+std::optional<std::chrono::milliseconds> last_heard(int socket) noexcept {
+    tcp_info info{};
+    socklen_t size = sizeof info;
+    if (::getsockopt(socket, IPPROTO_TCP, TCP_INFO, &info, &size) != 0) {
+        return std::nullopt;
+    }
+    return std::chrono::milliseconds{std::min(info.tcpi_last_data_recv, info.tcpi_last_ack_recv)};
+}
+
 void notice_when_gone(int socket, int idle_s, int every_s, unsigned gone_after_ms) noexcept {
     const auto set = [socket](int option, const auto& value) {
         (void)::setsockopt(socket, IPPROTO_TCP, option, &value, sizeof value);
@@ -98,14 +113,18 @@ struct Stat {
     pid_t session = 0;
     std::uint64_t ticks = 0; // of CPU: its own and those of the children it waited for
     std::uint64_t started = 0;
+    std::string name{};
 };
 
 std::optional<Stat> parse_stat(std::string_view line) {
+    const auto open = line.find('(');
     const auto close = line.rfind(')');
-    if (close == std::string_view::npos || close + 4 >= line.size()) {
+    if (open >= close || close == std::string_view::npos || close + 4 >= line.size()) {
         return std::nullopt;
     }
+    constexpr std::size_t kMostOfName = 15; // a kernel thread's may be longer
     Stat s;
+    s.name = line.substr(open + 1, std::min(close - open - 1, kMostOfName));
     s.state = line[close + 2];
     std::string_view rest = line.substr(close + 4);
     std::array<std::int64_t, 23> field{}; // numbered as proc(5) does
@@ -135,7 +154,8 @@ std::string read_at(int dir, const char* name) {
         const auto n = ::read(fd.get(), buf.data(), buf.size());
         if (n > 0) {
             out.append(buf.data(), static_cast<std::size_t>(n));
-        } else if (n == 0 || errno != EINTR) {
+        }
+        if (n >= 0 ? n < std::ssize(buf) : errno != EINTR) { // /proc fills a read when it can
             break;
         }
     }
@@ -156,14 +176,42 @@ Fd open_proc(pid_t pid) {
 // The numbers in /proc: every process there is.
 std::vector<pid_t> pids() {
     std::vector<pid_t> out;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it("/proc", ec), end; !ec && it != end;
-         it.increment(ec)) {
-        const auto name = it->path().filename().string();
-        pid_t pid = 0;
-        const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
-        if (r.ec == std::errc{} && r.ptr == name.data() + name.size()) {
-            out.push_back(pid);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open
+    const Fd proc(::open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    alignas(8) std::array<char, 32UZ * 1024> buf; // NOLINT(*-member-init): read_entries fills it
+    while (proc) {
+        const auto got = read_entries(proc.get(), buf);
+        if (got <= 0) {
+            break;
+        }
+        for (std::size_t at = 0; at < static_cast<std::size_t>(got);) {
+            const auto entry = entry_at(buf.data(), at);
+            at = entry.next;
+            const std::string_view name = entry.name;
+            pid_t pid = 0;
+            const auto r = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (r.ec == std::errc{} && r.ptr == name.data() + name.size()) {
+                out.push_back(pid);
+            }
+        }
+    }
+    return out;
+}
+
+template <typename Wanted>
+std::map<pid_t, Process> processes_if(Wanted wanted) {
+    std::map<pid_t, Process> out;
+    for (const pid_t pid : pids()) {
+        auto s = wanted(pid) ? stat_of(pid) : std::nullopt;
+        if (s) {
+            out.emplace_hint(out.end(),
+                             pid,
+                             Process{.ppid = s->ppid,
+                                     .pgrp = s->pgrp,
+                                     .session = s->session,
+                                     .zombie = s->state == 'Z',
+                                     .started = s->started,
+                                     .name = std::move(s->name)});
         }
     }
     return out;
@@ -183,18 +231,15 @@ std::uint64_t written_in(std::string_view io) {
 } // namespace
 
 std::map<pid_t, Process> processes() {
-    std::map<pid_t, Process> out;
-    for (const pid_t pid : pids()) {
-        if (const auto s = stat_of(pid); s) {
-            out.emplace(pid,
-                        Process{.ppid = s->ppid,
-                                .pgrp = s->pgrp,
-                                .session = s->session,
-                                .zombie = s->state == 'Z',
-                                .started = s->started});
-        }
-    }
-    return out;
+    return processes_if([](pid_t) { return true; });
+}
+
+std::map<pid_t, Process> group_of(pid_t pgid) {
+    return processes_if([pgid](pid_t pid) { return ::getpgid(pid) == pgid; });
+}
+
+std::map<pid_t, Process> session_of(pid_t leader) {
+    return processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; });
 }
 
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {

@@ -129,8 +129,7 @@ boost::asio::awaitable<std::expected<T, std::string>> on_behalf(Agent& agent,
         agent.strand(), bound_on_strand(agent, std::move(op)), boost::asio::use_awaitable);
 }
 
-// Ends each gap turn. The judge does not always see what the user meant. A whole report again is
-// paid for only when the work changed (Report joins anything else to the one it gave).
+// Ends each gap turn. The judge does not always see what the user meant.
 constexpr std::string_view kUserWins =
     "\n\nA gap that goes against the user's own words is wrong: leave it. ";
 // For a gap that comes back: some have no way out but the user.
@@ -143,14 +142,14 @@ constexpr std::string_view kCannotBeMet =
 constexpr std::string_view kMainWayIn =
     "After the fix, use the main way in again as the user would: a round that breaks it is worse "
     "than the gap. ";
+// The whole report again is paid for only when the work changed. It comes with the round, not after
+// the verdict: the judge reads what the user gets, and no request is spent on it alone.
 constexpr std::string_view kReportKept =
-    "Your last report is kept: end with what is new since for the user, who never saw these gaps, "
-    "in a few lines. If the work changed, lol asks for the whole report once, at the end.";
+    "Your last report is kept for the user, who never saw these gaps. If the work changed, end "
+    "with "
+    "the whole report again, as things stand now, from the first change to the last: it takes the "
+    "old one's place. If not, end with what is new alone, in a line or two.";
 constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was missing.";
-
-constexpr std::string_view kOneReport =
-    "The work is accepted. Write the final report for the whole request now, from the first change "
-    "to the last, as things stand at the end: the user sees only this. No tool calls, no new work.";
 
 // A question is sent back this often: another look rarely makes a good answer better, and the
 // ladder's rungs are about work.
@@ -161,12 +160,6 @@ constexpr int kAnswerRounds = 1;
 bool changed_something(const Evidence& evidence) {
     return !evidence.data.empty() ||
            (!evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: "));
-}
-
-// The change and the run's PRs: what a report tells of.
-std::uint64_t what_stands(const Evidence& evidence) {
-    return fnv1a(std::to_string(evidence.diff_hash),
-                 fnv1a(evidence.diff_stat + evidence.ledger + evidence.data));
 }
 
 // Are these the gaps of the round before? A judge words one gap anew each time.
@@ -292,8 +285,10 @@ verdict_of(Agent& agent,
             co_return std::move(*judged);
         }
         verdict = std::unexpected(judged ? judged->error() : Failure{.message = judged.error()});
-        if (verdict.error().cause == Failure::Cause::human || judging.judge.cuts() >= kJudgeCuts) {
-            break; // a key or a payment, or no room is enough: asking again changes nothing
+        const auto cause = verdict.error().cause;
+        if (cause == Failure::Cause::human || cause == Failure::Cause::content ||
+            judging.judge.cuts() >= kJudgeCuts) {
+            break; // a key, a payment, a filter, or no room is enough: asking again changes nothing
         }
     }
     if (agent.cancelled()) {
@@ -432,11 +427,12 @@ std::optional<std::string> Watchdog::overdue(Sample now) {
     while (kFactor * scale_ < times) { // however far it is by now: one rung, till it doubles
         scale_ *= 2;
     }
-    return std::format("Watchdog: the open done-when items have taken {:.0f}x the median {} of the "
-                       "{} items closed so far. Stop and change approach.",
-                       times,
-                       by_wall ? "wall time" : "spend",
-                       walls_.size());
+    return std::format(
+        "What is open has taken {:.0f}x the median {} of the {} items closed so far. "
+        "Find what holds it up, and take a shorter way to the same result.",
+        times,
+        by_wall ? "wall time" : "spend",
+        walls_.size());
 }
 
 boost::asio::awaitable<RunResult>
@@ -458,9 +454,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
-    std::vector<std::string> dropped;     // by without_wishes(), over all rounds
-    std::set<std::uint64_t> asked_about;  // change_key() of each test the run bent
-    std::optional<std::uint64_t> told_of; // what_stands() when the kept report was written
+    std::vector<std::string> dropped;    // by without_wishes(), over all rounds
+    std::set<std::uint64_t> asked_about; // change_key() of each test the run bent
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
     std::optional<std::uint64_t> last_landed;
     const auto sample = [judging, &agent] {
@@ -474,12 +469,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     }
 
     const auto conversation = judging == nullptr ? std::string{} : said_before(agent.history());
-    // What the run delivers: a round that only answers a gap adds to the report, never replaces it.
+    // What the run delivers, and what the judge reads.
     auto report =
         judging == nullptr ? Report{} : report_before_stop(agent.history(), goal.pins().goal);
-    if (report.kept()) {
-        told_of = 0; // before this run: nobody knows of what
-    }
     // Esc, or a signal that ends lol like one: a report that was written is still delivered.
     const auto cancelled = [&] {
         result.status = RunResult::Status::cancelled;
@@ -627,28 +619,9 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);
         if (verdict.met) {
-            if (told_of && *told_of != what_stands(evidence)) {
-                // What it reported first no longer holds, and what came after tells of parts: only
-                // the model can write the one text the user needs.
-                // Nobody judges what comes now, so nothing may be done now.
-                auto whole = co_await agent.closing_report(std::string(kOneReport));
-                if (agent.cancelled()) {
-                    co_return cancelled();
-                }
-                if (whole) {
-                    report.rewrite(std::move(*whole), sent_back);
-                } else {
-                    observer.on_notice(std::format("lol: no closing report ({}); the reports of "
-                                                   "the run stand as they came",
-                                                   whole.error()));
-                }
-            }
             result.report = with_all_sections(report.text()) + not_checked(dropped);
             result.status = RunResult::Status::met;
             co_return result;
-        }
-        if (!end.stopped) {
-            told_of = told_of.value_or(what_stands(evidence)); // before a wait, too
         }
         const auto fp = evidence.fingerprint();
         // Only the work counts the waits again: a server's new output, or a check run once more,
@@ -726,20 +699,20 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             strong_try = std::move(tried);
             observer.on_notice(std::format("lol: no progress; one more try on {}", strongest));
             return std::format("{}\n\nThe run got no further, so this piece now runs once more on "
-                               "{}, the strongest model of the staff. What came before:\n{}",
+                               "{}, the strongest model of the staff. What came before:\n{}\n\n{}",
                                gaps_turn(verdict.gaps),
                                strongest,
-                               strong_try);
+                               strong_try,
+                               kReportKept);
         };
         std::string why; // the run ends here
-        // An item far slower than the run's others climbs as if nothing moved.
         const auto overdue = stuck ? std::optional<std::string>{} : watchdog->overdue(sample());
         // Progress is what changed, not what the judge says: a verdict without the field counts
         // only when its gaps moved, and the third round on the same gaps, or the third in which
         // nothing landed (a judge may word one gap anew each time), climbs whatever it says.
         const bool moved = (verdict.progress_said ? verdict.progress : !same) &&
                            same_gaps < kSameGapsClimb && still < kSameGapsClimb &&
-                           !(same && still > 0) && !overdue;
+                           !(same && still > 0);
         if (stuck && strong_try.empty()) {
             if (one_more) { // it only says that it is done: another model may do it
                 prompt = hand_over(not_proven(verdict.gaps));
@@ -756,8 +729,8 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         } else {
             strong_try.clear(); // it got somewhere: the ladder goes on as usual
             auto climb = ladder.next(verdict, moved, end.text);
-            if (overdue && !climb.turn.empty()) {
-                climb.turn += "\n" + *overdue;
+            if (overdue && !climb.turn.empty()) { // slow is not stuck: the ladder says that alone
+                climb.turn += "\n\n" + *overdue;
             }
             if (climb.exhausted && one_more) {
                 prompt = hand_over(std::move(climb.deferred));

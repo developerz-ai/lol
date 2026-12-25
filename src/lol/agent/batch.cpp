@@ -206,6 +206,9 @@ Closed close_batch(const provider::ToolCall& batch,
         if (o.image) {
             closed.images.push_back(std::move(*o.image));
         }
+        for (auto& more : o.more_images) {
+            closed.images.push_back(std::move(more));
+        }
     }
     // One call that worked is a result to read, not a failed call.
     closed.result.is_error = all_failed;

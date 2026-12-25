@@ -28,9 +28,14 @@ What it cannot do: see through a text. A maintainer who labels an issue has appr
 
 In scope for a report: a way for somebody without write access to start the action, or to get words of theirs into its task without a maintainer's label.
 
-## What leaves your machine
+## On the web
 
-What goes out, and where:
+[lol on the web](docs/guide/web.md) is for those who set it up; lol itself never calls it. It has two parts, and your browser talks to each directly:
+
+- **The page's server, `lol.developerz.ai`,** has your GitHub id, name and picture, the addresses of your relays, and where to push messages. No key, no server address, no code.
+- **The relay, a container you or your team runs,** has your SSH key, your provider keys and your list of servers. It stores the keys encrypted, and the secret for that lies beside them: whoever runs a relay can read what its members put there. Join only one whose owner you trust.
+
+## What leaves your machine
 
 | What | To |
 |---|---|
@@ -46,7 +51,7 @@ lol sends no telemetry. `lol bug` writes a report from an allowlist and never se
 
 ## In scope
 
-For a report, besides the action above: a key that escapes the scrubbing, a release or update that installs a binary not signed by the release key, a file lol writes outside the repo, `~/.lol/` and the scratch dir without being asked, and memory-safety bugs in parsing provider, MCP or web input.
+For a report, besides the action above: a way to a server, a key or a terminal of somebody else on a relay or the page, a key that escapes the scrubbing, a release or update that installs a binary not signed by the release key, a file lol writes outside the repo, `~/.lol/` and the scratch dir without being asked, and memory-safety bugs in parsing provider, MCP or web input.
 
 ## Release signing
 

@@ -43,6 +43,9 @@ public:
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
 
+    // Has the screen show how main's text goes on: once for each of its frames.
+    void show_open();
+
     // End of a run: whatever text is still open goes to the scrollback, and then the run's `report`
     // unless it is what main said last.
     void end_run(std::string_view report = {});
@@ -65,6 +68,7 @@ private:
                    const provider::ToolResult& result);
     // What of `agent`'s calls has no result, as it was stopped: it may have done its work.
     void show_stopped(std::string_view agent);
+    void show_open_locked();
     void flush_text();
     // Prose of lol's own: broken between words, its later rows indented; a copy is one line.
     void say_line(std::string_view line);
@@ -72,13 +76,17 @@ private:
     // leaves it no room is cut too, without its colours.
     void say_row(const std::string& head, std::string_view rest);
     void told(std::string_view text) const;
-    void print(const std::vector<std::string>& lines);
+    void print_all(const std::vector<std::string>& lines);
+    void print(const std::vector<std::string>& lines, ui::Voice voice = ui::Voice::event);
 
     std::function<void(std::string_view)> heard_;
     std::mutex mutex_;
     ui::Screen& screen_;
     ui::Style style_;
     ui::MarkdownStream markdown_;
+    bool unseen_ = false; // its text went on since the last frame
+    bool speaks_ = false; // some of main's open message is printed
+    bool ended_ = false;  // a run did: what lol measured of it comes next
     std::string said_;    // by main in its last reply that said anything, or the parts of a cut one
     bool called_ = false; // a call came after it: what main says next is another reply
     std::string judged_;  // the reply the judge read last

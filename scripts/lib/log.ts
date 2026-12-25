@@ -1,5 +1,6 @@
 // Steps of a script: each one's output goes to tmp/lol/<script>/NN-<step>.log, the terminal gets
-// one line per step (on a TTY; the whole output with LOL_VERBOSE=1 or in CI), a failure prints a
+// one line per step (on a TTY, where a running step shows how far it is; the whole output with
+// LOL_VERBOSE=1 or in CI), a failure prints a
 // digest of what broke, and the script ends with one summary line. In GitHub Actions each step
 // is a folded group and a row of the job summary.
 
@@ -19,6 +20,7 @@ import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
 import { heavyWrap } from './heavy';
 import type { Lock } from './lock';
+import { Progress } from './progress';
 
 const MAX_FILES = 200;
 const MAX_HITS = 60;
@@ -123,27 +125,30 @@ const KEEP_RUNS_MS = 24 * 3600 * 1000;
 const RUN_DIR = /^(\d{8}T\d{6}-)?\d+-[0-9a-f]{4,8}$/;
 
 /**
- * Deletes the run dirs under `base` untouched for a day (a live run writes its logs, so its dir is
- * fresh), and nothing with another name. Another run pruning the same dir at once is fine: a
- * vanished entry is skipped.
+ * The run dirs under `base` untouched for a day, with their age (a live run writes its logs, so its
+ * dir is fresh), and nothing with another name. One that vanishes meanwhile is no error: another run
+ * may be pruning the same dir.
  */
-export function pruneRuns(base: string, now = Date.now()): void {
+export function oldRuns(base: string, now = Date.now()): Map<string, number> {
+  const old = new Map<string, number>();
   let entries: Dirent[];
   try {
     entries = readdirSync(base, { withFileTypes: true });
   } catch {
-    return;
+    return old;
   }
   for (const entry of entries) {
     if (!entry.isDirectory() || !RUN_DIR.test(entry.name)) continue;
     const path = join(base, entry.name);
-    try {
-      if (now - statSync(path).mtimeMs > KEEP_RUNS_MS)
-        rmSync(path, { recursive: true, force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    const age = now - (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? now);
+    if (age > KEEP_RUNS_MS) old.set(path, age);
   }
+  return old;
+}
+
+/** Deletes them. */
+export function pruneRuns(base: string, now = Date.now()): void {
+  for (const path of oldRuns(base, now).keys()) rmSync(path, { recursive: true, force: true });
 }
 
 /** ccache's counters, from `ccache --print-stats`. */
@@ -168,6 +173,8 @@ export interface StepsOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Where messages go (stderr by default). */
   readonly write?: (text: string) => void;
+  /** The width of the terminal they go to, 0 for none (stderr's by default). */
+  readonly columns?: number;
   /** Ctrl-C (exit.ts's shutdown by default): a step it cut is not red, just over. */
   readonly signal?: AbortSignal;
 }
@@ -207,6 +214,7 @@ export class Steps {
   private readonly name: string;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly write: (text: string) => void;
+  private readonly columns: number;
   private readonly started = performance.now();
   private readonly times: string[] = [];
   /** The job summary's table has its header (GitHub Actions). */
@@ -219,6 +227,8 @@ export class Steps {
     this.name = options.script.replace(/^bin\//, '');
     this.env = options.env ?? process.env;
     this.write = options.write ?? ((text) => process.stderr.write(text));
+    const { isTTY, columns } = process.stderr;
+    this.columns = options.columns ?? (isTTY && options.write === undefined ? columns || 80 : 0);
     // LOL_LOGS: a caller that deletes this checkout afterwards (bin/integrate) keeps the logs.
     const given = this.env['LOL_LOGS'];
     if (given !== undefined && given !== '') {
@@ -267,14 +277,12 @@ export class Steps {
     const limit = options.limitMs;
     const bounded = limit === undefined ? argv : timeLimited(argv, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
-    const result = await this.options.run(command, {
+    const result = await this.watched(name, log, command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.input === undefined ? {} : { input: options.input }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       fds: this.locks.map((l) => l.fd),
-      logFile: log,
-      tee: this.verbose,
     });
     if (this.ci) this.write('::endgroup::\n');
     const secs = Math.round(result.ms / 1000);
@@ -303,8 +311,28 @@ export class Steps {
         `${this.options.script}: ${name} ${why} after ${secs}s${cap} · log ${where}`,
       );
     }
-    if (!this.verbose && process.stderr.isTTY) this.write(`  ${name} ${secs}s\n`);
+    if (!this.verbose && this.columns > 0) this.write(`  ${name} ${secs}s\n`);
     return result;
+  }
+
+  /** Runs a step's command: all it says goes to `log`, and here too, whole or as its progress. */
+  private async watched(
+    name: string,
+    log: string,
+    argv: readonly string[],
+    options: RunOptions,
+  ): Promise<RunResult> {
+    if (this.verbose) {
+      const onOutput = (chunk: Uint8Array): void => void process.stderr.write(chunk);
+      return this.options.run(argv, { ...options, logFile: log, onOutput });
+    }
+    using progress = new Progress(name, relative(this.options.root, log), {
+      columns: this.columns,
+      write: this.write,
+    });
+    const onOutput = (chunk: Uint8Array): void => progress.push(chunk);
+    // Awaited here: the progress line goes when the command is over, not before.
+    return await this.options.run(argv, { ...options, logFile: log, onOutput });
   }
 
   /** The log file of the step named `name` in this run. */

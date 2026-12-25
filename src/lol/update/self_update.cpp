@@ -5,8 +5,6 @@
 #include "lol/update/replace.hpp"
 #include "lol/update/semver.hpp"
 
-#include <unistd.h>
-
 #include <charconv>
 #include <format>
 #include <system_error>
@@ -19,6 +17,7 @@ constexpr std::size_t kApiLimit = 4U << 20U;      // release JSON
 constexpr std::size_t kSumsLimit = 64U << 10U;    // SHA256SUMS and its signature
 constexpr std::size_t kBinaryLimit = 256U << 20U; // compressed and uncompressed binary
 constexpr std::size_t kNotesLines = 8;
+constexpr std::string_view kAgain = "lol update"; // the fix where a second try may do
 
 std::expected<SemVer, Error> current_semver(std::string_view version) {
     auto parsed = parse_semver(version);
@@ -38,9 +37,13 @@ download(Http& http, const Release& release, std::string_view name, std::size_t 
         return std::unexpected(
             Error{.code = Code::no_asset,
                   .message = std::format("release {} has no asset {}", release.tag, name),
-                  .fix = std::string{kReleasesPage}});
+                  .fix = std::format("download it from {}", kReleasesPage)});
     }
-    return http.get(asset->url, limit);
+    auto body = http.get(asset->url, limit);
+    if (!body && body.error().fix.empty()) { // cut off, or the CDN had a bad moment
+        body.error().fix = kAgain;
+    }
+    return body;
 }
 
 // Writable check before any download, so a root-owned install fails fast with the sudo hint.
@@ -51,13 +54,7 @@ std::expected<void, Error> check_replaceable(const std::filesystem::path& exe) {
                   .message = std::format("{} is managed by {}", exe.string(), *manager),
                   .fix = std::format("update lol with {}", *manager)});
     }
-    if (::access(exe.parent_path().c_str(), W_OK) != 0) {
-        return std::unexpected(
-            Error{.code = Code::not_writable,
-                  .message = std::format("cannot write {}", exe.parent_path().string()),
-                  .fix = "sudo lol update"});
-    }
-    return {};
+    return check_writable(exe);
 }
 
 } // namespace
@@ -103,12 +100,12 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
         return std::unexpected(signature.error());
     }
     if (!ed25519_verify(options.public_key, *sums, *signature)) {
-        return std::unexpected(
-            Error{.code = Code::bad_signature,
-                  .message = std::format("SHA256SUMS of {} is not signed by the lol release key; "
-                                         "nothing was installed",
-                                         release->tag),
-                  .fix = {}});
+        return std::unexpected(Error{
+            .code = Code::bad_signature,
+            .message = std::format("SHA256SUMS of {} is not signed by the lol release key; "
+                                   "nothing was installed",
+                                   release->tag),
+            .fix = std::format("read why at {} before you install it another way", kReleasesPage)});
     }
 
     const auto asset_name = binary_asset_name(options.target);
@@ -123,6 +120,9 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
             .fix = {}});
     }
     const std::string signed_sum = want->value_or(std::string{});
+    if (options.say) {
+        options.say(std::format("downloading lol {}", release->version.str()));
+    }
     auto gz = download(http, *release, asset_name, kBinaryLimit);
     if (!gz) {
         return std::unexpected(gz.error());
@@ -135,7 +135,7 @@ std::expected<Outcome, Error> self_update(const Options& options, Http& http) {
         return std::unexpected(
             Error{.code = Code::bad_checksum,
                   .message = std::format("{} checksum mismatch; nothing was installed", asset_name),
-                  .fix = "lol update"});
+                  .fix = std::string{kAgain}});
     }
     auto binary = gunzip(*gz, kBinaryLimit);
     if (!binary) {

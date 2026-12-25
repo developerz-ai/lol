@@ -3,7 +3,7 @@ name: hive
 description: Run many subagents on one checkout. Use when hours of work split into path-disjoint parts, for a plan dir to execute, or "use N subagents".
 ---
 The rules (one writer per file, intent in briefs, force on the hardest part) are the system prompt's § Subagents; this is the procedure.
-1. **Cover the ask.** Done-criteria for the whole ask first, then the slices: every item has a slice, because an item no slice owns never ships. A plan dir already holds both: its seat tables are the briefs, each seat on its `Model` cell (`cheap` → the worker, `strong` → the planner's model).
+1. **Cover the ask.** Done-criteria for the whole ask first, then the slices: every item has a slice, because an item no slice owns never ships. A plan dir already holds both: its seat tables are the briefs, each seat on its `Model` cell (`task {model}` takes it as written).
 2. **Width**: the N asked, else the default. Doesn't split → one agent, or you.
 3. **Waves**: explore (read-only) → build → assemble. Cut the build wave only when the explorers have reported: their findings decide it. Each explorer owns its own findings file, one row per problem; link the files, never copy them, so a row has one home and one writer.
 4. **Brief**: objective, why, done-when, file set, and the findings rows it starts from. A role of this repo (`# Roles`) takes the slice in its area, because its file holds the rules of it. For example:

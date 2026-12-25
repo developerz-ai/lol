@@ -68,7 +68,7 @@ public:
     void press_alone(std::string_view keys);
     // Esc, and the pause that tells it from the start of an escape sequence.
     void esc();
-    // A command waits at `gate`. Reads the terminal meanwhile: lol blocks once it is full.
+    // A command waits at `gate`.
     [[nodiscard]] bool reaches(const Gate& gate);
     // The text showed up on the terminal after the last mark(): in the bytes, or in a row as it
     // then stood, since of a row that changed lol writes only the columns that did.

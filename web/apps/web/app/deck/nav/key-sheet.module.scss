@@ -15,5 +15,16 @@
 }
 
 .combo {
+  display: flex;
+  flex: none;
+  gap: t.space(4);
   margin: 0;
+}
+
+.title {
+  @include t.type(small);
+
+  margin: t.space(5) 0 t.space(1);
+  color: t.role('fg-muted');
+  font-weight: t.weight(normal);
 }

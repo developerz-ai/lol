@@ -24,8 +24,11 @@ export interface Nav {
   /** Opens a sheet over the place, or puts this one where another is. */
   open(sheet: Sheet): void;
   close(): void;
-  /** To where one came from; the fleet when the link was opened from outside. */
-  back(): void;
+  /**
+   * To where one came from; the fleet when the link was opened from outside. Places that are
+   * `over`, a terminal that ended for one, are passed by.
+   */
+  back(over?: (place: Place) => boolean): void;
 }
 
 interface Entry {
@@ -45,12 +48,28 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
   });
   const [sheet, setSheet] = createSignal<Sheet | undefined>(entryOf(host.history.state).sheet);
 
+  // Marked as the first of ours, or on the way back it would look like a link that was clicked.
+  if (host.history.state === null) host.history.replaceState({ deck: { depth: 0 } }, '');
+  let at = { hash: host.location.hash, depth: entryOf(host.history.state).depth };
+  let passes: ((place: Place) => boolean) | undefined;
+
   const read = (): void => {
-    setPlace(placeOf(host.location.hash));
+    const { hash } = host.location;
+    // A link that was clicked made an entry of its own, and it does not know what lies before it.
+    if (host.history.state === null && hash !== at.hash) {
+      host.history.replaceState({ deck: { depth: at.depth + 1 } }, '');
+    }
+    at = { hash, depth: entryOf(host.history.state).depth };
+    setPlace(placeOf(hash));
     setSheet(entryOf(host.history.state).sheet);
   };
+  const moved = (): void => {
+    read();
+    if (passes?.(placeOf(host.location.hash)) === true) goBack();
+    else passes = undefined;
+  };
   // A link clicked, back, forward. A browser tells one or both.
-  host.addEventListener('popstate', read);
+  host.addEventListener('popstate', moved);
   host.addEventListener('hashchange', read);
 
   const write = (entry: Entry, replace: boolean, url?: string): void => {
@@ -58,6 +77,15 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     if (replace) host.history.replaceState(state, '', url);
     else host.history.pushState(state, '', url);
     read();
+  };
+
+  const goBack = (): void => {
+    if (entryOf(host.history.state).depth > 0) {
+      host.history.back();
+      return;
+    }
+    passes = undefined;
+    write({ depth: 0 }, true, linkOf({ at: 'fleet' }));
   };
 
   return {
@@ -82,12 +110,12 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       if (entry.depth > 0) host.history.back();
       else write({ depth: 0 }, true);
     },
-    back: () => {
-      if (entryOf(host.history.state).depth > 0) host.history.back();
-      else write({ depth: 0 }, true, linkOf({ at: 'fleet' }));
+    back: (over) => {
+      passes = over;
+      goBack();
     },
     stop: () => {
-      host.removeEventListener('popstate', read);
+      host.removeEventListener('popstate', moved);
       host.removeEventListener('hashchange', read);
     },
   };

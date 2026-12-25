@@ -12,7 +12,9 @@
 
 #include <chrono>
 #include <format>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -158,26 +160,6 @@ TEST_CASE("run: a judge cut at its limit is asked again without thinking and wit
     CHECK(asked[2].reasoning == lol::provider::Reasoning::off);
 }
 
-TEST_CASE("run: the calls a gap names are no pull requests of the report", "[agent][run]") {
-    Rig rig;
-    rig.model.push(say(std::string(kReport)));
-    rig.model.push(say("Put back the rows of #25 and #26; #31 has it.\nChanged: a.cpp\n"
-                       "Verified: make test → 0\nDeferred: none"));
-    const std::string whole = "Done.\nChanged: a.cpp\nVerified: make test → 0\nDeferred: none";
-    rig.model.push(say(std::string(whole)));
-    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
-        if (++judged > 1) {
-            return FakeProvider::Reply(say(verdict(true)));
-        }
-        rig.ledger.upsert({.number = 31, .state = "open"});
-        return FakeProvider::Reply(
-            say(verdict(false, {"the user's data: the calls (#25, #26) wrote into it"})));
-    });
-    const auto result = drive_rig(rig, "go");
-    CHECK(result.status == RunResult::Status::met);
-    CHECK(result.report == whole + "\nAlso named earlier in the run: #31");
-}
-
 TEST_CASE("run: a round that only answers a gap adds to the report, never replaces it",
           "[agent][run]") {
     Rig rig;
@@ -205,63 +187,94 @@ TEST_CASE("run: a round that only answers a gap adds to the report, never replac
     }
 }
 
-TEST_CASE("run: when the work changed after the report, the user gets one new report",
+TEST_CASE("run: the user gets the report that was accepted, and nobody writes it anew",
           "[agent][run]") {
-    // Seen twice: a round's report about one part named every file of a small repo and took the
-    // place of the whole one; in a bigger one it stood below a report that no longer held.
+    // Seen: after the yes the agent wrote the whole report once more, and nobody read that one. It
+    // said "never the real database", one paragraph above the row it had written into it.
     Rig rig;
     rig.model.push(say(std::string(kReport)));
-    rig.model.push(
-        say("Rejects NaN, if FEE_MODE is set.\nChanged: a.cpp\nVerified: make test → 0"));
-    int judged = 0;
-    bool changes = true;
-    rig.judge_model.respond([&](const auto&) {
-        if (++judged == 1) {
-            if (changes) {
-                rig.ledger.upsert({.number = 12, .state = "open"});
-            }
-            return FakeProvider::Reply(say(verdict(false, {"NaN"})));
-        }
-        return FakeProvider::Reply(say(verdict(true)));
-    });
-    SECTION("asked for once, naming what the rounds named") {
-        const std::string whole = "NaN is refused.\nChanged: b.cpp\nVerified: make test → 0\n"
-                                  "Deferred: none";
-        rig.model.push(say(std::string(whole)));
-        rig.model.push(say("never asked for"));
-        const auto result = drive_rig(rig, "go");
-        CHECK(result.status == RunResult::Status::met);
-        CHECK(result.report == whole + "\nAlso named earlier in the run: FEE_MODE");
-        CHECK(judged == 2); // the work was accepted: not judged again
+    rig.judge_model.push(say(verdict(false, {"NaN"})));
+    rig.judge_model.push(say(verdict(true)));
+    std::string later;
+    std::string delivered;
+    SECTION("the whole of it again takes the place of the older one") {
+        later = "NaN is refused, too.\nChanged: a.cpp, b.cpp\nVerified: make test → 0\n"
+                "Deferred: none";
+        delivered = later;
     }
-    SECTION("without one, nothing is lost") {
-        rig.model.push(FakeProvider::Reply(std::unexpected(fake_error(400, "no such model"))));
-        const auto result = drive_rig(rig, "go");
-        CHECK(result.status == RunResult::Status::met);
-        CHECK(result.report.starts_with(kReport));
-        CHECK(result.report.contains("Rejects NaN"));
+    SECTION("one about the round alone stands above it") {
+        later = "Refuses NaN.\nChanged: b.cpp\nVerified: make test → 0";
+        delivered = std::format("{}\n\nReported before that:\n{}", later, kReport);
     }
-    SECTION("nothing changed: the report holds, and no turn is paid") {
-        changes = false;
-        const auto result = drive_rig(rig, "go");
-        CHECK(result.report.starts_with(kReport));
-        CHECK(result.report.contains("Since then:\nRejects NaN"));
-        CHECK(rig.model.requests().size() == 2);
+    SECTION("a word about the gap stands below it") {
+        later = "NaN was refused already: see a.cpp:12.";
+        delivered = std::format("{}\n\nSince then:\n{}", kReport, later);
+    }
+    rig.model.push(say(std::string(later)));
+    rig.model.push(say("never asked for"));
+    const auto result = drive_rig(rig, "go");
+    CHECK(result.status == RunResult::Status::met);
+    CHECK(result.report == lol::agent::with_all_sections(delivered));
+    const auto asked = rig.model.requests();
+    REQUIRE(asked.size() == 2);
+    CHECK(last_text(asked[1]).contains("If the work changed, end with the whole report again"));
+    REQUIRE(rig.judge_model.requests().size() == 2);
+    for (const auto line : std::views::split(delivered, '\n')) { // the judge read all of it
+        CHECK(last_text(rig.judge_model.requests()[1]).contains(std::string_view(line)));
     }
 }
 
-TEST_CASE("run: a report from before a wait is written anew when the work changed since",
+TEST_CASE("run: stopped by hand, it leaves the last whole report and not the older ones",
           "[agent][run]") {
+    // Seen: four reports, 75 lines, the first of which said that the old routes were gone, and the
+    // second that they were back.
+    Rig rig;
+    Agent* running = nullptr;
+    rig.model.respond([&, asked = 0](const auto&) mutable {
+        ++asked;
+        if (asked == 4) {
+            running->cancel();
+        }
+        return FakeProvider::Reply(
+            say(std::format("State {}.\nChanged: a.cpp, part {}\nVerified: make test → 0\n"
+                            "Deferred: none",
+                            asked,
+                            asked)));
+    });
+    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
+        ++judged;
+        rig.ledger.upsert({.number = judged, .state = "open"}); // each round got somewhere
+        return FakeProvider::Reply(say(verdict(false, {std::format("gap {}", judged)})));
+    });
+    const auto result = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, Agent*& out) -> asio::awaitable<RunResult> {
+            AgentSpec spec;
+            spec.models = {"main-model"};
+            spec.waits_for_commands = false;
+            Agent agent(ex2, spec, r.services());
+            out = &agent;
+            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
+            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
+            ev.use_ledger(&r.ledger);
+            Judging judging{judge, ev, r.commands};
+            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
+        }(ex, rig, running);
+    });
+    CHECK(result.status == RunResult::Status::cancelled);
+    CHECK(result.report.starts_with("State 3.\n"));
+    CHECK_FALSE(result.report.contains("State 1."));
+    CHECK_FALSE(result.report.contains("State 2."));
+}
+
+TEST_CASE("run: a report from before a wait gives way to the one after it", "[agent][run]") {
     Rig rig;
     rig.model.push(say(std::string(kReport)));
-    rig.model.push(say("The suite failed; fixed and pushed."));
-    const std::string whole = "All of it.\nChanged: a.cpp, b.cpp\nVerified: make test → 0\n"
-                              "Deferred: none";
+    const std::string whole = "The suite had failed; mended.\nChanged: a.cpp, b.cpp\n"
+                              "Verified: make test → 0\nDeferred: none";
     rig.model.push(say(std::string(whole)));
     int judged = 0;
     rig.judge_model.respond([&](const auto&) {
         if (++judged == 1) { // waits for the suite; the work goes on meanwhile
-            rig.ledger.upsert({.number = 12, .state = "open"});
             rig.inbox->post({"worker", "the suite ended: exit 1"});
             return FakeProvider::Reply(
                 say(R"({"verdict":"not_met","gaps":["the suite runs"],"wait":true})"));
@@ -271,57 +284,38 @@ TEST_CASE("run: a report from before a wait is written anew when the work change
     const auto result = drive_rig(rig, "go");
     CHECK(result.status == RunResult::Status::met);
     CHECK(judged == 2);
-    CHECK(result.report.starts_with(whole));
+    CHECK(result.report == whole);
 }
 
-TEST_CASE("run: the closing report runs no tool and takes no new work", "[agent][run]") {
-    // Seen: a line typed while it was written. The model removed an endpoint, pushed, said "tests
-    // not run", and the run ended met: nobody had judged that work.
+TEST_CASE("run: an item that is only slow is told so, and not that the round got nowhere",
+          "[agent][run][ladder]") {
+    // Seen twice in one run: "the last round made no progress. Change approach", after a round
+    // that had mended all three gaps and committed.
     Rig rig;
-    rig.model.push(say(std::string(kReport)));
-    rig.model.push(say("Rejects NaN.\nChanged: a.cpp\nVerified: make test → 0"));
-    int judged = 0;
-    rig.judge_model.respond([&](const auto&) {
-        if (++judged == 1) {
-            rig.ledger.upsert({.number = 12, .state = "open"});
-            return FakeProvider::Reply(say(verdict(false, {"NaN"})));
-        }
-        return FakeProvider::Reply(say(verdict(true)));
+    std::chrono::steady_clock::time_point clock{};
+    rig.now = [&clock] { return clock; };
+    rig.tools.add("work", [&clock](const auto& c, const auto&) {
+        clock += c.args.at("minutes").as_int64() * 60s;
+        return ok(c, "done");
     });
-    const std::string whole = "NaN is refused.\nChanged: b.cpp\nVerified: make test → 0\n"
-                              "Deferred: none";
-    const auto push = call("x", "bash", {{"command", "git rm -r api/v1 && git push"}});
-    std::string report = whole;
-    Message closing = say(std::string(whole));
-    std::size_t unread = 0;
-    SECTION("what the user types meanwhile waits for the next run") {
-        unread = 1;
-    }
-    SECTION("a call instead of a report does not run, and nothing is lost") {
-        closing = calls({push});
-        report = kReport;
-    }
-    SECTION("nor does one beside the report") {
-        closing.parts.emplace_back(push);
-    }
-    rig.model.respond([&](const auto& req) {
-        if (last_text(req).contains("Write the final report")) {
-            if (unread > 0) {
-                rig.inbox->post({"user", "also drop the legacy /v1 endpoint"});
-            }
-            return FakeProvider::Reply(Message(closing));
-        }
-        return FakeProvider::Reply(say("Dropped /v1; tests not run."));
-    });
-    const auto result = drive_rig(rig, "go");
-    CHECK(result.status == RunResult::Status::met);
-    CHECK(result.report.starts_with(report));
-    CHECK(rig.model.requests().size() == 3);
-    CHECK(rig.commands.size() == 0);
-    CHECK(rig.inbox->count("user") == unread);
-    REQUIRE_FALSE(rig.history_after.empty()); // the next request must be able to go on from it
-    CHECK(lol::agent::tool_calls_of(rig.history_after.back()).empty());
-    CHECK(rig.history_after.back().role == lol::provider::Role::assistant);
+    const auto round = [&rig](int minutes, std::string said) {
+        rig.model.push(calls({call(std::format("w{}", minutes), "work", {{"minutes", minutes}})}));
+        rig.model.push(say(std::move(said)));
+    };
+    round(2, std::string(kReport));
+    round(30, "Mended two of three.");
+    round(1, "And the third.");
+    rig.judge_model.push(say(R"({"verdict":"not_met","gaps":["c"],"progress":true,
+        "proved":[{"item":"a","call":1},{"item":"b","call":1}]})"));
+    rig.judge_model.push(say(verdict(false, {"the third"}, true)));
+    rig.judge_model.push(say(verdict(true)));
+    CHECK(drive_rig(rig, "go").status == RunResult::Status::met);
+    const auto turn = last_text(rig.model.requests()[4]);
+    INFO(turn);
+    CHECK(turn.contains("- the third"));
+    CHECK(turn.contains("What is open has taken 30x the median wall time of the 2 items closed"));
+    CHECK_FALSE(turn.contains("no progress"));
+    CHECK_FALSE(turn.contains("Escalation"));
 }
 
 TEST_CASE("run: a gap that comes back in other words, with nothing done about it, climbs at once",
@@ -544,42 +538,6 @@ TEST_CASE("run: an Esc after the report still delivers it", "[agent][run]") {
             co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
         }(ex, rig);
     });
-    CHECK(result.status == RunResult::Status::cancelled);
-    CHECK(result.report == kReport);
-}
-
-TEST_CASE("run: an Esc while the closing report is written ends the run as an Esc does",
-          "[agent][run]") {
-    Rig rig;
-    Agent* running = nullptr;
-    rig.model.respond([&, asked = 0](const auto&) mutable {
-        if (++asked == 3) { // the closing report
-            running->cancel();
-        }
-        return FakeProvider::Reply(say(std::string(kReport)));
-    });
-    rig.judge_model.respond([&, judged = 0](const auto&) mutable {
-        if (++judged == 1) {
-            rig.ledger.upsert({.number = 12, .state = "open"});
-            return FakeProvider::Reply(say(verdict(false, {"docs"})));
-        }
-        return FakeProvider::Reply(say(verdict(true)));
-    });
-    const auto result = run_async([&](auto ex) {
-        return [](auto ex2, Rig& r, Agent*& out) -> asio::awaitable<RunResult> {
-            AgentSpec spec;
-            spec.models = {"main-model"};
-            spec.waits_for_commands = false;
-            Agent agent(ex2, spec, r.services());
-            out = &agent;
-            Judge judge(r.judge_model, "judge-model", std::string(kJudgePrompt));
-            EvidenceCollector ev(r.shell, r.dir.path(), "abc123");
-            ev.use_ledger(&r.ledger);
-            Judging judging{judge, ev, r.commands};
-            co_return co_await drive(agent, r.goal, "go", &judging, r.observer);
-        }(ex, rig, running);
-    });
-    CHECK(rig.model.requests().size() == 3);
     CHECK(result.status == RunResult::Status::cancelled);
     CHECK(result.report == kReport);
 }
@@ -1091,7 +1049,7 @@ TEST_CASE("run: time spent waiting is no time an item took", "[agent][run]") {
     rig.judge_model.push(say(verdict(true)));
     CHECK(drive_rig(rig, "go").status == RunResult::Status::met);
     for (const auto& req : rig.model.requests()) {
-        CHECK_FALSE(last_text(req).contains("Watchdog"));
+        CHECK_FALSE(last_text(req).contains("What is open has taken"));
     }
 }
 
@@ -1126,7 +1084,7 @@ TEST_CASE("run: waits count again once the evidence moves", "[agent][run]") {
     }
 }
 
-TEST_CASE("watchdog: an item far slower than the run's median escalates, once per doubling",
+TEST_CASE("watchdog: an item far slower than the run's median is told, once per doubling",
           "[agent][run]") {
     const auto t0 = std::chrono::steady_clock::time_point{};
     Watchdog dog({.at = t0, .spent = 0});
@@ -1144,7 +1102,7 @@ TEST_CASE("watchdog: an item far slower than the run's median escalates, once pe
     CHECK(spend.value_or("").contains("median spend"));
 }
 
-TEST_CASE("watchdog: an item that took a hundred times the median climbs once, not at every look",
+TEST_CASE("watchdog: an item that took a hundred times the median is told once, not at every look",
           "[agent][run]") {
     // Two quick items, then a slow one: each round after it climbed a rung, until the ladder was
     // out and a run that got on was given up.

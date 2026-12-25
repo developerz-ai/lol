@@ -58,6 +58,13 @@ bool scratch(const std::string& path, const std::string& rel) {
             (path.starts_with("/tmp/") || path.contains("/scratchpad/"))); // $TMPDIR elsewhere
 }
 
+// `/repo/src/a.cpp` → `src/a.cpp`: an agent writes it either way, and it is one file.
+std::string as_here(const std::string& path, const fs::path& root) {
+    const auto rel = fs::path(path).lexically_normal();
+    const auto here = rel.is_absolute() ? rel.lexically_relative(root) : rel;
+    return here.empty() || here.native().starts_with("..") ? path : here.generic_string();
+}
+
 // `cd ../other && gh pr merge 7`: the directory when it may be of another repo, or of a submodule;
 // empty in this one. lol's worktrees are of this one.
 std::string outside(const std::string& dir, const fs::path& root) {
@@ -279,6 +286,7 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     const std::scoped_lock lock(mutex_);
     plan_ = std::move(from);
     files_ = std::move(so_far.files);
+    unseen_pages_.clear();
     earlier_checks_ = std::move(so_far.checks);
     if (so_far.killed) { // it was at work when they were stored: they may have ended since
         std::erase_if(earlier_checks_, was_cut_off);
@@ -297,10 +305,33 @@ std::vector<FileChange> RunFacts::files() const {
     return files_;
 }
 
+std::vector<std::string> RunFacts::unseen_pages() const {
+    auto pages = [this] {
+        const std::scoped_lock lock(mutex_);
+        return unseen_pages_;
+    }();
+    std::erase_if(pages, [this](const std::string& page) {
+        std::error_code ec;
+        return !fs::exists(root_ / page, ec);
+    });
+    return pages;
+}
+
 CheckRows RunFacts::check_rows() const {
+    // A try in its scratchpad says nothing of the user's files, and is gone with it: no row, unless
+    // nothing else was checked.
+    const auto in_scratch = [this](const auto& check) {
+        const std::string_view name = check.command;
+        return name.starts_with("cd ") &&
+               is_scratch(std::string{name.substr(3, name.find(" && ") - 3)});
+    };
     const std::scoped_lock lock(mutex_);
-    const auto now = checks_locked();
+    auto now = checks_locked();
     auto hidden = checks_.hidden();
+    if (!std::ranges::all_of(now, in_scratch) || !std::ranges::all_of(hidden, in_scratch)) {
+        std::erase_if(now, in_scratch);
+        std::erase_if(hidden, in_scratch);
+    }
     auto earlier = earlier_checks_;
     std::erase_if(earlier, [&](const PastCheck& past) {
         return std::ranges::contains(now, past.command, &CheckList::Check::command) ||
@@ -362,6 +393,18 @@ void RunFacts::prs_answered(const ShellPrs::Question& question, std::string_view
 
 bool RunFacts::is_scratch(const std::string& path) const {
     return scratch(path, in_repo(path, root_));
+}
+
+// A picture that is no scratch file is the repo's own: an icon, not what a page looks like.
+bool RunFacts::shows_a_page(const provider::ToolCall& call) const {
+    if (call.name == "read") {
+        const auto path = text_arg(call, "path");
+        return is_scratch(path) && std::ranges::contains(std::to_array<std::string_view>(
+                                                             {".png", ".jpg", ".jpeg", ".webp"}),
+                                                         fs::path(path).extension().string());
+    }
+    return call.name == "web" ? call.args.contains("look")
+                              : call.name == "mcp" && text_arg(call, "tool").contains("screenshot");
 }
 
 PlanProgress RunFacts::plan() const {
@@ -764,13 +807,20 @@ void RunFacts::note_result_locked(std::string_view agent,
                                   const provider::ToolResult& result) {
     commands_ += call.name == "bash" ? 1U : 0U;
     begun_ = begun_ || (agent == "main" && !result.is_error && changes_something(call));
-    if (const auto edit = edit_fact(call, result)) {
-        note_file_locked(edit->path, call.name == "write");
-        if (!is_scratch(edit->path)) {
-            add_files(files_,
-                      {{.path = edit->path, .added = edit->added, .removed = edit->removed}});
-            stopwatch_.edited();
+    for (const auto& edit : edited_files(call, result)) {
+        note_file_locked(edit.path, call.name == "write");
+        if (is_scratch(edit.path)) {
+            continue;
         }
+        auto path = as_here(edit.path, root_);
+        add_files(files_, {{.path = path, .added = edit.added, .removed = edit.removed}});
+        stopwatch_.edited();
+        if (on_a_page(path) && !std::ranges::contains(unseen_pages_, path)) {
+            unseen_pages_.push_back(std::move(path));
+        }
+    }
+    if (!result.is_error && shows_a_page(call)) {
+        unseen_pages_.clear();
     }
 }
 

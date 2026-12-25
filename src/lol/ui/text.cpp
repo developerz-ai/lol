@@ -12,6 +12,8 @@ namespace lol::ui::text {
 
 namespace {
 
+constexpr std::string_view kReset = "\x1b[0m";
+
 struct Range {
     constexpr Range(char32_t first, char32_t last) : lo(first), hi(last) {}
 
@@ -201,26 +203,55 @@ std::size_t plain_run(std::string_view s, std::size_t i) noexcept {
     return 1 + (end == simd::kNpos ? rest.size() : end);
 }
 
+constexpr char32_t kJoiner = 0x200D;
+constexpr char32_t kAsEmoji = 0xFE0F;
+
+// Whether the selector after `cp` makes a picture of it, two columns wide: `⚠️`, `1️⃣`.
+bool can_be_emoji(char32_t cp) noexcept {
+    return cp >= 0xA9 || (cp >= '0' && cp <= '9') || cp == '#' || cp == '*';
+}
+
+struct Cluster {
+    std::size_t len = 0;
+    std::size_t cols = 0;
+};
+
+// What of `s` a terminal draws as one character from `s[i]` on, no escape: a code point with its
+// marks. A selector makes a picture of a sign, and pictures that are joined are one (`👩‍💻`), as in
+// tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal; see `uncertain`.
+Cluster cluster(std::string_view s, std::size_t i) noexcept {
+    const auto [base, len] = decode(s, i);
+    Cluster out{.len = len, .cols = static_cast<std::size_t>(codepoint_width(base))};
+    if (out.cols == 0) {
+        return out;
+    }
+    while (i + out.len < s.size() && static_cast<unsigned char>(s[i + out.len]) >= 0x80) {
+        const auto mark = decode(s, i + out.len);
+        if (codepoint_width(mark.cp) != 0 || mark.cp < 0xA0) {
+            break;
+        }
+        out.len += mark.len;
+        if (mark.cp == kAsEmoji && can_be_emoji(base)) {
+            out.cols = 2;
+        } else if (mark.cp == kJoiner && out.cols == 2 && i + out.len < s.size()) {
+            const auto joined = decode(s, i + out.len);
+            out.len += joined.cp >= 0x2600 && codepoint_width(joined.cp) != 0 ? joined.len : 0;
+        }
+    }
+    return out;
+}
+
 // Bytes of the longest prefix of plain `s` that fits in `max` columns, and its width.
 std::pair<std::size_t, std::size_t> prefix_fitting(std::string_view s, std::size_t max) noexcept {
     std::size_t i = 0;
     std::size_t cols = 0;
     while (i < s.size()) {
-        const auto [cp, len] = decode(s, i);
-        const auto w = static_cast<std::size_t>(codepoint_width(cp));
-        if (cols + w > max) {
+        const auto one = cluster(s, i);
+        if (cols + one.cols > max) {
             break;
         }
-        cols += w;
-        i += len;
-    }
-    // Keep trailing zero-width marks with the character they modify.
-    while (i < s.size()) {
-        const auto [cp, len] = decode(s, i);
-        if (codepoint_width(cp) != 0) {
-            break;
-        }
-        i += len;
+        cols += one.cols;
+        i += one.len;
     }
     return {i, cols};
 }
@@ -251,16 +282,24 @@ std::size_t width(std::string_view s) noexcept {
             i += escape_len(s, i);
             continue;
         }
-        const auto [cp, len] = decode(s, i);
-        cols += static_cast<std::size_t>(codepoint_width(cp));
-        i += len;
+        const auto one = cluster(s, i);
+        // `1️⃣`: its digit ended the run, a column of it.
+        cols += run > 0 && decode(s, i).cp == kAsEmoji &&
+                        can_be_emoji(static_cast<unsigned char>(s[i - 1]))
+                    ? 1
+                    : one.cols;
+        i += one.len;
     }
     return cols;
 }
 
+bool uncertain(std::string_view s) noexcept {
+    return s.contains("\uFE0F") || s.contains("\u200D");
+}
+
 std::string_view first_row(std::string_view s, std::size_t cols) noexcept {
     const auto bytes = prefix_fitting(s, cols).first;
-    return s.substr(0, bytes == 0 && !s.empty() ? decode(s, 0).len : bytes);
+    return s.substr(0, bytes == 0 && !s.empty() ? cluster(s, 0).len : bytes);
 }
 
 std::string truncate(std::string_view s, std::size_t max) {
@@ -403,9 +442,12 @@ std::vector<std::string> wrap_line(std::string_view s, std::size_t cols, std::si
 std::string soft_rows(std::span<const std::string> rows, std::size_t cols) {
     std::string out;
     std::size_t used = 0; // columns of the window's row the last one ends in
+    bool sure = true;     // the terminal counts as many
     for (const auto& row : rows) {
         std::size_t lead = 0;
-        if (&row != &rows.front()) {
+        if (!std::exchange(sure, !uncertain(row))) {
+            out += '\n';
+        } else if (&row != &rows.front()) {
             const auto left =
                 cols - std::min(cols, used); // a wide character can be wider than cols
             lead = left == 0 && !strip_ansi(row).starts_with(' ') ? 1 : 0;
@@ -435,15 +477,30 @@ std::vector<std::string> split_cols(std::string_view s, std::size_t cols) {
             i += n;
             continue;
         }
-        const auto [cp, len] = decode(s, i);
-        const auto w = static_cast<std::size_t>(codepoint_width(cp));
-        if (used + w > cols && used > 0) {
+        const auto one = cluster(s, i);
+        if (used + one.cols > cols && used > 0) {
             rows.emplace_back();
             used = 0;
         }
-        rows.back() += s.substr(i, len);
-        used += w;
-        i += len;
+        rows.back() += s.substr(i, one.len);
+        used += one.cols;
+        i += one.len;
+    }
+    return rows;
+}
+
+std::vector<std::string> styled_rows(std::string_view line, std::size_t cols) {
+    auto rows = split_cols(line, cols);
+    std::string on; // what the rows so far left on
+    for (auto& row : rows) {
+        auto open = on;
+        for (std::size_t i = row.find('\x1b'); i != std::string::npos; i = row.find('\x1b', i)) {
+            const auto seq = std::string_view{row}.substr(i, escape_len(row, i));
+            open = seq == kReset || seq == "\x1b[m" ? std::string{} : open + std::string{seq};
+            i += seq.size();
+        }
+        row.insert(0, std::exchange(on, open));
+        row += on.empty() ? "" : kReset;
     }
     return rows;
 }

@@ -87,12 +87,13 @@ export const calls: Handlers = {
   'box.clean': ({ member }, { box, ids }) => member.host(box).clean(ids),
   'box.github': ({ member }, { box }) => member.host(box).github(),
 
-  'session.start': ({ member }, { box, beside, ...input }) => {
+  'session.start': ({ member }, { box, ...input }) => {
     const host = member.host(box);
-    if (beside !== undefined && member.hostOf(beside) !== host) {
+    for (const other of [input.beside, input.like]) {
+      if (other === undefined || member.hostOf(other) === host) continue;
       throw refuse('not_found', 'That session is on another server.');
     }
-    return host.start(beside === undefined ? input : { ...input, beside });
+    return host.start(input);
   },
   'session.open': async (place, { session, from }) => {
     const { member, page } = place;
@@ -151,7 +152,7 @@ export const calls: Handlers = {
     try {
       const terminal = await host.terminal(session, cols, rows, {
         data: (bytes) => run(() => page.data(term, bytes)),
-        end: (why) => run(() => page.ended(term, why)),
+        end: (how) => run(() => page.ended(term, how)),
       });
       page.attach(term, { session, terminal });
     } catch (thrown) {

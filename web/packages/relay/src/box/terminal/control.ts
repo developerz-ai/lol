@@ -12,6 +12,7 @@
 // Needs tmux 3.1 (`capture-pane -N`); before 3.2 it does not know `pause-after` and goes on
 // without it.
 import type { Problem } from '@web/protocol';
+import type { TermEnd } from '../port';
 import { rest } from './rest';
 
 export interface ControlOptions {
@@ -27,8 +28,8 @@ export interface ControlOptions {
   readonly asked: () => void;
   /** and all that `data` was told until now is from before tmux took it. */
   readonly answered: () => void;
-  /** Once: the session ended, tmux let us go, or `why`. */
-  readonly end: (why?: Problem) => void;
+  /** Once: what ran there ended, with its code, or `why` not. */
+  readonly end: (how: TermEnd) => void;
 }
 
 export interface Control {
@@ -210,7 +211,7 @@ export const control = (options: ControlOptions): Control => {
 
   const check = (): void => {
     const size = screenSize + (block?.size ?? 0) + left.size + typedSize;
-    if (size > MOST) over(NO_TERMINAL);
+    if (size > MOST) over({ why: NO_TERMINAL });
   };
 
   /** `answers`: one for each command of the line. */
@@ -252,12 +253,12 @@ export const control = (options: ControlOptions): Control => {
       ...(anew ? [ignore] : []),
       ([line], refused) => {
         // The rest of the line is not run then.
-        if (refused) return over();
+        if (refused) return over({});
         const values = decoder.decode(line).split(' ');
         state = new Map(FORMAT.map((field, at) => [field, values[at] ?? '']));
         pane = state.get('pane_id') ?? '';
         // It goes into commands.
-        if (!PANE.test(pane)) return over(NO_TERMINAL);
+        if (!PANE.test(pane)) return over({ why: NO_TERMINAL });
         typedSize = 0;
         for (const bytes of typed.splice(0)) input(bytes);
       },
@@ -307,7 +308,7 @@ export const control = (options: ControlOptions): Control => {
     if (all.length > 0) put(`paste-buffer -b lol-web -t '${pane}' -p -r -d`);
   }
 
-  function over(why?: Problem): void {
+  function over(how: TermEnd): void {
     if (ended) return;
     ended = true;
     block = null;
@@ -315,13 +316,14 @@ export const control = (options: ControlOptions): Control => {
     typed.length = 0;
     // Who waits holds the answers before its own.
     waiting.length = 0;
-    options.end(why);
+    options.end(how);
   }
 
   const notice = (head: readonly string[], line: Uint8Array): void => {
     const [name, about] = head;
     if (name === '%begin') block = { tail: head.slice(1).join(' '), lines: [], size: 0 };
-    else if (name === '%exit') over();
+    // Not tmux's own: see OURS in open.ts.
+    else if (name === '%code') over({ code: Number(about) || 0 });
     else if (!live || about !== pane) return;
     else if (name === '%output') {
       data(unescaped(line.subarray('%output '.length + pane.length + 1)));

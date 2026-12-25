@@ -89,7 +89,7 @@ std::string report_head(const Report& r, std::size_t width, const Style& style) 
     }
     head += " · " + show::duration(r.elapsed);
     if (r.cost.usd) {
-        head += (r.cost.estimated ? " · ~" : " · ") + show::money(*r.cost.usd);
+        head += " · " + show::money(*r.cost.usd, r.cost.estimated);
     }
     head += " · " + show::tokens(r.tokens) + " tok";
     if (r.tokens_subs > 0) {

@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
-import { build, changelog, type Doc, GUIDE, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, pagesOf, type Release, readStatus, renderMd, rewriteHref, SITE, sections, tocOf, withAnchors } from "./build";
-import { cuts, search } from "./docs.js";
+import { build, changelog, type Doc, GUIDE, hooksOf, IDEA, inlineLogo, inReadmeOrder, landing, layout, loadDocs, pagesOf, type Release, readStatus, releaseList, renderMd, rewriteHref, SITE, sections, tocOf, withAnchors, withoutInstall } from "./build";
+import { cuts, prepared, search } from "./docs.js";
 import { esc } from "./html";
 import { METRICS } from "./measured";
 
@@ -84,6 +84,13 @@ describe("inReadmeOrder", () => {
   });
 });
 
+test("a page is described by its row in the README's list, and one without a row is an error", () => {
+  const readme = "[a](a.md) in the text.\n\n| Page | Read it to |\n|---|---|\n| [A](a.md) | set `--max-cost`, or [ask](x.md) |\n";
+  const docs = [{ ...doc("README.md"), title: "Index", md: readme }, { ...doc("a.md"), title: "A", md: "" }];
+  expect(hooksOf(docs).get("a.md")).toBe("set --max-cost, or ask");
+  expect(() => hooksOf([...docs, { ...doc("b.md"), title: "B", md: "" }])).toThrow(/b.md: no row in the README's list/);
+});
+
 describe("readStatus", () => {
   test("fails when the README has no status line", () => {
     expect(() => readStatus("# lol\n")).toThrow(/no '> \*\*Status' line/);
@@ -136,12 +143,15 @@ describe("rendering", () => {
     expect(html).toContain("<code>xxx");
     expect(html).toContain("<code>a\nb</code>");
   });
-  test("layout links relative to the page depth and the 404 absolutely", () => {
+  test("layout links relative to the page depth, the 404 from the root of the site, and no search engine keeps that one", () => {
     const page = (path: string) => layout({ path, title: "t", description: "d", body: "", nav: "docs" }, "");
     expect(page("docs/x.html")).toContain('href="../changelog.html"');
     expect(page("docs/x.html")).toContain(`rel="canonical" href="${SITE}docs/x.html"`);
     expect(page("index.html")).toContain(`rel="canonical" href="${SITE}"`);
-    expect(page("404.html")).toContain(`href="${SITE}changelog.html"`);
+    expect(page("404.html")).toContain('href="/lol/changelog.html"');
+    expect(page("404.html")).toContain('<meta name="robots" content="noindex">');
+    expect(page("404.html")).not.toContain("canonical");
+    expect(page("docs/x.html")).not.toContain("noindex");
   });
 });
 
@@ -183,12 +193,32 @@ describe("finding a page", () => {
     ]);
   });
   test("search needs every word, puts headings first, and finds nothing for nothing", () => {
-    const records = sections("guide/trouble.html", "Trouble", html);
+    const records = sections("guide/trouble.html", "Trouble", html).map(prepared);
     expect(search(records, "  ")).toEqual([]);
     expect(search(records, "log nosuch")).toEqual([]);
     expect(search(records, "UPDATE").map((r) => r.id)).toEqual(["update"]);
-    const both = [{ page: "a", title: "A", heading: "A", id: "a", text: "about update" }, ...records];
-    expect(search(both, "update").map((r) => r.id)).toEqual(["update", "a"]);
+  });
+  test("the heading that is the query comes first, then words in a heading, then a phrase, then words, then parts of words", () => {
+    const record = (id: string, heading: string, text: string) => prepared({ page: "p", title: "T", heading, id, text });
+    const index = [
+      record("part", "A", "catalogs, updated"), record("words", "B", "an update; the log"), record("phrase", "C", "see: update log"),
+      record("heading", "The log of an update", ""), record("exact", "Update log", ""),
+    ];
+    expect(search(index, "update log").map((r) => r.id)).toEqual(["exact", "heading", "phrase", "words", "part"]);
+    expect(search(index, "log").map((r) => r.id)).toEqual(["heading", "exact", "words", "phrase", "part"]);
+    // A section of the page on costs that says "max" answers "max cost" better than one that has both in passing.
+    const passing = { page: "a", title: "Long runs", heading: "Waits", id: "a", text: "the cost, at most --max-cost" };
+    const about = { page: "b", title: "Models and cost", heading: "Set a limit", id: "b", text: "with --max" };
+    expect(search([passing, about].map(prepared), "max cost").map((r) => r.id)).toEqual(["b", "a"]);
+  });
+  test("a key pressed does not read the whole text again: it is made ready once", () => {
+    let reads = 0;
+    const text = "word ".repeat(1000);
+    const index = Array.from({ length: 50 }, (_, i) => prepared({ page: "p", title: "T", heading: `H${i}`, id: `h${i}`, get text() { reads++; return text; } }));
+    const loaded = reads;
+    for (const query of ["w", "wo", "wor", "word"]) expect(search(index, query)).toHaveLength(50);
+    expect(reads).toBe(loaded);
+    expect(loaded).toBe(50);
   });
 });
 
@@ -201,7 +231,7 @@ test("search marks the words it looked for, whatever they are", () => {
 
 describe("changelog", () => {
   const rel = (over: Partial<Release>): Release => ({
-    tag_name: "v0.1.0", name: "v0.1.0", published_at: "2027-01-02T00:00:00Z", html_url: "https://github.com/developerz-ai/lol/releases/tag/v0.1.0", body: "- first", draft: false, ...over,
+    tag_name: "v0.1.0", name: "v0.1.0", published_at: "2027-01-02T00:00:00Z", html_url: "https://github.com/developerz-ai/lol/releases/tag/v0.1.0", body: "- first", draft: false, prerelease: false, ...over,
   });
   test("an offline build says so instead of claiming no releases", () => {
     expect(changelog(null)).toContain("Offline build");
@@ -215,6 +245,20 @@ describe("changelog", () => {
     expect(html).toContain('<h2 id="v0.1.0">');
     expect(html).toContain("<h3>Fixes</h3>");
     expect(html).toContain("<h4>Small ones</h4>");
+  });
+  test("how to install is said once on this site, not in the notes of every release", () => {
+    expect(withoutInstall("## Fixes\n- a\n\n## Install\n```sh\n# or: lol update\n```\nSigned.\n\n### More\nx\n\n## Good to know\n- b")).toBe("## Fixes\n- a\n\n## Good to know\n- b");
+    expect(withoutInstall("## Fixes\n- Install it\n")).toBe("## Fixes\n- Install it\n");
+    const html = changelog([rel({ body: "## Fixes\n\n- a\n\n## Install\n\ncurl\n\n**Full changelog**: https://a.example" })]);
+    expect(html).toContain("<li>a</li>");
+    expect(html).not.toMatch(/curl|Full changelog/);
+  });
+  test("a pre-release goes once its release is out, and the releases are listed", () => {
+    const [rc, full, next] = [rel({ tag_name: "v1.4.0-rc.1", name: "rc", prerelease: true }), rel({ tag_name: "v1.4.0", name: "lol 1.4.0" }), rel({ tag_name: "v1.5.0-rc.1", name: "next", prerelease: true })];
+    const ids = (list: Release[]) => [...changelog(list).matchAll(/<h2 id="([^"]*)"/g)].map((m) => m[1]);
+    expect(ids([next, full, rc])).toEqual(["v1.5.0-rc.1", "v1.4.0"]);
+    expect(ids([rc])).toEqual(["v1.4.0-rc.1"]);
+    expect(releaseList([full, rc])).toBe('<li><a href="#v1.4.0">lol 1.4.0</a></li>');
   });
   test("release notes keep their text, lists, code and links", () => {
     const html = changelog([rel({ body: "- first `a<b>`\n- [web](https://a.example/?b=1&c=2), [http](http://a.example), [mail](mailto:me@a.example), [page](guide/start.html#x)" })]);
@@ -250,7 +294,8 @@ describe("changelog", () => {
     '```"><img/src=x/onerror=alert(1)>\nx\n```',
   ];
   test.each(hostile)("release notes can only be text: %j", (body) => {
-    const page = changelog([rel({ name: body, tag_name: body, body })]);
+    const release = rel({ name: body, tag_name: body, body });
+    const page = changelog([release]) + releaseList([release]);
     let seen = 0;
     new HTMLRewriter()
       .on("*", {
@@ -278,13 +323,23 @@ describe("build", () => {
     writeFileSync(join(out, "stale.html"), "old");
     const written = build(out, []);
     expect(existsSync(join(out, "stale.html"))).toBe(false);
-    for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "docs.js", "og.png", "apple-touch-icon.png", "search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
-    const records = JSON.parse(readFileSync(join(out, "search.json"), "utf8")) as ReturnType<typeof sections>;
-    expect(search(records, "another user can replace files")[0]?.page).toBe("guide/trouble.html");
+    for (const p of [...written, "guide/index.html", "docs/index.html", "favicon.svg", "install.sh", "docs.js", "og.png", "apple-touch-icon.png", "guide/search.json", "docs/search.json", ".nojekyll", "robots.txt", "sitemap.xml"]) expect(existsSync(join(out, p))).toBe(true);
+    const indexOf = (part: string) => JSON.parse(readFileSync(join(out, part, "search.json"), "utf8")) as ReturnType<typeof sections>;
+    const records = ["guide", "docs"].flatMap((part) => {
+      for (const { page } of indexOf(part)) expect(dirname(page)).toBe(part);
+      return indexOf(part);
+    });
+    const ready = records.map(prepared);
+    expect(search(ready, "max cost")[0]?.page).toBe("guide/models-and-cost.html");
+    // The page that lists the others comes after what it lists.
+    expect(indexOf("guide").at(0)?.page).toBe("guide/start.html");
+    expect(indexOf("guide").at(-1)?.page).toBe("guide/index.html");
+    expect(search(ready, "another user can replace files")[0]?.page).toBe("guide/trouble.html");
+    expect(search(ready, "update")[0]?.id).toBe("update");
     for (const { page, id } of records) expect(readFileSync(join(out, page), "utf8").includes(`id="${id}"`), `${page}#${id}`).toBe(true);
     // The README's status links, as the site build renders them: docs pages that exist.
     const status = readFileSync(join(out, "index.html"), "utf8").match(/<p class="status">.*/)?.[0] ?? "";
-    const links = [...status.matchAll(/href="([^"#]*)/g)].map((m) => m[1]);
+    const links = [...status.matchAll(/href="([^"#]*)/g)].map((m) => m[1] as string);
     expect(links).toEqual(["docs/00-thesis.html", "docs/13-roadmap.html"]);
     for (const l of links) expect(existsSync(join(out, l))).toBe(true);
     const sitemap = readFileSync(join(out, "sitemap.xml"), "utf8");
@@ -306,6 +361,30 @@ describe("build", () => {
       // Nothing loads from another host: a script, a style, a font or a picture.
       expect(html.match(/<(?:script|img|iframe|source|link rel="(?:stylesheet|preload|icon)")[^>]*(?:src|href)="(?:https?:)?\/\/(?!developerz-ai\.github\.io\/lol\/)/g), p).toBeNull();
     }
+    // What a search engine shows of a page is about that page.
+    expect(readFileSync(join(out, "guide/start.html"), "utf8")).toMatch(/<meta name="description" content="Start, from the lol guide: [^"]{20,}\.">/);
+    const about = written.filter((p) => p !== "404.html").map((p) => readFileSync(join(out, p), "utf8").match(/<meta name="description" content="([^"]*)">/)?.[1] ?? "");
+    for (const [i, text] of about.entries()) {
+      expect(text.length, `${written[i]}: ${text}`).toBeGreaterThan(40);
+      expect(text.length, `${written[i]}: ${text}`).toBeLessThan(260);
+    }
+    expect(new Set(about).size).toBe(about.length);
+    const data = (p: string) => JSON.parse(readFileSync(join(out, p), "utf8").match(/<script type="application\/ld\+json">(.*?)<\/script>/)?.[1] ?? "null");
+    expect(data("index.html")).toMatchObject({ "@type": "SoftwareApplication", name: "lol", url: SITE, softwareVersion: JSON.parse(repoFile("bench/history.json")).at(-1).release.slice(1) });
+    expect(data("guide/start.html").itemListElement.map((i: { name: string; item: string }) => [i.name, i.item])).toEqual([["lol", SITE], ["Guide", `${SITE}guide/`], ["Start", `${SITE}guide/start.html`]]);
+    // The steps told beside the run are lines of the run, in their order, on both screens.
+    const home = readFileSync(join(out, "index.html"), "utf8");
+    const steps = [...home.matchAll(/<li data-at="([^"]*)">/g)].map((m) => m[1] as string);
+    expect(steps.length).toBeGreaterThan(3);
+    for (const name of ["wide", "narrow"]) {
+      const rows = [...(home.match(new RegExp(`<pre class="term ${name}"[\\s\\S]*?</pre>`))?.[0] ?? "").matchAll(/<span class="row">([\s\S]*?)\n<\/span>/g)].map((m) => (m[1] as string).replace(/<[^>]*>/g, ""));
+      const from = steps.map((at) => rows.findIndex((row) => row.includes(at)));
+      expect(from[0], `${name}: ${steps[0]}`).toBe(0);
+      expect(from, `${name}: ${steps.join(" | ")}`).toEqual([...new Set(from)].sort((a, b) => a - b));
+    }
+    // A page carries the rules it needs, not those of the others.
+    expect(home).not.toMatch(/\.toc|figcaption/);
+    expect(readFileSync(join(out, "guide/start.html"), "utf8")).not.toMatch(/\.term|figcaption/);
     // Each page names the picture a chat shows, by its whole address.
     expect(readFileSync(join(out, "guide/start.html"), "utf8")).toContain(`<meta property="og:image" content="${SITE}og.png">`);
     // The landing page is one small file, as Pages sends it: the first ten packets hold all of it.

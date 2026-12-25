@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -42,6 +43,8 @@ struct Options {
     std::span<const unsigned char, 32> public_key = kReleasePublicKey;
     std::string_view api = kReleasesApi;
     std::chrono::milliseconds smoke_timeout{10'000};
+    // Told once, before the download that takes the time: `downloading lol 1.4.0`.
+    std::function<void(std::string_view)> say{};
 };
 
 struct UpToDate {

@@ -3,9 +3,10 @@
 import type { JSX } from '@solidjs/web';
 import type { Session } from '@web/protocol';
 import { createMemo, Show } from 'solid-js';
+import { placeOfShell } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
 import { SessionStateView } from '../parts/session-state';
-import { goalOf } from '../parts/state';
+import { goalOf, terminalName } from '../parts/state';
 import { type DeckTranslator, useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -22,14 +23,26 @@ export function SessionRow(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const session = createMemo(() => deck.session(props.id));
+  /** What it was asked to do, or where a terminal is when its name is a program's. */
+  const more = (one: Session): string => {
+    if (one.kind === 'shell') return terminalName(one) === one.name ? '' : one.name;
+    return goalOf(one) ?? t('deck.noGoal');
+  };
   return (
     <Show when={session()}>
       {(one) => (
         <li>
-          <a class={styles.row} href={linkOf({ at: 'session', session: props.id })}>
-            <span class={styles.name}>{one().name}</span>
+          <a
+            class={styles.row}
+            href={linkOf(
+              one().kind === 'shell' ? placeOfShell(one()) : { at: 'session', session: props.id },
+            )}
+          >
+            <span class={styles.name}>
+              {one().kind === 'shell' ? terminalName(one()) : one().name}
+            </span>
             <span class={styles.goal} title={goalOf(one()) ?? undefined}>
-              {goalOf(one()) ?? (one().kind === 'lol' ? t('deck.noGoal') : '')}
+              {more(one())}
             </span>
             <span class={styles.prs}>{prWords(t, one())}</span>
             <span class={styles.state}>

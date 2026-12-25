@@ -171,12 +171,12 @@ describe("web/'s legs", () => {
 
 describe('release.yml jobs bin/ci reproduces', () => {
   const release = readFileSync(join(root, '.github', 'workflows', 'release.yml'), 'utf8');
-  test('each runs exactly the command bin/ci runs, and signing waits for the bench', () => {
+  test('each runs exactly the command bin/ci runs, and publishing waits for the bench', () => {
     for (const [job, argv] of Object.entries(RELEASE_JOBS)) {
       const runs = jobRuns(release, job.replace(/^release-/, ''));
       expect(runs).toEqual([argv.join(' ')]);
     }
-    expect(release).toMatch(/needs: \[build, build-macos, bench\]/);
+    expect(jobBody(release, 'publish')).toContain('needs: [old-update, bench]');
   });
 });
 

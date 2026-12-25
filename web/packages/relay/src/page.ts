@@ -1,8 +1,8 @@
 // One connected page: what goes out to it, and what it has open. A slow phone must not grow the
 // relay's memory, so while its socket is full only the latest of each state is kept, and the
 // streams behind it are held.
-import { type Answer, type Millis, type Problem, type Push, termFrame } from '@web/protocol';
-import type { Flow, Follow, Terminal } from './box/port';
+import { type Answer, type Millis, type Push, termFrame } from '@web/protocol';
+import type { Flow, Follow, TermEnd, Terminal } from './box/port';
 import { refuse } from './problem';
 import { turns } from './turns';
 
@@ -195,9 +195,9 @@ export class Page {
   }
 
   /** The terminal ended by itself. */
-  ended(term: number, why?: Problem): void {
+  ended(term: number, how: TermEnd = {}): void {
     this.terms.delete(term);
-    this.stream(why === undefined ? { t: 'term.end', term } : { t: 'term.end', term, why });
+    this.stream({ t: 'term.end', term, ...how });
   }
 
   /** Whether somebody looks at this session here. */
@@ -208,12 +208,12 @@ export class Page {
   }
 
   /** A session or its box is gone. */
-  forget(isGone: (session: string) => boolean, why?: Problem): void {
+  forget(isGone: (session: string) => boolean): void {
     for (const session of [...this.turns.keys()]) if (isGone(session)) this.unfollow(session);
     for (const [term, open] of [...this.terms]) {
       if (!isGone(open.session)) continue;
       open.terminal.close();
-      this.ended(term, why);
+      this.ended(term);
     }
   }
 

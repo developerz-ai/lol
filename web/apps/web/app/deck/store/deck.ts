@@ -239,7 +239,12 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       tables.sessions.watch();
       const sorted = tables.sessions
         .values()
-        .toSorted((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1));
+        .toSorted(
+          (a, b) =>
+            Number(a.kind === 'shell') - Number(b.kind === 'shell') ||
+            a.startedAt - b.startedAt ||
+            (a.id < b.id ? -1 : 1),
+        );
       const under = new Map<DeckId, DeckId[]>();
       const add = (key: DeckId, id: DeckId): void => {
         const list = under.get(key);

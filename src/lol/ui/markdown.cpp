@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <format>
@@ -335,9 +336,17 @@ std::string_view attr(const MD_ATTRIBUTE& a) {
 
 class Renderer {
 public:
-    Renderer(std::size_t width, const Style& style) : width_(width), style_(style) {}
+    // `goes_on`: the text begins with the next item of a list, which has this number.
+    Renderer(std::size_t width, const Style& style, std::optional<unsigned> goes_on)
+        : width_(width), style_(style), number_(goes_on) {}
 
     std::vector<std::string> take() { return std::move(out_); }
+
+    // The number of the item after the last one of the last list, and whether a blank row has to
+    // come before it.
+    [[nodiscard]] std::pair<unsigned, bool> after_list() const {
+        return {next_number_, blank_pending_};
+    }
 
     int enter_block(MD_BLOCKTYPE type, void* detail) {
         switch (type) {
@@ -359,7 +368,9 @@ public:
             flush_leaf();
             begin_block();
             lists_.push_back(
-                {.ordered = true, .next = static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start});
+                {.ordered = true,
+                 .next = std::exchange(number_, std::nullopt)
+                             .value_or(static_cast<MD_BLOCK_OL_DETAIL*>(detail)->start)});
             break;
         case MD_BLOCK_LI: {
             flush_leaf();
@@ -451,6 +462,7 @@ public:
         case MD_BLOCK_UL:
         case MD_BLOCK_OL:
             flush_leaf();
+            next_number_ = lists_.back().next;
             lists_.pop_back();
             break;
         case MD_BLOCK_LI:
@@ -901,6 +913,8 @@ private:
     std::string info_; // the open code block's info string
     Leaf leaf_ = Leaf::none;
     bool blank_pending_ = false;
+    std::optional<unsigned> number_;
+    unsigned next_number_ = 1;
 };
 
 Renderer& self(void* userdata) {
@@ -950,43 +964,161 @@ bool atx_heading(std::string_view line) noexcept {
     return n >= 1 && n <= 6 && (i + n == line.size() || line[i + n] == ' ');
 }
 
-// After a blank line: does `line` keep the block above open (indented continuation, or another
-// list item, which keeps a loose or `1.`-numbered list one block)?
-// A list item's first line: `-`, `*`, `+` or `1.` / `1)` then a space (or nothing).
-bool list_marker(std::string_view line) noexcept {
-    // Up to three spaces may come before the marker (four make an indented code block).
-    std::size_t indent = 0;
-    while (indent < 3 && indent < line.size() && line[indent] == ' ') {
-        ++indent;
+// The columns of blanks `line` begins with, a tab up to the next fourth.
+std::size_t indent_of(std::string_view line) noexcept {
+    std::size_t cols = 0;
+    for (const char c : line) {
+        if (c != ' ' && c != '\t') {
+            break;
+        }
+        cols += c == ' ' ? 1 : 4 - (cols % 4);
     }
-    line.remove_prefix(indent);
-    if (line.empty()) {
-        return false;
+    return cols;
+}
+
+// `line` without up to `cols` columns of the blanks it begins with.
+std::string_view inside(std::string_view line, std::size_t cols) noexcept {
+    std::size_t at = 0;
+    while (at < line.size() && at < cols && line[at] == ' ') {
+        ++at;
     }
-    const auto marker_end = [&](std::size_t at) {
-        return at == line.size() || line[at] == ' ' || line[at] == '\t';
-    };
-    if (line.front() == '-' || line.front() == '*' || line.front() == '+') {
-        return marker_end(1);
+    return line.substr(at);
+}
+
+// `---`, `* * *`: no list item, though it may begin like one.
+bool rule(std::string_view line) noexcept {
+    const auto at = line.find_first_not_of(' ');
+    return at != std::string_view::npos && (line[at] == '-' || line[at] == '*') &&
+           line.find_first_not_of(std::string{line[at], ' ', '\t', '\r'}) ==
+               std::string_view::npos &&
+           std::ranges::count(line, line[at]) >= 3;
+}
+
+// What opens a list item: `-`, `*`, `+` or `1.` / `1)`, then a blank or nothing. Up to three spaces
+// may come before it (four make an indented code block).
+struct ListMark {
+    char kind = 0;        // the bullet, or what follows the number: items of one list share it
+    std::size_t text = 0; // the columns before the item's text: what is indented so far is in it
+    std::size_t size = 0; // the bytes before it
+    bool interrupts = false; // may stand right under a paragraph
+};
+
+std::optional<ListMark> list_mark(std::string_view line) noexcept {
+    const auto indent = indent_of(line);
+    if (indent > 3 || indent >= line.size()) {
+        return std::nullopt;
     }
-    std::size_t digits = 0;
-    while (digits < line.size() && digits < 9 && line[digits] >= '0' && line[digits] <= '9') {
-        ++digits;
+    auto at = indent;
+    if (line[at] != '-' && line[at] != '*' && line[at] != '+') {
+        while (at < line.size() && at < indent + 9 && line[at] >= '0' && line[at] <= '9') {
+            ++at;
+        }
+        if (at == indent || at == line.size() || (line[at] != '.' && line[at] != ')')) {
+            return std::nullopt;
+        }
     }
-    return digits > 0 && digits < line.size() && (line[digits] == '.' || line[digits] == ')') &&
-           marker_end(digits + 1);
+    const char kind = line[at];
+    const bool first = at == indent || line.substr(indent, at - indent) == "1";
+    ++at;
+    const auto rest = line.substr(at);
+    if (blank(rest)) {
+        return ListMark{.kind = kind, .text = at + 1, .size = line.size(), .interrupts = false};
+    }
+    const auto gap = rest.find_first_not_of(" \t");
+    if (gap == 0) {
+        return std::nullopt;
+    }
+    // Five blanks and more: the item begins with indented code.
+    const auto cols = rest.front() == '\t' ? 4 - (at % 4) : gap;
+    const bool code = cols > 4;
+    return ListMark{.kind = kind,
+                    .text = at + (code ? 1 : cols),
+                    .size = at + (code ? 1 : gap),
+                    .interrupts = first};
 }
 
 // After a blank line inside a list: an indented line or another item keeps the list going.
 bool continues_list(std::string_view line) noexcept {
-    return line.front() == ' ' || line.front() == '\t' || list_marker(line);
+    return line.front() == ' ' || line.front() == '\t' || list_mark(line);
 }
 
-} // namespace
+// The open block `text` of a stream as it would read if it ended here, for what shows of it
+// meanwhile: emphasis, code and a link that are still open are closed, and marks that nothing
+// follows yet are left out, as is a table before its columns are known. So nothing that shows
+// turns into something else a moment later.
+std::string as_if_ended(std::string_view text) {
+    const auto start = text.rfind('\n') + 1; // 0 without one
+    auto line = text.substr(start);
+    if (line.find_first_not_of(" \t\r-=*+#>|:`~_.)0123456789") == std::string_view::npos) {
+        line = {};
+    }
+    if (text.starts_with('|') && std::ranges::count(text, '\n') < 2) {
+        return {};
+    }
+    std::vector<std::string_view> open; // the marks not closed yet
+    for (std::size_t i = 0; i < line.size();) {
+        const char c = line[i];
+        if (c != '`' && c != '*' && c != '~') {
+            i += c == '\\' ? 2 : 1;
+            continue;
+        }
+        const auto after = std::min(line.find_first_not_of(c, i), line.size());
+        const auto mark = line.substr(i, after - i);
+        const bool closes = !open.empty() && open.back() == mark;
+        if (after == line.size() && !closes) {
+            line = line.substr(0, i); // it opens something, or is half of what closes it
+            break;
+        }
+        const auto next = line[std::min(after, line.size() - 1)];
+        if (c == '`') {
+            auto end = line.find(mark, after); // code: nothing in it is a mark
+            while (end != std::string_view::npos && end + mark.size() < line.size() &&
+                   line[end + mark.size()] == '`') {
+                end = line.find(mark, line.find_first_not_of('`', end));
+            }
+            if (end == std::string_view::npos) {
+                line = line.substr(0, line.find_last_not_of('`') + 1);
+                open.push_back(mark);
+                break;
+            }
+            i = end + mark.size();
+            continue;
+        }
+        if (closes) {
+            open.pop_back();
+        } else if (std::isalnum(static_cast<unsigned char>(next)) != 0 || next == '`' ||
+                   next == '[' || next == '*' || static_cast<unsigned char>(next) >= 0x80) {
+            open.push_back(mark);
+        }
+        i = after;
+    }
+    std::string out{text.substr(0, start)};
+    out += line;
+    const auto link = line.rfind("](");
+    if (link != std::string_view::npos &&
+        line.find_first_of(") ", link) == std::string_view::npos) {
+        out += ')';
+    }
+    if (!open.empty()) { // a mark behind a blank closes nothing
+        out.resize(out.find_last_not_of(' ') + 1);
+    }
+    for (; !open.empty(); open.pop_back()) {
+        out += open.back();
+    }
+    return out;
+}
 
-std::vector<std::string>
-render_markdown(std::string_view markdown, std::size_t width, const Style& style) {
-    Renderer r{width, style};
+// render_markdown(), of a text that may go on with the list before it.
+struct Blocks {
+    std::vector<std::string> lines;
+    std::pair<unsigned, bool> after_list;
+};
+
+Blocks render_blocks(std::string_view markdown,
+                     std::size_t width,
+                     const Style& style,
+                     std::optional<unsigned> goes_on) {
+    Renderer r{width, style, goes_on};
     MD_PARSER parser{};
     parser.abi_version = 0;
     // A terminal shows no HTML: a tag is text, and what is under it is markdown as anywhere else.
@@ -1008,9 +1140,17 @@ render_markdown(std::string_view markdown, std::size_t width, const Style& style
         for (const auto line : text::lines(clean)) {
             raw.emplace_back(line);
         }
-        return raw;
+        return {.lines = std::move(raw), .after_list = {1, false}};
     }
-    return r.take();
+    auto lines = r.take();
+    return {.lines = std::move(lines), .after_list = r.after_list()};
+}
+
+} // namespace
+
+std::vector<std::string>
+render_markdown(std::string_view markdown, std::size_t width, const Style& style) {
+    return render_blocks(markdown, width, style, std::nullopt).lines;
 }
 
 void BlockScanner::scan(std::string_view markdown) noexcept {
@@ -1021,46 +1161,78 @@ void BlockScanner::scan(std::string_view markdown) noexcept {
             searched_ = markdown.size();
             return; // an unfinished line decides nothing
         }
-        const auto line = markdown.substr(pos_, nl - pos_);
-        pos_ = nl + 1;
-        const auto f = fence(line);
-        if (fence_) {
-            if (closes(line, *fence_)) {
-                if (fence_top_) {
-                    done_ = pos_;
-                }
-                fence_.reset();
-            }
-            continue;
-        }
-        if (blank(line)) {
-            if (list_) {
-                blank_end_ = pos_; // a loose list may go on: the next line decides
-            } else {
-                done_ = pos_; // nothing after a blank line continues a paragraph
-            }
-            continue;
-        }
-        if (blank_end_) {
-            if (!continues_list(line)) {
-                done_ = *blank_end_;
-                list_ = false;
-            }
-            blank_end_.reset();
-        }
-        if (done_ == pos_ - line.size() - 1) {
-            list_ = false; // this line starts a block
-        }
-        list_ = list_ || list_marker(line);
-        if (f) {
-            fence_ = f;
-            fence_top_ = !line.empty() && line.front() == f->first;
+        const auto start = std::exchange(pos_, nl + 1);
+        read_line(markdown.substr(start, nl - start), start);
+    }
+}
+
+void BlockScanner::ends(std::size_t at, bool between_items) noexcept {
+    done_ = at;
+    between_items_ = between_items;
+}
+
+void BlockScanner::read_line(std::string_view line, std::size_t start) noexcept {
+    const bool empty = blank(line);
+    const auto indent = indent_of(line);
+    if (fence_ && !empty && indent < fence_indent_) {
+        fence_.reset(); // the item it was in is over
+    }
+    if (fence_) {
+        if (closes(inside(line, fence_indent_), *fence_)) {
             if (fence_top_) {
-                done_ = pos_ - line.size() - 1; // nothing above goes on past it
+                ends(pos_);
             }
-        } else if (line.starts_with('#') && atx_heading(line)) {
-            done_ = pos_;
+            fence_.reset();
         }
+        return;
+    }
+    if (empty) {
+        if (list_) {
+            blank_end_ = pos_; // a loose list may go on: the next line decides
+        } else {
+            ends(pos_); // nothing after a blank line continues a paragraph
+        }
+        return;
+    }
+    if (blank_end_) {
+        if (!continues_list(line)) {
+            ends(*blank_end_);
+        }
+        blank_end_.reset();
+    }
+    const bool opens = done_ == start; // this line starts a block
+    if (opens) {
+        list_ = false;
+        item_.reset();
+    }
+    const auto mark = rule(line) ? std::nullopt : list_mark(line);
+    if (item_ && indent >= item_->text) {
+        // More of the item, whatever it is.
+    } else if (mark && item_ && item_->kind == mark->kind) {
+        ends(start, /*between_items=*/true);
+        item_ = {.kind = mark->kind, .text = mark->text};
+    } else if (mark && (opens || item_ || (!list_ && mark->interrupts))) {
+        item_ = {.kind = mark->kind, .text = mark->text};
+    } else {
+        item_.reset(); // the list is over, or so it may seem: it then ends at a blank line
+    }
+    list_ = list_ || mark;
+
+    // A fence can stand behind the marks of items: `- ```sh`.
+    fence_indent_ = item_ && indent >= item_->text ? item_->text : 0;
+    auto rest = inside(line, fence_indent_);
+    while (const auto m = rule(rest) ? std::nullopt : list_mark(rest)) {
+        fence_indent_ += m->text;
+        rest.remove_prefix(m->size);
+    }
+    if (const auto f = fence(rest)) {
+        fence_ = f;
+        fence_top_ = fence_indent_ == 0 && line.front() == f->first;
+        if (fence_top_) {
+            ends(start); // nothing above goes on past it
+        }
+    } else if (line.starts_with('#') && atx_heading(line)) {
+        ends(pos_);
     }
 }
 
@@ -1083,16 +1255,40 @@ MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
     : width_(width), style_(style) {
 }
 
-std::vector<std::string> MarkdownStream::render(std::string_view markdown) {
-    auto lines = render_markdown(markdown, width_, style_);
-    if (lines.empty()) {
-        return lines;
-    }
-    if (emitted_) {
+std::pair<std::vector<std::string>, MarkdownStream::ListEnd>
+MarkdownStream::rendered(std::string_view markdown) const {
+    auto [lines, after] = render_blocks(
+        markdown, width_, style_, list_ ? std::optional{list_->number} : std::nullopt);
+    if (!lines.empty() && (list_ ? list_->blank : emitted_)) {
         lines.insert(lines.begin(), std::string{});
     }
-    emitted_ = true;
+    return {std::move(lines), {.number = after.first, .blank = after.second}};
+}
+
+std::vector<std::string> MarkdownStream::render(std::string_view markdown, bool list_goes_on) {
+    auto [lines, after] = rendered(markdown);
+    emitted_ = emitted_ || !lines.empty();
+    list_ = list_goes_on ? std::optional{after} : std::nullopt;
     return lines;
+}
+
+std::vector<std::string> MarkdownStream::preview() const {
+    // Rendered whole at every look, so not without an end: a block this long is no text to read.
+    constexpr std::size_t kMost = 8192;
+    if (code_) {
+        if (buffer_.find_first_not_of(code_->first.first) == std::string::npos) {
+            return {}; // empty, or what may close it
+        }
+        auto colours = code_->second;
+        std::vector<std::string> lines(emitted_ && !code_shown_ ? 1 : 0);
+        lines.push_back(colours.line(text::sanitize(std::string_view{buffer_}.substr(0, kMost))));
+        return lines;
+    }
+    if (buffer_.size() > kMost) {
+        const auto tail = std::string_view{buffer_}.substr(buffer_.size() - kMost);
+        return {text::sanitize(tail.substr(std::min(tail.find_first_of(" \n"), tail.size())))};
+    }
+    return rendered(as_if_ended(buffer_)).first;
 }
 
 std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
@@ -1106,7 +1302,9 @@ std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
     }
     scanner_.scan(buffer_);
     if (const auto n = scanner_.done(); n > 0) {
-        std::ranges::move(render(std::string_view{buffer_}.substr(0, n)), std::back_inserter(out));
+        std::ranges::move(
+            render(std::string_view{buffer_}.substr(0, n), scanner_.between_items()),
+            std::back_inserter(out));
         buffer_.erase(0, n);
         scanner_.drop(n);
     }
@@ -1163,7 +1361,7 @@ std::vector<std::string> MarkdownStream::finish() {
         code_.reset();
         code_shown_ = false;
     } else {
-        lines = render(buffer_);
+        lines = render(buffer_, /*list_goes_on=*/false);
     }
     buffer_.clear();
     searched_ = 0;

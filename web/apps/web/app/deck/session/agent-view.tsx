@@ -1,7 +1,7 @@
 // The agent as a page: what it said and did, what it asks, the line to it, and on a wide screen
 // the rail beside it.
 import type { JSX } from '@solidjs/web';
-import { createMemo, createSignal, onCleanup, onSettled, Show } from 'solid-js';
+import { createMemo, createSignal, onCleanup, Show } from 'solid-js';
 import { Empty } from '../parts/empty';
 import { Sheet } from '../parts/sheet';
 import { goalOf, isRunning } from '../parts/state';
@@ -21,21 +21,11 @@ import { countOf, currentItem } from './todo';
 import { type TranscriptHandle, TranscriptView } from './transcript-view';
 import { Ended, Halted, Queued, Starting } from './waiting';
 
-/** The rail has room beside the transcript: DESIGN.md, `xl`. */
-const WIDE = '(min-width: 80rem)';
-
-const createWide = (): (() => boolean) => {
-  const query = matchMedia(WIDE);
-  const [wide, setWide] = createSignal(query.matches);
-  const read = (): void => {
-    setWide(query.matches);
-  };
-  onSettled(() => {
-    query.addEventListener('change', read);
-    return () => query.removeEventListener('change', read);
-  });
-  return wide;
-};
+/**
+ * The rail has room beside the transcript: what a window of `xl` leaves beside the sidebar. By the
+ * room this view has, not by the window: a terminal may stand beside it.
+ */
+const WIDE_REM = 61;
 
 /** Where the rail has no room: the item lol works at, and the way to the rest. */
 const Strip = (props: { readonly onOpen: () => void }): JSX.Element => {
@@ -89,7 +79,12 @@ export function AgentView(props: AgentViewProps): JSX.Element {
   const { id } = props;
   const feed = createFeed(deck, id);
   onCleanup(feed.stop);
-  const wide = createWide();
+  const [wide, setWide] = createSignal(false);
+  const sizes = new ResizeObserver(([entry]) => {
+    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    setWide((entry?.contentRect.width ?? 0) >= WIDE_REM * rem);
+  });
+  onCleanup(() => sizes.disconnect());
   const [about, setAbout] = createSignal(false);
   const [over, setOver] = createSignal(false);
   let transcript: TranscriptHandle | undefined;
@@ -120,6 +115,7 @@ export function AgentView(props: AgentViewProps): JSX.Element {
 
   /** Escape stops what runs, a file dropped anywhere goes along: the whole view hears it. */
   const listen = (el: HTMLElement): void => {
+    sizes.observe(el);
     el.addEventListener('keydown', (event) => {
       const runs = ['working', 'asking', 'parked'].includes(session()?.state ?? '');
       if (event.key !== 'Escape' || event.defaultPrevented || !runs) return;

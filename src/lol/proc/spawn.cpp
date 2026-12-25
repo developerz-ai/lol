@@ -1,5 +1,6 @@
 #include "lol/proc/spawn.hpp"
 
+#include "lol/os/fd.hpp"
 #include "lol/os/process.hpp"
 
 #include <fcntl.h>
@@ -20,40 +21,19 @@ namespace {
 std::atomic<rlim_t> open_files{0};
 static_assert(std::atomic<rlim_t>::is_always_lock_free); // a forked child reads it
 
-// Both ends CLOEXEC, closed on scope exit.
-class Pipe {
-public:
-    Pipe() : error_(os::pipe2(fds_.data(), O_CLOEXEC) == 0 ? 0 : errno) {}
-
-    ~Pipe() {
-        close_write();
-        if (fds_[0] >= 0) {
-            ::close(fds_[0]);
-        }
-    }
-
-    Pipe(const Pipe&) = delete;
-    Pipe& operator=(const Pipe&) = delete;
-    Pipe(Pipe&&) = delete;
-    Pipe& operator=(Pipe&&) = delete;
-
-    [[nodiscard]] int error() const noexcept { return error_; }
-
-    [[nodiscard]] int read() const noexcept { return fds_[0]; }
-
-    [[nodiscard]] int write() const noexcept { return fds_[1]; }
-
-    void close_write() noexcept {
-        if (fds_[1] >= 0) {
-            ::close(fds_[1]);
-            fds_[1] = -1;
-        }
-    }
-
-private:
-    std::array<int, 2> fds_{-1, -1};
-    int error_;
+struct Pipe {
+    os::Fd read;
+    os::Fd write;
 };
+
+// Both ends CLOEXEC; or errno.
+std::expected<Pipe, int> make_pipe() {
+    std::array<int, 2> fds{-1, -1};
+    if (os::pipe2(fds.data(), O_CLOEXEC) != 0) {
+        return std::unexpected(errno);
+    }
+    return Pipe{.read = os::Fd{fds[0]}, .write = os::Fd{fds[1]}};
+}
 
 // Everything the child needs, laid out before the fork: lol has many threads, so between fork and
 // exec only async-signal-safe calls are allowed, and no allocation.
@@ -99,15 +79,21 @@ void close_all_but(std::array<int, 4> keep) noexcept {
 }
 
 [[noreturn]] void run_child(const ChildPlan& plan) noexcept {
-    (void)::setpgid(0, 0);
+    // Its own session, so its own group and no terminal: a prompt on /dev/tty (sudo, ssh) fails at
+    // once. In lol's session it would paint over the screen, then stop on SIGTTIN and stay so.
+    if (::setsid() < 0) {
+        ::_exit(127); // a fork leads no group, which is all that could refuse it
+    }
     // Until the exec, lol dying takes the child with it. EOF on `go` alone would not do: children
     // forked side by side hold copies of each other's pipes.
     if (!os::tether_until_exec() || ::getppid() != plan.parent) {
         ::_exit(127); // lol was gone before the call
     }
-    for (int sig = 1; sig < NSIG; ++sig) { // what lol ignores stays ignored, as after any exec
+    // What lol was started to ignore (nohup's SIGHUP) stays ignored, as after any exec. Not
+    // SIGPIPE, which lol ignores for itself: `yes | head -1` would never end.
+    for (int sig = 1; sig < NSIG; ++sig) {
         struct sigaction now{};
-        if (::sigaction(sig, nullptr, &now) == 0 && now.sa_handler != SIG_IGN) {
+        if (::sigaction(sig, nullptr, &now) == 0 && (now.sa_handler != SIG_IGN || sig == SIGPIPE)) {
             (void)::signal(sig, SIG_DFL);
         }
     }
@@ -170,10 +156,13 @@ void limit_open_files() noexcept {
 }
 
 std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
-    const Pipe go;
-    Pipe report;
-    if (go.error() != 0 || report.error() != 0) {
-        return std::unexpected(go.error() != 0 ? go.error() : report.error());
+    const auto go = make_pipe();
+    if (!go) {
+        return std::unexpected(go.error());
+    }
+    auto report = make_pipe();
+    if (!report) {
+        return std::unexpected(report.error());
     }
     const auto argv = pointers(program.argv);
     const auto envp = pointers(program.env);
@@ -189,8 +178,8 @@ std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
                              .mask = &blocked.before(),
                              .out = program.out,
                              .err = program.err,
-                             .go = go.read(),
-                             .report = report.write()};
+                             .go = go->read.get(),
+                             .report = report->write.get()};
         pid = ::fork();
         if (pid == 0) {
             run_child(plan);
@@ -200,16 +189,17 @@ std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch) {
     if (pid < 0) {
         return std::unexpected(fork_errno);
     }
-    (void)::setpgid(pid, pid); // the child does it too: the group is there for whoever comes first
+    // The group is there by the time the program runs: until then the child ends with lol alone,
+    // and from here a setpgid would keep it from its session.
     if (watch.started) {
         watch.started(pid);
     }
-    (void)!::write(go.write(), "", 1); // fits: the pipe is empty, and its read end open here
-    report.close_write();
+    (void)!::write(go->write.get(), "", 1); // fits: the pipe is empty, and its read end open here
+    report->write.reset();
     int child_errno = 0;
     ssize_t got = 0;
     do { // EOF at the exec
-        got = ::read(report.read(), &child_errno, sizeof child_errno);
+        got = ::read(report->read.get(), &child_errno, sizeof child_errno);
     } while (got < 0 && errno == EINTR);
     if (got != static_cast<ssize_t>(sizeof child_errno)) {
         return pid;

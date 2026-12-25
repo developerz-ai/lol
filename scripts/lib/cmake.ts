@@ -143,8 +143,7 @@ export const DEPS_RECORD = 'lol-deps.sha256';
 
 /**
  * The hash of what decides the vcpkg tree: vcpkg.json, vcpkg-configuration.json and every overlay
- * port file, each as `path NUL content NUL`, in byte order. bin/lib.sh's deps_hash computes the
- * same, so either script reads what the other wrote.
+ * port file, each as `path NUL content NUL`, in byte order.
  */
 export function dependencySet(root: string): string {
   const ports = join(root, 'vcpkg-ports');
@@ -234,12 +233,12 @@ export async function build(
   root: string,
   preset: string,
   targets: readonly string[] = [],
-  name = `${preset} build`,
+  { name = `${preset} build`, heavy = true }: { name?: string; heavy?: boolean } = {},
 ): Promise<void> {
   const target = targets.length === 0 ? [] : ['--target', ...targets];
   await steps.step(name, ['cmake', '--build', '--preset', preset, ...target, '--', '-k', '0'], {
     cwd: root,
-    heavy: true,
+    heavy,
     limitMs: BUILD_LIMIT_MS,
   });
 }

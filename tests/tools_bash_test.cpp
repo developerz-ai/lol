@@ -199,8 +199,59 @@ TEST_CASE("bash: a check piped into another command says how the check itself en
           "exit=0\ntwo\n[exit codes of the pipe: 3 0]");
     CHECK(output_of("./check.sh | tail -1 # seen \\") == "exit=0\ntwo"); // never a broken line
     CHECK(output_of("./check.sh") == "exit=3\none\ntwo"); // no pipe: its own code says it
-    CHECK(output_of("./check.sh | tail -1; true") == "exit=0\ntwo"); // the pipe is not the last
-    CHECK(output_of("false | echo hi") == "exit=0\nhi");             // no check: no word about it
+    CHECK(output_of("false | echo hi") == "exit=0\nhi");  // no check: no word about it
+}
+
+TEST_CASE("bash: a check with more commands behind it says how it ended, too", "[tools][bash]") {
+    // Seen in 10 of 33 runs of a suite: `npx jest | tail; git status`. The report then had it as
+    // `unknown`, under a green run.
+    lol::test::ToolHarness h;
+    h.services.bash.gate_commands = {"./check.sh"};
+    std::filesystem::permissions(put(h.dir, "check.sh", "#!/bin/sh\necho one\nexit ${1:-3}\n"),
+                                 std::filesystem::perms::owner_all);
+    const auto said = [&h](std::string c) {
+        const auto r = h.call(bash_tool(), cmd(std::move(c)));
+        INFO(r.content);
+        CHECK(r.content.starts_with("exit=0 ("));
+        const auto at = r.content.rfind("[exit codes");
+        return at == r.content.npos ? std::string("nothing") : r.content.substr(at);
+    };
+    CHECK(said("./check.sh 2>&1 | tail -1; true") == "[exit codes: check.sh 3 | tail 0; true 0]");
+    CHECK(said("./check.sh || true") == "[exit codes: check.sh 3 || true 0]");
+    CHECK(said("X=1 ./check.sh 0 | cat && A=2; false\ncat <<'EOF' | cat # both\nx; y\nEOF") ==
+          "[exit codes: check.sh 0 | cat 0 && A= 0; false 1; cat 0 | cat 0]");
+    // What did not run says so, whatever stands around it.
+    CHECK(said("false && ./check.sh | cat || true; ./check.sh 0; ls | cat | cat; true") ==
+          "[exit codes: false 1 && check.sh - | cat - || true 0; check.sh 0; ls 0 | cat 0 | cat 0; "
+          "true 0]");
+    CHECK(said("set -o pipefail; IFS=0; ./check.sh | cat || true; true") ==
+          "[exit codes: set 0; IFS= 0; check.sh 3 | cat 0 || true 0; true 0]");
+    // The next command still reads the codes of the pipe itself.
+    CHECK(h.call(bash_tool(), cmd("./check.sh | cat; echo \"${PIPESTATUS[0]}\"; true"))
+              .content.contains("\n3\n[exit codes: "));
+    // A cd still lasts, and the line's own code is the line's.
+    std::filesystem::create_directories(h.dir / "sub");
+    const auto red = h.call(bash_tool(), cmd("./check.sh; cd sub; false"));
+    CHECK(red.content.starts_with("exit=1 ("));
+    CHECK(red.content.ends_with("[exit codes: check.sh 3; cd 0; false 1]"));
+    CHECK(h.cwd.filename() == "sub");
+    (void)h.call(bash_tool(), cmd("cd .."));
+    // Stopped by `set -e`, the rest never ran.
+    CHECK(h.call(bash_tool(), cmd("set -e; ./check.sh 0; ./check.sh; true"))
+              .content.ends_with("[exit codes: set 0; check.sh 0; check.sh 3; true -]"));
+    // Nothing hidden, no check, or a line whose commands nobody can count before it runs.
+    for (const auto* const quiet : {"cd . && ./check.sh 0",
+                                    "true; ./check.sh 0",
+                                    "false; true",
+                                    "for i in 1 2; do ./check.sh; done; true",
+                                    "(./check.sh; true); true",
+                                    "f() { ./check.sh; }; f; true",
+                                    "eval './check.sh; true'; true",
+                                    "./check.sh & wait",
+                                    "echo $(./check.sh; true); true"}) {
+        CAPTURE(quiet);
+        CHECK(said(quiet) == "nothing");
+    }
 }
 
 TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][bash]") {

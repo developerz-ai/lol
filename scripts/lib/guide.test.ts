@@ -105,6 +105,26 @@ describe('the guide', () => {
     });
   }
 
+  test('trouble.md names only messages that lol or its installer prints', () => {
+    // As a user reads them: a string that goes on in the next line of the source is one.
+    const sources = [...new Bun.Glob('src/**/*.{cpp,hpp}').scanSync(root), 'install.sh']
+      .map(read)
+      .join('\n')
+      .replace(/"\s*\n\s*"/g, '');
+    const said = [...read('docs/guide/trouble.md').matchAll(/^\| (`.*?) \| /gm)]
+      .flatMap(([, cell = '']) => [...cell.matchAll(/`([^`/][^`]*)`/g)].map((m) => m[1] ?? ''))
+      .filter((message) => !message.startsWith('lol: ')); // the shell's own
+    // The longest run of words in it that is no name, number or url of the example.
+    const words = (message: string) =>
+      message
+        .replace(/\S*[$/.]\S*|modles|lol models|pid/g, '…')
+        .split(/[^a-z ,;-]+/i)
+        .map((part) => part.trim())
+        .reduce((a, b) => (b.length > a.length ? b : a), '');
+    expect(said.length).toBeGreaterThan(20);
+    expect(said.filter((message) => !sources.includes(words(message)))).toEqual([]);
+  });
+
   test('its scripts read only --json events that exist', () => {
     const contract = read('docs/idea/15-contracts.md');
     const events = new Set([...contract.matchAll(/^\{"t":"(\w+)"/gm)].map((m) => m[1]));

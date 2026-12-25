@@ -1,7 +1,10 @@
 // Plays the recorded run once when it comes into view; the button skips to the end or plays it
-// again. Without this script, or when the reader asked for less motion, the last screen stands.
+// again. The steps beside it (`data-at`: what stands in the line a step begins with) light up as it
+// passes them. Without this script, or when the reader asked for less motion, the last screen stands.
 (() => {
   const button = document.querySelector(".play");
+  const steps = [...document.querySelectorAll("[data-at]")];
+  const light = (now) => steps.forEach((step, n) => step.classList.toggle("now", n === now));
   let timer = 0;
   let stop = () => {};
   const play = (pressed) => {
@@ -14,12 +17,17 @@
     const live = document.createElement("span");
     live.className = "live";
     live.setAttribute("aria-hidden", "true");
+    // Measured once: the lines only hide, so nothing has to be laid out at every frame.
+    const tops = [...lines.map((line) => line.offsetTop), screen.firstChild.offsetHeight];
+    const starts = steps.map((step) => lines.findIndex((line) => line.textContent.includes(step.dataset.at)));
+    let seen = lines.length;
     screen.firstChild.append(live);
     screen.scrollLeft = 0;
     stop = () => {
       clearTimeout(timer);
       live.remove();
       for (const line of lines) line.style.opacity = "";
+      light(-1);
       button.textContent = "Play it again";
       stop = () => {};
     };
@@ -27,8 +35,10 @@
     const show = (i) => {
       if (i === frames.length) return stop();
       const [ms, shown, ...now] = frames[i];
-      lines.forEach((line, n) => (line.style.opacity = n < shown ? "" : 0));
-      live.style.transform = `translateY(${lines[shown]?.offsetTop ?? screen.firstChild.offsetHeight}px)`; // moved, not laid out again
+      while (seen > shown) lines[--seen].style.opacity = 0;
+      while (seen < shown) lines[seen++].style.opacity = "";
+      light(Math.max(0, starts.findLastIndex((at) => at < shown)));
+      live.style.transform = `translateY(${tops[shown]}px)`; // moved, not laid out again
       live.innerHTML = now.map((n) => rows[n]).join("\n");
       timer = setTimeout(show, ms, i + 1);
     };

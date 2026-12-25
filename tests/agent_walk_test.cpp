@@ -204,7 +204,6 @@ private:
                     walk.reported_.push_back(text.substr(9, text.find('\n') - 9)); // its file
                 }
             }
-            walk.closing_ = walk.closing_ || last_text(req).contains("Write the final report");
             co_return reply;
         }
 
@@ -611,7 +610,7 @@ private:
              "an Esc and nothing else ends a run as cancelled");
         must(agent_->spec().models == kModels, "the agent is left on another model");
         for (const auto& file : reported_) {
-            must(closing_ || end.report.contains(file), "the report on " + file + " is lost");
+            must(end.report.contains(file), "the report on " + file + " is lost");
         }
         const bool finished = end.status == Status::done || end.status == Status::met;
         const auto text = all_text(agent_->history());
@@ -677,7 +676,6 @@ private:
     std::size_t judged_ = 0;
     std::size_t reports_ = 0;
     std::vector<std::string> reported_; // the file each whole report of this run names
-    bool closing_ = false;              // a closing report stands for those before it
     Agent* agent_ = nullptr;
     std::int64_t window_ = 0;
     std::int64_t density_ = 1;
@@ -760,7 +758,6 @@ asio::awaitable<void> Walk::go() {
         const auto ask = std::format("ask-{}.", runs);
         note("run: " + ask);
         reported_.clear();
-        closing_ = false;
         after_run(co_await drive(agent, goal, ask, judged ? &judging : nullptr, observer));
     }
     // Nothing more comes: the last run reads all there is, answers it and ends.
@@ -771,7 +768,6 @@ asio::awaitable<void> Walk::go() {
     agent.clear_cancel();
     stopped_ = false;
     reported_.clear();
-    closing_ = false;
     note("the last run");
     const auto end =
         co_await drive(agent, goal, "the last ask", judged ? &judging : nullptr, observer);

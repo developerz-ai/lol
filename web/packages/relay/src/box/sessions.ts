@@ -3,7 +3,7 @@
 import type { Session, SessionState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
 import type { Notes, StartSession } from './port';
-import { type Meta, type Other, readMeta, type Seen, type SeenSession } from './probe';
+import { type Front, type Meta, type Other, readMeta, type Seen, type SeenSession } from './probe';
 import { parse, text } from './read';
 import common from './scripts/common.sh' with { type: 'text' };
 import into from './scripts/into.sh' with { type: 'text' };
@@ -55,6 +55,7 @@ export class Sessions {
   /** Bytes the box said about each. */
   readonly #sizes = new Map<string, number>();
   #seen = new Map<string, SeenSession>();
+  readonly #fronts = new Map<string, Front>();
   #others: readonly Other[] = [];
   /** What the page has of each, as text, so that only a change is told. */
   readonly #told = new Map<string, string>();
@@ -159,6 +160,14 @@ export class Sessions {
       case 'gone':
         this.#drop(what.id);
         return;
+      case 'front':
+        if (!this.#seen.has(what.id)) return;
+        this.#fronts.set(what.id, {
+          dir: what.dir ?? this.#fronts.get(what.id)?.dir ?? null,
+          runs: what.runs,
+        });
+        this.#tell(what.id);
+        return;
       case 'ready':
         this.#complete = true;
         if (this.#env.notes.get(ANEW) !== null) this.#moveOn();
@@ -234,6 +243,7 @@ export class Sessions {
       home: this.#home,
       note: notes.get(`note.${seen.id}`),
       mark: notes.get(`seen.${seen.id}`),
+      front: this.#fronts.get(seen.id),
     });
   }
 
@@ -252,6 +262,7 @@ export class Sessions {
   #drop(id: string): void {
     const { box, notes } = this.#env;
     this.#seen.delete(id);
+    this.#fronts.delete(id);
     this.#env.keep(-(this.#sizes.get(id) ?? 0));
     this.#sizes.delete(id);
     this.talk.forget(id);
@@ -396,30 +407,44 @@ export class Sessions {
       v: 1,
       kind,
       dir,
-      beside: input.beside === undefined ? null : this.#find(input.beside).id,
+      beside: input.beside === undefined ? null : this.#lolOf(input.beside),
       goal: line?.slice(0, GOAL_CHARS) ?? null,
       model,
       created: Date.now(),
     };
-    return this.#make(this.#newId(), meta, first);
+    return this.#make(this.#newId(), meta, first, this.#near(input.like));
   }
 
-  async #make(id: string, meta: Meta, line: string): Promise<Session> {
-    const { kind, dir, model } = meta;
+  /** What a shell opened beside this one stands beside: it goes with a lol, not with a shell. */
+  #lolOf(id: string): string | null {
+    const { id: local, meta } = this.#find(id);
+    return meta.kind === 'shell' ? meta.beside : local;
+  }
+
+  /** A session as session.sh wants it named, to begin where that one is. */
+  #near(like: string | undefined): string {
+    if (like === undefined) return '';
+    const name = otherName(like.slice(like.indexOf('.') + 1));
+    return name === null ? this.#find(like).id : `x-${name}`;
+  }
+
+  async #make(id: string, meta: Meta, line: string, like = ''): Promise<Session> {
+    const { kind, dir, model, ...rest } = meta;
     const limit = String(this.#env.limit());
-    const about = JSON.stringify(meta);
-    const ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit);
-    const session = this.#after(id, meta, ran);
+    const about = JSON.stringify({ ...rest, kind, model });
+    const ran = await this.#script('new', id, kind, dir, model ?? '', about, line, limit, like);
+    const made = { ...meta, dir: ran.out.slice(ran.out.indexOf('\n') + 1) };
+    const session = this.#after(id, made, ran);
     // Kept here as well while it waits, so it waits on also when the server is installed anew.
     if (session.state === 'queued') {
-      this.#env.notes.set(`queue.${id}`, JSON.stringify({ meta, line }));
+      this.#env.notes.set(`queue.${id}`, JSON.stringify({ meta: made, line }));
     }
     return session;
   }
 
   /** The session as it is after a start: the probe confirms it a moment later. */
   #after(id: string, meta: Meta, ran: Ran): Session {
-    const queued = ran.out.includes('queued');
+    const queued = ran.out.startsWith('queued');
     const said = ran.err === '' ? null : ran.err;
     const known = this.#seen.get(id);
     // The probe may have been quicker, and then it knows better.

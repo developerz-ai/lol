@@ -1,0 +1,32 @@
+/* The page of measurements. */
+.charts { display: grid; gap: 2rem 2.5rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); margin: 2rem 0 1rem; }
+figure { margin: 0; }
+figcaption { font-size: 0.925rem; }
+figcaption strong { display: block; }
+figure svg { display: block; width: 100%; font: 11px var(--sans); fill: var(--dim); }
+figure path { fill: none; }
+.grid { stroke: var(--rule); }
+.budget { stroke: var(--dim); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.line { stroke: var(--data); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.tick, .limit, .read, .to { text-anchor: end; }
+.read { font-size: 13px; font-weight: 600; fill: var(--ink); }
+.read .dim { font-size: 11px; font-weight: 400; fill: var(--dim); }
+.point rect { fill: transparent; }
+.point circle { fill: var(--data); stroke: var(--paper); stroke-width: 2; }
+.point .cross, .point .read { opacity: 0; }
+.cross { stroke: var(--dim); }
+.point:hover :is(.cross, .read) { opacity: 1; }
+figure svg:has(.point:hover) .now { opacity: 0; }
+.charts + .muted { max-width: 46rem; }
+.runs { font-variant-numeric: tabular-nums; }
+.runs :is(th, td) { white-space: nowrap; }
+.runs small { display: block; font-weight: 400; }
+/* The name of the release stays in sight while the numbers scroll by. */
+.runs th:first-child { position: sticky; left: 0; background: var(--paper); }
+
+@media (min-width: 48rem) {
+  figcaption { min-height: 4.9em; }
+}
+@media (width >= 60rem) {
+  .runs td:last-child { white-space: normal; font-size: 0.9em; }
+}

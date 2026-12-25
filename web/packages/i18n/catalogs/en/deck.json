@@ -82,8 +82,15 @@
   "justNow": "just now",
   "keep": "Keep it",
   "keys": {
+    "close": "Close the terminal",
+    "down": "Split down",
+    "grow": "Larger, smaller",
     "home": "All servers",
-    "session": "The first nine tasks",
+    "move": "To the pane on that side",
+    "panes": "Panes, also from inside a terminal",
+    "right": "Split to the right",
+    "session": "The first nine tasks and terminals",
+    "side": "Fold or show the sidebar",
     "title": "Keys"
   },
   "left": "{time} left",
@@ -106,7 +113,7 @@
     "title": "Waits for you"
   },
   "newTask": "New task",
-  "newTerminal": "Terminal",
+  "newTerminal": "New terminal",
   "noGoal": "no task yet",
   "notices": "Notices",
   "ofSteps": "{done} of {total}",
@@ -147,6 +154,15 @@
     "memory": "memory full"
   },
   "show": "Show",
+  "side": {
+    "fold": "Fold the sidebar",
+    "hide": "Fold {name}",
+    "on": "{what} on {name}",
+    "runs_one": "1 runs",
+    "runs_other": "{count} run",
+    "show": "Unfold {name}",
+    "unfold": "Show the sidebar"
+  },
   "state": {
     "asking": "asks you",
     "blocked": "stuck",
@@ -200,13 +216,17 @@
     "folder": "new task in this folder",
     "none": "Nothing fits “{typed}”.",
     "open": "Switch to a task, server or folder",
+    "pick": "New terminal on which server?",
     "placeholder": "Task, server or folder",
     "server": "server",
-    "short": "Switch"
+    "shell": "new terminal",
+    "short": "Switch",
+    "task": "new task"
   },
   "tab": "{name} · lol",
   "tabWaiting": "({waiting}) {name} · lol",
   "tasks": "Tasks",
+  "terminal": "Terminal",
   "unloaded": {
     "title": "This part of the page did not load.",
     "words": "Check the connection and try again. If it stays like this, load the page again."

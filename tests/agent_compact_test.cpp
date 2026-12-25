@@ -1416,6 +1416,8 @@ struct DearPrompt final : Model {
     int n = 0;
     std::vector<Asked> asked{};
     double usd = 0;
+    // The work goes on file by file: two are read, and the first is edited, so its text is stale.
+    bool edits = false;
 
     [[nodiscard]] std::string text(std::int64_t tokens) const {
         return std::string(static_cast<std::size_t>(static_cast<double>(tokens) * per_token), 't');
@@ -1464,12 +1466,23 @@ struct DearPrompt final : Model {
         tools.add("bash", [this](const auto& c, const auto&) {
             return ok(c, std::format("exit=0 (1 ms)\nrun {} {}", n, text(result)));
         });
+        tools.add("read", [this](const auto& c, const auto&) {
+            return ok(c, std::format("file {} {}", n, text(result)));
+        });
+        tools.add("edit", [](const auto& c, const auto&) { return ok(c, "ok: 1 edits"); });
         model.respond([this](const auto& req) -> FakeProvider::Reply {
             if (last_text(req).contains("SUMMARISE")) {
                 return say("SUMMARY " + text(summary));
             }
             if (++n > steps) {
                 return say("done");
+            }
+            if (edits) {
+                const bool change = n % 3 == 0;
+                const auto path = std::format("f{}.cpp", change ? n - 2 : n);
+                return calls({call(std::format("c{}", n),
+                                   change ? "edit" : "read",
+                                   {{"path", path}, {"why", text(300)}})});
             }
             const auto command = std::format("t {} {}", n, text(500));
             return calls({call(std::format("b{}", n), "bash", {{"command", command}})});
@@ -1550,6 +1563,30 @@ TEST_CASE("agent: it stays below a price step, and rewrites the cached prefix se
     CHECK(unaware->dear() > 20);
     CAPTURE(knows->usd, unaware->usd);
     CHECK(knows->usd * 3 < unaware->usd);
+}
+
+TEST_CASE("agent: a cut of the history is worth the cache that is written anew for it",
+          "[agent][compact]") {
+    // Failure first: the reads that an edit made stale were dropped first, and when that alone came
+    // out just under the threshold it was taken for enough. A run of 200 steps wrote 137,000 tokens
+    // anew to be rid of 6,000, and was over the threshold again four steps later.
+    DearPrompt r;
+    r.edits = true;
+    r.steps = 150;
+    r.run();
+    std::erase_if(r.asked, &DearPrompt::Asked::summary);
+    int cuts = 0;
+    for (std::size_t i = 1; i < r.asked.size(); ++i) {
+        const auto& last = r.asked[i - 1];
+        const auto& next = r.asked[i];
+        if (next.cached < last.tokens - 1) {
+            CAPTURE(i, last.tokens, next.tokens, next.cached);
+            ++cuts;
+            CHECK(next.tokens * 2 < last.tokens);
+        }
+    }
+    CHECK(cuts > 0);
+    CHECK(cuts <= 4);
 }
 
 TEST_CASE("agent: a run that ends at a price step loses next to nothing by compacting",
@@ -1650,6 +1687,66 @@ TEST_CASE("elision: a warm cache is not rewritten below the threshold", "[agent]
     cold.step = std::chrono::minutes{10};
     cold.run();
     CHECK(cold.elided());
+}
+
+TEST_CASE("elision: the next line and a resume know how warm the conversation still is",
+          "[agent][compact]") {
+    // Failure first: each line has an agent of its own, which took the conversation for cold since
+    // it had sent nothing itself: a cached history was written anew, a minute after the last line.
+    using Usage = lol::provider::Usage;
+    using std::chrono::minutes;
+
+    struct Case {
+        Usage last; // of the last reply
+        std::optional<minutes> ago;
+        bool elided;
+    };
+
+    const Usage marked{.cache_read = 60'000, .cache_write = 500};
+    const Usage for_an_hour{.cache_read = 60'000, .cache_write = 500, .cache_write_hour = 500};
+    const Usage by_itself{.in = 500, .cache_read = 60'000};
+    const auto c = GENERATE_COPY(Case{marked, minutes{1}, false},
+                                 Case{marked, minutes{6}, true}, // its marks last five minutes
+                                 Case{for_an_hour, minutes{40}, false},
+                                 Case{by_itself, minutes{40}, false}, // nobody says how long
+                                 Case{by_itself, minutes{61}, true},
+                                 Case{marked, std::nullopt, true}); // nobody knows
+    CAPTURE(c.last.cache_write, c.last.cache_write_hour, c.ago);
+    RereadRig rig;
+    Messages before{user_message("read a.cpp, five times")};
+    for (int i = 0; i < 5; ++i) {
+        const auto id = std::format("r{}", i);
+        before.push_back(calls({call(id, "read", {{"path", "a.cpp"}})}));
+        Message result;
+        result.role = lol::provider::Role::tool;
+        result.parts.emplace_back(
+            lol::provider::ToolResult{id, std::string(50'000, static_cast<char>('a' + i)), false});
+        before.push_back(std::move(result));
+    }
+    auto last = say("read");
+    last.usage = c.last;
+    before.push_back(std::move(last));
+    FakeProvider model;
+    model.push(say("done"));
+    run_async([&](auto ex) {
+        return [](auto ex2, FakeProvider& m, RereadRig& r, Messages h, auto age)
+                   -> asio::awaitable<void> {
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.window = 100'000;
+            spec.max_tokens = 2'000;
+            Agent agent(ex2, spec, Services{m, r.tools, r.obs, r.dir.path(), r.dir.path()});
+            // The hash of what stands before the conversation, as the agent before it had it.
+            Agent first(ex2, spec, Services{m, r.tools, r.obs, r.dir.path(), r.dir.path()});
+            (void)co_await first.compact_now();
+            REQUIRE(agent.restore(std::move(h), first.prefix(), age));
+            (void)co_await agent.run("and now?");
+        }(ex, model, rig, before, c.ago);
+    });
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 1);
+    CHECK(all_text(reqs[0].messages).contains("[superseded:") == c.elided);
+    CHECK(std::equal(before.begin(), before.end(), reqs[0].messages.begin()) == !c.elided);
 }
 
 TEST_CASE("summary: on the agent's model it sends the agent's tools, system and session",
@@ -1764,6 +1861,56 @@ TEST_CASE("summary: it reads the history as the vendor has it cached, not with r
         const bool as_sent = std::equal(last.begin(), last.end(), summary.begin());
         CHECK(as_sent == same); // another model has nothing cached: the shorter history is cheaper
     }
+}
+
+TEST_CASE("summary: the pictures of a cached conversation stay in it", "[agent][compact]") {
+    // Failure first: a model nobody says can see pictures had taken them all along, and only the
+    // summary's request left them out: it was read as new from the first of them on.
+    class Shots final : public Toolbox {
+    public:
+        [[nodiscard]] std::vector<lol::provider::ToolDef> defs() const override {
+            return {{"read", "read", boost::json::object{{"type", "object"}}}};
+        }
+
+        [[nodiscard]] bool parallel_safe(const lol::provider::ToolCall& /*c*/) const override {
+            return true;
+        }
+
+        asio::awaitable<CallOutcome> call(const lol::provider::ToolCall& c,
+                                          const CallContext& /*ctx*/) override {
+            CallOutcome out{.result = {c.id, "a picture", false}};
+            out.image = lol::provider::Image{.media_type = "image/png", .base64 = "AAAA"};
+            co_return out;
+        }
+    };
+
+    FakeProvider model;
+    Shots tools;
+    RecordingObserver obs;
+    const TempDir dir;
+    model.push(calls({call("r1", "read", {{"path", "a.png"}})}));
+    model.push(say("seen"));
+    model.push(say("SUMMARY"));
+    run_async([&](auto ex) {
+        return [](auto ex2, FakeProvider& m, Shots& t, RecordingObserver& o, const TempDir& d)
+                   -> asio::awaitable<void> {
+            Compactor compactor(m, "main", "SUMMARISE");
+            AgentSpec spec;
+            spec.models = {"main"};
+            Agent agent(
+                ex2,
+                spec,
+                Services{m, t, o, d.path(), d.path(), nullptr, nullptr, &compactor, nullptr});
+            (void)co_await agent.run("look at a.png");
+            REQUIRE(co_await agent.compact_now());
+        }(ex, model, tools, obs, dir);
+    });
+    const auto reqs = model.requests();
+    REQUIRE(reqs.size() == 3);
+    const auto& sent = reqs[1].messages;
+    const auto& summary = reqs[2].messages;
+    REQUIRE(last_text(summary).contains("SUMMARISE"));
+    CHECK(std::equal(sent.begin(), sent.end(), summary.begin()));
 }
 
 TEST_CASE("pins: the user's answers to `ask` survive a compaction without a summary",

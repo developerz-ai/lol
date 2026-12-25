@@ -158,40 +158,78 @@ std::vector<std::string> parse_generated(std::string_view check_attr_z) {
 
 namespace {
 
-// What the answer for one root was read from. Nested .gitattributes are not looked at: they decide
-// only whether vendored code counts as generated, and the next change of the index asks again.
-struct Stamps {
-    std::optional<FileStamp> index;
-    std::optional<FileStamp> attributes;
-    bool operator==(const Stamps&) const = default;
+// An answer, and the files it was read from as they were then. A `.gitattributes` inside a vendored
+// directory that git does not know yet is none of them: it counts once it is added.
+struct Answer {
+    std::vector<std::pair<std::filesystem::path, std::optional<FileStamp>>> read_from;
+    search::Tracked tracked;
+
+    [[nodiscard]] bool holds() const {
+        return std::ranges::all_of(
+            read_from, [](const auto& file) { return stamp_of(file.first) == file.second; });
+    }
 };
 
-// The last answers, each good while the index it was read from has not changed: git reads all of it
-// to answer, a third of a second of every search in a repository of 200,000 files.
+// The last answers, each good while what it was read from has not changed: git reads all of the
+// index to answer, a third of a second of every search in a repository of 200,000 files.
 class Answers {
 public:
-    std::shared_ptr<const search::Tracked> find(const std::filesystem::path& root,
-                                                const Stamps& now) {
+    std::shared_ptr<const Answer> find(const std::filesystem::path& root) {
         const std::scoped_lock lock(m_);
         const auto* const last = answers_.touch(root.native());
-        return last != nullptr && last->first == now ? last->second : nullptr;
+        return last != nullptr ? *last : nullptr;
     }
 
-    void keep(const std::filesystem::path& root,
-              const Stamps& read_from,
-              std::shared_ptr<const search::Tracked> tracked) {
+    void keep(const std::filesystem::path& root, std::shared_ptr<const Answer> answer) {
         const std::scoped_lock lock(m_);
-        answers_.put(root.native(), {read_from, std::move(tracked)});
+        answers_.put(root.native(), std::move(answer));
     }
 
 private:
     std::mutex m_;
-    Lru<std::pair<Stamps, std::shared_ptr<const search::Tracked>>> answers_{64};
+    Lru<std::shared_ptr<const Answer>> answers_{64};
 };
 
 Answers& answers() {
     static Answers all;
     return all;
+}
+
+// What is asked about: a directory or a file that goes when git calls all of its files generated.
+struct Probe {
+    std::string_view target;
+    std::span<const std::string_view> files;
+};
+
+// The `.gitattributes` that decide on `probes`, whether they are there or not: in each directory
+// from the top of the checkout down to a target, and those that git tracks below one.
+std::vector<std::filesystem::path> deciding(const std::vector<Probe>& probes,
+                                            const std::filesystem::path& root,
+                                            const std::filesystem::path& top) {
+    constexpr std::string_view kName = ".gitattributes";
+    std::vector<std::string> below;
+    for (const auto& probe : probes) {
+        const auto first = probe.files.front(); // in the target, or the target itself
+        for (auto slash = first.find('/'); slash <= probe.target.size();
+             slash = first.find('/', slash + 1)) {
+            below.push_back(std::format("{}/{}", first.substr(0, slash), kName));
+        }
+        for (const auto file : probe.files) {
+            if (file.substr(file.rfind('/') + 1) == kName) {
+                below.emplace_back(file);
+            }
+        }
+    }
+    sort_unique(below);
+    std::vector<std::filesystem::path> out;
+    for (auto dir = root; dir != top; dir = dir.parent_path()) {
+        out.push_back(dir / kName);
+    }
+    out.push_back(top / kName);
+    for (const auto& file : below) {
+        out.push_back(root / file);
+    }
+    return out;
 }
 
 } // namespace
@@ -202,11 +240,15 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
     if (top.empty()) {
         co_return nullptr; // outside a repo, and no git asked
     }
-    const Stamps stamps{.index = stamp_of(search::git_dir(top) / "index"),
-                        .attributes = stamp_of(top / ".gitattributes")}; // before git reads them
-    if (auto known = answers().find(root, stamps)) {
-        co_return known;
+    if (const auto last = answers().find(root); last && last->holds()) {
+        co_return std::shared_ptr<const search::Tracked>(last, &last->tracked);
     }
+    auto answer = std::make_shared<Answer>();
+    const auto read_from = [&answer](std::filesystem::path file) { // before git reads it
+        auto stamp = stamp_of(file);
+        answer->read_from.emplace_back(std::move(file), stamp);
+    };
+    read_from(search::git_dir(top) / "index");
     std::vector<std::string> args{"ls-files", "-z", "--"};
     for (const auto name : search::prunable_names()) {
         args.push_back(std::format(":(glob)**/{}/**", name));
@@ -220,7 +262,8 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
     if (!listed) {
         co_return nullptr; // outside a repo
     }
-    auto tracked = parse_tracked(*listed);
+    auto& tracked = answer->tracked;
+    tracked = parse_tracked(*listed);
     // Tracked but generated (vendored code, bundles): pruned all the same. A vendor dir goes only
     // when every tracked file below it is marked: one handwritten file keeps the whole dir in
     // the search. All are asked in one check-attr; `paths` is sorted, so each dir's files are one
@@ -228,12 +271,6 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
     std::vector<std::string_view> paths;
     fields(*listed, [&](std::string_view path) { paths.push_back(path); });
     std::ranges::sort(paths);
-
-    struct Probe {
-        std::string_view target; // the dir or file that goes when all its files are marked
-        std::span<const std::string_view> files; // its tracked files, in `paths`
-    };
-
     std::vector<Probe> probes;
     for (const auto& d : tracked.dirs) {
         const auto name = std::string_view(d).substr(d.rfind('/') + 1);
@@ -262,6 +299,7 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
         }
     }
     if (!ask.empty()) {
+        std::ranges::for_each(deciding(probes, root, top), read_from);
         std::vector<std::string> check{
             "check-attr", "-z", "--stdin", "linguist-generated", "linguist-vendored"};
         auto attrs = co_await git(std::move(check), root, ctx, std::move(ask));
@@ -278,15 +316,16 @@ tracked_prunables(std::filesystem::path root, const Ctx& ctx) {
                     gone.emplace_back(probe.target); // copied: target views into the lists below
                 }
             }
-            for (const auto& g : gone) {
-                std::erase(tracked.dirs, g);
-                std::erase(tracked.files, g);
-            }
+            std::ranges::sort(gone);
+            const auto goes = [&gone](const std::string& path) {
+                return std::ranges::binary_search(gone, path);
+            };
+            std::erase_if(tracked.dirs, goes);
+            std::erase_if(tracked.files, goes);
         }
     }
-    auto answer = std::make_shared<const search::Tracked>(std::move(tracked));
-    answers().keep(root, stamps, answer);
-    co_return answer;
+    answers().keep(root, answer);
+    co_return std::shared_ptr<const search::Tracked>(answer, &answer->tracked);
 }
 
 std::vector<IndexedFile> parse_ls_files_stage(std::string_view ls_files_s_z) {

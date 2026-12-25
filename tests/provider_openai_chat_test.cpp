@@ -239,6 +239,9 @@ TEST_CASE("chat decoder: a finish that says the vendor failed is no finish", "[p
     };
     CHECK(finish("insufficient_system_resource") == "error:502"); // DeepSeek
     CHECK(finish("model_context_window_exceeded") == "stop:max_tokens");
+    CHECK(finish("abort") == "error:502");              // vLLM: its engine was paused or went down
+    CHECK(finish("repetition") == "stop:max_tokens");   // vLLM: the model repeated itself
+    CHECK(finish("model_length") == "stop:max_tokens"); // Mistral
     CHECK(finish("sensitive") == "stop:refusal");
 }
 
@@ -285,6 +288,23 @@ TEST_CASE("chat encoder: every compat flag", "[provider][chat]") {
           "data:image/png;base64,AAA");
 }
 
+TEST_CASE("chat encoder: a result is named after its own call, where each reply numbers from 0",
+          "[provider][chat]") {
+    // Failure first: the second result had the name of the first reply's call.
+    Request req{.model = "m"};
+    for (const auto* name : {"read", "grep"}) {
+        req.messages.push_back(
+            Message{.role = Role::assistant, .parts = {ToolCall{.id = "call_0", .name = name}}});
+        req.messages.push_back(Message{
+            .role = Role::tool, .parts = {ToolResult{.call_id = "call_0", .content = "ok"}}});
+    }
+    Endpoint ep{.name = "vllm", .base_url = "http://localhost:8000/v1"};
+    ep.quirks.tool_result_name = true;
+    const auto body = boost::json::parse(encode_openai_chat(ep, req).body);
+    CHECK(body.at("messages").at(1).at("name") == "read");
+    CHECK(body.at("messages").at(3).at("name") == "grep");
+}
+
 TEST_CASE("chat encoder: user images use image_url parts; bad args go back verbatim",
           "[provider][chat]") {
     const auto ep = endpoint_for("vllm", "http://127.0.0.1:8000/v1");
@@ -329,6 +349,12 @@ TEST_CASE("chat decoder: cached tokens are split out of prompt_tokens", "[provid
         const auto lines = decode_fixture(Dialect::openai_chat, f);
         CHECK(std::ranges::find(lines, "usage:12/5/100/0") != lines.end());
     }
+}
+
+TEST_CASE("chat decoder: what Alibaba wrote to its cache is no plain input", "[provider][chat]") {
+    // Failure first: read as uncached input, a quarter under what is billed.
+    const auto lines = decode_fixture(Dialect::openai_chat, "dashscope/cache_write.sse");
+    CHECK(std::ranges::contains(lines, "usage:12/5/1024/1983"));
 }
 
 TEST_CASE("chat decoder: reasoning arrives as reasoning or reasoning_content", "[provider][chat]") {

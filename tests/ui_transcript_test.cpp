@@ -34,7 +34,7 @@ struct Run {
             rows.push_back(std::move(r));
         }
         screen.set_frame(std::move(rows));
-        screen.set_preview(std::vector<std::string>{std::string{text.pending()}});
+        screen.set_preview(text.preview());
     }
 
     // Advances time in 10 ms steps, ticking the screen like the app's 10 Hz timer would.

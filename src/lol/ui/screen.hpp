@@ -21,7 +21,7 @@
 // redrawn in place:
 //
 //   … scrollback (printed once, never touched again)
-//   preview   the open markdown block, raw (≤ 6 rows)
+//   preview   the open markdown block, as it will stand there
 //   ──────    rule        ┐ the prompt block, while the line editor runs; the editor (isocline)
 //   ❯ input               ┘ draws the input itself, the Screen only keeps room for it
 //   ──────    rule        ┐ the frame: flight map, status line, agent rows, queued messages
@@ -56,7 +56,14 @@ public:
     Sink& operator=(Sink&&) = delete;
     virtual ~Sink() = default;
 
+    // In order, and all of it in the end: what a terminal does not take now can wait.
     [[nodiscard]] virtual std::expected<void, Error> write(std::string_view bytes) = 0;
+
+    // Whether the terminal took all that was written; tries again with the rest of it.
+    [[nodiscard]] virtual std::expected<bool, Error> caught_up() { return true; }
+
+    // Waits until it did: before another writer has the terminal.
+    [[nodiscard]] virtual std::expected<void, Error> catch_up() { return {}; }
 
     // How large the terminal is right now; nullopt when it does not say.
     [[nodiscard]] virtual std::optional<Size> size() const { return std::nullopt; }
@@ -66,7 +73,15 @@ public:
     [[nodiscard]] virtual std::size_t taken() const { return 0; }
 };
 
-inline constexpr std::size_t kPreviewMaxRows = 6;
+// What a print is: lines that do not belong together have a blank row between them.
+enum class Voice : std::uint8_t {
+    plain, // brings its own
+    asked, // what the user entered: an event or a block right under it is the answer
+    event, // a row that says what happened: those that follow one another are one group
+    block, // rows that belong together: a list, a report
+    prose, // the start of a message
+    more,  // the rest of it
+};
 
 class Screen {
 public:
@@ -79,6 +94,9 @@ public:
         std::string prompt_marker = "❯ "; // what the line editor draws before the input
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
         bool asks = true; // the line editor hands on what the terminal answers (cursor_at)
+        // false: a terminal that knows no escape codes (`TERM=dumb`). It gets lines, one under the
+        // other: what is printed, a question and a picker, and none of what changes in place.
+        bool live = true;
         std::chrono::milliseconds min_frame{100};
         Links links{}; // of the lines in the scrollback
     };
@@ -102,13 +120,15 @@ public:
 
     // Appends lines to the scrollback, above the live area. Immediate (not rate-limited); before
     // open() they wait for it.
-    [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines);
+    [[nodiscard]] std::expected<void, Error> print(std::span<const std::string> lines,
+                                                   Voice voice = Voice::plain);
 
     // From now on `name` (`#12`) in a printed line is a link to `url`.
     void learn_link(std::string name, std::string url);
 
-    // Replaces the preview rows (the open markdown block); painted by the next tick().
-    void set_preview(std::span<const std::string> lines);
+    // Replaces the preview, what will be printed next in `voice` (the open markdown block);
+    // painted by the next tick(). Of a long one the last rows show.
+    void set_preview(std::span<const std::string> lines, Voice voice = Voice::plain);
 
     // Replaces the frame rows under the prompt; painted by the next tick(). An open list of
     // commands stands in place of all but the first `held`.
@@ -208,6 +228,14 @@ private:
     [[nodiscard]] std::size_t cursor_down() const;
     [[nodiscard]] std::size_t cursor_down_at(std::size_t cols) const;
     [[nodiscard]] std::expected<void, Error> emit(const std::string& bytes);
+    // Whether a blank row comes before `first`, printed next in `voice`.
+    [[nodiscard]] bool parted(Voice voice, std::string_view first) const;
+    // The rows the preview may take: the text above it stays in sight.
+    [[nodiscard]] std::size_t preview_most() const;
+    // For a terminal that is not live: lines under what is there, and the prompt again.
+    [[nodiscard]] std::expected<void, Error> append(std::span<const std::string> lines);
+    // The same with the frame's first `rows`, when they say something new: a count alone does not.
+    [[nodiscard]] std::expected<bool, Error> append_frame(std::size_t rows);
 
     mutable std::mutex mutex_;
     Sink& sink_;
@@ -223,6 +251,9 @@ private:
     bool over_other_ = false;
     std::size_t taken_ = 0;          // Sink::taken() at the last look
     std::vector<std::string> early_; // printed before open()
+    Voice last_ = Voice::plain;      // of the last print
+    bool blank_last_ = true;         // it ended in a blank row, or nothing is printed yet
+    std::string appended_;           // what append_frame() said last
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area

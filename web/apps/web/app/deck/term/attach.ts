@@ -1,6 +1,6 @@
 // One terminal of the page on one session. The store keeps it through a lost relay; this adds what
 // a person sees of that: the old screen stays until the new one is here, a server that went away
-// is waited for, and a shell that ended says so and can be opened again.
+// is waited for, a shell somebody left is over at once, and one that broke says so.
 import type { Problem } from '@web/protocol';
 import type { TermHandle, TermSink } from '../store/types';
 
@@ -9,8 +9,10 @@ export type AttachState =
   | { readonly at: 'live' }
   /** The way to the server is broken; it comes back by itself. */
   | { readonly at: 'lost' }
-  /** The shell ended, or could not be opened. */
-  | { readonly at: 'ended'; readonly why: Problem | null };
+  /** The shell broke, or could not be opened. `code`: what it ended with. */
+  | { readonly at: 'ended'; readonly why: Problem | null; readonly code: number | null }
+  /** Somebody left it, here or elsewhere: nothing to read, nothing to do. */
+  | { readonly at: 'left' };
 
 export interface Size {
   readonly cols: number;
@@ -43,7 +45,7 @@ export interface Attached {
   type(text: string): void;
   /** Whether relay and server can be reached. */
   way(open: boolean): void;
-  /** Opens it anew after it ended. */
+  /** Opens it anew after it ended, or now in place of after the pause. */
   again(): void;
   dispose(): void;
 }
@@ -52,6 +54,9 @@ export interface Attached {
 const RETRY_MS = 2000;
 /** Long enough to have been at another device. */
 const PAUSE_MS = 5000;
+/** A shell that ends this soon after Enter or Ctrl-D was told to, whatever its code is. */
+const TOLD_MS = 3000;
+const TELLS = /[\r\n\x04]$/;
 
 export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {
   let size: Size | null = null;
@@ -65,9 +70,18 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
   let callOff = (): void => {};
   let paused = true;
   let unpause = (): void => {};
+  let told = false;
+  let untell = (): void => {};
 
   const claim = (): void => {
     if (size !== null) handle?.size(size.cols, size.rows);
+  };
+
+  const over = (why: Problem | undefined, code: number | undefined): void => {
+    ended = true;
+    // The code of a shell is that of its last command: after `exit` it is nobody's failure.
+    if (why === undefined && (code === undefined || code === 0 || told)) onState({ at: 'left' });
+    else onState({ at: 'ended', why: why ?? null, code: code ?? null });
   };
 
   const start = (): void => {
@@ -89,17 +103,14 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         written = true;
         paper.write(bytes, drawn);
       },
-      end(why) {
+      end(why, code) {
         if (mine !== turn) return;
         turn += 1;
         handle = null;
         if (why?.code === 'offline') {
           onState({ at: 'lost' });
           callOff = later(start, RETRY_MS);
-        } else {
-          ended = true;
-          onState({ at: 'ended', why: why ?? null });
-        }
+        } else over(why, code);
       },
     });
     // A refusal may have come before the handle did.
@@ -122,7 +133,17 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
         paused = true;
       }, PAUSE_MS);
     },
-    type: (text) => handle?.write(text),
+    type(text) {
+      if (handle === null) return;
+      untell();
+      told = TELLS.test(text);
+      if (told) {
+        untell = later(() => {
+          told = false;
+        }, TOLD_MS);
+      }
+      handle.write(text);
+    },
     way(now) {
       if (now === way) return;
       way = now;
@@ -131,7 +152,6 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       else if (handle === null) start();
     },
     again() {
-      if (!ended) return;
       ended = false;
       start();
     },
@@ -140,6 +160,7 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       ended = true;
       callOff();
       unpause();
+      untell();
       handle?.close();
       handle = null;
     },

@@ -169,7 +169,7 @@ TEST_CASE("ui screen: what the mouse copies in tmux is what was written", "[ui][
         MarkdownStream stream{80, style};
         for (std::size_t i = 0; i < reply.size(); i += 9) {
             const auto lines = stream.feed(std::string_view{reply}.substr(i, 9));
-            screen.set_preview(std::vector<std::string>{std::string{stream.pending()}});
+            screen.set_preview(stream.preview());
             REQUIRE(screen.print(lines));
             REQUIRE(screen.paint_now());
         }

@@ -65,6 +65,16 @@ struct EditFact {
 [[nodiscard]] std::optional<EditFact> edit_fact(const provider::ToolCall& call,
                                                 const provider::ToolResult& result);
 
+// The same for each file, those of a replace over many (`edit {paths}`) by name: the lines of all
+// are at the first, as the call counts them together. Of more than it names, the glob stands for
+// the rest.
+[[nodiscard]] std::vector<EditFact> edited_files(const provider::ToolCall& call,
+                                                 const provider::ToolResult& result);
+
+// A person sees the file as a page, or on one: markup, a style, a component, a script that is
+// served as it is. Not a test's, nor a document's.
+[[nodiscard]] bool on_a_page(std::string_view path);
+
 // `make test 2>&1` → `make test`: where the output went is no part of the command's name.
 [[nodiscard]] std::string without_redirects(std::string_view command);
 

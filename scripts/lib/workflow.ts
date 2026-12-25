@@ -10,6 +10,8 @@ export interface Leg {
   readonly args: readonly string[];
   /** LOL_TIDY_SHARD, "1/1" when the leg has none. */
   readonly shard: string;
+  /** LOL_TEST_PART, the part of the unit tests' files it builds and runs; "1/1" is all of them. */
+  readonly part: string;
   /** `nightly: true`: not on a PR or a push to main (scripts/lib/ci-scope.ts). */
   readonly nightly: boolean;
 }
@@ -22,7 +24,7 @@ export interface WebLeg {
 }
 
 const LEG = /^\s+- \{ (.*) \}\s*$/;
-const PAIR = /(name|cc|cxx|args|shard|nightly): ("[^"]*"|[^,]*)/g;
+const PAIR = /(name|cc|cxx|args|shard|part|nightly): ("[^"]*"|[^,]*)/g;
 
 export function parseLegs(workflow: string): Leg[] {
   const legs: Leg[] = [];
@@ -40,6 +42,7 @@ export function parseLegs(workflow: string): Leg[] {
       cxx: fields.get('cxx') ?? '',
       args: args === '' ? [] : args.split(/\s+/),
       shard: fields.get('shard') ?? '1/1',
+      part: fields.get('part') ?? '1/1',
       nightly: fields.get('nightly') === 'true',
     });
   }

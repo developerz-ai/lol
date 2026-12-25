@@ -1,7 +1,7 @@
 // The line to one box: a connection that is kept, comes back after a loss, and has room for as many
 // channels as are asked for (sshd allows ten per connection, so more connections are opened then).
 import type { Problem } from '@web/protocol';
-import type { Client, ClientChannel } from 'ssh2';
+import type { ClientChannel } from 'ssh2';
 import { problemIn, refuse } from '../../problem';
 import { afterMark, BOOT, ptyCommand, scriptBytes } from './command';
 import { connect, type Failure, type Opened } from './connect';
@@ -101,13 +101,21 @@ export interface PipeSink {
   readonly quiet?: true;
 }
 
-interface Trunk {
-  readonly client: Client;
+interface Trunk extends Pick<Opened, 'client' | 'hangUp'> {
   used: number;
   room: number;
   idle?: ReturnType<typeof setTimeout>;
 }
 
+interface ChannelOptions {
+  readonly pty?: { readonly cols: number; readonly rows: number };
+  /** This connection and no other. */
+  readonly on?: Trunk;
+  /** For the server to open it. */
+  readonly timeoutMs?: number;
+}
+
+const LATE = () => refuse('timeout', 'The server took too long to answer.');
 const OFFLINE = () => refuse('offline', 'The server is not connected right now.');
 
 export class Line {
@@ -154,6 +162,7 @@ export class Line {
   letGo(why: Problem): void {
     if (!this.up) return;
     this.#drop();
+    this.#forgive();
     this.#tries = Math.max(this.#tries, LOUD_TRIES);
     this.#events.down(why, false);
     this.#again(this.#turn);
@@ -166,9 +175,9 @@ export class Line {
     const trunks = this.#trunks;
     this.#trunks = [];
     this.#leashed.clear();
-    for (const { client, idle } of trunks) {
+    for (const { hangUp, idle } of trunks) {
       clearTimeout(idle);
-      client.end();
+      hangUp();
     }
   }
 
@@ -211,7 +220,7 @@ export class Line {
   async #connect(turn: number, given: OpenWith = {}): Promise<void> {
     const dialed = await this.#dial(given);
     if (turn !== this.#turn) {
-      if ('opened' in dialed) dialed.opened.client.end();
+      if ('opened' in dialed) dialed.opened.hangUp();
       return;
     }
     if ('failure' in dialed) {
@@ -223,10 +232,10 @@ export class Line {
       if (!ends && turn === this.#turn) this.#again(turn);
       return;
     }
-    const { client, hostKey, by } = dialed.opened;
+    const { hostKey, by } = dialed.opened;
     this.#target.pin(hostKey);
     this.#since = performance.now();
-    this.#hold(client, turn, true);
+    this.#hold(dialed.opened, turn, true);
     this.#still = setInterval(() => {
       // why: not a read; it tells the scripts over there that this end still lives
       for (const channel of this.#leashed) channel.write('\n');
@@ -240,8 +249,13 @@ export class Line {
     this.#retry = setTimeout(() => void this.#connect(turn), pause * 1000);
   }
 
-  #hold(client: Client, turn: number, first: boolean): Trunk {
-    const trunk: Trunk = { client, used: 0, room: CHANNELS };
+  /** One that drops again at once is a server in trouble: the pauses go on growing. */
+  #forgive(): void {
+    if (performance.now() - this.#since > STEADY_MS) this.#tries = 0;
+  }
+
+  #hold({ client, hangUp }: Opened, turn: number, first: boolean): Trunk {
+    const trunk: Trunk = { client, hangUp, used: 0, room: CHANNELS };
     this.#trunks.push(trunk);
     client.on('error', () => undefined); // 'close' follows and is what counts
     client.on('close', () => {
@@ -249,8 +263,7 @@ export class Line {
       this.#trunks = this.#trunks.filter((other) => other !== trunk);
       if (!first || turn !== this.#turn) return;
       this.#drop();
-      // One that drops again at once is a server in trouble: the pauses go on growing.
-      if (performance.now() - this.#since > STEADY_MS) this.#tries = 0;
+      this.#forgive();
       this.#events.down(
         { code: 'offline', message: 'The connection to the server was lost.' },
         false,
@@ -278,10 +291,10 @@ export class Line {
       throw refuse(code, message, fix);
     }
     if (turn !== this.#turn) {
-      dialed.opened.client.end();
+      dialed.opened.hangUp();
       throw OFFLINE();
     }
-    return this.#hold(dialed.opened.client, turn, false);
+    return this.#hold(dialed.opened, turn, false);
   }
 
   /** Runs a script on a connection made for it, so signed in with the key there is now. */
@@ -291,15 +304,14 @@ export class Line {
     try {
       return await this.#run(script, options, trunk);
     } finally {
-      trunk.client.end();
+      trunk.hangUp();
     }
   }
 
   /** A channel for `command`, on a connection that has room for it. */
   async #channel(
     command: string,
-    pty?: { readonly cols: number; readonly rows: number },
-    on?: Trunk,
+    { pty, on, timeoutMs = RUN_TIMEOUT_MS }: ChannelOptions = {},
   ): Promise<ClientChannel> {
     for (;;) {
       if (!this.up) throw OFFLINE();
@@ -313,20 +325,33 @@ export class Line {
       }
       trunk.used += 1;
       clearTimeout(trunk.idle);
-      const channel = await new Promise<ClientChannel | 'full' | 'lost'>((resolve) => {
+      const channel = await new Promise<ClientChannel | 'full' | 'lost' | 'late'>((resolve) => {
+        let late = false;
+        const timer = setTimeout(() => {
+          late = true;
+          resolve('late');
+        }, timeoutMs);
         const options =
           pty === undefined
             ? {}
             : { pty: { term: 'xterm-256color', cols: pty.cols, rows: pty.rows } };
         try {
           trunk.client.exec(command, options, (error, opened) => {
-            if (error === undefined || error === null) return resolve(opened);
-            resolve('reason' in error ? 'full' : 'lost');
+            clearTimeout(timer);
+            if (error) return resolve('reason' in error ? 'full' : 'lost');
+            if (!late) return resolve(opened);
+            opened.on('close', () => {
+              trunk.used -= 1;
+            });
+            opened.close();
           });
         } catch {
+          clearTimeout(timer);
           resolve('lost'); // ssh2 throws for a socket that has just closed
         }
       });
+      // Its place stays taken: the server may still open it.
+      if (channel === 'late') throw LATE();
       if (channel === 'lost') {
         trunk.used -= 1;
         throw OFFLINE();
@@ -346,8 +371,9 @@ export class Line {
       }
       channel.on('close', () => {
         trunk.used -= 1;
-        if (trunk.used > 0 || trunk === this.#trunks[0]) return;
-        trunk.idle = setTimeout(() => trunk.client.end(), SPARE_IDLE_MS);
+        // Only a spare one that is still there: the channels of one that was cut close after it.
+        if (trunk.used > 0 || this.#trunks.indexOf(trunk) < 1) return;
+        trunk.idle = setTimeout(trunk.hangUp, SPARE_IDLE_MS);
       });
       return channel;
     }
@@ -359,7 +385,11 @@ export class Line {
   }
 
   async #run(script: string, options: RunOptions, on?: Trunk): Promise<Ran> {
-    const channel = await this.#channel(BOOT, undefined, on);
+    const timeoutMs = options.timeoutMs ?? RUN_TIMEOUT_MS;
+    const channel = await this.#channel(BOOT, {
+      ...(on === undefined ? {} : { on }),
+      timeoutMs: Math.min(timeoutMs, RUN_TIMEOUT_MS),
+    });
     return new Promise((resolve, reject) => {
       const out: Buffer[] = [];
       const err: Buffer[] = [];
@@ -370,10 +400,7 @@ export class Line {
         channel.close();
         reject(error);
       };
-      const timer = setTimeout(
-        () => stop(refuse('timeout', 'The server took too long to answer.')),
-        options.timeoutMs ?? RUN_TIMEOUT_MS,
-      );
+      const timer = setTimeout(() => stop(LATE()), timeoutMs);
       const keep = (into: Buffer[]) => (bytes: Buffer) => {
         size += bytes.length;
         if (size > (options.max ?? MAX_OUTPUT))
@@ -446,7 +473,7 @@ export class Line {
     args: readonly string[],
     size: { readonly cols: number; readonly rows: number },
   ): Promise<ClientChannel> {
-    return this.#channel(ptyCommand(script, args), size);
+    return this.#channel(ptyCommand(script, args), { pty: size });
   }
 }
 

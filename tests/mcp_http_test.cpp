@@ -255,6 +255,34 @@ TEST_CASE("mcp http: a short token echoed in a JSON-RPC error is not forwarded",
     CHECK(said.find("xyz") == std::string::npos);
 }
 
+TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mcp]") {
+    boost::asio::io_context io;
+    FakeHttp http;
+    http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+                               -> std::expected<lol::tools::web::HttpResponse, std::string> {
+        const auto sent = boost::json::parse(req.body);
+        lol::tools::web::HttpResponse r;
+        r.status = 200;
+        r.headers = {{"Content-Type", "application/json"}};
+        r.body = boost::json::serialize(boost::json::object{
+            {"jsonrpc", "2.0"},
+            {"id", sent.at("id")},
+            {"error",
+             {{"code", -32602},
+              {"message", "Invalid arguments for tool get_issue: owner is required, not longtoken"}}}});
+        return r;
+    });
+    auto c = http_config();
+    c.headers = {{"Authorization", "Bearer longtoken"}};
+    Client client(start_http(http, c));
+    const auto got = lol::test::run(
+        io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
+    REQUIRE_FALSE(got);
+    // "server error -32602: tools/call" left the agent to guess.
+    CHECK(describe(got.error()) == "server error -32602: tools/call: Invalid arguments for tool "
+                                   "get_issue: owner is required, not [redacted]");
+}
+
 TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {
     boost::asio::io_context io;
     FakeHttp http;

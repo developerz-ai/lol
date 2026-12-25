@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { run } from './exec';
 import { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
 import { ctestResult, Digest, digestFile, parseCcacheStats, Steps, timeLimited } from './log';
@@ -182,6 +183,26 @@ describe('Steps', () => {
     const began = performance.now();
     expect(await code('1s', 'sh', '-c', 'trap "" TERM; sleep 9 & wait; sleep 9')).toBe(137);
     expect(performance.now() - began).toBeLessThan(6000);
+  });
+
+  test('a step in a terminal shows how far it is, then leaves one line; to a pipe it is silent', async () => {
+    const said = async (columns: number): Promise<string> => {
+      const text: string[] = [];
+      const s = new Steps({
+        script: 'bin/t',
+        root,
+        run,
+        env: { LOL_LOGS: join(root, 'progress') },
+        write: (t) => text.push(t),
+        columns,
+      });
+      await s.step('build', ['sh', '-c', 'echo "[1/2] a.cpp"; sleep 0.4; echo "[2/2] b.cpp"']);
+      return text.join('');
+    };
+    const drawn = (await said(80)).replaceAll('\r\x1b[K', '<');
+    expect(drawn).toMatch(/^< {2}build 0s · \[1\/2\] a\.cpp.*< {2}build 0s\n$/);
+    expect(await said(0)).toBe('');
+    expect(readFileSync(join(root, 'progress/01-build.log'), 'utf8')).toContain('[2/2] b.cpp');
   });
 
   test('a step cut by Ctrl-C says nothing of red: main prints "interrupted" alone', async () => {

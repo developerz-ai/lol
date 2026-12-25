@@ -80,7 +80,7 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
         const auto r = http.get(api.url("/repos/o/lol/releases/latest"), kLimit);
         REQUIRE(!r.has_value());
         CHECK(r.error().message == "GitHub API rate limit reached");
-        CHECK(r.error().fix == "export GITHUB_TOKEN=<token>");
+        CHECK(r.error().fix == "wait an hour, or: GITHUB_TOKEN=$(gh auth token) lol update");
     }
     SECTION("errors never show a URL's credentials") {
         const auto cdn = serving(f.ca, http_response(500, "oops"));

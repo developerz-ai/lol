@@ -1,0 +1,4 @@
+HTTP/1.1 403 Forbidden
+content-type: application/json
+
+{"error":{"message":"Provider returned error","code":403,"metadata":{"raw":"{\"error\":{\"code\":\"1301\",\"message\":\"System detected potentially unsafe or sensitive content in input or generation.\"}}","provider_name":"Z.AI","error_type":"content_policy_violation"}}}

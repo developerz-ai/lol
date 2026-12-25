@@ -97,9 +97,15 @@ struct ClientOptions {
     // Empty = the kernel's; tests pass a fake.
     std::function<std::chrono::nanoseconds()> since_boot{};
     std::size_t max_idle_per_host = 8;
-    // Below the keep-alive timeout of common servers and proxies (often 30-60 s): a socket idle
-    // longer is likely closed on the far side, so it is dropped rather than reused.
+    // How long a connection may have been idle, or as long as the server says in Keep-Alive, less a
+    // second, when that is shorter. A request that is never sent twice gets none that
+    // was for longer than this, below the keep-alive of common servers (25 s and more): one closed
+    // in the moment it is written to would lose the request.
     std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{20}};
+    // Any other request gets one idle for as long as this, if the peer answered the kernel's last
+    // question (os::last_heard) and the machine did not sleep since. Most model APIs keep an idle
+    // connection for 200 to 400 s; a new one costs three round trips where this costs one.
+    std::chrono::milliseconds pool_idle_most{std::chrono::minutes{4}};
     // After Next::done the end of the body may be a packet away (OpenRouter: 0.1 to 1.6 ms after
     // `data: [DONE]`), and a new connection costs two round trips or more. An origin that lets the
     // wait run out once is not waited for again by this client.

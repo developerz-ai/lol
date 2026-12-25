@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <format>
 #include <fstream>
@@ -25,8 +26,10 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 using namespace lol::app;
 using namespace lol::app::test;
@@ -1002,6 +1005,46 @@ TEST_CASE("app: a worker that waits for another lol's setup of its worktree hold
     pool.join();
 }
 
+TEST_CASE("app: whoever ends what lol started is told of what makes a worker's worktree ready",
+          "[app][worktree][concurrency]") {
+    Pruning p;
+    write_file(p.dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n");
+    const auto sub = p.dir.path() / "subrepo";
+    std::filesystem::create_directories(sub);
+    p.git.git(sub, {"init", "-q", "-b", "main"});
+    write_file(sub / "s.txt", "from the submodule\n");
+    p.git.git(sub, {"add", "-A"});
+    p.git.git(sub, {"commit", "-q", "-m", "s"});
+    write_file(p.root / "CLAUDE.md", "## Commands\n```\ntrue   # setup\n```\n");
+    p.git.git(p.root, {"submodule", "add", "-q", sub.string(), "sub"});
+    p.git.git(p.root, {"add", "-A"});
+    p.git.git(p.root, {"commit", "-q", "-m", "sub"});
+    // One that is done without: this process's own git may not clone from a path.
+    p.git.git(p.root, {"config", "submodule.sub.update", "none"});
+
+    boost::asio::io_context io;
+    boost::asio::thread_pool pool{2};
+    std::vector<std::string> started;
+    std::vector<std::uint64_t> ended;
+    const lol::tools::SpawnHooks hooks{
+        .on_spawn =
+            [&started](pid_t /*pgid*/, std::string_view cmd) {
+                started.emplace_back(cmd);
+                return started.size();
+            },
+        .on_exit = [&ended](std::uint64_t token) { ended.push_back(token); }};
+    GitWorktrees trees{p.root, p.git.runner(), pool.get_executor(), nullptr, nullptr, hooks};
+    // Failure first: nobody was told, so after a kill -9 of lol all they had started ran on.
+    for (int i = 0; i < 2; ++i) { // the second time all is there
+        const auto lease = lol::test::run(io, trees.open("x"));
+        INFO((lease ? std::string{} : lease.error()));
+        REQUIRE(lease.has_value());
+        CHECK(started == std::vector<std::string>{"git", "sh"});
+        CHECK(ended == std::vector<std::uint64_t>{1, 2});
+    }
+    pool.join();
+}
+
 TEST_CASE("app: a worktree opened from inside another is the main checkout's, never nested",
           "[app][worktree]") {
     Pruning p;
@@ -1219,7 +1262,7 @@ TEST_CASE("app: a failed submodule checkout fails the open with the fix and keep
     REQUIRE(std::filesystem::exists(path / "README.md"));
     CHECK(git.git(root, {"worktree", "list"}).contains(path.string()));
 
-    // Work another open put there meanwhile is never touched; the fix fills the submodule.
+    // Work another open put there meanwhile is never touched; what was missing comes.
     write_file(path / "notes.txt", "mine\n");
     std::filesystem::rename(away, sub);
     const auto again = ensure_worktree(root, "wt", git.runner(), git.runner());
@@ -1227,7 +1270,7 @@ TEST_CASE("app: a failed submodule checkout fails the open with the fix and keep
     REQUIRE(again.has_value());
     CHECK_FALSE(again->created);
     CHECK(slurp(path / "notes.txt") == "mine\n");
-    git.git(path, {"submodule", "update", "-q", "--init", "--recursive"});
+    // Failure first: given out with sub/ empty, and not a word.
     CHECK(slurp(path / "sub/s.txt") == "from the submodule\n");
 }
 

@@ -249,6 +249,64 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
     CHECK_FALSE(os::start_time(child.pid()));
 }
 
+TEST_CASE("os: a group and a session are who is in them, zombies too, and nobody else", "[os]") {
+    const Forked other([] { ::pause(); }); // in this process's group and session
+    std::array<int, 2> ready{-1, -1};
+    REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
+    os::Fd told{ready[0]};
+    os::Fd tell{ready[1]};
+    const Forked leader([&] {
+        ::setsid();
+        if (::fork() == 0) { // the session's, in a group of its own
+            ::setpgid(0, 0);
+            const pid_t self = ::getpid();
+            (void)!::write(tell.get(), &self, sizeof self);
+            ::pause();
+            ::_exit(0);
+        }
+        ::_exit(0); // a zombie from here on
+    });
+    pid_t member = 0;
+    REQUIRE(::read(told.get(), &member, sizeof member) == static_cast<ssize_t>(sizeof member));
+    siginfo_t info{};
+    REQUIRE(::waitid(P_PID, static_cast<id_t>(leader.pid()), &info, WEXITED | WNOWAIT) == 0);
+
+    const auto group = os::group_of(leader.pid());
+    REQUIRE(group.size() == 1);
+    REQUIRE(group.contains(leader.pid()));
+    CHECK(group.at(leader.pid()).zombie);
+
+    const auto session = os::session_of(leader.pid());
+    CHECK(session.size() == 2);
+    REQUIRE(session.contains(member));
+    CHECK(session.at(member).pgrp == member);
+    CHECK_FALSE(session.at(member).zombie);
+    CHECK(session.contains(leader.pid()));
+    ::kill(member, SIGKILL);
+
+    CHECK(os::group_of(::getpgrp()).contains(other.pid()));
+    CHECK(os::session_of(::getsid(0)).contains(other.pid()));
+}
+
+TEST_CASE("os: a process has the name of the program it runs", "[os]") {
+    // Until its exec it has this one's.
+    const Forked child([] {
+        ::setsid();
+        ::execlp("sleep", "sleep", "100", nullptr);
+    });
+    const auto named = [&](const std::map<pid_t, os::Process>& found) {
+        const auto it = found.find(child.pid());
+        return it == found.end() ? std::string{} : it->second.name;
+    };
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (named(os::session_of(child.pid())) != "sleep" &&
+           std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(named(os::session_of(child.pid())) == "sleep");
+    CHECK(named(os::processes()) == "sleep");
+}
+
 TEST_CASE("os: what an ended child used counts until somebody waits for it", "[os]") {
     // Not counted on macOS, a command whose child had just ended seemed to have worked less.
     Forked child([] {
@@ -330,6 +388,37 @@ TEST_CASE("os: the time since boot goes on, and is no less than the time awake",
     CHECK(first >= awake - 1s);
     std::this_thread::sleep_for(2ms);
     CHECK(os::since_boot() - first >= 2ms);
+}
+
+TEST_CASE("os: a peer that closed is told from one that only wrote, and when it was last heard",
+          "[os]") {
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto [server, port] = listener(AF_INET, v4, &sockaddr_in::sin_port);
+    REQUIRE(server);
+    v4.sin_port = htons(static_cast<in_port_t>(port));
+    const os::Fd client{::socket(AF_INET, SOCK_STREAM, 0)};
+    // NOLINTNEXTLINE(*-reinterpret-cast): BSD sockets
+    REQUIRE(::connect(client.get(), reinterpret_cast<const sockaddr*>(&v4), sizeof v4) == 0);
+    os::Fd peer{::accept(server.get(), nullptr, nullptr)};
+    REQUIRE(peer);
+    CHECK_FALSE(os::peer_closed(client.get()));
+    REQUIRE(::write(peer.get(), "x", 1) == 1);
+    REQUIRE(readable_within(client.get(), 5000));
+    CHECK_FALSE(os::peer_closed(client.get()));
+#if defined(__linux__)
+    REQUIRE(os::last_heard(client.get()).has_value());
+    CHECK(os::last_heard(client.get()) < 5s);
+#else
+    CHECK_FALSE(os::last_heard(client.get()));
+#endif
+    peer.reset(); // what it wrote is still unread
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (!os::peer_closed(client.get()) && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(os::peer_closed(client.get()));
 }
 
 TEST_CASE("os: a connection is asked whether its other end is there, and gives up", "[os]") {

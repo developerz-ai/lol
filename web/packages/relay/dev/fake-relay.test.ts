@@ -207,6 +207,7 @@ test('terminals: a shell that answers, and the screen of a lol', async () => {
   expect((await page.refused('session.open', { session })).code).toBe('invalid');
   page.type(term, 'exit\r');
   await page.until(() => page.of('term.end').length === 1);
+  expect(page.of('term.end')).toEqual([{ t: 'term.end', term, code: 0 }]);
   await page.until(() => page.of('session.gone').length === 1);
 
   const lol = byState(world, 'done');
@@ -217,6 +218,45 @@ test('terminals: a shell that answers, and the screen of a lol', async () => {
   await page.ask('term.close', { term: screen.term });
   const external = world.sessions.find((one) => one.external)?.id ?? '';
   expect((await page.refused('session.close', { session: external })).code).toBe('invalid');
+});
+
+test('a shell moves, runs what is in front, is split, and ends with a code', async () => {
+  const { page, hello } = await open();
+  const world = await hello();
+  const shells = world.sessions.filter(({ kind, external }) => kind === 'shell' && !external);
+  expect(new Set(shells.map(({ name }) => name)).size).toBe(shells.length); // told apart by it
+  const [first] = shells;
+  const session = first?.id ?? '';
+  const now = () => page.of('session').findLast((push) => push.session.id === session)?.session;
+  const { term } = await page.ask('term.open', { session, cols: 80, rows: 24 });
+  page.type(term, 'cd src/web\r');
+  await page.until(() => now()?.name === 'acme/api/src/web');
+  await page.until(() => page.terms.get(term)?.includes('~/workspace/acme/api/src/web') === true);
+  const start = { box: first?.box ?? '', dir: '~', kind: 'shell' as const };
+  const split = await page.ask('session.start', { ...start, like: session });
+  expect(split).toMatchObject({ dir: now()?.dir ?? '', runs: null, beside: null });
+  page.type(term, 'cd ../..\rcd\r');
+  await page.until(() => now()?.name === '~');
+  page.type(term, 'htop\r');
+  await page.until(() => now()?.runs === 'htop');
+  page.type(term, 'q');
+  await page.until(() => now()?.runs === null);
+  page.type(term, 'exit 3\r');
+  await page.until(() => page.of('term.end').length === 1);
+  expect(page.of('term.end').at(-1)).toMatchObject({ term, code: 3 });
+
+  const other = await page.ask('term.open', { session: split.id, cols: 80, rows: 24 });
+  page.type(other.term, 'kill\r');
+  await page.until(() => page.of('term.end').length === 2);
+  expect(page.of('term.end').at(-1)).toMatchObject({ term: other.term, code: 137 });
+
+  const third = await page.ask('session.start', start);
+  const last = await page.ask('term.open', { session: third.id, cols: 80, rows: 24 });
+  page.type(last.term, 'x\u0004\u007f\u0004'); // only on an empty line
+  await page.until(() => page.of('term.end').length === 3);
+  expect(page.of('term.end').at(-1)).toMatchObject({ term: last.term, code: 0 });
+  const { recent } = page.of('box').findLast((push) => push.box.id === start.box)?.box ?? {};
+  expect(recent?.map(({ name }) => name)).toEqual(['~', 'acme/api', 'acme/gateway']);
 });
 
 test('servers: added through every step, refused, silent, signed in to GitHub', async () => {
@@ -319,7 +359,12 @@ test('a scripted stream keeps what it has to say while it is held', () => {
     data: (bytes: Uint8Array) => said.push(new TextDecoder().decode(bytes)),
     end: () => said.push('end'),
   };
-  const shell = shellTerminal('box', '~', 80, 24, sink, () => {});
+  const shell = shellTerminal(sink, {
+    ...{ host: 'box', home: '/w', dir: '/w', cols: 80, rows: 24 },
+    later: () => {},
+    now: () => {},
+    exited: () => {},
+  });
   shell.pause();
   const before = said.length;
   shell.write(new TextEncoder().encode('echo held\r'));

@@ -34,6 +34,12 @@ describe("a chart", () => {
     expect(page).not.toContain("<svg");
     expect(page).toContain("<table>");
   });
+  test("no point is drawn over the budget's number: it stands above the drawing", () => {
+    const svg = chart(metric("binary_mb"), three, budgets);
+    const limit = Number(svg.match(/class="limit" x="[\d.]+" y="([\d.]+)"/)?.[1]);
+    const top = Math.min(...[...svg.matchAll(/<circle cx="[\d.]+" cy="([\d.]+)" r="([\d.]+)"/g)].map((m) => Number(m[1]) - Number(m[2])));
+    expect(limit).toBeLessThan(top);
+  });
   test("draws the budget with its number, and a point where the value is", () => {
     const svg = chart(metric("binary_mb"), three, budgets);
     expect(svg).toContain("budget 10 MiB");

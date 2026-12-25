@@ -4,7 +4,7 @@
 
 import { posix } from 'node:path';
 import { isTooling } from './includes';
-import { tidyScope } from './scope';
+import { isLinted, tidyScope } from './scope';
 import { breaksWeb, WEB_GATE_FILES } from './web';
 import type { Leg, WebLeg } from './workflow';
 
@@ -20,6 +20,10 @@ const PROSE =
 
 /** C++ tests, their fixtures and the pages they read: every build leg but bench, which reads none. */
 const TESTS = /^tests\/|^docs\/(guide\/recipes|idea\/15-contracts|tool-inventory)\.md$/;
+
+/** The release bench's numbers and scripts: the bench leg grades them, no test binary opens one
+ * (ci-scope.test.ts reads what they open: the kernel bench's budgets and its self-test). */
+const BENCH = /^bench\/(?!kernels(\.json|_selftest)$)(?!.*\.[ch]pp$)/;
 
 /** Not a script, for all that it is in ci/: how vcpkg builds the packages every test links. */
 const TRIPLETS = /^ci\/triplets\//;
@@ -72,7 +76,7 @@ export function gateFiles(read: (path: string) => string | undefined): Set<strin
   return seen;
 }
 
-export type Kind = 'prose' | 'tooling' | 'web' | 'tests' | 'code';
+export type Kind = 'prose' | 'tooling' | 'web' | 'bench' | 'tests' | 'code';
 
 /** What a changed path outside the gate's own scripts can break, from least to most. */
 export function kindOf(path: string): Kind {
@@ -81,8 +85,17 @@ export function kindOf(path: string): Kind {
   if (TESTS.test(path)) return 'tests';
   if (PROSE.test(path)) return 'prose';
   if (isTooling(path) && !TRIPLETS.test(path)) return 'tooling';
+  if (BENCH.test(path)) return 'bench';
   return 'code';
 }
+
+/** Can a changed path make an object or a clang-tidy result a new one? When none does, main's caches
+ * hold all there is (scripts/ci-warm.ts). A path nobody listed might. */
+export const compiles = (path: string): boolean =>
+  ['code', 'tests'].includes(kindOf(path)) &&
+  !/^(docs|evals)\//.test(path) &&
+  (!/^(tests|bench)\//.test(path) ||
+    /\.([ch]pp|cmake)$|\/(CMakeLists\.txt|\.clang-tidy)$/.test(path));
 
 export interface ScopeInputs {
   /** GITHUB_EVENT_NAME, or 'local' for bin/ci on a laptop. */
@@ -114,6 +127,23 @@ const tidyLeg = (leg: Leg): number | undefined => {
   return m === null ? undefined : Number(m[1]);
 };
 
+/** Tidy leg `leg` as one of `shards` that share `files`; undefined for another leg. */
+function tidyChoice(leg: Leg, files: number, shards: number): LegChoice | undefined {
+  const k = tidyLeg(leg);
+  if (k === undefined) return undefined;
+  if (k > shards)
+    return {
+      leg,
+      runs: false,
+      why: files === 0 ? 'no C++ to lint' : `${files} file(s) need ${shards} leg(s)`,
+    };
+  return {
+    leg: { ...leg, shard: `${k}/${shards}` },
+    runs: true,
+    why: `${files} file(s) to lint in ${shards} leg(s)`,
+  };
+}
+
 /** How many tidy legs `files` need: none for 0, one per TIDY_FILES_PER_LEG, at most `max`. */
 export const tidyLegs = (files: number, max: number): number =>
   Math.min(max, Math.ceil(files / TIDY_FILES_PER_LEG));
@@ -135,38 +165,38 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
     return everyLeg(legs, `a ${i.event} run`);
   if (i.changed === undefined) return everyLeg(legs, 'no base to diff against');
   const touched = [...i.changed, ...i.deleted];
+  const maxTidy = legs.filter((l) => tidyLeg(l) !== undefined).length;
+  const toTidy = (): number =>
+    tidyScope({
+      scope: 'changed',
+      changed: i.changed,
+      deleted: i.deleted,
+      sources: i.sources,
+    }).filter(isLinted).length;
   const gate = touched.find((f) => i.gate.has(f) && !WEB_GATE_FILES.has(f));
-  if (gate !== undefined) return everyLeg(legs, `${gate} is part of the gate`);
+  if (gate !== undefined) {
+    // The legs lint the change's files, as ever: one leg proves that they still can.
+    const all = everyLeg(legs, `${gate} is part of the gate`);
+    const files = toTidy();
+    const shards = Math.max(1, tidyLegs(files, maxTidy));
+    return { ...all, legs: all.legs.map((c) => tidyChoice(c.leg, files, shards) ?? c) };
+  }
   const kinds = new Map(touched.map((f) => [f, kindOf(f)]));
   const first = (k: Kind): string | undefined => touched.find((f) => kinds.get(f) === k);
   const code = first('code');
   const tests = first('tests');
   const web = first('web');
+  const bench = first('bench');
   const lintWhy = first('tooling') ?? first('prose');
-  const maxTidy = legs.filter((l) => tidyLeg(l) !== undefined).length;
-  const tidyFiles =
-    code === undefined && tests === undefined
-      ? 0
-      : tidyScope({ scope: 'changed', changed: i.changed, deleted: i.deleted, sources: i.sources })
-          .length;
-  const shards = tidyLegs(tidyFiles, maxTidy);
   const build = code ?? tests;
+  const tidyFiles = build === undefined ? 0 : toTidy();
+  const shards = tidyLegs(tidyFiles, maxTidy);
   const choices = legs.map((leg): LegChoice => {
-    const k = tidyLeg(leg);
-    if (k !== undefined) {
-      if (k > shards)
-        return {
-          leg,
-          runs: false,
-          why: tidyFiles === 0 ? 'no C++ to lint' : `${tidyFiles} file(s) need ${shards} leg(s)`,
-        };
-      return {
-        leg: { ...leg, shard: `${k}/${shards}` },
-        runs: true,
-        why: `${tidyFiles} file(s) to lint in ${shards} leg(s)`,
-      };
-    }
+    const tidy = tidyChoice(leg, tidyFiles, shards);
+    if (tidy !== undefined) return tidy;
     if (leg.nightly) return { leg, runs: false, why: 'the nightly and a run by hand only' };
+    if (leg.name === BENCH_LEG && bench !== undefined)
+      return { leg, runs: true, why: `${bench} can break it` };
     if (build === undefined)
       return {
         leg,
@@ -174,7 +204,7 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
         why:
           lintWhy === undefined && web !== undefined
             ? `lint and web/'s legs grade it (${web})`
-            : `only prose or scripts outside the gate (${lintWhy ?? 'none'})`,
+            : `only prose, numbers or scripts outside the gate (${lintWhy ?? bench ?? 'none'})`,
       };
     if (leg.name === BENCH_LEG && code === undefined)
       return { leg, runs: false, why: `only tests changed (${tests ?? ''})` };
@@ -185,11 +215,13 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
       ? `${code} is code`
       : tests !== undefined
         ? `${tests}: tests only, no bench`
-        : touched.length === 0
-          ? 'nothing changed: lint only'
-          : lintWhy !== undefined
-            ? `${lintWhy}: prose or scripts outside the gate, lint only`
-            : 'no C++ changed';
+        : bench !== undefined
+          ? `${bench}: the bench alone`
+          : touched.length === 0
+            ? 'nothing changed: lint only'
+            : lintWhy !== undefined
+              ? `${lintWhy}: prose or scripts outside the gate, lint only`
+              : 'no C++ changed';
   return {
     legs: choices,
     web:
@@ -211,6 +243,7 @@ export const matrixJson = (scope: Pick<CiScope, 'legs'>): string =>
         cxx: leg.cxx,
         args: leg.args.join(' '),
         shard: leg.shard,
+        part: leg.part,
       })),
   );
 

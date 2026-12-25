@@ -60,9 +60,10 @@ struct Program {
     int err = -1;
 };
 
-// Starts `program` as the leader of a process group of its own. It runs only once `watch.started`
-// has returned; should lol die before, it never does. The leader's pid, which the caller reaps
-// after telling `watch.ended`; or the errno that kept the program from starting.
+// Starts `program` as the leader of a session of its own, and so of a process group, with no
+// terminal to ask on. It runs only once `watch.started` has returned; should lol die before, it
+// never does. The leader's pid, which the caller reaps after telling `watch.ended`; or the errno
+// that kept the program from starting.
 [[nodiscard]] std::expected<pid_t, int> spawn(Program program, const GroupWatch& watch);
 
 } // namespace lol::proc

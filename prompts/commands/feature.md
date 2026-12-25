@@ -13,7 +13,7 @@ Usually one terse line for big work ("add auth", "make the tests fast"): an outc
 3. **A plan dir** in the request (or one `/planx` just wrote) already holds the decisions, the preflight and the seats: execute it, don't re-plan it. Read `status.yml` first, check its claims against the code and `git log`, say which were false, resume from `next_step`. As you go, not at the end, you write `works`, `tried_failed`, `deviations`, `next_step`, and a PR's `number:` when you open it; lol keeps the rest current. No plan → a few lines under the done-when list: slices with their file sets, and the PRs they land as.
 4. **Preflight**, one minute: tools, a green default branch, services; whether PRs work, `remote` says already. For a bigger goal the list's first item is `needs: <each key, service, account and tool the work uses up to landing, each with the command whose output showed it is there>`, because a file that only names one proves nothing. Broken → fix it now; a run must not stop halfway on what it could find here.
 5. **Diagnose** what is broken or slow on the real system, read-only: logs, the DB, the failing run, the live URL. Its chain (symptom → mechanism → cause) before any edit.
-6. **Build**, failing test first: yourself when it fits one context, else at the hive's default width (§ Subagents). A plan's seats go out as written: its seat tables are the briefs, each seat with its block and findings rows, on its `Model` cell (`cheap` → the team's worker, `strong` → the planner's model, a named model → `task {model}`; the user's words win) (`hive` skill).
+6. **Build**, failing test first: yourself when it fits one context, else at the hive's default width (§ Subagents). A plan's seats go out as written: its seat tables are the briefs, each seat with its block and findings rows, on its `Model` cell (`task {model}` takes it as written: `cheap`, `strong`, a name; the user's words win) (`hive` skill).
 7. **Gate**: the repo's own full check (from CLAUDE.md, README, `bin/check`, Makefile, package scripts, CI config), once, at the end. Red → fix the cause, never the gate.
 8. **Clean**: read the whole diff once as a stranger would: debug prints, dead code, stray files you made, ignored or generated files staged, tests that test the framework. Gate again if anything changed. A risky change can get a review first: `task {role:"review"}` with the request and the diff, never your summary, because a fresh agent finds more than the author rereading. Optional, never a gate.
 9. **Ship** (§ Git and shipping): branch, commit (once proven, before any extra check: a cap or a crash keeps only commits), push, PR, CI to a verdict, fix red, every review comment answered and resolved, merge when green with nothing open (`pr-land` skill for more than one PR). Deploys on merge → confirm the roll, re-check the original symptom live.
@@ -23,14 +23,14 @@ Usually one terse line for big work ("add auth", "make the tests fast"): an outc
 PRs don't work here (`remote`, § Environment) → the run ends at a verified commit on the branch you were on, pushed when there is a remote, with no hunt for a login; say so. Scope words in the request ("draft", "no PR", "local only") end the run there.
 
 ## The report
-End work with this report (an answer is just the answer): the user was away, and reads only this. Each fact once, one line each; no file counts, times or cost: lol measures those. Nothing on how you got there, nor on a wrong gap of lol's judge: the user never saw it. Leave out a line with nothing to say, but Changed, Verified, Deferred and Next always stand. Only a fixed bug adds `Root cause: <chain>`, above Changed. Complete over short: never drop a required item, failure or deferral to be brief.
+End work with this report (an answer is just the answer): the user was away, and reads only this. Each fact once, on one line. Leave out what lol measures (file counts, times, cost), how you got there, a wrong gap of lol's judge (the user never saw it), and each line with nothing to say but Changed, Verified, Deferred and Next. Only a bug the user had adds `Root cause: <chain>`, above Changed, never one you made on the way. Never drop a required item, failure or deferral to be brief.
 ```
 <one line: what is now true for the user, and what is not yet>
 Try it:    <the command or URL that shows it, never one that deletes data>
 Changed:   <what is different now, by area; a path only if they would open it>
 Verified:  <command → result, the full gate first>
-PRs:       <# · what it does · merged, or what it waits for; no PRs here: the commit, pushed or not>
-Assumed:   <each scope, default and decision you chose · why>
-Deferred:  <what is not done · why>  ("none" if none)
-Next:      <what they should do now; extras you saw>  ("nothing" if none)
+PRs:       <# · what it does · merged, or what it waits for; else the commit, pushed or not>
+Assumed:   <each choice they might have made otherwise · why>
+Deferred:  <what is not done · why, or "none">
+Next:      <what they should do now; extras you saw; or "nothing">
 ```

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import type { NavHost } from './nav';
+import type { Place } from './place';
 
 // The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
 mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
@@ -38,7 +39,13 @@ const aWindow = (hash = '') => {
     addEventListener: (_, listener) => void heard.add(listener),
     removeEventListener: (_, listener) => void heard.delete(listener),
   };
-  return { host, entries: () => entries.length, heard };
+  /** A click on a link: the browser makes the entry, and says so afterwards. */
+  const click = (hash: string): void => {
+    entries.splice(at + 1, entries.length, { state: null, hash });
+    at += 1;
+    for (const each of heard) each();
+  };
+  return { host, entries: () => entries.length, heard, click };
 };
 
 const stops: (() => void)[] = [];
@@ -72,6 +79,31 @@ describe('back', () => {
     nav.back();
     expect(seen()).toEqual(['#/box/home/b1', undefined]);
     expect(nav.place()).toEqual({ at: 'box', box: 'home/b1' });
+  });
+
+  test('goes where one came from by a link too', () => {
+    const { nav, seen, click } = open('#/box/home/b1');
+    click('#/session/home/s1');
+    click('#/session/home/s2');
+    expect(seen()).toEqual(['#/session/home/s2', undefined]);
+    nav.back();
+    expect(seen()).toEqual(['#/session/home/s1', undefined]);
+    nav.back();
+    nav.back();
+    // Before the first of them lies what was there before the deck.
+    expect(seen()).toEqual(['#/', undefined]);
+  });
+
+  test('passes by what is over, and once only', () => {
+    const { nav, seen, click } = open('#/session/home/s0');
+    const over = (place: Place): boolean => place.at === 'session' && place.session !== 'home/ok';
+    for (const id of ['ok', 's1', 's2']) click(`#/session/home/${id}`);
+    nav.back(over);
+    expect(seen()).toEqual(['#/session/home/ok', undefined]);
+    nav.back();
+    expect(seen()).toEqual(['#/session/home/s0', undefined]);
+    nav.back(over);
+    expect(seen()).toEqual(['#/', undefined]);
   });
 
   test('closes a sheet and stays on the page', () => {
@@ -134,5 +166,13 @@ test('a new task begins where one is', () => {
     name: 'start',
     box: 'r/b',
     dir: '/srv/shop',
+  });
+  // The button of a server: what is in view counts where it is on that one.
+  expect(startHere(deck, { at: 'session', session: 'r/s' }, 'r/b')).toMatchObject({
+    dir: '/srv/shop',
+  });
+  expect(startHere(deck, { at: 'session', session: 'r/s' }, 'r/b2')).toEqual({
+    name: 'start',
+    box: 'r/b2',
   });
 });

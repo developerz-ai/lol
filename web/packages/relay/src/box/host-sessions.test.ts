@@ -1,5 +1,7 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import type { LinkEvent } from '@web/protocol';
+import { census } from '../testing/census';
+import type { TermEnd } from './port';
 import { furnish, online as isOnline, keyPair, startHost, type TestHost } from './testing/host';
 import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
@@ -40,6 +42,21 @@ test('events go on over a lost connection, and the box comes back by itself', as
   follow.close();
   const page = await it.host.earlier(id, 100);
   expect(page.from).toBe(0);
+});
+
+test('a session that is looked at and left, again and again, leaves nothing here', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  const { id } = await it.host.start({ dir: '~', kind: 'lol' });
+  for (let i = 0; i < 20; i += 1) {
+    const follow = await it.host.follow(id, 0, { events: () => undefined });
+    follow.close();
+  }
+  expect(census().Following ?? 0).toBeLessThan(5); // a last one may still lie on the stack
 });
 
 test('a server that was installed anew: a yes to its key, then what waited waits again', async () => {
@@ -167,6 +184,55 @@ test('all a page can ask of a server and its sessions gets there', async () => {
   it.host.edit({ ...it.host.box(), limit: 2, name: 'renamed' });
   await it.until(() => it.session(next.id)?.state === 'working');
   expect(it.host.box().name).toBe('renamed');
+});
+
+test('the folders of late are told with the server, also while it is away', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await sshd.shell('mkdir -p workspace/acme/shop workspace/acme/old');
+  const kept = new Map<string, string>();
+  const first = startHost(sshd, { kept });
+  sshd.accept.add(first.key.publicKey);
+  first.host.open();
+  await online(first);
+  expect(first.host.box().recent).toEqual([]);
+  const start = (dir: string) => first.host.start({ dir, kind: 'shell' });
+  for (const dir of ['~', '~/workspace/acme/old', '~/workspace/acme/shop', '~']) await start(dir);
+  const names = (it: TestHost) => it.host.box().recent?.map(({ name }) => name);
+  await first.until(() => names(first)?.[0] === '~');
+  expect(names(first)).toEqual(['~', 'acme/shop', 'acme/old']);
+  expect(first.boxes.at(-1)?.recent).toHaveLength(3); // the pages were told
+  // One that is gone from the server is gone from here once somebody tries it.
+  await sshd.shell('rm -r workspace/acme/old');
+  await expect(start('~/workspace/acme/old')).rejects.toThrow('not on the server');
+  await first.host.close();
+  await sshd.listen(false);
+  await using it = startHost(sshd, { kept });
+  expect(names(it)).toEqual(['~', 'acme/shop']);
+});
+
+test('a terminal that ends takes its session off the list at once', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await isOnline(it); // nobody watches: the box is looked at every five seconds
+  const { id } = await it.host.start({ dir: '~', kind: 'shell' });
+  let screen = '';
+  const ended = Promise.withResolvers<TermEnd>();
+  const term = await it.host.terminal(id, 80, 24, {
+    data: (bytes) => {
+      screen += new TextDecoder().decode(bytes);
+    },
+    end: ended.resolve,
+  });
+  while (!screen.includes('$')) await Bun.sleep(5);
+  term.write(new TextEncoder().encode('\u0004'));
+  expect(await ended.promise).toEqual({ code: 0 });
+  const at = performance.now();
+  await it.until(() => it.gone.includes(id));
+  expect(performance.now() - at).toBeLessThan(3000); // the next look by itself is five away
 });
 
 const provider = (name: string) => ({ name, url: 'https://a.example.com', key: null, sort: null });

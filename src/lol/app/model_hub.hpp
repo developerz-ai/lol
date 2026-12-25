@@ -118,6 +118,11 @@ public:
     [[nodiscard]] boost::asio::awaitable<
         std::expected<std::vector<provider::ModelInfo>, provider::Error>>
     models(std::string_view provider_name);
+    // The same, for a caller that goes on without after HubDeps::list_wait: a list that is late
+    // comes in the background (on_stale), and answers the next one who asks.
+    [[nodiscard]] boost::asio::awaitable<
+        std::expected<std::vector<provider::ModelInfo>, provider::Error>>
+    models_in_time(std::string provider_name);
 
     // As provider::Catalog::models, with how old the list is.
     [[nodiscard]] boost::asio::awaitable<std::expected<provider::CatalogResult, provider::Error>>
@@ -168,6 +173,8 @@ public:
 private:
     using Done = boost::asio::experimental::concurrent_channel<void(boost::system::error_code)>;
 
+    boost::asio::awaitable<std::expected<std::vector<provider::ModelInfo>, provider::Error>>
+    models_within(std::chrono::milliseconds limit, std::string provider_name);
     // One try, with the router's quick retries.
     boost::asio::awaitable<std::expected<provider::Message, provider::Error>>
     ask(const ModelRef& ref, const provider::Request& request, provider::EventSink& sink);
@@ -305,7 +312,8 @@ private:
     std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (a chain, from its first live member on) →
     std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
-    std::set<std::string, std::less<>> listed_; // providers asked once for their list
+    // Providers asked for their list by a call, and when that was last.
+    std::map<std::string, provider::SystemTime, std::less<>> listed_;
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
 
     struct Account {

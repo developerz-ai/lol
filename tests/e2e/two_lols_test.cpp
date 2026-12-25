@@ -86,7 +86,6 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
     CHECK_FALSE(posts(**first).front().contains("Another lol")); // it was alone then
 
     one.open();
-    // Read meanwhile: a lol on a terminal nobody reads stands still once that is full.
     REQUIRE(a->read_until(60s, [&] { return posts(**first).size() >= 2; }));
     if (plain) {
         CHECK(quit(*a).has_value());

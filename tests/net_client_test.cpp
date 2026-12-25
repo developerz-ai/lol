@@ -795,7 +795,7 @@ TEST_CASE("client: sequential requests reuse one keep-alive connection", "[net][
 TEST_CASE("client: idle connections expire from the pool", "[net][client][pool]") {
     const FakeServer server([](const Received&) { return ok(); });
     asio::io_context ioc;
-    HttpsClient client(ClientOptions{.pool_idle_timeout = 1ms});
+    HttpsClient client(ClientOptions{.pool_idle_timeout = 1ms, .pool_idle_most = 1ms});
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());
     std::this_thread::sleep_for(5ms);
     REQUIRE(run(ioc, client.request({.url = server.url()})).has_value());

@@ -204,6 +204,39 @@ TEST_CASE("ui text: the code points terminals draw in two cells count two", "[ui
     CHECK(text::width("🟢 ok") == 5);
 }
 
+TEST_CASE("ui text: a picture of several code points is one character of two columns", "[ui]") {
+    // As tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal draw them.
+    for (const std::string_view one : {"⚠️", "❤️", "✔️", "1️⃣", "👩‍💻", "🏳️‍🌈", "👍🏽", "🇩🇪", "✅"}) {
+        INFO(one);
+        CHECK(text::width(one) == 2);
+        CHECK(text::width("ab " + std::string{one} + "x") == 6);
+    }
+    CHECK(text::width("⚠") == 1);          // the sign, not its picture
+    CHECK(text::width("a\uFE0F") == 1);    // there is no picture of a letter
+    CHECK(text::width("क\u200Dक") == 2);   // joined letters are still two
+    CHECK(text::width("👩\u200D") == 2);   // a chunk of a stream ends here
+    // None is cut in two.
+    using V = std::vector<std::string>;
+    CHECK(text::split_cols("ab⚠️", 3) == V{"ab", "⚠️"});
+    CHECK(text::split_cols("👩‍💻👩‍💻", 3) == V{"👩‍💻", "👩‍💻"});
+    CHECK(text::first_row("👩‍💻!", 1) == "👩‍💻");
+    CHECK(text::truncate("a👩‍💻bc", 3) == "a…");
+    // An older terminal counts them otherwise. Where its row ends is not known then, and a word
+    // must not end up torn: a real line break.
+    CHECK(text::soft_rows(V{"⚠️ careful", "it breaks", "twice"}, 12) ==
+          "⚠️ careful\nit breaks   twice");
+}
+
+TEST_CASE("ui text: each row of a wrapped line has the attributes it needs", "[ui]") {
+    using V = std::vector<std::string>;
+    CHECK(text::styled_rows("abcdef", 4) == V{"abcd", "ef"});
+    CHECK(text::styled_rows("", 4) == V{""});
+    CHECK(text::styled_rows("\x1b[1mabcdef\x1b[0mgh", 4) ==
+          V{"\x1b[1mabcd\x1b[0m", "\x1b[1mef\x1b[0mgh"});
+    CHECK(text::styled_rows("\x1b[1m\x1b[36mabc\x1b[0m", 2) ==
+          V{"\x1b[1m\x1b[36mab\x1b[0m", "\x1b[1m\x1b[36mc\x1b[0m"});
+}
+
 TEST_CASE("ui text: what a carriage return drew over is gone, as on a terminal", "[ui]") {
     CHECK(text::overprinted("a\r\nb\r\n") == "a\nb\n");
     CHECK(text::overprinted("progress 1\rprogress 2\rdone\nnext") == "doneress 2\nnext");

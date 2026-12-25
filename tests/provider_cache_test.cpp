@@ -383,3 +383,52 @@ TEST_CASE("each step of a DeepSeek and a GLM loop starts with the bytes of the o
     }
     CHECK(up_to_its_end(endpoint, resumed) == before);
 }
+
+TEST_CASE("the prompt that agents of one role share is marked for a model that pays to cache",
+          "[provider][cache]") {
+    // Failure first: such a model writes and looks only where messages end, and the first end was
+    // that of the agent's own block, so each worker wrote prompt and tools anew at 1.25 times the
+    // price, where reading them costs a tenth.
+    const auto wire = [](const Vendor& v, bool cache) {
+        const Request request{.model = v.model,
+                              .system = "You are a worker.",
+                              .system_tail = "Your files: src/net",
+                              .messages = {Message{.parts = {Text{"go"}}}},
+                              .cache = cache};
+        return encode(endpoint_of(v), request).body;
+    };
+    const auto marks = [](std::string_view body) {
+        std::size_t n = 0;
+        for (auto at = body.find("prompt_cache_breakpoint"); at != std::string_view::npos;
+             at = body.find("prompt_cache_breakpoint", at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    constexpr std::string_view kOpenAi = "https://api.openai.com/v1";
+    constexpr std::string_view kOpenRouter = "https://openrouter.ai/api/v1";
+    const auto v = GENERATE_COPY(
+        Vendor{"openai", kOpenAi.data(), Dialect::openai_responses, "gpt-6-luna", false},
+        Vendor{"openai", kOpenAi.data(), Dialect::openai_chat, "gpt-6-luna", false},
+        Vendor{"openrouter", kOpenRouter.data(), Dialect::openai_chat, "openai/gpt-6-luna", false},
+        Vendor{"openrouter",
+               kOpenRouter.data(),
+               Dialect::openai_responses,
+               "openai/gpt-6-luna",
+               false});
+    CAPTURE(v.base, static_cast<int>(v.dialect));
+    const auto body = boost::json::parse(wire(v, true));
+    const bool chat = v.dialect == Dialect::openai_chat;
+    const auto& block = body.at(chat ? "messages" : "input").at(0).at("content").at(0);
+    CHECK(block.at("text") == "You are a worker.");
+    CHECK(block.at("prompt_cache_breakpoint") == boost::json::parse(R"({"mode":"explicit"})"));
+    CHECK(marks(wire(v, true)) == 1);
+    CHECK(marks(wire(v, false)) == 0); // a one-shot call pays for no writing
+
+    auto older = v; // it caches by itself and writes for nothing
+    older.model =
+        chat && std::string_view{v.provider} == "openrouter" ? "openai/gpt-5.4" : "gpt-5.4";
+    CHECK(marks(wire(older, true)) == 0);
+    const Vendor gateway{"mar", "https://router.example.com/v1", v.dialect, "gpt-6-luna", false};
+    CHECK(marks(wire(gateway, true)) == 0); // it may refuse a field it does not know
+}

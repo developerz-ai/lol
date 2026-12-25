@@ -7,6 +7,7 @@ import type { Box } from '@web/protocol';
 import { createMemo, createSignal, For, Loading, onSettled, Show } from 'solid-js';
 import { SessionRow } from '../fleet/session-row';
 import { useNav } from '../nav/nav';
+import { useOpener } from '../nav/new-terminal';
 import { addressOf } from '../parts/address';
 import { Button } from '../parts/button';
 import { Empty } from '../parts/empty';
@@ -63,26 +64,12 @@ function Page(props: { readonly box: Box }): JSX.Element {
   const deck = useDeck();
   const nav = useNav();
   const toast = useToast();
+  const opener = useOpener();
   ahead(EditBox);
   const [over, setOver] = createSignal<'edit' | 'remove' | undefined>(undefined);
-  const [busy, setBusy] = createSignal(false);
   const online = (): boolean => props.box.state === 'online';
 
   const tell = (work: Promise<unknown>): void => void work.catch((error) => toast.fail(error));
-  const terminal = async (): Promise<void> => {
-    setBusy(true);
-    try {
-      const shell = await deck.call(props.box.id, 'session.start', {
-        box: props.box.id,
-        dir: '~',
-        kind: 'shell',
-      });
-      nav.go({ at: 'session', session: shell.id, tab: 'term' });
-    } catch (error) {
-      toast.fail(error);
-      setBusy(false);
-    }
-  };
   const remove = async (): Promise<void> => {
     await deck.call(props.box.id, 'box.remove', { box: props.box.id });
     nav.go({ at: 'fleet' }, { replace: true });
@@ -96,8 +83,12 @@ function Page(props: { readonly box: Box }): JSX.Element {
         actions={
           <>
             <Show when={online()}>
-              <Button icon={iconTerminal} busy={busy()} onClick={() => void terminal()}>
-                {t('deck.newTerminal')}
+              <Button
+                icon={iconTerminal}
+                busy={opener.opening() !== undefined}
+                onClick={() => opener.open(props.box.id)}
+              >
+                {t('deck.terminal')}
               </Button>
               <span class={styles.wideOnly}>
                 <Button

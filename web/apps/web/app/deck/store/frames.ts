@@ -2,7 +2,19 @@
 // new there does not compile here until somebody says how it is checked. A field that is added
 // later has to be optional in the protocol, or an older relay loses the row it is missing in.
 import type { Call, Output, Problem, Push, Snapshot, Uploaded } from '@web/protocol';
-import { amount, type Fit, id, isKnown, isRecord, list, moment, orNull, row, text } from './fit';
+import {
+  amount,
+  type Fit,
+  id,
+  isKnown,
+  isRecord,
+  list,
+  moment,
+  number,
+  orNull,
+  row,
+  text,
+} from './fit';
 import { events } from './fit-events';
 import {
   box,
@@ -28,7 +40,7 @@ const PUSHES: { readonly [N in Push['t']]: Fit<PushOf<N>> } = {
   session: row<PushOf<'session'>>({ session }, {}),
   'session.gone': row<PushOf<'session.gone'>>({ session: id }, {}),
   events: row<PushOf<'events'>>({ session: id, from: amount, to: amount, events }, {}),
-  'term.end': row<PushOf<'term.end'>>({ term: amount }, { why: problem }),
+  'term.end': row<PushOf<'term.end'>>({ term: amount }, { code: number, why: problem }),
   provider: row<PushOf<'provider'>>({ provider }, {}),
   'provider.gone': row<PushOf<'provider.gone'>>({ name: text }, {}),
   'provider.failed': row<PushOf<'provider.failed'>>({ url: text, why: problem }, {}),

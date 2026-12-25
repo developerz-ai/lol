@@ -159,7 +159,8 @@ private:
     static boost::asio::awaitable<void> read_catalogs(Models& m, std::vector<std::string> names);
     static boost::asio::awaitable<ModelListing> list_on_pool(Models& m,
                                                              std::vector<std::string> wanted);
-    [[nodiscard]] ModelListing list_once(std::string_view only);
+    // `alone`: nobody else can answer, so a slow list is waited for.
+    [[nodiscard]] ModelListing list_from(const std::vector<config::Provider>& asked, bool alone);
     [[nodiscard]] std::vector<std::string> fuzzy_names(const boost::json::object& args) const;
 
     ModelHub& hub_;

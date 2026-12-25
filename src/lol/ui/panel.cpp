@@ -22,7 +22,9 @@ constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
-constexpr std::size_t kActionSays = 14; // `bash hea… · 3m`: with less, the speed gives its room
+// `bash ctest -R parser · 3m`: with less for it, the speed gives its room. At 80 columns main on
+// `anthropic/claude-opus-5-5[1m]` then says what it does, not how fast it wrote.
+constexpr std::size_t kActionSays = 24;
 // What is left beyond this, a long name may have: with main on `anthropic/claude-opus-5-5[1m]` and
 // a speed, 100 columns show `prompt-skill-curation` whole.
 constexpr std::size_t kActionRoomy = 19;

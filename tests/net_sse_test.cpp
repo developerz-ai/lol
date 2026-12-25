@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <format>
@@ -138,15 +139,19 @@ std::string read_fixture(std::string_view name) {
 class CountingResource : public std::pmr::memory_resource {
 public:
     std::size_t allocations = 0;
+    std::size_t bytes = 0; // of them all
+    std::size_t largest = 0;
 
 private:
-    void* do_allocate(std::size_t bytes, std::size_t align) override {
+    void* do_allocate(std::size_t size, std::size_t align) override {
         ++allocations;
-        return std::pmr::new_delete_resource()->allocate(bytes, align);
+        bytes += size;
+        largest = std::max(largest, size);
+        return std::pmr::new_delete_resource()->allocate(size, align);
     }
 
-    void do_deallocate(void* p, std::size_t bytes, std::size_t align) override {
-        std::pmr::new_delete_resource()->deallocate(p, bytes, align);
+    void do_deallocate(void* p, std::size_t size, std::size_t align) override {
+        std::pmr::new_delete_resource()->deallocate(p, size, align);
     }
 
     [[nodiscard]] bool do_is_equal(const memory_resource& other) const noexcept override {
@@ -319,6 +324,28 @@ TEST_CASE("sse: 10k events parse with zero allocations after warm-up", "[net][ss
     CHECK_FALSE(last->has_value());
     CHECK(events == 10'000);
     CHECK(memory.allocations == warm_allocations);
+}
+
+TEST_CASE("sse: a long line in many pieces is copied once", "[net][sse]") {
+    // The last event of a reply holds all of it again, a data line of up to a megabyte.
+    const std::string value(1'000'000, 'x');
+    const std::string stream = "data: " + value + "\n\n";
+    CountingResource memory;
+    SseParser parser(&memory);
+    std::size_t seen = 0;
+    constexpr std::size_t kRead = 1400;
+    for (std::size_t at = 0; at < stream.size(); at += kRead) {
+        parser.feed(std::string_view(stream).substr(at, kRead));
+        auto ev = parser.next();
+        REQUIRE(ev.has_value());
+        if (const auto& event = *ev) {
+            ++seen;
+            CHECK(event->data == value);
+        }
+    }
+    CHECK(seen == 1);
+    // One buffer that doubles as it grows: what came before its last size is no more than that.
+    CHECK(memory.bytes < 2 * memory.largest + 1024);
 }
 
 TEST_CASE("sse: random bytes at random splits parse like one chunk", "[net][sse]") {

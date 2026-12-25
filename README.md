@@ -7,13 +7,14 @@
 A coding agent for your terminal that finishes without you: it plans, writes, tests, opens the pull request, fixes what CI and reviewers find, and merges.</p>
 
 <p align="center">
-<a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/developerz-ai/lol/ci.yml?branch=main&label=CI"></a>
+<a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/developerz-ai/lol/ci.yml?branch=main&event=push&label=CI"></a>
+<a href="https://github.com/developerz-ai/lol/actions/workflows/ci.yml?query=event%3Aschedule"><img alt="Nightly: the whole gate, slow tests and fuzzing" src="https://img.shields.io/github/actions/workflow/status/developerz-ai/lol/ci.yml?branch=main&event=schedule&label=nightly"></a>
 <a href="https://github.com/developerz-ai/lol/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/developerz-ai/lol?label=release"></a>
 <a href="docs/guide/start.md"><img alt="Platforms: Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue"></a>
 <a href="SECURITY.md#release-signing"><img alt="Releases are signed, with build provenance" src="https://img.shields.io/badge/releases-signed%20%2B%20provenance-blue"></a>
 <a href="docs/decisions/001-cpp23-single-binary.md"><img alt="Written in C++23" src="https://img.shields.io/badge/C%2B%2B-23-blue"></a>
 <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-<a href="https://developerz.ai"><img alt="Maintained by developerz.ai" src="https://img.shields.io/badge/maintained%20by-developerz.ai-blue"></a>
+<a href="https://www.developerz.ai"><img alt="Maintained by developerz.ai" src="https://img.shields.io/badge/maintained%20by-developerz.ai-blue"></a>
 </p>
 
 <p align="center"><a href="https://developerz-ai.github.io/lol/"><picture>
@@ -28,25 +29,36 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
 lol "/goal add discount codes to the checkout"
 ```
-The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64) or macOS 15 or newer on Apple silicon, `git`, OpenSSL 3 (not on a Mac), [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
+The script checks the release's signature, then helps you pick a model. You need:
+- Linux (x86_64 or aarch64), or macOS 15 or newer on Apple silicon, with `git`;
+- a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks the OpenAI or the Anthropic API, a local server too;
+- for pull requests, a repo on GitHub and [`gh`](https://cli.github.com), logged in.
 
-**It has your rights.** It runs commands, pushes and merges as you: no permission prompts, no sandbox, no undo. Commit your work first, and read [what that means](SECURITY.md).
+> [!WARNING]
+> **It has your rights.** It runs commands, pushes and merges as you: no permission prompts, no sandbox, no undo. Commit your own work first, and read [what that means](SECURITY.md#what-lol-is-and-what-it-is-not).
 
-**[The guide](docs/guide/README.md)**: [first task](docs/guide/start.md) · [big tasks](docs/guide/big-tasks.md) · [when you walk away](docs/guide/long-runs.md) · [models and cost](docs/guide/models-and-cost.md) · [scripts](docs/guide/scripts.md) · [when something goes wrong](docs/guide/trouble.md)
+Next: [your first merged pull request](docs/guide/start.md), or [the whole guide](docs/guide/README.md).
 
 ## What is different
-- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your goal and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
-- **It doesn't need you there.** If only you can decide something, it asks before its first change, never after. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, `lol -c` does.
-- **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and merges only on green with no thread open. With no remote it stops at a commit.
-- **It splits big asks.** First a plan in your repo, then workers side by side, 4 at a time by default, each on its own files.
-- **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what).
-- **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
-- **It shows every server on one page.** [lol.developerz.ai](docs/guide/web.md) shows what lol does on each of your servers, and lets you start and steer it from the phone. Your keys stay on a relay you run.
-- **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
+- **Done is checked, not claimed.** A judge, apart from the agent that did the work, holds the result against your goal and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
+- **It doesn't need you there.** It asks before its first change or not at all. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, [`lol -c` does](docs/guide/long-runs.md).
+- **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and [merges only on green with no thread open](docs/guide/reviews-and-ci.md). With no remote it stops at a commit.
+- **A big ask gets a plan and a team.** The plan is a file in your repo. Then [workers build side by side](docs/guide/big-tasks.md), 4 at a time by default, each on its own files.
+- **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what). Tokens and cost are always on screen.
+- **It takes your repo as it is.** It reads [the rules, commands, skills and MCP servers](docs/guide/project-setup.md) you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
-**Or just talk to it.** All of that is `/goal`. A line without it is a message, as in any coding agent: a question gets its answer, a small edit gets done, and lol stops there. `/planx` stops after the plan, `/feature` goes straight to the build, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
+## Ways to use it
+| You | lol |
+|---|---|
+| type `why is the checkout slow?` or `rename total to sum` | answers, or does it, and stops, as any coding agent |
+| type `/goal make the checkout fast` | works until that is true, checked and merged. You can leave |
+| type `/planx …` or `/feature …` | stops after the plan, or goes straight to the build |
+| run [`lol -p "…"`](docs/guide/scripts.md) in a script | exits 0 when the work is done and verified, 4 when it needs an answer from you |
+| write [`uses: developerz-ai/lol@v1`](docs/guide/ci.md) in a workflow | turns an issue you label into a pull request for you to merge |
+| open [lol.developerz.ai](docs/guide/web.md) | shows what it does on each of your servers and takes tasks, from the phone too. Your keys stay on a relay you run |
+| run `lol connect router.example.com` | works on [several plans as one](docs/guide/providers.md#pool-your-subscriptions-and-keys): your Claude, ChatGPT and z.ai plans and API keys behind [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host. When one hits its limit, the next takes over |
 
-**Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL. `lol connect router.example.com` signs you in with one approval in the browser, from a remote machine too. Two routers mix in one task: "workers gpt from work". When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
+The other commands are `/init`, `/resume`, `/model` and `/effort`; `/help` says what each does.
 
 ## Measured
 By `bench/run.sh` on the v1.10.0 release binary, on a GitHub runner, 2026-12-25 ([the run](https://github.com/developerz-ai/lol/actions/runs/51787555537), [every release](https://developerz-ai.github.io/lol/measured.html)).
@@ -59,16 +71,18 @@ By `bench/run.sh` on the v1.10.0 release binary, on a GitHub runner, 2026-12-25 
 | the one file to install | 16.9 MiB | 17 MiB |
 | first token, from a local test server | 7.3 ms | 10 ms |
 
-- **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
-- **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
-- **Against Claude Code:** not measured yet. The harness is built, the runs are not done.
+- **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, for $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
+- **The judge errs:** on its own test cases it refused all 76 with a planted defect, and sent finished work back in 4 of 76 verdicts ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
+- **Against Claude Code:** not measured. The harness is built, the runs are not done.
 
 ## Limits
-Linux and macOS on Apple silicon only, pull requests only on GitHub, no spending limit unless you set one (`--max-cost 5`). What a command prints goes to your model's provider, secrets too.
+- No Windows and no Intel Mac. Pull requests only on GitHub.
+- No spending limit unless you set one: `lol --max-cost 5`.
+- What a command prints goes to your model's provider, secrets too.
 
-> **Status `As of 2026-12-23`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
+> **Status `As of 2026-12-25`:** the latest release runs on Linux x86_64 and aarch64, and on macOS arm64. What it doesn't do yet: [known limits](docs/idea/00-thesis.md#limits) · [roadmap](docs/idea/13-roadmap.md).
 
 ## Contributing
-lol is maintained by [developerz.ai](https://developerz.ai)'s agents, with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
+lol is maintained by the agents of [developerz.ai](https://www.developerz.ai), with a human owner. [CONTRIBUTING.md](CONTRIBUTING.md) goes from clone to merged pull request; the design is in [`docs/idea/`](docs/idea/README.md). Found a bug? `lol bug` writes a report without your code or prompts; you look at it and send it.
 
 [MIT](LICENSE)

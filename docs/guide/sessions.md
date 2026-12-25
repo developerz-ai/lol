@@ -11,8 +11,8 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 ```
 ```
  /resume  ❯
- ▸ 1  just now      average of an empty list cras…  done · 58.3k tok
-   2  2 min ago     add discount codes and tax pe…  paused · 84.4k tok
+ ▸ 1  just now      /goal average of an empty lis…  done · 58.3k tok
+   2  2 min ago     /goal add discount codes and…   paused · 84.4k tok
    3  5 min ago     deploy the docs site            stopped: needs input · 7.1k tok
 ```
 `/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
@@ -25,6 +25,8 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 **lol keeps every session of the last 7 days, then the latest 4 per project.** A task that was cut off before it was done stays 14 days; a run of `/planx`, `/init` or a command file of your own counts like any other session. Opening lol and leaving without typing keeps nothing. Your code and commits are not touched by any of that.
 
 `lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
+
+**What you typed is there in the next session.** On an empty prompt `↑` goes back through your lines in this project, newest first, also those of earlier sessions and of `lol -w`: commands as you typed them, and a long paste as its mark, sent whole again. `Ctrl-R` searches them. Change an old line and send it, or go back with `↓` or Esc: what you had begun to type is still there. A line is kept as long as its session, and a key in it is stored as `«redacted»`.
 
 `/clear` (or `/reset`, or `/new`) starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 
@@ -41,6 +43,11 @@ $ git worktree list
 /home/me/shop                                  77f806e [main]
 /home/me/shop/.claude/worktrees/discounts      22e75c6 [lol/discounts]
 ```
-It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session. Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`. A day later it empties it there: what git has, and what the build makes again, goes. A file that is found nowhere else stays in the trash, the [log](trouble.md#the-log) names it, and the branch is never deleted. `git worktree lock <worktree>` keeps one whole. A worktree with an ignored file that lol cannot tell from one of yours (a note, a patched package, `dist/`, a virtual environment) stays where it is, and the log says which file keeps it: when you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`.
+It copies your ignored `.env` files there and runs the setup command that your `CLAUDE.md` names, if there is one. The report ends with where the work is. The same name later goes on in the same worktree, and `lol -w discounts -c` continues its session.
+
+**You need not clean up.** Once its pull request is merged and nothing in it could be lost, lol moves the worktree to `.claude/worktrees/.trash/`, and empties that a day later:
+- What git has, and what the build makes again, goes. A file that is found nowhere else stays in the trash, and the [log](trouble.md#the-log) names it. The branch is never deleted.
+- A worktree with an ignored file that lol cannot tell from one of yours (a note, a patched package, `dist/`, a virtual environment) stays where it is, and the log says which file keeps it. When you want the disk back, look at what is in it (`git -C <worktree> status --ignored`), then `git worktree remove <worktree>`.
+- `git worktree lock <worktree>` keeps one whole.
 
 One session can be open only once. A second lol on it stops with `lol: session 1 is live in pid 768`.

@@ -18,6 +18,7 @@
 #include <memory_resource>
 #include <ranges>
 #include <unordered_map>
+#include <utility>
 
 namespace lol::agent {
 
@@ -313,6 +314,14 @@ bool has_reading(const provider::Messages& history) {
     return last_reading(history) < history.size();
 }
 
+std::chrono::minutes cache_life(const provider::Messages& history) {
+    const auto at = last_reading(history);
+    const auto u = at < history.size() ? history[at].usage : provider::Usage{};
+    const bool five_minutes = u.cache_write > u.cache_write_hour;
+    return !five_minutes && u.cache_read + u.cache_write > 0 ? std::chrono::hours{1}
+                                                             : std::chrono::minutes{5};
+}
+
 double token_density(const provider::Messages& history, std::int64_t prefix) {
     const auto at = last_reading(history);
     if (at >= history.size()) {
@@ -426,6 +435,27 @@ std::size_t elide_old_tool_output(provider::Messages& history, std::size_t keep_
         discount_usage(history, reading, saved);
     }
     return elided;
+}
+
+bool leave_out_last_output(provider::Messages& history, std::string_view why) {
+    const auto result = [](const provider::Part& part) {
+        return std::holds_alternative<provider::ToolResult>(part);
+    };
+    if (history.empty() || std::ranges::none_of(history.back().parts, result)) {
+        return false;
+    }
+    auto& parts = history.edit(history.size() - 1).parts;
+    std::erase_if(parts, [](const auto& p) { return std::holds_alternative<provider::Image>(p); });
+    auto note = std::format("[output left out: {}. The call ran, and what it did stands. Do not "
+                            "read the same text again: take another source or a part of it, or go "
+                            "on without it.]",
+                            why);
+    for (auto& part : parts) {
+        if (auto* r = std::get_if<provider::ToolResult>(&part)) {
+            r->content = stub_for(std::exchange(note, "[left out too]"), r->content);
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -825,7 +855,7 @@ Compactor::summarise(provider::Messages& history,
     const auto room = cached || budget <= 0 ? 0 : std::max<std::int64_t>(budget - reserved, 1);
     auto request = [&](provider::Messages msgs, std::string_view prompt) {
         msgs = fit_input(std::move(msgs), room);
-        if (!sees) {
+        if (!sees && !cached) { // that model has taken them, and they are in what it has cached
             (void)drop_images(msgs, "[image left out of what is summarised]");
         }
         // The agent's tools ride along for the cache: the answer is text all the same.

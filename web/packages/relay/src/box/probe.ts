@@ -39,6 +39,14 @@ export interface SeenSession {
   readonly said: string | null;
 }
 
+/** Of a shell that lives. */
+export interface Front {
+  /** The folder it is in, `null` when it is another user's by now. */
+  readonly dir: string | null;
+  /** The program that has its terminal, `null` at its prompt. */
+  readonly runs: string | null;
+}
+
 export interface Other {
   readonly name: string;
   readonly path: string;
@@ -54,6 +62,7 @@ export type Seen =
   | { readonly t: 'oom'; readonly name: string }
   | { readonly t: 'others'; readonly list: readonly Other[] }
   | { readonly t: 'gone'; readonly id: string }
+  | ({ readonly t: 'front'; readonly id: string } & Front)
   | SeenSession;
 
 /** A session with a long goal and its questions is some ten KB; a line over this is none of ours. */
@@ -152,6 +161,10 @@ export const readSeen = (line: string): Seen | null => {
       return { t: 'others', list: list(raw.list).slice(0, MAX_OTHERS).flatMap(readOther) };
     case 'gone':
       return ID.test(id) ? { t: 'gone', id } : null;
+    case 'front':
+      return ID.test(id)
+        ? { t: 'front', id, dir: short(raw.dir, PATH) || null, runs: short(raw.runs, NAME) }
+        : null;
     case 'session': {
       const meta = readMeta(raw.meta);
       if (meta === null || !ID.test(id)) return null;

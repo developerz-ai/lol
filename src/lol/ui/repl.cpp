@@ -598,7 +598,7 @@ std::expected<void, Error> Repl::run() {
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }
-        if (auto r = screen_.print(asked_rows(line, style)); !r) {
+        if (auto r = screen_.print(asked_rows(line, style), Voice::asked); !r) {
             return r;
         }
         handler_.submit(std::move(input));

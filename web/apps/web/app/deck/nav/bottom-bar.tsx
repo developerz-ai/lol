@@ -6,11 +6,13 @@ import { iconArrowRightLeft } from '@ultimat3/ui/icons/arrow-right-left';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconServer } from '@ultimat3/ui/icons/server';
 import { iconSettings } from '@ultimat3/ui/icons/settings';
+import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { Show } from 'solid-js';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import styles from './bottom-bar.module.scss';
 import { useNav } from './nav';
+import { useOpener } from './new-terminal';
 import { linkOf } from './place';
 import { startHere } from './start-here';
 
@@ -18,6 +20,7 @@ export function BottomBar(): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
+  const opener = useOpener();
   return (
     <nav class={styles.bar} aria-label={t('deck.nav.label')}>
       <a
@@ -48,6 +51,17 @@ export function BottomBar(): JSX.Element {
           <Icon glyph={iconPlus} />
         </span>
         {t('deck.newTask')}
+      </button>
+      <button
+        type="button"
+        class={styles.item}
+        disabled={opener.opening() !== undefined}
+        onClick={() => opener.open()}
+      >
+        <span class={styles.icon}>
+          <Icon glyph={iconTerminal} />
+        </span>
+        {t('deck.terminal')}
       </button>
       <a
         class={styles.item}

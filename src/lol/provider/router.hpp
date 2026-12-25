@@ -4,9 +4,10 @@
 // behind one call. Contracts § 2 Retry: 408, 429, every 5xx but 501 and 505, and connect errors →
 // backoff 1 s, 2 s, 4 s, 8 s (a longer retry-after wins; up to 20 % spread), only before the
 // first byte of output; a gateway's own refusal (`error.router`) is tried once, as each try walks
-// all its accounts, and the outage wait takes it from there; then
-// the next model in the list (also after 401, 403, 404 and 402); then the error. Never across
-// profiles: a work key never spends a personal account.
+// all its accounts, and the outage wait takes it from there, as it does a retry-after of a minute
+// or more; then the next model in the list (also after 401, 403, 404 and 402, and after refused
+// content, in mid-reply too); then the error. Never across profiles: a work key never spends a
+// personal account.
 // Out of fuel everywhere → park until the earliest reset, then start over (docs/idea/02 § Fuel).
 
 #include "lol/provider/catalog.hpp"
@@ -152,6 +153,9 @@ private:
     [[nodiscard]] bool waits_long(std::string_view agent);
     // `reply`: what came of the call made at `started`, nullptr for an error.
     void call_ended(std::string_view agent, SystemTime started, const Message* reply);
+    // This conversation still holds what `target` refused: it would refuse again, and bill for it.
+    [[nodiscard]] bool still_refuses(const Target& target, const Request& request) const;
+    void note_refusal(const Target& target, const Request& request);
     // The part of an estimated prompt that was likely read from the cache: as much as this agent's
     // last request to the same model had, when that one used the cache.
     [[nodiscard]] std::int64_t likely_cached(const Target& target, const Request& request) const;
@@ -163,6 +167,13 @@ private:
     // Past it, an hour-long mark has expired too: what the router knew of the agent is moot.
     static constexpr std::chrono::hours kForgetAfter{1};
 
+    // Who refused the content of a conversation, and the message that was its newest then.
+    struct Refusal {
+        std::string provider{};
+        std::string model{};
+        std::weak_ptr<const Message> newest{};
+    };
+
     struct Gaps {
         struct Agent {
             SystemTime started{};    // its last call
@@ -170,6 +181,7 @@ private:
             std::string provider{};  // who answered it last, with which model
             std::string model{};
             std::int64_t cached = 0; // the prompt of that reply, when it used the cache
+            std::vector<Refusal> refusals{};
         };
 
         std::mutex mutex;

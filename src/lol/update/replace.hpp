@@ -18,6 +18,10 @@ namespace lol::update {
 // would fight that manager, so `lol update` refuses.
 [[nodiscard]] std::optional<std::string_view> package_manager_of(const std::filesystem::path& exe);
 
+// Whether a new binary can take the place of `exe`, asked before anything is downloaded. The fix of
+// the answer is a command that works as it stands.
+[[nodiscard]] std::expected<void, Error> check_writable(const std::filesystem::path& exe);
+
 // A new binary written next to the one it replaces (`<dir>/.lol.update.<pid>`, same filesystem,
 // so the final rename is atomic). Mode 0755 and fsynced before anything runs it. The destructor
 // removes the file unless commit() moved it into place, so no failure path leaves it behind.
@@ -34,7 +38,7 @@ public:
 
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
 
-    // rename(2) over `target`, then fsync the directory so the swap survives a crash.
+    // rename(2) over `target`; an error means that the old binary is still in place.
     [[nodiscard]] std::expected<void, Error> commit(const std::filesystem::path& target);
 
 private:

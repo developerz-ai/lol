@@ -8,6 +8,7 @@
 #include "lol/tools/builtin.hpp"
 #include "lol/tools/git_stop.hpp"
 #include "lol/tools/heavy.hpp"
+#include "lol/tools/line_codes.hpp"
 #include "lol/tools/listening.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/regex_guard.hpp"
@@ -364,9 +365,14 @@ private:
     std::shared_ptr<Job> job_;
 };
 
+bool runs_a_check(const Words& command) {
+    return !only_answers(command) && weigh_one(command) != Weight::light;
+}
+
 // `pipe_codes`: a build or a test whose last pipe had more than one command also says how each of
 // them ended, as the last line of the output. Its own exit code is the last command's alone:
-// `make test | tail` ends with 0 however the tests went.
+// `make test | tail` ends with 0 however the tests went. One that stands further ahead on the line
+// has the codes of the whole line told (line_codes.hpp).
 // `prelude`: what stops it before git commits or pushes (git_stop.hpp).
 std::string wrap(std::string_view command, bool pipe_codes, std::string_view prelude) {
     // fd 3 carries the final cwd back without touching the model-visible output. An EXIT trap,
@@ -380,9 +386,13 @@ std::string wrap(std::string_view command, bool pipe_codes, std::string_view pre
     // last backslash, would take that line for its own.
     constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
     const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
-    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}\n{}{}",
-                       pipe_codes ? kCodes : std::string_view(),
+    const auto noted = last ? note_codes(command, runs_a_check) : std::string();
+    return std::format("trap '{}pwd -P >&3 2>/dev/null' EXIT; {}{}\n{}{}",
+                       !pipe_codes     ? std::string_view()
+                       : noted.empty() ? kCodes
+                                       : kSayCodes,
                        prelude,
+                       noted,
                        command,
                        last ? kLast : std::string_view());
 }

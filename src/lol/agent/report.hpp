@@ -25,15 +25,18 @@ namespace lol::agent {
 // starts it working again on a task that is done. A plain answer stays as it is.
 [[nodiscard]] std::string with_all_sections(std::string report);
 
-// What a run delivers over several closing replies (a judge's question, mail after the report):
-// the one that answered the user first, word for word, with what was said after it below. A later
-// reply takes its place only when it is as whole (a report for a report, and no shorter) and still
-// names every file, PR, URL and variable the earlier one named: a word about one gap never
-// replaces the report about the run. An answer given again in other words is delivered once, as
-// the later one has it; a reply that stands word for word in what was said last adds nothing.
+// What a run delivers over several closing replies (a judge's gap, mail after the report): one
+// text, the last state first.
+// - A report that is as whole as the one before takes its place, with everything said since: the
+//   judge reads it, so what the user gets is what was accepted.
+// - One about a part goes above it, as what it says is newer.
+// - A word about one gap, or a report of a round that changed nothing, goes below it.
+// - An answer given again in other words is delivered once, as the later one has it, and a reply
+//   that stands word for word in what was said last adds nothing.
 class Report {
 public:
     static constexpr std::string_view kSince = "\n\nSince then:\n";
+    static constexpr std::string_view kBefore = "\n\nReported before that:\n";
 
     // The agent ended its turn with `said`.
     void add(std::string said);
@@ -42,10 +45,6 @@ public:
     // here on, as a final report does by itself.
     void stands() { stands_ = !text_.empty(); }
 
-    // The model was asked for one report in the place of all of it. Only a report takes that place,
-    // and what it no longer names is said below it.
-    void rewrite(std::string said, std::span<const std::string> gaps);
-
     [[nodiscard]] const std::string& text() const { return text_; }
 
     // Something the user is owed: a final report, or what stands(). Else text() is the last reply
@@ -53,8 +52,10 @@ public:
     [[nodiscard]] bool kept() const { return whole_ || stands_; }
 
 private:
-    std::string text_;
-    bool whole_ = false; // text_ holds a final report
+    std::string text_;     // all of it
+    std::string standing_; // the report, or the answer, it opens with
+    std::string last_;     // what was said last
+    bool whole_ = false;   // standing_ is a final report
     bool stands_ = false;
 };
 

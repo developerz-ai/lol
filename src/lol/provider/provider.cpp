@@ -68,9 +68,12 @@ public:
         bytes_ += static_cast<std::int64_t>(piece.size());
         const Arguments* call = nullptr;
         if (args != nullptr) {
-            auto& read = calls_.try_emplace(std::string{args->id}).first->second;
-            std::ranges::for_each(piece, [&read](char c) { read.next(c); });
-            call = &read;
+            auto at = calls_.find(args->id); // a string of its own for each piece is too much
+            if (at == calls_.end()) {
+                at = calls_.emplace(args->id, Arguments{}).first;
+            }
+            std::ranges::for_each(piece, [&](char c) { at->second.next(c); });
+            call = &at->second;
         }
         // A string of the arguments may be a file's text, blanks or one letter for kilobytes: how
         // much came is the only measure there.
@@ -125,8 +128,8 @@ private:
     std::int64_t bytes_ = 0;
     std::int64_t same_ = 0;
     std::int64_t silent_ = 0;
-    std::int64_t heard_ = 0;                   // pieces_ at the event before
-    std::map<std::string, Arguments> calls_{}; // by id
+    std::int64_t heard_ = 0;                                // pieces_ at the event before
+    std::map<std::string, Arguments, std::less<>> calls_{}; // by id
     std::string last_{};
 };
 
@@ -173,6 +176,10 @@ public:
             assembler_.on_event(plain);
             return;
         }
+        if (const auto* e = std::get_if<Stop>(&event);
+            e != nullptr && e->reason == StopReason::refusal) {
+            refusal_ = Refusal{std::string{e->category}, std::string{e->said}};
+        }
         caller_.on_event(event);
         assembler_.on_event(event);
         if (runaway_.after(event)) {
@@ -197,7 +204,28 @@ public:
 
     [[nodiscard]] const std::optional<std::pair<int, std::string>>& error() const { return error_; }
 
+    // The reply ended as a refusal: the body of the error it stands for, in the shape
+    // refuses_content() and describe() read.
+    [[nodiscard]] std::optional<std::string> refusal() const {
+        if (!refusal_) {
+            return std::nullopt;
+        }
+        const auto& [category, said] = *refusal_;
+        boost::json::object error{{"type", "refusal"},
+                                  {"message", said.empty() ? "it gave no reason" : said}};
+        if (!category.empty()) {
+            error["code"] = category;
+        }
+        return redact(boost::json::serialize(boost::json::object{{"error", std::move(error)}}),
+                      endpoint_);
+    }
+
 private:
+    struct Refusal {
+        std::string category{};
+        std::string said{};
+    };
+
     // Ended here as max_tokens ends a reply.
     void end() {
         endless_ = true;
@@ -215,6 +243,7 @@ private:
     Runaway runaway_;
     std::size_t bytes_ = 0;
     std::optional<std::pair<int, std::string>> error_{};
+    std::optional<Refusal> refusal_{};
 };
 
 bool is_2xx(unsigned status) {
@@ -478,7 +507,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             message.usage.cost_usd.reset();
             co_return message;
         }
-        const bool whole = decoder->done() && assembler.stopped() && !turn.error();
+        // The stop is the reply's end; what may follow it is its usage and a last event.
+        const bool whole = assembler.stopped() && !turn.error();
 
         const auto note_output = [&](bool billed) {
             base.output_started = turn.output_started();
@@ -492,6 +522,21 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
                 base.at_most = counted.most;
             }
         };
+        // A refusal is no answer and no turn of the conversation: what came of it is void, and the
+        // vendors bill it all the same.
+        const auto finished = [&]() -> std::expected<Message, Error> {
+            if (auto refusal = turn.refusal()) {
+                note_output(true);
+                base.kind = ErrorKind::stream;
+                base.status = 403; // the status OpenRouter gives it, whoever refuses
+                base.body = std::move(*refusal);
+                return std::unexpected(std::move(base));
+            }
+            Message message = assembler.take();
+            message.model = request.model;
+            message.provider = name_;
+            return message;
+        };
         if (!response && !whole) {
             base.kind = kind_of(response.error().code);
             base.message = response.error().message;
@@ -504,10 +549,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             co_return std::unexpected(std::move(base));
         }
         if (!response) { // failed after the reply was whole: it is kept, not paid for again
-            Message message = assembler.take();
-            message.model = request.model;
-            message.provider = name_;
-            co_return message;
+            co_return finished();
         }
         note_served(request, response->headers);
         if (deps_.gauge != nullptr && deps_.clock != nullptr) {
@@ -587,10 +629,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Provider::stream(const Req
             base.message = "stream ended before the model stopped";
             co_return std::unexpected(std::move(base));
         }
-        Message message = assembler.take();
-        message.model = request.model;
-        message.provider = name_;
-        co_return message;
+        co_return finished();
     }
 }
 

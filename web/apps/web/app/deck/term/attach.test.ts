@@ -63,7 +63,7 @@ test('a refusal is said, and nothing is tried again until somebody asks', () => 
   const gone: Problem = { code: 'not_found', message: 'That session is gone.' };
   const it = stage(gone);
   it.terminal.size(small);
-  expect(it.last()).toEqual({ at: 'ended', why: gone });
+  expect(it.last()).toEqual({ at: 'ended', why: gone, code: null });
   it.terminal.type('ls\r');
   it.terminal.way(false);
   it.terminal.way(true);
@@ -161,12 +161,47 @@ test('the server is known to be away: it waits for it, not for the clock', () =>
   expect(it.timers[0]?.off).toBe(true);
 });
 
+test('a shell that broke stays with its code; one that was left is over', () => {
+  const ends = (typed: string, code?: number, pass = false): AttachState | undefined => {
+    const it = stage();
+    it.terminal.size(small);
+    it.sinks[0]?.open();
+    if (typed !== '') it.terminal.type(typed);
+    if (pass) it.timers.at(-1)?.fn();
+    it.sinks[0]?.end(undefined, code);
+    return it.last();
+  };
+  const broke = (code: number): AttachState => ({ at: 'ended', why: null, code });
+  // Killed, or it never started.
+  expect(ends('', 137)).toEqual(broke(137));
+  expect(ends('ls', 1)).toEqual(broke(1));
+  // `exit` after a command that failed, and Ctrl-D: the code is not its own.
+  expect(ends('exit\r', 127)).toEqual({ at: 'left' });
+  expect(ends('\x04', 130)).toEqual({ at: 'left' });
+  // Enter was long ago: that was the start of what broke.
+  expect(ends('make\r', 137, true)).toEqual(broke(137));
+  expect(ends('', 0)).toEqual({ at: 'left' });
+  // Closed somewhere else, or an older relay.
+  expect(ends('')).toEqual({ at: 'left' });
+});
+
+test('Enter while it is lost tries now, and not a second time after the pause', () => {
+  const it = stage();
+  it.terminal.size(small);
+  it.sinks[0]?.end(offline);
+  it.terminal.again();
+  expect(it.log).toEqual(['open 80x24', 'open 80x24']);
+  expect(it.timers[0]?.off).toBe(true);
+  it.terminal.again();
+  expect(it.log).toHaveLength(2);
+});
+
 test('the shell ends; what it still says is not heard', () => {
   const it = stage();
   it.terminal.size(small);
   it.sinks[0]?.open();
   it.sinks[0]?.end();
-  expect(it.last()).toEqual({ at: 'ended', why: null });
+  expect(it.last()).toEqual({ at: 'left' });
   it.say(0, 'late');
   it.sinks[0]?.open();
   it.sinks[0]?.end();

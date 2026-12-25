@@ -36,6 +36,7 @@ die() {
     say "$*"
     exit 1
 }
+again="curl -fsSL https://developerz-ai.github.io/lol/install.sh |"
 
 os=$(uname -s) arch=$(uname -m)
 # A shell under Rosetta calls Apple silicon x86_64.
@@ -57,21 +58,27 @@ else
     base="$releases/download/$version"
 fi
 
-# fetch URL FILE [curl's progress]: 22 where there is no such file, 1 for any other failure.
+# fetch URL FILE [curl's progress]: 22 where there is no such file, 23 where FILE cannot be written
+# (a full disk), 1 for any other failure. A host that never answers costs seconds, not minutes.
 if command -v curl >/dev/null 2>&1; then
     # Told by the status: at a 404 a Mac's curl exits 56, as it does for a connection that broke.
     fetch() {
-        http=$(curl -fSL "${3:--s}" --proto '=https,file' --retry 3 -o "$2" -w '%{http_code}' "$1") && return 0
+        http=$(curl -fSL "${3:--s}" --proto '=https,file' --retry 3 --connect-timeout 15 \
+            --speed-limit 1 --speed-time 60 -o "$2" -w '%{http_code}' "$1") && return 0
         case $?/$http in
         */404 | 37/*) return 22 ;; # 37: a file:// that is not there
+        23/*) return 23 ;;
         *) return 1 ;;
         esac
     }
 elif command -v wget >/dev/null 2>&1; then
     fetch() {
-        wget -q -O "$2" "$1" && return 0
-        [ $? != 8 ] || return 22 # GNU wget's: the server answered with an error
-        return 1
+        wget -q -T 60 -O "$2" "$1" && return 0
+        case $? in # GNU wget's; busybox ends with 1 whatever it was
+        8) return 22 ;; # the server answered with an error
+        3) return 23 ;;
+        *) return 1 ;;
+        esac
     }
 else
     die "needs curl or wget"
@@ -229,33 +236,42 @@ refuse() {
     die "fix: ${fix}set $3 to a directory only you can write${example:+: $3=$example}"
 }
 staging=$(trusted_dir "${TMPDIR:-/tmp}") || refuse $? "$staging" TMPDIR "\$HOME"
+yours=\$HOME/bin
+[ -w "$home" ] || yours=/a/directory/you/can/write # a home that is mounted read-only
+elsewhere="set LOL_INSTALL_DIR to a directory of yours: $again LOL_INSTALL_DIR=$yours sh"
 # Made by us, made ours alone: a umask of 002 would leave it group-writable.
-elsewhere="set LOL_INSTALL_DIR to a directory of yours: curl -fsSL https://developerz-ai.github.io/lol/install.sh | LOL_INSTALL_DIR=\$HOME/bin sh"
-[ -d "$install_dir" ] || (umask 022 && mkdir -p "$install_dir") 2>/dev/null ||
-    die "cannot create $install_dir; fix: $elsewhere"
+[ -d "$install_dir" ] || why=$( (umask 022 && mkdir -p "$install_dir") 2>&1) ||
+    die "cannot create $install_dir (${why##*: }); fix: $elsewhere"
 target=$(trusted_dir "$install_dir") ||
     refuse $? "$target" LOL_INSTALL_DIR "\$HOME/.local/bin"
 # Before the download, not after it: sudo leaves a ~/.local/bin of root's behind.
 [ -w "$target" ] || {
     fix="run this as root"
     ! in_home "$target" || fix="sudo chown $uid $(word "$target") && chmod u+w $(word "$target")"
+    case $(LC_ALL=C touch "$target/.lol" 2>&1) in
+    *ead-only*) die "cannot write $target: its file system is read-only; fix: $elsewhere" ;;
+    esac
     die "cannot write $target; fix: $fix, or $elsewhere"
 }
 
-tmp=$(mktemp -d "$staging/lol-install.XXXXXX")
+instead="or set TMPDIR to a directory of yours: $again TMPDIR=\$HOME sh"
+tmp=$(mktemp -d "$staging/lol-install.XXXXXX") || die "cannot write $staging; fix: make room there, $instead"
 trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' HUP INT TERM
 
 say "downloading $asset ($version)"
 bar=-s
 [ ! -t 2 ] || bar=-# # 8 MB on a slow line: show that it moves
-failed() { die "download failed: $base/$1; check the network, or your proxy (https_proxy), then run this again"; }
-code=0
-fetch "$base/$asset" "$tmp/$asset" "$bar" || code=$?
-[ "$os/$code" != Darwin/22 ] ||
-    die "this release ($version) has no build for macOS: v1.4.0 is the first that has one; nothing was installed"
-[ $code = 0 ] || failed "$asset"
-fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || failed SHA256SUMS
+full() { die "cannot write $1: is the disk full? it needs $2 MB there${3:+; free that, $3}"; }
+failed() { # $1 the file, $2 what fetch ended with
+    case $2 in
+    22) die "there is no $base/$1; the versions there are, and their builds: $releases" ;;
+    23) full "$staging" 30 "$instead" ;;
+    *) die "download failed: $base/$1; check the network, or your proxy (https_proxy), then run this again" ;;
+    esac
+}
+fetch "$base/$asset" "$tmp/$asset" "$bar" || failed "$asset" $?
+fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || failed SHA256SUMS $?
 
 # Signature first: a checksum from the same release only proves the bytes arrived intact.
 if [ "$verify" = ssh ]; then
@@ -264,12 +280,12 @@ if [ "$verify" = ssh ]; then
     case $code in
     0) ;;
     22) unverifiable ;; # a release before v1.4 has none
-    *) failed SHA256SUMS.sshsig ;;
+    *) failed SHA256SUMS.sshsig $code ;;
     esac
 fi
 unsigned="SHA256SUMS is not signed by the lol release key; nothing was installed"
 if [ "$verify" = openssl ]; then
-    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || failed SHA256SUMS.sig
+    fetch "$base/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" || failed SHA256SUMS.sig $?
     printf '%s\n' "$pubkey" >"$tmp/pubkey.pem"
     openssl pkeyutl -verify -pubin -inkey "$tmp/pubkey.pem" -rawin \
         -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
@@ -299,11 +315,11 @@ done <"$tmp/SHA256SUMS"
 # nothing ever runs from the install dir, so what another user can do there cannot change what
 # this script executes.
 staged="$tmp/lol"
-gzip -dc "$tmp/$asset" >"$staged" || die "$asset does not decompress"
+gzip -dc "$tmp/$asset" >"$staged" || full "$staging" 30 "$instead" # its bytes are the signed ones
 chmod 0755 "$staged"
 # A binary that hangs must not hang the installer.
 installed=$(briefly "$staged" --version) ||
-    die "the downloaded binary does not run on this machine (a TMPDIR mounted noexec stops it: set TMPDIR to a directory of yours)"
+    die "the downloaded binary does not run on this machine; where $staging is mounted noexec, set TMPDIR to a directory of yours: $again TMPDIR=\$HOME sh"
 # A pinned tag must get exactly that version, not an older signed release replayed in its place.
 case $version in
 latest) want_version="lol *" ;;
@@ -316,11 +332,11 @@ $want_version) ;;
 esac
 
 # Copied beside the target, then renamed over it: atomic, and a running lol keeps its old inode.
-copy=$(mktemp "$target/.lol.XXXXXX") || die "cannot write $install_dir"
+copy=$(mktemp "$target/.lol.XXXXXX") || full "$install_dir" 20
 todo='' # what is left for the user to do: said last, also after a Ctrl-C in lol init
 trap 'rm -rf "$tmp"; rm -f "$copy"; [ -z "$todo" ] || say "$todo"' EXIT
 { cp "$staged" "$copy" && chmod 0755 "$copy" && mv -f "$copy" "$target/lol"; } ||
-    die "cannot write $install_dir/lol: is the disk full? it needs 20 MB there, and as much in $staging"
+    full "$install_dir" 20
 say "installed $installed to $install_dir/lol"
 
 # PATH gets the checked real dir, never the name it was given: a link to it in a dir others can

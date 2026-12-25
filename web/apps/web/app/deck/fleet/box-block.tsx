@@ -2,11 +2,13 @@
 
 import type { JSX } from '@solidjs/web';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
+import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import type { Box } from '@web/protocol';
 import { createMemo, For, Match, onSettled, Show, Switch } from 'solid-js';
 import { Alerts } from '../box/alerts';
 import { stepWord } from '../box/steps';
 import { useNav } from '../nav/nav';
+import { useOpener } from '../nav/new-terminal';
 import { linkOf } from '../nav/place';
 import { Button, LinkButton } from '../parts/button';
 import { bytes, duration, percent, share } from '../parts/format';
@@ -24,6 +26,7 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
   const t = useT();
   const deck = useDeck();
   const nav = useNav();
+  const opener = useOpener();
   const box = createMemo(() => deck.box(props.id));
   onSettled(() => deck.watch(props.id));
   const sessions = createMemo(() => deck.sessionIds(props.id));
@@ -70,6 +73,15 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
                   onClick={() => nav.open({ name: 'start', box: props.id })}
                 >
                   {t('deck.newTask')}
+                </Button>
+                <Button
+                  small
+                  kind="quiet"
+                  icon={iconTerminal}
+                  busy={opener.opening() === props.id}
+                  onClick={() => opener.open(props.id)}
+                >
+                  {t('deck.terminal')}
                 </Button>
                 <Show when={busy() >= one().limit}>
                   <span class={styles.dim}>{t('deck.box.full')}</span>

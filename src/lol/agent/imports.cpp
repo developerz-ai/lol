@@ -860,7 +860,9 @@ public:
     }
 
     void add(tools::Watched w) {
-        if (seen_.insert(std::format("{}\n{}\n{}", w.path.string(), w.depth, w.recursive)).second) {
+        auto key = w.path.native();
+        key += w.recursive ? "\nall" : "\n" + std::to_string(w.depth);
+        if (seen_.insert(std::move(key)).second) {
             out_.push_back(std::move(w));
         }
     }
@@ -924,6 +926,14 @@ std::vector<tools::Watched> instruction_paths(const Roots& roots, const Instruct
             }
         }
     }
+    for (auto& found : found_instructions(roots, set)) {
+        out.add(std::move(found));
+    }
+    return out.take();
+}
+
+std::vector<tools::Watched> found_instructions(const Roots& roots, const InstructionSet& set) {
+    WatchList out;
     add_imported(out, roots, set);
     for (const auto& l : set.listed()) {
         out.add(l.path, 0, roots.git_root);

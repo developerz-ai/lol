@@ -153,10 +153,6 @@ export class Following implements Follow {
     this.#pipe?.close();
     this.#pipe = null;
   }
-
-  get closed(): boolean {
-    return this.#closed;
-  }
 }
 
 /** One page of events that end before byte `before`. */

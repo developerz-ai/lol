@@ -109,21 +109,17 @@ std::string eta(std::optional<std::chrono::seconds> d, std::optional<std::chrono
     return "~" + duration(std::chrono::minutes{std::max<std::int64_t>(minutes, 1)});
 }
 
-std::string money(double usd) {
+std::string money(double usd, bool about) {
     if (usd < 0.005) {
         return "<$0.01";
     }
-    if (usd >= 99.995) {
-        return std::format("${:.0f}", usd);
-    }
-    return std::format("${:.2f}", usd);
+    const std::string_view mark = about ? "~" : "";
+    return usd >= 99.995 ? std::format("{}${:.0f}", mark, usd)
+                         : std::format("{}${:.2f}", mark, usd);
 }
 
-std::string money_short(double usd) {
-    if (usd < 1) {
-        return "<$1";
-    }
-    return std::format("${:.0f}", usd);
+std::string money_short(double usd, bool about) {
+    return usd < 1 ? "<$1" : std::format("{}${:.0f}", about ? "~" : "", usd);
 }
 
 std::string price(double usd) {

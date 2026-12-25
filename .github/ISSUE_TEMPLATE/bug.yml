@@ -32,7 +32,7 @@ body:
     attributes:
       label: Version and system
       description: What `lol -v` prints, and your distribution.
-      placeholder: lol 1.4.0 · x86_64 · Ubuntu 24.04, or arm64 · macOS 26
+      placeholder: lol 1.10.0 · x86_64 · Ubuntu 24.04, or arm64 · macOS 26
     validations:
       required: true
   - type: textarea

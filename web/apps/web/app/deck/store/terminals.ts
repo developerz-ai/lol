@@ -135,13 +135,13 @@ export class Terminals {
     });
   }
 
-  end(term: number, why?: Problem): void {
+  end(term: number, why?: Problem, code?: number): void {
     const one = this.#of(term);
     this.#early.delete(term);
     if (one === undefined) return;
     this.#all.delete(one);
     one.term = undefined;
-    one.sink.end(why);
+    one.sink.end(why, code);
   }
 
   #of(term: number): Attached | undefined {

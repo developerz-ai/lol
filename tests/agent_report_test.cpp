@@ -39,9 +39,43 @@ TEST_CASE("report: a reply after it is joined below, never put in its place", "[
 
 TEST_CASE("report: a report about the gap alone does not replace the one about the run",
           "[agent][run]") {
-    const auto text = joined({kWhole, "Changed: nothing\nVerified: stat err.txt"});
-    CHECK(text.starts_with(kWhole));
-    CHECK(text.contains("Verified: stat err.txt"));
+    for (const std::string_view round :
+         {"Changed: nothing\nVerified: stat err.txt",
+          "The gap is closed.\n\n## Changed\nNone since the last "
+          "report.\n## Verified\n`npm test` → 41 passed",
+          "**Changed:** No code changed.\n**Verified:** make test"}) {
+        CHECK(joined({kWhole, round}) == std::format("{}\n\nSince then:\n{}", kWhole, round));
+    }
+}
+
+TEST_CASE("report: a later one about a part of the work stands above the whole one",
+          "[agent][run]") {
+    // What it says is newer, so it comes first; and no later one of its kind parts the two.
+    constexpr std::string_view kPart =
+        "NaN is refused now.\nChanged: src/api/parse.cpp\nVerified: make test → 0";
+    const auto before = std::format("Reported before that:\n{}", kWhole);
+    CHECK(joined({kWhole, kPart}) == std::format("{}\n\n{}", kPart, before));
+    CHECK(joined({kWhole, kPart, "Pushed."}) ==
+          std::format("{}\n\nSince then:\nPushed.\n\n{}", kPart, before));
+    // What did not change stays with the report it was said after.
+    CHECK(joined({kWhole, "Pushed.", kPart}) ==
+          std::format("{}\n\n{}\n\nSince then:\nPushed.", kPart, before));
+}
+
+TEST_CASE("report: a later whole one takes the place of all before it", "[agent][run]") {
+    // Shorter, and with one file less of three: it is written anew, not copied.
+    constexpr std::string_view kAnew =
+        "Search is live and refuses NaN.\nChanged: docs/search.md, the API\nVerified: make test → "
+        "0\nPRs: #12 merged\nDeferred: none";
+    CHECK(joined({kWhole, "Pushed.", kAnew}) == kAnew);
+    // A variable that it no longer names may be one the user has to set.
+    const auto set = std::format("{}\nSet FEE_MODE first.", kWhole);
+    CHECK(joined({set, kAnew}) ==
+          std::format("{}\nAlso named earlier in the run: FEE_MODE", kAnew));
+    // A stub is no report of the run, whatever it names.
+    const auto stub = joined({std::format("{}\nAssumed: {}", kWhole, std::string(400, 'a')),
+                              "Changed: search.cpp, search.md\nVerified: #12"});
+    CHECK(stub.contains("Search is live."));
 }
 
 TEST_CASE("report: a later whole report that still names everything takes its place",
@@ -66,13 +100,13 @@ TEST_CASE("report: what the judge sent back stands, whatever its form", "[agent]
     };
     constexpr std::string_view kGap =
         "Changed: tests/test_auth.py\nVerified: make test → 0 (7 tests). Every route is covered.";
-    CHECK(after(kFree, kGap) == std::format("{}\n\nSince then:\n{}", kFree, kGap));
+    CHECK(after(kFree, kGap) == std::format("{}\n\nReported before that:\n{}", kGap, kFree));
     // An answer: a shorter word adds to it, a fuller answer takes its place.
     CHECK(after("The port is 8080.", "Checked: yes.") == "The port is 8080.\n\nSince then:\n"
                                                          "Checked: yes.");
     CHECK(after("The port is 8080.", "The port is 8080, on 127.0.0.1 only.") ==
           "The port is 8080, on 127.0.0.1 only.");
-    CHECK(after("I look at src/a.cpp next.", kWhole).ends_with(kWhole));
+    CHECK(after("I look at src/a.cpp next.", kWhole).starts_with(kWhole));
 }
 
 TEST_CASE("report: an answer given again is delivered once", "[agent][run]") {
@@ -134,7 +168,7 @@ TEST_CASE("report: what a later reply no longer names stays", "[agent][run]") {
     const std::string other =
         "PR #123 is open, on top of it.\nChanged: a.cpp\nVerified: make test → 0, all 40 tests";
     report.add(other);
-    CHECK(report.text() == std::format("{}\n\nSince then:\n{}", before, other));
+    CHECK(report.text() == std::format("{}\n\nReported before that:\n{}", other, before));
 
     Report answer;
     answer.add("The server listens on port 3000, the worker on port 9000.");

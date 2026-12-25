@@ -59,6 +59,12 @@ private:
     bool ok_ = false;
 };
 
+// Token counts are untrusted: a negative one counts as zero, so no sum or difference of them can
+// overflow or go below it.
+[[nodiscard]] inline std::int64_t count_at(const boost::json::object& o, std::string_view key) {
+    return std::max<std::int64_t>(0, json::int_at(o, key).value_or(0));
+}
+
 inline void malformed(std::string_view data, EventSink& out) {
     out.on_event(ProviderError{0, data});
 }
@@ -143,7 +149,7 @@ inline constexpr std::chrono::milliseconds kFirstByte{std::chrono::minutes{10}};
 // OpenAI's own words on caching, in both of its formats. The key names who may read what was
 // written: an old model wants one per conversation, to find it again; a pays_to_cache() one finds
 // it by itself, so all agents of a session share theirs and a worker reads the prompt and the tools
-// the worker before it wrote. A one-shot request says that nothing is to be written.
+// the worker before it wrote (mark_shared). A one-shot request says that nothing is to be written.
 inline void add_cache_words(boost::json::object& body,
                             const Endpoint& endpoint,
                             const Request& request,
@@ -158,6 +164,19 @@ inline void add_cache_words(boost::json::object& body,
         }
     } else if (q.prompt_cache_key && !session.empty()) {
         body["prompt_cache_key"] = session;
+    }
+}
+
+// `block`, the text that ends what agents of one role share: the prompt, with the tools before it.
+// By itself a pays_to_cache() model writes and looks only where messages end, and the first of
+// those is past each agent's own words, so every worker would write the shared part anew, for
+// twelve times the price of reading it. The mark costs nothing: a token is billed once however many
+// marks stand behind it (developers.openai.com/api/docs/guides/prompt-caching, 2026-12-25).
+inline void
+mark_shared(boost::json::object& block, const Endpoint& endpoint, const Request& request) {
+    if (request.cache && endpoint.quirks.cache_options &&
+        pays_to_cache(true_name(endpoint, request))) {
+        block["prompt_cache_breakpoint"] = {{"mode", "explicit"}};
     }
 }
 
@@ -250,10 +269,11 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
     };
 
     // First match wins: "insufficient_quota" is about money, not a rate limit.
-    static constexpr std::array<Kind, 16> kKinds{{
+    static constexpr std::array<Kind, 18> kKinds{{
         {.word = "overloaded", .status = 529},
         {.word = "billing", .status = 402},
         {.word = "credit", .status = 402},
+        {.word = "payment", .status = 402},
         {.word = "insufficient_quota", .status = 402},
         {.word = "rate_limit", .status = 429},
         {.word = "too_large", .status = 413},
@@ -265,8 +285,9 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
         {.word = "timeout", .status = 504},
         {.word = "unavailable", .status = 503},
         {.word = "api_error", .status = 500},
-        {.word = "server_error", .status = 500},
+        {.word = "server", .status = 500},
         {.word = "internal", .status = 500},
+        {.word = "unmapped", .status = 500}, // OpenRouter: an upstream error it has no word for
     }};
     for (const auto& kind : kKinds) {
         if (type.find(kind.word) != std::string_view::npos) {
@@ -277,12 +298,22 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
 }
 
 // The status an error object stands for, in a stream or in a 200 that is none: an HTTP status as
-// its code (OpenRouter), else the code word, which is the more precise ("context_length_exceeded"
-// beside "invalid_request_error"), else the type.
-[[nodiscard]] inline int status_of_error(const boost::json::object& error) {
+// its code (OpenRouter's Chat), else OpenRouter's `error_type`, else the code word, which is the
+// more precise ("context_length_exceeded" beside "invalid_request_error"), else the type.
+// `error_type` is there because the other two lie: in the Responses format a refused key and an
+// empty balance are both `server_error`, which would be waited out like an outage. That format
+// says it beside the error (`beside`), the others in it.
+[[nodiscard]] inline int status_of_error(const boost::json::object& error,
+                                         const boost::json::object* beside = nullptr) {
     const auto code = json::int_at(error, "code");
     if (code && *code >= 400 && *code < 600) {
         return static_cast<int>(*code);
+    }
+    for (const auto* o : {beside, &error, json::object_at(error, "metadata")}) {
+        const auto said = o != nullptr ? json::string_at(*o, "error_type") : std::string_view{};
+        if (!said.empty()) {
+            return status_for_error_type(said);
+        }
     }
     const auto status = status_for_error_type(json::string_at(error, "code"));
     return status != 400 ? status : status_for_error_type(json::string_at(error, "type"));
@@ -318,7 +349,7 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
         int status;
     };
 
-    static constexpr std::array<Kind, 18> kKinds{{
+    static constexpr std::array<Kind, 24> kKinds{{
         {.code = 1002, .status = 429}, // rate limit; the next eight are limits too
         {.code = 1039, .status = 429},
         {.code = 1041, .status = 429},
@@ -330,13 +361,19 @@ add_data_policy(boost::json::object& body, const Endpoint& endpoint, const Reque
         {.code = 2062, .status = 429},
         {.code = 1004, .status = 401}, // the key
         {.code = 2049, .status = 401},
+        {.code = 2057, .status = 401}, // a key of another product
         {.code = 1008, .status = 402}, // balance, credit
         {.code = 2053, .status = 402},
         {.code = 2067, .status = 402},
-        {.code = 1026, .status = 400}, // refused content, a bad parameter
+        {.code = 1026, .status = 400}, // refused content: what went in, what came out
+        {.code = 1027, .status = 400},
+        {.code = 1042, .status = 400}, // a bad parameter: these three
         {.code = 2013, .status = 400},
-        {.code = 2022, .status = 404}, // no such model, or not in the plan
+        {.code = 2014, .status = 400},
+        {.code = 2022, .status = 404}, // no such model, not in the plan, or gone
         {.code = 2061, .status = 404},
+        {.code = 2068, .status = 404},
+        {.code = 2069, .status = 404},
     }};
     const auto* said = json::object_at(body, "base_resp");
     const auto code = said != nullptr ? json::int_at(*said, "status_code").value_or(0) : 0;

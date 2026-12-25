@@ -155,22 +155,6 @@ describe('dependencySet', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  test('bin/lib.sh computes the same hash, so bin/dev and bin/test share the record', async () => {
-    writeFileSync(join(root, 'vcpkg.json'), '{"name":"lol"}\n');
-    writeFileSync(join(root, 'vcpkg-configuration.json'), '{}\n');
-    mkdirSync(join(root, 'vcpkg-ports', 'isocline'), { recursive: true });
-    mkdirSync(join(root, 'vcpkg-ports', 'a-port'), { recursive: true });
-    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'portfile.cmake'), 'x');
-    writeFileSync(join(root, 'vcpkg-ports', 'isocline', 'Key.patch'), 'y');
-    writeFileSync(join(root, 'vcpkg-ports', 'a-port', 'usage'), 'z');
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const sh = Bun.spawnSync(['bash', '-c', 'source "$1" && deps_hash', 'bash', lib], {
-      cwd: root,
-    });
-    expect(sh.exitCode).toBe(0);
-    expect(sh.stdout.toString().trim()).toBe(dependencySet(root));
-  });
-
   test('a port file changes it', () => {
     mkdirSync(join(root, 'vcpkg-ports', 'p'), { recursive: true });
     writeFileSync(join(root, 'vcpkg-ports', 'p', 'a.patch'), 'one');
@@ -278,84 +262,6 @@ describe('lockBuild', () => {
     expect(said[0]).toContain('waiting for another run to leave build/debug');
     held?.[Symbol.dispose]();
     (await mine)[Symbol.dispose]();
-  });
-
-  test("bin/lib.sh's take_build means the same directory and the same lock (bin/dev, bin/mem)", async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const take = (seat: string, more: Record<string, string | undefined> = {}) =>
-      Bun.spawn(
-        ['bash', '-c', 'source "$1" && take_build debug && echo "$build_dir"', 'bin/dev', lib],
-        {
-          cwd: root,
-          env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: seat, ...more },
-          stdout: 'pipe',
-          stderr: 'pipe',
-        },
-      );
-    const env = { LOL_BUILD_SUFFIX: '@ui' };
-    const held = await lockBuild(steps, root, 'debug', 'bin/test', { ...queueing, env });
-    const waiting = take('ui');
-    const first = await waiting.stderr.getReader().read();
-    expect(new TextDecoder().decode(first.value)).toContain('waiting for another run to leave');
-    // Inside a heavy slot it must not wait: the holder may be waiting for a slot itself.
-    const slotted = take('ui', { ULTIMATE_HEAVY_HOLD: '/x' });
-    expect(await new Response(slotted.stderr).text()).toMatch(
-      /^bin\/dev: build\/debug@ui is in use by another run, .*LOL_SEAT=<name>/,
-    );
-    expect(await slotted.exited).toBe(75);
-    held[Symbol.dispose]();
-    expect(await new Response(waiting.stdout).text()).toBe('build/debug@ui\n');
-    const bad = take('a/b');
-    expect(await bad.exited).toBe(64);
-  });
-
-  test('take_build never keeps the lock of a directory that was pruned while it waited', async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    const dir = join(root, 'build', 'debug');
-    const doctor = await lockBuild(steps, root, 'debug', 'bin/doctor', queueing);
-    // Holds the build dir until its stdin closes, as bin/dev does for as long as it runs.
-    const dev = Bun.spawn(
-      ['bash', '-c', 'source "$1" && take_build debug && echo locked && cat', 'bin/dev', lib],
-      {
-        cwd: root,
-        env: { ...process.env, ULTIMATE_HEAVY_HOLD: undefined, LOL_SEAT: undefined },
-        stdin: 'pipe',
-        stdout: 'pipe',
-        stderr: 'pipe',
-      },
-    );
-    await dev.stderr.getReader().read(); // it waits
-    rmSync(dir, { recursive: true });
-    doctor[Symbol.dispose]();
-    await dev.stdout.getReader().read(); // it has a lock: the one the next run asks for?
-    const next = tryLock(join(dir, BUILD_LOCK));
-    dev.stdin.end();
-    await dev.exited;
-    expect(next).toBeUndefined();
-  });
-
-  test('take_build: a directory gone before its lock is open is made again; another error ends it', async () => {
-    const lib = join(import.meta.dir, '..', '..', 'bin', 'lib.sh');
-    // bin/doctor renames the directory away right after the first mkdir.
-    const race = `mkdir() { command mkdir "$@"; [[ -e raced ]] || { : >raced; rm -r "$2"; }; }`;
-    const take = (before: string) =>
-      Bun.spawnSync(
-        [
-          'bash',
-          '-c',
-          `set -euo pipefail; source "$1"; ${before}; take_build debug; echo locked`,
-          'bin/dev',
-          lib,
-        ],
-        { cwd: root, env: { ...process.env, LOL_SEAT: undefined }, timeout: 4000 },
-      );
-    const raced = take(race);
-    expect([raced.stdout.toString(), raced.stderr.toString()]).toEqual(['locked\n', '']);
-    rmSync(join(root, 'build'), { recursive: true });
-    mkdirSync(join(root, 'build', 'debug', BUILD_LOCK), { recursive: true }); // not a file
-    const bad = take(':');
-    expect(bad.exitCode).toBe(1);
-    expect(bad.stderr.toString()).toContain('Is a directory');
   });
 
   test('Ctrl-C ends the wait', async () => {

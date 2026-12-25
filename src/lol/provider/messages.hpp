@@ -132,6 +132,15 @@ public:
         return message;
     }
 
+    // The message at `i` itself, to know it again later: holds() is false once every list it was
+    // in dropped or changed it.
+    [[nodiscard]] std::weak_ptr<const Message> watch(std::size_t i) const { return items_[i]; }
+
+    [[nodiscard]] bool holds(const std::weak_ptr<const Message>& message) const {
+        const auto known = message.lock();
+        return known != nullptr && std::ranges::contains(items_, known);
+    }
+
     void clear() { items_.clear(); }
 
     void reserve(std::size_t n) { items_.reserve(n); }

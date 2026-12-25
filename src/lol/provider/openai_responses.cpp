@@ -126,6 +126,9 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
                              {"max_output_tokens", request.max_tokens}};
     boost::json::array input{};
     append_system(input, system_role(endpoint), request.system);
+    if (!input.empty()) {
+        detail::mark_shared(input[0].at("content").at(0).as_object(), endpoint, request);
+    }
     append_system(input, system_role(endpoint), request.system_tail);
     for (const auto& m : request.messages) {
         append_input(input, m, endpoint);
@@ -160,12 +163,8 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
 
 namespace {
 
-// Token counts are untrusted: negative ones count as zero, so the subtraction cannot overflow.
-std::int64_t count_at(const boost::json::object& o, std::string_view key) {
-    return std::max<std::int64_t>(0, json::int_at(o, key).value_or(0));
-}
-
 Usage usage_of(const boost::json::object& u) {
+    using detail::count_at;
     const auto input = count_at(u, "input_tokens");
     std::int64_t cached = 0;
     std::int64_t written = 0; // billed above the input price from GPT-5.6 on
@@ -191,8 +190,11 @@ public:
         }
         const auto type = json::string_at(*o, "type");
         if (type == "response.output_text.delta" || type == "response.refusal.delta") {
-            refused_ = refused_ || type == "response.refusal.delta";
-            out.on_event(TextDelta{.text = json::string_at(*o, "delta"), .phase = phase_});
+            const auto delta = json::string_at(*o, "delta");
+            if (type == "response.refusal.delta") {
+                refusal_ += delta;
+            }
+            out.on_event(TextDelta{.text = delta, .phase = phase_});
         } else if (type == "response.reasoning_summary_text.delta" ||
                    type == "response.reasoning_text.delta") {
             out.on_event(ThinkingDelta{.text = json::string_at(*o, "delta"),
@@ -243,12 +245,12 @@ public:
         } else if (type == "response.failed") {
             const auto* response = json::object_at(*o, "response");
             const auto* error = response != nullptr ? json::object_at(*response, "error") : nullptr;
-            out.on_event(ProviderError{detail::status_for_error_type(
-                                           error != nullptr ? json::string_at(*error, "code") : ""),
-                                       data});
+            out.on_event(ProviderError{
+                error != nullptr ? detail::status_of_error(*error, response) : 400, data});
         } else if (type == "error") {
+            const auto* error = json::object_at(*o, "error"); // wrapped as in an HTTP body, or bare
             out.on_event(
-                ProviderError{detail::status_for_error_type(json::string_at(*o, "code")), data});
+                ProviderError{detail::status_of_error(error != nullptr ? *error : *o), data});
         }
     }
 
@@ -391,21 +393,24 @@ private:
             out.on_event(UsageEvent{usage_of(*u)});
         }
         StopReason stop = calls_.empty() ? StopReason::end_turn : StopReason::tool_use;
-        if (refused_) {
+        if (!refusal_.empty()) {
             stop = StopReason::refusal;
         }
+        std::string_view category{};
         if (incomplete) {
             const auto* details = json::object_at(*response, "incomplete_details");
             const auto reason = details != nullptr ? json::string_at(*details, "reason") : "";
-            stop = reason == "content_filter" ? StopReason::refusal : StopReason::max_tokens;
+            const bool filtered = reason == "content_filter";
+            stop = filtered ? StopReason::refusal : StopReason::max_tokens;
+            category = filtered ? reason : category;
         }
-        out.on_event(Stop{stop});
+        out.on_event(Stop{.reason = stop, .category = category, .said = refusal_});
     }
 
     std::vector<Call> calls_{}; // in order, for finish()
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_item_{};
-    std::string phase_{}; // of the message item that is streaming
-    bool refused_ = false;
+    std::string phase_{};   // of the message item that is streaming
+    std::string refusal_{}; // the model's own words for no
     bool done_ = false;
     bool reasoning_open_ = false; // the summary of a reasoning item is streaming
 };

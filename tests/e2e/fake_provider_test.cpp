@@ -12,10 +12,12 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -104,6 +106,29 @@ TEST_CASE("e2e: the fake provider keeps a keep-alive socket for the next request
     CHECK(conn.read_to_eof(response, std::chrono::seconds{2}));
     REQUIRE((*provider)->requests().size() == 2);
     CHECK((*provider)->requests()[1].target == "/b");
+}
+
+TEST_CASE("e2e: a child never stands still because its test waits for something else", "[e2e]") {
+    const bool pty = GENERATE(true, false);
+    INFO(pty);
+    const TempDir dir{"unread"};
+    const Gate gate{dir.path(), "wrote"};
+    // More than any terminal or pipe takes: a Mac's terminal is full after a kilobyte or two.
+    constexpr std::string_view kMuch = "head -c 2000000 /dev/zero | tr '\\0' x; ";
+    auto child = Child::spawn(
+        {.argv = {"/bin/sh", "-c", std::format("{0} {{ {0} }} >&2; {1}", kMuch, gate.command())},
+         .cwd = dir.path(),
+         .env = inherited_env(),
+         .stdin_data = {},
+         .pty = pty});
+    REQUIRE(child.has_value());
+    REQUIRE(
+        within(std::chrono::seconds{20}, [&] { return std::filesystem::exists(gate.reached()); }));
+    gate.open();
+    const auto exit = child->wait(std::chrono::seconds{20});
+    REQUIRE(exit.has_value());
+    CHECK(exit.value_or(Exit{}).code == 0);
+    CHECK(child->out().size() + child->err().size() == 4'000'000); // and all of it is kept
 }
 
 TEST_CASE("e2e: a test can tell when a child has read its keys", "[e2e]") {

@@ -85,17 +85,26 @@ fill() {
 need_tmux() { command -v tmux >/dev/null || exit 5; }
 
 case $1 in
-new) # id kind dir model meta line limit
+new) # id kind dir model meta line limit like: prints how it went, and the folder it is in
   need_tmux
-  d=$web/$2
-  [[ -d $4 ]] || exit 4
-  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$4" || exit 1
+  d=$web/$2 dir=$4
+  # Where session $9 is now: one of ours, or after `x-` one of the user's own tmux.
+  if [[ $9 == x-* ]]; then
+    now=$(tmux -u display-message -p -t "=${9#x-}:" '#{pane_current_path}')
+  elif [[ $9 ]]; then
+    front_of "$9" && now=$(readlink "/proc/$front/cwd")
+  fi
+  [[ ${now:-} && -d $now ]] && dir=$now
+  [[ -d $dir ]] || exit 4
+  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" || exit 1
   [[ -z $5 ]] || put "$d/model" "$5"
   [[ -z $7 ]] || put "$d/line" "$7"
   # Last: from here on the probe sees it, and it must not look like one that has ended.
-  put "$d/meta.json" "$6" || exit 1
+  to_json "$dir"
+  put "$d/meta.json" "{\"dir\":\"$json\",${6#\{}" || exit 1
   if [[ $3 == shell ]]; then launch "$2"; else fill "$8"; fi
-  [[ ! -e $d/queued ]] || echo queued
+  if [[ -e $d/queued ]]; then echo queued; else echo; fi
+  printf %s "$dir"
   [[ ! -e $d/last ]] || cat "$d/last" >&2
   ;;
 fill) # limit

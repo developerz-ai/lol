@@ -3,7 +3,9 @@
 ```bash
 lol update
 ```
-It checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
+The sections below say what changed; start at the version you have (`lol -v`) and read upwards.
+
+`lol update` checks the release signature, replaces the binary in place and keeps your config, your repos and your sessions. `lol.db` only moves forward: once a newer lol has opened it, keep using that one or a newer one.
 
 ## What stays the same
 These only break in a major version (2.0), never in a 1.x update ([decision 014](../decisions/014-v1-stability.md)):
@@ -15,6 +17,20 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 - the paths under `.claude/` that lol reads.
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
+
+## From 1.10 to 1.11
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **1.10 cannot open `lol.db` any more** once 1.11 has: it stops with `… has schema v7, this lol knows up to v6`. Update every copy of lol that shares your `~/.lol`. A 1.10 that is open at that moment can go on.
+- **`↑` has what you typed in earlier sessions**, not only in this one ([Sessions](sessions.md#go-on)). It begins with the lines you type from 1.11 on: an older lol did not keep them apart.
+
+## From 1.9 to 1.10
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **OpenRouter answers from its cheapest host.** Until 1.9 it was OpenRouter's own mix of price and speed. To have that back, or the fastest, add `sort = "balanced"` or `"throughput"` to the provider's table in `~/.lol/config.toml`, or say it for one model: `/model glm, fastest` ([how](providers.md#openrouter)).
+- **Model names that end in `:floor` or `:nitro`** have their price, context and fallbacks.
+- **`LOL_LINK=<dir>`** lets another program follow and steer a lol that runs in a terminal ([Scripts](scripts.md#beside-a-terminal)).
+- **[lol on the web](web.md)**: all your servers on one page, from the phone too. New beside the CLI, which does not need it.
 
 ## From 1.8 to 1.9
 Your config, your sessions and your repos' `.claude/` are kept.

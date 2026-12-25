@@ -19,6 +19,9 @@
 #include "lol/store/paths.hpp"
 #include "lol/store/process.hpp"
 #include "lol/ui/format.hpp"
+#include "lol/ui/markdown.hpp"
+#include "lol/ui/style.hpp"
+#include "lol/ui/terminal.hpp"
 #include "lol/update/github_http.hpp"
 #include "lol/update/replace.hpp"
 #include "lol/update/self_update.hpp"
@@ -520,13 +523,24 @@ int run_update(const cli::Update& command) {
     options.current_version = kVersion;
     options.exe = *exe;
     options.pre = command.pre;
+    options.say = [](std::string_view line) { std::println(stderr, "{}", line); };
     auto outcome = update::self_update(options, http);
     if (!outcome) {
         print_error(outcome.error().message, outcome.error().fix);
         return code(Exit::stopped);
     }
     const auto told = update::describe(*outcome); // release notes may end without a newline
-    std::print("{}{}", told, told.ends_with('\n') ? "" : "\n");
+    if (::isatty(STDOUT_FILENO) == 0) {
+        std::print("{}{}", told, told.ends_with('\n') ? "" : "\n");
+        return 0;
+    }
+    const auto* const no_color = std::getenv("NO_COLOR"); // NOLINT(concurrency-mt-unsafe)
+    const auto* const term = std::getenv("TERM");         // NOLINT(concurrency-mt-unsafe)
+    const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
+    const auto width = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{}).cols;
+    for (const auto& line : ui::render_markdown(told, width, style)) {
+        std::println("{}", line);
+    }
     return 0;
 }
 

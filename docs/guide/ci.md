@@ -135,7 +135,7 @@ Each of them but 0 is an error annotation on the job's page. A runner starts emp
 
 `@v1` follows lol's releases, and each run checks the signature of the binary it installs. To decide yourself when it changes, name a release's commit instead; that pins the binary too:
 ```bash
-git ls-remote https://github.com/developerz-ai/lol 'v1.4.0^{}'   # uses: developerz-ai/lol@<that commit> # v1.4.0
+git ls-remote https://github.com/developerz-ai/lol 'v1.10.0^{}'   # uses: developerz-ai/lol@<that commit> # v1.10.0
 ```
 
 ## Elsewhere

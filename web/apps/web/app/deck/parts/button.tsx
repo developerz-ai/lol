@@ -11,6 +11,7 @@ import {
 } from '@ultimat3/ui';
 import { Show } from 'solid-js';
 import styles from './button.module.scss';
+import { isApple, keyNames } from './key-names';
 import { webPage } from './web-page';
 
 export type ButtonKind = 'primary' | 'plain' | 'quiet' | 'danger';
@@ -120,6 +121,8 @@ export interface IconButtonProps {
   readonly icon: IconGlyph;
   /** Its name, for the ear and as the tooltip. */
   readonly label: string;
+  /** The shortcut that does the same: `alt+shift+t`. */
+  readonly keys?: string | undefined;
   readonly onClick?: ((event: MouseEvent) => void) | undefined;
   readonly disabled?: boolean | undefined;
   readonly small?: boolean | undefined;
@@ -136,9 +139,13 @@ export interface IconButtonProps {
 }
 
 export function IconButton(props: IconButtonProps): JSX.Element {
+  const label = (): string =>
+    props.keys === undefined
+      ? props.label
+      : `${props.label} (${keyNames(props.keys, isApple(navigator.platform))})`;
   return (
     <KitIcon
-      label={props.label}
+      label={label()}
       size={props.small === true ? 'sm' : 'md'}
       class={[styles.iconButton, props.small === true && styles.small].filter(Boolean).join(' ')}
       disabled={props.disabled}

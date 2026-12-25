@@ -376,7 +376,7 @@ export class Relay implements RelayLink {
         this.followers.hear(deckId(this.id, push.session), push);
         break;
       case 'term.end':
-        this.terminals.end(push.term, push.why);
+        this.terminals.end(push.term, push.why, push.code);
         break;
       case 'provider':
         this.#failed.write(undefined);

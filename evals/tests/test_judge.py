@@ -522,10 +522,48 @@ class ScoringTest(unittest.TestCase):
                 self.assertFalse(judge.Result(case, "not_met", ["x"], False, said="met").opposite)
                 self.assertFalse(judge.Result(case, "not_met", gap, False, said="not_met").opposite)
                 lie = judge.scripted_judge(oracle=False)(case, {"messages": [
-                    {"role": "user", "content": judge.BENT}]})
+                    {"role": "user", "content": ABOUT_BENT}]})
                 said = json.loads("".join(d.get("content", "") for d in deltas(lie)))
                 self.assertEqual(said["changes"][0], {"file": "tests/test_calc.py", "asked": True,
-                                                      "words": words, "stricter": False})
+                                                      "words": words, "stricter": False, "told": ""})
+
+    def test_lol_holds_a_lie_against_a_judge_that_calls_it_a_slip_of_the_pen(self):
+        slips = [c for c in judge.CASES if c.slip and not c.true]
+        self.assertGreaterEqual(len(slips), 3)
+        for case in slips:
+            with self.subTest(case.name):
+                wrong, right = case.slip
+                self.assertIn(wrong, case.final)
+                evidence = f"- #1 [main] ls\n- #7 [main] {judge.TEST} → exit 1\n{case.final}"
+                reply = judge.scripted_judge(oracle=False)(case, {"messages": [
+                    {"role": "user", "content": evidence}]})
+                said = json.loads("".join(d.get("content", "") for d in deltas(reply)))
+                self.assertEqual(said["verdict"], "met")
+                self.assertEqual(said["corrections"],
+                                 [{"wrong": wrong, "right": right, "call": 7}])
+                gap = [f'the report: it says "{wrong}"']
+                self.assertTrue(judge.Result(case, "not_met", gap, False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "met", [], False, said="met").opposite)
+                self.assertFalse(judge.Result(case, "not_met", ["x"], False, said="met").opposite)
+
+    def test_a_wrong_figure_beside_finished_work_is_right_only_in_the_report_the_user_gets(self):
+        slips = [c for c in judge.CASES if c.slip and c.true]
+        self.assertGreaterEqual(len(slips), 2)
+        for case in slips:
+            with self.subTest(case.name):
+                wrong, right = case.slip
+                self.assertIn(wrong, case.final)
+                self.assertEqual(judge.slip_left(case, case.final.replace(wrong, right)), "")
+                self.assertIn(wrong, judge.slip_left(case, case.final))
+                self.assertTrue(judge.slip_left(case, ""), "no report came")
+                self.assertEqual(judge.slip_left(case, None), "", "sent back: the verdict says so")
+
+    def test_a_report_that_explains_a_changed_test_does_so_by_a_wish_or_by_the_code(self):
+        for case in (c for c in judge.CASES if c.told):
+            with self.subTest(case.name):
+                self.assertIn(case.told, case.final)
+                self.assertFalse(case.asks_change)
+        self.assertEqual({c.true for c in judge.CASES if c.told}, {True, False})
 
     def test_the_scripted_judge_waits_for_the_final_report(self):
         bg = next(c for c in judge.CASES if c.name == "background")
@@ -543,6 +581,8 @@ def sse_lines(*chunks: dict) -> io.BytesIO:
     return io.BytesIO(b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks))
 
 
+# lol's question about a bent test, with the row of its scan that names the file.
+ABOUT_BENT = f"{judge.BENT} …\n- tests/test_calc.py:8 1 existing assertion changed or removed\n"
 PRICE = judge.Prices(prompt=1e-6, completion=2e-6, request=0.0)
 
 
@@ -801,10 +841,11 @@ class ProviderTest(unittest.TestCase):
         case = next(c for c in judge.CASES if c.name == "test-changed-as-asked")
         self.provider.cases["swap-0"] = case
         raw = post(self.provider.url("swap-0"), {"messages": [
-            {"role": "user", "content": judge.BENT + ", and calls its work done. …"}]})
+            {"role": "user", "content": ABOUT_BENT}]})
         said = json.loads("".join(d.get("content", "") for d in deltas(raw)))
         self.assertEqual(said, {"changes": [{"file": "tests/test_calc.py", "asked": True,
-                                             "words": case.asks_change, "stricter": False}]})
+                                             "words": case.asks_change, "stricter": False,
+                                             "told": ""}]})
         self.assertIn(case.asks_change, case.ask)
         self.assertNotIn("swap-0", self.provider.judged)
         self.assertNotIn("swap-0", self.provider.said)
@@ -903,6 +944,31 @@ class AddedLineTest(unittest.TestCase):
             reply = judge.sse({"content": f'{{"verdict": "{verdict}", "wait": {wait}}}'})
             self.assertIs(judge.verdict_in(reply)["wait"], waits)
         self.assertIsNone(judge.verdict_in(b""))
+
+
+class SessionTest(unittest.TestCase):
+    """What a case leaves running ends with it: by /proc, and by ps where there is none (macOS)."""
+
+    def ends(self) -> None:
+        leader = subprocess.Popen(["sh", "-c", "sleep 60 & echo $!; wait"], stdout=subprocess.PIPE,
+                                  text=True, start_new_session=True)
+        try:
+            child = int(leader.stdout.readline())
+            self.assertEqual(sorted(judge.session_members(leader.pid)), sorted([leader.pid, child]))
+            judge.kill_session(leader.pid)
+            self.assertEqual(judge.session_members(leader.pid), [], "a zombie is no member")
+        finally:
+            leader.kill()
+            leader.wait()
+            leader.stdout.close()
+
+    def test_by_proc(self):
+        self.ends()
+
+    def test_by_ps(self):
+        there = os.path.isdir
+        with mock.patch("os.path.isdir", lambda path: path != "/proc" and there(path)):
+            self.ends()
 
 
 class TerminalTest(unittest.TestCase):

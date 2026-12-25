@@ -1,8 +1,8 @@
 // ci: does the previous release's own `lol update` take this one? The real old binary runs its
 // real update against a fake GitHub on this machine (api.github.com behind a CONNECT proxy, with a
-// throwaway CA), once per candidate set of release files, and the sets it accepts are printed.
-// No copy of its code: whatever that release's updater does, signature check, gunzip, smoke
-// test, replace, is what is tested. lol 0.1.0 refused a .gz whose last byte had no spare bit.
+// throwaway CA). No copy of its code: whatever that release's updater does, signature check,
+// gunzip, smoke test, replace, is what is tested. lol 0.1.0 refused a .gz whose last byte had no
+// spare bit.
 
 import {
   chmodSync,
@@ -20,14 +20,13 @@ import { flagString, onlyFlags, parseArgs } from './lib/args';
 import { run } from './lib/exec';
 import { EXIT, main, usage } from './lib/exit';
 
-export const HELP = `Usage: bun scripts/old-update.ts --old <lol> --tag <vX.Y.Z> <candidate dir>...
+export const HELP = `Usage: bun scripts/old-update.ts --old <lol> --tag <vX.Y.Z> <dir>
 
 Runs <lol> (the previous release's binary) as \`lol update\` against a fake GitHub that serves
-<tag> with the files of one candidate dir (SHA256SUMS, SHA256SUMS.sig, lol-linux-*.gz), then
-\`lol -v\` and \`lol update\` again: it must say <tag>'s version, then "is up to date".
-Prints each accepted dir on stdout, in the order given; why each other one failed goes to stderr.
+<tag> with the files of <dir> (SHA256SUMS, SHA256SUMS.sig, lol-<os>-<arch>.gz), then \`lol -v\`
+and \`lol update\` again: it must say <tag>'s version, then "is up to date".
 
-Exit codes: 0 at least one dir passed · 1 none did · 64 bad usage`;
+Exit codes: 0 it did · 1 it did not (why, on stderr) · 64 bad usage`;
 
 export const HOST = 'api.github.com';
 const API = `/repos/developerz-ai/lol`;
@@ -212,29 +211,23 @@ if (import.meta.main) {
     onlyFlags(args, ['old', 'tag']);
     const old = flagString(args, 'old');
     const tag = flagString(args, 'tag');
-    if (old === undefined || tag === undefined || args.positional.length === 0) throw usage(HELP);
-    for (const dir of args.positional) {
-      if (!existsSync(join(dir, 'SHA256SUMS'))) throw usage(`${dir}: no SHA256SUMS there`);
-    }
+    const [dir, ...more] = args.positional;
+    if (old === undefined || tag === undefined || dir === undefined || more.length > 0)
+      throw usage(HELP);
+    if (!existsSync(join(dir, 'SHA256SUMS'))) throw usage(`${dir}: no SHA256SUMS there`);
     const scratch = mkdtempSync(join(tmpdir(), 'lol-old-update-'));
-    const github = await fakeGithub(scratch);
-    let passed = 0;
+    let github: FakeGithub | undefined;
     try {
+      github = await fakeGithub(scratch);
       const from = (await run([old, '-v'])).stdout.trim();
-      for (const dir of args.positional) {
-        const why = await tryUpdate(old, tag, dir, github, scratch);
-        if (why === '') {
-          passed += 1;
-          process.stdout.write(`${dir}\n`);
-          process.stderr.write(`old-update: ${from} → ${tag} with ${dir}: ok\n`);
-        } else process.stderr.write(`old-update: ${from} → ${tag} with ${dir}: ${why}\n`);
-      }
+      const why = await tryUpdate(old, tag, dir, github, scratch);
+      process.stderr.write(`old-update: ${from} → ${tag}: ${why || 'ok'}\n`);
       if (github.refused.length > 0)
         process.stderr.write(`old-update: refused CONNECT to ${github.refused.join(', ')}\n`);
+      return why === '' ? EXIT.ok : EXIT.red;
     } finally {
-      github.stop();
+      github?.stop();
       rmSync(scratch, { recursive: true, force: true });
     }
-    return passed > 0 ? EXIT.ok : EXIT.red;
   });
 }

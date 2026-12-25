@@ -171,6 +171,7 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
         const std::jthread ticker([&w, &desk](const std::stop_token& stop) {
             while (!stop.stop_requested()) {
                 desk.tick();
+                w.out.show_open(); // main's open text, rendered once a frame
                 if (auto painted = w.screen.tick(std::chrono::steady_clock::now()); !painted) {
                     log::warn("screen: {}", painted.error().message);
                 }
@@ -253,6 +254,7 @@ int run_repl(const cli::Run& run,
                                           .prompt_marker = "❯ ",
                                           .sync = true,
                                           .asks = edits,
+                                          .live = edits,
                                           .min_frame = std::chrono::milliseconds{100},
                                           .links = ui::Links{links, cwd}});
     ScreenObserver out(screen, style, width);

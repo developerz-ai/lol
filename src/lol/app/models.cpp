@@ -189,21 +189,15 @@ std::string Models::provider_of(std::string_view text) const {
     return known ? ref->provider : std::string{};
 }
 
-// Every provider is asked at once (one request each), so slow ones do not stack; the answers are
-// read back in configured order, which is the selection order.
-ModelListing Models::list_once(std::string_view only) {
+// Every provider is asked at once (one request each), so slow ones do not stack, and one that hangs
+// holds up the others for a moment only; the answers are read back in configured order, which is
+// the selection order.
+ModelListing Models::list_from(const std::vector<config::Provider>& asked, bool alone) {
     using Listing = std::expected<std::vector<provider::ModelInfo>, provider::Error>;
     std::vector<std::future<Listing>> pending;
-    std::vector<config::Provider> asked;
-    const auto configured = hub_.providers();
-    for (const auto& p : *configured) {
-        if (only.empty() || p.name == only) {
-            asked.push_back(p);
-        }
-    }
     pending.reserve(asked.size());
     for (const auto& p : asked) {
-        pending.push_back(start(io_, hub_.models(p.name)));
+        pending.push_back(start(io_, alone ? hub_.models(p.name) : hub_.models_in_time(p.name)));
     }
     ModelListing out;
     for (std::size_t i = 0; i < asked.size(); ++i) {
@@ -240,7 +234,13 @@ ModelListing Models::list_once(std::string_view only) {
 
 // A name nothing matches may be newer than the cached lists: the providers are asked once more.
 ModelListing Models::list(std::string_view only, std::span<const std::string> wanted) {
-    auto listing = list_once(only);
+    std::vector<config::Provider> asked;
+    const auto configured = hub_.providers();
+    std::ranges::copy_if(*configured, std::back_inserter(asked), [&](const auto& p) {
+        return only.empty() || p.name == only;
+    });
+    const bool alone = asked.size() == 1;
+    auto listing = list_from(asked, alone);
     std::vector<std::string_view> names; // "a, then b" is two names
     for (const auto& text : wanted) {
         std::ranges::copy(split_chain(text), std::back_inserter(names));
@@ -258,14 +258,18 @@ ModelListing Models::list(std::string_view only, std::span<const std::string> wa
     for (const auto& p : listing.providers) {
         (void)catalog_.find(p.name, model); // a miss the next listing must settle
     }
-    auto fresh = list_once(only);
-    // A refetch that fails must not lose the list its provider's cache still answered with.
+    // A refetch that fails must not lose the list its provider's cache still answered with; one
+    // that gave no list just now is not asked again.
     const auto from = [](ModelListing& l, const std::string& name) {
         return std::ranges::find(l.providers, name, &config::CatalogProvider::name);
     };
+    std::erase_if(asked,
+                  [&](const auto& p) { return from(listing, p.name) == listing.providers.end(); });
+    auto fresh = list_from(asked, alone);
+    std::ranges::move(listing.failed, std::back_inserter(fresh.failed));
+    std::ranges::move(listing.without_list, std::back_inserter(fresh.without_list));
     std::vector<config::CatalogProvider> merged; // in configured order: the selection order
-    const auto configured = hub_.providers();
-    for (const auto& p : *configured) {
+    for (const auto& p : asked) {
         if (const auto now = from(fresh, p.name); now != fresh.providers.end()) {
             merged.push_back(std::move(*now));
         } else if (const auto old = from(listing, p.name); old != listing.providers.end()) {

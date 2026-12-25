@@ -224,6 +224,13 @@ struct Fixture {
         return dir.string();
     }
 
+    // `tool` of that PATH, replaced by a script.
+    void fake(std::string_view tool, std::string_view body) const {
+        const auto at = tmp.path() / "box" / tool;
+        std::filesystem::remove(at);
+        test::write_file(at, std::format("#!/bin/sh\n{}\n", body), 0755);
+    }
+
     [[nodiscard]] std::string output() const { return test::read_file(log); }
 };
 
@@ -267,7 +274,7 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
         std::filesystem::remove(f.assets / "SHA256SUMS.sshsig");
         CHECK(f.run() == 1);
         // The second where ssh-keygen would have checked it, as in a release before v1.4.
-        CHECK((f.output().contains("SHA256SUMS.sig; check the network") ||
+        CHECK((f.output().contains("SHA256SUMS.sig; the versions there are") ||
                f.output().contains("needs OpenSSL 3 to verify who signed the release")));
     }
     SECTION("binary swapped, sums intact") {
@@ -295,9 +302,8 @@ TEST_CASE("install.sh refuses a tampered release and installs nothing", "[update
     SECTION("asset missing") {
         std::filesystem::remove(f.assets / binary_asset_name(kTarget));
         CHECK(f.run() == 1);
-        // v1.3 and older have no macOS build: a Mac is told so, not to check the network.
-        CHECK(f.output().contains(kTarget.starts_with("macos") ? "has no build for macOS"
-                                                               : "download failed"));
+        CHECK(f.output().contains("the versions there are, and their builds: file://"));
+        CHECK_FALSE(f.output().contains("check the network"));
     }
     INFO(f.output());
     CHECK(!std::filesystem::exists(f.bin / "lol"));
@@ -503,22 +509,15 @@ TEST_CASE("install.sh picks the build for the machine, and says when there is no
         Machine{"Linux", "riscv64", "", "", "no lol build for Linux on riscv64"},
         Machine{"FreeBSD", "amd64", "", "", "no lol build for FreeBSD on amd64"});
     const Fixture f;
-    const std::filesystem::path box = f.box("", "apk");
-    const auto fake = [&](std::string_view tool, const std::string& body) {
-        std::filesystem::remove(box / tool);
-        test::write_file(box / tool, "#!/bin/sh\n" + body + "\n", 0755);
-    };
-    fake("uname", std::format("[ \"$1\" = -s ] && echo {} || echo {}", m.os, m.arch));
-    fake("sw_vers", std::format("echo {}", m.version));
-    fake("sysctl", m.rosetta.empty() ? "exit 1" : std::format("echo {}", m.rosetta));
+    const auto box = f.box("", "apk");
+    f.fake("uname", std::format("[ \"$1\" = -s ] && echo {} || echo {}", m.os, m.arch));
+    f.fake("sw_vers", std::format("echo {}", m.version));
+    f.fake("sysctl", m.rosetta.empty() ? "exit 1" : std::format("echo {}", m.rosetta));
     std::filesystem::remove(f.assets / binary_asset_name(kTarget)); // it ends at the download
-    CHECK(f.run(box.string(), {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    CHECK(f.run(box, {"LOL_SKIP_SIGNATURE=1"}) == 1);
     INFO(f.output());
     CHECK(f.output().contains(m.says));
-    if (m.says.ends_with(" (v0.2.0)")) { // before v1.4.0 no release has a Mac's build
-        CHECK(f.output().contains("(v0.2.0) has no build for macOS") == (m.os == "Darwin"));
-        CHECK(f.output().contains("check the network") == (m.os != "Darwin"));
-    }
+    CHECK_FALSE(f.output().contains("check the network"));
     CHECK_FALSE(std::filesystem::exists(f.bin / "lol"));
 }
 
@@ -868,6 +867,78 @@ TEST_CASE("install.sh names the outermost open dir of the user's own, and change
         REQUIRE(f.run(shared, env) == 0);
         CHECK(test::read_file(bin / "lol") == test::fake_binary("0.2.0"));
     }
+}
+
+TEST_CASE("install.sh names what is in the way, and what gets past it", "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    std::vector<std::string> env{"LOL_SKIP_SIGNATURE=1"};
+    std::string_view says = "is the disk full? it needs 30 MB there; free that, or set TMPDIR to a "
+                            "directory of yours: curl -fsSL "
+                            "https://developerz-ai.github.io/lol/install.sh | TMPDIR=$HOME sh\n";
+    SECTION("no room for the download") {
+        f.fake("curl", "printf 000; exit 23");
+    }
+    SECTION("no room for what is in it") {
+        f.fake("gzip", "echo 'gzip: stdout: No space left on device' >&2; exit 1");
+    }
+    SECTION("no room where it goes") {
+        f.fake("cp", "exit 1");
+        says = "/.local/bin: is the disk full? it needs 20 MB there\n";
+    }
+    SECTION("no such version") {
+        env.emplace_back("LOL_VERSION=v9.9.9");
+        says = "; the versions there are, and their builds: file://";
+    }
+    SECTION("a file where a directory should be") {
+        test::write_file(f.home / ".local", "", 0644);
+        says = "/.local/bin (Not a directory); fix: set LOL_INSTALL_DIR to a directory of yours: ";
+    }
+    CHECK(f.run(path, env) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains(says));
+    CHECK_FALSE(f.output().contains("check the network"));
+    CHECK((!std::filesystem::exists(f.bin) || test::listing(f.bin).empty()));
+}
+
+TEST_CASE("install.sh takes its files along when its terminal is closed", "[update][slow]") {
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    const auto tmpdir = f.tmp.path() / "tmpdir";
+    std::filesystem::create_directory(tmpdir);
+    std::filesystem::permissions(tmpdir, std::filesystem::perms::owner_all);
+    // curl runs in a $(...) of the installer's: its parent's parent is the installer.
+    f.fake("curl", "kill -HUP \"$(/bin/ps -o ppid= -p $PPID | /usr/bin/tr -d ' ')\"; exit 1");
+    CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1", "TMPDIR=" + tmpdir.string()}) != 0);
+    INFO(f.output());
+    CHECK(f.output().contains("downloading"));
+    CHECK(test::listing(tmpdir).empty());
+}
+
+TEST_CASE("install.sh sends nobody with a read-only home to chown, nor back to that home",
+          "[update][slow]") {
+    if (!have("curl")) {
+        SKIP("needs curl");
+    }
+    if (::geteuid() == 0) {
+        SKIP("root writes through mode 0500");
+    }
+    const Fixture f;
+    const auto path = f.box("", "apk");
+    f.fake("touch", "echo \"touch: cannot touch '$1': Read-only file system\" >&2; exit 1");
+    std::filesystem::create_directories(f.bin);
+    std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
+    const test::ReadOnlyDir bin{f.bin};
+    const test::ReadOnlyDir home{f.home};
+    CHECK(f.run(path, {"LOL_SKIP_SIGNATURE=1"}) == 1);
+    INFO(f.output());
+    CHECK(f.output().contains("its file system is read-only; fix: set LOL_INSTALL_DIR"));
+    CHECK(f.output().contains("| LOL_INSTALL_DIR=/a/directory/you/can/write sh"));
+    CHECK_FALSE(f.output().contains("chown"));
+    CHECK_FALSE(f.output().contains("$HOME"));
 }
 
 TEST_CASE("install.sh finds out before the download that it cannot write", "[update][slow]") {

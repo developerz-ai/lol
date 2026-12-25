@@ -53,6 +53,10 @@ TEST_CASE("ui format: durations, estimates, money, ago", "[ui]") {
     CHECK(show::money(0.84) == "$0.84");
     CHECK(show::money(3.1) == "$3.10");
     CHECK(show::money(123.4) == "$123");
+    CHECK(show::money(3.1, /*about=*/true) == "~$3.10");
+    CHECK(show::money(0.001, /*about=*/true) == "<$0.01"); // that says it: no `~<$0.01`
+    CHECK(show::money_short(3.1, /*about=*/true) == "~$3");
+    CHECK(show::money_short(0.1, /*about=*/true) == "<$1");
     CHECK(show::money_short(3.1) == "$3");
     CHECK(show::ago(30s) == "just now");
     CHECK(show::ago(12min) == "12 min ago");

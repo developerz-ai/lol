@@ -76,8 +76,11 @@ export interface TermSink {
   open(): void;
   /** `drawn` is to be called once these are on the screen: the relay goes by it on a slow line. */
   data(bytes: Uint8Array, drawn: () => void): void;
-  /** Over; `why` is unset when the shell ended by itself. */
-  end(why?: Problem): void;
+  /**
+   * Over. `code`: it ended by itself, with that exit code. `why`: it was cut off, or never began.
+   * With neither somebody closed it, or the relay is too old to say.
+   */
+  end(why?: Problem, code?: number): void;
 }
 
 export interface TermHandle {
@@ -122,7 +125,10 @@ export interface Deck {
   /** Vitals of this box every 2 s until the returned function is called. */
   watch(id: DeckId): () => void;
 
-  /** Of one box, or all of them. Oldest first, a lol before the shells beside it. */
+  /**
+   * Of one box, or all of them: its lols, then its own terminals, each oldest first. A shell that
+   * was opened beside a lol is not among them, `beside` has it.
+   */
   sessionIds(box?: DeckId): readonly DeckId[];
   session(id: DeckId): Session | undefined;
   /** The shells opened beside a session. */

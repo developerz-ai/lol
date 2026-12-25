@@ -7,27 +7,42 @@ import styles from './key-sheet.module.scss';
 
 export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
   const t = useT();
+  /** The first of two does the same where nobody types; the other works everywhere. */
   const rows = [
-    { combo: 'mod+k', does: t('deck.switch.open') },
-    { combo: 'alt+1…9', does: t('deck.keys.session') },
-    { combo: 'h', does: t('deck.keys.home') },
-    { combo: 'n', does: t('deck.newTask') },
-    { combo: '?', does: t('deck.keys.title') },
+    { combos: ['mod+k'], does: t('deck.switch.open') },
+    { combos: ['alt+1…9'], does: t('deck.keys.session') },
+    { combos: ['n', 'alt+shift+n'], does: t('deck.newTask') },
+    { combos: ['t', 'alt+shift+t'], does: t('deck.newTerminal') },
+    { combos: ['alt+shift+b'], does: t('deck.keys.side') },
+    { combos: ['h'], does: t('deck.keys.home') },
+    { combos: ['?'], does: t('deck.keys.title') },
   ];
+  const panes = [
+    { combos: ['alt+shift+r'], does: t('deck.keys.right') },
+    { combos: ['alt+shift+d'], does: t('deck.keys.down') },
+    { combos: ['alt+shift+arrows'], does: t('deck.keys.move') },
+    { combos: ['alt+shift+plus', 'alt+shift+minus'], does: t('deck.keys.grow') },
+    { combos: ['alt+shift+x'], does: t('deck.keys.close') },
+  ];
+  const List = (list: { readonly rows: typeof rows }): JSX.Element => (
+    <dl class={styles.keys}>
+      <For each={list.rows}>
+        {(row) => (
+          <div class={styles.row}>
+            <dt>{row.does}</dt>
+            <dd class={styles.combo}>
+              <For each={row.combos}>{(combo) => <Keys combo={combo} />}</For>
+            </dd>
+          </div>
+        )}
+      </For>
+    </dl>
+  );
   return (
     <Sheet title={t('deck.keys.title')} onClose={props.onClose}>
-      <dl class={styles.keys}>
-        <For each={rows}>
-          {(row) => (
-            <div class={styles.row}>
-              <dt>{row.does}</dt>
-              <dd class={styles.combo}>
-                <Keys combo={row.combo} />
-              </dd>
-            </div>
-          )}
-        </For>
-      </dl>
+      <List rows={rows} />
+      <h3 class={styles.title}>{t('deck.keys.panes')}</h3>
+      <List rows={panes} />
     </Sheet>
   );
 }

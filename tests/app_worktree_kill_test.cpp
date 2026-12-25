@@ -11,6 +11,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <span>
@@ -78,6 +79,67 @@ struct SlowCheckout : Pruning {
     }
 };
 
+// A repo with a submodule `sub`, and `sub/deep` below it. Git can be killed as it writes the second
+// file of either, or as it clones.
+struct WithSubmodules : Pruning {
+    fs::path tree = root / ".claude/worktrees/x";
+
+    WithSubmodules() {
+        config({});
+        const auto deep = repo("deep", "inner");
+        const auto sub = repo("sub", "outer");
+        git.git(sub, {"submodule", "add", "-q", deep.string(), "deep"});
+        git.git(sub, {"commit", "-q", "-m", "deep"});
+        git.git(root, {"submodule", "add", "-q", sub.string(), "sub"});
+        git.git(root, {"commit", "-q", "-m", "sub"});
+    }
+
+    // Git's config, the user's own: every repository reads it.
+    void config(const std::string& more) const {
+        write_file(dir.path() / ".gitconfig", "[protocol \"file\"]\n\tallow = always\n" + more);
+    }
+
+    // The process group goes at once, as with a kill -9 of all lol started.
+    static std::string killed_in(std::string_view filter) {
+        return std::format("[filter \"{}\"]\n\tsmudge = kill -9 0\n\tclean = cat\n", filter);
+    }
+
+    [[nodiscard]] std::string killed_cloning() const {
+        return std::format(
+            "[url \"ssh://x/\"]\n\tinsteadOf = {}/\n[core]\n\tsshCommand = kill -9 0; "
+            "true\n",
+            dir.path().string());
+    }
+
+    std::expected<Worktree, Error> open() {
+        return ensure_worktree(root, "x", git.runner(), git.runner());
+    }
+
+    void check_whole() {
+        for (const auto* file : {"sub/1.txt", "sub/2.txt", "sub/deep/1.txt", "sub/deep/2.txt"}) {
+            INFO(file);
+            CHECK(slurp(tree / file) == "one of three\n");
+        }
+        CHECK(git.git(tree, {"status", "--porcelain", "--ignore-submodules=none"}).empty());
+        CHECK(git.git(tree / "sub", {"status", "--porcelain"}).empty());
+        CHECK(git.git(tree / "sub/deep", {"status", "--porcelain"}).empty());
+    }
+
+private:
+    fs::path repo(const std::string& name, std::string_view filter) {
+        const auto at = dir.path() / name;
+        fs::create_directories(at);
+        git.git(at, {"init", "-q", "-b", "main"});
+        write_file(at / ".gitattributes", std::format("2.txt filter={}\n", filter));
+        for (int i = 1; i <= 3; ++i) {
+            write_file(at / std::format("{}.txt", i), "one of three\n");
+        }
+        git.git(at, {"add", "-A"});
+        git.git(at, {"commit", "-q", "-m", name});
+        return at;
+    }
+};
+
 } // namespace
 
 TEST_CASE("app: a checkout that git was killed in is made anew, never worked in as it is",
@@ -118,6 +180,76 @@ TEST_CASE("app: a half made checkout with something of somebody's in it is refus
     CHECK(again.error().message.contains(mine.filename().string()));
     CHECK(again.error().fix.contains("worktree remove --force --force"));
     CHECK(slurp(mine) == "found nowhere else\n");
+}
+
+TEST_CASE("app: killed at a worktree's submodules, the next open has them whole, once",
+          "[app][worktree]") {
+    WithSubmodules p;
+    // Failure first, each of them: the worktree was given out as it was, `sub` empty or every file
+    // of it staged as deleted, and nobody was told.
+    SECTION("before the first") {
+        const RunCommand dies = [](std::span<const std::string>,
+                                   const fs::path&) -> std::expected<CommandResult, std::string> {
+            throw Killed{};
+        };
+        CHECK_THROWS_AS(ensure_worktree(p.root, "x", p.git.runner(), dies), Killed);
+        REQUIRE(fs::is_empty(p.tree / "sub"));
+    }
+    SECTION("as one was cloned") {
+        p.config(p.killed_cloning());
+        CHECK_FALSE(p.open().has_value());
+    }
+    SECTION("as one was checked out") {
+        p.config(WithSubmodules::killed_in("outer"));
+        CHECK_FALSE(p.open().has_value());
+        REQUIRE(fs::exists(p.tree / "sub/1.txt"));
+        REQUIRE_FALSE(fs::exists(p.tree / "sub/3.txt"));
+    }
+    SECTION("as one below it was") {
+        p.config(WithSubmodules::killed_in("inner"));
+        CHECK_FALSE(p.open().has_value());
+        REQUIRE(fs::exists(p.tree / "sub/3.txt"));
+        REQUIRE(fs::exists(p.tree / "sub/deep/1.txt"));
+        REQUIRE_FALSE(fs::exists(p.tree / "sub/deep/3.txt"));
+    }
+    p.config({});
+    const auto next = p.open();
+    INFO((next ? std::string{} : next.error().message));
+    REQUIRE(next.has_value());
+    CHECK_FALSE(next->created);
+    p.check_whole();
+
+    // From here on they are the user's: one they put away stays away.
+    p.git.git(p.tree, {"submodule", "deinit", "-q", "-f", "sub"});
+    REQUIRE(p.open().has_value());
+    CHECK(fs::is_empty(p.tree / "sub"));
+}
+
+TEST_CASE("app: a half made submodule with something of somebody's in it is refused, and stays",
+          "[app][worktree]") {
+    WithSubmodules p;
+    std::string mine = "sub/notes.txt";
+    SECTION("cloned, and its files on their way") {
+        p.config(WithSubmodules::killed_in("outer"));
+    }
+    SECTION("an edit there") {
+        p.config(WithSubmodules::killed_in("outer"));
+        mine = "sub/1.txt";
+    }
+    SECTION("on its way here") {
+        p.config(p.killed_cloning());
+    }
+    CHECK_FALSE(p.open().has_value());
+    p.config({});
+    write_file(p.tree / mine, "found nowhere else\n");
+    for (int i = 0; i < 2; ++i) {
+        const auto next = p.open();
+        REQUIRE_FALSE(next.has_value());
+        CHECK(next.error().message.contains(fs::path{mine}.filename().string() +
+                                            " in it is not as committed"));
+        CHECK(next.error().fix.contains("rm -rf " + (p.tree / "sub").string() + " "));
+        CHECK(slurp(p.tree / mine) == "found nowhere else\n");
+    }
 }
 
 TEST_CASE("app: killed at any step of making a worktree, the next open has it whole",

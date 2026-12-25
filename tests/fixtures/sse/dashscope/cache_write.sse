@@ -1,0 +1,8 @@
+data: {"id":"c-1","object":"chat.completion.chunk","created":1765713600,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello from lol."},"finish_reason":null}]}
+
+data: {"id":"c-1","object":"chat.completion.chunk","created":1765713600,"model":"m","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}
+
+data: {"id":"c-1","object":"chat.completion.chunk","created":1765713600,"model":"m","choices":[],"usage":{"prompt_tokens":3019,"completion_tokens":5,"total_tokens":3024,"prompt_tokens_details":{"cached_tokens":1024,"cache_creation_input_tokens":1983,"cache_creation":{"ephemeral_5m_input_tokens":1983},"cache_type":"ephemeral"}}}
+
+data: [DONE]
+

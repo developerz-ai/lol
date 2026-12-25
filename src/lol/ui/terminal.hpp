@@ -23,19 +23,36 @@ namespace lol::ui {
 // Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.
 [[nodiscard]] std::optional<Size> terminal_size(int fd) noexcept;
 
-// Writes to a file descriptor, whole buffers, retrying short writes and EINTR.
+// Writes to a file descriptor, whole buffers, retrying short writes and EINTR. A terminal that takes
+// nothing (an ssh link that hangs, a stopped terminal program) holds lol up for a moment once, not
+// for as long as it lasts: what it did not take waits here, a few MB of it, and a run goes on.
 class FdSink final : public Sink {
 public:
-    explicit FdSink(int fd) noexcept : fd_(fd) {}
+    explicit FdSink(int fd) noexcept;
+    FdSink(const FdSink&) = delete;
+    FdSink& operator=(const FdSink&) = delete;
+    FdSink(FdSink&&) = delete;
+    FdSink& operator=(FdSink&&) = delete;
+    ~FdSink() override;
 
     [[nodiscard]] std::expected<void, Error> write(std::string_view bytes) override;
+    [[nodiscard]] std::expected<bool, Error> caught_up() override;
+    [[nodiscard]] std::expected<void, Error> catch_up() override;
 
     [[nodiscard]] std::optional<Size> size() const override { return terminal_size(fd_); }
 
     [[nodiscard]] std::size_t taken() const override; // as the TerminalGuard counts it
 
 private:
+    // How much of `bytes` was taken before nothing was for `patience_ms` (-1: waits for all).
+    [[nodiscard]] std::expected<std::size_t, Error> put(std::string_view bytes, int patience_ms);
+    [[nodiscard]] std::expected<void, Error> put_behind(int patience_ms);
+
     int fd_;
+    // The same terminal, opened anew: a write to it never blocks, and the O_NONBLOCK that takes is
+    // not shared with the program that started lol. -1: no terminal, every write waits.
+    int own_ = -1;
+    std::string behind_; // what the terminal did not take yet
 };
 
 // Raw input mode for the lifetime of the object: no echo, no line buffering, no signal keys
@@ -90,6 +107,8 @@ public:
     // The window title lol pushed (`ESC[22;2t`) is on the terminal's stack, or was popped again: a
     // fatal signal pops it, or the tab keeps lol's last title.
     static void title_pushed(bool pushed) noexcept;
+    // `TERM=dumb`: its mode is put back, and no reset bytes are written, which would show.
+    static void knows_escapes(bool knows) noexcept;
 
 private:
     TerminalGuard() noexcept = default;

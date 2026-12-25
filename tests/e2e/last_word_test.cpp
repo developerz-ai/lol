@@ -432,7 +432,7 @@ esac
 TEST_CASE("e2e: the end of a run tells what its shell lines hid, or that nobody knows", "[e2e]") {
     ScriptedModel model{kModel};
     model.main({{Call{"t0", "bash", R"({"command":"printf 'test:\\n\\ttrue\\n' > Makefile"})"}},
-                {Call{"t1", "bash", R"({"command":"make test || true"})"}},
+                {Call{"t1", "bash", R"({"command":"for i in 1 2; do make test; done"})"}},
                 {Call{"t2", "bash", R"({"command":"PR=7; gh pr merge \"$PR\" --squash | cat"})"}},
                 {Say{report("BUILT")}}});
     model.judge({ScriptedModel::met()});
@@ -445,10 +445,37 @@ TEST_CASE("e2e: the end of a run tells what its shell lines hid, or that nobody 
     CHECK(done->exit.code == 0);
     const auto measured = last(done->out, "done").at("measured").as_object();
     CHECK(measured.at("unknown") ==
-          boost::json::parse(R"j(["make test (result hidden: || true)"])j"));
+          boost::json::parse(R"j(["make test (result hidden: do make test; done)"])j"));
     CHECK(measured.at("prs") ==
           boost::json::parse(R"([{"number":7,"state":"merged",)"
                              R"("url":"https://github.com/acme/calc/pull/7"}])"));
+}
+
+TEST_CASE("e2e: a suite with more commands behind its pipe is told as it ended, and pages nobody "
+          "saw are named",
+          "[e2e]") {
+    // Seen in 7 of 8 recorded runs: `unknown  npx jest (result hidden …)` under a green one.
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{
+              "t0",
+              "bash",
+              R"({"command":"printf 'test:\n\t@echo 1 failed; exit 1\nlint:\n\ttrue\n' > Makefile"})"},
+          Call{"t1", "write", R"({"path":"static/style.css","content":"a { color: red }\n"})"}},
+         {Call{"t2",
+               "bash",
+               R"({"command":"make test 2>&1 | tail -3; make lint | cat; git status -s"})"}},
+         {Say{report("BUILT")}}});
+    model.judge({ScriptedModel::met()});
+    const auto r = rig(std::move(model));
+    const auto done = r.world.run(r.repo.root(), {"-p", "restyle it"});
+    REQUIRE(done.has_value());
+    INFO(show(*done));
+    CHECK(done->exit.code == 0);
+    CHECK(done->err.contains("failed    make test (exit "));
+    CHECK(done->err.contains("verified  make lint\n"));
+    CHECK_FALSE(done->err.contains("unknown"));
+    CHECK(done->out.contains("\nChanged, not looked at in a browser: static/style.css.\n"));
 }
 
 TEST_CASE("e2e: without a login a merge nobody can follow is said to be unknown", "[e2e]") {

@@ -80,7 +80,12 @@ public:
 
     [[nodiscard]] bool pick(ui::PicksKey key) override { return picks_.key(key); }
 
-    void typing(std::string_view input) override { picks_.typing(input); }
+    void typing(std::string_view input) override {
+        picks_.typing(input);
+        if (!input.empty() && !busy()) {
+            session_.typing();
+        }
+    }
 
     // What came through LOL_LINK: an Esc and an answer are done with here.
     [[nodiscard]] std::optional<std::string> sent() override;

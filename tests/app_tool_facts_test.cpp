@@ -328,6 +328,23 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
              Case{"make build && make test 2>&1 | grep -v ok | tail -5",
                   "exit=0 (3 ms)\n[exit codes of the pipe: 0 1 0]",
                   {{"make build && make test", 0}}},
+             // Or those of a whole line, where a check stands further ahead on it.
+             Case{"npx jest 2>&1 | tail -5; git status --short",
+                  "exit=0 (3 ms)\nTests: 1 failed\n[exit codes: npx 1 | tail 0; git 0]",
+                  {{"npx jest", 1}}},
+             Case{"cd app && npm test 2>&1 | grep -E 'a|b' && git log | head -3",
+                  "exit=0 (3 ms)\n[exit codes: cd 0 && npm 0 | grep 0 && git 0 | head 0]",
+                  {{"cd app && npm test", 0}}},
+             Case{"make lint || true; make test; ls",
+                  "exit=0 (3 ms)\n[exit codes: make 2 || true 0; make 0; ls 0]",
+                  {{"make lint", 2}, {"make test", 0}}},
+             // One that the line never came to is no check, green or red.
+             Case{"[ -f a ] && make test; ls",
+                  "exit=0 (3 ms)\n[exit codes: [ 1 && make -; ls 0]",
+                  {}},
+             // The same check in a loop as anywhere else, and nobody can tell how it ended.
+             Case{"for i in 1 2; do make test 2>&1; done", "exit=0 (3 ms)", {{"make test", {}}}},
+             Case{"if [ -f a ]; then make test; fi", "exit=0 (3 ms)", {{"make test", {}}}},
              // The pipe's own exit code, when the line asked for it.
              Case{"set -o pipefail; make test | tee log", "exit=0 (3 ms)", {{"make test", 0}}},
              // A shell of its own: `set` and `cd` in it end with it.
@@ -464,6 +481,10 @@ TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[
              {"cd app 2>/dev/null; make test", "exit=0 (3 ms)"},
              {"make test 2>&1 | tail -5", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0 0]"},
              {"make test 2>&1 | tail -5; ls", "exit=0 (3 ms)\n[exit codes of the pipe: 0 0]"},
+             // The codes of another line, which a program printed: too few, or joined otherwise.
+             {"make test; git status; ls", "exit=0 (3 ms)\n[exit codes: make 0; git 0]"},
+             {"make test; ls", "exit=0 (3 ms)\n[exit codes: make 0 && ls 0]"},
+             {"make test; ls", "exit=0 (3 ms)\n[exit codes: make 0"},
              {"make build && make test | tail -5", "exit=1 (3 ms)"},    // which one is not known
              {"set -o pipefail; make test | tee log", "exit=2 (3 ms)"}, // it may be tee's
              {"set -o pipefail; set +o pipefail; make test | tail", "exit=0 (3 ms)"},
@@ -554,6 +575,49 @@ TEST_CASE("app facts: a dry run of edit changes nothing", "[app]") {
     CHECK_FALSE(edit_fact(dry, plan));
     CHECK(diff_of(dry, plan).empty());
     CHECK_FALSE(changes_something(dry));
+}
+
+TEST_CASE("app facts: a replace over many files changed each of them", "[app]") {
+    // It counted as one file without a name: `changed   (+4 −4, 1 file)`.
+    const auto many = call("edit", R"({"paths":"src/**/*.cpp","edits":[{"old":"x","new":"y"}]})");
+    const auto files = edited_files(
+        many,
+        result("ok: 4 replacements in 23 files, +4 −3\n  src/a.cpp: 3\n  src/b: c.cpp: 1\n"
+               "  … and 21 more files\nleft out, 2 matches: src/gen.cpp is generated\n"
+               "edit 2 matched nothing in any file; check its old"));
+    REQUIRE(files.size() == 3);
+    CHECK(files[0].path == "src/a.cpp");
+    CHECK(files[0].added == 4);
+    CHECK(files[0].removed == 3);
+    CHECK(files[1].path == "src/b: c.cpp");
+    CHECK(files[1].added == 0);
+    CHECK(files[2].path == "src/**/*.cpp");
+    CHECK(call_summary(many) == "src/**/*.cpp");
+    CHECK(edited_files(call("read", R"({"path":"a"})"), result("x")).empty());
+    CHECK(edited_files(call("write", R"({"path":"a"})"), result("wrote 7 lines")).at(0).added == 7);
+}
+
+TEST_CASE("app facts: what a person sees as a page", "[app]") {
+    for (const auto* const page : {"flaskr/templates/base.html",
+                                   "app/views/posts/index.html.erb",
+                                   "resources/views/home.blade.php",
+                                   "style.css",
+                                   "src/App.tsx",
+                                   "src/static/js/app.js",
+                                   "public/main.js"}) {
+        CAPTURE(page);
+        CHECK(on_a_page(page));
+    }
+    for (const auto* const other : {"src/index.js",
+                                    "docs/guide.html",
+                                    "tests/fixtures/page.html",
+                                    "src/App.test.tsx",
+                                    "css",
+                                    "src/css.ts",
+                                    "src/persistence/sqlite.js"}) {
+        CAPTURE(other);
+        CHECK_FALSE(on_a_page(other));
+    }
 }
 
 TEST_CASE("app facts: the worktrees a command line opens", "[app]") {

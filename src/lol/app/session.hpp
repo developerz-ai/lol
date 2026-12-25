@@ -351,6 +351,13 @@ public:
 
     [[nodiscard]] boost::asio::io_context& io() { return io_; }
 
+    // The user types and no run goes on: the first request will find its connection open.
+    void typing() {
+        if (prewarm_) {
+            prewarm_->again();
+        }
+    }
+
     // Ends every background agent and waits for it. No run may start afterwards.
     void stop_agents();
 

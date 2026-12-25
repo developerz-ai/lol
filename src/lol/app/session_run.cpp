@@ -7,6 +7,7 @@
 #include "lol/app/plan_status.hpp"
 #include "lol/app/record_gate.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/app/scratch_left.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/uncommitted_proof.hpp"
 #include "lol/app/unpushed.hpp"
@@ -293,6 +294,11 @@ std::string data_left(const std::vector<DataChange>& data) {
     }
     return files.empty() ? std::string{}
                          : named("Database files changed since this run began", files);
+}
+
+// The pages it changed that no agent looked at: tests are green on a page that nobody can read.
+std::string pages_unseen(const std::vector<std::string>& pages) {
+    return pages.empty() ? std::string{} : named("Changed, not looked at in a browser", pages);
 }
 
 // `record`, then `after`. A coroutine of its own: a coroutine lambda that captures may outlive what
@@ -1419,6 +1425,10 @@ Outcome Session::run(Work work) {
             copies_text(settle(
                 data_copies_dir(paths_.lol_dir()), work.run.so_far.copies, changed_paths, over)));
         lines.push_back(in_columns(block_on(hosts())));
+        if (!work.plain && !cut_short && !needs_input) { // who types a plain line is there to look
+            lines.push_back(pages_unseen(facts_->unseen_pages()));
+        }
+        lines.push_back(scratch_left(scratch_dir_, run_start().at));
         std::string below;
         for (const auto& line : lines) {
             if (!line.empty()) {

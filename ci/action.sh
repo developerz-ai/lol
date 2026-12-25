@@ -70,17 +70,23 @@ gate() {
     can_write "$who" || skip "$who has no write access to $GITHUB_REPOSITORY; somebody who has can start it"
 }
 
+# Of the logins on stdin, those that can write here. Each is a question of its own, all asked side
+# by side: GraphQL answers for all at once, but to a job's token it can leave out somebody who may.
+who_can_write() {
+    # shellcheck disable=SC2016 # jq's
+    xargs -P 10 -I '{}' gh api "repos/$GITHUB_REPOSITORY/collaborators/{}/permission" \
+        --jq 'select(.permission == "admin" or .permission == "write").user.login'
+}
+
 # The issue as the event has it, the text that was labelled, then what people with write access
 # wrote under it, and our own questions. Nobody else's words, and none that were changed later.
 issue_text() {
-    local owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/} thread login writers=''
+    local owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/} thread writers
     # shellcheck disable=SC2016 # GraphQL's
     thread=$(gh api graphql -F "number=$1" -f "owner=$owner" -f "name=$name" -f query='query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { comments(last: 100) { nodes { author { __typename login } viewerDidAuthor body } } } } }') ||
         die "cannot read the comments of issue #$1: the token needs issues: read"
-    while read -r login; do
-        [ -n "$login" ] || continue
-        if can_write "$login"; then writers="$writers$login"$'\n'; fi
-    done <<<"$(jq -r '[.data.repository.issue.comments.nodes[].author | select(.__typename == "User").login] | unique[]' <<<"$thread")"
+    writers=$(jq -r '[.data.repository.issue.comments.nodes[].author | select(.__typename == "User").login] | unique[]' <<<"$thread" |
+        who_can_write) || die "GitHub did not say who of issue #$1's commenters can write to $GITHUB_REPOSITORY"
     event '"# \(.issue.title)\n\n\(.issue.body // "")"'
     # shellcheck disable=SC2016 # jq's
     jq -r --arg writers "$writers" --arg mark "$mark"$'\n' '
@@ -138,18 +144,58 @@ release_of() { # $1: the ref in `uses: developerz-ai/lol@<ref>`
     echo "${tag:-latest}"
 }
 
+# A labelled issue's text was a stranger's, so a person merges what became of it, and lol works from
+# the text that person approved. The task says both; this `gh`, the first on lol's PATH, holds it to
+# them: lol's own tools and its shell both go through it.
+guard_gh() { # $1: the issue
+    local real
+    real=$(command -v gh)
+    mkdir "$DIR/bin"
+    cat >"$DIR/bin/gh" <<GH
+#!/bin/sh
+merge() {
+    echo "refused by the lol action: a person merges the pull request of a labelled issue. Leave it open" >&2
+    exit 1
+}
+issue() {
+    echo "refused by the lol action: work from the issue as it was approved, on stdin. By now anybody may have changed it here" >&2
+    exit 1
+}
+case \$1 in
+pr) case \$2:\$4 in merge:* | -*:merge) merge ;; esac ;; # gh pr -R <repo> merge
+issue)
+    for word; do
+        case \$2:\$4/\$word in view:*/$1 | -*:view/$1 | view:*/\#$1 | view:*/issues/$1) issue ;; esac
+    done
+    ;;
+api)
+    for word; do
+        case \$word in
+        *mergePullRequest* | *PullRequestAutoMerge* | *enqueuePullRequest*) merge ;;
+        *" "*) ;; # a text, no path
+        */pulls/*/merge) merge ;;
+        */issues/$1 | */issues/$1[/?]*) issue ;;
+        esac
+    done
+    ;;
+esac
+exec '$real' "\$@"
+GH
+    chmod 755 "$DIR/bin/gh"
+}
+
 # Into the job's own directory, checked against the release key on every run (install.sh). No
 # cache: a download takes about a second, and a cached binary is one that nobody checks again.
 install_lol() {
-    local version bin
+    local version
     version=$(cd "$DIR" && release_of "$ACTION_REF")
     # /tmp, not $RUNNER_TEMP: install.sh wants a directory nobody else can write, all the way up,
     # and in a container job that one is the runner's. On PATH, so that it edits no shell startup file.
-    bin=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/lol-action.XXXXXX")" && pwd -P)
+    bin=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/lol-action.XXXXXX")" && pwd -P) # not local: the trap's
+    trap 'rm -rf "$bin"' EXIT
     LOL_VERSION=$version LOL_INSTALL_DIR=$bin PATH=$bin:$PATH sh "$GITHUB_ACTION_PATH/install.sh" 2>&1 </dev/null ||
-        { rmdir "$bin" && die "lol $version was not installed; the lines above say why"; }
+        die "lol $version was not installed; the lines above say why"
     mv "$bin/lol" "$DIR/lol"
-    rmdir "$bin"
 }
 
 # Settings for every git below this script, in its environment: no file is changed.
@@ -183,19 +229,20 @@ watch_events='fromjson? | (
     else empty end) | gsub("[\r\n]+"; " ")'
 
 run() {
-    local code=0 stopped='' lol='' viewer
+    local code=0 stopped='' lol='' path=$PATH viewer
     local -a flags
     install_lol
     git_identity
     flags=(-p --json)
     [ -z "$MAX_COST" ] || flags+=(--max-cost "$MAX_COST")
     [ -z "$MODEL" ] || flags+=(-m "$MODEL")
+    [ ! -e "$DIR/issue" ] || { guard_gh "$(cat "$DIR/issue")" && path=$DIR/bin:$PATH; }
     mkfifo "$DIR/pipe"
     tee "$DIR/events.jsonl" <"$DIR/pipe" | jq -Rr --unbuffered "$watch_events" &
     viewer=$!
     # A cancelled job signals this shell alone. lol ends its report on a TERM.
     trap 'stopped=yes; [ -z "$lol" ] || kill -TERM "$lol" 2>/dev/null || true' INT TERM
-    "$DIR/lol" "${flags[@]}" -- "$(cat "$DIR/task")" <"$DIR/stdin" >"$DIR/pipe" &
+    PATH=$path "$DIR/lol" "${flags[@]}" -- "$(cat "$DIR/task")" <"$DIR/stdin" >"$DIR/pipe" &
     lol=$!
     [ -z "$stopped" ] || kill -TERM "$lol" 2>/dev/null || true # the signal came before its number
     wait "$lol" || code=$?

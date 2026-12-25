@@ -1,6 +1,6 @@
 # Decisions
 
-One record per one-way door. Format: context · decision · consequences · date.
+One record per one-way door: what was decided, why, and what follows. A new argument reopens one, in an issue; a change of course is a new record that names the old one.
 
 | # | Decision |
 |---|---|

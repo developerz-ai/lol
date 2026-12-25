@@ -112,6 +112,7 @@ export const box = row<Box>(
   },
   {
     why: problem,
+    recent: list(row<Pick<Dir, 'path' | 'name'>>({ path: text, name: text }, {})),
     vitals,
     facts: row<Facts>(
       {
@@ -172,7 +173,7 @@ export const session = row<Session>(
     ask: orNull(ask),
     unseen: flag,
   },
-  { reason: text },
+  { reason: text, runs: orNull(text) },
 );
 
 export const provider = row<Provider>(

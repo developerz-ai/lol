@@ -48,6 +48,10 @@ struct ToolCallEnd {
 
 struct Stop {
     StopReason reason = StopReason::end_turn;
+    // Of a refusal, where the server says them: its category ("cyber", "content_filter") and the
+    // sentence meant for the user.
+    std::string_view category{};
+    std::string_view said{};
 };
 
 // Usage readings are cumulative snapshots: a later non-zero field replaces an earlier one.

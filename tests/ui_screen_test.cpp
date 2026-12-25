@@ -214,6 +214,145 @@ TEST_CASE("ui screen: the preview shows the open block and gives way to committe
     CHECK(sink.vt().screen() == V{"Some bold text", "4", "5", "6", "7", "8", "9", rule(20)});
 }
 
+TEST_CASE("ui screen: a block that is done stands where its preview stood", "[ui]") {
+    const Style color{.color = true};
+    test::VtSink sink{16, 20};
+    auto o = opts(16, 20);
+    o.style = color;
+    Screen screen{sink, o};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.print(V{"❯ and?"}, Voice::asked));
+    const V block{color.paint(Tone::bold, "A title"), "", "- and a row that is longer"};
+    screen.set_preview(block, Voice::prose);
+    REQUIRE(screen.paint_now());
+    const auto shown = sink.vt().screen();
+    CHECK(shown == V{"❯ and?",
+                     "",
+                     "A title",
+                     "",
+                     "- and a row that is ",
+                     "longer",
+                     rule(20),
+                     "status",
+                     "",
+                     "",
+                     "",
+                     "",
+                     "",
+                     "",
+                     "",
+                     ""});
+    const auto before = sink.bytes().size();
+    screen.set_preview({});
+    REQUIRE(screen.print(block, Voice::prose));
+    CHECK(sink.vt().screen() == shown);
+    const auto wrote = sink.bytes().substr(before);
+    CHECK_FALSE(wrote.contains("title")); // it is there: not written twice
+    CHECK(wrote.contains("longer"));      // but for a line of two rows, which has to be one
+    CHECK(sink.vt().wraps(4));
+    // Of one that takes more than half of the window the last rows show.
+    V many;
+    for (int i = 0; i < 30; ++i) {
+        many.push_back(std::format("row {}", i));
+    }
+    screen.set_preview(many, Voice::more);
+    REQUIRE(screen.paint_now());
+    const auto rows = sink.vt().screen();
+    CHECK(std::ranges::count_if(rows, [](const auto& r) { return r.starts_with("row"); }) == 8);
+    CHECK(rows[13] == "row 29");
+}
+
+TEST_CASE("ui screen: groups have a blank row between them, and none has two", "[ui]") {
+    test::VtSink sink{40, 20};
+    Screen screen{sink, opts(40, 20)};
+    REQUIRE(screen.print(V{"banner"}, Voice::event)); // nothing above it
+    REQUIRE(screen.open(1));
+    const auto say = [&](std::string_view line, Voice voice) {
+        REQUIRE(screen.print(V{std::string{line}}, voice));
+    };
+    say("hint", Voice::event);
+    say("", Voice::asked); // it brings its own
+    say("❯ go", Voice::asked);
+    say("plan", Voice::block);
+    say("text", Voice::prose);
+    say("more of it", Voice::more);
+    say("✓ a", Voice::event);
+    say("✓ b", Voice::event);
+    say("", Voice::more); // the next block of a message
+    say("goes on", Voice::more);
+    say("another message", Voice::prose);
+    say("report", Voice::block);
+    say("list", Voice::block);
+    say("", Voice::asked);
+    say("❯ /effort high", Voice::asked);
+    say("effort: high", Voice::event);
+    CHECK(sink.vt().transcript() == V{"banner",
+                                      "hint",
+                                      "",
+                                      "❯ go",
+                                      "plan",
+                                      "",
+                                      "text",
+                                      "more of it",
+                                      "",
+                                      "✓ a",
+                                      "✓ b",
+                                      "",
+                                      "goes on",
+                                      "",
+                                      "another message",
+                                      "",
+                                      "report",
+                                      "",
+                                      "list",
+                                      "",
+                                      "❯ /effort high",
+                                      "effort: high",
+                                      rule(20)});
+}
+
+TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none of them", "[ui]") {
+    test::VtSink sink{20, 40};
+    auto o = opts(20, 40);
+    o.live = false;
+    o.sync = true;
+    {
+        Screen screen{sink, o};
+        REQUIRE(screen.print(V{"banner"}, Voice::event));
+        REQUIRE(screen.open(20));
+        screen.set_title("lol");
+        screen.set_frame({" status 1s"});
+        screen.set_preview(V{"an open line"});
+        test::FakeClock clock;
+        CHECK(screen.tick(clock.now) == false);
+        REQUIRE(screen.begin_input());
+        REQUIRE(screen.end_input());
+        REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // the terminal echoed it
+        REQUIRE(screen.begin_input());
+        REQUIRE(screen.print(V{"the answer"}, Voice::prose));
+        CHECK(sink.bytes() == "banner\n❯ \nthe answer\n❯ ");
+        // A question shows once, not at each second it still waits.
+        const auto before = sink.bytes().size();
+        for (const int left : {60, 59, 58}) {
+            screen.set_frame({std::format(" ? 1 pick (defaults in {} s)", left), " ▸ yes  no"}, 2);
+            clock.advance(1s);
+            CHECK(screen.tick(clock.now) == (left == 60));
+        }
+        CHECK(sink.bytes().substr(before) == "\n ? 1 pick (defaults in 60 s)\n ▸ yes  no\n❯ ");
+        REQUIRE(screen.end_input());
+        // Nor does a picker at each look at the keyboard.
+        const auto picker = sink.bytes().size();
+        for (const auto* const marked : {"▸ a\n  b", "▸ a\n  b", "  a\n▸ b"}) {
+            screen.set_frame({marked});
+            REQUIRE(screen.paint_now());
+        }
+        CHECK(sink.bytes().substr(picker) == "▸ a\n  b\n  a\n▸ b\n");
+        REQUIRE(screen.relayout());
+    }
+    CHECK_FALSE(sink.bytes().contains('\x1b'));
+}
+
 TEST_CASE("ui screen: a preview that changes in place repaints its rows, not the live area",
           "[ui]") {
     test::VtSink sink{8, 20};
@@ -550,7 +689,7 @@ TEST_CASE("ui screen: rows of the live area drawn a step at a time end as if dra
         screen.set_preview(V{preview});
         REQUIRE(screen.paint_now());
         test::Vt whole{6, 30};
-        whole.feed(color.paint(Tone::dim, preview) + "\r\n\r\n" + now[0] + "\r\n" + now[1]);
+        whole.feed(preview + "\r\n\r\n" + now[0] + "\r\n" + now[1]);
         INFO(test::visible(now[0]) << " and " << test::visible(now[1]));
         REQUIRE(sink.vt().row(0) == whole.row(0));
         for (const std::size_t r : {2UZ, 3UZ}) {

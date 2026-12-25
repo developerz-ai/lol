@@ -1,19 +1,9 @@
 # shellcheck shell=bash
-# Shared by the bin/ scripts: source it, never run it.
-# Exit-code contract: 75 = a precondition is missing (refused to grade), 1 = red.
+# For what runs before Bun is known to be there (bin/setup) and bench/run.sh: source it, never run
+# it. The other scripts have the same in scripts/lib/toolchain.ts.
 
 export VCPKG_ROOT=${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}
 lol_script=bin/${0##*/}
-
-# need <tool>...: exit 75 naming every missing tool.
-need() {
-    local missing=() tool
-    for tool in "$@"; do command -v "$tool" >/dev/null || missing+=("$tool"); done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo "$lol_script: missing ${missing[*]}: run bin/setup" >&2
-        exit 75
-    fi
-}
 
 need_vcpkg() {
     if [[ ! -x $VCPKG_ROOT/vcpkg ]]; then
@@ -56,109 +46,4 @@ pick_cxx() {
         fi
     done
     return 1
-}
-
-# need_cxx: pick_cxx or exit 75 with the install line.
-need_cxx() {
-    if ! pick_cxx; then
-        local how="sudo apt-get install -y g++-14 (or clang-19)"
-        if [[ $OSTYPE == darwin* ]]; then how="brew install llvm@22"; fi
-        echo "$lol_script: no GCC 14+ or Clang 19+ ${CXX:+(CXX=$CXX is too old) }on PATH: $how, or set CXX" >&2
-        exit 75
-    fi
-}
-
-# step <name> <command>...: run it; on failure name the step and exit 1, or pass 75 through
-# (the step could not grade: a precondition is missing). The TypeScript scripts (scripts/lib/log.ts)
-# log and digest their steps; these shell ones (dev, mem) stay plain.
-step() {
-    local name=$1 status=0
-    shift
-    "$@" || status=$?
-    if [[ $status -eq 75 ]]; then
-        echo "$lol_script: $name refused to grade (a precondition is missing)" >&2
-        exit 75
-    elif [[ $status -ne 0 ]]; then
-        echo "$lol_script: $name is red" >&2
-        exit 1
-    fi
-}
-
-# lock9 [now]: flock(2) on descriptor 9, waiting for it or not. macOS has no flock(1), but a perl.
-lock9() {
-    if command -v flock >/dev/null; then
-        flock ${1:+-n} 9
-    else
-        perl -e 'use Fcntl ":flock"; open(my $f, ">>&=", 9) or die "$!\n"; exit !flock($f, LOCK_EX | ($ARGV[0] ? LOCK_NB : 0))' "${1:-}"
-    fi
-}
-
-# take_build <preset>: sets build_dir, build/<preset> or with LOL_SEAT=<name> build/<preset>@<name>
-# (CMakePresets.json's binaryDir reads LOL_BUILD_SUFFIX), and locks it on descriptor 9 against
-# bin/test and bin/check. (useSeat and lockBuild in scripts/lib/cmake.ts are the same rules.)
-take_build() {
-    if [[ -n ${LOL_SEAT:-} && ! $LOL_SEAT =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
-        echo "$lol_script: bad LOL_SEAT=$LOL_SEAT (want 1-32 of a-z 0-9 -, starting with a letter or digit)" >&2
-        exit 64
-    fi
-    export LOL_BUILD_SUFFIX=${LOL_SEAT:+@$LOL_SEAT}
-    build_dir=build/$1$LOL_BUILD_SUFFIX
-    local said=
-    while :; do
-        mkdir -p "$build_dir"
-        if ! { exec 9>>"$build_dir/.lol-lock"; } 2>/dev/null; then
-            # Renamed away since the mkdir (bin/doctor)? Then again. Another error says so and ends.
-            if [[ -d $build_dir ]]; then : >>"$build_dir/.lol-lock" || exit 1; fi
-            continue
-        fi
-        if ! lock9 now; then
-            # Never wait inside a heavy slot: the holder may be waiting for one, and neither would move.
-            if [[ -n ${ULTIMATE_HEAVY_HOLD:-} ]]; then
-                echo "$lol_script: $build_dir is in use by another run, which may still wait for a heavy slot, and this run already holds one: run it without \`heavy\`, or with LOL_SEAT=<name> for a build dir of its own" >&2
-                exit 75
-            fi
-            if [[ -z $said ]]; then echo "$lol_script: waiting for another run to leave $build_dir (LOL_SEAT=<name> builds apart)" >&2; fi
-            said=1
-            lock9
-        fi
-        # bin/doctor may have pruned the directory since it was opened: then this is nobody's lock.
-        if [[ /dev/fd/9 -ef $build_dir/.lol-lock ]]; then break; fi
-    done
-}
-
-# configure <preset>: configure $build_dir (take_build) when it has no build files, and from scratch
-# (--fresh) when it was configured with another compiler than $CXX (CMake would otherwise keep the
-# old one silently) or another dependency set than now. (scripts/lib/cmake.ts is the same rule for the TypeScript scripts.)
-configure() {
-    local preset=$1 cache=$build_dir/CMakeCache.txt record=$build_dir/lol-deps.sha256 have want deps fresh=()
-    deps=$(deps_hash)
-    if [[ -f $cache ]]; then
-        have=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$cache")
-        want=$(command -v "${CXX:-c++}" || true)
-        if [[ -n $have && -n $want && $(realpath -- "$have") != $(realpath -- "$want") ]]; then fresh=(--fresh); fi
-    fi
-    # Another dependency set: CMake's cached package paths point into the old vcpkg tree.
-    if [[ (-f $build_dir/build.ninja || -f $cache) && $(cat "$record" 2>/dev/null) != "$deps" ]]; then fresh=(--fresh); fi
-    if [[ ! -f $build_dir/build.ninja || ${#fresh[@]} -gt 0 ]]; then
-        step "$preset configure" cmake --preset "$preset" --log-level=WARNING ${fresh[@]+"${fresh[@]}"}
-        echo "$deps" >"$record"
-    fi
-}
-
-# deps_hash: the hash of what decides the vcpkg tree (vcpkg.json, vcpkg-configuration.json, the
-# overlay ports), each file as `path NUL content NUL` in byte order: scripts/lib/cmake.ts's
-# dependencySet, so both scripts read what the other wrote.
-deps_hash() {
-    local f files=(vcpkg.json vcpkg-configuration.json)
-    if [[ -d vcpkg-ports ]]; then
-        while IFS= read -r f; do files+=("$f"); done < <(find vcpkg-ports -type f | LC_ALL=C sort)
-    fi
-    for f in "${files[@]}"; do
-        if [[ -f $f ]]; then printf '%s\0' "$f"; cat -- "$f"; printf '\0'; fi
-    done | sha256sum | cut -d' ' -f1
-}
-
-# build <preset>: build, past a failing translation unit (ninja -k 0).
-build() {
-    cmake --build --preset "$1" -- -k 0
 }

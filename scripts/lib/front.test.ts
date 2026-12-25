@@ -1,6 +1,6 @@
-// The files a visitor meets first stay true: every link in them that points into this repo lands
-// on a file, and on a heading that is there; the scripts CONTRIBUTING.md names exist; `lol bug`
-// fills in fields the bug form has.
+// The files a visitor meets first, and the guide, stay true: every link in them that points into this
+// repo lands on a file, and on a heading that is there; the scripts CONTRIBUTING.md names exist;
+// `lol bug` fills in fields the bug form has.
 
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -70,8 +70,11 @@ describe('the front page', () => {
     'CONTRIBUTING.md',
     'CODE_OF_CONDUCT.md',
     'SECURITY.md',
-    'docs/guide/README.md',
+    '.github/pull_request_template.md',
+    'docs/idea/README.md',
+    'docs/decisions/README.md',
     ...readdirSync(join(root, FORMS)).map((f) => `${FORMS}/${f}`),
+    ...readdirSync(join(root, 'docs/guide')).map((f) => `docs/guide/${f}`),
   ];
   test.each(files)('%s: every link into the repo lands', (file) => {
     expect(deadLinks(file, read(file))).toEqual([]);
