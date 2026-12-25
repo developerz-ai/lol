@@ -154,5 +154,31 @@
       "stream_rss_mb": 31.023,
       "first_token_ms": 9.097
     }
+  },
+  {
+    "release": "v1.9.0",
+    "date": "2026-12-25",
+    "machine": "AMD EPYC 7763 64-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51754819184",
+    "metrics": {
+      "startup_ms": 0.971,
+      "binary_mb": 16.848,
+      "idle_rss_mb": 12.629,
+      "stream_rss_mb": 24.367,
+      "first_token_ms": 10.095
+    }
+  },
+  {
+    "release": "v1.10.0",
+    "date": "2026-12-25",
+    "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51787555537",
+    "metrics": {
+      "startup_ms": 0.568,
+      "binary_mb": 16.950,
+      "idle_rss_mb": 13.086,
+      "stream_rss_mb": 23.902,
+      "first_token_ms": 7.284
+    }
   }
 ]

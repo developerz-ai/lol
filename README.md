@@ -49,15 +49,15 @@ The script checks the release's signature, then asks which provider to use. You 
 **Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL. `lol connect router.example.com` signs you in with one approval in the browser, from a remote machine too. Two routers mix in one task: "workers gpt from work". When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 
 ## Measured
-By `bench/run.sh` on the v1.8.0 release binary, on a GitHub runner, 2026-12-25 ([the run](https://github.com/developerz-ai/lol/actions/runs/51708935667), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.10.0 release binary, on a GitHub runner, 2026-12-25 ([the run](https://github.com/developerz-ai/lol/actions/runs/51787555537), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.7 ms | 3 ms |
-| memory, waiting for you | 12.4 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 31.0 MiB | 40 MiB |
-| the one file to install | 16.8 MiB | 17 MiB |
-| first token, from a local test server | 9.1 ms | 10 ms |
+| `lol -v`, from start to exit | 0.6 ms | 3 ms |
+| memory, waiting for you | 13.1 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 23.9 MiB | 40 MiB |
+| the one file to install | 16.9 MiB | 17 MiB |
+| first token, from a local test server | 7.3 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
