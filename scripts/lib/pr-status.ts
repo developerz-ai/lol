@@ -96,8 +96,8 @@ export function prStatus(f: PrFacts): Status {
         why: `developerz.ai: ${f.dz.critical} critical, ${f.dz.major} major on this head`,
       };
     }
-    // The verdict counts too: "Changes requested" blocks even with clean counts.
-    if (/changes requested/i.test(f.dz.verdict))
+    // The verdict counts too: without an approval it blocks even with clean counts.
+    if (/changes requested|not approved/i.test(f.dz.verdict))
       return { verdict: 'threads', why: `developerz.ai: ${f.dz.verdict} on this head` };
   }
   if (f.unresolvedThreads > 0)

@@ -228,20 +228,30 @@ describe('coverage: nothing is posted unless the replies answer exactly the expe
     );
     expect(out).toBe(1);
     expect(g.out.join('')).toContain('error: 1001: thread PRRT_1 appears twice\n');
-    expect(g.out.join('')).toContain('error: PRRT_2: not an open thread of #23 (resolved since)\n');
     expect(g.state.replyRequests).toBe(0);
   });
 
-  test('--expect: a planned thread resolved since takes no new reply; its posted one passes', async () => {
+  test('a reply to a resolved thread does not stand in for the open one it was meant for', async () => {
+    const g = github(2);
+    g.resolved.add('PRRT_1');
+    expect(await replyPr(g.gh, 23, [reply('PRRT_1')], g.write)).toBe(1);
+    expect(g.out.join('')).toContain('PRRT_0 ');
+    expect(g.out.join('')).toContain('open, no reply\n');
+    expect(g.state.replyRequests).toBe(0);
+  });
+
+  test('a thread resolved since takes no new reply and is named; the others are answered', async () => {
     const g = github(2);
     g.resolved.add('PRRT_1');
     expect(
       await replyPr(g.gh, 23, [reply('PRRT_0'), reply('PRRT_1')], g.write, {
         expect: ['PRRT_0', 'PRRT_1'],
       }),
-    ).toBe(1);
-    expect(g.out.join('')).toContain('error: PRRT_1: not an open thread of #23 (resolved since)\n');
-    expect(g.state.replyRequests).toBe(0);
+    ).toBe(0);
+    expect(g.out.join('')).toContain('PRRT_1: resolved since, its reply was not posted\n');
+    expect(g.out.join('')).toContain('1 of 1 replied, 1 of 1 resolved on #23\n');
+    expect(g.comments.get('PRRT_0')).toEqual(['the finding', 'Fixed PRRT_0.']);
+    expect(g.comments.get('PRRT_1')).toEqual(['the finding']);
 
     const h = github(2);
     h.resolved.add('PRRT_1');
