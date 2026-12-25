@@ -245,8 +245,8 @@ export class Host implements BoxHost {
       return;
     }
     this.#become(this.#steps.fresh() ? 'setup' : 'online', 'done');
-    // They may have changed while it was away, and a session can start from here on.
-    if (!this.#steps.fresh()) this.syncProviders();
+    // First of all, also before a setup: from here on a session can start, and waits for this.
+    this.syncProviders();
     void this.#watchOver(turn);
     for (const follow of this.#follows) this.#go(follow);
     await this.#prepare(turn);
