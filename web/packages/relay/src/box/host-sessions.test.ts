@@ -1,7 +1,7 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
 import type { LinkEvent } from '@web/protocol';
 import { furnish, online as isOnline, keyPair, startHost, type TestHost } from './testing/host';
-import { closeLeft, startSshd } from './testing/sshd';
+import { closeLeft, type Sshd, startSshd } from './testing/sshd';
 
 setDefaultTimeout(30_000);
 afterAll(closeLeft);
@@ -167,4 +167,74 @@ test('all a page can ask of a server and its sessions gets there', async () => {
   it.host.edit({ ...it.host.box(), limit: 2, name: 'renamed' });
   await it.until(() => it.session(next.id)?.state === 'working');
   expect(it.host.box().name).toBe('renamed');
+});
+
+const provider = (name: string) => ({ name, url: 'https://a.example.com', key: null, sort: null });
+
+/**
+ * A box that was set up, and offline until its server listens again. Its lol keeps in `read` with
+ * what providers a session began.
+ */
+const away = async (sshd: Sshd, it: TestHost): Promise<void> => {
+  await furnish(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.providers = [provider('before')];
+  it.host.open();
+  await online(it);
+  await sshd.listen(false);
+  await it.until(() => it.host.box().state === 'offline');
+  await sshd.shell('mv .local/bin/lol real');
+  await sshd.write(
+    '.local/bin/lol',
+    '#!/bin/sh\n[ -z "$LOL_LINK" ] || { cp ~/.lol/config.toml ~/part && mv ~/part ~/read; }\nexec bash ~/real "$@"\n',
+    0o755,
+  );
+  // What the box is takes until `named` to say, and the steps of the setup come after that.
+  await sshd.write('bin/hostname', '#!/bin/sh\nuntil [ -e ~/named ]; do sleep 0.02; done\n', 0o755);
+};
+
+const began = async (sshd: Sshd): Promise<string> => {
+  for (;;) {
+    const read = await sshd.read('read');
+    if (read !== null) return read;
+    await Bun.sleep(5);
+  }
+};
+
+test('a session waits until the providers of now are written, and begins with them', async () => {
+  await using sshd = await startSshd();
+  await using it = startHost(sshd);
+  await away(sshd, it);
+  await sshd.listen(true);
+  await online(it);
+  // The next write of the config stands still until `go`.
+  await sshd.write(
+    'bin/sha256sum',
+    '#!/bin/sh\nuntil [ -e ~/go ]; do sleep 0.02; done\nexec /usr/bin/sha256sum "$@"\n',
+    0o755,
+  );
+  it.providers = [provider('now')];
+  it.host.syncProviders();
+  const started = it.host.start({ dir: '~', kind: 'lol' });
+  // One that did not wait would be there by then; one that waits can never be.
+  const first = await Promise.race([started.then(() => 'started'), Bun.sleep(1500)]);
+  expect(first).toBeUndefined();
+  await sshd.write('go', '');
+  await started;
+  expect(await began(sshd)).toContain('[now]');
+  await sshd.write('named', '');
+});
+
+test('a session that starts during a new setup begins with the providers of now', async () => {
+  await using sshd = await startSshd();
+  await using it = startHost(sshd);
+  await away(sshd, it);
+  it.providers = [provider('now')];
+  it.host.setup();
+  await sshd.listen(true);
+  await it.until(() => it.host.box().state === 'setup');
+  await it.host.start({ dir: '~', kind: 'lol' });
+  expect(await began(sshd)).toContain('[now]');
+  expect(it.host.box().state).toBe('setup'); // its own step has not come to them yet
+  await sshd.write('named', '');
 });

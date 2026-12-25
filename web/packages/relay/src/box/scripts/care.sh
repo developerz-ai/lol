@@ -33,6 +33,8 @@ busy() { # tool
   bun) any='bun|bunx' now='bun (i|install|add|update|ci|x)|bunx' ;;
   pnpm) any='pnpm|pnpx|pnpm\.c?js' now='(pnpm|pnpm\.c?js) (i|install|add|update|up|dlx|exec)|pnpx' ;;
   cargo) any='cargo|rustc|rust-analyzer|cross' now=$any ;;
+  # dpkg is given the downloaded packages one after the other, also by the nightly upgrades.
+  apt) any='apt|apt-get|aptitude|dpkg|unattended-upgrade' now=$any ;;
   go) any='go|gopls|dlv' now='go (build|test|run|install|vet|generate|get|mod)|compile|gopls' ;;
   esac
   if [[ $mode == auto ]]; then runs "$any|$now"; else runs "$now"; fi
@@ -133,7 +135,7 @@ free() { # id
     packages remove
     command -v pnpm >/dev/null && ! busy pnpm && timeout 300 pnpm store prune
     command -v uv >/dev/null && ! busy uv && timeout 300 uv cache prune
-    command -v apt-get >/dev/null && may && root apt-get clean
+    command -v apt-get >/dev/null && ! busy apt && may && root apt-get clean
     ;;
   builds)
     go_builds remove

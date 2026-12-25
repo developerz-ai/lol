@@ -253,6 +253,8 @@ test('a tool that runs keeps its cache, in whatever way it was started', async (
     ['npm', 'npm install left'],
     ['pnpm', 'node /x/pnpm.cjs i'],
     ['cargo', '/home/me/.cargo/bin/cargo build'],
+    ['apt', '/usr/bin/python3 /usr/bin/unattended-upgrade'],
+    ['apt', '/usr/bin/dpkg --status-fd 43 --unpack --auto-deconfigure'],
     ['go', '/usr/local/go/pkg/tool/linux_amd64/compile -o x'],
   ];
   // Nobody installs: a person may say yes to it, but by itself it does not go.
@@ -274,7 +276,10 @@ test('a tool that runs keeps its cache, in whatever way it was started', async (
     expect([each[1], await busy('asked', each)]).toEqual([each[1], '']);
     expect([each[1], await busy('auto', each)]).toEqual([each[1], 'busy']);
   }
-  // A word that only holds the name is no such tool.
+  // A word that only holds the name is no such tool. This one runs on every Ubuntu, all day.
+  const waits =
+    '/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait';
+  expect(await busy('auto', ['apt', waits])).toBe('');
   expect(await busy('auto', ['go', 'mongod --config /etc/mongo.conf'])).toBe('');
 });
 
@@ -293,6 +298,17 @@ esac
     0o755,
   );
   expect(await sshd.shell(`${functions}\nnameless`)).toBe('built 5000000\n');
+});
+
+test('apt keeps its packages while it installs them', async () => {
+  await using sshd = await startSshd();
+  await sshd.write('bin/sudo', '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', 0o755);
+  await sshd.write('bin/apt-get', '#!/bin/sh\necho "$@" >>~/apt-did\n', 0o755);
+  const clean = (args: string) =>
+    sshd.shell(`printf '#!/bin/sh\\necho "${args}"\\n' >bin/ps; chmod +x bin/ps
+      ${functions}\nmay() { true; }; root() { "$@"; }; mode=auto; free packages; cat apt-did 2>/dev/null; true`);
+  expect(await clean('/usr/bin/python3 /usr/bin/unattended-upgrade')).toBe('');
+  expect(await clean('bash')).toBe('clean\n');
 });
 
 test('the cache of an installer that runs right now stays', async () => {
