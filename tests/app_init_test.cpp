@@ -630,8 +630,8 @@ struct Router {
                 .key = [this](const DeviceGrant&) -> std::expected<std::string, NoKey> {
                     ++sign_ins;
                     if (keys.empty()) {
-                        return std::unexpected(
-                            NoKey{.end = NoKey::End::stopped, .why = "init cancelled", .look = {}});
+                        return std::unexpected(NoKey{
+                            .end = NoKey::End::stopped, .why = "sign-in cancelled", .look = {}});
                     }
                     auto key = std::move(keys.front());
                     keys.pop_front();
@@ -674,7 +674,8 @@ struct ByUrl {
         REQUIRE(done.has_value());
     }
 
-    std::expected<void, Error> init(std::string_view url) {
+    std::expected<void, Error> init(std::string_view url,
+                                    const std::optional<lol::app::Connect>& connect = {}) {
         auto io = user.io();
         io.unattended = unattended;
         return init_url(
@@ -686,7 +687,16 @@ struct ByUrl {
                 saved_default = ref;
                 return {};
             },
-            router.sign_in());
+            router.sign_in(),
+            connect);
+    }
+
+    // `lol connect <url> <profile>`, with this default model there.
+    std::expected<void, Error>
+    connect(std::string_view url, std::string profile, std::string current = {}) {
+        return init(url,
+                    lol::app::Connect{.profile = std::move(profile),
+                                      .current_default = std::move(current)});
     }
 
     [[nodiscard]] std::vector<lol::config::Provider> saved() const {
@@ -712,6 +722,105 @@ TEST_CASE("app: init <url> signs in to a new router: two Enters", "[app][init]")
     struct stat st{};
     REQUIRE(::stat(r.file.c_str(), &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
+}
+
+TEST_CASE("app: connect <url> <profile>: two routers, two profiles, no question", "[app][init]") {
+    ByUrl r;
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("https://router.example.com/", "work").has_value());
+    CHECK(r.user.prompts.empty());
+    CHECK(r.router.sign_ins == 1);
+    CHECK(r.saved() ==
+          std::vector{provider("work.router", "https://router.example.com", "good-key")});
+    CHECK(r.saved_default == "work.router/claude-opus-5-5"); // there was none
+    CHECK(r.user.heard("main model: work.router/claude-opus-5-5"));
+
+    // The second one: the default stays, and it says how to use both.
+    r.saved_default = "(untouched)";
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("https://router.example.com:8443", "home", "work.router/claude-opus-5-5")
+                .has_value());
+    CHECK(r.user.prompts.empty());
+    REQUIRE(r.saved().size() == 2);
+    CHECK(r.saved().at(1) ==
+          provider("home.router", "https://router.example.com:8443", "good-key"));
+    CHECK(r.saved_default == "(untouched)");
+    CHECK(r.user.heard("lol use home"));
+    CHECK(r.user.heard("workers gpt from home"));
+}
+
+TEST_CASE("app: connect again gives the profile's router its new key", "[app][init]") {
+    // Failure first: the key was a variable that a terminal opened before it was set did not have,
+    // and `/model` showed no account of the router.
+    ByUrl r;
+    r.configured({provider("work.router", "https://router.example.com", "$NOT_SET_WORK"),
+                  provider("home.router", "https://router.example.com", "k-home"),
+                  provider("home.zai", "https://zai.example", "k-zai")});
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("router.example.com", "WORK", "env.openrouter/x").has_value());
+    CHECK(r.saved().at(0).key == "good-key");
+    CHECK(r.saved().at(1).key == "k-home");
+    CHECK(r.saved_default == "(untouched)");
+    CHECK(r.user.prompts.empty());
+
+    // A default whose provider is gone is none.
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("router.example.com", "home", "gone.router/x").has_value());
+    CHECK(r.saved().at(1).key == "good-key");
+    CHECK(r.saved_default == "home.router/claude-opus-5-5");
+}
+
+TEST_CASE("app: connect to the unnamed profile, twice", "[app][init]") {
+    ByUrl r;
+    for (int n = 0; n < 2; ++n) { // the second time it was "router is at …", its own address
+        r.router.keys = {"good-key"};
+        REQUIRE(r.connect("router.example.com", "default", "router/claude-opus-5-5").has_value());
+        REQUIRE(r.saved().size() == 1);
+        CHECK(r.saved().at(0).name == "router");
+    }
+    // Another one beside it: `lol use default` would change nothing.
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("other.example.com", "", "router/claude-opus-5-5").has_value());
+    CHECK(r.user.heard("start on it: /model"));
+}
+
+TEST_CASE("app: connect without a profile is named after its host", "[app][init]") {
+    ByUrl r;
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("router.example.com", "").has_value());
+    CHECK(r.user.prompts.empty());
+    CHECK(r.saved().at(0).name == "router");
+    r.router.keys = {"good-key"};
+    REQUIRE(r.connect("router.example.com", "", "router/claude-opus-5-5").has_value()); // again
+    CHECK(r.saved().size() == 1);
+}
+
+TEST_CASE("app: connect refuses a profile that cannot be, before any sign-in", "[app][init]") {
+    ByUrl r;
+    r.configured({provider("work.router", "https://other.example", "k-other"),
+                  provider("two.a", "https://router.example.com", "k-a"),
+                  provider("two.b", "https://router.example.com", "k-b"),
+                  provider("solo", "https://solo.example", "k-solo")});
+    const auto before = r.saved();
+    const auto why = [&](std::string profile) {
+        r.router.keys = {"good-key"};
+        const auto done = r.connect("https://router.example.com", std::move(profile));
+        REQUIRE_FALSE(done.has_value());
+        CHECK(r.router.sign_ins == 0);
+        CHECK(r.saved() == before);
+        CHECK(done.error().fix == "lol connect https://router.example.com <another profile>");
+        return done.error().message;
+    };
+    CHECK(why("work") == "work.router is at https://other.example");
+    CHECK(why("two") == "two has 2 providers there: name one, as two.a");
+    CHECK(why("solo").contains("would clash with solo"));
+    CHECK(why("env").contains("a name lol keeps for itself"));
+    CHECK(why("a b").contains("is no profile's name"));
+    CHECK(why("\x1b[2J").find('\x1b') == std::string::npos);
+    r.router.keys = {"good-key"};
+    REQUIRE(
+        r.connect("https://router.example.com", "two.b", "solo/x").has_value()); // its full name
+    CHECK(r.saved().at(2).key == "good-key");
 }
 
 TEST_CASE("app: init <url> asks for a key where there is no sign-in", "[app][init]") {
@@ -759,12 +868,12 @@ TEST_CASE("app: init <url> that ends without a key says why and saves nothing", 
         const auto why = ended("router.example.com");
         CHECK(why.exit == Exit::stopped);
         CHECK(why.message == "the sign-in was denied; nothing saved");
-        CHECK(why.fix == "lol init https://router.example.com");
+        CHECK(why.fix == "lol connect https://router.example.com");
     }
     SECTION("Ctrl-C") {
         const auto why = ended("router.example.com");
         CHECK(why.exit == Exit::stopped);
-        CHECK(why.message == "init cancelled; nothing saved");
+        CHECK(why.message == "sign-in cancelled; nothing saved");
     }
     SECTION("nobody answers there") {
         const auto why = ended("down.example");
@@ -1084,7 +1193,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
         auto one = user({"7", "mar", "router.example.com", "", ""});
         const auto done = init(one);
         REQUIRE_FALSE(done.has_value());
-        CHECK(done.error().message == "init cancelled; nothing saved");
+        CHECK(done.error().message == "sign-in cancelled; nothing saved");
         CHECK_FALSE(std::filesystem::exists(file));
     }
     SECTION("a url that turned out wrong, and then the router's") {

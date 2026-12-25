@@ -21,8 +21,11 @@ struct Update {
     bool pre = false; // --pre: consider pre-releases
 };
 
+// `lol init [url]`, and `lol connect <url> [profile]`.
 struct Init {
-    std::string url; // of the one provider to add, or to give a new key; empty: the menu
+    std::string url;       // of the one provider to add, or to give a new key; empty: the menu
+    bool connect = false;  // asks nothing but the sign-in
+    std::string profile{}; // it goes in there; empty: named after its host
 };
 
 struct Models {

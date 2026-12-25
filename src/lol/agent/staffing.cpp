@@ -8,6 +8,7 @@
 #include <cmath>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <ranges>
 #include <tuple>
 
@@ -252,6 +253,16 @@ StaffPicks pick_staff(std::string_view main_ref,
                      .judges = {},
                      .choices = {}};
     const auto at = std::ranges::find(served, main_ref, &ServedModel::ref);
+    if (at != served.end() && at->info.billing == "subscription") {
+        // Paid for already: only the user's own words leave it for one that is billed by the token.
+        std::vector<ServedModel> paid;
+        std::ranges::copy_if(served, std::back_inserter(paid), [](const ServedModel& m) {
+            return m.info.billing != "metered";
+        });
+        if (paid.size() < served.size()) {
+            return pick_staff(main_ref, paid, scores);
+        }
+    }
     const auto main = at != served.end() ? candidate(*at, scores) : std::nullopt;
     if (!main) {
         return at != served.end() ? by_price(std::move(picks), *at, served, scores) : picks;

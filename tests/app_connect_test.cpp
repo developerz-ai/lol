@@ -195,7 +195,7 @@ TEST_CASE("app: a sign-in shows the link and the code, and brings the key", "[ap
     r.web.push(granted());
     CHECK(r.sign_in() == std::string{kKey});
     CHECK(r.said == std::vector<std::string>{
-                        "  sign in to let lol in:",
+                        "  sign in to let lol in, in any browser:",
                         "    https://router.example.com/connect?code=WDJB-MJHT",
                         "  the page shows the code WDJB-MJHT · valid for 10 min · waiting…"});
     CHECK(r.clock.sleeps == std::vector<std::chrono::milliseconds>{5s, 5s});
@@ -203,13 +203,53 @@ TEST_CASE("app: a sign-in shows the link and the code, and brings the key", "[ap
     REQUIRE(r.web.requests.size() == 3);
     CHECK(r.web.requests[0].url == "https://router.example.com/v1/connect/device");
     CHECK(r.web.requests[0].body ==
-          std::format("client_id=lol&client_name=lol%20{}&device_name=me%40laptop", lol::kVersion));
+          std::format("client_id=lol&client_name=lol%20{}&device_name=me%40laptop&profile=",
+                      lol::kVersion));
     CHECK(r.web.requests[1].url == "https://router.example.com/v1/connect/token");
     CHECK(r.web.requests[1].body ==
           "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
           "&device_code=dev%2F1%2B2&client_id=lol");
     for (const auto& request : r.web.requests) {
         CHECK_FALSE(request.follow_redirects); // no other host gets the code, or answers
+    }
+}
+
+TEST_CASE("app: a sign-in says what the key is for, and until when it works", "[app][connect]") {
+    Rig r;
+    auto grant = grant_at_origin();
+    grant.profile = "work";
+    std::vector<std::string> opened;
+    const auto key_with = [&](std::string_view more, bool browser) {
+        r.said.clear();
+        r.web.push(response(200, started()));
+        r.web.push(response(
+            200, std::format(R"({{"access_token":"{}","token_type":"Bearer"{}}})", kKey, more)));
+        return lol::test::net::run(r.io,
+                                   lol::app::sign_in(
+                                       r.web,
+                                       r.clock,
+                                       grant,
+                                       "me@laptop",
+                                       [&](std::string_view line) { r.said.emplace_back(line); },
+                                       lol::app::kAnswerWithin,
+                                       [&](const std::string& link) {
+                                           opened.push_back(link);
+                                           return browser;
+                                       }));
+    };
+    CHECK(key_with(R"(,"expires_in":7776000)", true) == std::string{kKey}); // 90 days
+    CHECK(r.web.requests.front().body.ends_with("&device_name=me%40laptop&profile=work"));
+    CHECK(opened == std::vector<std::string>{"https://router.example.com/connect?code=WDJB-MJHT"});
+    CHECK(r.said.front().contains("your browser opens"));
+    CHECK(r.said.at(1) == "    https://router.example.com/connect?code=WDJB-MJHT"); // all the same
+    const auto until = std::chrono::floor<std::chrono::days>(r.clock.now() + std::chrono::days{90});
+    CHECK(r.said.back() == std::format("  signed in · the key works until {:%d %b %Y}", until));
+
+    // One that never expires, or says nonsense: no date is made up.
+    for (const auto* more : {"", R"(,"expires_in":0)", R"(,"expires_in":"soon")"}) {
+        CHECK(key_with(more, false) == std::string{kKey});
+        CHECK(r.said.front().contains("in any browser"));
+        CHECK(r.said.back().contains("waiting"));
     }
 }
 
@@ -551,7 +591,7 @@ TEST_CASE("app: a sign-in at another origin is refused, and named", "[app][conne
         REQUIRE_FALSE(grant.has_value());
         CHECK(grant.error().why ==
               "its sign-in is at https://evil.example, not at https://router.example.com");
-        CHECK(grant.error().fix().ends_with("lol init https://evil.example"));
+        CHECK(grant.error().fix().ends_with("lol connect https://evil.example"));
     }
     // The same host in clear text, or on another port, is another origin.
     for (const auto* device :

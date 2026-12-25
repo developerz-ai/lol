@@ -87,7 +87,7 @@ TEST_CASE("model choices: a gateway's models keep their source and how it is bil
     CHECK(rows[0].price_in == 2.5);
     CHECK(rows[0].current);
     CHECK(rows[1].source == "router"); // nobody says whose it is: the provider's own
-    CHECK(rows[1].name.empty());
+    CHECK(rows[1].name == "router");
     CHECK_FALSE(rows[1].price_in);
     CHECK_FALSE(rows[1].current);
 
@@ -134,7 +134,7 @@ TEST_CASE("model choices: of two gateways in a profile each source says which it
     REQUIRE(rows.size() == 4);
     CHECK(rows[0].name == "Claude (near)");
     CHECK(rows[1].name == "Claude (far)");
-    CHECK(rows[2].name.empty()); // no gateway: its own name says it
+    CHECK(rows[2].name == "z.ai"); // no gateway: its own name, as people know it
     CHECK(rows[3].name == "Claude");
     const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
     REQUIRE(sources.size() == 1);
@@ -210,6 +210,59 @@ TEST_CASE("model choices: what two routers answered, as /model shows it", "[app]
     }
     show(100, 20);
     ui::test::check_golden("model_sources", out);
+}
+
+TEST_CASE("model choices: a provider that gave no list is in it, with why", "[app]") {
+    Facts facts;
+    facts.infos["env.openrouter/acme/one"] = priced(1, 2);
+    const app::ModelListing listing{
+        .providers = {{.name = "env.openrouter",
+                       .profile = "env",
+                       .url = "https://openrouter.ai/api/v1",
+                       .models = {{.id = "acme/one"}}}},
+        .failed =
+            {{.line = "work.router: key $K is not set",
+              .fix = "lol connect https://r.example work",
+              .provider = "work.router",
+              .profile = "work",
+              .why = "key $K is not set"},
+             {.line = "local: 404", .fix = "f", .provider = "local", .profile = "", .why = "404"}},
+        .without_list = {"local"}};
+    CHECK(app::model_choices(listing, facts.of()).at(0).name == "OpenRouter");
+    const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
+    REQUIRE(sources.size() == 2); // nobody asked how OpenRouter stands
+    CHECK(sources[0].name == "work.router");
+    CHECK(sources[0].profile == "work");
+    CHECK(sources[0].cut_off);
+    CHECK(sources[0].state == "key $K is not set");
+    CHECK(sources[0].fix == "lol connect https://r.example work");
+    CHECK_FALSE(sources[1].cut_off); // it answers, and serves what is named
+    CHECK(sources[1].profile == "default");
+    CHECK(sources[1].state == "has no list of its models");
+}
+
+TEST_CASE("model choices: a vendor's own key is billed by the token, a coding plan is not",
+          "[app]") {
+    Facts facts;
+    facts.infos["anthropic/claude-opus-5-6"] = priced(4, 20);
+    facts.infos["zai/glm-5.4"] = priced(0, 0); // as models.dev has the plan
+    const auto listed = [](std::string name, std::string url, std::string model) {
+        return config::CatalogProvider{.name = std::move(name),
+                                       .profile = "",
+                                       .url = std::move(url),
+                                       .models = {{.id = std::move(model)}}};
+    };
+    const app::ModelListing listing{
+        .providers = {listed("anthropic", "https://api.anthropic.com", "claude-opus-5-6"),
+                      listed("zai", "https://api.z.ai/api/coding/paas/v4", "glm-5.4"),
+                      listed("local", "http://localhost:8080/v1", "qwen")},
+        .failed = {},
+        .without_list = {}};
+    const auto rows = app::model_choices(listing, facts.of());
+    REQUIRE(rows.size() == 3);
+    CHECK(rows[0].billing == "metered");
+    CHECK(rows[1].billing == "subscription");
+    CHECK(rows[2].billing.empty()); // nobody can say
 }
 
 TEST_CASE("model choices: a key a gateway says in its own words does not show", "[app]") {

@@ -1217,7 +1217,7 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
     // Missed before: matched against the lists as they are now, not read again for each spawn.
     const auto id =
         missed ? deps_.resolver.resolve(role.model) : co_await deps_.resolver.find(role.model);
-    if (id) {
+    if (id && deps_.resolver.may_run_on(*id, role.model)) {
         lead_with(models, *id);
         co_return;
     }
@@ -1228,7 +1228,9 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
         }
     }
     deps_.observer.on_notice(
-        std::format("{} matches nothing served here: {} runs it", asked, models.front()));
+        id ? std::format(
+                 "{} is only in another profile, {}: {} runs it", asked, *id, models.front())
+           : std::format("{} matches nothing served here: {} runs it", asked, models.front()));
 }
 
 asio::awaitable<std::expected<Hive::Unstarted, std::string>>

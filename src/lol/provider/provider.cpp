@@ -389,6 +389,8 @@ bool Provider::learn(std::string_view body,
             learned.thinking = wanted;
         } else if (learned.quirks.cache_ttl && body.contains("ttl") && sent.contains("\"ttl\"")) {
             learned.quirks.cache_ttl = false; // a host that takes only five-minute marks
+        } else if (learned.quirks.over_high && refuses_level(body, sent)) {
+            learned.quirks.over_high = false;
         } else {
             return false;
         }

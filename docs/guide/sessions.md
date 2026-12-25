@@ -26,7 +26,7 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 
 `lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
 
-`/clear` starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
+`/clear` (or `/reset`, or `/new`) starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 
 ## Several lols at once
 Different projects: open as many windows as you like. The window titles show which one is working, done or stuck. Heavy commands such as full test runs and builds wait for each other, also between projects, so they don't slow each other into timeouts.

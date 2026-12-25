@@ -62,6 +62,12 @@ TEST_CASE("e2e: a command being typed shows what fits, and Enter runs the marked
     // Nothing fits: the line goes as it is.
     repl.type("/nosuch");
     CHECK(repl.shows("/nosuch: no such command"));
+    // What other CLIs call /clear.
+    for (const auto* line : {"/reset", "/new"}) {
+        repl.mark();
+        repl.type(line);
+        CHECK(repl.shows("· session "));
+    }
     CHECK(repl.quit());
 }
 

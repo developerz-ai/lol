@@ -47,6 +47,36 @@ TEST_CASE("cli: init takes one url", "[cli]") {
     }
 }
 
+TEST_CASE("cli: connect takes a url and a profile, and leaves a prompt alone", "[cli]") {
+    using lol::cli::Init;
+    using lol::cli::parse;
+    const auto connect = [](const Args& args) {
+        const auto parsed = parse(args);
+        REQUIRE(parsed.has_value());
+        REQUIRE(std::holds_alternative<Init>(*parsed));
+        CHECK(std::get<Init>(*parsed).connect);
+        return std::get<Init>(*parsed);
+    };
+    const auto both = connect({"connect", "https://router-ai.example.com/", "work"});
+    CHECK(both.url == "https://router-ai.example.com/");
+    CHECK(both.profile == "work");
+    CHECK(connect({"connect", "router.example.com"}).profile.empty());
+    CHECK(connect({"connect", "localhost:8080", "home"}).profile == "home");
+    CHECK(connect({"connect", "router"}).url == "router"); // no address: said there, no paid run
+    CHECK_FALSE(std::get<Init>(*parse(Args{"init", "router.example.com"})).connect);
+    for (const auto& args : {Args{"connect"},
+                             Args{"connect", "--yes"},
+                             Args{"connect", "router.example.com", "a", "b"}}) {
+        const auto parsed = parse(args);
+        REQUIRE_FALSE(parsed.has_value());
+        CHECK(parsed.error().message.ends_with("\nusage: lol connect <url> [profile]"));
+        CHECK(parsed.error().message.contains("lol -- connect")); // "connect main.cpp to the build"
+    }
+    CHECK(run_of({"connect", "the", "form", "to", "the", "API"}).prompt ==
+          "connect the form to the API");
+    CHECK(run_of({"connect", "stripe", "payments"}).prompt == "connect stripe payments");
+}
+
 TEST_CASE("cli: a mistyped flag names the one that was meant", "[cli]") {
     const auto why = [](const Args& args) {
         const auto parsed = lol::cli::parse(args);
@@ -76,7 +106,7 @@ TEST_CASE("cli: a lone word that is a mistyped command is no prompt", "[cli]") {
                                         std::pair{"udpate", "lol update"},
                                         std::pair{"upgrade", "lol update"},
                                         std::pair{"inti", "lol init"},
-                                        std::pair{"login", "lol init"},
+                                        std::pair{"login", "lol connect <url>"},
                                         std::pair{"help", "lol -h"},
                                         std::pair{"version", "lol -v"},
                                         std::pair{"resume", "lol -r"},
@@ -124,7 +154,7 @@ TEST_CASE("cli: a subcommand with an extra argument is a usage error", "[cli]") 
 
 TEST_CASE("cli: -h after a subcommand is that subcommand's help", "[cli]") {
     using namespace lol::cli;
-    for (const auto* sub : {"init", "models", "use", "update", "bug"}) {
+    for (const auto* sub : {"connect", "init", "models", "use", "update", "bug"}) {
         INFO(sub);
         for (const auto* flag : {"-h", "--help"}) {
             const auto parsed = parse(Args{sub, flag});
@@ -254,7 +284,8 @@ TEST_CASE("cli: help lists every flag the parser takes", "[cli]") {
         INFO(flag);
         CHECK(help.find(flag) != std::string_view::npos);
     }
-    for (const auto* command : {"init", "models", "lol use [profile]", "update"}) {
+    for (const auto* command :
+         {"lol connect <url>", "init", "models", "lol use [profile]", "update"}) {
         INFO(command);
         CHECK(help.find(command) != std::string_view::npos);
     }

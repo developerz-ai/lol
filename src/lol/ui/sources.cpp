@@ -171,10 +171,7 @@ in_rows(std::span<const Fact> facts, std::size_t cols, const Style& style) {
 }
 
 std::string title_of(std::string_view billing) {
-    if (billing.empty()) {
-        return "pool";
-    }
-    return billing == "subscription" ? "subscriptions" : show::one_line(billing_word(billing));
+    return billing.empty() ? "pool" : show::one_line(billing_title(billing));
 }
 
 } // namespace
@@ -211,6 +208,10 @@ std::string_view source_name(std::string_view id) noexcept {
 
 std::string_view billing_word(std::string_view billing) noexcept {
     return billing == "metered" ? "API" : billing;
+}
+
+std::string_view billing_title(std::string_view billing) noexcept {
+    return billing == "subscription" ? "subscriptions" : billing_word(billing);
 }
 
 int billing_rank(std::string_view billing) noexcept {

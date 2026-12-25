@@ -9,18 +9,18 @@ Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi
 
 **Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), then give lol its address:
 ```
-$ lol init router.example.com
-  name [router], or profile.name to keep accounts apart > 
-  sign in to let lol in:
+$ lol connect router.example.com
+  your browser opens; sign in and approve, here or on any other machine:
     https://router.example.com/connect?code=WDJB-MJHT
   the page shows the code WDJB-MJHT · valid for 10 min · waiting…
+  signed in · the key works until 25 Mar 2027
   ✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
-  default model [claude-opus-5-5] > 
   ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
+  main model: router/claude-opus-5-5 (change it: /model)
 ```
-Open the link in any browser, on your phone too: lol can run on a remote machine that has none. Sign in to the router, compare the code, choose what lol may use (everything, or some providers or accounts) and approve. The router makes a key for this machine, and lol saves it. You can change or revoke it in the router's console.
+Sign in to the router, compare the code and approve: lol goes on by itself, there is nothing to paste. The link works in any browser, on your phone too, so lol can run on a remote machine that has none. The page has everything ticked and a key that lasts 90 days; you can leave out providers or accounts, or choose another time, also never. The router makes a key for this machine, and lol saves it. You can change or revoke it in the router's console.
 
-Run the same command again when the key stops working, or to choose other accounts: the provider keeps its name and gets the new key. The old key stays valid on the router until you revoke it there.
+Run the same command again when the key has expired, or to choose other accounts: the provider keeps its name and gets the new key. The old key stays valid on the router until you revoke it there.
 
 A router without this sign-in, such as an older multi-ai-router, is asked for a key instead: create one in its console. To use a key of your own on any router, for example from a variable, write it by hand in `~/.lol/config.toml`:
 ```toml
@@ -96,20 +96,15 @@ key = "$VLLM_API_KEY"   # only if the server was started with --api-key
 Start the server with tool calling on (`vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`), or the model can't use lol's tools. On `localhost` lol starts from the settings local servers need; on another host it learns them from the first request the server refuses.
 
 ## Several providers at once
-Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key ([switch between them](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
+Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key unless you name one of its models ([switch between them, or mix](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
 
 ## Two orgs, two routers
-You work for two orgs, and each pools its accounts behind [a router of its own](#pool-your-subscriptions-and-keys). Give each router a profile in `~/.lol/config.toml`:
-```toml
-[work.router]
-url = "https://router.work.example.com"
-key = "$WORK_ROUTER_KEY"
-
-[personal.router]
-url = "https://router.example.com"
-key = "$PERSONAL_ROUTER_KEY"
+You work for two orgs, and each pools its accounts behind [a router of its own](#pool-your-subscriptions-and-keys). Connect to each under a profile of its own:
+```bash
+lol connect router.work.example.com work
+lol connect router.example.com personal
 ```
-`lol init router.work.example.com` with the name `work.router` writes the first one for you, with a key in the place of the variable.
+Each asks for one approval in the browser and nothing else. By hand it is two tables in `~/.lol/config.toml`, `[work.router]` and `[personal.router]`, each with `url` and `key`.
 
 Then say which one you are on:
 ```
@@ -122,3 +117,9 @@ $ lol use
 It holds for every repo until the next `lol use` or `/model`. lol does not look at whose repo it is in, so switch before you start in the other org's: its code goes to the router in use. The first line of a session names it: `lol · personal.router/claude-opus-5-5 · ~/src/app`.
 
 Going back to a profile brings back the model it had when you left it with `lol use`. A profile new to `lol use` starts on its strongest coding model. `lol use p` is enough when only one profile starts with `p`. A session that is open keeps its model, and so does one you go on with (`lol -c`). For one run, name the model: `lol -m work.router/glm-5.4`.
+
+**Mix them in one task** by saying so. With your main model on `personal`:
+```
+❯ /goal build the import page, workers gpt from work
+```
+Your model plans and decides on the personal router, the workers run on the GPT models of the other one. Any words that name a model do: `gpt from work`, `work/gpt`, `work openrouter hy4 flash`. "Plan with my claude, then work with hy4 flash from work or something like that" is fine too: your Claude is the one you picked with `/model`, and when the other router lacks a model, lol takes the nearest one it has there, never one of another account. It works the same with an OpenRouter key or any other provider beside a router (`kimi k3 from openrouter`). Without such words everything stays in the profile you are on.

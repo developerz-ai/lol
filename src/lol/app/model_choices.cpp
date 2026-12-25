@@ -18,6 +18,11 @@ std::string own_name(std::string_view provider) {
     return std::string{provider.substr(provider.rfind('.') + 1)};
 }
 
+// `openrouter` of the environment is called as one behind a gateway is: OpenRouter.
+std::string shown_name(std::string_view provider) {
+    return std::string{ui::source_name(own_name(provider))};
+}
+
 bool costs_nothing(const provider::ModelInfo& info) {
     return info.pricing && info.pricing->in == 0 && info.pricing->out == 0 && !info.price_varies;
 }
@@ -66,7 +71,7 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                                            const ModelListFacts& facts) {
     std::vector<ui::ModelChoice> out;
     for (const auto& p : listing.providers) {
-        const bool sells = provider::sells_credit(p.url);
+        const auto paid = provider::billing_at(p.url);
         const SourceNames names{listing, facts, p};
         for (const auto& m : p.models) {
             const auto info = facts.info(p.name, m.id).value_or(provider::ModelInfo{});
@@ -79,7 +84,7 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                 .provider = p.name,
                 .model = m.id,
                 .source = source.empty() ? own_name(p.name) : source,
-                .name = source.empty() ? std::string{} : names.of(source),
+                .name = source.empty() ? shown_name(p.name) : names.of(source),
                 .billing = info.billing,
                 .family = agent::model_family(meant),
                 .context = static_cast<std::uint64_t>(std::max<std::int64_t>(info.context, 0)),
@@ -87,8 +92,8 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                 .price_out = info.pricing ? std::optional{info.pricing->out} : std::nullopt,
                 .intel = score ? std::optional{score->value} : std::nullopt,
                 .current = facts.current == p.name + "/" + m.id};
-            if (sells && choice.billing.empty()) {
-                choice.billing = costs_nothing(info) ? "free" : "metered";
+            if (choice.billing.empty()) {
+                choice.billing = paid == "metered" && costs_nothing(info) ? "free" : paid;
             }
             // A router bills by the account: a free model of a metered one costs nothing all the
             // same.
@@ -114,7 +119,8 @@ model_sources(const ModelListing& listing, const ModelListFacts& facts, provider
             out.push_back({.profile = profile_of(p),
                            .provider = p.name,
                            .id = own_name(p.name),
-                           .billing = provider::sells_credit(p.url) ? "metered" : "",
+                           .name = shown_name(p.name),
+                           .billing = std::string{provider::billing_at(p.url)},
                            .state = facts.scrub(account->label)});
             continue;
         }
@@ -129,6 +135,16 @@ model_sources(const ModelListing& listing, const ModelListFacts& facts, provider
                            .state = facts.scrub(ui::source_state(source, now)),
                            .idle = source.accounts > 0 && source.ready == 0});
         }
+    }
+    for (const auto& f : listing.failed) {
+        const bool serves = std::ranges::contains(listing.without_list, f.provider);
+        out.push_back({.profile = f.profile.empty() ? "default" : f.profile,
+                       .provider = f.provider,
+                       .id = own_name(f.provider),
+                       .name = f.provider,
+                       .state = serves ? "has no list of its models" : f.why,
+                       .cut_off = !serves,
+                       .fix = f.fix});
     }
     return out;
 }

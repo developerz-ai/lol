@@ -27,6 +27,10 @@ inline constexpr std::array<std::string_view, 3> kPlaywrightChrome{
 };
 inline constexpr bool kBrowserNeedsRoot = false; // `playwright install` finds all it needs
 
+// Opens a link in the user's browser, and what in the environment says there is a screen for it.
+inline constexpr std::string_view kOpener = "open";
+inline constexpr std::array<const char*, 0> kScreens{}; // a Mac has one
+
 #else
 
 inline constexpr const char* kTmp = "/tmp";
@@ -39,6 +43,9 @@ inline constexpr std::array<std::string_view, 2> kPlaywrightChrome{
     "chrome-linux/chrome",
 };
 inline constexpr bool kBrowserNeedsRoot = true; // the system libraries it links to
+
+inline constexpr std::string_view kOpener = "xdg-open";
+inline constexpr std::array<const char*, 2> kScreens{"WAYLAND_DISPLAY", "DISPLAY"};
 
 #endif
 

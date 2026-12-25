@@ -242,6 +242,8 @@ void ReplDesk::submit(ui::Input input) {
             !std::ranges::contains(session_.command_names(), input.name)) {
             if (input.name == "help") {
                 help();
+            } else if (std::ranges::contains(agent::kClearToo, input.name) && input.text.empty()) {
+                (void)housekeeping("clear", {});
             } else {
                 say(std::format("/{}: no such command (/help lists them)", input.name));
             }
@@ -754,8 +756,10 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
 void ReplDesk::choose_model(const std::string& text) {
     const auto names = text.empty() ? std::vector<std::string>{} : std::vector{text};
     const auto listing = session_.models().list(session_.models().provider_of(text), names);
-    for (const auto& failed : listing.failed) {
-        say(std::format("no model list from {}\nfix: {}", failed.line, failed.fix));
+    if (!text.empty()) { // else each is a row of the list
+        for (const auto& failed : listing.failed) {
+            say(std::format("no model list from {}\nfix: {}", failed.line, failed.fix));
+        }
     }
     // The model, then what stands in for it ("glm 5.1, then openrouter/z-ai/glm-5.1").
     std::expected<std::vector<std::string>, Error> chain;
@@ -823,9 +827,9 @@ void ReplDesk::effort(const std::string& typed) {
     if (!ref) {
         return; // a session has a model: it does not open without one
     }
-    const auto words = effort_words();
-    auto at = std::ranges::find(words, typed, &ui::Command::Word::word) - words.begin();
-    if (typed.empty()) {
+    std::string word = typed;
+    if (word.empty()) {
+        const auto words = effort_words();
         std::vector<ui::Choice::Option> options;
         for (const auto& w : words) {
             options.push_back({.word = w.word, .means = w.means});
@@ -838,51 +842,81 @@ void ReplDesk::effort(const std::string& typed) {
         if (!picked) {
             return;
         }
-        at = static_cast<std::ptrdiff_t>(*picked);
-    } else if (at == std::ssize(words)) {
-        say(std::format("/effort {}: it takes auto, off, low, medium or high", typed));
+        word = words.at(*picked).word;
+    }
+    const auto level = provider::reasoning_from(word);
+    if (!level && word != "auto") {
+        std::string takes;
+        for (const auto& w : effort_words()) {
+            takes += (takes.empty() ? "" : ", ") + w.word;
+        }
+        say(std::format("/effort {}: on {} it takes {}", word, ref->model, takes));
         return;
     }
-    hub.set_effort(at == 0 ? std::nullopt
-                           : std::optional{static_cast<provider::Reasoning>(at - 1)});
-    auto said = at == 0
-                    ? std::format("thinking: auto ({} on {})",
-                                  provider::kReasoningNames.at(
-                                      std::to_underlying(hub.default_effort("main", *ref))),
-                                  ref->model)
-                    : std::format("thinking: {} until you leave lol", words[std::size_t(at)].word);
+    hub.set_effort(level);
+    auto said = level ? std::format("thinking: {} until you leave lol", word)
+                      : std::format("thinking: auto ({} on {})",
+                                    provider::name_of(hub.default_effort("main", *ref)),
+                                    ref->model);
     if (const auto thinks = hub.thinks(*ref); !thinks) {
         said += std::format(" · nobody says that {} can think: no level is sent", ref->model);
     } else if (!*thinks) {
         said += std::format(" · {} does not think: no level is sent", ref->model);
+    } else if (const auto most =
+                   provider::within(level.value_or(provider::Reasoning::off), hub.efforts(*ref));
+               level && most != *level) {
+        said += std::format(
+            " · {} is not known to take that: it gets {}", ref->model, provider::name_of(most));
     }
     say(said);
 }
 
 std::vector<ui::Command::Word> ReplDesk::effort_words() const {
+    using Level = provider::Reasoning;
     const auto ref = split_ref(session_.model());
     if (!ref) {
         return {};
     }
     const auto& hub = session_.hub();
-    const auto name = [](provider::Reasoning level) {
-        return std::string{provider::kReasoningNames.at(std::to_underlying(level))};
+    auto levels = hub.efforts(*ref);
+    if (levels.empty()) {
+        levels = {Level::low, Level::medium, Level::high};
+    }
+    levels.insert(levels.begin(), Level::off);
+    const auto means = [](Level level) -> std::string_view {
+        switch (level) {
+        case Level::off:
+            return "no thinking: the fastest and cheapest";
+        case Level::low:
+            return "a little thinking";
+        case Level::medium:
+            return "more thinking";
+        case Level::high:
+            return "a lot of thinking: slower, and costs more";
+        case Level::xhigh:
+            return "still more, for long hard work: slow and dear";
+        case Level::max:
+            break;
+        }
+        return "all it can: the slowest and dearest by far";
     };
-    const std::string rest = ", for main and the workers until you leave lol";
     std::vector<ui::Command::Word> words{
         {.word = "auto",
          .means = std::format("the default: {} on {}, more for judges",
-                              name(hub.default_effort("main", *ref)),
-                              ref->model)},
-        {.word = name(provider::Reasoning::off),
-         .means = "no thinking: the fastest and cheapest" + rest},
-        {.word = name(provider::Reasoning::low), .means = "a little thinking" + rest},
-        {.word = name(provider::Reasoning::medium), .means = "more thinking" + rest},
-        {.word = name(provider::Reasoning::high),
-         .means = "the most thinking: slower, and costs more" + rest},
-    };
+                              provider::name_of(hub.default_effort("main", *ref)),
+                              ref->model)}};
+    // Set on another model, a level this one lacks shows as what it gets: the next one it has.
     const auto now = hub.effort();
-    words[now ? std::to_underlying(*now) + 1UZ : 0].now = true;
+    const auto gets =
+        now ? std::ranges::lower_bound(levels, provider::within(*now, levels)) : levels.end();
+    const auto at =
+        now ? std::min(gets - levels.begin(), std::ssize(levels) - 1) + 1 : std::ptrdiff_t{0};
+    for (const auto level : levels) {
+        words.push_back({.word = std::string{provider::name_of(level)},
+                         .means = std::format("{}, for main and the workers until you leave lol",
+                                              means(level))});
+    }
+    words.at(static_cast<std::size_t>(at)).now = true;
     return words;
 }
 
@@ -1460,7 +1494,7 @@ void ReplDesk::tick() {
     const auto main = split_ref(session_.model());
     if (const auto set = session_.hub().effort();
         set && main && session_.hub().thinks(*main) == true) {
-        view.effort = provider::kReasoningNames.at(std::to_underlying(*set));
+        view.effort = provider::name_of(*set);
     }
     // The live staff, main first: what an idle REPL or a run before its first agent shows.
     std::vector<std::string> staff_models;

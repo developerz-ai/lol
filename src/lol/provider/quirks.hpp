@@ -24,8 +24,8 @@ enum class ThinkingFormat : std::uint8_t {
     qwen,            // "enable_thinking": true (DashScope)
 };
 
-// The effort words a model takes; lol asks for low, medium or high. A level it does not know is a
-// 400, and one it is not told is its own default, the dearest there is (z.ai and Kimi: max).
+// The effort words a model takes up to high (over it: Quirks::over_high). A level it does not know
+// is a 400, and one it is not told is its own default, the dearest there is (z.ai and Kimi: max).
 enum class Efforts : std::uint8_t {
     low_medium_high, // as asked
     low_high,        // no medium: it goes as high (z.ai, DeepSeek, Kimi: low, high, max)
@@ -37,6 +37,7 @@ struct Quirks {
     ThinkingFormat thinking = ThinkingFormat::openai;
     Efforts efforts = Efforts::low_medium_high;
     bool effort_none = false;       // effort "none" turns thinking off; else "low" is least
+    bool over_high = true;          // xhigh and max, where the model list names them
     bool developer_role = false;    // system prompt as role "developer"
     bool usage_in_streaming = true; // stream_options.include_usage
     bool non_null_assistant_content = false;  // "" instead of null on tool-call-only turns
@@ -106,6 +107,9 @@ enum class ThinkingForm : std::uint8_t {
 // one lol did not send teaches nothing. Returns true when something changed, so the caller may
 // retry once with the new set.
 [[nodiscard]] bool learn_from_400(std::string_view body, std::string_view sent, Quirks& quirks);
+
+// This 400 refuses the level over `high` that `sent`, a request in any format, asked for.
+[[nodiscard]] bool refuses_level(std::string_view body, std::string_view sent);
 
 [[nodiscard]] boost::json::value to_json(const Quirks& quirks);
 

@@ -31,7 +31,7 @@ constexpr std::array kOwn{
         "model",
         "[name]",
         "pick the model; alone: the list, by subscription and API"},
-    Own{Group::model, "effort", "[level]", "how much it thinks: auto, off, low, medium or high"},
+    Own{Group::model, "effort", "[level]", "how much it thinks: auto, or from off to max"},
     Own{Group::session, "resume", "[n]", "go on with an earlier session"},
     Own{Group::session, "status", "", "how far the run is"},
     Own{Group::session, "help", "", "every command, and the keys"},

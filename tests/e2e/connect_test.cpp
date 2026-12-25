@@ -1,5 +1,7 @@
 // `lol init <url>` with the real binary against a router that signs in (decision 026): with nobody
 // at a terminal, and with a Ctrl-C or a hangup while it waits.
+#include "lol/os/places.hpp"
+
 #include "support/fake_provider.hpp"
 #include "support/lol.hpp"
 #include "support/temp_dir.hpp"
@@ -10,12 +12,14 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -114,6 +118,68 @@ TEST_CASE("e2e: lol init <url> signs in to a router without a terminal", "[e2e]"
     CHECK(used->out.contains("local/glm-5.4"));
 }
 
+TEST_CASE("e2e: lol connect <url> <profile> asks nothing, on a terminal too", "[e2e]") {
+    const Router work{true};
+    const Router home{true};
+    const TempDir cwd{"connect"};
+    LolWorld world{work.server->base_url()};
+    world.set("ANTHROPIC_API_KEY=");
+    for (const auto& [router, profile] : {std::pair{&work, "work"}, std::pair{&home, "home"}}) {
+        auto lol = world.start(
+            cwd.path(), {"connect", router->server->base_url() + "/", profile}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        const auto exit = lol->wait(30s); // nothing is typed
+        INFO(lol->out());
+        REQUIRE(exit.has_value());
+        CHECK(exit.value_or(Exit{}).code == 0);
+        CHECK(lol->out().contains("in any browser")); // no screen here, so none is opened
+    }
+    const auto saved = text_of(world.home() / ".lol" / "config.toml");
+    CHECK(saved.contains("[work.router]"));
+    CHECK(saved.contains("[home.router]"));
+    const auto listed = world.run(cwd.path(), {"models"});
+    REQUIRE(listed.has_value());
+    CHECK(listed->out == "work.router/glm-5.4\nhome.router/glm-5.4\n");
+    const auto used = world.run(cwd.path(), {"use"}); // the first one's model is the default
+    REQUIRE(used.has_value());
+    CHECK(used->out.contains("* work"));
+}
+
+TEST_CASE("e2e: lol connect opens the browser where there is a screen", "[e2e]") {
+    const Router router{true};
+    const TempDir cwd{"connect"};
+    LolWorld world{router.server->base_url()};
+    const auto bin = world.home() / "bin";
+    const auto opened = world.home() / "opened";
+    std::filesystem::create_directories(bin);
+    const auto opener = bin / lol::os::kOpener;
+    std::ofstream(opener) << "#!/bin/sh\nprintf '%s' \"$#:$1\" > '" << opened.string() << "'\n";
+    std::filesystem::permissions(opener, std::filesystem::perms::owner_all);
+    world.path_first(bin);
+    world.set("DISPLAY=:0");
+    const auto link = router.server->base_url() + "/connect?code=WDJB-MJHT";
+    SECTION("here") {
+        auto lol =
+            world.start(cwd.path(), {"connect", router.server->base_url(), "work"}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        const auto exit = lol->wait(30s);
+        INFO(lol->out());
+        CHECK(exit.value_or(Exit{.code = -1}).code == 0);
+        CHECK(lol->out().contains("your browser opens"));
+        CHECK(lol->out().contains(link)); // all the same: it may be another browser's
+        CHECK(text_of(opened) == "1:" + link);
+    }
+    SECTION("over ssh there is nobody to see it") {
+        world.set("SSH_CONNECTION=192.0.2.1 5 192.0.2.2 22");
+        auto lol =
+            world.start(cwd.path(), {"connect", router.server->base_url(), "work"}, /*pty=*/true);
+        REQUIRE(lol.has_value());
+        CHECK(lol->wait(30s).value_or(Exit{.code = -1}).code == 0);
+        CHECK(lol->out().contains("in any browser"));
+        CHECK_FALSE(std::filesystem::exists(opened));
+    }
+}
+
 TEST_CASE("e2e: Ctrl-C while lol init waits for a sign-in says so and saves nothing", "[e2e]") {
     const Router router{false};
     const TempDir cwd{"connect"};
@@ -129,8 +195,8 @@ TEST_CASE("e2e: Ctrl-C while lol init waits for a sign-in says so and saves noth
     INFO(lol->out());
     REQUIRE(exit.has_value());
     CHECK(exit.value_or(Exit{}).code == 1);
-    CHECK(lol->out().contains("\nlol: init cancelled; nothing saved"));
-    CHECK(lol->out().contains("fix: lol init " + router.server->base_url()));
+    CHECK(lol->out().contains("\nlol: sign-in cancelled; nothing saved"));
+    CHECK(lol->out().contains("fix: lol connect " + router.server->base_url()));
     CHECK_FALSE(std::filesystem::exists(world.home() / ".lol" / "config.toml"));
 }
 

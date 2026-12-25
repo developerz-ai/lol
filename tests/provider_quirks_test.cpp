@@ -267,6 +267,28 @@ TEST_CASE("learn_from_400: a level the model does not take, a mark a server cann
     CHECK(q.efforts == Efforts::low_high);
     CHECK(q.thinking == ThinkingFormat::openai); // still told how much to think
 
+    // The list named a level that whoever answers does not take: high is the most from then on.
+    Quirks top;
+    const std::string_view refusal =
+        R"({"error":{"message":"Unsupported value: 'xhigh' is not supported with this model."}})";
+    CHECK_FALSE(learn_from_400(refusal, medium, top)); // not what was sent
+    // Failure first: a context that is full switched `max` off, by its "maximum" and "max_tokens".
+    const std::string_view most = R"({"model":"m","reasoning_effort":"max","max_tokens":9})";
+    for (const std::string_view full :
+         {R"({"error":{"message":"This endpoint's maximum context length is 200000 tokens"}})",
+          R"({"error":{"message":"the request is too long: lower max_tokens"}})"}) {
+        CHECK_FALSE(refuses_level(full, most));
+        (void)learn_from_400(full, most, top);
+        CHECK(top.over_high);
+    }
+    CHECK(
+        refuses_level(R"({"error":{"message":"effort: \"max\" is not one of low, high"}})", most));
+    CHECK(refuses_level(R"({"error":{"message":"output_config.effort: 'max' is not supported"}})",
+                        R"({"output_config":{"effort":"max"}})"));
+    CHECK(learn_from_400(refusal, R"({"model":"m","reasoning_effort":"xhigh"})", top));
+    CHECK_FALSE(top.over_high);
+    CHECK(top.thinking == ThinkingFormat::openai);
+
     // The parameter itself, refused by an older GLM: only thinking on or off is left.
     auto zai = quirks_for_host("api.z.ai");
     CHECK(learn_from_400(R"({"error":{"message":"Unknown parameter: reasoning_effort"}})",

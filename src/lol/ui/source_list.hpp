@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-// The first level of `/model`: whose accounts there are, over all profiles, how each is paid and
-// how it stands. Pure (docs/idea/10-ui.md § The model list).
+// The first level of `/model`: whose accounts there are, over all profiles, in groups by how they
+// are paid, and how each stands. Pure (docs/idea/10-ui.md § The model list).
 namespace lol::ui {
 
 class SourceList {
@@ -25,10 +25,13 @@ public:
         std::vector<std::size_t> models{}; // indices into the models given
         bool idle = false;
         bool current = false; // has the model in use
+        bool cut_off = false; // Source::cut_off
+        std::string fix{};
     };
 
-    // Profiles in the order they come; in one what is paid first, and of these who can serve now
-    // first, then by name. A source without models is in it when `sources` says how it stands.
+    // What is paid for already first, then what each token costs, then free; what gave no list
+    // last. In a group who can serve now first, then the profiles in the order they come, then by
+    // name. A source without models is in it when `sources` says how it stands.
     SourceList(std::span<const ModelChoice> models, std::span<const Source> sources);
 
     [[nodiscard]] std::span<const Row> rows() const noexcept { return rows_; }
@@ -38,8 +41,8 @@ public:
     // The source of the model in use, else the first.
     [[nodiscard]] std::size_t current() const noexcept;
 
-    // `head`, then at most `max_rows` rows around the marked one, under their profiles when there
-    // are several.
+    // `head`, then at most `max_rows` rows around the marked one, each group under its heading;
+    // beside the names their profiles, when there are several.
     [[nodiscard]] std::vector<std::string> render(std::string head,
                                                   std::size_t marked,
                                                   std::size_t width,

@@ -1,9 +1,15 @@
 #include "lol/app/connect.hpp"
 
 #include "lol/net/url.hpp"
+#include "lol/os/places.hpp"
+#include "lol/proc/spawn.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/error.hpp"
+#include "lol/tools/process.hpp"
 #include "lol/version.hpp"
+
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <boost/asio/cancel_after.hpp>
 #include <boost/asio/cancellation_state.hpp>
@@ -22,12 +28,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <format>
 #include <initializer_list>
 #include <span>
 #include <utility>
+#include <vector>
+
+extern char**
+    environ; // NOLINT(readability-redundant-declaration): POSIX, not in <unistd.h> on all libcs
 
 namespace lol::app {
 
@@ -51,6 +63,7 @@ constexpr seconds kUsualInterval{5}; // the RFC's, when the server names none
 constexpr seconds kMaxInterval{60};
 constexpr seconds kSlowDown{5};
 constexpr seconds kMaxLifetime{30 * 60};
+constexpr seconds kLongestKey{std::chrono::years{100}};
 
 // The awaiting coroutine was cancelled: its next wait would throw.
 bool is_stopped(const asio::cancellation_state& state) {
@@ -193,7 +206,7 @@ NoKey ended(NoKey::End end, std::string why) {
 }
 
 NoKey stopped() {
-    return ended(NoKey::End::stopped, "init cancelled");
+    return ended(NoKey::End::stopped, "sign-in cancelled");
 }
 
 // The answer to the start of a sign-in.
@@ -304,11 +317,12 @@ find_sign_in(provider::Transport& transport,
         }
         if (there->origin() != url->origin()) {
             const auto other = shown_origin(*there);
-            co_return std::unexpected(NoList{
-                .why = std::format("its sign-in is at {}, not at {}", other, out.origin),
-                .look = std::format("if that is the router's own address: {}", init_command(other)),
-                .change = {},
-                .key = false});
+            co_return std::unexpected(
+                NoList{.why = std::format("its sign-in is at {}, not at {}", other, out.origin),
+                       .look = std::format("if that is the router's own address: {}",
+                                           connect_command(other, provider.profile)),
+                       .change = {},
+                       .key = false});
         }
     }
     co_return out;
@@ -320,12 +334,16 @@ sign_in(provider::Transport& transport,
         DeviceGrant grant,
         std::string machine,
         std::function<void(std::string_view line)> say,
-        std::chrono::milliseconds answer_within) {
+        std::chrono::milliseconds answer_within,
+        std::function<bool(const std::string& link)> open) {
     const auto client = std::format("lol {}", kVersion).substr(0, kMaxName);
     machine.resize(std::min(machine.size(), kMaxName));
-    auto start =
-        form_post(grant.device_url,
-                  {{"client_id", kClientId}, {"client_name", client}, {"device_name", machine}});
+    grant.profile.resize(std::min(grant.profile.size(), kMaxName));
+    auto start = form_post(grant.device_url,
+                           {{"client_id", kClientId},
+                            {"client_name", client},
+                            {"device_name", machine},
+                            {"profile", grant.profile}}); // empty: none, as if left out
     const auto started = co_await exchange(transport, std::move(start), answer_within);
     if (!started) {
         co_return std::unexpected(started.error().code == net::Code::cancelled
@@ -339,7 +357,10 @@ sign_in(provider::Transport& transport,
     if (!pending) {
         co_return std::unexpected(failed(grant, pending.error()));
     }
-    say("  sign in to let lol in:");
+    // good_link() let it through: one word of plain ASCII that starts with http.
+    say(open && open(pending->link) ? "  your browser opens; sign in and approve, here or on any "
+                                      "other machine:"
+                                    : "  sign in to let lol in, in any browser:");
     say("    " + pending->link);
     say(std::format("  {} {} · valid for {} · waiting…",
                     pending->code_in_link ? "the page shows the code" : "type this code there:",
@@ -379,6 +400,11 @@ sign_in(provider::Transport& transport,
                 if (!good_key(key)) {
                     co_return std::unexpected(failed(grant, "its answer holds no usable key"));
                 }
+                if (const auto lasts = seconds_at(body, "expires_in", kLongestKey);
+                    lasts > seconds{0}) { // else it works until it is revoked
+                    say(std::format("  signed in · the key works until {:%d %b %Y}",
+                                    std::chrono::floor<std::chrono::days>(clock.now() + lasts)));
+                }
                 co_return key;
             }
             if (why == "access_denied") {
@@ -406,6 +432,39 @@ sign_in(provider::Transport& transport,
               trouble.empty()
                   ? std::string{"the code expired before anybody signed in"}
                   : std::format("the code expired; {} last said: {}", grant.origin, trouble)));
+}
+
+bool open_in_browser(const std::string& link) {
+    // NOLINTBEGIN(concurrency-mt-unsafe): nothing in lol writes the environment
+    const auto is_set = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value != nullptr && *value != '\0';
+    };
+    // NOLINTEND(concurrency-mt-unsafe)
+    if (::isatty(STDIN_FILENO) == 0 || is_set("SSH_CONNECTION") || is_set("SSH_TTY") ||
+        (!os::kScreens.empty() && std::ranges::none_of(os::kScreens, is_set))) {
+        return false;
+    }
+    const auto opener = tools::find_program(os::kOpener);
+    if (opener.empty()) {
+        return false;
+    }
+    std::vector<std::string> env;
+    for (char* const* var = environ; *var != nullptr; ++var) {
+        env.emplace_back(*var);
+    }
+    // The shell puts it in the background and ends: the browser it may start outlives lol.
+    const auto shell = proc::spawn({.exe = "/bin/sh",
+                                    .argv = {"sh", "-c", R"("$0" "$1" &)", opener.string(), link},
+                                    .env = std::move(env)},
+                                   {});
+    if (!shell) {
+        return false;
+    }
+    int status = 0;
+    while (::waitpid(*shell, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 } // namespace lol::app

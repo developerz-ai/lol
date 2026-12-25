@@ -508,9 +508,21 @@ std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view
                          .guessed = true};
         }
     }
-    return resolver_.resolve(name).transform([&](const std::string& ref) {
-        return Named{.ref = ref, .how = std::format("{} → {}", name, ref)};
-    });
+    auto found = resolver_.resolve(name);
+    if (found) {
+        return Named{.ref = *found, .how = std::format("{} → {}", name, *found)};
+    }
+    // "hy4 flash or something like that": main takes one of these, and none is its guess then.
+    auto near = resolver_.near(name);
+    if (!near.empty()) {
+        found.error() += "; near it:";
+        const std::scoped_lock lock(mu_);
+        for (auto& ref : near) {
+            found.error() += " " + ref;
+            guesses_.push_back(std::move(ref));
+        }
+    }
+    return std::unexpected(std::move(found.error()));
 }
 
 boost::asio::awaitable<void> StaffBoard::read_lists_for(std::string names) const {

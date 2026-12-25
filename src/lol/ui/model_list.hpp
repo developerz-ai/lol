@@ -42,6 +42,8 @@ struct Source {
     std::string billing{}; // of its blocks the one that shows the state; without it all do
     std::string state{};   // source_state()
     bool idle = false;     // none of its accounts serves now; `state` says why
+    bool cut_off = false;  // it gave no list of its models; `state` says why, `fix` what cures it
+    std::string fix{};
 };
 
 // NOLINTEND(readability-redundant-member-init)

@@ -32,6 +32,9 @@ namespace lol::app {
 struct FailedList {
     std::string line; // `name: why`
     std::string fix;
+    std::string provider{};
+    std::string profile{};
+    std::string why{};
 };
 
 // What the configured providers serve, as of the last refresh.
@@ -51,8 +54,9 @@ public:
     // `hub` names the configured providers; it outlives the resolver.
     explicit CatalogResolver(const ModelHub& hub) : hub_(hub) {}
 
-    // What names other than full refs are matched against; ties go to `profile`.
-    void use(std::vector<config::CatalogProvider> catalog, std::string profile);
+    // What names other than full refs are matched against; ties go to `main`, the model in use,
+    // then to `profile`, its own.
+    void use(ModelListing listing, std::string profile, std::string main);
 
     // How find() reads them. Set once, before any agent asks.
     void refresh_with(Refresh refresh) { refresh_ = std::move(refresh); }
@@ -63,13 +67,16 @@ public:
     // The same, with the catalogs read first when none so far has the name.
     [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
     find(std::string ref) const override;
+    [[nodiscard]] bool may_run_on(const std::string& ref, std::string_view name) const override;
+    [[nodiscard]] std::vector<std::string> near(std::string_view ref) const override;
 
 private:
     const ModelHub& hub_;
     Refresh refresh_;
     mutable std::mutex mutex_; // agents resolve from their own strands
-    std::vector<config::CatalogProvider> catalog_;
+    ModelListing listing_;
     std::string profile_;
+    std::string main_;
 };
 
 struct ModelsDeps {
@@ -124,7 +131,7 @@ public:
     // "a, then b" (decision 016) → [a's ref, b's ref]; one name → one ref. Changes nothing: the
     // caller switches to the first, and only then calls use_chain.
     [[nodiscard]] std::expected<std::vector<std::string>, Error>
-    match_chain(std::string_view text, const ModelListing& listing) const;
+    match_chain(std::string_view text, const ModelListing& listing, bool of_a_file = false) const;
     // The rest of `refs` stand in for the first, for this lol process (replacing its list); one
     // ref changes nothing. The config's [fallback] is what lasts.
     [[nodiscard]] std::expected<void, Error> use_chain(std::span<const std::string> refs);

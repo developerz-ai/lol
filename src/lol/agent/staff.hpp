@@ -82,6 +82,18 @@ public:
     find(std::string ref) const {
         co_return resolve(ref);
     }
+
+    // A file's `model: <name>` may run on `ref`: it stays with the user's accounts in use, or the
+    // name says whose it is. What the user types may always.
+    [[nodiscard]] virtual bool may_run_on(const std::string& /*ref*/,
+                                          std::string_view /*name*/) const {
+        return true;
+    }
+
+    // Full refs of what `ref`, which matches nothing, may have meant; the nearest first.
+    [[nodiscard]] virtual std::vector<std::string> near(std::string_view /*ref*/) const {
+        return {};
+    }
 };
 
 // Every name in a `model` argument, the mix first, then the fallbacks.

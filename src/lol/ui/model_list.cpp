@@ -92,13 +92,14 @@ std::string price_text(const ModelChoice& m) {
     const auto one = [](const std::optional<double>& usd) {
         return usd ? show::price(*usd) : std::string{"?"};
     };
-    const bool known = m.price_in || m.price_out;
-    if (m.billing == "free" || (known && m.price_in.value_or(0) + m.price_out.value_or(0) <= 0 &&
-                                m.billing != "subscription")) {
+    const bool plan = m.billing == "subscription";
+    const bool nothing = m.price_in.value_or(0) + m.price_out.value_or(0) <= 0;
+    const bool known = (m.price_in || m.price_out) && !(plan && nothing);
+    if (m.billing == "free" || (known && nothing)) {
         return "free";
     }
     auto price = known ? one(m.price_in) + " / " + one(m.price_out) : std::string{};
-    if (m.billing != "subscription") {
+    if (!plan) {
         return price;
     }
     // What the tokens would cost elsewhere: in brackets, so nobody reads it as the bill.

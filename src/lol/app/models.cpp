@@ -5,6 +5,7 @@
 #include "lol/app/within.hpp"
 #include "lol/net/proxy.hpp"
 #include "lol/tools/near.hpp"
+#include "lol/ui/sources.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/strand.hpp>
@@ -53,6 +54,12 @@ std::vector<std::string> words_of(std::string_view name) {
     return out;
 }
 
+// `name` is one of `words`, whatever the case.
+bool near_word(const std::vector<std::string>& words, std::string_view name) {
+    return std::ranges::any_of(
+        words, [&](const auto& word) { return tools::near_distance(word, name, 0).has_value(); });
+}
+
 // The model that `typed`, which matches none, was likely meant to be: each of its words as a listed
 // id spells the nearest one, "opsu" as "opus". Empty when a word is like none.
 std::string meant(std::string_view typed,
@@ -82,12 +89,25 @@ std::string meant(std::string_view typed,
     return found ? found->ref() : std::string{};
 }
 
+// `openai-oauth`, and `ChatGPT` as people and `/model` call it.
+std::vector<std::string> names_of(const std::string& source) {
+    if (source.empty()) {
+        return {};
+    }
+    std::vector<std::string> names{source};
+    if (const auto known = ui::source_name(source); known != source) {
+        names.emplace_back(known);
+    }
+    return names;
+}
+
 } // namespace
 
-void CatalogResolver::use(std::vector<config::CatalogProvider> catalog, std::string profile) {
+void CatalogResolver::use(ModelListing listing, std::string profile, std::string main) {
     const std::scoped_lock lock(mutex_);
-    catalog_ = std::move(catalog);
+    listing_ = std::move(listing);
     profile_ = std::move(profile);
+    main_ = std::move(main);
 }
 
 std::expected<std::string, std::string> CatalogResolver::resolve(std::string_view ref) const {
@@ -97,11 +117,37 @@ std::expected<std::string, std::string> CatalogResolver::resolve(std::string_vie
         return std::string{ref};
     }
     const std::scoped_lock lock(mutex_);
-    auto found = config::resolve(ref, catalog_, profile_);
+    auto found = config::resolve(ref, listing_.providers, profile_, main_);
     if (!found) {
-        return std::unexpected(found.error().message);
+        auto why = std::move(found.error().message);
+        const auto said = words_of(ref);
+        for (const auto& failed : listing_.failed) { // "from work", and work gave no list
+            const auto names = words_of(failed.profile.empty() ? failed.provider : failed.profile);
+            if (std::ranges::any_of(names, [&](const auto& n) { return near_word(said, n); })) {
+                why += std::format("; no list from {}, fix: {}", failed.line, failed.fix);
+            }
+        }
+        return std::unexpected(std::move(why));
     }
     return found->ref();
+}
+
+bool CatalogResolver::may_run_on(const std::string& ref, std::string_view name) const {
+    const auto found = split_ref(ref);
+    const std::scoped_lock lock(mutex_);
+    return !found || config::may_run_on({.provider = found->provider, .model = found->model},
+                                        name,
+                                        listing_.providers,
+                                        profile_);
+}
+
+std::vector<std::string> CatalogResolver::near(std::string_view ref) const {
+    const std::scoped_lock lock(mutex_);
+    std::vector<std::string> out;
+    for (const auto& model : config::near(ref, listing_.providers, profile_)) {
+        out.push_back(model.ref());
+    }
+    return out;
 }
 
 asio::awaitable<std::expected<std::string, std::string>>
@@ -152,14 +198,21 @@ ModelListing Models::list_once(std::string_view only) {
             const auto proxy = net::ProxyConfig::from_env(std::getenv);
             const auto none = no_list(p, std::move(models.error()), proxy);
             out.failed.push_back({.line = scrubber_->scrub(std::format("{}: {}", p.name, none.why)),
-                                  .fix = scrubber_->scrub(none.fix())});
+                                  .fix = scrubber_->scrub(none.fix()),
+                                  .provider = p.name,
+                                  .profile = p.profile,
+                                  .why = scrubber_->scrub(none.why)});
             log::warn("listing {}", out.failed.back().line);
             continue;
         }
         config::CatalogProvider cp{
             .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
+        const auto paid = provider::billing_at(p.url);
         for (const auto& m : *models) {
-            cp.models.push_back(config::CatalogModel{.id = m.id, .created = m.created});
+            cp.models.push_back({.id = m.id,
+                                 .created = m.created,
+                                 .sold_as = names_of(m.source),
+                                 .billing = m.billing.empty() ? std::string{paid} : m.billing});
         }
         out.providers.push_back(std::move(cp));
     }
@@ -279,7 +332,7 @@ asio::awaitable<void> Models::read_catalogs(Models& m, std::vector<std::string> 
     // On a strand for the same reason as ProcessShell::run: an Esc reaches it there.
     auto listing = co_await asio::co_spawn(
         asio::make_strand(m.blocking_), list_on_pool(m, std::move(names)), asio::use_awaitable);
-    m.resolver_.use(std::move(listing.providers), m.profile_in_use());
+    m.resolver_.use(std::move(listing), m.profile_in_use(), m.main_model_());
 }
 
 asio::awaitable<ModelListing> Models::list_on_pool(Models& m, std::vector<std::string> wanted) {
@@ -287,12 +340,21 @@ asio::awaitable<ModelListing> Models::list_on_pool(Models& m, std::vector<std::s
 }
 
 std::expected<std::vector<std::string>, Error>
-Models::match_chain(std::string_view text, const ModelListing& listing) const {
+Models::match_chain(std::string_view text, const ModelListing& listing, bool of_a_file) const {
     std::vector<std::string> refs;
     for (const auto name : split_chain(text)) {
         auto ref = match(name, listing);
         if (!ref) {
             return std::unexpected(std::move(ref.error()));
+        }
+        const auto found = split_ref(*ref);
+        if (of_a_file && found &&
+            !config::may_run_on({.provider = found->provider, .model = found->model},
+                                name,
+                                listing.providers,
+                                profile_in_use())) {
+            return std::unexpected(config_error(
+                std::format("{} is in another profile, {}", name, *ref), "name it in full"));
         }
         refs.push_back(std::move(*ref));
     }
@@ -344,7 +406,12 @@ std::expected<std::string, Error> Models::match(std::string_view text,
             fix = "try again, or name it in full: lol -m <provider>/<model>";
         } else {
             const auto name = provider.empty() ? text : text.substr(provider.size() + 1);
-            if (const auto near = meant(name, listing.providers, profile_in_use()); !near.empty()) {
+            auto near = meant(name, listing.providers, profile_in_use());
+            if (near.empty()) {
+                const auto close = config::near(text, listing.providers, profile_in_use(), 1);
+                near = close.empty() ? std::string{} : close.front().ref();
+            }
+            if (!near.empty()) {
                 message += std::format(": did you mean {}?", near);
             }
         }

@@ -1,6 +1,7 @@
 #include "lol/provider/quirks.hpp"
 
 #include "lol/provider/json_util.hpp"
+#include "lol/provider/reasoning.hpp"
 
 #include <boost/json/parse.hpp>
 
@@ -21,8 +22,9 @@ struct BoolField {
     bool Quirks::* member;
 };
 
-constexpr std::array<BoolField, 18> kBoolFields{{
+constexpr std::array<BoolField, 19> kBoolFields{{
     {"effort_none", &Quirks::effort_none},
+    {"over_high", &Quirks::over_high},
     {"developer_role", &Quirks::developer_role},
     {"usage_in_streaming", &Quirks::usage_in_streaming},
     {"non_null_assistant_content", &Quirks::non_null_assistant_content},
@@ -157,9 +159,29 @@ std::string_view sent_effort(const boost::json::value& request) {
     if (o == nullptr) {
         return {};
     }
-    const auto* reasoning = json::object_at(*o, "reasoning");
-    return reasoning != nullptr ? json::string_at(*reasoning, "effort")
-                                : json::string_at(*o, "reasoning_effort");
+    for (const auto* holder : {"reasoning", "output_config"}) { // the latter is Anthropic's
+        if (const auto* in = json::object_at(*o, holder)) {
+            return json::string_at(*in, "effort");
+        }
+    }
+    return json::string_at(*o, "reasoning_effort");
+}
+
+// `word` in quotes: 'max', "max" (also as JSON has it), `max`. "Maximum context length" is not it.
+bool quotes(std::string_view body, std::string_view word) {
+    for (auto at = body.find(word); at != body.npos; at = body.find(word, at + 1)) {
+        const auto after = at + word.size();
+        if (at > 0 && std::string_view{"'\"`"}.contains(body[at - 1]) && after < body.size() &&
+            std::string_view{"'\"`\\"}.contains(body[after])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool refused_level(std::string_view body, const boost::json::value& request) {
+    const auto level = reasoning_from(sent_effort(request));
+    return level > Reasoning::high && quotes(body, name_of(*level));
 }
 
 // A bridge assistant turn between tool results and the next user turn: Mistral ("Unexpected role
@@ -368,6 +390,12 @@ Quirks quirks_for_model(Quirks quirks, std::string_view host, std::string_view m
     return quirks;
 }
 
+bool refuses_level(std::string_view body, std::string_view sent) {
+    boost::system::error_code ec;
+    const auto request = boost::json::parse(sent, ec);
+    return !ec && refused_level(body, request);
+}
+
 bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& quirks) {
     const std::string body = lower(raw_body);
     // The parameter as a key (or a role) of what was sent, never a word inside its text.
@@ -410,6 +438,12 @@ bool learn_from_400(std::string_view raw_body, std::string_view sent, Quirks& qu
     if (quirks.effort_none && !ec && sent_effort(request) == "none" &&
         (mentions(body, "reasoning") || mentions(body, "effort"))) {
         quirks.effort_none = false;
+        return true;
+    }
+    // "Unsupported value: 'xhigh' is not supported with …": who answers takes less than the list
+    // says of the model.
+    if (quirks.over_high && !ec && refused_level(body, request)) {
+        quirks.over_high = false;
         return true;
     }
     if (!names_a_bad_parameter(body)) {

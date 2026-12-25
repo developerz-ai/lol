@@ -48,6 +48,9 @@ struct SourceFacts {
 // How a billing class is called: `subscription`, `API` for metered, `free`; any other as it is.
 [[nodiscard]] std::string_view billing_word(std::string_view billing) noexcept;
 
+// The heading of what is billed so: `subscriptions`, else billing_word().
+[[nodiscard]] std::string_view billing_title(std::string_view billing) noexcept;
+
 // Where it stands in a list: what is paid for already, then what each token costs, then free.
 [[nodiscard]] int billing_rank(std::string_view billing) noexcept;
 

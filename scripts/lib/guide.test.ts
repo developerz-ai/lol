@@ -26,6 +26,7 @@ const commandsHpp = read('src/lol/agent/commands.hpp');
 const slash = new Set([
   ...quoted(commandsHpp, 'kRunCommands{'),
   ...quoted(commandsHpp, 'kHousekeeping{'),
+  ...quoted(commandsHpp, 'kClearToo{'),
   // A repo's own command named like one of lol's is `/l<name>`, l for local (agent/imports.cpp).
   ...(read('src/lol/agent/imports.cpp').includes('.name.insert(0, "l")')
     ? quoted(commandsHpp, 'kRunCommands{').map((n) => `l${n}`)

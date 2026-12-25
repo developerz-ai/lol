@@ -127,6 +127,12 @@ std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
     case Reasoning::high:
         budget = 24576;
         break;
+    case Reasoning::xhigh: // of 32k: more than `high`, with room for a long edit
+        budget = max_tokens / 6 * 5;
+        break;
+    case Reasoning::max:
+        budget = max_tokens / 8 * 7;
+        break;
     case Reasoning::off:
         return 0;
     }
@@ -202,7 +208,8 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     // other model thinks at its own level unless told one, so it is told the least.
     const bool least =
         request.reasoning == Reasoning::off && request.reasons && !detail::is_claude(model);
-    const auto reasoning = least ? Reasoning::low : request.reasoning;
+    const auto most = endpoint.quirks.over_high ? Reasoning::max : Reasoning::high;
+    const auto reasoning = least ? Reasoning::low : std::min(request.reasoning, most);
     if (thinking_form(endpoint, request) == ThinkingForm::adaptive) {
         if (const auto level = detail::effort(reasoning); !level.empty()) {
             body["thinking"] = {{"type", "adaptive"}};

@@ -31,8 +31,8 @@ no_list(const config::Provider& provider, provider::Error error, const net::Prox
 // Scheme, host and port, as one would type them: the scheme's own port left out.
 [[nodiscard]] std::string shown_origin(const net::Url& url);
 
-// The command that gives the provider at `url` a new key: `lol init https://router.example.com`.
-// Without what the url may hold of a credential (userinfo, query).
-[[nodiscard]] std::string init_command(std::string_view url);
+// The command that gives the provider at `url` a new key: `lol connect https://router.example.com
+// work`. Without what the url may hold of a credential (userinfo, query).
+[[nodiscard]] std::string connect_command(std::string_view url, std::string_view profile = {});
 
 } // namespace lol::app

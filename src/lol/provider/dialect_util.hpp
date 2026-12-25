@@ -63,17 +63,7 @@ inline void malformed(std::string_view data, EventSink& out) {
 }
 
 [[nodiscard]] inline std::string_view effort(Reasoning reasoning) {
-    switch (reasoning) {
-    case Reasoning::low:
-        return "low";
-    case Reasoning::medium:
-        return "medium";
-    case Reasoning::high:
-        return "high";
-    case Reasoning::off:
-        break;
-    }
-    return "";
+    return reasoning == Reasoning::off ? std::string_view{} : name_of(reasoning);
 }
 
 // The same in the words the model takes (Quirks); empty: nothing is said. "Off" is said to a model
@@ -89,7 +79,8 @@ inline void malformed(std::string_view data, EventSink& out) {
     if (quirks.efforts == Efforts::low_high && request.reasoning == Reasoning::medium) {
         return "high";
     }
-    return effort(request.reasoning);
+    return effort(quirks.over_high ? request.reasoning
+                                   : std::min(request.reasoning, Reasoning::high));
 }
 
 // A thinking part's signature is whatever its producer needs back unchanged: an Anthropic
