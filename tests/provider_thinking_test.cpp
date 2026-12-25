@@ -244,6 +244,22 @@ TEST_CASE("thinking: as a budget each level is more than the last, with room for
         CHECK(budget <= 28'000);
         last = budget;
     }
+    // Failure first: of a reply of 16k, `xhigh` was less than `high`.
+    for (const std::int64_t reply : {2'048, 8'192, 16'384, 24'000, 30'000, 64'000}) {
+        std::int64_t before = 0;
+        for (const auto level : {Reasoning::high, Reasoning::xhigh, Reasoning::max}) {
+            auto request = thinking("glm-5.4", level);
+            request.max_tokens = reply;
+            const auto body = boost::json::parse(
+                encode_anthropic(anthropic("https://gateway.example.test/anthropic"), request)
+                    .body);
+            const auto budget = body.at("thinking").at("budget_tokens").to_number<std::int64_t>();
+            INFO(reply);
+            CHECK(budget >= before);
+            CHECK(budget <= reply - 1'024);
+            before = budget;
+        }
+    }
 }
 
 TEST_CASE("cache ttl: a host that refuses it gets five-minute marks from then on",

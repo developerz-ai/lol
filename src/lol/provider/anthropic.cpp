@@ -116,6 +116,7 @@ void append_message(std::vector<WireTurn>& turns,
 
 std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
     constexpr std::int64_t kMinBudget = 1024;
+    constexpr std::int64_t kHigh = 24576;
     std::int64_t budget = 0;
     switch (reasoning) {
     case Reasoning::low:
@@ -125,13 +126,14 @@ std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
         budget = 8192;
         break;
     case Reasoning::high:
-        budget = 24576;
+        budget = kHigh;
         break;
     case Reasoning::xhigh: // of 32k: more than `high`, with room for a long edit
-        budget = max_tokens / 6 * 5;
+        budget =
+            std::max(kHigh, max_tokens / 6 * 5); // never less than `high`, of a short reply too
         break;
     case Reasoning::max:
-        budget = max_tokens / 8 * 7;
+        budget = std::max(kHigh, max_tokens / 8 * 7);
         break;
     case Reasoning::off:
         return 0;
