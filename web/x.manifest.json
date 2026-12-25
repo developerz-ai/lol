@@ -1,0 +1,1164 @@
+{
+  "manifestVersion": 1,
+  "buildId": "661cd8a6270a521a",
+  "app": {
+    "name": "web",
+    "version": "0.1.0"
+  },
+  "routes": [
+    {
+      "url": "/",
+      "render": "static",
+      "offline": "precache",
+      "hydrate": "visible",
+      "revalidateTags": [],
+      "surface": "site",
+      "budget": {
+        "js": "4kb"
+      },
+      "permissions": "public",
+      "cache": "shared"
+    },
+    {
+      "url": "/deck",
+      "render": "ssr",
+      "offline": "precache",
+      "hydrate": "visible",
+      "revalidateTags": [],
+      "surface": "app",
+      "budget": {
+        "js": "953kb"
+      },
+      "permissions": "public",
+      "cache": "shared"
+    },
+    {
+      "url": "/offline",
+      "render": "static",
+      "offline": "precache",
+      "hydrate": "never",
+      "revalidateTags": [],
+      "surface": "site",
+      "budget": {
+        "js": "0kb"
+      },
+      "permissions": "public",
+      "cache": "shared"
+    },
+    {
+      "url": "/sign-in",
+      "render": "ssr",
+      "offline": "network-only",
+      "hydrate": "never",
+      "revalidateTags": [],
+      "surface": "site",
+      "budget": {
+        "js": "0kb"
+      },
+      "permissions": "public",
+      "cache": "shared"
+    }
+  ],
+  "entities": [
+    {
+      "name": "kept_files",
+      "table": "kept_files",
+      "columns": [
+        {
+          "name": "body",
+          "type": "bytea",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "facts",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "primaryKey": true,
+          "hasDefault": true
+        },
+        {
+          "name": "key",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "stored_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "primaryKey": false,
+          "hasDefault": true
+        }
+      ],
+      "invariants": []
+    },
+    {
+      "name": "people",
+      "table": "people",
+      "columns": [
+        {
+          "name": "avatar",
+          "type": "text",
+          "nullable": true,
+          "primaryKey": false
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "primaryKey": false,
+          "hasDefault": true
+        },
+        {
+          "name": "github_id",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "primaryKey": true,
+          "hasDefault": true
+        },
+        {
+          "name": "login",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "primaryKey": false,
+          "hasDefault": true
+        }
+      ],
+      "invariants": []
+    },
+    {
+      "name": "relays",
+      "table": "relays",
+      "columns": [
+        {
+          "name": "added_at",
+          "type": "timestamptz",
+          "nullable": false,
+          "primaryKey": false,
+          "hasDefault": true
+        },
+        {
+          "name": "address",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "id",
+          "type": "uuid",
+          "nullable": false,
+          "primaryKey": true,
+          "hasDefault": true
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "nullable": false,
+          "primaryKey": false
+        },
+        {
+          "name": "person_id",
+          "type": "uuid",
+          "nullable": false,
+          "primaryKey": false,
+          "references": "people.id"
+        },
+        {
+          "name": "position",
+          "type": "integer",
+          "nullable": false,
+          "primaryKey": false
+        }
+      ],
+      "invariants": []
+    }
+  ],
+  "actions": [
+    {
+      "name": "accountDelete",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "mcp": {
+        "expose": false
+      }
+    },
+    {
+      "name": "deckStart",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "me": {
+            "type": "object",
+            "properties": {
+              "uid": {
+                "type": "string",
+                "minLength": 1
+              },
+              "login": {
+                "type": "string",
+                "minLength": 1
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "avatar": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "uid",
+              "login",
+              "name",
+              "avatar"
+            ],
+            "additionalProperties": false
+          },
+          "relays": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "address": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "address"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "me",
+          "relays"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 60,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      },
+      "errors": [
+        "X_LOL_ACCOUNT_GONE"
+      ]
+    },
+    {
+      "name": "health",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "ok",
+          "role"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "public",
+      "permissions": [],
+      "cacheInvalidates": [],
+      "mcp": {
+        "expose": true,
+        "description": "Readiness of this process"
+      }
+    },
+    {
+      "name": "pushOff",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "mcp": {
+        "expose": false
+      }
+    },
+    {
+      "name": "pushOn",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "expirationTime": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "keys": {
+            "type": "object",
+            "properties": {
+              "p256dh": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "auth": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "p256dh",
+              "auth"
+            ],
+            "additionalProperties": false
+          },
+          "locale": {
+            "type": "string",
+            "format": "bcp47-locale"
+          },
+          "timeZone": {
+            "type": "string",
+            "format": "iana-time-zone"
+          }
+        },
+        "required": [
+          "endpoint",
+          "expirationTime",
+          "keys",
+          "locale",
+          "timeZone"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "mcp": {
+        "expose": false
+      }
+    },
+    {
+      "name": "relayAdd",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "relay": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "address": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "address"
+            ],
+            "additionalProperties": false
+          },
+          "access": {
+            "type": "object",
+            "properties": {
+              "token": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expiresAt": {
+                "type": "number"
+              },
+              "notify": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "token",
+              "expiresAt",
+              "notify"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "relay",
+          "access"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 60,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      },
+      "errors": [
+        "X_LOL_ACCOUNT_GONE",
+        "X_LOL_HUB_ADDRESS",
+        "X_LOL_HUB_RELAYS_FULL",
+        "X_LOL_HUB_RELAY_UNKNOWN"
+      ]
+    },
+    {
+      "name": "relayOrder",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "maxItems": 20
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 60,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      }
+    },
+    {
+      "name": "relayRemove",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 60,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      }
+    },
+    {
+      "name": "relayRename",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "address": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "address"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 60,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      },
+      "errors": [
+        "X_LOL_HUB_RELAY_UNKNOWN"
+      ]
+    },
+    {
+      "name": "relayToken",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "relay": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "relay"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expiresAt": {
+            "type": "number"
+          },
+          "notify": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "token",
+          "expiresAt",
+          "notify"
+        ],
+        "additionalProperties": false
+      },
+      "policy": "deck:use",
+      "permissions": [
+        "deck:use"
+      ],
+      "cacheInvalidates": [],
+      "rateLimit": {
+        "limit": 240,
+        "windowMs": 60000
+      },
+      "mcp": {
+        "expose": false
+      },
+      "errors": [
+        "X_LOL_ACCOUNT_GONE",
+        "X_LOL_HUB_RELAY_UNKNOWN"
+      ]
+    }
+  ],
+  "queries": [],
+  "channels": [],
+  "admin": [],
+  "jobs": [
+    {
+      "name": "mail.send",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "mailId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "a mailbox or a display-form address, with no control character or non-ASCII mailbox",
+              "x-ultimate-refinements": [
+                {
+                  "name": "mail-address",
+                  "message": "a mailbox or a display-form address, with no control character or non-ASCII mailbox"
+                }
+              ]
+            }
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1
+          },
+          "html": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "locale": {
+            "type": "string",
+            "format": "bcp47-locale"
+          },
+          "tz": {
+            "type": "string",
+            "format": "iana-time-zone"
+          },
+          "replyTo": {
+            "type": "string",
+            "minLength": 1,
+            "description": "a mailbox or a display-form address, with no control character or non-ASCII mailbox",
+            "x-ultimate-refinements": [
+              {
+                "name": "mail-address",
+                "message": "a mailbox or a display-form address, with no control character or non-ASCII mailbox"
+              }
+            ]
+          },
+          "cc": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "a mailbox or a display-form address, with no control character or non-ASCII mailbox",
+              "x-ultimate-refinements": [
+                {
+                  "name": "mail-address",
+                  "message": "a mailbox or a display-form address, with no control character or non-ASCII mailbox"
+                }
+              ]
+            }
+          },
+          "bcc": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "description": "a mailbox or a display-form address, with no control character or non-ASCII mailbox",
+              "x-ultimate-refinements": [
+                {
+                  "name": "mail-address",
+                  "message": "a mailbox or a display-form address, with no control character or non-ASCII mailbox"
+                }
+              ]
+            }
+          },
+          "unsubscribeUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "unsubscribeOneClick": {
+            "type": "boolean"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "mailId",
+          "to",
+          "subject",
+          "html",
+          "text",
+          "locale",
+          "tz"
+        ],
+        "additionalProperties": false
+      },
+      "queue": "default",
+      "retry": {
+        "attempts": 5,
+        "backoff": "exponential"
+      },
+      "steps": []
+    }
+  ],
+  "tasks": [],
+  "policies": [
+    {
+      "permission": "deck:use",
+      "enforcedIn": [
+        "action:accountDelete",
+        "action:deckStart",
+        "action:pushOff",
+        "action:pushOn",
+        "action:relayAdd",
+        "action:relayOrder",
+        "action:relayRemove",
+        "action:relayRename",
+        "action:relayToken"
+      ]
+    },
+    {
+      "permission": "public",
+      "enforcedIn": [
+        "action:health"
+      ]
+    }
+  ],
+  "permissions": [
+    "deck:use",
+    "public"
+  ],
+  "locales": [
+    "en"
+  ],
+  "errorCodes": [
+    {
+      "code": "X_ANIMATED_LAYOUT_PROPERTY",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_ANIMATED_LAYOUT_SCRIPT",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_BARE_ERROR",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_DIALOG_LIGHT_DISMISS",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_EFFECT_WITHOUT_FALLBACK",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_ERROR_DECLARED",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_FIXTURE_IN_IMAGE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_FOCUS_VISIBLE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_IMAGE_DIMENSIONS",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_IMAGE_EXCLUDED_IMPORT",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_INTERNAL_HREF",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_ISLAND_MOUNT_CLEARS",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_ISLAND_WITHOUT_STATES",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_LEGACY_JSX_ATTRIBUTE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_MOTION_ADAPTER",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_MOTION_REDUCED",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_NATIVE_CONFIRM",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_BREAKPOINT",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_COLOUR",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_FETCH",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_FRAME_LOOP",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_INTERVAL",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_LENGTH",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_MOTION",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_MOTION_SCRIPT",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_SHADOW",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RAW_Z_INDEX",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_REPO_AWAIT_IN_LOOP",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_REPO_RAW_SQL",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_REPO_UNBOUNDED",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_RUNTIME_PIN",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_SEMANTIC_INTERACTIVE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_STATE_COLOUR",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNAWAITED_ENQUEUE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNBOUNDED_FANOUT",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNDECLARED_CUSTOM_PROPERTY",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNDECLARED_ENV",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNDEFINED_STYLE_CLASS",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNTRANSLATED_STRING",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_UNZONED_DATE",
+      "package": "@ultimat3/cli"
+    },
+    {
+      "code": "X_LOL_ACCOUNT_GONE",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_GITHUB_PROFILE",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_HUB_ADDRESS",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_HUB_NOT_READY",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_HUB_RELAYS_FULL",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_HUB_RELAY_UNKNOWN",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_PART_MISSING",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_PART_UNLOADED",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_RELAY_REFUSED",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_SIGNING_KEY",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_WORKER_RULE",
+      "package": "apps/web"
+    },
+    {
+      "code": "X_LOL_REFUSED",
+      "package": "packages/relay"
+    },
+    {
+      "code": "X_LOL_RELAY_ADDRESS",
+      "package": "packages/relay"
+    },
+    {
+      "code": "X_LOL_RELAY_CONFIG",
+      "package": "packages/relay"
+    },
+    {
+      "code": "X_LOL_SECRET_WRONG",
+      "package": "packages/relay"
+    },
+    {
+      "code": "X_LOL_STORE_TOO_NEW",
+      "package": "packages/relay"
+    }
+  ]
+}

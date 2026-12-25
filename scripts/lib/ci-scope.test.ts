@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { ciScope, gateFiles, kindOf, matrixJson, TIDY_FILES_PER_LEG, tidyLegs } from './ci-scope';
+import { WEB_GATE_FILES, WEB_READS } from './web';
 import { parseLegs } from './workflow';
 
 const root = join(import.meta.dir, '..', '..');
@@ -150,6 +151,91 @@ describe('path → legs', () => {
 
   test('CMake reaches every translation unit: every tidy leg it needs', () => {
     expect(running(['CMakeLists.txt'])).toEqual([...every, 'tidy-1@1/1']); // 2 .cpp in this tree
+  });
+
+  test('web/ alone: its own legs, no C++ leg; C++ alone: no web leg; both: both', () => {
+    for (const f of ['web/bun.lock', 'web/README.md', 'web/packages/relay/src/main.ts']) {
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [] });
+      expect(scope([f]).web).toEqual({ runs: true, why: `${f} can break it` });
+    }
+    expect(scope(['src/lol/net/a.cpp', 'tests/net_test.cpp', 'docs/idea/19-web.md']).web.runs).toBe(
+      false,
+    );
+    const both = scope(['web/app.config.ts', 'src/lol/net/a.cpp']);
+    expect(both.web.runs).toBe(true);
+    expect(running(['web/app.config.ts', 'src/lol/net/a.cpp'])).toEqual([...every, 'tidy-1@1/1']);
+    // A deleted file is a change too.
+    const gone = { event: 'pull_request', changed: [], deleted: ['web/x.ts'], sources, gate };
+    expect(ciScope(legs, gone).web.runs).toBe(true);
+  });
+
+  test('the scripts only the web legs start run no C++ leg; the ones both start run every leg', () => {
+    for (const f of WEB_GATE_FILES) {
+      expect({ f, there: read(f) !== undefined }).toEqual({ f, there: true });
+      expect({ f, legs: running([f]) }).toEqual({ f, legs: [] });
+      expect(scope([f]).web.runs).toBe(true);
+    }
+    for (const f of ['scripts/check.ts', '.github/workflows/ci.yml'])
+      expect(scope([f]).web.runs).toBe(true);
+    expect(scope(undefined).web.runs).toBe(true);
+    expect(scope(['README.md'], 'schedule').web.runs).toBe(true);
+    // Only bin/check's own import of them: no other script of a C++ leg reads one.
+    const users = [...gate].filter(
+      (f) => !WEB_GATE_FILES.has(f) && /from '\.\.?\/(lib\/)?web(-stage)?'/.test(read(f) ?? ''),
+    );
+    expect(users.sort()).toEqual(['scripts/check.ts', 'scripts/lib/ci-scope.ts']);
+  });
+
+  test('neither side reads the other: no path in the tests or CMake leads into web/, no import out of it', () => {
+    const files = (...of: string[]): string[] =>
+      Bun.spawnSync(['git', 'ls-files', '-co', '--exclude-standard', ...of], { cwd: root })
+        .stdout.toString()
+        .split('\n')
+        .filter((f) => f !== '');
+    const intoWeb =
+      /(?:LOL_SOURCE_DIR[)}]|repo_root\(\))\s*\/\s*"web"|\.\.\/web\/|"web\/(?:apps|packages)\//;
+    const cxx = files('src', 'tests', 'cmake', 'CMakeLists.txt').filter((f) =>
+      intoWeb.test(read(f) ?? ''),
+    );
+    expect(cxx).toEqual([]);
+    const out = files('web').filter((f) => {
+      if (!/\.tsx?$/.test(f)) return false;
+      const targets = [...(read(f) ?? '').matchAll(/(?:from|import)\s*\(?\s*'(\.\.?\/[^']+)'/g)];
+      return targets.some((m) => !posix.join(posix.dirname(f), m[1] ?? '').startsWith('web/'));
+    });
+    expect(out).toEqual([]);
+  });
+
+  // Failure first: the drawings of the mark are made in web/ and kept in docs/assets, and a change
+  // of one there turned a test of web/ red that no leg ran.
+  test('a file outside web/ that its tests open runs the web legs, and no other picture does', () => {
+    const opened = new Set<string>();
+    const files = Bun.spawnSync(['git', 'ls-files', '-co', '--exclude-standard', 'web'], {
+      cwd: root,
+    });
+    for (const f of files.stdout.toString().split('\n')) {
+      if (!/\.tsx?$/.test(f)) continue;
+      const text = read(f) ?? '';
+      // const REPO = join(import.meta.dir, '../../../..'), then join(REPO, 'docs/x.svg')
+      for (const [, name, up] of text.matchAll(
+        /const (\w+) = join\(import\.meta\.dir, '([./]+)'\)/g,
+      )) {
+        const dir = posix.join(posix.dirname(f), up ?? '');
+        if (dir.startsWith('web')) continue;
+        for (const m of text.matchAll(new RegExp(`join\\(${name}, '([^']+)'\\)`, 'g')))
+          opened.add(posix.join(dir, m[1] ?? ''));
+      }
+    }
+    expect([...opened].filter((p) => !p.startsWith('web/')).sort()).toEqual([...WEB_READS].sort());
+    for (const f of WEB_READS) {
+      expect({ f, there: read(f) !== undefined }).toEqual({ f, there: true });
+      expect({ f, legs: running([f]), web: scope([f]).web.runs }).toEqual({
+        f,
+        legs: [],
+        web: true,
+      });
+    }
+    expect(scope(['docs/assets/demo.svg']).web.runs).toBe(false);
   });
 
   test('a path nobody listed: every build leg (fails closed)', () => {

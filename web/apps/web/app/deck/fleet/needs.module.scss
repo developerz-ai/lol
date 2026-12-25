@@ -1,0 +1,95 @@
+@use '../../../shared/tokens' as t;
+
+.needs {
+  @include t.rule;
+
+  padding-block: t.space(4) t.space(3);
+}
+
+.title {
+  @include t.visually-hidden;
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  @include t.focus-ring($offset: 0);
+
+  display: grid;
+  grid-template: 'state where says since' auto / t.rem(80px) t.rem(192px) minmax(0, 1fr) auto;
+  align-items: baseline;
+  column-gap: t.space(4);
+  margin-inline: calc(-1 * #{t.space(2)});
+  padding: t.space(2);
+  border-radius: t.radius(md);
+  color: t.role('fg');
+  text-decoration: none;
+
+  &:hover {
+    background: t.role('fg', 0.05);
+    color: t.role('fg');
+  }
+
+  // Name and age above, the words below on up to three lines: they are what one decides by.
+  @include t.respond-down(lg) {
+    grid-template:
+      'state where since' auto
+      'says says says' auto / auto minmax(0, 1fr) auto;
+    column-gap: t.space(2);
+    row-gap: t.space(1);
+    padding-block: t.space(3);
+  }
+}
+
+.state {
+  grid-area: state;
+}
+
+.mark {
+  @include t.marked;
+
+  padding: t.rem(1px) t.space(1);
+  border-radius: t.radius(sm);
+  font-weight: t.weight(semibold);
+  white-space: nowrap;
+}
+
+.where {
+  @include t.truncate;
+
+  grid-area: where;
+}
+
+.name {
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.box {
+  color: t.role('fg-muted');
+}
+
+.says {
+  @include t.truncate;
+
+  grid-area: says;
+
+  @include t.respond-down(lg) {
+    @include t.line-clamp(3);
+
+    white-space: normal;
+  }
+}
+
+.since {
+  @include t.type(small);
+  @include t.figures;
+
+  grid-area: since;
+  color: t.role('fg-muted');
+  text-align: end;
+}

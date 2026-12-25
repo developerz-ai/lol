@@ -1,0 +1,80 @@
+@use '../../../shared/tokens' as t;
+
+.page {
+  @include t.column(t.space(6));
+
+  inline-size: 100%;
+  max-inline-size: t.rem(1280px);
+  padding: t.space(5) t.space(6) t.space(12);
+
+  @include t.respond-down(md) {
+    padding: t.space(4) t.space(4) t.space(10);
+  }
+}
+
+.host {
+  @include t.machine;
+}
+
+// Under the thumb it is in the bar.
+.wideOnly {
+  @include t.respond-down(md) {
+    display: none;
+  }
+}
+
+// A form: as wide as one reads and types.
+.narrow {
+  max-inline-size: t.rem(640px);
+}
+
+.columns {
+  display: grid;
+  gap: t.space(8) t.space(12);
+  align-items: start;
+
+  @include t.respond-to(xl) {
+    grid-template-columns: minmax(0, 1fr) t.rem(336px);
+  }
+}
+
+.side {
+  display: grid;
+  gap: t.space(8) t.space(12);
+  align-items: start;
+
+  // Under the tasks they stand side by side.
+  @include t.respond-between(md, xl) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.part {
+  min-inline-size: 0;
+}
+
+.title {
+  @include t.type(body);
+  @include t.rule;
+
+  margin: 0 0 t.space(2);
+  padding-block-end: t.space(2);
+  font-weight: t.weight(semibold);
+}
+
+.list {
+  container: tasks / inline-size;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.none {
+  padding-block: t.space(1);
+  color: t.role('fg-muted');
+}
+
+.more {
+  margin-block-start: t.space(1);
+  margin-inline-start: calc(-1 * #{t.space(2)});
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@web/protocol",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "What the browser, the relay and lol's link say to each other: types and pure functions, no I/O",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ../../tsconfig.json"
+  }
+}

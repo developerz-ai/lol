@@ -61,7 +61,7 @@ describe('stagesFrom', () => {
   });
   test('--only and --skip keep the gate order', () => {
     expect(stagesFrom('tidy,format', undefined)).toEqual(['format', 'tidy']);
-    expect(stagesFrom(undefined, 'asan,e2e,tidy,tsan,bench')).toEqual([
+    expect(stagesFrom(undefined, 'asan,e2e,tidy,tsan,bench,web')).toEqual([
       'public-tree',
       'format',
       'scripts',
@@ -157,6 +157,26 @@ describe('scoped', () => {
       expect(ran).toContain(`${tool('actionlint')} bin/check`); // what the fake git lists
       expect(ran).toContain(`${tool('zizmor')} --offline`);
     }
+  });
+
+  test('a path under web/ is graded by web/ alone: its static steps, the tests it reaches', async () => {
+    const answer: Handler = (argv) =>
+      argv.includes('impact')
+        ? {
+            stdout: JSON.stringify({
+              ok: true,
+              data: { tests: [{ name: 'app.config.ts' }, { name: 'apps/web/api/a.live.test.ts' }] },
+            }),
+          }
+        : everyStep(argv, {});
+    const { c, calls } = ctx(answer);
+    expect(await scoped(c, ['web/app.config.ts'])).toBe(EXIT.scoped);
+    expect(calls.map((a) => a.join(' '))).toEqual([
+      'bin/check-public-tree',
+      'bun install --frozen-lockfile',
+      'bun scripts/web-gate.ts --part typecheck,lint,boundaries,filesize,package-shape,errors',
+      'bun run --silent x impact app.config.ts --json',
+    ]);
   });
 
   test('without the workflow linters the scripts stage is refused before its tests run', async () => {
@@ -287,6 +307,15 @@ describe('full', () => {
       'bin/check-public-tree --self-test',
       'bin/check-public-tree',
     ]);
+  });
+
+  test('a part of the web gate is refused before any stage when it cannot be graded', async () => {
+    const { c, calls } = ctx((argv) => (argv[0] === 'docker' ? { code: 1 } : {}), {
+      LOL_WEB_PART: 'live',
+    });
+    const err = (await full(c, ['public-tree', 'web']).catch((e) => e)) as ScriptExit;
+    expect(err.code).toBe(EXIT.refused);
+    expect(names(calls)).toEqual(['docker info']);
   });
 
   test('a bad LOL_TIDY_SHARD is refused before anything runs', async () => {

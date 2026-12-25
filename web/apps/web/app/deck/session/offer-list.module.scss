@@ -1,0 +1,72 @@
+@use '../../../shared/tokens' as t;
+
+.list {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: calc(100% + #{t.space(1)});
+  z-index: t.z(dropdown);
+  max-block-size: 50dvh;
+  padding: t.space(1);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  box-shadow: t.shadow(md);
+  overflow-y: auto;
+}
+
+.offer {
+  @include t.type(body);
+
+  display: flex;
+  align-items: baseline;
+  gap: t.space(3);
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding-block: t.space(1);
+  padding-inline: t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      background: t.role('fg', 0.05);
+      color: t.role('fg-strong');
+    }
+  }
+
+  &.marked {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+    align-items: center;
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  flex: 0 1 auto;
+}
+
+// Words of lol's own line, one under the other.
+.typed {
+  @include t.machine;
+
+  flex: none;
+  min-inline-size: t.rem(84px);
+}
+
+.does {
+  @include t.type(small);
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}

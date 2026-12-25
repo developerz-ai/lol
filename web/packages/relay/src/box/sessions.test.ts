@@ -1,0 +1,239 @@
+import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { startBox } from './testing/box';
+import { closeLeft } from './testing/sshd';
+
+// Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
+setDefaultTimeout(30_000);
+afterAll(closeLeft);
+
+const DIR = '~/workspace/acme/shop';
+
+test('a folder that is not there starts nothing', async () => {
+  await using box = await startBox();
+  await expect(box.sessions.start({ dir: '~/nowhere', kind: 'lol' })).rejects.toThrow(
+    'not on the server',
+  );
+  await expect(box.sessions.start({ dir: 'workspace', kind: 'lol' })).rejects.toThrow('whole path');
+  expect(box.sessions.list()).toEqual([]);
+});
+
+test('a session starts through the login shell, takes its first line, and works', async () => {
+  await using box = await startBox();
+  await box.sshd.write('.profile', 'export EXTRA_FROM_PROFILE="from my profile"\n');
+  const started = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal fix it' });
+  expect(started).toMatchObject({
+    state: 'starting',
+    name: 'acme/shop',
+    dir: `${box.sshd.home}/workspace/acme/shop`,
+    goal: '/goal fix it',
+    percent: null,
+  });
+  const working = await box.until(started.id, 'working');
+  expect(working).toMatchObject({
+    percent: 25,
+    eta: { seconds: 900, range: null },
+    todo: { done: 1, total: 4 },
+    model: 'fake/one',
+  });
+  const id = started.id.split('.')[1];
+  expect(await box.sshd.shell(`tmux -L lol capture-pane -p -t ${id}`)).toContain('from my profile');
+  while ((await box.sshd.read(`.lol/web/${id}/line`)) !== null) await Bun.sleep(5);
+});
+
+test('nothing in a folder, a model or a line is ever run', async () => {
+  await using box = await startBox();
+  const evil = `a'b "$(touch owned1)" #{pane_id} #(touch owned2) ;touch owned3`;
+  await box.sshd.shell(`mkdir -p "$HOME/workspace/x/"${`'${evil.replaceAll("'", `'\\''`)}'`}`);
+  const line = `it's "$(touch owned4)" \`touch owned5\` \\ \n second line %s 🚀`;
+  const session = await box.sessions.start({
+    dir: `~/workspace/x/${evil}`,
+    kind: 'lol',
+    model: `m'; touch owned6 #`,
+    line,
+  });
+  await box.until(session.id, 'idle');
+  await box.sessions.talk.say(session.id, `$(touch owned7)'"`);
+  await box.sessions.talk.say(session.id, 'finish');
+  await box.until(session.id, 'done');
+  const heard = ((await box.sshd.read('lol-heard')) ?? '').trim().split('\n');
+  expect(heard.map((each) => JSON.parse(each).text)).toEqual([line, `$(touch owned7)'"`, 'finish']);
+  expect(await box.sshd.read('lol-args')).toBe(`-m m'; touch owned6 #\n`);
+  expect(await box.sshd.shell('find . -name "owned*"')).toBe('');
+});
+
+test('a third one waits, and starts when a place is free', async () => {
+  await using box = await startBox();
+  const start = (n: number) => box.sessions.start({ dir: DIR, kind: 'lol', line: `/goal ${n}` });
+  const one = await start(1);
+  const two = await start(2);
+  await box.until(one.id, 'working');
+  await box.until(two.id, 'working');
+  const three = await start(3);
+  expect(three.state).toBe('queued');
+  await expect(box.sessions.talk.say(three.id, 'hello')).rejects.toThrow('queue');
+  expect(() => box.sessions.tmux(three.id)).toThrow('queue');
+
+  // One that asks a person takes no place.
+  await box.sessions.talk.say(one.id, 'ask me');
+  await box.until(three.id, 'working');
+});
+
+test('a queued one that somebody will not wait for starts over the limit, once', async () => {
+  await using box = await startBox();
+  box.limit = 1;
+  const start = (n: number) => box.sessions.start({ dir: DIR, kind: 'lol', line: `/goal ${n}` });
+  const one = await start(1);
+  await box.until(one.id, 'working');
+  const [two, three] = [await start(2), await start(3)];
+  expect([two.state, three.state]).toEqual(['queued', 'queued']);
+  const now = await Promise.all([box.sessions.resume(two.id), box.sessions.resume(two.id)]);
+  expect(now.map((each) => each.state)).toEqual(['starting', 'starting']);
+  await box.until(two.id, 'working');
+  expect(((await box.sshd.read('lol-args')) ?? '').split('\n')).toHaveLength(3);
+  // Two work now, with a limit of one: the end of one makes no place yet.
+  await box.sessions.end(one.id);
+  await box.until(two.id, 'working');
+  expect(box.sessions.list().find((each) => each.id === three.id)?.state).toBe('queued');
+  await box.sessions.end(two.id);
+  await box.until(three.id, 'working');
+});
+
+test('lol that dies with work left goes on by itself, three times and no more', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal long work' });
+  await box.until(id, 'working');
+  for (let i = 1; i <= 3; i += 1) {
+    const { changedAt } = await box.until(id, 'working');
+    await box.sessions.talk.say(id, 'die');
+    const back = await box.until(id, (s) => s.state === 'working' && s.changedAt > changedAt);
+    expect(back.goal).toBe('gone on');
+    expect(back.reason).toBe('lol was cut off in the middle of its work. It goes on by itself.');
+    expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toBe(`${i}\n`);
+  }
+  await box.sessions.talk.say(id, 'die');
+  const ended = await box.until(id, 'ended');
+  expect(ended.reason).toContain('3 times before');
+  expect(ended.unseen).toBe(true);
+  expect(await box.sshd.read('lol-args')).toBe(`\n${'--resume=id:83\n'.repeat(3)}`);
+
+  // A person may, and that counts anew.
+  expect((await box.sessions.resume(id)).state).toBe('starting');
+  await box.until(id, 'working');
+});
+
+test('on a server so slow that a start takes seconds, one death is one restart', async () => {
+  await using box = await startBox();
+  // The process of the window is there at once, but only later what it is to be.
+  await box.sshd.write(
+    'bin/bash',
+    '#!/bin/sh\n[ -e ~/slow ] && case $1 in */web/run) sleep 3 ;; esac\nexec /bin/bash "$@"\n',
+    0o755,
+  );
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal long work' });
+  const { changedAt } = await box.until(id, 'working');
+  await box.sshd.write('slow', '');
+  await box.sessions.talk.say(id, 'die');
+  await box.until(id, (s) => s.state === 'working' && s.changedAt > changedAt);
+  expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toBe('1\n');
+  expect(await box.sshd.read('lol-args')).toBe('\n--resume=id:83\n');
+});
+
+test('a resume waits until the lol of before is really gone', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  await box.until(id, 'working');
+  const dir = `${box.sshd.home}/.lol/web/${id.split('.')[1]}`;
+  // One that outlives its window for a moment, as lol does while it tidies up. It writes its number
+  // itself, as lol does: written for it, it could stand there before the process is what it is to be.
+  await box.sshd.write(
+    'outlives',
+    `sed -i 's/"pid":[0-9]*/"pid":'"$$/" ${dir}/state.json; echo $$ >~/old; exec sleep 1.5\n`,
+  );
+  await box.sshd.shell(`
+    LOL_LINK=${dir} setsid bash ~/outlives >/dev/null 2>&1 &
+    until [ -s ~/old ]; do sleep 0.01; done
+    kill -9 $(cat ${dir}/pid)`);
+  await box.until(id, (s) => s.goal === 'gone on');
+  expect(await box.sshd.shell('kill -0 $(cat ~/old) 2>&1 || echo gone')).toContain('gone');
+});
+
+test('nothing goes before the first line', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  await box.until(id, 'idle');
+  const line = `.lol/web/${id.split('.')[1]}/line`;
+  await box.sshd.write(line, 'still on its way');
+  const said = box.sessions.talk.say(id, 'second');
+  await box.line.run('sleep 0.3');
+  expect(await box.sshd.read('lol-heard')).toBeNull();
+  await box.sshd.shell(`rm ${line}`);
+  await said;
+  await box.sshd.ends('lol-heard', '"second"}\n');
+});
+
+test('lol that cannot begin says why, and is not started again', async () => {
+  await using box = await startBox();
+  await box.sshd.write('lol_fake_fails', '');
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  const ended = await box.until(id, 'ended');
+  expect(ended.reason).toBe('no provider: run `lol init`');
+  await expect(box.sessions.talk.say(id, 'hello')).rejects.toThrow('does not run here');
+  expect(await box.sshd.read('lol-args')).toBe('\n');
+});
+
+test('without lol there the page gets what the shell said', async () => {
+  await using box = await startBox({ lol: false });
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  expect((await box.until(id, 'ended')).reason).toContain('lol is not installed');
+});
+
+test('questions are answered with one of their options', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: 'ask me' });
+  const asking = await box.until(id, 'asking');
+  expect(asking.unseen).toBe(true);
+  expect(asking.ask?.questions[0]).toEqual({ q: 'Which?', options: ['this', 'that'] });
+  await expect(box.sessions.talk.answer(id, [2])).rejects.toThrow('one of its answers');
+  await expect(box.sessions.talk.answer(id, [0, 0])).rejects.toThrow('one of its answers');
+  await box.sessions.talk.answer(id, [1]);
+  await box.sessions.talk.esc(id);
+  box.sessions.seen(id);
+  expect((await box.until(id, (s) => !s.unseen)).state).toBe('asking');
+  await box.sshd.ends('lol-heard', '{"t":"answer","picks":[1]}\n{"t":"esc"}\n');
+});
+
+test('closing sends /exit, takes the shells beside it along, and frees the place', async () => {
+  await using box = await startBox();
+  const lol = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  await box.until(lol.id, 'working');
+  const shell = await box.sessions.start({ dir: '~', kind: 'shell', beside: lol.id });
+  expect(shell).toMatchObject({ state: 'idle', beside: lol.id, name: '~', unseen: false });
+  await expect(box.sessions.talk.say(shell.id, 'ls')).rejects.toThrow('plain terminal');
+  await box.sessions.end(lol.id);
+  expect(box.gone.toSorted()).toEqual([lol.id, shell.id].toSorted());
+  expect(box.sessions.list()).toEqual([]);
+  expect(await box.sshd.read('lol-heard')).toEndWith('{"t":"line","text":"/exit"}\n');
+  expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain(': 1 windows');
+  await expect(box.sessions.end(lol.id)).rejects.toThrow('not there any more');
+});
+
+test('a shell the user leaves is off the list by itself', async () => {
+  await using box = await startBox();
+  const { id } = await box.sessions.start({ dir: '~', kind: 'shell' });
+  await box.until(id, 'idle');
+  await box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} exit Enter`);
+  await box.untilGone(id);
+});
+
+test('a new relay finds what the old one started, and tmux sessions of the user', async () => {
+  await using box = await startBox();
+  const lol = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  await box.until(lol.id, 'working');
+  await box.sshd.shell(`tmux new-session -d -s "my work" -c "$HOME/workspace"`);
+  const sessions = await box.again();
+  const [ours, other] = sessions.list();
+  expect(ours).toMatchObject({ id: lol.id, state: 'working', goal: 'working' });
+  expect(other).toMatchObject({ external: true, goal: 'my work', name: 'workspace' });
+  expect(sessions.tmux(other?.id ?? '')).toEqual({ name: 'my work', ours: false });
+  await expect(sessions.end(other?.id ?? '')).rejects.toThrow('not started by lol');
+});

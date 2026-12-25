@@ -1,0 +1,128 @@
+# @web/relay
+
+One container a person or a team runs. It keeps an SSH connection to each member's servers and speaks one WebSocket to the page at `lol.developerz.ai` (`docs/idea/19-web.md`, decision 029). The page talks to it directly: no terminal, no key and no server address passes the hub.
+
+## Install
+
+On a Linux machine with a public address, ports 80 and 443 free:
+
+```sh
+curl -fsSL https://lol.developerz.ai/relay.sh | sh
+```
+
+It looks whether the ports are free, puts Docker there when there is none, starts the container, waits for a certificate and prints the join link. Measured on a server that had Docker (2026-12-25): 15 s from this line to the link, 17 s to run it again as an update. Whoever opens the link and signs in with GitHub is a member.
+
+| To | Do |
+|---|---|
+| update | run the same line again. Data, password and settings stay |
+| set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
+| see the join link again | `docker exec lol-relay relay join` |
+| set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
+| change the password | `curl … \| RELAY_PASSWORD=<new> sh`. Members who are in stay in |
+| see who is in | `docker exec lol-relay relay members` |
+| take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the key the relay made for them goes from the servers it can reach. Change the password too |
+| back up | `docker exec lol-relay relay backup /data/copy.db`, then copy that file and `/data/secret` |
+| remove it | `curl … \| sh -s -- --uninstall`. It also closes the ports it opened in ufw; a rule that was there before stays. The data stays in the volume: `docker volume rm lol-relay` deletes it |
+
+## Environment
+
+| Variable | Usual | Is |
+|---|---|---|
+| `RELAY_TLS` | `auto` | `auto`: the relay answers on 80 and 443 with its own certificate. `off`: plain HTTP on `PORT`, for a proxy in front |
+| `RELAY_HOST` | found out | the public name, or a public IPv4 address. Needed with `RELAY_TLS=off` |
+| `RELAY_URL` | `https://$RELAY_HOST` | the public origin, where that is something else (a port). Only with `RELAY_TLS=off` |
+| `RELAY_HUB` | `https://lol.developerz.ai` | the hub whose sign-ins count and whose pages may connect |
+| `RELAY_NAME` | the host | what the page calls this relay |
+| `RELAY_PASSWORD` | made, `/data/password` | lets somebody join, once. Secret |
+| `RELAY_SECRET` | made, `/data/secret` | seals the stored keys; at least 32 characters (`openssl rand -base64 32`). Secret. With another one the relay refuses to start |
+| `RELAY_LAN` | `on` | `off`: servers and providers on private addresses are refused. Turn it off where the relay stands in a network its members should not reach |
+| `RELAY_PROXIES` | `1` | proxies in front that add to `X-Forwarded-For`; a client's address is read that many places from the right. `0`: the socket's own address. Cloudflare Tunnel straight to the relay is `1`, with an ingress behind it that appends as well `2`. Wrong passwords, noise and waiting sockets are counted by it, so where it is a proxy's, one stranger shuts everybody out |
+| `RELAY_ACME_CA` | Let's Encrypt | another ACME directory, as its staging one: `https://acme-staging-v02.api.letsencrypt.org/directory`. Browsers trust none of its certificates |
+| `RELAY_DATA` | `/data` | where the database, the made secrets and the certificates are |
+| `PORT` | `8080` | the port of the relay itself; with `RELAY_TLS=auto` it is only open inside the container |
+
+`RELAY_PASSWORD_FILE` and `RELAY_SECRET_FILE` name a file with the value instead.
+
+## Set somebody up from the console
+
+`docker exec -i lol-relay relay setup <who> < me.json` (`kubectl exec -i deploy/lol-relay -- relay setup <who> < me.json`) gives a member an SSH key, providers, a model and servers, through the same checks as the page. Every part can be left out:
+
+```json
+{
+  "key": "<a private SSH key, the whole file as one string>",
+  "providers": [
+    { "kind": "openrouter", "key": "<key>" },
+    { "kind": "router", "name": "work", "url": "https://router.example.com", "key": "<key>" }
+  ],
+  "model": "work/<model>",
+  "boxes": [{ "host": "203.0.113.7", "user": "root", "port": 22, "name": "eu-3" }]
+}
+```
+
+- `<who>` is a login that `relay members` shows, or `gh:<number>`, the `id` at `https://api.github.com/users/<login>`. With the number it also works for somebody who has not joined yet: all is there when they join, for which they still need the password. Look twice at the number: whoever has that account gets what is in the document.
+- Run it again with more, or with changes. A provider with the same name, or a server with the same address, user and port, is brought up to date; what is not in the document stays.
+- It prints a line for each thing and waits up to 60 s for the servers. It ends with 1 when something was refused; the rest is done all the same.
+- The key counts as the member's own: the relay never takes it off a server.
+- Without `key` they keep the one the relay made for them. Its public half is the first line that is printed: it belongs in `~/.ssh/authorized_keys` of their servers.
+- It needs the running relay, and talks to it through a socket file that only the container's own user can open. No port leads there. Keep the document out of the arguments and out of a history: it holds keys.
+
+## Its name and certificate
+
+Without `RELAY_HOST` the relay asks `checkip.amazonaws.com` (or `api.ipify.org`) for the machine's public address and tries, in this order, until one gets a certificate: `203-0-113-7.sslip.io`, `203-0-113-7.nip.io`, `203.0.113.7`. The first two are domains shared by everybody, whose limit at Let's Encrypt is high but can be used up; the bare address shares its limit with nobody, and its certificate lasts six days instead of ninety. The name that worked is kept in `/data/host`, because members have it in their list, and changes only when the address of the machine does.
+
+When a certificate is refused, `relay join` says why instead of printing a link, and `docker logs lol-relay` has it too. Mostly it is a closed port: open 80 and 443 in the firewall of the provider. Caddy asks again by itself, with growing pauses; nothing has to be started again.
+
+## Behind an ingress
+
+`RELAY_TLS=off`, `RELAY_HOST`, plain HTTP on `PORT`.
+
+| | |
+|---|---|
+| Replicas | **one**, strategy `Recreate`: SQLite has one writer, and two relays would work on the same servers twice |
+| Volume | `/data`. The relay does not chown: `fsGroup: 10001` |
+| Security | uid and gid 10001, read-only root, all capabilities dropped, no privilege escalation. It writes `/data` and `/tmp` (an `emptyDir`) |
+| Probes | live `/healthz`, ready `/readyz` (503 from `SIGTERM` on). Neither waits for the hub |
+| Stop | at most 5 s; a grace period of 15 s is plenty. What runs on the servers goes on |
+| Secrets | `RELAY_PASSWORD` and `RELAY_SECRET` from a secret, as value or `_FILE` |
+| Proxy | WebSockets on `/ws`, no response buffering. Uploads are requests of 1 MB each. `X-Forwarded-For` set by the proxy, with the client's own address (in Kubernetes: `externalTrafficPolicy: Local`, or the PROXY protocol) |
+| Goes out to | SSH on any port, https to the hub and to the providers members name, DNS |
+| Backup | an atomic snapshot of the volume, or `relay backup <file>`. Keep `RELAY_SECRET` with it: without it the keys in it cannot be read |
+
+Without a sign-in it answers `/` (a plain page), `/healthz`, `/readyz` and the preflight of `/upload`. `/ws` takes the hub's `Origin` only and answers nothing before a good `hello`.
+
+What one can take from the others is bounded:
+
+| Who | Has at most |
+|---|---|
+| a socket without a sign-in | one frame of 32 KB, 10 to 25 s; anything but a good `hello` closes it |
+| an address | 32 such sockets; after five that sent what no page does it gets 429, for 2 s, then up to a minute |
+| a member | 20 connected pages and, over all of them, 32 MB nobody has read yet and 32 open terminals: over that the page that lags most is let go, and comes back by itself; when none lags, one more terminal is refused |
+| a member | 2 MB sent at once from all pages, then 256 KB a second; over that the page that sent it is closed |
+| a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
+| a member | 100 servers, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
+
+Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 13 MB.
+
+## What it stores
+
+`/data/relay.db` (SQLite, WAL): members, their servers, providers, SSH key, a state per session. Private keys, provider keys and notify tokens are sealed with AES-256-GCM under `RELAY_SECRET`. A password for a server is used once and never stored.
+
+## Work on it
+
+| | |
+|---|---|
+| `main.ts` | the program: wiring and signals |
+| `src/commands.ts`, `src/console.ts` | `relay join`, `members`, …; `relay setup`, on both ends of its socket file |
+| `src/run.ts`, `src/front/` | start order; Caddy, names and certificates |
+| `src/server.ts`, `src/connection.ts`, `src/calls.ts` | the port, one socket, what each request does |
+| `src/member.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; the bound over all their pages; what goes to one page, and what waits while it is slow |
+| `src/store/`, `src/secret.ts` | the tables, the seal |
+| `src/providers/`, `src/notify.ts`, `src/uploads.ts` | providers and the router sign-in, push messages, files in parts |
+| `src/box/` | everything that touches SSH; `port.ts` is the line between |
+| `dev/` | the same server with scripted servers behind it |
+
+```sh
+bun web/packages/relay/dev/fake-relay.ts --port 4100 --scenario busy   # empty, trouble; --join, --pace 0.1
+cd web && bun test ./packages/relay
+docker buildx build -f docker/relay.Dockerfile --build-arg BUILD_ID=$(git rev-parse HEAD) .   # from web/
+```

@@ -13,6 +13,7 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 | How do I steer it? | Type a line. While it works, it counts as part of the task. [More](big-tasks.md#step-in-or-stop-it) |
 | How do I stop it? | Esc. A goal is paused then, and your next line goes on with it. Ctrl-C twice leaves. [More](big-tasks.md#step-in-or-stop-it) |
 | How do I go on later? | `lol -c` in the same project, also after a crash or a reboot. [More](sessions.md) |
+| I work on several servers. Can I see them all? | Yes, on one page, from the phone too, with a relay you run. [More](web.md) |
 | Can it break something? | It has your rights and never asks for permission, and there is [no undo](trouble.md#there-is-no-undo). Commit first. |
 
 ## Pages
@@ -25,6 +26,7 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 | [Providers](providers.md) | connect a router, OpenRouter, z.ai, DeepSeek, Ollama or vLLM |
 | [Reviews and CI](reviews-and-ci.md) | know how a pull request gets merged, and when lol stops |
 | [Sessions](sessions.md) | go on later, or run several lols at once |
+| [All your servers, one page](web.md) | see and steer lol on every server from a browser or a phone |
 | [Scripts](scripts.md) | run lol without a terminal |
 | [Ready-made scripts](recipes.md) | copy a nightly run, a pull request per issue, a cost report |
 | [lol in CI](ci.md) | label an issue and get a pull request, or run any task on GitHub Actions |

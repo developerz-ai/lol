@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One-time setup: check the toolchain, bootstrap vcpkg at the baseline vcpkg.json pins, and install
-# the bin/ scripts' pinned dev tools (bun install) and linters (scripts/pinned-tools.ts).
+# the bin/ scripts' pinned dev tools (bun install) and linters (scripts/pinned-tools.ts), and web/'s
+# packages (its app and database are made by `cd web && bun run setup`).
 # vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
 #
 # Exit codes: 0 ready (a missing clang-tidy of CI's major, or a linter that could not be fetched, is
@@ -100,6 +101,7 @@ done
 # The gate lints with CI's versions, never another one. Without them everything else still builds and
 # tests; bin/check refuses (75) until they are there. CI's legs take only what they use.
 if [[ -z ${GITHUB_ACTIONS:-} ]]; then
+  (cd web && bun install --frozen-lockfile) >&2
   bun scripts/pinned-tools.ts >&2 || echo "bin/setup: note: bin/check refuses until bin/setup has fetched them" >&2
   if ! command -v clang-tidy-22 >/dev/null && ! clang-tidy --version 2>/dev/null | grep -q "version 22\."; then
     echo "bin/setup: note: no clang-tidy 22: bin/test works; bin/check refuses until: ci/llvm-apt.sh 22 && sudo apt-get update && sudo apt-get install -y clang-tidy-22" >&2

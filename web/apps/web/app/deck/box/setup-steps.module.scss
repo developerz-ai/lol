@@ -1,0 +1,67 @@
+@use '../../../shared/tokens' as t;
+
+.steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step {
+  display: grid;
+  grid-template: 'sign name detail' auto '. more more' auto / t.space(5) auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: t.space(2);
+  padding-block: t.rem(3px);
+}
+
+.sign {
+  grid-area: sign;
+  align-self: center;
+  display: grid;
+  font-size: t.rem(14px);
+}
+
+.name {
+  grid-area: name;
+}
+
+.detail {
+  @include t.type(small);
+
+  grid-area: detail;
+  color: t.role('fg-muted');
+  overflow-wrap: anywhere;
+}
+
+.more {
+  grid-area: more;
+  padding-block: t.space(2);
+}
+
+.done .sign,
+.skipped .sign,
+.skipped .name,
+.todo .name {
+  color: t.role('fg-muted');
+}
+
+.doing .name {
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.failed .sign,
+.failed .name,
+.failed .detail {
+  color: t.role('danger');
+}
+
+.code {
+  @include t.column(t.space(3), flex-start);
+}
+
+.words {
+  @include t.type(body);
+
+  margin: 0;
+}

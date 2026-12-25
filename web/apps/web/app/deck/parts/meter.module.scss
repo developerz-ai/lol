@@ -1,0 +1,60 @@
+@use '../../../shared/tokens' as t;
+
+.meter {
+  @include t.figures;
+
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: baseline;
+  column-gap: t.space(2);
+  row-gap: t.rem(3px);
+  min-inline-size: 0;
+
+  .bar {
+    grid-column: 1 / -1;
+  }
+}
+
+.label {
+  @include t.type(micro);
+
+  color: t.role('fg-muted');
+}
+
+.text {
+  @include t.type(small);
+  @include t.truncate;
+
+  text-align: end;
+
+  .high & {
+    color: t.role('fg-strong');
+    font-weight: t.weight(semibold);
+  }
+
+  .bad & {
+    color: t.role('danger');
+    font-weight: t.weight(semibold);
+  }
+}
+
+// The kit's bar: thinner, and grey while all is well, which is no tone of the kit.
+.bar {
+  @include t.on-kit {
+    block-size: t.rem(3px);
+    border-radius: t.radius(pill);
+    overflow: hidden;
+  }
+}
+
+.calm {
+  @include t.on-kit {
+    --tone: #{t.role('fg-muted')};
+  }
+}
+
+.work {
+  @include t.on-kit {
+    block-size: t.rem(5px);
+  }
+}

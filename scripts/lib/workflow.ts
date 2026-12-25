@@ -14,6 +14,13 @@ export interface Leg {
   readonly nightly: boolean;
 }
 
+/** A leg of web/'s gate: bin/check --only web with LOL_WEB_PART=<part>. */
+export interface WebLeg {
+  readonly name: string;
+  /** "<step>[,<step>...][ k/n]" (scripts/lib/web.ts parseWebPart). */
+  readonly part: string;
+}
+
 const LEG = /^\s+- \{ (.*) \}\s*$/;
 const PAIR = /(name|cc|cxx|args|shard|nightly): ("[^"]*"|[^,]*)/g;
 
@@ -21,7 +28,7 @@ export function parseLegs(workflow: string): Leg[] {
   const legs: Leg[] = [];
   for (const text of workflow.split('\n')) {
     const body = LEG.exec(text)?.[1];
-    if (body === undefined || !body.startsWith('name: ')) continue;
+    if (body === undefined || !body.startsWith('name: ') || WEB_LEG.test(body)) continue;
     const fields = new Map<string, string>();
     for (const match of body.matchAll(PAIR)) {
       fields.set(match[1] ?? '', (match[2] ?? '').replaceAll('"', '').trim());
@@ -38,6 +45,15 @@ export function parseLegs(workflow: string): Leg[] {
   }
   return legs;
 }
+
+const WEB_LEG = /^name: (web-[a-z0-9-]+), part: "([^"]+)"$/;
+
+/** The web legs: `- { name: web-unit, part: "unit,contract,job" }`. */
+export const parseWebLegs = (workflow: string): WebLeg[] =>
+  workflow.split('\n').flatMap((text) => {
+    const m = WEB_LEG.exec(LEG.exec(text)?.[1] ?? '');
+    return m === null ? [] : [{ name: m[1] ?? '', part: m[2] ?? '' }];
+  });
 
 /** The top-level job ids under `jobs:`. */
 export function jobIds(workflow: string): string[] {

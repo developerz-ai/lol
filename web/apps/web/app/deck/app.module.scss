@@ -1,0 +1,41 @@
+@use '../../shared/tokens' as t;
+
+.frame {
+  display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  block-size: 100dvh;
+  background: t.role('bg');
+  color: t.role('fg');
+
+  @include t.type(body);
+
+  // Beside a notch and under a status bar; what stands at the lower edge adds that one itself.
+  @include t.safe-area-padding(block-start);
+  @include t.safe-area-padding(inline);
+
+  @include t.respond-to(md) {
+    grid-template: minmax(0, 1fr) / t.rem(264px) minmax(0, 1fr);
+  }
+
+  @include t.respond-to(xl) {
+    grid-template-columns: t.rem(296px) minmax(0, 1fr);
+  }
+}
+
+.main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.wait {
+  flex: 1;
+}
+
+.broken {
+  padding: t.space(6);
+}

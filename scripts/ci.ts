@@ -9,17 +9,19 @@ import type { CiScope } from './lib/ci-scope';
 import { run } from './lib/exec';
 import { EXIT, main, refuse, usage } from './lib/exit';
 import { needCxx } from './lib/toolchain';
-import { type Leg, parseLegs } from './lib/workflow';
+import { type Leg, parseLegs, parseWebLegs, type WebLeg } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci <leg> [--any-compiler] | bin/ci --list
   --list           every leg and job, one per line: whether CI runs it for this change (against
                    origin/main, committed or not) and why (scripts/lib/ci-scope.ts, the module CI's
                    changes job asks); then the script and release jobs
-  <leg>            e.g. gcc-14, clang-19, tidy-1, or a job of its own: lint, revert-guard [<pr>],
+  <leg>            e.g. gcc-14, clang-19, tidy-1, web-unit, or a job of its own: lint, revert-guard [<pr>],
                    fuzz, macos (on whatever machine this is), or release-bench (release.yml's bench job, on ci/build-musl.sh's binary)
   --any-compiler   grade with the C++23 compiler bin/setup picks when the leg's is not installed
                    (it says so: the result is then not the leg's)
 
+A web leg is a part of web/'s gate; CI folds the parts into one verdict (its web-verdict job), which
+bin/check --only web gives on one machine.
 A tidy leg runs its shard of the scope as CI would for this change: tidy-k is shard k/n, n the
 tidy legs this change needs (one per 40 files, at most 8).
 The tidy scope follows CI's rule: everything on main, the change against origin/main on a branch.
@@ -77,14 +79,23 @@ export const planFor = (leg: Leg, cxx = leg.cxx, cc = leg.cc): Plan => ({
   env: { CC: cc, CXX: cxx, LOL_TIDY_SHARD: leg.shard },
 });
 
+/** What bin/check is run with for a leg of web/'s gate. */
+export const webPlanFor = (leg: WebLeg): Plan => ({
+  argv: ['bin/check', '--only', 'web'],
+  env: { LOL_WEB_PART: leg.part },
+});
+
 /** bin/ci --list: each leg with CI's choice for this change and why, then the other jobs. */
-export function listLines(scope: CiScope): string[] {
+export function listLines(scope: CiScope, webLegs: readonly WebLeg[]): string[] {
   const width = Math.max(...scope.legs.map((c) => c.leg.name.length), 'release-budgets'.length);
   const pad = (name: string): string => name.padEnd(width);
   return [
     ...scope.legs.map(
       (c) =>
         `${pad(c.leg.name)}  ${c.runs ? 'runs ' : 'skips'}  ${c.leg.name.startsWith('tidy-') && c.runs ? `shard ${c.leg.shard}: ` : ''}${c.why}`,
+    ),
+    ...webLegs.map(
+      (l) => `${pad(l.name)}  ${scope.web.runs ? 'runs ' : 'skips'}  ${scope.web.why}: ${l.part}`,
     ),
     ...Object.keys(CI_SCRIPT_JOBS).map((j) => `${pad(j)}  job    a CI job of its own`),
     ...Object.keys(RELEASE_JOBS).map((j) => `${pad(j)}  job    release.yml`),
@@ -101,12 +112,14 @@ if (import.meta.main) {
       return EXIT.ok;
     }
     const root = join(import.meta.dir, '..');
-    const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8'));
+    const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
+    const legs = parseLegs(workflow);
+    const webLegs = parseWebLegs(workflow);
     // CI's scope for this change: which legs run, and each tidy leg's shard of it.
     const env = { ...process.env, GITHUB_EVENT_NAME: process.env['GITHUB_EVENT_NAME'] ?? 'local' };
     const scope = await scopeHere(run, root, legs, env);
     if (flagBool(args, 'list')) {
-      process.stdout.write(`${listLines(scope).join('\n')}\n`);
+      process.stdout.write(`${listLines(scope, webLegs).join('\n')}\n`);
       return EXIT.ok;
     }
     const name = args.positional[0] ?? '';
@@ -121,10 +134,15 @@ if (import.meta.main) {
         );
       return passThrough(name, release, root);
     }
+    const web = webLegs.find((l) => l.name === name);
+    if (web !== undefined && args.positional.length === 1) {
+      const { argv, env } = webPlanFor(web);
+      return passThrough(name, argv, root, env);
+    }
     const leg = legs.find((l) => l.name === name);
     if (args.positional.length !== 1 || leg === undefined) {
       throw usage(
-        `bin/ci: no leg ${name || '(none given)'} in ${WORKFLOW}; legs: ${legs.map((l) => l.name).join(' ')}`,
+        `bin/ci: no leg ${name || '(none given)'} in ${WORKFLOW}; legs: ${[...legs, ...webLegs].map((l) => l.name).join(' ')}`,
       );
     }
     const choice = scope.legs.find((c) => c.leg.name === leg.name);

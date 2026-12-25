@@ -1,0 +1,104 @@
+@use '../../../shared/tokens' as t;
+
+.header {
+  @include t.rule;
+
+  position: sticky;
+  inset-block-start: 0;
+  z-index: t.z(sticky);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
+  min-block-size: t.space(12);
+  padding-block: t.space(2);
+  padding-inline: t.space(6);
+  background: t.role('bg');
+
+  @include t.respond-down(md) {
+    gap: t.space(1);
+    padding-block: t.space(1);
+    padding-inline: t.space(1) t.space(2);
+
+    &:not(:has(.back)) {
+      padding-inline-start: t.space(4);
+    }
+  }
+}
+
+.back {
+  display: none;
+
+  @include t.respond-down(md) {
+    display: contents;
+  }
+}
+
+.words {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: baseline;
+  gap: t.space(3);
+
+  @include t.respond-down(md) {
+    display: grid;
+    gap: 0;
+  }
+}
+
+.title {
+  @include t.type(read);
+  @include t.truncate;
+
+  margin: 0;
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+// The same words twice: a heading where the sidebar switches, a button where the thumb does.
+.words > .title {
+  @include t.respond-down(md) {
+    @include t.visually-hidden;
+  }
+}
+
+.switch {
+  @include t.focus-ring;
+
+  display: none;
+
+  @include t.respond-down(md) {
+    display: flex;
+    align-items: center;
+    gap: t.space(1);
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+}
+
+.arrows {
+  flex: none;
+  color: t.role('fg-muted');
+  font-size: t.rem(14px);
+}
+
+.sub {
+  @include t.type(small);
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}
+
+.actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+}

@@ -1,0 +1,91 @@
+import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { furnish, online, startHost } from './testing/host';
+import { closeLeft, startSshd } from './testing/sshd';
+
+setDefaultTimeout(30_000);
+afterAll(closeLeft);
+
+test('a server that never stops talking is let go, and its flood is not kept', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd, { pauses: [9999] });
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  await sshd.write(
+    'flood',
+    // Few of them, again and again: it is the talking that is too much, not their number.
+    Array.from({ length: 3000 }, (_, i) =>
+      JSON.stringify({
+        t: 'session',
+        id: `s${i % 100}`,
+        meta: { dir: '/x', kind: 'lol' },
+        dir: '/x',
+      }),
+    ).join('\n'),
+  );
+  // The probe's own awk, from its next look on. No page is open.
+  await sshd.write(
+    'bin/awk',
+    '#!/bin/sh\ncase "$*" in *page=*) while cat "$HOME/flood"; do :; done ;; *) exec /usr/bin/awk "$@" ;; esac\n',
+    0o755,
+  );
+  sshd.cut();
+  it.host.open();
+  await it.until(() => it.host.box().why?.code === 'too_loud');
+  expect(it.host.box().state).toBe('offline');
+  expect(it.host.sessions().length).toBeLessThanOrEqual(100);
+  // The next pause is hours long, and nothing of the flood that is still on its way counts.
+  await sshd.shell('true');
+  expect(it.host.box().state).toBe('offline');
+});
+
+test('many pages that ask for the folders at once cost one look', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  const before = sshd.commands.length;
+  await Promise.all(Array.from({ length: 64 }, () => it.host.dirs()));
+  expect(sshd.commands.length - before).toBeLessThanOrEqual(2);
+});
+
+test('a server with more sessions than there can be is let go', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd, { pauses: [9999] });
+  sshd.accept.add(it.key.publicKey);
+  await sshd.shell(
+    `for i in $(seq 1 260); do mkdir -p .lol/web/s$i; echo '{"dir":"/x","kind":"lol"}' >.lol/web/s$i/meta.json; echo lol >.lol/web/s$i/kind; echo /x >.lol/web/s$i/dir; echo 0 >.lol/web/s$i/code; done`,
+  );
+  it.host.open();
+  await it.until(() => it.host.box().why?.code === 'too_loud');
+  expect(it.host.sessions().length).toBeLessThanOrEqual(250);
+});
+
+test('what a member may follow and read at once is counted, and given back', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  it.host.watch(true);
+  const { id } = await it.host.start({ dir: '~', kind: 'lol', line: '/goal x' });
+  await it.until(() => it.session(id)?.state === 'working');
+  const follow = () => it.host.follow(id, undefined, { events: () => undefined });
+  const open = await Promise.all(Array.from({ length: 20 }, follow));
+  await expect(follow()).rejects.toThrow('Too many sessions are open');
+  open[0]?.close();
+  open[0]?.close();
+  const next = await follow();
+  await expect(follow()).rejects.toThrow('Too many sessions are open');
+  for (const each of [...open, next]) each.close();
+
+  // Three reads at a time and sixty that wait; the one after those hears a no.
+  const pages = Array.from({ length: 64 }, () => it.host.earlier(id, 100));
+  const told = await Promise.allSettled(pages);
+  expect(told.filter((each) => each.status === 'rejected')).toHaveLength(1);
+});

@@ -1,0 +1,78 @@
+// This app's authoring layer for stylesheets: `@use '../../shared/tokens' as t;` and reach for
+// `t.role(…)`, `t.space(…)`, `t.text(…)`. Emits no CSS: every module is its own Sass compilation.
+@use 'sass:list';
+@use 'sass:map';
+@use '@ultimat3/ui/tokens' as ui;
+@forward '@ultimat3/ui/tokens';
+
+/// The highlighter: only on what needs a person (DESIGN.md, Colour).
+@function mark($alpha: 1) {
+  @return rgb(var(--color-mark) / $alpha);
+}
+
+/// A few words marked as with a pen.
+@mixin marked {
+  background: mark();
+  color: rgb(var(--color-mark-fg));
+}
+
+/// A hairline between things: quieter than an edge one can press.
+@mixin rule($edge: block-end) {
+  border-#{$edge}: ui.stroke(hairline) solid ui.role('line', 0.65);
+}
+
+/// What a machine says: a path, a branch, a host, a command.
+@mixin machine {
+  font-family: var(--font-mono);
+  font-size: 0.93em;
+}
+
+/// Figures that change must not move what is beside them.
+@mixin figures {
+  font-variant-numeric: tabular-nums;
+}
+
+/// For a class of ours on a part of the kit: the kit's own classes weigh the same and may stand
+/// after ours in the page's sheet, so ours count twice.
+@mixin on-kit {
+  &#{&} {
+    @content;
+  }
+}
+
+/// The text steps of the deck. Fixed, not fluid: an instrument keeps its proportions.
+$steps: (
+  micro: (
+    0.75rem,
+    1rem,
+  ),
+  small: (
+    0.8125rem,
+    1.25rem,
+  ),
+  body: (
+    0.875rem,
+    1.375rem,
+  ),
+  read: (
+    1rem,
+    1.5rem,
+  ),
+  title: (
+    1.125rem,
+    1.5rem,
+  ),
+  figure: (
+    1.5rem,
+    1.75rem,
+  ),
+);
+
+@mixin type($step) {
+  $pair: map.get($steps, $step);
+  @if not $pair {
+    @error 'type(#{$step}): one of #{map.keys($steps)}';
+  }
+  font-size: list.nth($pair, 1);
+  line-height: list.nth($pair, 2);
+}

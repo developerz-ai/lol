@@ -62,6 +62,8 @@ describe('scanTree findings', () => {
     expect(rules(`https://mcp.${domain}.ai/v1`)).toEqual([RULES.host]);
     expect(rules(`https://A.B.${domain.toUpperCase()}.AI`)).toEqual([RULES.host]);
     expect(rules(`https://www.${domain}.ai and https://${domain}.ai/docs`)).toEqual([]);
+    expect(rules(`https://lol.${domain}.ai/relay.sh, wss://ultimate.${domain}.ai`)).toEqual([]);
+    expect(rules(`https://x.lol.${domain}.ai`)).toEqual([RULES.host]);
   });
 
   test('a private repository is flagged; public ones are not', () => {
@@ -82,6 +84,9 @@ describe('scanTree findings', () => {
     // A decorator in a diff line: the local part would be only punctuation.
     expect(rules(`diff += "+${at}pytest.mark.skip";`)).toEqual([]);
     expect(rules(`mail x+${at}corp.io`)).toEqual([RULES.email]);
+    // An escaped line break before an @ is no local part; before an address it hides nothing.
+    expect(rules(`'see\\n${at}a.png'`)).toEqual([]);
+    expect(rules(`'see\\njane${at}corp.io'`)).toEqual([RULES.email]);
   });
 
   test('a private key block is flagged, in a binary file too; a public key is not', () => {
@@ -148,6 +153,13 @@ describe('scanTree private config and secret stores', () => {
         [RULES.privatePath],
       );
     expect(rules(`source ${tilde}/.config/someone-tools/env`)).toEqual([RULES.privatePath]);
+  });
+
+  test("~/.ssh/authorized_keys is every server's; anything beside it is flagged", () => {
+    const keys = `${tilde}/.ssh/authorized_keys`;
+    expect(rules(`cat key.pub >> ${keys}; f="$HOME/.ssh/authorized_keys"`)).toEqual([]);
+    for (const text of [`${keys}.old`, `${keys} ${tilde}/.ssh/known_hosts`])
+      expect({ text, found: rules(text) }).toEqual({ text, found: [RULES.privatePath] });
   });
 
   test('a shell-escaped space keeps a ~/.config dir name whole: a public prefix is not enough', () => {

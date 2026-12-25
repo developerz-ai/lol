@@ -48,6 +48,8 @@ import {
 } from './lib/scope';
 import { shardCount, splitCtest, UNIT_BINARY } from './lib/shards';
 import { configureLine, jobs, needBun, needCxx, needTools, needVcpkg } from './lib/toolchain';
+import { isWeb } from './lib/web';
+import { needWeb, webChanged, webScoped, webStage } from './lib/web-stage';
 
 export const STAGES = [
   'public-tree',
@@ -58,6 +60,7 @@ export const STAGES = [
   'tidy',
   'tsan',
   'bench',
+  'web',
 ] as const;
 export type Stage = (typeof STAGES)[number];
 
@@ -80,6 +83,10 @@ The full gate's stages, in order (<stages> is a comma list):
                long soak
   bench        bench/selftest and the eval harness unit tests, in slices side by side (no
                network, no model)
+  web          web/'s own gate, x verify (web/CLAUDE.md), on its packages, a Postgres in a
+               container (docker, or TEST_DATABASE_URL) and a Chrome, each refused when missing.
+               Not asked for by name, it runs on main and when web/ differs from the base
+  LOL_WEB_PART="<step>[,<step>...][ k/n]"   only these steps of it (CI runs four parts)
 
 Tidy scope: on a branch (and a PR) the .cpp files changed against the base plus every .cpp
 including a changed header, directly or through another header of ours; the same for a push to
@@ -109,8 +116,9 @@ so when there is none: scripts/gcc-syntax.ts); clang-tidy on the touched .cpp fi
 including a touched header; and the tests of every module those files belong to (ctest label
 <module> = the Catch2 tag; a module with no tagged test is red). A prompts/ or skills/ change
 builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests
-and runs that file's cases. A path neither in the tree nor deleted in git is bad usage (64).
-Passing exits 79.
+and runs that file's cases. A path under web/: x verify's static steps over web/, then the unit
+tests the path reaches (x impact); no container, no browser. A path neither in the tree nor deleted
+in git is bad usage (64). Passing exits 79.
 
 Output: one summary line with each step's time; on failure the error lines and the log path.
 Full logs in tmp/lol/check/last/ (one dir per run; LOL_VERBOSE=1 streams them; CI always does).
@@ -356,6 +364,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   const cxxStages = asanBuild || has('tsan');
   let cxx = { cxx: '', cc: '' };
   if (has('tidy')) await clangTidy(c.run, SCRIPT); // refuse before any build
+  if (has('web')) await needWeb(c);
   if (cxxStages) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
@@ -371,8 +380,8 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
   }
   if (has('format')) await formatStep(c, await listed(c, '*.cpp', '*.hpp'));
   if (has('scripts')) await scriptsStage(c);
-  // bench builds nothing, but both its steps fill the machine: it takes the run's slot too.
-  if (cxxStages || has('bench'))
+  // bench and web build nothing here, but their steps fill the machine: they take the run's slot too.
+  if (cxxStages || has('bench') || has('web'))
     await holds.build(...(asanBuild ? ['asan'] : []), ...(has('tsan') ? ['tsan'] : []));
   if (asanBuild) await configure(c.steps, c.root, 'asan', cxx, true);
   if (has('asan')) {
@@ -429,6 +438,7 @@ export async function full(c: Ctx, stages: readonly Stage[]): Promise<number> {
       env: await holds.testEnv(),
     });
   }
+  if (has('web')) await webStage(c);
   const all = stages.length === STAGES.length;
   await c.steps.summary('green', all ? undefined : `stages: ${stages.join(' ')}`);
   return EXIT.ok;
@@ -472,7 +482,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     rel.filter(there),
     rel.filter((p) => !there(p)),
   );
-  if (cpp.length > 0 || modules.length > 0 || embedded || e2e.length > 0) {
+  const cxxGate = cpp.length > 0 || modules.length > 0 || embedded || e2e.length > 0;
+  if (cxxGate) {
     needTools(SCRIPT, ['cmake', 'ninja']);
     needVcpkg(SCRIPT);
     const cxx = await needCxx(c.run, SCRIPT, c.env, provenCxx(c.root, 'debug'));
@@ -535,6 +546,9 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     if (e2eSelect !== undefined)
       await ctestStep(c.steps, c.run, c.root, 'debug', 'e2e tests', ctest(e2eSelect), heavyHere);
   }
+  const web = rel.filter(isWeb);
+  if (web.length > 0 && !cxxGate) await holds.build(); // the run's slot, taken above for C++
+  if (web.length > 0) c.steps.note(`web/: ${await webScoped(c, web)}`);
   await c.steps.summary(
     'scoped gate passed',
     `${cpp.length} C++ file(s), ${linted} linted, modules: ${embedded ? 'all (prompts/skills changed)' : modules.join('|') || 'none'}${e2e === 'all' ? ', every e2e case' : e2e.length > 0 ? `, e2e: ${e2e.join(' ')}` : ''}; CI grades the rest`,
@@ -565,6 +579,14 @@ if (import.meta.main) {
         throw usage(`${SCRIPT}: paths and --only/--skip do not mix`);
       return scoped(c, args.positional);
     }
-    return full(c, stagesFrom(flagString(args, 'only'), flagString(args, 'skip')));
+    const only = flagString(args, 'only');
+    const stages = stagesFrom(only, flagString(args, 'skip'));
+    if (only !== undefined || !stages.includes('web') || (await webChanged(c.git, c.env)))
+      return full(c, stages);
+    c.steps.note('web/ as on origin/main: not graded (--only web)');
+    return full(
+      c,
+      stages.filter((s) => s !== 'web'),
+    );
   });
 }

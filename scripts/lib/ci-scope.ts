@@ -5,7 +5,8 @@
 import { posix } from 'node:path';
 import { isTooling } from './includes';
 import { tidyScope } from './scope';
-import type { Leg } from './workflow';
+import { breaksWeb, WEB_GATE_FILES } from './web';
+import type { Leg, WebLeg } from './workflow';
 
 /** The leg of bench/selftest, the eval harness and the kernel bench. */
 export const BENCH_LEG = 'bench';
@@ -71,10 +72,12 @@ export function gateFiles(read: (path: string) => string | undefined): Set<strin
   return seen;
 }
 
-export type Kind = 'prose' | 'tooling' | 'tests' | 'code';
+export type Kind = 'prose' | 'tooling' | 'web' | 'tests' | 'code';
 
 /** What a changed path outside the gate's own scripts can break, from least to most. */
 export function kindOf(path: string): Kind {
+  // web/ and lol share no build: what one side's legs grade cannot break the other's.
+  if (breaksWeb(path) || WEB_GATE_FILES.has(path)) return 'web';
   if (TESTS.test(path)) return 'tests';
   if (PROSE.test(path)) return 'prose';
   if (isTooling(path) && !TRIPLETS.test(path)) return 'tooling';
@@ -100,6 +103,8 @@ export interface LegChoice {
 
 export interface CiScope {
   readonly legs: readonly LegChoice[];
+  /** web/'s legs: all of them run, or none; x verify merge folds nothing less than the whole gate. */
+  readonly web: { readonly runs: boolean; readonly why: string };
   /** One line: why this set. */
   readonly why: string;
 }
@@ -118,7 +123,11 @@ export const isWarmed = (leg: Leg): boolean => leg.name !== BENCH_LEG && !leg.ni
 
 /** Every leg, tidy in all its shards. */
 export function everyLeg(legs: readonly Leg[], why: string): CiScope {
-  return { legs: legs.map((leg) => ({ leg, runs: true, why })), why: `${why}: every leg` };
+  return {
+    legs: legs.map((leg) => ({ leg, runs: true, why })),
+    web: { runs: true, why },
+    why: `${why}: every leg`,
+  };
 }
 
 export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
@@ -126,12 +135,13 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
     return everyLeg(legs, `a ${i.event} run`);
   if (i.changed === undefined) return everyLeg(legs, 'no base to diff against');
   const touched = [...i.changed, ...i.deleted];
-  const gate = touched.find((f) => i.gate.has(f));
+  const gate = touched.find((f) => i.gate.has(f) && !WEB_GATE_FILES.has(f));
   if (gate !== undefined) return everyLeg(legs, `${gate} is part of the gate`);
   const kinds = new Map(touched.map((f) => [f, kindOf(f)]));
   const first = (k: Kind): string | undefined => touched.find((f) => kinds.get(f) === k);
   const code = first('code');
   const tests = first('tests');
+  const web = first('web');
   const lintWhy = first('tooling') ?? first('prose');
   const maxTidy = legs.filter((l) => tidyLeg(l) !== undefined).length;
   const tidyFiles =
@@ -161,7 +171,10 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
       return {
         leg,
         runs: false,
-        why: `only prose or scripts outside the gate (${lintWhy ?? 'none'})`,
+        why:
+          lintWhy === undefined && web !== undefined
+            ? `lint and web/'s legs grade it (${web})`
+            : `only prose or scripts outside the gate (${lintWhy ?? 'none'})`,
       };
     if (leg.name === BENCH_LEG && code === undefined)
       return { leg, runs: false, why: `only tests changed (${tests ?? ''})` };
@@ -174,12 +187,21 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
         ? `${tests}: tests only, no bench`
         : touched.length === 0
           ? 'nothing changed: lint only'
-          : `${lintWhy}: prose or scripts outside the gate, lint only`;
-  return { legs: choices, why: `${why}; tidy: ${tidyFiles} file(s), ${shards} leg(s)` };
+          : lintWhy !== undefined
+            ? `${lintWhy}: prose or scripts outside the gate, lint only`
+            : 'no C++ changed';
+  return {
+    legs: choices,
+    web:
+      web === undefined
+        ? { runs: false, why: 'nothing web/ reads changed' }
+        : { runs: true, why: `${web} can break it` },
+    why: `${why}; tidy: ${tidyFiles} file(s), ${shards} leg(s)${web === undefined ? '' : `; web: ${web}`}`,
+  };
 }
 
 /** The legs that run, as CI's matrix wants them: args one string, the shard always set. */
-export const matrixJson = (scope: CiScope): string =>
+export const matrixJson = (scope: Pick<CiScope, 'legs'>): string =>
   JSON.stringify(
     scope.legs
       .filter((c) => c.runs)
@@ -191,3 +213,7 @@ export const matrixJson = (scope: CiScope): string =>
         shard: leg.shard,
       })),
   );
+
+/** The web legs of the scope as the web job's matrix wants them. */
+export const webMatrixJson = (scope: CiScope, legs: readonly WebLeg[]): string =>
+  JSON.stringify(scope.web.runs ? legs : []);

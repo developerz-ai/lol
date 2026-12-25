@@ -1,0 +1,80 @@
+@use '../../../shared/tokens' as t;
+
+.agent {
+  position: relative;
+  display: flex;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.column {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+
+.rail {
+  @include t.rule(inline-start);
+
+  flex: none;
+  inline-size: t.rem(296px);
+  padding: t.space(5);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.strip {
+  @include t.type(small);
+  @include t.focus-ring($offset: calc(-1 * #{t.stroke(thick)}));
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: t.space(3);
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding-inline: t.space(6);
+  border-block-start: 0;
+  border-inline: 0;
+  background: none;
+  color: t.role('fg-strong');
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(4);
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.rem(40px);
+  }
+}
+
+.item {
+  @include t.truncate;
+}
+
+.figures {
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.drop {
+  position: absolute;
+  inset: t.space(2);
+  z-index: t.z(raised);
+  display: grid;
+  place-items: center;
+  border: t.stroke(thick) dashed t.role('fg-muted');
+  border-radius: t.radius(lg);
+  background: t.role('bg', 0.9);
+  color: t.role('fg-strong');
+  pointer-events: none;
+}

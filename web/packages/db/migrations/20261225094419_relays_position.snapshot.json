@@ -1,0 +1,242 @@
+{
+  "tables": [
+    {
+      "schema": "public",
+      "name": "kept_files",
+      "columns": [
+        {
+          "name": "body",
+          "dataType": "bytea",
+          "nullable": false,
+          "default": null,
+          "position": 1
+        },
+        {
+          "name": "facts",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 2
+        },
+        {
+          "name": "id",
+          "dataType": "uuid",
+          "nullable": false,
+          "default": "gen_random_uuid()",
+          "position": 3
+        },
+        {
+          "name": "key",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 4
+        },
+        {
+          "name": "stored_at",
+          "dataType": "timestamptz",
+          "nullable": false,
+          "default": "now()",
+          "position": 5
+        }
+      ],
+      "primaryKey": ["id"],
+      "indexes": [
+        {
+          "name": "kept_files_key_key",
+          "columns": ["key"],
+          "unique": true,
+          "primary": false,
+          "where": null,
+          "order": null
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        {
+          "name": "kept_files_key_check",
+          "expression": "char_length(key) <= 500"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "people",
+      "columns": [
+        {
+          "name": "avatar",
+          "dataType": "text",
+          "nullable": true,
+          "default": null,
+          "position": 1
+        },
+        {
+          "name": "created_at",
+          "dataType": "timestamptz",
+          "nullable": false,
+          "default": "now()",
+          "position": 2
+        },
+        {
+          "name": "github_id",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 3
+        },
+        {
+          "name": "id",
+          "dataType": "uuid",
+          "nullable": false,
+          "default": "gen_random_uuid()",
+          "position": 4
+        },
+        {
+          "name": "login",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 5
+        },
+        {
+          "name": "name",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 6
+        },
+        {
+          "name": "updated_at",
+          "dataType": "timestamptz",
+          "nullable": false,
+          "default": "now()",
+          "position": 7
+        }
+      ],
+      "primaryKey": ["id"],
+      "indexes": [
+        {
+          "name": "people_github_id_key",
+          "columns": ["github_id"],
+          "unique": true,
+          "primary": false,
+          "where": null,
+          "order": null
+        }
+      ],
+      "foreignKeys": [],
+      "checks": [
+        {
+          "name": "people_github_id_check",
+          "expression": "char_length(github_id) <= 20"
+        },
+        {
+          "name": "people_login_check",
+          "expression": "char_length(login) <= 100"
+        },
+        {
+          "name": "people_name_check",
+          "expression": "char_length(name) <= 200"
+        },
+        {
+          "name": "people_avatar_check",
+          "expression": "char_length(avatar) <= 500"
+        }
+      ]
+    },
+    {
+      "schema": "public",
+      "name": "relays",
+      "columns": [
+        {
+          "name": "added_at",
+          "dataType": "timestamptz",
+          "nullable": false,
+          "default": "now()",
+          "position": 1
+        },
+        {
+          "name": "address",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 2
+        },
+        {
+          "name": "id",
+          "dataType": "uuid",
+          "nullable": false,
+          "default": "gen_random_uuid()",
+          "position": 3
+        },
+        {
+          "name": "name",
+          "dataType": "text",
+          "nullable": false,
+          "default": null,
+          "position": 4
+        },
+        {
+          "name": "person_id",
+          "dataType": "uuid",
+          "nullable": false,
+          "default": null,
+          "position": 5
+        },
+        {
+          "name": "position",
+          "dataType": "integer",
+          "nullable": false,
+          "default": null,
+          "position": 6
+        }
+      ],
+      "primaryKey": ["id"],
+      "indexes": [
+        {
+          "name": "relays_person_id_address_key",
+          "columns": ["person_id", "address"],
+          "unique": true,
+          "primary": false,
+          "where": null,
+          "order": null
+        },
+        {
+          "name": "relays_person_id_position_id_idx",
+          "columns": ["person_id", "position", "id"],
+          "unique": false,
+          "primary": false,
+          "where": null,
+          "order": null
+        },
+        {
+          "name": "relays_person_id_id_idx",
+          "columns": ["person_id", "id"],
+          "unique": false,
+          "primary": false,
+          "where": null,
+          "order": null
+        }
+      ],
+      "foreignKeys": [
+        {
+          "name": "relays_person_id_fkey",
+          "columns": ["person_id"],
+          "referencedTable": "people",
+          "referencedColumns": ["id"],
+          "onDelete": "cascade"
+        }
+      ],
+      "checks": [
+        {
+          "name": "relays_address_check",
+          "expression": "char_length(address) <= 500"
+        },
+        {
+          "name": "relays_name_check",
+          "expression": "char_length(name) <= 60"
+        }
+      ]
+    }
+  ]
+}

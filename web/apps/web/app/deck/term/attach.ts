@@ -1,0 +1,147 @@
+// One terminal of the page on one session. The store keeps it through a lost relay; this adds what
+// a person sees of that: the old screen stays until the new one is here, a server that went away
+// is waited for, and a shell that ended says so and can be opened again.
+import type { Problem } from '@web/protocol';
+import type { TermHandle, TermSink } from '../store/types';
+
+export type AttachState =
+  | { readonly at: 'opening' }
+  | { readonly at: 'live' }
+  /** The way to the server is broken; it comes back by itself. */
+  | { readonly at: 'lost' }
+  /** The shell ended, or could not be opened. */
+  | { readonly at: 'ended'; readonly why: Problem | null };
+
+export interface Size {
+  readonly cols: number;
+  readonly rows: number;
+}
+
+/** The part of the screen this needs. */
+export interface Paper {
+  /** `drawn` is called once they are on the screen. */
+  write(bytes: Uint8Array, drawn: () => void): void;
+  /** Empties screen and scrollback, in order with what was written. */
+  wipe(): void;
+}
+
+export interface AttachOptions {
+  readonly open: (size: Size, sink: TermSink) => TermHandle;
+  readonly paper: Paper;
+  readonly onState: (state: AttachState) => void;
+  /** Calls `fn` after `ms`; gives back what calls it off. */
+  readonly later: (fn: () => void, ms: number) => () => void;
+}
+
+export interface Attached {
+  /** The first call opens it. */
+  size(size: Size): void;
+  /** The same size again: of two pages on one shell the one that spoke last decides it. */
+  claim(): void;
+  /** Somebody touched a key or the screen: after a pause that claims the size too. */
+  here(): void;
+  type(text: string): void;
+  /** Whether relay and server can be reached. */
+  way(open: boolean): void;
+  /** Opens it anew after it ended. */
+  again(): void;
+  dispose(): void;
+}
+
+/** The server went away under the terminal and its state has not said so yet. */
+const RETRY_MS = 2000;
+/** Long enough to have been at another device. */
+const PAUSE_MS = 5000;
+
+export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {
+  let size: Size | null = null;
+  let handle: TermHandle | null = null;
+  let way = true;
+  let ended = false;
+  let written = false;
+  let fresh = false;
+  /** Counts terminals: what an older one still says is let go. */
+  let turn = 0;
+  let callOff = (): void => {};
+  let paused = true;
+  let unpause = (): void => {};
+
+  const claim = (): void => {
+    if (size !== null) handle?.size(size.cols, size.rows);
+  };
+
+  const start = (): void => {
+    callOff();
+    if (size === null || handle !== null || ended || !way) return;
+    turn += 1;
+    const mine = turn;
+    onState({ at: 'opening' });
+    const opened = open(size, {
+      open() {
+        if (mine !== turn) return;
+        fresh = written;
+        onState({ at: 'live' });
+      },
+      data(bytes, drawn) {
+        if (mine !== turn) return;
+        if (fresh) paper.wipe();
+        fresh = false;
+        written = true;
+        paper.write(bytes, drawn);
+      },
+      end(why) {
+        if (mine !== turn) return;
+        turn += 1;
+        handle = null;
+        if (why?.code === 'offline') {
+          onState({ at: 'lost' });
+          callOff = later(start, RETRY_MS);
+        } else {
+          ended = true;
+          onState({ at: 'ended', why: why ?? null });
+        }
+      },
+    });
+    // A refusal may have come before the handle did.
+    if (mine === turn) handle = opened;
+  };
+
+  return {
+    size(next) {
+      if (size !== null && size.cols === next.cols && size.rows === next.rows) return;
+      size = next;
+      if (handle === null) start();
+      else handle.size(next.cols, next.rows);
+    },
+    claim,
+    here() {
+      if (paused) claim();
+      paused = false;
+      unpause();
+      unpause = later(() => {
+        paused = true;
+      }, PAUSE_MS);
+    },
+    type: (text) => handle?.write(text),
+    way(now) {
+      if (now === way) return;
+      way = now;
+      if (ended) return;
+      if (!now) onState({ at: 'lost' });
+      else if (handle === null) start();
+    },
+    again() {
+      if (!ended) return;
+      ended = false;
+      start();
+    },
+    dispose() {
+      turn += 1;
+      ended = true;
+      callOff();
+      unpause();
+      handle?.close();
+      handle = null;
+    },
+  };
+};

@@ -1,0 +1,272 @@
+// The WebSocket between page and relay, `wss://<relay>/ws`. Text frames are JSON: a request has an
+// `id` and gets one answer with it as `re`; everything else is a push. Binary frames are terminals.
+import type { LinkEvent, TodoItem } from './link';
+import type {
+  Box,
+  Defaults,
+  Dir,
+  Me,
+  Problem,
+  Provider,
+  Reclaim,
+  RelayInfo,
+  Sample,
+  Session,
+  SessionKind,
+  Sort,
+  SshKey,
+  Vitals,
+} from './model';
+
+export const PROTOCOL = 1;
+
+export interface Snapshot {
+  readonly me: Me;
+  readonly relay: RelayInfo;
+  readonly boxes: readonly Box[];
+  readonly sessions: readonly Session[];
+  readonly providers: readonly Provider[];
+  readonly key: SshKey;
+  readonly defaults: Defaults;
+}
+
+/** Each request: what the page sends, and what the relay answers. */
+export interface Calls {
+  /** The first frame of every connection. `password` joins; `notify` lets the relay send pushes. */
+  hello: {
+    in: {
+      readonly protocol: number;
+      readonly token: string;
+      readonly password?: string;
+      readonly notify?: string;
+    };
+    out: Snapshot;
+  };
+  /** A fresh hub token before the old one runs out. */
+  renew: { in: { readonly token: string }; out: null };
+  /** Leaves the relay: its boxes, keys and providers here are deleted. */
+  leave: { in: Record<never, never>; out: null };
+
+  'box.add': {
+    in: {
+      readonly host: string;
+      readonly port: number;
+      readonly user: string;
+      readonly name?: string;
+      /** Used once, to put the member's key there. Never stored. */
+      readonly password?: string;
+    };
+    out: Box;
+  };
+  'box.edit': {
+    in: {
+      readonly box: string;
+      readonly name?: string;
+      readonly limit?: number;
+      readonly order?: number;
+    };
+    out: Box;
+  };
+  'box.remove': { in: { readonly box: string }; out: null };
+  /** Runs every setup step again. */
+  'box.setup': { in: { readonly box: string }; out: null };
+  'box.reconnect': {
+    in: {
+      readonly box: string;
+      /** Used once, to put the member's key there. Never stored. */
+      readonly password?: string;
+      /**
+       * The new host key's fingerprint, as `Problem.seen` told it: the member says it is their
+       * server, reinstalled. Any other key the server shows then is refused as before.
+       */
+      readonly accept?: string;
+    };
+    out: null;
+  };
+  /** Vitals every 2 s while on, for the boxes named; every other box goes slow. */
+  'box.watch': { in: { readonly boxes: readonly string[] }; out: null };
+  /** What the relay saw of a box in the last 20 minutes, oldest first, at most 120 points. */
+  'box.history': { in: { readonly box: string }; out: readonly Sample[] };
+  'box.dirs': { in: { readonly box: string }; out: readonly Dir[] };
+  /** Clones `org/repo` to `~/workspace/org/repo`. */
+  'box.clone': { in: { readonly box: string; readonly repo: string }; out: Dir };
+  /** What could be freed. */
+  'box.reclaim': { in: { readonly box: string }; out: readonly Reclaim[] };
+  'box.clean': {
+    in: { readonly box: string; readonly ids: readonly string[] };
+    out: { readonly freed: number };
+  };
+  /** Signs `gh` in on a box: the code to type at the URL. The box's `github` step tells the end. */
+  'box.github': {
+    in: { readonly box: string };
+    out: { readonly url: string; readonly code: string };
+  };
+
+  'session.start': {
+    in: {
+      readonly box: string;
+      readonly dir: string;
+      readonly kind: SessionKind;
+      /** The first line, as typed at lol's prompt: `/goal …`, or a message. */
+      readonly line?: string;
+      readonly model?: string;
+      readonly beside?: string;
+    };
+    out: Session;
+  };
+  /** Follows a lol session: `events` pushes from byte `from` on; unset: the last part of it. */
+  'session.open': {
+    in: { readonly session: string; readonly from?: number };
+    out: {
+      readonly from: number;
+      /** The list as it stood before `from`; empty when there was none. */
+      readonly todo: readonly TodoItem[];
+    };
+  };
+  'session.leave': { in: { readonly session: string }; out: null };
+  /** Events that end before byte `before`, one page of them. */
+  'session.earlier': {
+    in: { readonly session: string; readonly before: number };
+    out: { readonly from: number; readonly events: readonly LinkEvent[] };
+  };
+  'session.say': { in: { readonly session: string; readonly text: string }; out: null };
+  'session.esc': { in: { readonly session: string }; out: null };
+  /** One index per question. */
+  'session.answer': {
+    in: { readonly session: string; readonly picks: readonly number[] };
+    out: null;
+  };
+  /** `/clear`: a new session of lol in the same place. */
+  'session.reset': { in: { readonly session: string }; out: null };
+  /** Goes on with one whose lol is gone; a queued one starts now, over the box's limit. */
+  'session.resume': { in: { readonly session: string }; out: Session };
+  'session.seen': { in: { readonly session: string }; out: null };
+  /** Ends it and takes it off the list. A queued one is dropped. */
+  'session.close': { in: { readonly session: string }; out: null };
+
+  /** Attaches a terminal to a session's tmux. Its number heads the binary frames both ways. */
+  'term.open': {
+    in: { readonly session: string; readonly cols: number; readonly rows: number };
+    out: { readonly term: number };
+  };
+  'term.size': {
+    in: { readonly term: number; readonly cols: number; readonly rows: number };
+    out: null;
+  };
+  /**
+   * How many bytes of this terminal's output the page has drawn since it opened, all together:
+   * told for the first ones and then every 32 KB. The relay sends only so far ahead of it, and when
+   * somebody types into a flood and would wait long to see it, the screen as it is by now in place
+   * of the old output. A page that never tells is not held; a relay that does not know the call
+   * refuses it, and the page stops telling.
+   */
+  'term.seen': { in: { readonly term: number; readonly bytes: number }; out: null };
+  'term.close': { in: { readonly term: number }; out: null };
+
+  'provider.set': {
+    in: {
+      readonly name: string;
+      readonly url: string;
+      /** Unset: the one it has stays. */
+      readonly key?: string;
+      readonly sort?: Sort;
+    };
+    out: Provider;
+  };
+  'provider.remove': { in: { readonly name: string }; out: null };
+  /** Signs in to a router (RFC 8628): approve at `url`; a `provider` push tells the end. */
+  'provider.connect': {
+    in: { readonly url: string; readonly name?: string };
+    out: { readonly url: string; readonly code: string; readonly expiresAt: number };
+  };
+  'provider.models': {
+    in: Record<never, never>;
+    out: readonly { readonly ref: string; readonly name: string }[];
+  };
+  'defaults.set': { in: { readonly model: string | null }; out: Defaults };
+
+  /** The member's own private key, in place of the relay's. */
+  'key.set': { in: { readonly privateKey: string; readonly passphrase?: string }; out: SshKey };
+  'key.make': { in: Record<never, never>; out: SshKey };
+}
+
+export type Call = keyof Calls;
+export type Input<C extends Call> = Calls[C]['in'];
+export type Output<C extends Call> = Calls[C]['out'];
+
+export type Request = {
+  [C in Call]: { readonly id: number; readonly t: C } & Input<C>;
+}[Call];
+
+export type Answer =
+  | { readonly re: number; readonly ok: true; readonly out: unknown }
+  | { readonly re: number; readonly ok: false; readonly error: Problem };
+
+/** Codes of `error` the page acts on; any other is shown as it is. */
+export type KnownCode =
+  /** Join with a password first. */
+  | 'not_member'
+  | 'bad_password'
+  | 'bad_token'
+  | 'old_page'
+  | 'old_relay'
+  | 'not_found'
+  | 'offline'
+  | 'invalid';
+
+export type Push =
+  | { readonly t: 'box'; readonly box: Box }
+  | { readonly t: 'box.gone'; readonly box: string }
+  /** Alone, as it comes every two seconds. */
+  | { readonly t: 'vitals'; readonly box: string; readonly vitals: Vitals }
+  | { readonly t: 'session'; readonly session: Session }
+  | { readonly t: 'session.gone'; readonly session: string }
+  | {
+      readonly t: 'events';
+      readonly session: string;
+      /** Bytes of `events.jsonl` before and after `events`. */
+      readonly from: number;
+      readonly to: number;
+      readonly events: readonly LinkEvent[];
+    }
+  | { readonly t: 'term.end'; readonly term: number; readonly why?: Problem }
+  | { readonly t: 'provider'; readonly provider: Provider }
+  | { readonly t: 'provider.gone'; readonly name: string }
+  | { readonly t: 'provider.failed'; readonly url: string; readonly why: Problem };
+
+/**
+ * `POST https://<relay>/upload?session=<id>&name=<file>&size=<all bytes>&at=<offset>[&id=<upload>]`
+ * with `Authorization: Bearer <hub token>`: one part, at most `UPLOAD_PART_BYTES`, in order.
+ * The first has no `id`; the answer names it. A part sent twice is answered, not written twice.
+ * In parts, because a proxy limits how long one request may take and a phone sends slowly.
+ */
+export interface Uploaded {
+  readonly id: string;
+  /** Bytes the relay has: where the next part starts. */
+  readonly at: number;
+  /** With the last part: from the session's directory, ready to be named as `@path`. */
+  readonly path: string | null;
+}
+
+export const UPLOAD_PART_BYTES = 1024 * 1024;
+
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+const TERM_HEAD = 4;
+
+/** A terminal's bytes: its number as a big-endian uint32, then the data. */
+export const termFrame = (term: number, data: Uint8Array): Uint8Array<ArrayBuffer> => {
+  const frame = new Uint8Array(TERM_HEAD + data.length);
+  new DataView(frame.buffer).setUint32(0, term);
+  frame.set(data, TERM_HEAD);
+  return frame;
+};
+
+/** `null` for a frame too short to have a number. */
+export const readTermFrame = (
+  frame: Uint8Array,
+): { readonly term: number; readonly data: Uint8Array } | null => {
+  if (frame.length < TERM_HEAD) return null;
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  return { term: view.getUint32(0), data: frame.subarray(TERM_HEAD) };
+};

@@ -1,0 +1,99 @@
+@use '../../../shared/tokens' as t;
+
+.view {
+  position: relative;
+  flex: 1;
+  display: grid;
+  min-block-size: 0;
+}
+
+.box {
+  position: relative;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  // The reader is held still here, block by block; two that do it fight.
+  overflow-anchor: none;
+
+  &:focus-visible {
+    outline: t.stroke(thick) solid t.role('focus');
+    outline-offset: calc(-1 * #{t.stroke(thick)});
+  }
+}
+
+.inside {
+  max-inline-size: calc(68ch + 2 * #{t.space(6)});
+  margin-inline: auto;
+  padding-block: t.space(4) t.space(8);
+  padding-inline: t.space(6);
+  font-size: t.rem(16px);
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(4);
+  }
+}
+
+// As high with words as without: nothing below moves when they come.
+.top {
+  @include t.type(small);
+
+  min-block-size: t.space(8);
+  color: t.role('fg-muted');
+  text-align: center;
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: flow-root;
+  padding-block-end: t.space(4);
+
+  // Small marks that follow each other are one group.
+  &[data-kind='mark']:has(+ [data-kind='mark']) {
+    padding-block-end: t.space(1);
+  }
+
+  // Calls that only run yet are told by the last line.
+  &:not(:has(*)) {
+    display: none;
+  }
+}
+
+.back {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  position: absolute;
+  inset-block-end: t.space(3);
+  inset-inline: 0;
+  justify-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: t.space(1);
+  inline-size: fit-content;
+  min-block-size: t.space(8);
+  padding-inline: t.space(3);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(pill);
+  background: t.role('surface-raised');
+  color: t.role('fg-strong');
+  box-shadow: t.shadow(md);
+  font-family: inherit;
+  font-weight: t.weight(medium);
+  cursor: pointer;
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+    padding-inline: t.space(4);
+  }
+
+  &.asks {
+    @include t.marked;
+
+    border-color: transparent;
+  }
+}

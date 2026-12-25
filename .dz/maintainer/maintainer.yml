@@ -36,8 +36,9 @@ pr:
   # Named so the agent knows which red check is the author's to fix. Re-check against the
   # repo's protection and `.github/workflows/ci.yml` when either changes; this list is not the ruleset.
   # `check` is ci.yml's aggregate job: it always runs (also when the scope runs no leg) and is red
-  # when any leg of `bin/check` the scope chose (compilers, bench, tidy shards, TSan), lint, action
-  # or revert-guard is red. lint (public tree, scripts, docs tests) runs on every PR, docs-only too.
+  # when any leg of `bin/check` the scope chose (compilers, bench, tidy shards, TSan, web/'s parts and
+  # their verdict), lint, action or revert-guard is red. lint (public tree, scripts, docs tests) runs on
+  # every PR, docs-only too.
   # The legs report as `bin/check (<leg>)`; `bin/ci --list` names them. Only the aggregate is required.
   required_checks:
     - "check"

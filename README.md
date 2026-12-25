@@ -41,6 +41,7 @@ The script checks the release's signature, then asks which provider to use. You 
 - **It splits big asks.** First a plan in your repo, then workers side by side, 4 at a time by default, each on its own files.
 - **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what).
 - **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
+- **It shows every server on one page.** [lol.developerz.ai](docs/guide/web.md) shows what lol does on each of your servers, and lets you start and steer it from the phone. Your keys stay on a relay you run.
 - **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
 **Or just talk to it.** All of that is `/goal`. A line without it is a message, as in any coding agent: a question gets its answer, a small edit gets done, and lol stops there. `/planx` stops after the plan, `/feature` goes straight to the build, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.

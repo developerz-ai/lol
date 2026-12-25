@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "web": {
+      "command": "bunx",
+      "args": ["@ultimat3/cli", "mcp", "serve", "--transport", "stdio"]
+    }
+  }
+}

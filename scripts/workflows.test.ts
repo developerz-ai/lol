@@ -23,6 +23,7 @@ const read = (path: string): string => readFileSync(join(root, path), 'utf8');
 const ci = read('.github/workflows/ci.yml');
 const release = read('.github/workflows/release.yml');
 const prune = read('.github/workflows/cache-prune.yml');
+const images = read('.github/workflows/web-images.yml');
 const scratch = mkdtempSync(join(tmpdir(), 'lol-workflows-'));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -333,11 +334,14 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
       CHANGES: 'success',
       BUILD: 'success',
       MACOS: 'success',
+      WEB: 'success',
+      WEB_VERDICT: 'success',
       GUARD: 'success',
       ACTION: 'success',
       FORK: 'false',
       WARM: 'false',
       LEGS: '[{}]',
+      WEB_LEGS: '[{}]',
       WHY: '',
       TAKEN: '',
       GITHUB_EVENT_NAME: 'pull_request',
@@ -347,7 +351,8 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
 
   test('check: red when any job is not green, whatever the others say', async () => {
     expect(await verdict({})).toBe(0);
-    for (const job of ['LINT', 'CHANGES', 'BUILD', 'MACOS', 'GUARD', 'ACTION'])
+    const jobs = ['LINT', 'CHANGES', 'BUILD', 'MACOS', 'WEB', 'WEB_VERDICT', 'GUARD', 'ACTION'];
+    for (const job of jobs)
       for (const result of ['failure', 'cancelled', 'skipped', ''])
         expect({ job, result, code: await verdict({ [job]: result }) }).toEqual({
           job,
@@ -357,10 +362,16 @@ describe('ci.yml: the legs come from the scope (CI5, CI24-CI27)', () => {
   });
 
   test('check: what may be skipped, and when', async () => {
-    expect(await verdict({ BUILD: 'skipped', MACOS: 'skipped', LEGS: '[]' })).toBe(0); // no leg to run
+    const noLeg = { BUILD: 'skipped', MACOS: 'skipped', LEGS: '[]' };
+    const noWeb = { WEB: 'skipped', WEB_VERDICT: 'skipped', WEB_LEGS: '[]' };
+    expect(await verdict(noLeg)).toBe(0);
+    expect(await verdict(noWeb)).toBe(0);
+    expect(await verdict({ ...noLeg, ...noWeb })).toBe(0);
+    // A red web leg is red also when no C++ leg ran.
+    expect(await verdict({ ...noLeg, WEB: 'failure' })).toBe(1);
     expect(await verdict({ ACTION: 'skipped', FORK: 'true' })).toBe(0); // it starts nothing there
     expect(await verdict({ GUARD: 'skipped', GITHUB_EVENT_NAME: 'push' })).toBe(0);
-    const warm = { WARM: 'true', LINT: 'skipped', ACTION: 'skipped', GUARD: 'skipped' };
+    const warm = { ...noWeb, WARM: 'true', LINT: 'skipped', ACTION: 'skipped', GUARD: 'skipped' };
     expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push' })).toBe(0);
     expect(await verdict({ ...warm, GITHUB_EVENT_NAME: 'push', BUILD: 'failure' })).toBe(1);
   });
@@ -706,6 +717,8 @@ describe('caches (CI16)', () => {
       { id: 3, key: `vcpkg-clang-19-${hash('c')}`, ref: main, createdAt: at(1) },
       { id: 4, key: `vcpkg-clang-19-${hash('d')}`, ref: main, createdAt: at(2) },
       { id: 5, key: `vcpkg-gcc-14-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 17, key: `bun-web-${hash('c')}`, ref: main, createdAt: at(1) },
+      { id: 18, key: `bun-web-${hash('d')}`, ref: main, createdAt: at(2) },
       { id: 6, key: `vcpkg-musl-linux-x86_64-${hash('e')}`, ref: main, createdAt: at(1) },
       {
         id: 7,
@@ -723,7 +736,7 @@ describe('caches (CI16)', () => {
       { id: 15, key: `tidy-1-main-${sha('6')}`, ref: main, createdAt: at(2) },
       { id: 16, key: `tidy-2-main-${sha('5')}`, ref: main, createdAt: at(1) },
     ];
-    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12, 14]);
+    expect(await pruned(caches, [6])).toEqual([1, 2, 3, 6, 8, 10, 12, 14, 17]);
   });
 
   test('of the clang-tidy results the newest entry of each leg and branch stays', async () => {
@@ -869,5 +882,50 @@ while [ $# -gt 0 ]; do [ "$1" = --target ] && { shift; for t in "$@"; do cp '${t
     expect(job).toMatch(/matrix: \{ shard: \[1, 2, 3, 4\] \}/); // 1 to job-total, each once
     expect(job).toContain('path: build/fuzz/crashes');
     expect(jobBody(ci, 'nightly')).toContain('needs: [check, fuzz]');
+  });
+});
+
+describe('web-images.yml: production takes the newest sha- image by itself', () => {
+  type Job = {
+    if?: string;
+    permissions?: Record<string, string>;
+    steps: { if?: string; run?: string; uses?: string }[];
+  };
+  const { jobs, concurrency } = Bun.YAML.parse(images) as {
+    jobs: Record<string, Job>;
+    concurrency: Record<string, string>;
+  };
+  const noPr = "github.event_name != 'pull_request'";
+
+  test('only a green push to main of this repository, or a run by hand on main, gets past scope', () => {
+    const when = (jobs['scope']?.if ?? '').replace(/\s+/g, ' ');
+    for (const part of [
+      "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+      "github.event.workflow_run.conclusion == 'success'",
+      "github.event.workflow_run.event == 'push'",
+      "github.event.workflow_run.head_branch == 'main'",
+      'github.event.workflow_run.head_repository.full_name == github.repository',
+    ])
+      expect(when).toContain(part);
+    for (const job of ['build', 'publish']) expect(jobBody(images, job)).toContain('scope');
+  });
+
+  test('a pull request logs in nowhere, pushes nothing and makes no tag', () => {
+    expect(jobs['publish']?.if).toContain(noPr);
+    const steps = ['scope', 'build'].flatMap((job) => jobs[job]?.steps ?? []);
+    const writes = steps.filter((s) => /docker login|--push/.test(s.run ?? ''));
+    expect(writes).toHaveLength(3);
+    for (const s of writes) expect({ run: s.run, if: s.if }).toEqual({ run: s.run, if: noPr });
+    expect(images.match(/web-images\.ts tag/g)).toHaveLength(1);
+  });
+
+  test('a run on main is never cut in the middle of a push, and no image is ever deleted', () => {
+    expect(concurrency['cancel-in-progress']).toBe(expr("github.event_name == 'pull_request'"));
+    const code = images.replace(/#.*$/gm, '') + read('scripts/web-images.ts');
+    expect(code).not.toMatch(
+      /SOURCE_DATE_EPOCH|rewrite-timestamp|imagetools rm|packages\/.*versions/,
+    );
+    expect(images.replace(/#.*$/gm, '')).not.toMatch(/delete|prune/i);
+    expect(jobs['build']?.steps.some((s) => (s.uses ?? '').includes('cache@'))).toBe(false);
   });
 });

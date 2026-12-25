@@ -1,0 +1,16 @@
+# What this box is: one value after the other, each with a NUL at its end, in the order of facts.ts.
+say() { printf '%s\0' "$1"; }
+say "$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname)"
+say "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")"
+say "$(uname -m)"
+say "$(nproc)"
+say "$(awk '/^MemTotal:/ { printf "%.0f", $2 * 1024 }' /proc/meminfo)"
+say "$(stat -f -c '%S %b %f %a' "$HOME" | awk '{ printf "%.0f", $1 * ($2 - $3 + $4) }')"
+say "$(awk '/^btime/ { print $2 }' /proc/stat)"
+may && say yes || say no
+have docker && timeout 5 docker version &>/dev/null && say yes || say no
+lol=$(command -v lol) || lol=$HOME/.local/bin/lol
+say "$("$lol" --version 2>/dev/null | awk '{ print $2; exit }')"
+# From gh's own file: asking gh would ask GitHub, each time.
+hosts=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml
+say "$(awk '/^[^ ]/ { on = /^github\.com:/ } on && $1 == "user:" { print $2; exit }' "$hosts" 2>/dev/null)"

@@ -1,0 +1,24 @@
+@use '../shared/tokens' as t;
+
+.mark {
+  display: block;
+  inline-size: t.rem(56px);
+  block-size: auto;
+  fill: t.role('fg-strong');
+}
+
+// The laugh, once. The curve is the kit's spring (`springs` of @ultimat3/ui/motion) as CSS, so the
+// page needs no script for it.
+@media (prefers-reduced-motion: no-preference) {
+  .laughs .mouth {
+    transform-box: fill-box;
+    transform-origin: 50% 0;
+    animation: laugh t.duration(slower) t.easing(bouncy) t.duration(slow) backwards;
+  }
+}
+
+@keyframes laugh {
+  from {
+    transform: scaleY(0.1);
+  }
+}

@@ -1,0 +1,102 @@
+@use '../../../shared/tokens' as t;
+
+.block {
+  @include t.rule;
+
+  display: grid;
+  gap: t.space(3) t.space(10);
+  padding-block: t.space(4);
+
+  &:last-child {
+    border-block-end: 0;
+  }
+
+  @include t.respond-to(lg) {
+    grid-template-columns: t.rem(256px) minmax(0, 1fr);
+  }
+}
+
+.box {
+  @include t.column(t.space(2));
+
+  min-inline-size: 0;
+
+  // Beside its tasks, so its first line stands on their first line.
+  @include t.respond-to(lg) {
+    padding-block-start: t.rem(5px);
+  }
+}
+
+.head {
+  @include t.row(t.space(3), baseline, space-between);
+
+  min-inline-size: 0;
+}
+
+.name {
+  @include t.type(body);
+  @include t.truncate;
+
+  margin: 0;
+  font-weight: t.weight(semibold);
+
+  @include t.respond-down(md) {
+    @include t.type(read);
+  }
+}
+
+.link {
+  @include t.focus-ring;
+
+  color: t.role('fg-strong');
+  text-decoration: none;
+
+  &:hover {
+    color: t.role('fg-strong');
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+}
+
+.dim {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+.meters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: t.space(4);
+}
+
+// What it was when it was last seen.
+.old {
+  opacity: 0.55;
+}
+
+.offline {
+  @include t.column(t.space(2));
+}
+
+.tasks {
+  min-inline-size: 0;
+}
+
+.list {
+  container: tasks / inline-size;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.free {
+  @include t.row(t.space(3));
+
+  min-block-size: t.space(8);
+
+  .tasks & {
+    margin-inline-start: calc(-1 * #{t.space(2)});
+  }
+}

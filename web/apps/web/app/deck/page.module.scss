@@ -1,0 +1,17 @@
+@use '../../shared/tokens' as t;
+
+.wait {
+  display: grid;
+  min-block-size: 100dvh;
+  place-items: center;
+  color: t.role('fg-muted');
+
+  // From the second visit on the deck is there before anybody could read this.
+  animation: appear t.duration(base) t.easing(out) t.duration(slow) both;
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}

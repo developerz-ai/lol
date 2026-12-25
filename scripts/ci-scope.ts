@@ -5,25 +5,35 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type CiScope, ciScope, everyLeg, gateFiles, isWarmed, matrixJson } from './lib/ci-scope';
+import {
+  type CiScope,
+  ciScope,
+  everyLeg,
+  gateFiles,
+  isWarmed,
+  matrixJson,
+  webMatrixJson,
+} from './lib/ci-scope';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main } from './lib/exit';
 import { Git } from './lib/git';
-import { type Leg, parseLegs } from './lib/workflow';
+import { type Leg, parseLegs, parseWebLegs, type WebLeg } from './lib/workflow';
 
 export const HELP = `Usage: bun scripts/ci-scope.ts
-CI's changes job: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
+CI's changes job: prints four lines for $GITHUB_OUTPUT, nothing else on stdout:
   legs=<JSON>   the legs of .github/workflows/ci.yml this change runs ([] when none)
+  web=<JSON>    the legs of web/'s gate it runs: all of them, or []
   why=<text>    why that set
   taken=<url>   on a push to main whose tree is the one its PR's green run graded: that run, and
-                legs is []; empty otherwise
-With LOL_WARM=true (warm.yml) legs is the other half of a taken verdict: the legs with a cache to fill.
+                legs and web are []; empty otherwise
+With LOL_WARM=true (warm.yml) legs is the other half of a taken verdict: the legs with a cache to
+fill; web is [].
 Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_BASE_REF, GITHUB_HEAD_REF, GITHUB_REPOSITORY,
 LOL_PUSH_BEFORE, LOL_WARM; gh for the PR's runs.
 On a later push to a PR the change is what came after the head its last green run graded.
 A path it does not know runs every build leg; an error of its own runs every leg.
 
-Exit codes: 0 always once the workflow's legs are read · 1 ci.yml has no leg`;
+Exit codes: 0 always once the workflow's legs are read · 1 ci.yml has no leg, or no web leg`;
 
 export const WORKFLOW = '.github/workflows/ci.yml';
 
@@ -201,20 +211,25 @@ export async function scopeHere(
 }
 
 /**
- * The three $GITHUB_OUTPUT lines. A taken verdict covers every leg here; the lint job still runs:
+ * The four $GITHUB_OUTPUT lines. A taken verdict covers every leg here; the lint job still runs:
  * main's public-tree scan has the private-word list a fork PR's run is never given. `warm` (warm.yml)
  * is the other half: the legs a taken verdict left out that have a cache to fill.
  */
-export function outputLines(scope: CiScope, taken: string | undefined, warm = false): string {
+export function outputLines(
+  scope: CiScope,
+  webLegs: readonly WebLeg[],
+  taken: string | undefined,
+  warm = false,
+): string {
   if (warm) {
     const legs = taken === undefined ? [] : scope.legs.filter((c) => isWarmed(c.leg));
     const why =
       taken === undefined ? 'ci.yml builds here itself' : "for main's caches: the verdict is taken";
-    return `legs=${matrixJson({ legs, why: '' })}\nwhy=${why}\ntaken=\n`;
+    return `legs=${matrixJson({ legs })}\nweb=[]\nwhy=${why}\ntaken=\n`;
   }
   if (taken !== undefined)
-    return `legs=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=${taken}\n`;
-  return `legs=${matrixJson(scope)}\nwhy=${scope.why.replaceAll('\n', ' ')}\ntaken=\n`;
+    return `legs=[]\nweb=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=${taken}\n`;
+  return `legs=${matrixJson(scope)}\nweb=${webMatrixJson(scope, webLegs)}\nwhy=${scope.why.replaceAll('\n', ' ')}\ntaken=\n`;
 }
 
 if (import.meta.main) {
@@ -224,14 +239,16 @@ if (import.meta.main) {
       return EXIT.ok;
     }
     const root = join(import.meta.dir, '..');
-    const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8'));
-    if (legs.length === 0) {
-      process.stderr.write(`ci-scope: no leg in ${WORKFLOW}\n`);
+    const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
+    const legs = parseLegs(workflow);
+    const webLegs = parseWebLegs(workflow);
+    if (legs.length === 0 || webLegs.length === 0) {
+      process.stderr.write(`ci-scope: no leg, or no web leg, in ${WORKFLOW}\n`);
       return EXIT.red;
     }
     const scope = await scopeHere(run, root, legs, process.env);
     const taken = await takenVerdict(run, root, process.env).catch(() => undefined);
-    process.stdout.write(outputLines(scope, taken, process.env['LOL_WARM'] === 'true'));
+    process.stdout.write(outputLines(scope, webLegs, taken, process.env['LOL_WARM'] === 'true'));
     return EXIT.ok;
   });
 }

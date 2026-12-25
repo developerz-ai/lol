@@ -1,0 +1,97 @@
+@use '../../../shared/tokens' as t;
+
+.waiting {
+  flex: 1;
+  min-block-size: 0;
+  inline-size: 100%;
+  max-inline-size: calc(68ch + 2 * #{t.space(6)});
+  margin-inline: auto;
+  padding: t.space(6);
+  font-size: t.rem(16px);
+  overflow-y: auto;
+
+  @include t.respond-down(md) {
+    padding: t.space(4);
+  }
+}
+
+.about {
+  @include t.type(body);
+  @include t.column(t.space(2));
+
+  margin-block-start: t.space(4);
+}
+
+.title {
+  @include t.type(title);
+
+  margin: 0;
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.needs {
+  @include t.marked;
+
+  padding-inline: t.space(1);
+  border-radius: t.radius(sm);
+}
+
+.words {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.note {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+.others {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.other {
+  @include t.focus-ring;
+  @include t.rule;
+
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: t.space(3);
+  min-block-size: t.touch(target);
+  color: inherit;
+  text-decoration: none;
+
+  @media (hover: hover) {
+    &:hover .name {
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+    }
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  max-inline-size: 45vw;
+  font-weight: t.weight(medium);
+}
+
+.goal {
+  @include t.type(small);
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: t.space(2);
+  margin-block-start: t.space(2);
+}

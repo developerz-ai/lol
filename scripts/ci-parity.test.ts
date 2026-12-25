@@ -5,32 +5,39 @@ import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STAGES } from './check';
-import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW } from './ci';
+import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW, webPlanFor } from './ci';
 import { CI_GCC } from './gcc-syntax';
 import { LLVM_MAJOR, TIDY_MAJOR } from './lib/llvm';
 import { PINNED_TOOLS } from './lib/pinned-tools';
-import { jobBody, jobIds, jobRuns, parseLegs } from './lib/workflow';
+import { parseWebPart } from './lib/web';
+import { WEB_DOCUMENT } from './lib/web-stage';
+import { jobBody, jobIds, jobRuns, parseLegs, parseWebLegs } from './lib/workflow';
 
 const root = join(import.meta.dir, '..');
 const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
 const legs = parseLegs(workflow);
+const webLegs = parseWebLegs(workflow);
+/** The jobs whose matrix is the legs. */
+const LEG_JOBS = ['build', 'web'];
 
 /** Jobs without a bin/ci line, and why each may exist. */
 const NOT_LEGS: Record<string, string> = {
   changes: 'path filter: decides whether the legs run',
   action:
     'action.yml on a real runner, which only GitHub has; its cases are scripts/action.test.ts',
+  'web-verdict':
+    "folds the web legs' documents into the verdict bin/check --only web gives on one machine",
   check: 'the one required check: aggregates the legs',
   nightly: 'files an issue when the nightly is red or missing: grades nothing',
 };
 
 /** Pure, so the failing path is testable: the jobs that are neither a leg's job nor allowed. */
-export const unmappedJobs = (ids: readonly string[], legJob: string): string[] =>
-  ids.filter((id) => id !== legJob && !(id in NOT_LEGS) && !(id in CI_SCRIPT_JOBS));
+export const unmappedJobs = (ids: readonly string[], legJobs: readonly string[]): string[] =>
+  ids.filter((id) => !legJobs.includes(id) && !(id in NOT_LEGS) && !(id in CI_SCRIPT_JOBS));
 
 describe('every CI job maps to bin/ci or is a named non-grading job', () => {
   test('an unknown job is reported', () => {
-    expect(unmappedJobs(['changes', 'build', 'lint', 'new'], 'build')).toEqual(['new']);
+    expect(unmappedJobs(['changes', 'build', 'lint', 'new'], ['build'])).toEqual(['new']);
   });
 
   test('a script job runs exactly what bin/ci runs for it', () => {
@@ -51,7 +58,7 @@ describe('every CI job maps to bin/ci or is a named non-grading job', () => {
   });
 
   test('the workflow has no unmapped job', () => {
-    expect(unmappedJobs(jobIds(workflow), 'build')).toEqual([]);
+    expect(unmappedJobs(jobIds(workflow), LEG_JOBS)).toEqual([]);
     expect(legs.length).toBeGreaterThan(0);
   });
 });
@@ -93,7 +100,7 @@ describe('the legs', () => {
     };
     const alone = runs(CI_SCRIPT_JOBS['lint']?.slice(1) ?? []);
     expect(alone).toEqual(['public-tree', 'format', 'scripts']);
-    const built = STAGES.filter((s) => !alone.includes(s));
+    const built = STAGES.filter((s) => !alone.includes(s) && s !== 'web'); // web: below
     for (const stage of built) expect(legs.some((l) => runs(l.args).includes(stage))).toBe(true);
     // asan is the stage whose verdict depends on the compiler; the rest are the same code.
     const asan = legs.filter((l) => runs(l.args).includes('asan')).map((l) => l.cxx);
@@ -119,6 +126,46 @@ describe('the legs', () => {
     expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort((a, b) => a - b)).toEqual(
       Array.from({ length: tidy.length }, (_, i) => i + 1),
     );
+  });
+});
+
+describe("web/'s legs", () => {
+  const job = jobBody(workflow, 'web');
+  const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
+
+  test('the web job runs bin/check with the part bin/ci gives it, on what changes chose', () => {
+    expect(webPlanFor({ name: 'web-x', part: 'live' }).argv.join(' ')).toBe('bin/check --only web');
+    expect(jobRuns(workflow, 'web').filter((r) => r.startsWith('bin/'))).toEqual([
+      'bin/check --only web',
+    ]);
+    expect(job).toContain(`LOL_WEB_PART: ${expr('matrix.part')}`);
+    expect(job).toContain(`include: ${expr('fromJSON(needs.changes.outputs.web)')}`);
+    expect(job).toContain(`path: tmp/lol/check/last/${WEB_DOCUMENT}`);
+    // The verdict's artifact pattern takes every leg's document and no other.
+    expect(webLegs.every((l) => l.name.startsWith('web-'))).toBe(true);
+    expect(jobBody(workflow, 'web-verdict')).toContain('pattern: web-*, path: tmp/lol/web-parts');
+  });
+
+  test("every step of web/'s gate is in one part, every slice of it in one leg", () => {
+    const gate = JSON.parse(readFileSync(join(root, 'web/x.verify.json'), 'utf8')) as {
+      steps: string[];
+      skip?: Record<string, string>;
+    };
+    const parts = webLegs.map((l) => parseWebPart(l.part));
+    expect(parts).not.toContain(undefined);
+    const slices = new Map<string, string[]>();
+    for (const part of parts) {
+      const key = part?.steps.join(',') ?? '';
+      slices.set(key, [...(slices.get(key) ?? []), part?.shard ?? '1/1']);
+    }
+    for (const [steps, shards] of slices) {
+      const want = shards.map((_, i) => `${i + 1}/${shards.length}`);
+      expect({ steps, shards: shards.sort() }).toEqual({ steps, shards: want });
+    }
+    const steps = [...slices.keys()].flatMap((key) => key.split(','));
+    // roadmap reads this framework's own plan: x verify has the step and no app names it.
+    const wanted = [...gate.steps, ...Object.keys(gate.skip ?? {}), 'roadmap'];
+    expect(steps.sort()).toEqual([...new Set(wanted)].sort());
   });
 });
 

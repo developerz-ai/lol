@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { jobIds, jobRuns, parseLegs } from './workflow';
+import { jobIds, jobRuns, parseLegs, parseWebLegs } from './workflow';
 
 const yaml = `
 on: push
@@ -29,6 +29,12 @@ test('legs with their compiler, args, shard and whether they are nightly', () =>
     { name: 'tidy-2', ...clang, args: ['--only', 'tidy'], shard: '2/4', nightly: false },
     { name: 'late', ...gcc, args: ['--only', 'e2e'], shard: '1/1', nightly: true },
   ]);
+});
+
+test("web/'s legs are their own list: none is taken for a compiler's leg, or the other way", () => {
+  const web = '        - { name: web-unit, part: "unit,contract 1/2" }\n';
+  expect(parseWebLegs(yaml + web)).toEqual([{ name: 'web-unit', part: 'unit,contract 1/2' }]);
+  expect(parseLegs(yaml + web)).toEqual(parseLegs(yaml));
 });
 
 test('job ids', () => {

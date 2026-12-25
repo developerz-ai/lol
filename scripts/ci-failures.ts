@@ -13,7 +13,7 @@ import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Gh, type JobInfo, needGh, type RunInfo } from './lib/gh';
 import { eachLine } from './lib/log';
 import { printable } from './lib/terminal';
-import { parseLegs } from './lib/workflow';
+import { parseLegs, parseWebLegs } from './lib/workflow';
 
 export const HELP = `Usage: bin/ci-failures [<pr> | --run <id>] [--json] [--save <dir>] [--repo <owner/name>]
 
@@ -209,7 +209,8 @@ if (import.meta.main) {
       throw usage('bin/ci-failures: --repo needs a <pr> or a --run <id>');
     needGh('bin/ci-failures');
     const root = join(import.meta.dir, '..');
-    const legs = parseLegs(readFileSync(join(root, WORKFLOW), 'utf8')).map((l) => l.name);
+    const workflow = readFileSync(join(root, WORKFLOW), 'utf8');
+    const legs = [...parseLegs(workflow), ...parseWebLegs(workflow)].map((l) => l.name);
     const save = flagString(args, 'save');
     return ciFailures(
       {

@@ -1,0 +1,104 @@
+@use '../../../shared/tokens' as t;
+
+// What the forms of the setup share: fields in a column, no wider than one reads.
+.form {
+  @include t.column(t.space(4));
+
+  min-inline-size: 0;
+}
+
+.words {
+  @include t.type(body);
+
+  max-inline-size: 68ch;
+  margin: 0;
+  color: t.role('fg-muted');
+  text-wrap: pretty;
+}
+
+.part {
+  @include t.column(t.space(2));
+
+  min-inline-size: 0;
+}
+
+.actions {
+  @include t.row(t.space(2), center, flex-start);
+
+  flex-wrap: wrap;
+}
+
+// A quiet button has no edge: its words stand where the field's edge is.
+.flush {
+  margin-inline-start: calc(-1 * #{t.space(2)});
+}
+
+// One of several, each a word: they wrap, so seven of them fit a phone.
+.kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: t.space(2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.legend {
+  @include t.type(small);
+
+  margin-block-end: t.space(1);
+  padding: 0;
+  font-weight: t.weight(medium);
+}
+
+.kind {
+  @include t.type(body);
+  @include t.transition(background-color, border-color, color);
+
+  display: inline-flex;
+  align-items: center;
+  min-block-size: t.space(8);
+  padding-inline: t.space(3);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  color: t.role('fg');
+  cursor: pointer;
+
+  &:has(:checked) {
+    border-color: t.role('accent');
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+    font-weight: t.weight(medium);
+  }
+
+  &:has(:focus-visible) {
+    outline: t.stroke(thick) solid t.role('focus');
+    outline-offset: t.stroke(thick);
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+    padding-inline: t.space(4);
+  }
+}
+
+.hidden {
+  @include t.visually-hidden;
+}
+
+.lead {
+  @include t.type(body);
+
+  margin: 0;
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+}
+
+// Compared by eye with what the server says: whole, and never cut.
+.print {
+  @include t.machine;
+
+  margin: 0;
+  color: t.role('fg-strong');
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,44 @@
+@use '../../../shared/tokens' as t;
+
+.trouble {
+  @include t.type(body);
+  @include t.row(t.space(3), center, space-between);
+
+  flex-wrap: wrap;
+  padding: t.space(3) t.space(4);
+  border-radius: t.radius(md);
+  background: t.role('danger-soft');
+  color: t.role('fg');
+
+  &.inline {
+    @include t.type(small);
+
+    justify-content: flex-start;
+    padding: 0;
+    background: none;
+  }
+}
+
+.words {
+  flex: 1 1 t.rem(220px);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+
+  .inline & {
+    flex-grow: 0;
+    flex-basis: auto;
+  }
+}
+
+.message {
+  color: t.role('danger');
+  font-weight: t.weight(medium);
+}
+
+.fix {
+  color: t.role('fg');
+}
+
+.action {
+  flex: none;
+}

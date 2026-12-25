@@ -5,7 +5,7 @@
   --paper: light-dark(#fff, #131317); --ink: light-dark(#18181d, #ececf1); --dim: light-dark(#595964, #a6a6b3);
   --rule: light-dark(#d9d9e0, #33333d); --panel: light-dark(#f2f2f5, #1d1d23); --term: light-dark(#18181d, #09090c);
   --ok: light-dark(#14692f, #7fd88f); --bad: light-dark(#b3261e, #ff948b); --data: light-dark(#257de0, #338ced);
-  --smile: light-dark(#f2b705, #ffe14a); --mark: #ffe14a; --on-mark: #18181d;
+  --mark: #ffe14a; --on-mark: #18181d;
   --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
 }
@@ -54,7 +54,7 @@ hr { border: 0; border-top: 1px solid var(--rule); margin: 2rem 0; }
 .top .brand { margin-right: auto; padding: 0.4rem 0; }
 .brand:hover { background: none; color: inherit; }
 .logo { display: block; height: 1.9rem; }
-.smile { fill: var(--smile); transform-box: fill-box; transform-origin: 50% 100%; }
+.smile { transform-box: fill-box; transform-origin: 50% 100%; }
 .theme { width: 2.75rem; height: 2.75rem; margin-right: -0.75rem; padding: 0; display: grid; place-items: center; cursor: pointer; background: none; color: inherit; border: 0; }
 .theme svg { width: 1.1rem; height: 1.1rem; }
 .foot { border-top: 1px solid var(--rule); color: var(--dim); font-size: 0.9rem; }

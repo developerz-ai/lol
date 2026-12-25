@@ -1,0 +1,33 @@
+{
+  "again": "Open again",
+  "clipboardRefused": "The browser does not allow the clipboard here",
+  "copied": "Copied",
+  "ended": "This terminal has ended.",
+  "keys": {
+    "ctrl": "Ctrl for the next key; twice to hold it",
+    "ctrlShort": "Ctrl",
+    "down": "Down",
+    "esc": "Escape",
+    "escShort": "Esc",
+    "label": "Keys",
+    "left": "Left",
+    "paste": "Paste",
+    "right": "Right",
+    "tab": "Tab",
+    "tabShort": "Tab",
+    "up": "Up"
+  },
+  "lost": "Connection lost. Trying again…",
+  "opening": "Connecting…",
+  "tabs": {
+    "agent": "Agent",
+    "close": "Close {name}",
+    "closeAction": "Close the terminal",
+    "closeTitle": "Close this terminal?",
+    "label": "Agent and terminals",
+    "open": "Open a shell here",
+    "shell": "Shell",
+    "shellNumber": "Shell {number}",
+    "terminal": "Terminal"
+  }
+}

@@ -8,5 +8,6 @@ exact = true
 # Run a suite by path: `bun test scripts`, `bun test site`.
 preload = ["./scripts/test-setup.ts"]
 # A path given to `bun test` matches anywhere in the tree: a copy of it in the scratch dir, a build
-# dir or another branch's worktree is not this tree's suite.
-pathIgnorePatterns = ["tmp/**", "build/**", ".claude/worktrees/**"]
+# dir or another branch's worktree is not this tree's suite. Nor is web/, an app with a gate of its
+# own (web/bunfig.toml): `bun test site` would else run its pages' tests too.
+pathIgnorePatterns = ["tmp/**", "build/**", ".claude/worktrees/**", "web/**"]

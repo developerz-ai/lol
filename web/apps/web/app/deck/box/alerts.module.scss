@@ -1,0 +1,15 @@
+@use '../../../shared/tokens' as t;
+
+.alert {
+  @include t.type(small);
+  @include t.figures;
+  @include t.row(t.space(1) t.space(3));
+
+  flex-wrap: wrap;
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+}
+
+.bad {
+  color: t.role('danger');
+}
