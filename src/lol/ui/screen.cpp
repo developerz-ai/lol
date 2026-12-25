@@ -588,6 +588,11 @@ std::expected<void, Error> Screen::set_list(const CommandList& list) {
     return open_ ? update({}) : std::expected<void, Error>{};
 }
 
+bool Screen::shows_list() const {
+    const std::scoped_lock lock{mutex_};
+    return !list_.empty() && fit().frame.size() > held_;
+}
+
 void Screen::set_title(std::string_view title) {
     const std::scoped_lock lock{mutex_};
     auto next = text::sanitize(title);

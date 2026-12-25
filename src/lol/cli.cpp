@@ -435,18 +435,19 @@ std::string_view help_text(std::string_view topic) {
     if (const auto* sub = subcommand(topic)) {
         return sub->help;
     }
-    return R"(lol — one line in, merged pull requests out: a coding agent for the terminal
+    return R"(lol — a coding agent for the terminal: ask it, or give it a goal and walk away
 
 First time: set a provider key, ANTHROPIC_API_KEY, OPENAI_API_KEY,
 OPENROUTER_API_KEY or ZAI_API_KEY, or run `lol init` for any other provider.
 Commit your own work. Then, in your project:
 
-  lol "fix the flaky test"
+  lol "why is the checkout slow?"      answers, or does what you say, and stops
+  lol "/goal make the checkout fast"   works until it is done and merged
 
 It runs commands, pushes and merges as you, and never asks for permission.
 
   lol [prompt]            interactive, in this directory (prompt sent first)
-  lol -p | --print "…"    for scripts: run to done, print the report, exit
+  lol -p | --print "…"    for scripts: a goal, run to done; prints the report
   lol -c | --continue     continue the last session here
   lol -r | --resume [n]   pick a session kept here, or go on with the nth
   lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
@@ -469,7 +470,7 @@ It runs commands, pushes and merges as you, and never asks for permission.
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
   4 needs input: it stopped to ask; answer with the command it prints
 
-Inside: /planx  /feature  /init  /resume  /model, and /help for the rest
+Inside: /goal /feature /planx /init /resume /model /effort, and / for the rest
 Guide: https://developerz-ai.github.io/lol/guide/
 )";
 }

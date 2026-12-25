@@ -678,7 +678,10 @@ private:
     // judge's evidence counts from. Complete before the run changes anything; `run` is untouched
     // when it throws.
     boost::asio::awaitable<agent::EvidenceCollector::Start>
-    record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before);
+    record_start(Unfinished& run,
+                 std::shared_ptr<const guards::UserWork> last,
+                 std::shared_ptr<PendingGate> gate,
+                 GateBefore& before);
 
     // A headless run gives up on a hung git soon; a person at the REPL can press Esc.
     [[nodiscard]] ProcessShell& run_shell() {
@@ -689,6 +692,8 @@ private:
     [[nodiscard]] bool others_may_write() const;
     // What bash must not lose; null when the user asked for a removal.
     [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
+    // The last record itself; null before the first.
+    [[nodiscard]] std::shared_ptr<const guards::UserWork> recorded_work() const;
     // With the tools, as of now.
     void share_user_work(guards::UserWork work);
 
@@ -751,8 +756,8 @@ private:
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
     std::string message_;                  // set_message()'s; guarded by agent_mutex_
-    // Of the current request, kept between two: background agents still work then. Guarded by
-    // agent_mutex_.
+    // Of the current request, kept between two, where background agents still work, and stored: the
+    // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
     guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.

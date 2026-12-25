@@ -163,6 +163,21 @@ void add_later(guards::UserWork& record, const guards::UserWork& now, std::size_
     }
 }
 
+guards::UserWork carried(guards::UserWork record, guards::UserWork now) {
+    if (record.as_of == 0 || !record.incomplete.empty() || !now.incomplete.empty() ||
+        record.root != now.root) {
+        return now;
+    }
+    add_later(record, now);
+    std::erase_if(record.files, [&now](const guards::UserFile& file) {
+        return now.find(file.path) == nullptr &&
+               std::ranges::none_of(now.files, [&file](const guards::UserFile& dirty) {
+                   return file.path.ends_with('/') && dirty.path.starts_with(file.path);
+               });
+    });
+    return record;
+}
+
 boost::asio::awaitable<guards::UserWork>
 record_user_work(Shell& shell, fs::path cwd, UserWorkLimits limits) {
     std::error_code ec;

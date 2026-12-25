@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,8 +49,10 @@ public:
 
     [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
 
+    // `left`: until the answers are taken as they stand. Unset: a message's questions, which wait
+    // for the user, and which Esc ends.
     [[nodiscard]] std::vector<std::string>
-    render(std::size_t width, std::chrono::seconds left, const Style& style) const;
+    render(std::size_t width, std::optional<std::chrono::seconds> left, const Style& style) const;
 
 private:
     std::vector<Pick> picks_;

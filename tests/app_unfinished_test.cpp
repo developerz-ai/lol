@@ -19,6 +19,24 @@ TEST_CASE("unfinished: the plain line at work is stored beside a run, never as o
     CHECK_FALSE(to_json(WorkState{}).contains("message"));
 }
 
+TEST_CASE("unfinished: what was the user's at the last line is kept for the next", "[app]") {
+    WorkState state;
+    state.user_work =
+        guards::UserWork{.root = "/repo",
+                         .files = {{.path = "notes.txt", .hash = 7, .untracked = true}},
+                         .as_of = 5};
+    CHECK(work_state_from(to_json(state)).user_work == state.user_work);
+
+    // A run has a record of its own.
+    state.run.emplace();
+    state.run->goal = "/serve";
+    state.run->as_message = true;
+    const auto back = work_state_from(to_json(state));
+    CHECK_FALSE(back.user_work.has_value());
+    REQUIRE(back.run.has_value());
+    CHECK(back.run.value_or(Unfinished{}).as_message);
+}
+
 TEST_CASE("unfinished: a plain goal of v1.7 is still a run that goes on", "[app]") {
     const auto back = work_state_from(
         R"({"run":{"goal":"add auth","done_when":[],"gaps":[],"model":"","judged":true,)"
@@ -27,6 +45,8 @@ TEST_CASE("unfinished: a plain goal of v1.7 is still a run that goes on", "[app]
     CHECK(back.run.value_or(Unfinished{}).goal == "add auth");
     CHECK(back.run.value_or(Unfinished{}).judged);
     CHECK(back.message.empty());
+    CHECK_FALSE(back.run.value_or(Unfinished{}).as_message);
+    CHECK_FALSE(back.user_work.has_value());
 }
 
 TEST_CASE("unfinished: only a line without a command joins the open run", "[app]") {

@@ -18,8 +18,10 @@ namespace {
 
 class FakeAsker final : public Asker {
 public:
-    boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions) override {
+    boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions,
+                                                      bool waits) override {
         ++asked;
+        waited = waits;
         std::vector<Decision> out;
         for (auto& q : questions) {
             out.push_back({.question = q.text, .answer = q.options.back(), .by_user = true});
@@ -30,6 +32,7 @@ public:
     void decided(const std::vector<Decision>& decisions) override { last = decisions; }
 
     int asked = 0;
+    bool waited = false;
     std::vector<Decision> last;
 };
 
@@ -93,6 +96,7 @@ TEST_CASE("ask: round after round in the start phase, refused once the work has 
         CHECK(out.result.content.starts_with("1. Color?: red (chosen by the user)"));
     }
     CHECK(asker.asked == 3);
+    CHECK_FALSE(asker.waited);
     CHECK(asking.decisions().size() == 3); // each round adds to the run's picks
     CHECK(asker.last.size() == 1);         // the screen is told of the new ones only
 
@@ -116,6 +120,7 @@ TEST_CASE("ask: in a plain line it is open at any time", "[agent]") {
     CHECK_FALSE(out.ends_run);
     CHECK(out.result.content == "1. Color?: red (chosen by the user)\n"); // and no word of a cutoff
     CHECK(asker.asked == 1);
+    CHECK(asker.waited);
 }
 
 TEST_CASE("ask: with nobody at the keyboard the questions end the run, begun or not", "[agent]") {
@@ -143,8 +148,18 @@ TEST_CASE("ask: its description says when it is open: a message, a run, nobody t
     FakeAsker asker;
     Asking asking{&asker, AskMode::screen, {}, not_yet, same};
     const auto text = asking.tool().def.description;
-    CHECK(text.contains("For a message at any time, in a run only before your first change"));
-    CHECK(text.contains("With nobody there (-p) at any time"));
+    // What only the user can settle is a run's limit: a message is from someone who is there, and
+    // asks when the answer would change the work (prompts/system.md).
+    const auto message =
+        text.find("In a message: at any time, when the answer would change the work");
+    const auto run = text.find("In a run: only before your first change");
+    const auto never = text.find("never scope, design or approval");
+    REQUIRE(message != std::string::npos);
+    REQUIRE(run != std::string::npos);
+    CHECK(message < run);
+    CHECK(run < never);
+    CHECK(text.find("60 s") > run); // no message is taken for granted
+    CHECK(text.contains("With nobody there (-p)"));
 }
 
 TEST_CASE("ask: earlier picks stay with a run that goes on", "[agent]") {

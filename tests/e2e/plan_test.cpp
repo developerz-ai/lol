@@ -286,6 +286,9 @@ TEST_CASE("e2e: no compaction after a plan when it does not pay, is off, or no b
     SECTION("/feature is given one") {
         line = "/feature THE-GOAL";
     }
+    SECTION("what a plain line planned is built when the user says so") {
+        line = "plan THE-GOAL";
+    }
     Rig r({plan(), create(), merge(context), write("slice", "src/a.txt"), done()});
     const auto session = r.open();
     REQUIRE(session->set_autocompact(autocompact));

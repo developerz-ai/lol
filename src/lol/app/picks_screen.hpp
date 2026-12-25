@@ -27,8 +27,8 @@ public:
 
     explicit PicksScreen(Deps deps) : deps_(std::move(deps)) {}
 
-    boost::asio::awaitable<std::vector<agent::Decision>>
-    ask(std::vector<agent::Question> questions) override;
+    boost::asio::awaitable<std::vector<agent::Decision>> ask(std::vector<agent::Question> questions,
+                                                             bool waits) override;
 
     void decided(const std::vector<agent::Decision>& decisions) override {
         deps_.decided(decisions);
@@ -52,9 +52,11 @@ private:
     Deps deps_;
     mutable std::mutex mutex_;
     std::optional<ui::PicksForm> form_;
-    std::chrono::steady_clock::time_point until_; // the answers are taken as they are then
-    bool typing_ = false;                         // text stands on the prompt
-    bool begun_ = false; // it stood there before the picks came: that line is no answer
+    bool waits_ = false; // for the user, however long
+    // The answers are taken as they are then; unset when it waits.
+    std::optional<std::chrono::steady_clock::time_point> until_;
+    bool typing_ = false; // text stands on the prompt
+    bool begun_ = false;  // it stood there before the picks came: that line is no answer
 };
 
 } // namespace lol::app

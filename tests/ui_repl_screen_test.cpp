@@ -481,6 +481,21 @@ TEST_CASE("ui repl: a command from the history or a paste opens no list, but for
     CHECK(window.shows(said + live("/compact", {"status"})));
 }
 
+TEST_CASE("ui repl: in a window too low for the list its keys do what they do without it",
+          "[ui][pty]") {
+    Window window{4, 60, some_commands()}; // the rules and the prompt take it
+    REQUIRE(window.shows(live("", {})));
+    window.type("one\r");
+    const V said{"", "❯ one"};
+    REQUIRE(window.shows(said + live("", {})));
+    window.type("/mo\t\r"); // sent as it is
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("", {})));
+    window.type("/mo");
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("/mo", {})));
+    window.type("\x1b[A\x1b[A"); // the history's
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("one", {})));
+}
+
 TEST_CASE("ui repl: Enter on `/` alone takes the marked one, and no history is lost", "[ui][pty]") {
     Window window{16, 60, some_commands()};
     REQUIRE(window.shows(live("", {"status"})));

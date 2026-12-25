@@ -5,7 +5,7 @@ Small on purpose. If it needs a manual, it's wrong.
 ## Binary
 ```
 lol                         REPL in this dir (resumes nothing; new session)
-lol "fix the flaky test"    REPL, first line sent
+lol "why is it slow?"       REPL, first line sent: a message, or a command (`"/goal …"`)
 lol -p "…"                  headless: a goal, run to done (as /goal), print the final report, exit 0/1
 lol -c                      continue the last session in this dir
 lol -r [n]                   resume a session kept here (the week's, then the latest 4; a number after -r is always an index); no number: the only one opens directly, several open the picker (with -p, several exit 2 and list them); same as /resume

@@ -5,6 +5,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
+
 using namespace lol::ui;
 using namespace std::chrono_literals;
 
@@ -69,6 +71,17 @@ TEST_CASE("ui picks: the screen", "[ui]") {
             CHECK(text::width(row) <= width);
         }
     }
+}
+
+TEST_CASE("ui picks: a message's questions wait, and promise no answer of their own", "[ui]") {
+    auto form = two();
+    form.answer("only for this month");
+    const auto rows = form.render(100, std::nullopt, Style{});
+    CHECK(rows.front() == " ? 2 picks, when you are ready");
+    CHECK(rows.back().ends_with("Esc stops")); // a message is over then; a run pauses
+    CHECK_FALSE(test::joined(rows).contains(" in "));
+    PicksForm one{{{.question = "Name?", .options = {"shop", "store"}}}};
+    CHECK(one.render(100, std::nullopt, Style{}).front() == " ? 1 pick, when you are ready");
 }
 
 TEST_CASE("ui picks: what a model wrote cannot drive the terminal", "[ui]") {

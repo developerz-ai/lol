@@ -51,8 +51,12 @@ struct Input {
 // NOLINTEND(readability-redundant-member-init)
 
 // `agents`: the live subagents' names, so `@worker:src/net use the pool` is mail and
-// `@src/x.cpp explain` is a prompt with an attachment.
-[[nodiscard]] Input classify(std::string_view line, std::span<const std::string> agents);
+// `@src/x.cpp explain` is a prompt with an attachment. `commands`: those there are, so
+// `/release.v2` is one and `/notes.txt is empty` a prompt. A plain name is a command also when
+// nobody has it: a slip is answered, not sent to a model.
+[[nodiscard]] Input classify(std::string_view line,
+                             std::span<const std::string> agents,
+                             std::span<const Command> commands = {});
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct CompletionSource {

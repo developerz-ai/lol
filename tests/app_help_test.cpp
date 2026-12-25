@@ -46,7 +46,8 @@ TEST_CASE("help: the list under the prompt has the most used first, then the fil
         {.name = "review", .takes = "", .does = "Reads the diff.", .skill = true},
         {.name = "goal", .takes = "", .does = "A skill of that name.", .skill = true},
         {.name = "od\x1b[2Jd", .takes = "", .does = "Cannot be typed."},
-        {.name = "two words", .takes = "", .does = "Nor can this."}};
+        {.name = "two words", .takes = "", .does = "Nor can this."},
+        {.name = "two\nlines", .takes = "", .does = "Nor this."}};
     const auto list = command_list(files);
     std::vector<std::string> names;
     for (const auto& c : list) {
@@ -67,10 +68,13 @@ TEST_CASE("help: a project's command shows its first sentence, made safe", "[app
          .takes = "<version>",
          .does = "Release the shop. Use for \"release\", \"cut a tag\"."},
         {.name = "odd", .takes = "", .does = "Turns\x1b[2J it red\nand more"},
+        {.name = "hinted", .takes = "<a>\n<b>", .does = "In two lines"},
         {.name = "a-command-with-a-very-long-name", .takes = "", .does = "Short."}};
     const auto rows = help_rows(files, 100, {});
     CHECK(row_of(rows, "/release <version>").ends_with("  Release the shop"));
     CHECK(row_of(rows, "/odd").ends_with("  Turns it red"));
+    CHECK(row_of(rows, "/hinted <a>").ends_with("  In two lines"));
+    CHECK_FALSE(std::ranges::any_of(rows, [](const auto& r) { return r.contains('\n'); }));
     CHECK(row_of(rows, "/a-command-with-a-very-long-name").ends_with("  Short."));
 }
 

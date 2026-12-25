@@ -60,6 +60,9 @@ struct Invocation {
 struct Prepared {
     std::string prompt;
     std::string goal; // what the judge holds the run to; of a plain line, the line
+    // One of lol's own runs, or a repo's version of one: held until its report. Else a message,
+    // whose turn ends when the model ends it (decision 027).
+    bool run = false;
     bool judged = false;
     std::string model; // a repo command's `model:`; empty = staff default
 };
@@ -68,6 +71,10 @@ struct Prepared {
 // prompt says it once, and a summary takes that away: it is pinned beside the goal (Pins::rules),
 // and told to a run taken up again that lost it. The same bytes every time.
 [[nodiscard]] std::string run_rules(const prompt::Library& library);
+
+// What the user said in a message of the conversation, without what lol put around it: of the
+// prompt of `/goal x` it leaves `/goal x`, of run_rules() nothing.
+[[nodiscard]] std::string without_prompts(std::string message, const prompt::Library& library);
 
 // Every kind but housekeeping and unknown. A plain line goes as it was typed, with its files. A
 // repo's own `lgoal`, `lfeature`, `lplanx` and `linit` get lol's footer.

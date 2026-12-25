@@ -11,7 +11,7 @@ Talk to lol as to any coding agent, or give it a goal, big or small, and walk aw
 | When does it stop? | After a plain line: when it has answered or done it. After `/goal <what>`: when that is done and checked. [More](big-tasks.md#a-line-or-a-goal) |
 | What happens when I walk away? | A goal works until a judge finds the task done, through outages and limits. It never asks once it has changed something. [More](long-runs.md) |
 | How do I steer it? | Type a line. While it works, it counts as part of the task. [More](big-tasks.md#step-in-or-stop-it) |
-| How do I stop it? | Esc pauses, your next line goes on. Ctrl-C twice leaves. [More](big-tasks.md#step-in-or-stop-it) |
+| How do I stop it? | Esc. A goal is paused then, and your next line goes on with it. Ctrl-C twice leaves. [More](big-tasks.md#step-in-or-stop-it) |
 | How do I go on later? | `lol -c` in the same project, also after a crash or a reboot. [More](sessions.md) |
 | Can it break something? | It has your rights and never asks for permission, and there is [no undo](trouble.md#there-is-no-undo). Commit first. |
 

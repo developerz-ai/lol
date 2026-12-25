@@ -129,11 +129,14 @@ void add_paths(std::vector<Completion>& out,
 
 } // namespace
 
-Input classify(std::string_view line, std::span<const std::string> agents) {
+Input classify(std::string_view line,
+               std::span<const std::string> agents,
+               std::span<const Command> commands) {
     const auto body = trim(line);
     if (body.starts_with('/')) {
         const auto [word, rest] = split_word(body.substr(1));
-        if (!word.empty() && std::ranges::all_of(word, command_char)) {
+        if ((!word.empty() && std::ranges::all_of(word, command_char)) ||
+            std::ranges::contains(commands, word, &Command::name)) {
             return {
                 .kind = Input::Kind::command, .name = std::string{word}, .text = std::string{rest}};
         }
@@ -398,6 +401,9 @@ std::optional<Repl::KeyAction> Repl::on_list_key(long key, std::string_view inpu
         }
         return list_.empty() ? std::nullopt : std::optional{KeyAction::handled};
     }
+    if (!screen_.shows_list()) {
+        return std::nullopt; // nobody sees what they would take
+    }
     switch (key) {
     case kUp:
         list_.up();
@@ -534,13 +540,11 @@ std::expected<void, Error> Repl::run() {
             continue; // Ctrl-C cleared the text
         }
         quit_armed_.reset();
-        std::vector<std::string> agents;
-        {
-            const std::scoped_lock lock{mutex_};
-            agents = source_.agents;
-        }
         // A paste shown as its mark is never a command, whatever it starts with.
-        auto input = classify(line, agents);
+        auto input = [&] {
+            const std::scoped_lock lock{mutex_};
+            return classify(line, source_.agents, source_.commands);
+        }();
         // A shell runs the text itself; a model is told which of it was pasted.
         input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
                                                       : pastes_.expand_marked(input.text);

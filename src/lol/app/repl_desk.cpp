@@ -207,7 +207,7 @@ void ReplDesk::begin(const std::string& prompt) {
     if (!prompt.empty()) {
         // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
         out_.say_all(ui::asked_rows(clean(prompt), style_));
-        submit(ui::classify(prompt, {}));
+        submit(ui::classify(prompt, {}, command_list(session_.file_commands())));
     } else if (unfinished && unfinished->paused) {
         say_paused(unfinished->goal);
     } else if (unfinished) {

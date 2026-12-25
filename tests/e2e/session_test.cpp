@@ -229,6 +229,71 @@ TEST_CASE("session: headless, a line without a command is a goal", "[app][e2e]")
     CHECK(r.requests_with(R"(# /goal\n\nA run:)") == 1);
 }
 
+TEST_CASE("session: /compact keeps the rules of a run that waits", "[app][e2e]") {
+    EscOnBash esc{"main"};
+    const Rig r({{Call{"t", "bash", R"({"command":"exec sleep 60"})"}},
+                 {report("finished")},
+                 {report("finished")}});
+    const auto session = open_session(r.repo.root(), &esc);
+    esc.session = session.get();
+    REQUIRE(session->run_line("/goal THE-WORK").paused);
+    esc.session = nullptr;
+    REQUIRE(session->compact_now().has_value());
+    CHECK(session->run_line("go on").exit == app::Exit::done);
+    CHECK(std::ranges::any_of(r.provider->requests(), [](const HttpRequest& q) {
+        const auto summary = q.body.find("Summary of the session so far");
+        const auto goal =
+            q.body.find(R"(Goal (still in force after compaction):\nTHE-WORK)", summary);
+        return goal != std::string::npos && q.body.find("## Until it is done", summary) < goal;
+    }));
+}
+
+namespace {
+
+// Types a line at each notice that lol waits before it asks again, so that it asks at once.
+class TypesOn final : public agent::Observer {
+public:
+    void on_notice(std::string_view text) override {
+        if (text.contains("asking again in") && session != nullptr) {
+            session->queue("and?", "and?");
+        }
+    }
+
+    app::Session* session = nullptr;
+};
+
+} // namespace
+
+TEST_CASE("session: every reply cut off: only a run is said to go on with lol -c", "[app][e2e]") {
+    auto provider = FakeProvider::start([](const HttpRequest& q) {
+        if (q.method == "GET") {
+            return HttpResponse{.status = 200,
+                                .content_type = "application/json",
+                                .body = models_json(std::vector<std::string>{"claude-e2e-1"})};
+        }
+        const std::vector<Block> blocks{Say{"cut off in the middle"}};
+        HttpResponse reply{.status = 200,
+                           .content_type = "text/event-stream",
+                           .body = anthropic_sse(blocks, "claude-e2e-1")};
+        reply.reset_after = reply.body.find("content_block_stop");
+        return reply;
+    });
+    REQUIRE(provider.has_value());
+    LolWorld world{(*provider)->base_url()};
+    world.set("LOL_TEST_CLOCK_SPEED=2000"); // its backoffs
+    const SealedEnv env{world};
+    const auto repo = Rig::make_repo();
+    TypesOn types;
+    const auto session = open_session(repo.root(), &types);
+    types.session = session.get();
+    const bool goal = GENERATE(true, false);
+    const auto out = session->run_line(goal ? "/goal THE-WORK" : "THE-LINE");
+    INFO(out.report);
+    CHECK(out.report.contains("What was done stands"));
+    CHECK(out.report.contains("`lol -c` goes on from here") == goal);
+    CHECK(out.report.contains("/model"));
+}
+
 TEST_CASE("session: a plain goal that v1.7 left goes on, with the rules it had then",
           "[app][e2e]") {
     const Rig r({{Say{"hello"}}, {report("finished")}});

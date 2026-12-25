@@ -43,6 +43,19 @@ TEST_CASE("ui repl: classify commands, shell, mail and prompts", "[ui]") {
           Input{Input::Kind::prompt, "", "fix the flaky test", ""});
 }
 
+TEST_CASE("ui repl: a name that is offered is a command, whatever is in it", "[ui]") {
+    const std::vector<Command> known{{.name = "release.v2"}, {.name = "prüfen"}};
+    CHECK(classify("/release.v2 now", {}, known) ==
+          Input{Input::Kind::command, "release.v2", "now", ""});
+    CHECK(classify("/prüfen", {}, known) == Input{Input::Kind::command, "prüfen", "", ""});
+    CHECK(classify("/typo", {}, known).kind == Input::Kind::command); // to be told so
+    for (const std::string_view text :
+         {"/src/main.cpp crashes", "/release.v3 is out", "/release.v2x", "/", "/ release.v2"}) {
+        INFO(text);
+        CHECK(classify(text, {}, known) == Input{Input::Kind::prompt, "", std::string{text}, ""});
+    }
+}
+
 TEST_CASE("ui repl: completion of a missing directory offers nothing", "[ui]") {
     CompletionSource source;
     source.root = "/nonexistent/lol-ui-test";

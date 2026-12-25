@@ -70,18 +70,28 @@ public:
     using Save = std::function<void(const provider::Messages&)>;
 
     using Judged = std::function<void(const agent::Verdict&)>;
+    using Called = std::function<void(const provider::ToolCall&)>;
 
-    Checkpointing(agent::Observer& inner, Save save, std::function<void()> compacted, Judged judged)
+    // `called`: each tool call of main's.
+    Checkpointing(agent::Observer& inner,
+                  Save save,
+                  std::function<void()> compacted,
+                  Judged judged,
+                  Called called)
         : inner_(inner)
         , save_(std::move(save))
         , compacted_(std::move(compacted))
-        , judged_(std::move(judged)) {}
+        , judged_(std::move(judged))
+        , called_(std::move(called)) {}
 
     void on_text(std::string_view agent, std::string_view delta) override {
         inner_.on_text(agent, delta);
     }
 
     void on_tool(std::string_view agent, const provider::ToolCall& call) override {
+        if (agent == "main") {
+            called_(call);
+        }
         inner_.on_tool(agent, call);
     }
 
@@ -125,6 +135,8 @@ public:
 
     void on_restart(std::string_view agent) override { inner_.on_restart(agent); }
 
+    void on_notice(std::string_view text) override { inner_.on_notice(text); }
+
     void on_exchange(std::string_view agent, const provider::Messages& history) override {
         save_(history);
         inner_.on_exchange(agent, history);
@@ -135,7 +147,19 @@ private:
     Save save_;
     std::function<void()> compacted_;
     Judged judged_;
+    Called called_;
 };
+
+// The run whose prompt this call loads: "feature" of `skill {"name": "feature add auth"}`.
+std::string run_loaded_by(const provider::ToolCall& call) {
+    const auto* name = call.name == "skill" ? call.args.if_contains("name") : nullptr;
+    if (name == nullptr || !name->is_string()) {
+        return {};
+    }
+    const std::string_view typed{name->get_string()};
+    const auto word = typed.substr(0, typed.find(' '));
+    return std::ranges::contains(agent::kRunCommands, word) ? std::string{word} : std::string{};
+}
 
 // Is `commit` HEAD or one before it?
 asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string commit) {
@@ -450,6 +474,11 @@ void Session::share_user_work(guards::UserWork work) {
     user_work_ = std::move(shared);
 }
 
+std::shared_ptr<const guards::UserWork> Session::recorded_work() const {
+    const std::scoped_lock lock(agent_mutex_);
+    return user_work_;
+}
+
 std::shared_ptr<const guards::UserWork> Session::user_work() const {
     const std::scoped_lock lock(agent_mutex_);
     return asked_to_remove_.applied_to(user_work_);
@@ -488,7 +517,10 @@ bool Session::others_may_write() const {
 }
 
 asio::awaitable<agent::EvidenceCollector::Start>
-Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before) {
+Session::record_start(Unfinished& run,
+                      std::shared_ptr<const guards::UserWork> last,
+                      std::shared_ptr<PendingGate> gate,
+                      GateBefore& before) {
     ProcessShell& git = run_shell();
     co_await gate->ready.async_receive(asio::use_awaitable);
     gate->ready.try_send(boost::system::error_code{}); // for whoever asks after an Esc
@@ -527,6 +559,8 @@ Session::record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBe
     // does news about one. What the user changed while it stood still is added.
     if (run.user_work) {
         agent::add_later(*run.user_work, user_work);
+    } else if (last) {
+        run.user_work = agent::carried(*last, std::move(user_work));
     } else {
         run.user_work = std::move(user_work);
     }
@@ -640,7 +674,8 @@ Outcome Session::run_input(const std::string& line,
                         // wrote is built when the user says so.
                         .plan = {.handed_over = plain || invocation.name == "planx" ||
                                                 invocation.name == "feature"},
-                        .judged = prepared->judged},
+                        .judged = prepared->judged,
+                        .as_message = !prepared->run},
                 .plain = plain});
 }
 
@@ -770,7 +805,7 @@ Outcome Session::run(Work work) {
     agent::Asking asking(
         asker_,
         asker_ == nullptr || work.wake ? agent::AskMode::stop
-        : work.plain                   ? agent::AskMode::any_time
+        : work.run.as_message          ? agent::AskMode::any_time
                                        : agent::AskMode::screen,
         work.run.decided,
         begun,
@@ -808,19 +843,23 @@ Outcome Session::run(Work work) {
         return pins;
     };
     const auto mark = [&](const std::vector<std::string>& gaps) {
-        if (work.wake || work.plain) {
-            return;
-        }
-        auto pins = pinned();
         if (at_work) {
             work.run.user_work->as_of = agent::wall_clock_ns();
         }
+        if (work.wake || work.plain) {
+            if (at_work) { // no run holds the record: the session keeps it for the next line
+                share_user_work(*work.run.user_work);
+            }
+            return;
+        }
+        auto pins = pinned();
         set_unfinished(Unfinished{.goal = std::move(pins.goal),
                                   .done_when = std::move(pins.done_when),
                                   .gaps = gaps,
                                   .model = own_model,
                                   .plan = facts_->plan(),
                                   .judged = judged,
+                                  .as_message = work.run.as_message,
                                   .user_work = work.run.user_work,
                                   .start_commit = work.run.start_commit,
                                   .started_at = work.run.started_at,
@@ -841,8 +880,10 @@ Outcome Session::run(Work work) {
         repo_probe_.gate ? std::exchange(repo_probe_.gate, nullptr) : look_at_gate(run_shell());
     // What the judge's evidence counts from; complete once `tools` says recorded.
     agent::EvidenceCollector::Start started;
+    // "No, not like that": what lol did a line ago is not the user's (decision 027).
+    const auto last_record = work.plain ? recorded_work() : nullptr;
     RecordGate tools(all_tools, io_.get_executor(), [&] {
-        return then(record_start(work.run, gate, before),
+        return then(record_start(work.run, last_record, gate, before),
                     [&](agent::EvidenceCollector::Start start) {
                         started = std::move(start);
                         // As of the record, with the gaps of now: it may come in a later judge
@@ -852,6 +893,9 @@ Outcome Session::run(Work work) {
                         save_work();
                     });
     });
+    // "Like /feature": main loaded the prompt of a run, and its line is that run's goal from there
+    // on (prompts/system.md § A run or a message). On main's strand.
+    std::string loaded_run;
     // On main's strand, like its todo list: a PR the ledger learned of reaches status.yml at
     // main's next exchange, a judge round at once.
     std::vector<agent::PrEntry> ledger_seen = facts_->ledger().entries();
@@ -873,6 +917,11 @@ Outcome Session::run(Work work) {
             mark(verdict.gaps);
             save_work();
             keep_plan_status();
+        },
+        [&loaded_run](const provider::ToolCall& call) {
+            if (const auto name = run_loaded_by(call); !name.empty()) {
+                loaded_run = name;
+            }
         });
     // What a compaction pins of the run's progress: its plan, what changed, its PRs.
     agent::RunProgress progress(*shell_,
@@ -903,8 +952,11 @@ Outcome Session::run(Work work) {
     staff_board_->instructed(project()->instructions.render());
     spec.compact = autocompact_;
     spec.waits_for_commands = !judged;
-    if (work.plain) { // whatever it says ends its turn: news of a command wakes main later
+    if (work.run.as_message || work.wake) { // whatever main says ends the turn: later news wakes it
         spec.reported = [](std::string_view) { return true; };
+    }
+    if (work.plain || (work.wake && !before_run)) { // nothing is left to go on with
+        spec.go_on = "ask again";
     }
     // cli parses --max-turns as an int, so the narrowing below never changes the value.
     spec.max_turns = launch_.run.max_turns ? static_cast<int>(*launch_.run.max_turns) : 0;
@@ -921,12 +973,13 @@ Outcome Session::run(Work work) {
                         .commands = &commands_,
                         .compactor = compactors_.back().get(),
                         .pins =
-                            [this, &goal, &decided, &work] {
+                            [this, &goal, &decided, &work, &loaded_run] {
                                 auto pins = goal.pins();
-                                if (work.plain) {
+                                if (work.plain && loaded_run.empty()) {
                                     pins.message = std::move(pins.goal);
                                     pins.goal.clear();
-                                } else if (work.run.judged) {
+                                }
+                                if (work.run.judged || loaded_run == "feature") {
                                     pins.rules = agent::run_rules(library_);
                                 }
                                 pins.todo = todo();
@@ -1261,6 +1314,7 @@ Outcome Session::run(Work work) {
                         .model = own_model,
                         .plan = facts_->plan(),
                         .judged = judged,
+                        .as_message = work.run.as_message,
                         // A cap is the user's: a resume must not spend past it by itself. Nor
                         // must it go on without the answers it stopped for.
                         .paused = out.paused || out.exit == Exit::budget || needs_input,

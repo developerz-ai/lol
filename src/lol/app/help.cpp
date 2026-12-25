@@ -92,8 +92,8 @@ std::vector<ui::Command> command_list(std::span<const FileCommand> files) {
     }
     for (const auto& file : files) {
         // Only what the prompt can hold as it is, and once.
-        const bool typeable =
-            !file.name.contains(' ') && ui::text::sanitize(file.name) == file.name;
+        const bool typeable = file.name.find_first_of(" \n") == std::string::npos &&
+                              ui::text::sanitize(file.name) == file.name;
         if (typeable && !std::ranges::contains(kOwn, file.name, &Own::name)) {
             out.push_back(listed(file));
         }

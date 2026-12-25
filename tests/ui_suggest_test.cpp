@@ -149,4 +149,9 @@ TEST_CASE("ui suggest: what a file says cannot drive the terminal", "[ui]") {
     const std::vector<Command> commands{{.name = "odd", .does = "Turns\x1b[2J it red"}};
     CHECK(CommandList("/", commands).render(60, 9, Style{}) ==
           V{" ▸ /odd               Turns it red"});
+    // Nor take a second row: of each only the first line.
+    const std::vector<Command> lines{
+        {.name = "odd", .takes = "<a>\n<b>", .does = "One\ntwo", .words = {{.word = "x\ny"}}}};
+    CHECK(CommandList("/", lines).render(60, 9, Style{}) == V{" ▸ /odd <a>           One"});
+    CHECK(CommandList("/odd ", lines).render(60, 9, Style{}) == V{" ▸   x"});
 }

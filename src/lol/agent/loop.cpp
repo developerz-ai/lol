@@ -1729,10 +1729,10 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                                                std::accumulate(spec_.cut_waits.begin(),
                                                                spec_.cut_waits.end(),
                                                                std::chrono::milliseconds{})));
-                why.message +=
-                    spec_.role == "main"
-                        ? ": `lol -c` goes on from here, after `/model` with another model"
-                        : "";
+                if (spec_.role == "main") {
+                    why.message +=
+                        std::format(": {}, after `/model` with another model", spec_.go_on);
+                }
             }
             co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }

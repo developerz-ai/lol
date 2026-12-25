@@ -180,6 +180,27 @@ TEST_CASE("prepare: built-in commands render, /feature and /goal are judged", "[
     CHECK(g->goal == "why is it slow?"); // the judge holds it to the words, not to the prompt
 }
 
+TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any other is a message",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    for (const char* name : {"serve", "lgoal", "lfeature", "lplanx", "linit", "land"}) {
+        cat.commands.push_back(md(name, "Do it."));
+    }
+    FakeShell sh;
+    const TempDir d;
+    for (const std::string_view run :
+         {"/goal x", "/feature x", "/planx x", "/lgoal", "/lfeature", "/lplanx", "/linit"}) {
+        INFO(run);
+        const auto p = prep(parse_input(run, cat), cat, sh, d.path());
+        CHECK((p && p->run));
+    }
+    for (const std::string_view message : {"why?", "/serve", "/land"}) {
+        INFO(message);
+        const auto p = prep(parse_input(message, cat), cat, sh, d.path());
+        CHECK((p && !p->run));
+    }
+}
+
 TEST_CASE("run_rules: goal.md without its request, the same each time", "[agent][commands]") {
     CHECK(run_rules(lol::prompt::Library(kEntries)) ==
           "# /goal\n\nA run.\n\n## Until it is done\n- Ship.\n\n## The report\nEnd with "

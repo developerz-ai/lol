@@ -31,6 +31,11 @@ Fits word_fits(std::string_view word, std::string_view typed) {
     return number && !typed.empty() && how != Fits::whole ? Fits::no : how;
 }
 
+// What a file says, safe to show in one row.
+std::string first_line(std::string_view said) {
+    return text::sanitize(said.substr(0, said.find('\n')));
+}
+
 } // namespace
 
 std::string command_row(std::string_view usage,
@@ -41,7 +46,7 @@ std::string command_row(std::string_view usage,
                         bool marked) {
     constexpr std::size_t kLead = 3;      // ` ▸ `
     constexpr std::size_t kLeastDoes = 8; // columns that still say something
-    const auto name = text::sanitize(usage);
+    const auto name = first_line(usage);
     const auto lead = marked ? " " + style.paint(Tone::cyan, "▸") + " " : std::string(kLead, ' ');
     const auto shown = lead + (marked ? style.paint(Tone::bold, name) : name);
     const auto used = kLead + text::width(name);
@@ -50,7 +55,7 @@ std::string command_row(std::string_view usage,
         return shown;
     }
     return shown + std::string(at - used, ' ') +
-           style.paint(Tone::dim, text::truncate(text::sanitize(does), width - at));
+           style.paint(Tone::dim, text::truncate(first_line(does), width - at));
 }
 
 CommandList::CommandList(std::string_view input, std::span<const Command> commands) {

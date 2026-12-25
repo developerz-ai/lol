@@ -323,6 +323,9 @@ std::expected<void, Error> Session::open_record() {
         resumed_picks_ = picks_from_json(picks);
     }
     auto work = work_state_from(still->run_json);
+    if (work.user_work) {
+        share_user_work(std::move(*work.user_work));
+    }
     unfinished_ = std::move(work.run);
     if (unfinished_ && still->status == "active") { // no lol wrote its end, and none has its lock
         unfinished_->so_far.killed = true;
@@ -527,6 +530,9 @@ WorkState Session::work_state() {
     {
         const std::scoped_lock lock(agent_mutex_);
         state.message = message_;
+        if (!state.run && user_work_) {
+            state.user_work = *user_work_;
+        }
     }
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
     scrub(state.message);

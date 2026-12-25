@@ -1,6 +1,9 @@
+#include "lol/agent/commands.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/run.hpp"
+#include "lol/prompt/library.hpp"
+#include "lol/prompt/render.hpp"
 #include "lol/tools/state.hpp"
 
 #include "support/agent_fakes.hpp"
@@ -10,6 +13,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <memory>
 #include <thread>
@@ -880,6 +884,44 @@ TEST_CASE("evidence: what was said before is quoted, bounded, and no tool output
     CHECK(cut.size() < 7000);
     CHECK(cut.starts_with("> [… older messages are not shown]"));
     CHECK(cut.contains("> user: q49 "));
+}
+
+TEST_CASE("evidence: of an earlier command the user's words are shown, and not lol's prompt",
+          "[agent][judge]") {
+    const auto library = lol::prompt::Library::builtin();
+    std::string words;
+    while (words.size() < 700) {
+        words += "make the import resume after a crash. ";
+    }
+    words += "\n## Limits\nnever touch calc.sh: THE-CONSTRAINT"; // a heading of their own
+    for (const std::string_view command : {"goal", "feature", "planx", "init"}) {
+        INFO(command);
+        const std::array vars{lol::prompt::Var{"args", words},
+                              lol::prompt::Var{"scratch_dir", "tmp/lol"},
+                              lol::prompt::Var{"scratchpad", "/tmp/pad"}};
+        const auto prompt = lol::prompt::render(
+            library.get(std::format("prompts/commands/{}.md", command)).value_or(""), vars);
+        REQUIRE(prompt.has_value());
+        std::string quoted;
+        for (const char c : words) {
+            quoted += c == '\n' ? std::string("\n>   ") : std::string(1, c);
+        }
+        Messages history;
+        history.push_back(user_message(*prompt));
+        history.push_back(say("Done."));
+        CHECK(said_before(history) ==
+              std::format("> user: /{} {}\n> agent: Done.", command, quoted));
+
+        // After an Esc the next line joins the same message.
+        history.edit(0).parts.emplace_back(lol::provider::Text{"\n\nTHE-NEXT-LINE"});
+        CHECK(said_before(history).contains("THE-CONSTRAINT"));
+        CHECK(said_before(history).contains("THE-NEXT-LINE"));
+        CHECK_FALSE(said_before(history).contains("terse line"));
+    }
+    // What a resume puts before the line it goes on with.
+    Messages resumed;
+    resumed.push_back(user_message(run_rules(library) + "\n\nlol was closed. THE-LINE"));
+    CHECK(said_before(resumed) == "> user: lol was closed. THE-LINE");
 }
 
 TEST_CASE("judge: goal, items and evidence go through redaction", "[agent][judge]") {

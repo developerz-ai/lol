@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -269,5 +270,239 @@ TEST_CASE("e2e: a summary gives a run its rules back, and a conversation its las
         CHECK(pinned == std::string::npos);
         CHECK(after.contains("The user's last message, word for word:\\nTHE-LINE"));
     }
+    CHECK(repl.quit());
+}
+
+namespace {
+
+// A repo command and a skill, neither of them one of lol's own.
+void own_commands(const std::filesystem::path& root) {
+    std::filesystem::create_directories(root / ".claude" / "commands");
+    std::ofstream(root / ".claude" / "commands" / "serve.md") << "Start the server, say so.\n";
+    std::filesystem::create_directories(root / ".claude" / "skills" / "up");
+    std::ofstream(root / ".claude" / "skills" / "up" / "SKILL.md")
+        << "---\nname: up\ndescription: Starts the server.\n---\nStart it, say so.\n";
+}
+
+std::string in_background(const Gate& gate) {
+    return R"({"command":")" + gate.command() + R"(","background":true})";
+}
+
+} // namespace
+
+TEST_CASE("e2e: a repo's command and a typed skill end when main has said its piece", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "server"};
+    model.main({{Call{"t0", "bash", in_background(gate)}}, {Say{"IT-IS-UP"}}, {Say{"IT-ENDED"}}});
+    Repl repl{model};
+    own_commands(repl.root());
+    const Gate here{repl.root(), "server"};
+    const std::string line = GENERATE("/serve", "/up");
+    INFO(line);
+    SECTION("at the prompt") {
+        repl.start();
+        repl.type(line);
+        REQUIRE(repl.shows("IT-IS-UP"));
+        REQUIRE(repl.reads_until(20s, [&] { return repl.out().contains("\x1b]2;✓ lol"); }));
+        REQUIRE(repl.reaches(here)); // the server still runs
+        here.open();
+        CHECK(repl.shows("IT-ENDED"));
+        CHECK(repl.quit());
+    }
+    SECTION("headless") {
+        const auto ran = repl.world().run(repl.root(), {"-p", line}, {}, 20s);
+        REQUIRE(ran.has_value());
+        INFO(show(*ran));
+        CHECK(ran->exit.code == 0);
+        CHECK(ran->out.contains("IT-IS-UP"));
+    }
+    CHECK(repl.asked_with(kJudge) == 0);
+}
+
+TEST_CASE("e2e: a repo's command is no more held when it goes on after an Esc or a kill -9",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate step{"", "step"};
+    const Gate server{"", "server"};
+    model.main({{Call{"t0", "bash", step.bash()}},
+                {Call{"t1", "bash", in_background(server)}},
+                {Say{"IT-IS-UP"}}});
+    Repl repl{model};
+    own_commands(repl.root());
+    const Gate step_here{repl.root(), "step"};
+    const Gate server_here{repl.root(), "server"};
+    repl.start();
+    repl.type("/serve");
+    REQUIRE(repl.reaches(step_here));
+    if (GENERATE(false, true)) {
+        repl.kill();
+        std::filesystem::remove(step_here.reached());
+        repl.start({"-c"});               // it goes on by itself
+        REQUIRE(repl.reaches(step_here)); // the call that was cut off is made again
+        step_here.open();
+    } else {
+        repl.esc();
+        REQUIRE(repl.shows("⏸ paused"));
+        repl.type("go on");
+    }
+    REQUIRE(repl.shows("IT-IS-UP"));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.out().contains("\x1b]2;✓ lol"); }));
+    REQUIRE(repl.reaches(server_here));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: what news makes main start does not hold the prompt either", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate server{"", "server"};
+    const Gate build{"", "build"};
+    model.main({{Call{"t0", "bash", in_background(build)}},
+                {Say{"IT-BUILDS"}},
+                {Call{"t1", "bash", in_background(server)}}, // on the build's end
+                {Say{"IT-IS-UP"}},
+                {Say{"NEXT-ANSWER"}}});
+    Repl repl{model};
+    const Gate server_here{repl.root(), "server"};
+    const Gate build_here{repl.root(), "build"};
+    repl.start();
+    repl.type("build it, then serve it");
+    REQUIRE(repl.done());
+    REQUIRE(repl.reaches(build_here));
+    repl.mark();
+    build_here.open();
+    REQUIRE(repl.shows("IT-IS-UP"));
+    REQUIRE(repl.reaches(server_here));
+    REQUIRE(repl.reads_until(20s, [&] { return repl.since().contains("\x1b]2;✓ lol"); }));
+    repl.mark();
+    repl.type("thanks");
+    CHECK(repl.shows("NEXT-ANSWER"));
+    server_here.open();
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a repo's command may ask after its first change, one of lol's runs may not",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t0", "write", R"({"path":"new.txt","content":"x"})"}},
+         {Call{"t1", "ask", R"({"questions":[{"q":"Which one?","options":["left","right"]}]})"}},
+         {Say{report("WENT-ON")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    own_commands(repl.root());
+    const bool own = GENERATE(true, false);
+    repl.start();
+    repl.type(own ? "/serve" : "/goal serve");
+    if (own) {
+        REQUIRE(repl.shows("1 pick", 20s));
+        repl.press("\r");
+    }
+    REQUIRE(repl.done());
+    CHECK((repl.asked_with("1. Which one?: left (chosen by the user)") > 0) == own);
+    CHECK((repl.asked_with("not asked: the work has begun") > 0) == !own);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: what a plain line asks waits for the user, however long", "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main(
+        {{Call{"t1", "ask", R"({"questions":[{"q":"Which one?","options":["left","right"]}]})"}},
+         {Say{"WENT-ON"}}});
+    Repl repl{model};
+    repl.world().set("LOL_TEST_PICKS_S=1");
+    repl.start();
+    repl.type("make it");
+    REQUIRE(repl.shows("Which one?"));
+    CHECK_FALSE(repl.reads_until(3s, [&] { return repl.asked().size() > 1; }));
+    CHECK_FALSE(repl.out().contains("defaults in"));
+    CHECK_FALSE(repl.out().contains("accepting in"));
+    CHECK_FALSE(repl.out().contains("Esc pauses")); // it stops a plain line
+    repl.press("\x1b[C");                           // →
+    CHECK_FALSE(repl.reads_until(3s, [&] { return repl.asked().size() > 1; }));
+    CHECK_FALSE(repl.out().contains("accepting in"));
+    repl.press("\r");
+    REQUIRE(repl.done());
+    CHECK(repl.asked_with("1. Which one?: right (chosen by the user)") > 0);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a plain line that loads /feature's prompt is a run after a summary, too", "[e2e]") {
+    ScriptedModel model{kModel};
+    const std::string skill = GENERATE("feature", "planx", "verify");
+    INFO(skill);
+    model.main({{Call{"t0", "skill", std::format(R"({{"name":"{} THE-REST"}})", skill)}},
+                {Say{report("DONE-AFTER-IT")}},
+                {Say{report("DONE-AFTER-IT")}}});
+    model.cached(900'000); // past every threshold: main compacts before its second request
+    Repl repl{model};
+    repl.start();
+    repl.type("like /" + skill + ": THE-LINE");
+    REQUIRE(repl.done());
+    std::string after;
+    for (const auto& body : repl.asked()) {
+        if (body.contains("Summary of the session so far") &&
+            !body.contains("Summarise this session")) {
+            after = body;
+        }
+    }
+    INFO(after);
+    REQUIRE_FALSE(after.empty());
+    const auto summary = after.find("Summary of the session so far");
+    const bool run = skill != "verify";
+    CHECK((after.find(kStillGoal, summary) != std::string::npos) == run);
+    CHECK((after.find("The user's last message, word for word:", summary) != std::string::npos) ==
+          !run);
+    // The rules are those of a run to done: a plan ends with its plan.
+    CHECK((after.find("## Until it is done", summary) != std::string::npos) ==
+          (skill == "feature"));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: under a plain line stands no word of what is not committed or not pushed",
+          "[e2e]") {
+    ScriptedModel model{kModel};
+    model.main({{Call{"t0", "write", R"({"path":"new.txt","content":"x"})"}},
+                {Call{"t1",
+                      "bash",
+                      R"({"command":"echo x > two.txt; git add two.txt; git commit -qm two"})"}},
+                {Say{report("MADE")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    REQUIRE(repl.repo().git({"init", "-q", "--bare", "../origin.git"}));
+    REQUIRE(repl.repo().git({"remote", "add", "origin", "../origin.git"}));
+    REQUIRE(repl.repo().git({"push", "-qu", "origin", "HEAD"}));
+    const bool goal = GENERATE(true, false);
+    repl.start();
+    repl.type(goal ? "/goal make both" : "make both");
+    REQUIRE(repl.done());
+    CHECK(repl.shows("changed   new.txt")); // told of both
+    CHECK(repl.out().contains("Changed, not committed: new.txt") == goal);
+    CHECK(repl.out().contains("Committed, not pushed: ") == goal);
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: a run that is taken up again has its rules once", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", R"({"command":"true"})"}},
+                {Call{"t1", "bash", gate.bash()}},
+                {Say{report("DONE")}}});
+    model.judge({ScriptedModel::met()});
+    Repl repl{model};
+    const Gate here{repl.root(), "step"};
+    repl.start({"/goal THE-WORK"});
+    REQUIRE(repl.reaches(here));
+    repl.kill();
+    std::filesystem::remove(here.reached());
+    repl.start({"-c"}); // it goes on by itself
+    REQUIRE(repl.reaches(here));
+    here.open();
+    REQUIRE(repl.done());
+    std::string last;
+    for (const auto& body : repl.asked()) {
+        last = body.contains(kJudge) ? last : body;
+    }
+    CHECK(last.contains("lol was closed before this run was done"));
+    REQUIRE(last.contains("## Until it is done"));
+    CHECK(last.find("## Until it is done") == last.rfind("## Until it is done"));
     CHECK(repl.quit());
 }

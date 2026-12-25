@@ -117,6 +117,8 @@ public:
     // The list of commands under the prompt, until the next one or the end of the input; an empty
     // one gives the frame its rows back. Painted now.
     [[nodiscard]] std::expected<void, Error> set_list(const CommandList& list);
+    // Whether a row of it is there: a low window can have none to spare.
+    [[nodiscard]] bool shows_list() const;
 
     // Sets the terminal title (OSC 2); sent with the next paint when it changed since the last one,
     // also when it changed back.

@@ -293,6 +293,41 @@ TEST_CASE("user work: what changed while the run stood still joins its record",
     CHECK(work.incomplete == "git: timed out"); // nobody knows what changed
 }
 
+TEST_CASE("user work: the next line has the last one's record, without what is committed since",
+          "[agent][judge]") {
+    const TempDir dir;
+    const auto file = [](std::string path) {
+        return lol::guards::UserFile{.path = std::move(path), .hash = 1};
+    };
+    const lol::guards::UserWork record{
+        .root = dir.path(),
+        .files = {file("committed.txt"), file("gone/"), file("new/"), file("theirs.txt")},
+        .as_of = wall_clock_ns()};
+    // `lols.txt` was changed before the last line ended.
+    lol::guards::UserWork now{.root = dir.path(),
+                              .files = {file("lols.txt"), file("new/a.txt"), file("theirs.txt")}};
+    dir.write("lols.txt", "x");
+    const auto at = record.as_of + 1'000'000'000;
+    auto later = record;
+    later.as_of = at;
+    CHECK(carried(later, now).files ==
+          std::vector<lol::guards::UserFile>{file("new/"), file("theirs.txt")});
+    CHECK(carried(later, now).as_of == at);
+
+    // Without a list of then, or of now, or of this checkout, nobody knows whose what is.
+    auto none = later;
+    none.incomplete = "git: timed out";
+    CHECK(carried(none, now) == now);
+    none = later;
+    none.root = "/elsewhere";
+    CHECK(carried(none, now) == now);
+    none = later;
+    none.as_of = 0;
+    CHECK(carried(none, now) == now);
+    now.incomplete = "git: timed out";
+    CHECK(carried(later, now) == now);
+}
+
 TEST_CASE(
     "user work: a record that grows past the limit while runs stand still is no list any more",
     "[agent][judge]") {

@@ -209,7 +209,7 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
                         true,
                         false);
     }
-    auto decided = co_await asker_->ask(std::move(*questions));
+    auto decided = co_await asker_->ask(std::move(*questions), mode_ == AskMode::any_time);
     for (auto& d : decided) {
         d.question = scrub_(d.question);
         d.answer = scrub_(d.answer);
@@ -230,12 +230,11 @@ LocalTool Asking::tool() {
     LocalTool tool;
     tool.def.name = "ask";
     tool.def.description =
-        "Ask the user for what you cannot do without them (a key, an account, where to deploy), "
-        "cannot undo (money, data) or cannot recommend an answer to (pure taste); never scope, "
-        "design or approval. For a message at any time, in a run only before your first change; "
-        "the "
-        "screen takes the first options after 60 s. With nobody there (-p) at any time, and the "
-        "run stops for the answers.";
+        "Ask the user. In a message: at any time, when the answer would change the work. In a run: "
+        "only before your first change (the first options are taken after 60 s), and only what you "
+        "cannot do without them (a key, an account, where to deploy), cannot undo (money, data) or "
+        "cannot recommend (pure taste); never scope, design or approval. With nobody there (-p) "
+        "the run stops for the answers.";
     tool.def.schema = ask_schema();
     tool.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return answer(call);

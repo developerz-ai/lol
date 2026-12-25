@@ -26,6 +26,9 @@ struct Unfinished {
     std::string model; // what its command's `model:` names; empty = the session's
     PlanProgress plan{};
     bool judged = true;
+    // A repo's command or a skill of the user's: its turn ends as a message's does, and it may ask
+    // at any time. False: one of lol's own runs, held until its report.
+    bool as_message = false;
     // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
     // by itself.
     bool paused = false;
@@ -57,6 +60,8 @@ struct WorkState {
     // The plain line at work; empty = none. No resume takes it up: it only knows that lol went away
     // in the middle of it, and another lol here that this one is at work.
     std::string message{};
+    // What was the user's at the last line, for the next one (agent::carried); a run has its own.
+    std::optional<guards::UserWork> user_work{};
     std::vector<tools::TodoItem> todo{};
     Sent sent{}; // what the stored messages were last sent behind
 };

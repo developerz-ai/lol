@@ -134,8 +134,8 @@ json::object json_of(const guards::UserWork& work) {
             {"incomplete", work.incomplete}};
 }
 
-std::optional<guards::UserWork> user_work_at(const json::object& run) {
-    const auto* v = run.if_contains("user_work");
+std::optional<guards::UserWork> user_work_at(const json::object& in) {
+    const auto* v = in.if_contains("user_work");
     const auto* o = v != nullptr ? v->if_object() : nullptr;
     const auto* listed = o != nullptr ? o->if_contains("files") : nullptr;
     const auto* files = listed != nullptr ? listed->if_array() : nullptr;
@@ -325,6 +325,11 @@ std::string to_json(const WorkState& state) {
         if (run->asked) {
             o["run"].as_object()["asked"] = true;
         }
+        if (run->as_message) {
+            o["run"].as_object()["as_message"] = true;
+        }
+    } else if (state.user_work) {
+        o["user_work"] = json_of(*state.user_work);
     }
     if (!state.message.empty()) {
         o["message"] = state.message;
@@ -372,6 +377,7 @@ WorkState work_state_from(std::string_view text) {
                                    .model = text_at(run, "model"),
                                    .plan = plan_at(run),
                                    .judged = flag_at(run, "judged"),
+                                   .as_message = flag_at(run, "as_message"),
                                    .paused = flag_at(run, "paused"),
                                    .user_work = user_work_at(run),
                                    .start_commit = text_at(run, "start_commit"),
@@ -398,6 +404,7 @@ WorkState work_state_from(std::string_view text) {
         }
     }
     state.message = text_at(*o, "message");
+    state.user_work = user_work_at(*o);
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {

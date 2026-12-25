@@ -40,7 +40,7 @@ TEST_CASE("e2e: the picks at the start: Enter takes them as they stand", "[e2e]"
     const auto model = asks(kTwo);
     Repl repl{model};
     repl.start();
-    repl.type("a bigger goal");
+    repl.type("/goal a bigger goal");
     REQUIRE(repl.shows("Before I start: 2 picks (defaults in 60 s)"));
     CHECK(repl.shows("why: workers cost a third"));
     CHECK(repl.shows("\x1b]2;? lol · "));
@@ -56,7 +56,7 @@ TEST_CASE("e2e: the picks at the start: Enter takes them as they stand", "[e2e]"
 TEST_CASE("e2e: the picks: an arrow changes one, a typed line is an answer of one's own", "[e2e]") {
     const auto model = asks(kTwo);
     Repl repl{model};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.shows("2 picks"));
     repl.press("\x1b[C"); // →
     REQUIRE(repl.shows("accepting in"));
@@ -74,7 +74,7 @@ TEST_CASE("e2e: the picks: after a goal typed at the prompt, the next line is an
     const auto model = asks(kTwo);
     Repl repl{model};
     repl.start();
-    repl.type("a bigger goal");
+    repl.type("/goal a bigger goal");
     REQUIRE(repl.shows("2 picks"));
     repl.press("\x1b[B"); // ↓
     repl.type("like our blog");
@@ -89,7 +89,7 @@ TEST_CASE("e2e: the picks: nobody answers, and the run goes on with the defaults
     const auto model = asks(kTwo);
     Repl repl{model};
     repl.world().set("LOL_TEST_PICKS_S=1");
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.done());
     CHECK(repl.asked_with("1. Pay for a plan?: no, use the router (default, no answer)") > 0);
     CHECK(repl.shows("Page style? match the docs (default)"));
@@ -104,7 +104,7 @@ TEST_CASE("e2e: the picks: a line begun before they came is queued, not an answe
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "look"};
-    repl.start({"a bigger goal"});
+    repl.start({"/goal a bigger goal"});
     REQUIRE(repl.reaches(here));
     repl.press("also in ");
     REQUIRE(repl.shows("also in"));

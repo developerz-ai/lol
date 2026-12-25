@@ -8,6 +8,7 @@
 #include "support/scripted_model.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -45,6 +46,7 @@ std::vector<std::string> posts(const FakeProvider& provider) {
 } // namespace
 
 TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]") {
+    const bool plain = GENERATE(false, true); // the first one at a plain line, or at a goal
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
     const Gate one{repo->root(), "one"};
@@ -66,7 +68,11 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
         return within(60s, [&] { return std::filesystem::exists(file); });
     };
 
-    auto a = world.start(repo->root(), {"-m", "one/claude-e2e-1", "-p", "GOAL-ALPHA"}, false);
+    std::vector<std::string> args{"-m", "one/claude-e2e-1", "-p", "GOAL-ALPHA"};
+    if (plain) {
+        std::erase(args, "-p");
+    }
+    auto a = world.start(repo->root(), std::move(args), /*pty=*/plain);
     REQUIRE(a.has_value());
     REQUIRE(there(one.reached()));
     auto b = world.start(repo->root(), {"-m", "two/claude-e2e-1", "-p", "GOAL-BETA"}, false);
@@ -80,9 +86,14 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
     CHECK_FALSE(posts(**first).front().contains("Another lol")); // it was alone then
 
     one.open();
-    CHECK(a->wait(60s).has_value());
+    // Read meanwhile: a lol on a terminal nobody reads stands still once that is full.
+    REQUIRE(a->read_until(60s, [&] { return posts(**first).size() >= 2; }));
+    if (plain) {
+        CHECK(quit(*a).has_value());
+    } else {
+        CHECK(a->wait(60s).has_value());
+    }
     const auto to_a = posts(**first);
-    REQUIRE(to_a.size() >= 2);
     CHECK(to_a[1].contains(kToTheEarlier));
     CHECK_FALSE(to_a[1].contains("GOAL-BETA"));
     two.open();

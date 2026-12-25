@@ -412,7 +412,8 @@ inline constexpr std::string_view kGapsHead = "Not done yet. Gaps:\n";
 [[nodiscard]] std::string not_proven(const std::vector<std::string>& gaps);
 
 // What the user and the agent said so far, the newest of it, without tool calls: a question about
-// the conversation can only be judged by it.
+// the conversation can only be judged by it. Of an earlier `/goal x` it is `/goal x`, whose words
+// hold in this request too, and not the prompt they came in.
 [[nodiscard]] std::string said_before(const provider::Messages& history);
 
 // The escalation ladder: each judge round without progress climbs one rung; progress resets

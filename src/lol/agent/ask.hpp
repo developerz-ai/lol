@@ -49,8 +49,10 @@ public:
     Asker& operator=(Asker&&) = delete;
     virtual ~Asker() = default;
 
-    // One decision per question, in order. Ends by itself when nobody answers.
-    virtual boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions) = 0;
+    // One decision per question, in order. `waits`: for as long as the user takes; else it ends by
+    // itself with the first options when nobody answers.
+    virtual boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions,
+                                                              bool waits) = 0;
     // What the run goes by, answered or not, for its report.
     virtual void decided(const std::vector<Decision>& decisions) = 0;
 };
@@ -58,7 +60,7 @@ public:
 // Who answers `ask` in this run.
 enum class AskMode : std::uint8_t {
     screen,   // a run with the user at the keyboard: on the screen, until main's first change
-    any_time, // a plain line: on the screen, whatever main did before
+    any_time, // a message: on the screen, whatever main did before, until the user answers
     stop,     // nobody is there (-p, --json, a woken run): the questions end the run, always
 };
 

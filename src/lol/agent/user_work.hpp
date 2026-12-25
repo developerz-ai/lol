@@ -30,6 +30,11 @@ void add_later(guards::UserWork& record,
                const guards::UserWork& now,
                std::size_t limit = UserWorkLimits{}.files);
 
+// The record for the next line of a conversation, from the last one's: what lol changed in it stays
+// lol's to undo. add_later(), and what is no longer uncommitted leaves the list: nothing of it can
+// be lost. `now` itself when the last record is no list, or of another checkout.
+[[nodiscard]] guards::UserWork carried(guards::UserWork record, guards::UserWork now);
+
 // The files lol's own stdout and stderr go to (`lol -p … > out.txt 2> err.txt` in a checkout).
 // They grow as lol prints: neither the user's work nor the run's, and never a new fact.
 class OwnOutput {
