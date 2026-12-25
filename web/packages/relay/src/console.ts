@@ -244,7 +244,8 @@ export const openConsole = (path: string, parts: ConsoleParts): Console => {
           const { done, value } = await said.next();
           if (done === true) return controller.close();
           const line = JSON.stringify({ ...value, line: plain(value.line) });
-          controller.enqueue(encoder.encode(`${line}\n`));
+          // why: a stream's own enqueue, which gives no promise; no job is behind it.
+          void controller.enqueue(encoder.encode(`${line}\n`));
         },
         async cancel() {
           await said.return();
