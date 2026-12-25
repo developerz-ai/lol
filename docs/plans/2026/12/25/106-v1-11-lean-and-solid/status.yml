@@ -1,0 +1,17 @@
+plan: 106-v1-11-lean-and-solid
+title: "v1.11: lean and solid"
+status: in_progress
+created_by: "claude (opus 5.6), coordinator"
+worked_by: "claude (opus 5.6), coordinator + 20 seats"
+owner: developerz-ai
+percent: 5
+current_focus: "round 1: the twenty rows, side by side"
+slices:
+  - { file: overview.md, status: in_progress, percent: 5 }
+prs: []
+evidence: []
+works: []
+tried_failed: []
+deviations: []
+next_step: "round 1"
+last_updated: 2026-12-25
