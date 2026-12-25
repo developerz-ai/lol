@@ -45,7 +45,13 @@ TEST_CASE("what a run fetched and left is named, with its size and what frees it
     INFO(left);
     CHECK(left.starts_with("Left on disk by this run: 4 MB, in " + dir.path().string() +
                            ": it's mysql (3 MB"));
-    if (lol::os::born(server)) { // else nobody can say that the run made it
+    const auto born = lol::os::born(server);
+    if (born &&
+        born->tv_sec == old[1].tv_sec) { // macOS: made when its date says, so not surely ours
+        CHECK(left.contains(
+            ": it's mysql (3 MB, with files of an older date), mysql.tar.xz (1 MB). "));
+        CHECK(left.ends_with("rm -rf '" + dir.path().string() + "/mysql.tar.xz'"));
+    } else if (born) { // else nobody can say that the run made it
         CHECK(left.contains(": it's mysql (3 MB), mysql.tar.xz (1 MB). "));
         CHECK(left.ends_with("rm -rf '" + dir.path().string() + "/it'\\''s mysql' '" +
                              dir.path().string() + "/mysql.tar.xz'"));
@@ -83,8 +89,8 @@ TEST_CASE("nothing the user had before a run is in the command that frees its sp
     const auto left = scratch_left(scratch, began, 1'000'000);
     INFO(left);
     CHECK(left.contains("Left on disk by this run: 9 MB, ")); // not what the link points to
-    CHECK(left.contains("mine (3 MB, beside older files)"));
-    CHECK(left.contains("moved (3 MB, beside older files)"));
+    CHECK(left.contains("mine (3 MB, with files of an older date)"));
+    CHECK(left.contains("moved (3 MB, with files of an older date)"));
     const auto frees = left.find("rm -rf");
     if (lol::os::born(probe)) {
         REQUIRE(frees != std::string::npos);

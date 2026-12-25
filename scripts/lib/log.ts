@@ -6,13 +6,12 @@
 
 import {
   appendFileSync,
-  type Dirent,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
 } from 'node:fs';
 import { cpus } from 'node:os';
@@ -122,34 +121,50 @@ export async function ctestResult(path: string): Promise<{ passed: string; faile
 /** Run logs older than this are pruned when a new run of the same script starts. */
 const KEEP_RUNS_MS = 24 * 3600 * 1000;
 
-/** A run's own directory: <stamp>-<pid>-<hex> (Steps), <pid>-<hex> (bin/integrate). */
-const RUN_DIR = /^(\d{8}T\d{6}-)?\d+-[0-9a-f]{4,8}$/;
+/** A run's own directory: <UTC stamp>-<pid>-<hex>, so nobody else's name looks like one. */
+const RUN_DIR = /^\d{8}T\d{6}-\d+-[0-9a-f]{4}$/;
+
+/** A new one's name. */
+export function runName(now = Date.now()): string {
+  const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
+  return `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`;
+}
+
+/** When something in `path` was last written, links not followed; what cannot be
+ * read, or goes meanwhile (another run prunes too), is new. */
+function lastWrite(path: string): number {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return Number.POSITIVE_INFINITY;
+  if (!stat.isDirectory()) return stat.mtimeMs;
+  try {
+    const inside = readdirSync(path).map((name) => lastWrite(join(path, name)));
+    return Math.max(stat.mtimeMs, ...inside);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 /**
- * The run dirs under `base` untouched for a day, with their age (a live run writes its logs, so its
- * dir is fresh), and nothing with another name. One that vanishes meanwhile is no error: another run
- * may be pruning the same dir.
+ * The run dirs under `base` in which nothing was written for a day, with their age: a run that is
+ * still going writes its logs, though its directory looks as old as its last new file. Nothing
+ * with another name, and nothing through a link.
  */
-export function oldRuns(base: string, now = Date.now()): Map<string, number> {
+export function oldRuns(base: string): Map<string, number> {
+  const now = Date.now();
   const old = new Map<string, number>();
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(base, { withFileTypes: true });
-  } catch {
-    return old;
-  }
-  for (const entry of entries) {
+  if (lstatSync(base, { throwIfNoEntry: false })?.isDirectory() !== true) return old;
+  for (const entry of readdirSync(base, { withFileTypes: true })) {
     if (!entry.isDirectory() || !RUN_DIR.test(entry.name)) continue;
     const path = join(base, entry.name);
-    const age = now - (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? now);
+    const age = now - lastWrite(path);
     if (age > KEEP_RUNS_MS) old.set(path, age);
   }
   return old;
 }
 
 /** Deletes them. */
-export function pruneRuns(base: string, now = Date.now()): void {
-  for (const path of oldRuns(base, now).keys()) rmSync(path, { recursive: true, force: true });
+export function pruneRuns(base: string): void {
+  for (const path of oldRuns(base).keys()) rmSync(path, { recursive: true, force: true });
 }
 
 /** ccache's counters, from `ccache --print-stats`. */
@@ -264,10 +279,8 @@ export class Steps {
     // One directory per run: two runs in one checkout never truncate each other's logs.
     const base = join(options.root, 'tmp', 'lol', this.name);
     mkdirSync(base, { recursive: true });
-    const now = Date.now();
-    pruneRuns(base, now);
-    const stamp = new Date(now).toISOString().replace(/[-:]/g, '').replace(/\..*/, '');
-    this.logs = join(base, `${stamp}-${process.pid}-${crypto.randomUUID().slice(0, 4)}`);
+    pruneRuns(base);
+    this.logs = join(base, runName());
     mkdirSync(this.logs, { recursive: true });
     // <name>/last: the newest run, swapped in atomically.
     const link = join(base, `last.${process.pid}`);

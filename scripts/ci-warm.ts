@@ -51,7 +51,8 @@ const TIDY = /^tidy-\d+$/;
 const RUNS = 20;
 
 /** The newest run of the PR that kept each leg's objects; the clang-tidy legs count as one, "tidy":
- * each holds all it restored and its own new results, so one run's are all there are. */
+ * each holds all it restored and its own new results, so one run's are all there are. Only a green
+ * run, on a commit that was merged, from before the merge: main links and runs what it takes. */
 async function kept(
   runner: Runner,
   root: string,
@@ -60,23 +61,33 @@ async function kept(
   wanted: ReadonlySet<string>,
 ): Promise<Map<string, number>> {
   const found = new Map<string, number>();
+  const commits = await ghJson(
+    runner,
+    root,
+    `repos/${repo}/pulls/${pr.number}/commits?per_page=100`,
+  );
+  const merged = new Set(Array.isArray(commits) ? commits.map((c: { sha?: string }) => c.sha) : []);
   const runs = (await ghJson(
     runner,
     root,
-    `repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(pr.branch)}&event=pull_request&per_page=${RUNS}`,
+    `repos/${repo}/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(pr.branch)}&event=pull_request&status=success&per_page=${RUNS}`,
   )) as
     | {
         workflow_runs?: {
           id: number;
+          head_sha?: string;
+          conclusion?: string;
           created_at?: string;
           head_repository?: { full_name?: string } | null;
         }[];
       }
     | undefined;
-  for (const { id, created_at = '', head_repository } of runs?.workflow_runs ?? []) {
+  for (const r of runs?.workflow_runs ?? []) {
     if (found.size === wanted.size) break;
-    // A fork, or an older PR, may have had a branch of this name.
-    if (head_repository?.full_name !== repo || created_at < pr.openedAt) continue;
+    const { id } = r;
+    // A fork may have a branch of this name, and a commit may have been pushed away since.
+    if (r.head_repository?.full_name !== repo || !merged.has(r.head_sha)) continue;
+    if (r.conclusion !== 'success' || (r.created_at ?? '~') > pr.mergedAt) continue;
     const list = (await ghJson(
       runner,
       root,
@@ -128,8 +139,7 @@ export async function warmPlan(
     const repo = env['GITHUB_REPOSITORY'] ?? '';
     if (pr.from !== repo)
       return { carry: [], build: true, why: `${pr.url} is a fork's: main takes no object of it` };
-    // An e2e leg reads another leg's objects and keeps none.
-    const ccaches = legs.filter((l) => isWarmed(l) && !TIDY.test(l.name) && !/-e2e$/.test(l.name));
+    const ccaches = legs.filter((l) => isWarmed(l) && !TIDY.test(l.name));
     const wanted = [...ccaches.map((l) => l.name), 'macos', 'tidy'];
     const found = await kept(runner, root, repo, pr, new Set(wanted));
     const carry = wanted.flatMap((name) => {

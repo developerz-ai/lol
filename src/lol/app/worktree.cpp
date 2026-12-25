@@ -686,7 +686,8 @@ std::expected<std::vector<std::string>, Error> submodules_due(const Worktree& wt
 
 // What a command that failed said last.
 std::string last_words(std::string_view out, std::string_view err) {
-    const auto said = trim(tail(err.empty() ? out : err));
+    const std::string end = tail(err.empty() ? out : err);
+    const auto said = trim(end);
     return said.empty() ? "it said nothing" : std::string{said};
 }
 

@@ -486,25 +486,24 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
     if (const auto end = top + height; shown.frame.size() < frame_was && end <= rows) {
         out += erase_from(end);
     }
-    if (out.empty()) {
-        return {};
-    }
     // The cursor goes with its row: the editor's in the input, else the last one.
     auto moved = static_cast<std::ptrdiff_t>(grows) - static_cast<std::ptrdiff_t>(scrolls) -
                  static_cast<std::ptrdiff_t>(shrinks);
     if (!input_active_) {
         moved += std::ssize(shown.frame) - static_cast<std::ptrdiff_t>(frame_was);
     }
+    const bool nothing = out.empty() && moved == 0;
     out = std::string{kSave} + out + std::string{kRestore} + move_rows(moved);
     if (options_.sync) {
         out = std::string{kSyncOn} + out + std::string{kSyncOff};
     }
+    // Also when nothing is written: a preview that is committed as it stands is no preview now.
     blank_below_ = had + scrolls - height;
     drawn_height_ = height - lines.rows;
     drawn_block_top_ = preview.size();
     drawn_frame_ = std::move(shown.frame);
     drawn_preview_ = std::move(preview);
-    return emit(out);
+    return nothing ? std::expected<void, Error>{} : emit(out);
 }
 
 std::expected<void, Error> Screen::open(std::optional<std::size_t> cursor_row) {

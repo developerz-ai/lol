@@ -95,7 +95,8 @@ Binary size and `lol -v` startup keep their own budgets ([12](12-architecture.md
 | **The first transaction in a new WAL syncs nothing** (`store/db.cpp`): `synchronous=OFF` and no checkpoint for that one, after a look under the write lock that the WAL is still empty | a start's first save is the session's row, and the first request waited for its two fsyncs, 13 ms on a busy disk. SQLite syncs a WAL's header so that a power cut cannot bring old frames back under it; a new WAL has none. The promise is as before: a `kill -9` loses nothing, a power cut the last commits, never the database |
 | `mmap_size=64MB`, `cache_size=-8000` (8 MB) | reads hit the page cache, not syscalls; bounded RAM |
 | **One connection per session behind one mutex**, prepared-statement cache; the messages of a tool exchange are saved in one transaction | subagents never meet `SQLITE_BUSY` from their own process; one commit per exchange |
-| `PRAGMA optimize` on close; maintenance jobs in [07](07-storage.md) | the DB stays small and fast without anyone thinking about it |
+| `PRAGMA optimize` once a day, with the maintenance jobs in [07](07-storage.md), never on close | the DB stays small and fast without anyone thinking about it. On close it took the write lock whenever SQLite had a table to sample: an exit then waited for another lol's write, up to the busy timeout of 5 s |
+| **What a start asks is one step in an index**: the session used last, the typed lines of a repository; which sessions are open is read off the lock files, not off every session | with 5,000 sessions there, 49 steps of SQLite's machine instead of 7,119 on the way to the first request, and 30 for each open session instead of 100,021 in all (`tests/store_scale_test.cpp` holds the bounds) |
 
 ## Terminal
 | Trick | Why |

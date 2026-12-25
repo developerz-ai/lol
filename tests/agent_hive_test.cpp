@@ -1549,7 +1549,7 @@ TEST_CASE("hive: of those that wait, a slice under way goes first, then readers,
     });
     // Failure first: as they came, so the follow-up and the reader waited for every worker.
     CHECK(ran == std::vector<std::string>{
-                     "began", "hold", "held", "follow-up", "reader", "first", "second", "third"});
+                     "began", "hold", "held\n", "follow-up", "reader", "first", "second", "third"});
 }
 
 TEST_CASE("hive: new work for a cheap worker is no failed check, and brings no dearer model",

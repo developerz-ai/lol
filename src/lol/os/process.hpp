@@ -76,7 +76,7 @@ void notice_when_gone(int socket, int idle_s, int every_s, unsigned gone_after_m
 struct Process {
     pid_t ppid = 0;
     pid_t pgrp = 0;
-    pid_t session = 0;
+    pid_t session = 0; // 0 for a zombie on macOS
     bool zombie = false;
     std::uint64_t started = 0; // with the pid, what tells it from a later process of that number
     std::string name{};        // of its program, as the kernel keeps it: 15 bytes at most
@@ -86,8 +86,9 @@ struct Process {
 // busy machine.
 [[nodiscard]] std::map<pid_t, Process> processes();
 
-// Those of them in the group `pgid`, or in the session that `leader` leads: some thirty
-// times cheaper, as the others are asked only for their number.
+// Those of them in the group `pgid`; and those that still run in the session `leader` leads: macOS
+// does not say which session a zombie was in. Some thirty times cheaper, as the others are asked
+// only for their number.
 [[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
 [[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
 

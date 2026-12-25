@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { run } from './exec';
@@ -12,6 +20,7 @@ import {
   digestFile,
   machineCpu,
   parseCcacheStats,
+  runName,
   Steps,
   timeLimited,
 } from './log';
@@ -157,6 +166,25 @@ describe('Steps', () => {
     const b = steps(() => ({})).steps;
     expect(a.logs).not.toBe(b.logs);
     expect(a.logs.startsWith(join(root, 'tmp/lol/t/'))).toBe(true);
+  });
+
+  test('a new run deletes the logs of one a day old, not of one that still writes', () => {
+    const base = join(root, 'tmp/lol/t');
+    const day = 86_400_000;
+    const long = new Date(Date.now() - 3 * day);
+    const name = (pid: number): string =>
+      runName(Date.now() - 3 * day).replace(/-\d+-/, `-${pid}-`);
+    const [ended, running, foreign] = [name(1), name(2), '2024-1215'];
+    for (const dir of [ended, running, foreign]) {
+      mkdirSync(join(base, dir, 'run'), { recursive: true });
+      const logs = [`${dir}/run/01-soak.log`, `${dir}/run`, dir].map((p) => join(base, p));
+      writeFileSync(logs[0] ?? '', 'x');
+      for (const path of logs) utimesSync(path, long, long);
+    }
+    writeFileSync(join(base, running, 'run/01-soak.log'), 'a line of now');
+    steps(() => ({}));
+    const left = readdirSync(base).filter((n) => [ended, running, foreign].includes(n));
+    expect(left.sort()).toEqual([foreign, running].sort());
   });
 
   test('a command that never started has no log: its stderr is the digest', async () => {

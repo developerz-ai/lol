@@ -303,6 +303,7 @@ TEST_CASE("staffed model: main is not asked again for what it has just refused i
     }
     provider::Request request;
     request.agent = "worker:a";
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}}; // else a 400
     std::vector<std::string> switched;
     const auto reply = run_co(
         [](app::StaffedModel& m, provider::Request& req, std::vector<std::string>& to)
@@ -340,6 +341,7 @@ TEST_CASE("failover: the next model starts anew after one that refused in mid-re
     hub.push(FakeProvider::Reply(std::unexpected(fake_error(503, "down"))));
     hub.push(say("ok"));
     provider::Request request;
+    request.messages = {provider::Message{.parts = {provider::Text{"go"}}}}; // else a 400
     Restarts sink;
     const auto reply = run_co(
         [](FakeProvider& m, provider::Request& req, Restarts& out, Observer& told)

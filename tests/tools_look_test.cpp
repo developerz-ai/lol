@@ -1,5 +1,6 @@
 #include "lol/os/places.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/process.hpp"
 #include "lol/tools/web/look.hpp"
 
@@ -364,27 +365,42 @@ TEST_CASE("web look: no browser on the machine says how to get one, if anybody c
     CHECK(r.content == "web: " + tools::web::no_browser("no Chrome or Chromium",
                                                         "install --with-deps chromium",
                                                         rooted));
-    // true is taken as "desktop": the shape a model may send
-    const auto alias =
-        h.call(tools::web_tool(),
-               boost::json::parse(R"({"urls":["http://127.0.0.1:1/"],"look":true})").as_object());
-    CHECK(alias.content == r.content);
 }
 
-TEST_CASE("web look: one URL, and true or \"phone\"", "[tools][web][look]") {
+TEST_CASE("web look: several pages in one call, their pictures with them", "[tools][web][look]") {
+    lol::test::TempDir bin;
+    FakeDevTools devtools;
+    (void)devtools.browser(bin.path(), "chromium");
+    const lol::test::ScopedEnv env{{"PATH", bin.path().c_str()}};
     test::ToolHarness h;
-    const auto two = h.call(
-        tools::web_tool(),
-        boost::json::parse(R"({"urls":["http://a.example/","http://b.example/"],"look":"desktop"})")
-            .as_object());
-    CHECK(two.is_error);
-    CHECK(two.content ==
-          "web: `look` takes one URL (one picture per call): make one call per page");
-    const auto bad =
+    // Refused until v1.11: a turn lost for every agent that asked for two.
+    const auto two =
         h.call(tools::web_tool(),
-               boost::json::parse(R"({"urls":["http://a.example/"],"look":"tablet"})").as_object());
-    CHECK(bad.is_error);
-    CHECK(bad.content == "web: `look` is \"desktop\" (1280×800) or \"phone\" (390×844)");
+               boost::json::parse(R"({"urls":["127.0.0.1:1/a","127.0.0.1:1/b"],"look":"desktop"})")
+                   .as_object());
+    REQUIRE_FALSE(two.is_error);
+    CAPTURE(two.content); // in the order asked for, each where its address led
+    CHECK(two.content.starts_with("## http://127.0.0.1:1/acart\ntitle: Shop\n"));
+    CHECK(two.content.contains("\n\n## http://127.0.0.1:1/bcart\ntitle: Shop\n"));
+    CHECK(two.image.has_value());
+    CHECK(two.more_images.size() == 1);
+    CHECK(two.content.size() < tools::kResultCapBytes);
+
+    const auto five = h.call(tools::web_tool(),
+                             boost::json::parse(R"({"urls":["a.example/1","a.example/2",
+                                 "a.example/3","a.example/4","a.example/5"],"look":"phone"})")
+                                 .as_object());
+    REQUIRE_FALSE(five.is_error);
+    CHECK(five.more_images.size() == 3); // the fifth is on disk, and the text says how to see it
+    CHECK(five.content.ends_with(".png (not shown here: `read` it)"));
+
+    const auto both =
+        h.call(tools::web_tool(),
+               boost::json::parse(R"({"urls":["a.example"],"look":"both"})").as_object());
+    REQUIRE_FALSE(both.is_error);
+    CHECK(both.content.contains("viewport: 1280×800\n"));
+    CHECK(both.content.contains("viewport: 390×844 (phone)\n"));
+    CHECK(both.more_images.size() == 1);
 }
 
 TEST_CASE("web look: through the tool, the text then the picture", "[tools][web][look]") {

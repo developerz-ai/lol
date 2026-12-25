@@ -33,6 +33,7 @@
 #include <format>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -232,8 +233,13 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     CHECK(said("set -o pipefail; IFS=0; ./check.sh | cat || true; true") ==
           "[exit codes: set 0; IFS= 0; check.sh 3 | cat 0 || true 0; true 0]");
     // The next command still reads the codes of the pipe itself.
-    CHECK(h.call(bash_tool(), cmd("./check.sh | cat; echo \"${PIPESTATUS[0]}\"; true"))
-              .content.contains("\n3\n[exit codes: "));
+    const auto own = h.call(bash_tool(), cmd("./check.sh | cat; echo \"${PIPESTATUS[0]}\"; true"));
+    CAPTURE(own.content);
+    const bool old_bash =
+        h.call(bash_tool(), cmd("echo \"${BASH_VERSINFO[0]}\"")).content.ends_with("\n3");
+    CHECK(own.content.ends_with(old_bash
+                                    ? "\n3" // macOS's own: only by leaving the line alone
+                                    : "\n3\n[exit codes: check.sh 3 | cat 0; echo 0; true 0]"));
     // A cd still lasts, and the line's own code is the line's.
     std::filesystem::create_directories(h.dir / "sub");
     const auto red = h.call(bash_tool(), cmd("./check.sh; cd sub; false"));
@@ -547,6 +553,64 @@ TEST_CASE("a background command without a description goes by how it starts", "[
     REQUIRE(list.size() == 2);
     CHECK(list.front().description == "sleep 30; echo one two …"); // no half word: it may be a key
     CHECK(list.back().description == "sleep 30 # serve");
+}
+
+TEST_CASE("command after command leaves no descriptor, process or zombie", "[tools][bash]") {
+    // A run is thousands of commands long. A task that had ended kept its log and its pipe open
+    // for as long as it was listed: up to 64 of them.
+    lol::test::ToolHarness h;
+    h.services.bash.fast_fail_window = milliseconds(1);
+    std::size_t notes = 0;
+    h.agent.reminders->on_push([&] { ++notes; });
+    const auto open_descriptors = [] {
+        return std::distance(std::filesystem::directory_iterator("/dev/fd"),
+                             std::filesystem::directory_iterator{});
+    };
+    const auto round = [&] {
+        CHECK(h.call(bash_tool(), cmd("seq 1 3000")).content.contains("lines elided"));
+        CHECK(h.call(bash_tool(), cmd("sleep 30 & exit 3")).content.starts_with("exit=3"));
+        auto args = cmd("sleep 0.05; echo done");
+        args["background"] = true;
+        const auto due = notes + 1;
+        if (h.call(bash_tool(), args).content.contains("started")) { // else it had ended by then
+            REQUIRE(lol::test::run_until(h.io, [&] { return notes >= due; }));
+        }
+    };
+    round(); // what is opened once
+    const auto before = open_descriptors();
+    for (int i = 0; i < 12; ++i) {
+        round();
+    }
+    CHECK(open_descriptors() <= before);
+    CHECK(h.tasks.running() == 0);
+    CHECK(lol::test::run_until(h.io, [] { return zombie_children().empty(); }));
+}
+
+TEST_CASE("a failed command's long output shows its error lines", "[tools][bash]") {
+    lol::test::ToolHarness h;
+    const auto noisy = [](int code) {
+        return cmd(
+            std::format("seq 1 4000; echo 'src/a.cpp:7:2: error: no member x'; seq 4001 9000; "
+                        "exit {}",
+                        code));
+    };
+    const auto red = h.call(bash_tool(), noisy(2));
+    CHECK(red.content.contains("; of them:\n  4001: src/a.cpp:7:2: error: no member x\n…\n"));
+    CHECK_FALSE(h.call(bash_tool(), noisy(0)).content.contains("no member x"));
+
+    h.services.bash.fast_fail_window = milliseconds(1);
+    auto args = noisy(2);
+    args["command"] = "sleep 0.2; " + std::string(args["command"].as_string());
+    args["background"] = true;
+    int notes = 0;
+    h.agent.reminders->on_push([&] { ++notes; });
+    REQUIRE(h.call(bash_tool(), args).content.contains("started"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return notes > 0; }));
+    const auto said = h.agent.reminders->drain();
+    REQUIRE(said.size() == 1);
+    CAPTURE(said[0]);
+    CHECK(said[0].contains("earlier lines of the log that tell of a failure:\n"
+                           "  4001: src/a.cpp:7:2: error: no member x\nlast lines:\n"));
 }
 
 TEST_CASE("background tasks are listed in the order they were started", "[tools][bash]") {
@@ -1687,10 +1751,10 @@ TEST_CASE("a commit that cannot be read in time is not made", "[tools][bash]") {
     Clone c;
     // A clean filter that hangs hangs git's own look at the file, too.
     REQUIRE_FALSE(
-        c.run("git config filter.slow.clean 'sleep 30; cat' && echo '*.bin filter=slow' > "
-              ".gitattributes && echo x > x.bin && git add .gitattributes && git "
-              "update-index --add --cacheinfo 100644,$(echo y | git hash-object -w "
-              "--stdin),x.bin && git commit -qm bin")
+        c.run("echo '*.bin filter=slow' > .gitattributes && echo x > x.bin && git add "
+              ".gitattributes && git update-index --add --cacheinfo 100644,$(echo y | git "
+              "hash-object -w --stdin),x.bin && git commit -qm bin && git config "
+              "filter.slow.clean 'sleep 30; cat'") // last: this commit would wait for it, too
             .is_error);
     const auto quick = std::chrono::steady_clock::now();
     c.h.services.bash.git_stop = milliseconds(300);

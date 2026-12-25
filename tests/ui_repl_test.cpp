@@ -162,7 +162,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             }
             (*repl)->set_completions({.commands = {{.name = "feature"}, {.name = "planx"}}});
             (*repl)->remember("from\tthe shell"); // the editor cannot show a tab: its mark can
-            // Nor a line this long, and behind a mark it would be no command any more: left out.
+            // Nor a line this long: its name stays in front of the mark, so it is a command still.
             (*repl)->remember("/feature " + std::string(1000, 'x'));
             if (!(*repl)->run()) {
                 return 13;
@@ -226,7 +226,9 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
     REQUIRE(child.wait_raw());
     child.type("\x1b[A"); // it is queued, so it is taken back first
     REQUIRE(seen("[recall hello]", std::chrono::seconds{10}, child.output().find("[queued 3")));
-    child.type("\x1b[A\x1b[A\r"); // `hello again`, then what the shell gave, whole behind its mark
+    child.type("\x1b[A\x1b[A"); // `hello again`, then the long command
+    REQUIRE(seen("❯ /feature [pasted\u00a0#2:\u00a01000\u00a0characters]"));
+    child.type("\x1b[A\r"); // what the shell gave, whole behind its mark
     REQUIRE(seen("[queued 4: prompt from    the shell]"));
     REQUIRE(child.wait_raw());
 

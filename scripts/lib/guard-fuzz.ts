@@ -128,6 +128,11 @@ const BEFORE = [
   '(cd out && ls) &&',
   'case $HOME in x) cd src;; esac;',
   'S=$PWD; cd $S/src;',
+  // A `cd` that fails, which `&&` tells only what it joins.
+  'cd nowhere && (ls &);',
+  'cd nowhere && { ls; };',
+  'test -f gone && cd src && (ls; ls);',
+  '! cd nowhere &&',
 ];
 const WRAPPERS = 'nice|timeout 9|timeout -k 1 9|env A=1|nice -n 3|A=1 B=2|command|!|nohup'.split(
   '|',

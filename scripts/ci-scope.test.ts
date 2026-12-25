@@ -247,7 +247,7 @@ test('stdout is exactly the four output lines', () => {
 
 test('warm: the legs with a cache that a taken verdict left out, else none', () => {
   const every = everyLeg(
-    ['clang-19', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
+    ['clang-19', 'clang-19-e2e', 'bench', 'tidy-1'].map((name) => ({ ...legs[0], name }) as Leg),
     'x',
   );
   const names = (out: string) =>

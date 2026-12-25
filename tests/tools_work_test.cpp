@@ -134,14 +134,23 @@ TEST_CASE("silence: a client that waits for a server's answer is at work", "[too
         std::string_view program;
         std::string_view parent; // empty: the shell
         bool lives;
+        bool real = false; // the machine's own program, not a script of that name
     };
 
-    const auto row = GENERATE(Row{.program = "docker", .parent = "", .lives = true},
-                              Row{.program = "ssh", .parent = "make", .lives = true},
-                              // It moves data, or is stuck.
-                              Row{.program = "ssh", .parent = "git", .lives = false},
-                              Row{.program = "sshfoo", .parent = "", .lives = false});
-    CAPTURE(row.program, row.parent);
+    const auto row = GENERATE(
+#if !defined(__APPLE__) // a script goes by its interpreter's name there, and is no client
+        Row{.program = "docker", .parent = "", .lives = true},
+        Row{.program = "ssh", .parent = "make", .lives = true},
+#endif
+        // Its other end is a `sleep`, which never says hello: no network, no file of the user's.
+        Row{.program = "ssh", .parent = "", .lives = true, .real = true},
+        // It moves data, or is stuck.
+        Row{.program = "ssh", .parent = "git", .lives = false},
+        Row{.program = "sshfoo", .parent = "", .lives = false});
+    CAPTURE(row.program, row.parent, row.real);
+    if (row.real && find_program("ssh").empty()) {
+        SKIP("no ssh on this machine");
+    }
     std::string script =
         std::format("printf '#!/bin/sh\\nsleep 600\\n' > {0}; chmod +x {0}; ", row.program);
     if (!row.parent.empty()) {
@@ -151,6 +160,10 @@ TEST_CASE("silence: a client that waits for a server's answer is at work", "[too
                               row.parent);
     }
     script += std::format("./{}; true", row.parent.empty() ? row.program : row.parent);
+    if (row.real) {
+        script = "ssh -T -F /dev/null -o IdentityFile=none -o ProxyCommand='sleep 600' nowhere; "
+                 "true";
+    }
     Silent s(script);
     REQUIRE(lol::test::poll_until([&] { // the client runs
         const auto all = lol::os::session_of(s.job->pgid());

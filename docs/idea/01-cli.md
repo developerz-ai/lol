@@ -54,7 +54,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Key | Does |
 |---|---|
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
-| ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, ↓ in the last one back to your draft. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
+| ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, those of earlier sessions in this repository too, ↓ in the last one back to your draft, and Esc goes there at once. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
 | Ctrl-R | search the lines you entered |
 | Esc | stop the current step. A plain line ends there, and your next one is the next message. A run (`/goal`, `/feature`, …) is **paused**: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
 | Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |

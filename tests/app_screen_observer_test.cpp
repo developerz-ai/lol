@@ -112,32 +112,33 @@ TEST_CASE("app screen: a 300 KB open code block streams in linear time, its tail
 }
 
 TEST_CASE("app screen: a delta costs the same at the end of a reply as at its start", "[app]") {
-    // Bytes to the terminal for each kilobyte of a reply that comes a few words at a time, a frame
-    // for each fifth delta: no part of it is written more than about twice, however long it is.
+    // Bytes to the terminal for each byte of a reply that comes a few words at a time, a frame for
+    // each fifth delta, in ten parts.
     const auto written = [](std::string_view unit) {
+        constexpr std::size_t kPart = 3'000;
+        std::string reply;
+        while (reply.size() < 10 * kPart) {
+            reply += unit;
+        }
         ui::test::VtSink sink{40, 100};
         ui::Screen screen{sink, {.size = {.rows = 40, .cols = 100}, .style = {}, .sync = false}};
         app::ScreenObserver out{screen, ui::Style{}, 100};
         REQUIRE(screen.open(1));
         std::vector<double> per_part;
-        for (int part = 0; part < 10; ++part) {
+        for (std::size_t part = 0; part < 10; ++part) {
             const auto before = sink.bytes().size();
-            std::size_t text = 0;
-            for (int n = 0; text < 20'000; ++n) {
-                const auto delta =
-                    unit.substr((static_cast<std::size_t>(n) * 24) % unit.size(), 24);
-                out.on_text("main", delta);
-                text += delta.size();
-                if (n % 5 == 0) {
+            for (std::size_t at = 0; at < kPart; at += 24) {
+                out.on_text("main", std::string_view{reply}.substr(part * kPart + at, 24));
+                if (at % 120 == 0) {
                     out.show_open();
                     REQUIRE(screen.paint_now());
                 }
             }
-            per_part.push_back(static_cast<double>(sink.bytes().size() - before) /
-                               static_cast<double>(text));
+            per_part.push_back(static_cast<double>(sink.bytes().size() - before) / kPart);
         }
         return per_part;
     };
+    // No part of it is written more than about twice.
     for (const std::string_view unit :
          {"A sentence of the reply that says what was done and why.\n\n",
           "- an item of a list that never ends, with some words in it\n",
@@ -147,6 +148,11 @@ TEST_CASE("app screen: a delta costs the same at the end of a reply as at its st
         CHECK(parts.back() < 3.0);
         CHECK(parts.back() < parts.front() * 1.2);
     }
+    // A paragraph that does not end moves up through the half of the window it shows in: more, but
+    // no more the longer it gets.
+    const auto endless = written("some more words of a paragraph that never ends ");
+    CHECK(endless.back() < 20.0);
+    CHECK(endless.back() < endless.at(4) * 1.2);
 }
 
 TEST_CASE("app screen: what is open shows once a frame, and moves nothing when it is done",
@@ -187,6 +193,18 @@ TEST_CASE("app screen: what is open shows once a frame, and moves nothing when i
                                            "Done.",
                                            "",
                                            "done · 3s"});
+}
+
+TEST_CASE("app screen: last words that stood as the preview stay when the run ends", "[app]") {
+    Scrollback s;
+    s.out.on_text("main", "One.\nTwo.");
+    s.out.show_open();
+    REQUIRE(s.screen.paint_now());
+    s.out.end_run();
+    s.out.show_all({"verified  make test", "done · 3s"});
+    for (const auto* const line : {"One.", "Two.", "verified  make test", "done · 3s"}) {
+        CHECK(s.shows(line));
+    }
 }
 
 TEST_CASE("app screen: replies wrap at the width the window has now", "[app]") {
@@ -411,11 +429,12 @@ TEST_CASE("app screen: the end of a run stands off from what main said, its mark
     out.on_text("main", "Tags are in.\n");
     out.on_judge({.met = true, .gaps = {}});
     const auto rows = sink.vt().transcript();
-    REQUIRE(rows.size() >= 4);
+    REQUIRE(rows.size() >= 5);
     CHECK(rows[0] == "✓ worker:a · " + std::string(26, 'x') + "…");
-    CHECK(rows[1] == "Tags are in.");
-    CHECK(rows[2].empty());
-    CHECK(rows[3] == "✓ judge: met");
+    CHECK(rows[1].empty());
+    CHECK(rows[2] == "Tags are in.");
+    CHECK(rows[3].empty());
+    CHECK(rows[4] == "✓ judge: met");
     CHECK(sink.bytes().contains("\x1b[32m✓\x1b[39m judge: met"));
     CHECK(sink.bytes().contains("\x1b[32m✓\x1b[39m \x1b["));
     out.on_judge({.met = false, .gaps = {"no test"}});

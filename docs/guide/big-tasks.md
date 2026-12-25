@@ -45,13 +45,13 @@ Arrows change a pick, a typed line is your own answer, Enter accepts. The first 
 
 ## While it works
 ```
- build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → ~<$1
+ build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → <$1
 ⠦ /goal add discount codes and tax pe… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
- ◐ main             work/claude-opus-5-5[1m]   waiting for 2 agents · 20s    1m  29.9k · 41 t/s
- ● worker:discou…   work/glm-5.4[200k]         write test_discount.py        20s  13.3k ·  6 t/s
- ● worker:tax.py    work/glm-5.4[200k]         write test_tax.py             20s  13.2k ·  5 t/s
+ ◐ main                 work/claude-opus-5-5[1m]   waiting for 2 agents · 20s     1m  29.9k · 41 t/s
+ ● worker:discount.py   work/glm-5.4[200k]         bash make test · 15s          20s  13.3k ·  6 t/s
+ ● worker:tax.py        work/glm-5.4[200k]         write test_tax.py             20s  13.2k ·  5 t/s
 ```
-From the top: the stage, with a rough guess of the time left (`?` until lol has seen its pace), what was spent and what it will cost; the task, its models, its clock and its checklist; one row per agent, the main one first, with its model, what it does now and for how long (`bash make test · 3m`), its time, its tokens and the speed of its last reply. An agent from your `.claude/agents/` shows under its own name. The window title shows the state too, and the terminal bell rings when the run is over.
+From the top: the stage, with a rough guess of the time left (`?` until lol has seen its pace), what was spent and what it will cost; the task, its models, its clock and its checklist; one row per agent, the main one first, with its model, what it does now and for how long (`bash make test · 3m`), its time, its tokens and the speed of its last reply. In a narrow window the speed goes first, then the provider's name; what each one does stays. An agent from your `.claude/agents/` shows under its own name. The window title shows the state too, and the terminal bell rings when the run is over.
 
 The main agent is the boss: it talks to you, decides and hands out the work. Independent parts go to workers in the background, 4 at a time by default, each on its own files. Say "with 8 agents" for more. Your machine sets the most it can take, 6 to 32, and `lol --width 3` sets your own cap. The plan goes to the strongest model, the workers to a cheaper one ([who runs on what](models-and-cost.md#who-runs-on-what)).
 
@@ -90,6 +90,6 @@ Start with three lines:
 
 When you asked for speed, look for `measured`: `python3 report.py 34 s → 0.2 s` is a command that lol timed before its first edit and after its last. It is missing when the difference is one that a busy machine could make too.
 
-Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line. `Changed, not looked at in a browser` names the pages that no agent opened after it changed them: the tests may be green on a page nobody can read, so open those first. `Database files changed since this run began` names each SQLite file that is not as it was, also one git ignores. If your own data is in it, look at that before you go on: lol cannot tell you which rows changed. The path after `As it was before:` is a copy from before the run, kept for 7 days. To put it back, stop your app, then `rm -f app.sqlite-wal app.sqlite-shm` and `cp <copy> app.sqlite`.
+The very last line ends a finished run with `safe to close`; if a command still runs in the background, a row `running` names it instead, because it ends when you close lol. Your answers to its questions stand under `decided`. A run that ended early starts its last lines with `✗` and the reason; your next line continues it. If lol had to loosen a test or a lint rule, a section `Gate loosened by this run` names the file and line. `Changed, not looked at in a browser` names the pages that no agent opened after it changed them: the tests may be green on a page nobody can read, so open those first. `Database files changed since this run began` names each SQLite file that is not as it was, also one git ignores. If your own data is in it, look at that before you go on: lol cannot tell you which rows changed. The path after `As it was before:` is a copy from before the run, kept for 7 days. To put it back, stop your app, then `rm -f app.sqlite-wal app.sqlite-shm` and `cp <copy> app.sqlite`.
 
 The judge can be wrong, see [the limits](trouble.md#limits-you-will-notice). How a run decides that it is done: [the agent loop](../idea/03-agent-loop.md).

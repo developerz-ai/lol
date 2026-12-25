@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/os/fd.hpp"
 #include "lol/proc/spawn.hpp"
 
 #include <sys/types.h>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace lol::app {
 
@@ -53,13 +55,13 @@ public:
     [[nodiscard]] pid_t pid() const { return pid_; }
 
 private:
-    ProcessGuard(pid_t pid, int fd) : pid_(pid), fd_(fd) {}
+    ProcessGuard(pid_t pid, os::Fd pipe) : pid_(pid), pipe_(std::move(pipe)) {}
 
     [[nodiscard]] std::expected<void, std::string> send(char op, pid_t pgid);
     [[nodiscard]] std::expected<void, std::string> write_line(const std::string& msg);
 
     pid_t pid_;
-    int fd_;
+    os::Fd pipe_; // its write end
     std::mutex mutex_;
 };
 

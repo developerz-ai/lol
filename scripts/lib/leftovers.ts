@@ -1,7 +1,7 @@
 // What builds, tests and runs leave behind and nothing else cleans: bin/doctor lists it, and its
 // --prune removes what only our own programs can have made.
 
-import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { cacheValue } from './cmake';
 import type { Runner } from './exec';
@@ -30,6 +30,15 @@ export function subdirs(dir: string): string[] {
   );
 }
 
+/** The directories themselves in `dir`, no links, by a name that says whose they are: what
+ * --prune may delete, or delete in. */
+function ownDirs(dir: string, isOurs: (name: string) => boolean): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && isOurs(entry.name))
+    .map((entry) => join(dir, entry.name));
+}
+
 /** Those of `paths` nobody wrote anything in for `days`; one that cannot be read is not. */
 async function untouched(run: Runner, paths: readonly string[], days: number): Promise<string[]> {
   const looked = await Promise.all(
@@ -45,6 +54,9 @@ const age = (path: string): number => Date.now() - lstatSync(path).mtimeMs;
 
 const ages = (paths: readonly string[]): Map<string, number> =>
   new Map(paths.map((path) => [path, age(path)]));
+
+/** A shared vcpkg tree's name: the key cmake/vcpkg_installed.cmake makes. */
+const TREE_KEY = /^[0-9a-f]{16}$/;
 
 /** A shared vcpkg tree is kept this long after the last configure that used it. */
 const KEEP_TREES_DAYS = 14;
@@ -62,7 +74,7 @@ export async function vcpkgTrees(
   checkouts: readonly string[],
   prune: boolean,
 ): Promise<void> {
-  const trees = subdirs(dir);
+  const trees = ownDirs(dir, (name) => TREE_KEY.test(name));
   if (trees.length === 0) return;
   const named = new Set(
     checkouts.flatMap((root) =>
@@ -74,9 +86,9 @@ export async function vcpkgTrees(
   const all = await measured(
     run,
     new Map(
-      trees.flatMap((key) => {
-        const used = join(dir, key, 'vcpkg/manifest-info.json');
-        return existsSync(used) ? [[join(dir, key), age(used)] as const] : [];
+      trees.flatMap((tree) => {
+        const used = join(tree, 'vcpkg/manifest-info.json');
+        return existsSync(used) ? [[tree, age(used)] as const] : [];
       }),
     ),
   );
@@ -119,7 +131,11 @@ export async function scratchDir(
   prune: boolean,
 ): Promise<void> {
   const dir = join(root, 'tmp/lol');
-  const bases = subdirs(dir).map((name) => join(dir, name));
+  // A script's logs lie in a directory of its name, or its name@seat.
+  const here = existsSync(dir) && realpathSync(dir) === join(realpathSync(root), 'tmp/lol');
+  const isLogs = (name: string): boolean =>
+    existsSync(join(root, 'bin', name.replace(/@[a-z0-9-]+$/, '')));
+  const bases = here ? ownDirs(dir, isLogs) : [];
   const logs = new Map(bases.flatMap((base) => [...oldRuns(base)]));
   dispose(r, 'run log(s) older than a day', await measured(run, logs), prune);
   if (prune)

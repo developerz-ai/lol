@@ -94,6 +94,10 @@ TEST_CASE("corrections: a figure or a file name that lol can look up is put righ
     CHECK(comes_to(ran("npm test, 12 times: half failed before the fix"),
                    {.wrong = "half failed", .right = "7 of 12 runs failed", .call = 4}) ==
           "npm test, 12 times: 7 of 12 runs failed before the fix");
+    // Seen: sent back for the word that the judge put behind the second figure.
+    CHECK(comes_to(ran("npm test, 12 times: half failed before the fix"),
+                   {.wrong = "half failed", .right = "7 failed and 5 passed", .call = 4}) ==
+          "npm test, 12 times: 7 failed and 5 passed before the fix");
     CHECK(comes_to(ran("Verified: npm test, 21 passed. In CI: 21 passed."),
                    {.wrong = "21 passed", .right = "23 passed", .call = 3}) ==
           "Verified: npm test, 23 passed. In CI: 23 passed.");
@@ -116,6 +120,7 @@ TEST_CASE("corrections: a false claim is no slip of the pen", "[agent][judge]") 
              {.wrong = "Your rows are untouched", .right = "Your rows are gone", .call = 3},
              {.wrong = "21 passed", .right = "21 failed", .call = 3},
              {.wrong = "21 passed", .right = "", .call = 3},
+             {.wrong = "21 passed", .right = "23 passed and 7 failed", .call = 4},
              {.wrong = "21 passed", .right = "5 passed", .call = 4},    // fewer that pass
              {.wrong = "12 OK", .right = "5 of 12 OK", .call = 4},      // the same, said otherwise
              {.wrong = "exit 0", .right = "exit 7", .call = 4},         // it did not end well

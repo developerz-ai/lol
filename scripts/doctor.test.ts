@@ -432,6 +432,8 @@ describe('what runs leave behind', () => {
   let root = '';
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'lol-doctor-left-'));
+    mkdirSync(join(root, 'bin'));
+    for (const name of ['check', 'soak', 'test']) writeFileSync(join(root, 'bin', name), '');
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
   /** A file at `path`, it and the directories down to it last touched `days` ago. */
@@ -472,6 +474,41 @@ describe('what runs leave behind', () => {
     expect(existsSync(join(root, live))).toBe(true);
   });
 
+  test("only a script's own directory of a run goes, and only when no log in it is new", async () => {
+    const RUN = '20261201T101010-12-abcd';
+    const outside = mkdtempSync(join(root, 'outside-'));
+    const kept = [
+      'tmp/lol/mine/2024-1215/notes.txt', // looks like a pid and a random part
+      `tmp/lol/mine/${RUN}/notes.txt`, // mine is no script
+      'tmp/lol/check/2024-1215/notes.txt',
+      `tmp/lol/check@A copy/${RUN}/notes.txt`, // nor is this a seat
+      `${basename(outside)}/${RUN}/notes.txt`,
+    ];
+    for (const path of kept) file(path, 9);
+    symlinkSync(outside, join(root, 'tmp/lol/test'));
+    symlinkSync(join(outside, RUN), join(root, 'tmp/lol/check', RUN));
+    // A soak that runs for days: nothing was added to its directory since the first.
+    const soak = `tmp/lol/soak/${RUN}`;
+    file(`${soak}/run/01-soak.log`, 3);
+    file(`${soak}/run/02-now.log`, 0);
+    for (const dir of [`${soak}/run`, soak])
+      utimesSync(join(root, dir), new Date(0), new Date(Date.now() - 3 * DAY));
+    const { text, removing } = await said((r) => scratchDir(r, run, root, true));
+    expect(removing).toEqual([]);
+    expect(text).not.toContain('run log(s)');
+    for (const path of [...kept, `${soak}/run/01-soak.log`])
+      expect([path, existsSync(join(root, path))]).toEqual([path, true]);
+  });
+
+  test('nothing goes through a tmp/lol that is a link', async () => {
+    const run1 = 'elsewhere/check/20261201T101010-12-abcd/01-build.log';
+    file(run1, 9);
+    mkdirSync(join(root, 'tmp'));
+    symlinkSync(join(root, 'elsewhere'), join(root, 'tmp/lol'));
+    expect((await said((r) => scratchDir(r, run, root, true))).removing).toEqual([]);
+    expect(existsSync(join(root, run1))).toBe(true);
+  });
+
   test('what somebody made there is never removed: big and idle, its line; small, a sum', async () => {
     file('tmp/lol/clone/deep/objects', 3);
     file('tmp/lol/in use/objects', 3);
@@ -504,24 +541,32 @@ describe('what runs leave behind', () => {
     );
     expect(text).not.toMatch(/young1|1001|key/);
     expect(fixes).toBe(0);
-    expect(readdirSync(root)).toHaveLength(5);
+    expect(readdirSync(root)).toHaveLength(6); // bin/ too
   });
 
   test('a vcpkg tree no build dir names and nothing configured for 14 days goes', async () => {
-    for (const [key, days] of Object.entries({ old: 20, named: 20, recent: 3 }))
+    // Named by cmake/vcpkg_installed.cmake: 16 hex digits. Another name, or a link, is somebody's.
+    const [old, named, recent] = ['0', '1', '2'].map((c) => c.repeat(16)) as [
+      string,
+      string,
+      string,
+    ];
+    for (const [key, days] of Object.entries({ [old]: 20, [named]: 20, [recent]: 3, mine: 20 }))
       file(`cache/${key}/vcpkg/manifest-info.json`, days);
+    symlinkSync('mine', join(root, 'cache', '3'.repeat(16)));
     mkdirSync(join(root, 'build/debug'), { recursive: true });
     writeFileSync(
       join(root, 'build/debug/CMakeCache.txt'),
-      `LOL_SHARED_VCPKG_DIR:INTERNAL=${join(root, 'cache/named')}\n`,
+      `LOL_SHARED_VCPKG_DIR:INTERNAL=${join(root, 'cache', named)}\n`,
     );
     const look = (prune: boolean) =>
       said((r) => vcpkgTrees(r, run, join(root, 'cache'), [root], prune));
     expect((await look(false)).text).toMatch(
-      /trees: 3, .*\n.*1 of them unused.*--prune.*\n.*\/old \(/,
+      /trees: 3, .*\n.*1 of them unused.*--prune.*\n.*\/0{16} \(/,
     );
     expect((await look(true)).text).toContain('removed 1');
-    expect(readdirSync(join(root, 'cache')).sort()).toEqual(['named', 'recent']);
+    const left = [named, recent, '3'.repeat(16), 'mine'];
+    expect(readdirSync(join(root, 'cache')).sort()).toEqual(left);
   });
 });
 

@@ -167,7 +167,22 @@ TEST_CASE("guards: a variable is read when the line or the environment says what
                              "rm -rf \"$LOL_TEST_DIR\"/*.o",
                              "for f in a.log b.log; do rm -f \"${f}\"; done",
                              "export out=own.txt && rm $out",
-                             "rm -f \"$PWD/own.txt\""}) {
+                             "rm -f \"$PWD/own.txt\"",
+                             // One that is made of another.
+                             "S=$PWD; B=$S/build; rm -rf \"$B\"",
+                             "S=/opt/x; H=$S/home; rm -rf $H; mkdir -p $H",
+                             "cd build && S=$PWD; rm -rf \"$S\"",
+                             "T=$(mktemp -d); H=$T/home; rm -rf $H",
+                             "S=/opt/x; wipe() { rm -rf $S/$1; }; wipe a",
+                             "for i in $(seq 3); do rm -f build/$i.o; done",
+                             "rm -f build/$$.o",
+                             "B=$PWD/build; find $B -name '*.o' -delete",
+                             "find \"$PWD/build\" -type f | xargs rm -f",
+                             "x=`rm -f build/out.o`",
+                             "f=/opt/x; rm -f $f; unset f",
+                             "mkdir -p fresh && cd fresh && rm -rf ./*",
+                             "cd \"$(mktemp -d)\"; rm -rf ./*",
+                             "for d in build own.txt; do (cd $d && rm -f *.o); done"}) {
         CAPTURE(runs);
         CHECK(t.refusal(runs).empty());
     }
@@ -181,7 +196,122 @@ TEST_CASE("guards: a variable is read when the line or the environment says what
                                 "f='own.txt calc.py'; rm $f",
                                 "rm \"${LOL_TEST_DIR:-src}\"",
                                 "rm \"$LOL_TEST_UNSET\"",
+                                "S=$PWD; B=$S/src; rm -rf \"$B\"",
+                                "S=/opt; S=$PWD; H=$S/src; rm -rf $H",
+                                "for i in 1 2; do H=$S/src; rm -rf $H; S=$PWD; done",
+                                "D=src; for i in 1 2; do D=$D/..; done; rm -rf $D",
+                                "A=/a; B=/b; C=/c; for i in 1 2 3; do rm -rf $A; A=$B; B=$C; "
+                                "C=src; done",
+                                "S=/s; go() { H=$S/src; }; S=$PWD; go; rm -rf $H",
+                                "f=calc; f+=.py; rm $f",
+                                "f=/a/; unset f; rm ${f}calc.py",
+                                "f=/a; printf -v f calc.py; rm $f",
+                                "f=/a; mapfile -t f < names; rm $f",
+                                "cd src; S=$PWD; rm $S/new.ts",
+                                "test -f x && cd build; S=$PWD; rm -rf $S",
+                                "wipe() { rm -rf $PWD/$1; }; wipe src",
+                                "d=src; [ -n \"$1\" ] && d=$(mktemp -d); rm -rf $d",
+                                "B=$PWD/src; find $B -name '*.ts' -delete",
+                                "find $(cat dirs) -name '*.ts' -delete",
+                                "find $(cat dirs) -type f -exec rm {} +",
+                                "cd src; cd ..; rm -rf $OLDPWD",
+                                "cd fresh; rm -rf ./*",
+                                "cd fresh && ls; rm -rf ./*",
+                                "cd fresh && (ls &); rm -rf ./*",
+                                "test -f gone && cd src && (ls; ls); rm calc.py",
+                                "! cd fresh && rm -rf ./*",
+                                "for d in build src; do (cd $d && rm -f *); done",
                                 "while read -r LOL_TEST_DIR; do rm \"$LOL_TEST_DIR\"; done < l"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
+TEST_CASE("guards: a `cd` in a block may not have run, and one in a subshell ends with it",
+          "[guards]") {
+    const Tree t;
+    for (const auto* refused : {"if test -f gone; then cd src; fi; rm calc.py",
+                                "if cd src; then ls; else rm ../calc.py; fi",
+                                "if test -f a; then cd src; else rm calc.py; fi",
+                                "while false; do cd src; done; rm calc.py",
+                                "ls | while read f; do cd src; done; rm calc.py",
+                                "test -f gone || { cd src; }; rm calc.py",
+                                "{ cd src; ls; } | cat; rm calc.py",
+                                "time { cd src; } | cat; rm calc.py",
+                                "function f { cd src; }; rm calc.py",
+                                "case $x in a) cd src;; esac; rm calc.py",
+                                "case $x in a) cd src;; b) rm calc.py;; esac",
+                                "(case $x in a) cd src;; esac); rm calc.py",
+                                "(cd build; ls) && rm calc.py",
+                                "x=$(cd build && pwd); rm calc.py",
+                                "cd src; (cd ../build && ls); rm new.ts",
+                                "cd build && (cd .. && rm calc.py)",
+                                "(cd src && rm new.ts)",
+                                "for d in src; do cd $d; done; rm new.ts"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"(cd build && rm -rf *)",
+                             "(cd build; rm -rf ./*) && ls",
+                             "x=$(cd build && rm -rf *)",
+                             "cd src && (cd ../build && rm -rf *); ls",
+                             "{ cd build && rm -rf *; }",
+                             "if cd build; then rm -rf *; fi",
+                             "for d in build; do (cd $d && rm -rf *); done",
+                             "(cd .claude/worktrees/x && git checkout -- . && git clean -fd)"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: a place that the line asks for is known, and so is a default", "[guards]") {
+    const Tree t;
+    put(t.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    for (const auto* runs : {"rm -rf $(pwd)/build",
+                             "rm -rf \"$(git rev-parse --show-toplevel)/build\"",
+                             "cd src && rm -rf `git rev-parse --show-toplevel`/build",
+                             "ROOT=$(git rev-parse --show-toplevel); rm -rf \"$ROOT/build\"",
+                             "root=\"$PWD\"; rm -f \"$root\"/own.txt",
+                             "d=`mktemp -d`; rm -rf \"$d\"",
+                             "rm -rf \"${LOL_TEST_UNSET:-/opt}/lol-smoke\"",
+                             "rm -rf /opt/lol-$(date +%s)",
+                             "o=/opt/lol-$(openssl rand -hex 4); touch $o; rm -f \"$o\"",
+                             "o=/opt/lol-`date +%s`.log; make > $o; rm $o"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"rm -rf $(pwd)/src",
+                                "rm \"$(git rev-parse --show-toplevel)/calc.py\"",
+                                "r=$(pwd); rm $r/calc.py",
+                                "cd build; r=$(pwd); rm $r/../calc.py",
+                                "rm \"${LOL_TEST_UNSET:-calc.py}\"",
+                                "rm -rf \"${LOL_TEST_UNSET:?}\"/x",
+                                "rm \"${LOL_TEST_UNSET%.o}\"",
+                                "rm $(date +%s) calc.py",
+                                "rm /opt/lol-$(date +%s) calc.py",
+                                "rm /opt/lol-$(cat x) calc.py",
+                                "rm $(basename src/x/calc.py)",
+                                "shopt -s extglob\nrm !(own.txt)"}) {
+        CAPTURE(refused);
+        CHECK(t.refusal(refused).starts_with("refused: "));
+    }
+}
+
+TEST_CASE("guards: what find leaves out does not hide what it is asked for", "[guards]") {
+    const Tree t;
+    for (const auto* runs : {"find . -name '*.orig' -not -path './vendor/*' -delete",
+                             "find . -type f -name '*.pyc' ! -path './venv/*' | xargs rm -f",
+                             "find build ! -name '*.ts' -delete",
+                             "find . ! -type d -name '*.o' -exec rm {} +"}) {
+        CAPTURE(runs);
+        CHECK(t.refusal(runs).empty());
+    }
+    for (const auto* refused : {"find . ! -name '*.o' -delete",
+                                "find . -name '*.py' -not -path './venv/*' -delete",
+                                "find . -name '*.o' ! \\( -name '*.py' \\) -o -name '*.ts' -delete",
+                                "find . ! \\( -name '*.o' -o -name '*.a' \\) -delete",
+                                "find . -name '*.o' -o ! -name '*.o' -delete",
+                                "find . ! -type d -delete"}) {
         CAPTURE(refused);
         CHECK(t.refusal(refused).starts_with("refused: "));
     }
@@ -363,12 +493,23 @@ TEST_CASE("guards: knowing a place the line asks for lets nothing of the user's 
                             "cd - && rm -f \"$(pwd)/new.ts\"",
                             "eval \"cd src\"; rm \"$(pwd)/new.ts\"",
                             "clean() { r=$(pwd); rm -f \"$r/new.ts\"; }; cd src; clean",
-                            "cd src/x && rm -rf \"$(git rev-parse --show-toplevel)/src\"",
-                            "cd src && rm \"$(git rev-parse --show-toplevel)/calc.py\"",
-                            "cd src; here=$(pwd); cd ..; rm -rf \"$here/new.ts\""}) {
+                            // The same behind a place that is known.
+                            "rm -rf $PWD/build $(git ls-files -o)",
+                            "d=$PWD/$(cat list); rm -rf $d",
+                            "for d in $PWD/build $(cat list); do rm -rf $d; done",
+                            "clean() { rm -f \"$PWD/new.ts\"; }; cd src; clean",
+                            "cd \"$dir\"; d=$PWD; rm -f \"$d/new.ts\""}) {
         CAPTURE(cmd);
         CHECK(t.refusal(cmd).contains("cannot see which files"));
     }
+    for (const auto* cmd : {"cd src/x && rm -rf \"$(git rev-parse --show-toplevel)/src\"",
+                            "cd src; here=$(pwd); cd ..; rm -rf \"$here/new.ts\""}) {
+        CAPTURE(cmd);
+        CHECK(t.refusal(cmd).contains("uncommitted work, there since before this request: "
+                                      "src/new.ts"));
+    }
+    CHECK(t.refusal("cd src && rm \"$(git rev-parse --show-toplevel)/calc.py\"")
+              .contains("there since before this request: calc.py"));
 }
 
 TEST_CASE("guards: git clean -x is refused where an ignored .env lies", "[guards]") {

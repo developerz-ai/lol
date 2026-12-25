@@ -108,8 +108,8 @@ constexpr std::string_view kWalk =
     R"(__lol_e=$((i+1)); __lol_b="$__lol_e"; __lol_g="${__lol_j[$i]}"; done; }; )"
     R"(__lol_say() { trap - DEBUG; [ -z "$__lol_x" ] || return 0; local i o=; )"
     R"(for i in "${!__lol_w[@]}"; do o="$o${__lol_w[$i]} ${__lol_c[$i]--}${__lol_j[$i]}"; done; )"
-    R"(echo "[exit codes: $o]"; }; )"
-    R"(trap '__lol_step "$?" "${PIPESTATUS[@]}"' DEBUG)";
+    R"(echo "[exit codes: $o]"; }; )";
+constexpr std::string_view kWatch = R"(trap '__lol_step "$?" "${PIPESTATUS[@]}"' DEBUG)";
 
 } // namespace
 
@@ -125,7 +125,14 @@ std::string note_codes(std::string_view line, const std::function<bool(const Wor
         names += std::format("'{}' ", name_of(parsed.commands[i])); // a bare `[` opens an index
         joints += std::format("'{}' ", last ? "" : between(parsed.links[i]));
     }
-    return std::format("__lol_w=({}); __lol_j=({}); {}", names, joints, kWalk);
+    // Bash 3.2, macOS's own, forgets a pipe's codes in a trap: a line that reads them itself is let
+    // be there, and gets no row.
+    const auto watch =
+        line.contains("PIPESTATUS")
+            ? std::format(R"(if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then __lol_x=1; else {}; fi)",
+                          kWatch)
+            : std::string(kWatch);
+    return std::format("__lol_w=({}); __lol_j=({}); {}{}", names, joints, kWalk, watch);
 }
 
 } // namespace lol::tools

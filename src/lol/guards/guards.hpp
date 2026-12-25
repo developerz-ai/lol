@@ -49,6 +49,8 @@ struct Where {
     const UserWork* user_work = nullptr; // null: nobody recorded it, so nothing is refused for it
     bool background = false;             // the command runs as a background task
     const config::Scrubber* known = nullptr; // configured keys: secrets in public text too
+
+    friend bool operator==(const Where&, const Where&) = default;
 };
 
 // Where a refused command is told to move what must not be lost: the weekly sweep of the scratch

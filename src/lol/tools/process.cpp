@@ -851,7 +851,7 @@ namespace {
 std::vector<pid_t> other_groups(pid_t leader) {
     std::set<pid_t> out;
     for (const auto& [pid, process] : os::session_of(leader)) {
-        if (process.pgrp != leader && !process.zombie) {
+        if (process.pgrp != leader) {
             out.insert(process.pgrp);
         }
     }

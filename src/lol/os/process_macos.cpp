@@ -332,7 +332,8 @@ std::map<pid_t, Process> told_by(const std::vector<kinfo_proc>& found) {
     std::map<pid_t, Process> out;
     for (const auto& r : found) {
         const pid_t pid = r.kp_proc.p_pid;
-        const pid_t session = ::getsid(pid); // the record holds a kernel address for it
+        // The record holds a kernel address for it; of a zombie the call says nothing.
+        const pid_t session = ::getsid(pid);
         out.emplace(
             pid,
             Process{.ppid = r.kp_eproc.e_ppid,
@@ -360,7 +361,8 @@ std::map<pid_t, Process> group_of(pid_t pgid) {
 
 std::map<pid_t, Process> session_of(pid_t leader) {
     auto out = processes();
-    std::erase_if(out, [leader](const auto& p) { return p.second.session != leader; });
+    std::erase_if(
+        out, [leader](const auto& p) { return p.second.session != leader || p.second.zombie; });
     return out;
 }
 

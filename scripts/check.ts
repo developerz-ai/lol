@@ -23,6 +23,7 @@ import {
   E2E_TARGETS,
   e2eSelection,
   needTestedLabels,
+  onlyBuilt,
 } from './lib/ctest';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, red, refuse, usage } from './lib/exit';
@@ -546,7 +547,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       const select = ['-L', `^(${modules.join('|')})$`, ...NOT_NIGHTLY];
       await ctestStep(c.steps, c.run, c.root, 'debug', 'tests', ctest(select), heavyHere);
     }
-    const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT);
+    const filters = onlyBuilt(targets);
+    const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT, filters);
     if (e2eSelect !== undefined)
       await ctestStep(c.steps, c.run, c.root, 'debug', 'e2e tests', ctest(e2eSelect), heavyHere);
     // Last: the tests say in seconds what is broken, a header's includers take minutes to lint.

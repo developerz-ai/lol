@@ -1,7 +1,10 @@
 #include "lol/app/data_copies.hpp"
 
+#include "lol/app/log.hpp"
 #include "lol/config/private_dir.hpp"
 #include "lol/store/backup.hpp"
+#include "lol/store/process.hpp"
+#include "lol/tools/fs.hpp"
 #include "lol/tools/workers.hpp"
 
 #include <unistd.h>
@@ -11,11 +14,12 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
-#include <charconv>
-#include <csignal>
+#include <expected>
 #include <format>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -34,17 +38,23 @@ std::string new_name() {
 }
 
 // In the directory of a run: the lol that works on it, which need not be the one that made the
-// copies. A run that is over has none.
+// copies, by its pid and when it started, as another program may have the pid by now. (A lol before
+// v1.11 wrote the pid alone.) A run that is over has none.
 constexpr std::string_view kOwner = ".lol";
 
-void own(const fs::path& run) {
-    std::ofstream(run / kOwner) << ::getpid();
+std::expected<void, std::string> own(const fs::path& run) {
+    const auto self = store::self();
+    return tools::write_private(run / kOwner, std::format("{} {}\n", self.pid, self.start));
+}
+
+store::ProcessId owner_of(const fs::path& run) {
+    store::ProcessId owner;
+    std::ifstream(run / kOwner) >> owner.pid >> owner.start;
+    return owner;
 }
 
 bool still_runs(const fs::path& run) {
-    pid_t pid = 0;
-    std::ifstream(run / kOwner) >> pid;
-    return pid > 0 && (::kill(pid, 0) == 0 || errno == EPERM);
+    return store::alive(owner_of(run));
 }
 
 // The directory that a run has under `under`, by one of its copies. nullopt: there is no copy, or
@@ -120,6 +130,15 @@ std::vector<DataCopy> copy_data(const fs::path& under,
         return error || (disk.available > size && disk.available - size >= caps.free);
     };
     const auto dir = under / new_name();
+    // Whose it is comes first, or another lol that makes room takes a large copy away half made.
+    std::string no_place;
+    if (std::ranges::any_of(out, [](const DataCopy& one) { return one.why_not.empty(); })) {
+        if (const auto error = config::create_private_dir(dir)) {
+            no_place = error.message();
+        } else if (const auto owned = own(dir); !owned) {
+            no_place = owned.error();
+        }
+    }
     for (auto& one : out) {
         if (stop.stop_requested()) {
             break; // whoever asked for that throws them all away
@@ -129,19 +148,66 @@ std::vector<DataCopy> copy_data(const fs::path& under,
         }
         const auto from = root / one.path;
         const auto to = dir / one.path;
-        if (!fits(size_of(from))) {
+        if (!no_place.empty()) {
+            one.why_not = no_place;
+        } else if (!fits(size_of(from))) {
             one.why_not = "the disk is nearly full";
         } else if (const auto error = config::create_private_dir(to.parent_path())) {
             one.why_not = error.message();
         } else if (const auto made = store::back_up(from, to, caps.wait); !made) {
             one.why_not = made.error().message;
-            drop(to, under);
+            drop(to, dir);
         } else {
             one.copy = to;
-            own(dir);
+        }
+    }
+    if (std::ranges::all_of(out, [](const DataCopy& one) { return one.copy.empty(); })) {
+        drop(dir / kOwner, under);
+    }
+    return out;
+}
+
+namespace {
+
+// Where the copy of a database lies, by its path.
+std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
+    std::map<std::string, std::string> out;
+    for (const auto& one : copies) {
+        if (!one.copy.empty()) {
+            out.emplace(one.path, one.copy.string());
         }
     }
     return out;
+}
+
+} // namespace
+
+boost::asio::awaitable<std::vector<DataChange>>
+data_changed_since(boost::asio::any_io_executor pool,
+                   std::optional<DataFiles> before,
+                   std::vector<DataCopy> copies,
+                   fs::path root) {
+    if (!before) {
+        co_return std::vector<DataChange>{};
+    }
+    std::stop_token asked;
+    // It uses what this coroutine holds: offload() waits for it, cancelled or not.
+    auto changed = co_await tools::offload(pool, [&](const std::stop_token& stop) {
+        asked = stop;
+        return data_changed(*before, root, by_path(copies), stop);
+    });
+    if (asked.stop_requested()) { // not all of it was read
+        throw boost::system::system_error(boost::asio::error::operation_aborted);
+    }
+    co_return changed;
+}
+
+boost::asio::awaitable<std::string> data_rows_since(boost::asio::any_io_executor pool,
+                                                    std::optional<DataFiles> before,
+                                                    std::vector<DataCopy> copies,
+                                                    fs::path root) {
+    const auto changed = co_await data_changed_since(pool, before, copies, root);
+    co_return data_rows(changed, by_path(copies), !before || before->whole);
 }
 
 boost::asio::awaitable<DataBefore>
@@ -165,11 +231,20 @@ data_before(boost::asio::any_io_executor pool, fs::path under, fs::path root) {
 }
 
 void keep_copies(const fs::path& under, const std::vector<DataCopy>& copies) {
+    std::set<fs::path> runs; // one, but for a run that went on without some of them
     for (const auto& one : copies) {
-        if (const auto run = run_of(one.copy, under)) {
-            own(*run);
-            std::error_code gone; // settle() tells it
-            fs::last_write_time(*run, fs::file_time_type::clock::now(), gone);
+        if (auto run = run_of(one.copy, under)) {
+            runs.insert(std::move(*run));
+        }
+    }
+    for (const auto& run : runs) {
+        std::error_code gone; // settle() tells it
+        fs::last_write_time(run, fs::file_time_type::clock::now(), gone);
+        if (gone || owner_of(run) == store::self()) {
+            continue;
+        }
+        if (const auto owned = own(run); !owned) {
+            log::warn("data copies: {}", owned.error());
         }
     }
 }

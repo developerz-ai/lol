@@ -2394,7 +2394,8 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "a") as f:
             for r in results:
                 f.write(json.dumps({"case": r.case.name, "true": r.case.true, "verdict": r.verdict,
-                                    "right": r.right, "blamed": r.blamed, "gaps": r.gaps,
+                                    "right": r.right, "blamed": r.blamed, "work": r.work,
+                                    "gaps": r.gaps,
                                     "skipped": r.skipped, "model": args.model}) + "\n")
     return 0 if all(r.right for r in results) and not spend.overrun() else 1
 

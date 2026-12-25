@@ -249,7 +249,7 @@ TEST_CASE("os: processes tells who this process is, and a zombie from a live chi
     CHECK_FALSE(os::start_time(child.pid()));
 }
 
-TEST_CASE("os: a group and a session are who is in them, zombies too, and nobody else", "[os]") {
+TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in it", "[os]") {
     const Forked other([] { ::pause(); }); // in this process's group and session
     std::array<int, 2> ready{-1, -1};
     REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
@@ -283,11 +283,10 @@ TEST_CASE("os: a group and a session are who is in them, zombies too, and nobody
     CHECK(group.at(leader.pid()).zombie);
 
     const auto session = os::session_of(leader.pid());
-    CHECK(session.size() == 2);
+    CHECK(session.size() == 1); // not the leader: a zombie, whose session macOS does not say
     REQUIRE(session.contains(member));
     CHECK(session.at(member).pgrp == member);
     CHECK_FALSE(session.at(member).zombie);
-    CHECK(session.contains(leader.pid()));
 
     CHECK(os::group_of(::getpgrp()).contains(other.pid()));
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));

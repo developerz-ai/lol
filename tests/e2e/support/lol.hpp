@@ -55,7 +55,7 @@ private:
 };
 
 // Leaves a REPL on a pty: types /exit until lol is gone, since the editor drops what was typed
-// before it took the terminal back from a command. Empty when it is still there after 10 s.
+// before it took the terminal back from a command. Empty when it is still there after a minute.
 [[nodiscard]] std::optional<Exit> quit(Child& repl);
 
 // "exit N" + both streams, for assertion messages.

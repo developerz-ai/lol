@@ -9,7 +9,7 @@ import { EXIT, main, red, shutdown } from './lib/exit';
 import { needGh } from './lib/gh';
 import { Git } from './lib/git';
 import { heavyWrap } from './lib/heavy';
-import { ctestResult, digestFile, pruneRuns } from './lib/log';
+import { ctestResult, digestFile, pruneRuns, runName } from './lib/log';
 
 export const HELP = `Usage: bin/integrate [<branch>|<PR number>...]
   (none)      every open PR from this repository's own branches, oldest first; a fork's PR runs
@@ -263,7 +263,7 @@ if (import.meta.main) {
       env: process.env,
       write: (t) => process.stdout.write(t),
       // Unique per run: a reused pid never names a worktree a killed run left behind.
-      id: `${process.pid}-${crypto.randomUUID().slice(0, 8)}`,
+      id: runName(),
       // Ctrl-C or kill: the running command dies, nothing more merges, the finally cleans up.
       signal: shutdown.signal,
     });

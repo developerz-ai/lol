@@ -5,6 +5,7 @@
 #include "lol/guards/guards.hpp"
 #include "lol/guards/keeper.hpp"
 #include "lol/guards/shell.hpp"
+#include "lol/guards/variables.hpp"
 #include "lol/tools/fs.hpp"
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <filesystem>
 #include <format>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -27,7 +27,16 @@ namespace lol::guards {
 
 namespace {
 
-std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
+// The one text that `word` stands for in a shell in `cwd`. nullopt: only the shell knows.
+std::optional<std::string>
+only_text(const Variables& known, std::string_view word, const std::filesystem::path& cwd) {
+    auto filled = known.filled(places_named(word, false), cwd);
+    return !filled.cut && filled.values.size() == 1 ? std::optional(std::move(filled.values[0]))
+                                                    : std::nullopt;
+}
+
+std::optional<Redirect>
+check_worktree(const GitCall& g, const Where& where, const Variables& known) {
     if (g.sub != "worktree" || g.args.empty() || g.args.front() != "add" ||
         where.repo_root.empty()) {
         return std::nullopt;
@@ -45,7 +54,8 @@ std::optional<Redirect> check_worktree(const GitCall& g, const Where& where) {
     if (!path_at) {
         return std::nullopt; // git itself reports the missing path
     }
-    std::filesystem::path p(g.args[*path_at]);
+    const auto& path = g.args[*path_at];
+    std::filesystem::path p(only_text(known, path, g.dir).value_or(path));
     p = (p.is_absolute() ? p : g.dir / p).lexically_normal();
     // The repository this runs in (after -C). Another repository's own layout is its business:
     // lol only knows where this one keeps its worktrees.
@@ -250,8 +260,11 @@ struct PublicText {
 // Reads the title and body flags of one gh command.
 class PublicTextReader {
 public:
-    PublicTextReader(const Parsed& parsed, std::size_t at, std::span<const Where> places)
-        : parsed_(parsed), at_(at), words_(parsed.commands[at]), places_(places) {}
+    PublicTextReader(const Parsed& parsed,
+                     std::size_t at,
+                     std::span<const Where> places,
+                     const Variables& known)
+        : parsed_(parsed), at_(at), words_(parsed.commands[at]), places_(places), known_(known) {}
 
     // `flags` carry text, `files` name a file with it; the words from `from` on.
     PublicText options(std::size_t from,
@@ -338,6 +351,13 @@ private:
         }
         const auto now = written_before(parsed_, at_, file);
         out_.filed += now.text;
+        if (expands && !now.unseen && !now.sure && file.contains('$')) {
+            // `S=/tmp/x; gh pr edit 12 --body-file $S/body.md`
+            if (const auto name = only_text(known_, file, places_.front().cwd)) {
+                read(*name, false);
+                return;
+            }
+        }
         if (now.unseen || (expands && !now.sure)) {
             out_.unread = now.unseen ? std::format("{} is written earlier in this call", file)
                                      : std::format("the shell expands {}", file);
@@ -365,14 +385,17 @@ private:
     std::size_t at_;
     const Words& words_;
     std::span<const Where> places_; // where the command may run
+    const Variables& known_;
     PublicText out_;
 };
 
 // GitHub text written through a shell: `gh pr create --body "…$(…)…"` expands substitutions and
 // variables inside double quotes, so command output (local paths, env values) lands in a public
 // page. Text the shell leaves alone is read here first, like the text pr_write is given.
-std::optional<Redirect>
-check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
+std::optional<Redirect> check_gh(const Parsed& parsed,
+                                 std::size_t at,
+                                 std::span<const Where> places,
+                                 const Variables& variables) {
     static constexpr std::array<std::string_view, 4> kText{"--title", "-t", "--body", "-b"};
     static constexpr std::array<std::string_view, 2> kFile{"--body-file", "-F"};
     static constexpr std::array<std::string_view, 2> kComment{"--comment", "-c"};
@@ -389,7 +412,7 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
         return std::nullopt;
     }
     const bool page = noun == "pr" || noun == "issue";
-    PublicTextReader reader(parsed, at, places);
+    PublicTextReader reader(parsed, at, places, variables);
     PublicText said;
     if (page && (verb == "create" || verb == "edit" || verb == "comment" || verb == "review")) {
         said = reader.options(i + 3, kText, kFile);
@@ -444,24 +467,25 @@ check_gh(const Parsed& parsed, std::size_t at, std::span<const Where> places) {
     return std::nullopt;
 }
 
-Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
+Verdict inspect_one(const Parsed& parsed, const Where& start, const Variables& known, int depth) {
     const auto& commands = parsed.commands;
-    // Where each command may run: `cd <literal dir>` moves there, but a subshell's cd ends with it,
-    // one that fails goes nowhere, and one may not run at all: then both places count (as
-    // Keeper::change_dir).
+    // Where each command may run: `cd <literal dir>` moves there, but one that fails goes nowhere,
+    // and one may not run at all: then both places count (as Keeper::change_dir).
     std::vector<Where> wheres{start};
     std::vector<Where> stayed; // where the line is, had a `cd` in the list before been skipped
+    Blocks<Where> blocks;
     for (std::size_t at = 0; at < commands.size(); ++at) {
         if (at > 0 && parsed.links[at - 1] != Link::and_then) {
             wheres.insert(wheres.end(), stayed.begin(), stayed.end());
             stayed.clear();
         }
+        blocks.enter(parsed, at, wheres);
         const auto& w = commands[at];
         const auto i = command_index(w);
         if (const auto inside = parse_commands(depth < 3 ? parsed.inside[at] : std::string());
             !inside.commands.empty()) {
             for (const auto& where : wheres) {
-                if (auto v = inspect_one(inside, where, depth + 1); !allowed(v)) {
+                if (auto v = inspect_one(inside, where, known, depth + 1); !allowed(v)) {
                     return v;
                 }
             }
@@ -470,8 +494,7 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
         if (cd_target(called)) {
             std::vector<Where> next;
             const auto add = [&next](Where place) {
-                if (std::ranges::none_of(next,
-                                         [&place](const Where& p) { return p.cwd == place.cwd; })) {
+                if (!std::ranges::contains(next, place)) {
                     next.push_back(std::move(place));
                 }
             };
@@ -481,8 +504,8 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             for (const auto& where : wheres) {
                 const auto to = cd_to(called, where.cwd);
                 std::error_code ec;
-                if (parsed.nested || cd_may_be_left_out(parsed, at) || i > 0 ||
-                    called.front() == "pushd" || !to || !std::filesystem::is_directory(*to, ec)) {
+                if (cd_may_be_left_out(parsed, at) || i > 0 || called.front() == "pushd" || !to ||
+                    !std::filesystem::is_directory(*to, ec)) {
                     add(where);
                 }
                 if (to) {
@@ -491,7 +514,8 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
                     add(std::move(moved));
                 }
             }
-            // A line of many relative cds in subshells doubles them each time: the newest count.
+            // A line of many relative cds that may not run doubles them each time: the newest
+            // count.
             constexpr std::size_t kMostPlaces = 32;
             if (next.size() > kMostPlaces) {
                 next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kMostPlaces));
@@ -499,7 +523,7 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             wheres = std::move(next);
             continue;
         }
-        if (auto r = check_gh(parsed, at, wheres)) {
+        if (auto r = check_gh(parsed, at, wheres, known)) {
             return *r;
         }
         const auto inner =
@@ -510,7 +534,7 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             if (!inner.commands.empty()) {
                 auto there = where;
                 there.background = there.background || bounded;
-                if (auto v = inspect_one(inner, there, depth + 1); !allowed(v)) {
+                if (auto v = inspect_one(inner, there, known, depth + 1); !allowed(v)) {
                     return v;
                 }
             }
@@ -518,8 +542,9 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
             if (!g) {
                 continue;
             }
-            for (auto r :
-                 {check_worktree(*g, where), check_stash(*g, where), check_push(*g, where)}) {
+            for (auto r : {check_worktree(*g, where, known),
+                           check_stash(*g, where),
+                           check_push(*g, where)}) {
                 if (r) {
                     return *r;
                 }
@@ -536,7 +561,11 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, int depth) {
 
 Verdict inspect_command(std::string_view command, const Where& where) {
     const auto parsed = parse_commands(command);
-    if (auto v = inspect_one(parsed, where, 0); !allowed(v) || where.user_work == nullptr) {
+    Variables known;
+    if (command.contains('$')) {
+        known.learn(parse_commands(places_named(command, false)), where.cwd);
+    }
+    if (auto v = inspect_one(parsed, where, known, 0); !allowed(v) || where.user_work == nullptr) {
         return v;
     }
     return keeps_user_work(command, parsed, where, *where.user_work);

@@ -94,6 +94,27 @@ TEST_CASE("guards: the redirect keeps -C and quotes every word for the shell", "
     CHECK(allowed(inspect_command("git -C /elsewhere worktree add ../x", repo_where())));
 }
 
+TEST_CASE("guards: a worktree by a variable that the line sets counts as where it leads",
+          "[guards]") {
+    const lol::test::TempDir dir;
+    put(dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const auto root = std::filesystem::canonical(dir.path());
+    const Where where{.repo_root = root, .cwd = root};
+    for (const auto* runs :
+         {"W=.claude/worktrees; git worktree add -q -b lol/x $W/x",
+          "R=$(git rev-parse --show-toplevel); git -C . worktree add \"$R/.claude/worktrees/x\"",
+          "git worktree add \"$(git rev-parse --show-toplevel)/.claude/worktrees/x\" -b x"}) {
+        CAPTURE(runs);
+        CHECK(allowed(inspect_command(runs, where)));
+    }
+    for (const auto* refused : {"W=..; git worktree add -b lol/x $W/x",
+                                "git worktree add \"$W/x\"",
+                                "git worktree add \"$(pwd)/../x\""}) {
+        CAPTURE(refused);
+        CHECK(message(inspect_command(refused, where)).contains("/.claude/worktrees/x"));
+    }
+}
+
 TEST_CASE("guards: worktrees under .claude/worktrees are allowed", "[guards]") {
     const auto cmd = GENERATE(std::string("git worktree add .claude/worktrees/x -b lol/x"),
                               std::string("git worktree add /r/.claude/worktrees/y"),
@@ -1679,6 +1700,38 @@ TEST_CASE("guards: the text that is read is the text that is published", "[guard
               .contains("a secret"));
 }
 
+TEST_CASE("guards: a body file by a variable that the line sets is read like by its name",
+          "[guards]") {
+    // The commonest refusal of a `gh` line in 5,200 real ones: `S=/tmp/x; … --body-file $S/b.md`.
+    const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const lol::test::TempDir dir;
+    put(dir, "s/good.md", "x\n");
+    put(dir, "s/bad.md", "token " + key + "\n");
+    const Where where{.repo_root = dir.path(), .cwd = dir.path()};
+    const auto told = [&](const std::string& set, const std::string& file) {
+        return message(inspect_command(set + "; gh pr edit 3 --body-file " + file, where));
+    };
+    const auto set = "S=" + (dir / "s").string();
+    CHECK(told(set, "$S/good.md").empty());
+    CHECK(told(set, "\"${S}/good.md\" 2>&1 | tail -1").empty());
+    CHECK(told("T=$PWD; S=$T/s", "$S/good.md").empty());
+    CHECK(told(set, "$S/bad.md").contains("a secret"));
+    CHECK(told(set, "$S/none.md").contains("could not read"));
+    for (const auto& unknown : {set + "; S=" + dir.path().string(),
+                                std::string("S=$(cat where)"),
+                                std::string("read -r S < where"),
+                                std::string("cd s; S=$OLDPWD")}) {
+        CAPTURE(unknown);
+        CHECK(told(unknown, "$S/good.md").contains("the shell expands"));
+    }
+    // Written by the line itself, by whichever name.
+    CHECK(told(set + "; python3 x.py > $S/good.md", "$S/good.md").contains("written earlier"));
+    CHECK(
+        told(set + "; T=$S; python3 x.py > $T/good.md", "$S/good.md").contains("written earlier"));
+    CHECK(told(set + "; cat > $S/new.md <<'EOF'\n" + key + "\nEOF\n:", "$S/new.md")
+              .contains("a secret"));
+}
+
 TEST_CASE("guards: every text a body file may hold by then is read", "[guards]") {
     const std::string key = std::string("gh") + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
     const lol::test::TempDir dir;
@@ -1887,6 +1940,8 @@ TEST_CASE("guards: a force-push goes by the branch of the checkout it runs in", 
     const Where in_main{.repo_root = root, .cwd = root};
     CHECK(allowed(inspect_command("cd .claude/worktrees/x && git push --force", in_main)));
     CHECK(allowed(inspect_command("git -C .claude/worktrees/x push -f origin HEAD", in_main)));
+    // In a subshell as well.
+    CHECK(allowed(inspect_command("(cd .claude/worktrees/x && git push -f); git status", in_main)));
     CHECK(allowed(inspect_command("git push -f", {.repo_root = root, .cwd = wt})));
     CHECK_FALSE(allowed(inspect_command("git push --force", in_main)));
     // A subshell's cd ends with it; a cd that may not take effect leaves both places possible.
@@ -2026,6 +2081,20 @@ TEST_CASE("guards: a configured key in one long word is found over the edge of a
     scanner.feed(line);
     const auto hits = std::move(scanner).finish();
     CHECK(hits.size() == 1);
+}
+
+TEST_CASE("guards: a line of many key starts is read in one pass", "[guards]") {
+    // Read to the line's end from each of its 87,000 starts, this takes minutes, not a moment.
+    std::string line = "+";
+    while (line.size() < SecretScanner::kMaxLine / 4) {
+        line += "sk-";
+    }
+    const std::string head =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1 @@\n";
+    CHECK(scan_diff(head + line + "\n").empty());
+    const auto hits = scan_diff(head + line + "abcdefghijklmnopqrstuvwxyz1234567890\n");
+    REQUIRE(hits.size() == 1);
+    CHECK(hits.front().line == 1);
 }
 
 TEST_CASE("guards: a PEM key in public text needs its body", "[guards]") {

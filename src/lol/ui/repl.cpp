@@ -393,6 +393,20 @@ std::vector<Pastes::Piece> Repl::remember(std::string_view line) {
     return pastes_.pieces(text);
 }
 
+// Behind the lines this process has, whose history is one, like the flag.
+void Repl::add_earlier() {
+    static std::once_flag once;
+    std::call_once(once, [this] {
+        for (auto& pieces : handler_.earlier()) {
+            std::string line;
+            for (auto& piece : pieces) {
+                line += piece.pasted ? pastes_.keep(std::move(piece.text)) : piece.text;
+            }
+            ic_history_add_older(line.c_str());
+        }
+    });
+}
+
 std::string Repl::as_pasted(std::string_view line) {
     auto text = clean_paste(line);
     if (shows_whole(text)) {
@@ -507,7 +521,11 @@ Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_p
                 return KeyAction::replace;
             }
         }
-        return KeyAction::pass; // the editor moves in the text, then walks the history
+        [[fallthrough]]; // the editor moves in the text, then walks the history
+    case kCtrlP:
+    case kCtrlR:
+        add_earlier();
+        return KeyAction::pass;
     case kCtrlO:
         handler_.key(ReplKey::expand_tool);
         return KeyAction::handled;

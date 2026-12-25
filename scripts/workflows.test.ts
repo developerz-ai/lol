@@ -407,7 +407,7 @@ describe('the vcpkg clone is cached by baseline (CI10, issue #127)', () => {
     for (const dir of ['buildtrees', 'packages', 'downloads'])
       expect(restore).toContain(`!~/.cache/lol-vcpkg/${dir}`);
     expect(paths('Save vcpkg clone')).toBe(restore);
-    const key = `key: vcpkg-clone-${expr('steps.keys.outputs.baseline')}`;
+    const key = `key: vcpkg-clone-linux-${expr('steps.keys.outputs.baseline')}`;
     expect(step(build, 'Restore vcpkg clone')).toContain(key);
     expect(step(build, 'Save vcpkg clone')).toContain(key);
   });
@@ -497,11 +497,84 @@ test('the key of the packages names all that decides them: manifest, ports and t
   }
 });
 
-test("macOS's packages have a key of their own: release.yml saves them without Catch2", () => {
-  const key = (body: string): string =>
-    /key: (vcpkg-macos-[a-z-]*)/.exec(step(body, 'Restore vcpkg packages'))?.[1] ?? '';
-  expect(key(jobBody(ci, 'macos'))).toBe('vcpkg-macos-tests-');
-  expect(release).not.toContain('vcpkg-macos-tests-');
+describe('whose caches a run restores', () => {
+  interface Step {
+    readonly id?: string;
+    readonly uses?: string;
+    readonly with?: { readonly key?: string; readonly 'restore-keys'?: string };
+  }
+  /** What the expressions a key begins with stand for, one value for each leg or target. */
+  const legs = parseLegs(ci);
+  const matrix: Record<string, readonly string[]> = {
+    'matrix.name': legs.map((l) => l.name),
+    'env.CCACHE_LEG': legs.map((l) => l.name),
+    'env.CCACHE_KEY': legs.map((l) => `ccache-${l.name}`),
+    'matrix.cc': [...new Set(legs.map((l) => l.cc))],
+    'matrix.target': ['linux-x86_64', 'linux-aarch64'],
+    'steps.tools.outputs.key': ['apt-'], // ci/apt-tools.sh --key
+    'steps.keys.outputs.apt': ['apt-'],
+  };
+
+  /** Each key a workflow's cache steps save, and each they restore, up to its first unknown part. */
+  function heads(text: string): {
+    saved: Set<string>;
+    restored: Set<string>;
+    job: Map<string, Set<string>>;
+  } {
+    const [saved, restored] = [new Set<string>(), new Set<string>()];
+    const job = new Map<string, Set<string>>();
+    const { jobs } = Bun.YAML.parse(text) as { jobs: Record<string, { steps?: Step[] }> };
+    for (const [id, { steps = [] }] of Object.entries(jobs)) {
+      const known = { ...matrix };
+      const own = /"?ccache=(ccache-[a-z]+-)/.exec(jobBody(text, id))?.[1];
+      if (own !== undefined) known['steps.keys.outputs.ccache'] = [own];
+      const headsOf = (template: string): string[] => {
+        const m = /\$\{\{ (.*?) \}\}/.exec(template);
+        if (m === null) return [template];
+        const values = known[m[1] ?? ''];
+        if (values === undefined) return [template.slice(0, m.index)];
+        const put = (value: string): string =>
+          template.slice(0, m.index) + value + template.slice(m.index + m[0].length);
+        return values.flatMap((value) => headsOf(put(value)));
+      };
+      for (const s of steps)
+        if (s.id !== undefined && s.with?.key !== undefined)
+          known[`steps.${s.id}.outputs.cache-primary-key`] = headsOf(s.with.key);
+      for (const s of steps) {
+        if (!/^actions\/cache[/@]/.test(s.uses ?? '')) continue;
+        const key = headsOf(s.with?.key ?? '');
+        const before = (s.with?.['restore-keys'] ?? '').split('\n').filter((k) => k.trim() !== '');
+        if (!/^actions\/cache\/restore@/.test(s.uses ?? '')) for (const k of key) saved.add(k);
+        if (/^actions\/cache\/save@/.test(s.uses ?? '')) continue;
+        const all = [...key, ...before.flatMap((k) => headsOf(k.trim()))];
+        for (const k of all) restored.add(k);
+        job.set(id, new Set([...(job.get(id) ?? []), ...all]));
+      }
+    }
+    return { saved, restored, job };
+  }
+  const meets = (restored: Iterable<string>, saved: Iterable<string>): string[] =>
+    [...restored].flatMap((r) =>
+      [...saved].filter((s) => r.startsWith(s) || s.startsWith(r)).map((s) => `${r} takes ${s}`),
+    );
+  const [ours, theirs] = [heads(ci), heads(release)];
+
+  // Failure first: what a merged pull request compiled runs in main's macOS job, which saved the clone
+  // of vcpkg, its program included, under the name that a release restored it by.
+  test('a release restores nothing that ci.yml or warm.yml saves', () => {
+    expect([...ours.saved]).toContain('ccache-gcc-14-1-'); // and warm.yml's: the same keys (ci-warm.test.ts)
+    expect([...ours.saved]).toContain('tidy-1-');
+    expect([...theirs.restored].length).toBeGreaterThan(5);
+    for (const head of [...ours.saved, ...theirs.restored]) expect(head).toMatch(/^[a-z]+-/);
+    expect(meets(theirs.restored, ours.saved)).toEqual([]);
+  });
+
+  test('no Linux leg takes a clone of vcpkg made on macOS, whose program it cannot run', () => {
+    const mac = [...(ours.job.get('macos') ?? []), ...(theirs.job.get('build-macos') ?? [])];
+    const clones = mac.filter((k) => k.startsWith('vcpkg-clone-'));
+    expect(clones.length).toBeGreaterThan(1);
+    for (const id of ['build', 'fuzz']) expect(meets(ours.job.get(id) ?? [], clones)).toEqual([]);
+  });
 });
 
 test('an e2e leg reads the ccache of the leg that builds as much, and never saves a part of it as the whole', () => {

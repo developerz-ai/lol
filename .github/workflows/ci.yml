@@ -162,8 +162,9 @@ jobs:
       # A tidy leg compiles nothing, so it neither restores nor saves ccache.
       COMPILES: ${{ !startsWith(matrix.name, 'tidy') }}
       TIDY_LEG: ${{ startsWith(matrix.name, 'tidy') }}
-      # The nightly and a run by hand restore no clang-tidy result: they check every file and save
-      # what they find as main's newest, so a result that was wrongly stored lives a day at most.
+      # The nightly and a run by hand restore no clang-tidy result: they check every file, so what a
+      # wrongly stored result hides is red the next night (the result itself may live on: a pull
+      # request from before that night brings its own back to main when it merges).
       # Not a flag of bin/tidy: each leg holds all eight legs' results, and one that only read none
       # would save the others' again. The price: tidy legs of 3-7 min.
       TIDY_READS: ${{ startsWith(matrix.name, 'tidy') && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
@@ -238,8 +239,8 @@ jobs:
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
-          key: vcpkg-clone-${{ steps.keys.outputs.baseline }}
-          restore-keys: vcpkg-clone-
+          key: vcpkg-clone-linux-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-linux-
       # vcpkg's x-gha binary cache provider was removed from vcpkg; the files provider plus
       # actions/cache does the same. restore/save are split so a red build still saves its packages.
       # Keyed on the compiler (cc), not the leg: the tidy and bench legs share clang-19's packages.
@@ -405,7 +406,7 @@ jobs:
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
-          key: vcpkg-clone-${{ steps.keys.outputs.baseline }}
+          key: vcpkg-clone-linux-${{ steps.keys.outputs.baseline }}
       # A red leg's clean files are clean: saved too, when there is a new one. The run's id follows
       # the sha as more hex digits, because a cache key is written once and the nightly must not find
       # its commit's key taken by the push; cache-prune.yml keeps the newest of each lineage.
@@ -442,10 +443,11 @@ jobs:
       # What main has not: GitHub lets main read no cache of a pull request, but an artifact it may.
       # warm.yml puts them into main's caches after the merge, in a minute, where compiling it all
       # again took main up to 59 (run 51786009899) and the pull requests of that hour with it. A lost
-      # one costs only time.
+      # one costs only time. Only a green leg keeps them: main takes nothing from a red run, and a leg
+      # that is green when run again keeps its own then.
       - name: Keep the objects for main
         if: >-
-          !cancelled() && env.KEEPS == 'true' && env.COMPILES == 'true' && env.CCACHE_LEG == matrix.name &&
+          env.KEEPS == 'true' && env.COMPILES == 'true' && env.CCACHE_LEG == matrix.name &&
           (steps.ccache-misses.outputs.misses != '0' ||
           !contains(steps.ccache-restore.outputs.cache-matched-key, '-main-'))
         continue-on-error: true
@@ -458,7 +460,7 @@ jobs:
           overwrite: true # a re-run's
           retention-days: 3
       - name: Keep the clang-tidy results for main
-        if: "!cancelled() && env.KEEPS == 'true' && env.TIDY_LEG == 'true'"
+        if: env.KEEPS == 'true' && env.TIDY_LEG == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -539,7 +541,9 @@ jobs:
 
   # macOS on Apple silicon (docs/decisions/022-macos-arm64.md): the debug build and the fast tests
   # whenever GCC's legs run, every other test at night and by hand. No sanitizer, tidy or bench: those
-  # grade code the Linux legs share, and this runner has 3 cores.
+  # grade code the Linux legs share, and this runner has 3 cores. Its cache names are no prefix of
+  # release.yml's, nor the other way: it runs what a merged pull request compiled (warm.yml), and no
+  # release takes anything from it (scripts/workflows.test.ts).
   macos:
     needs: changes
     if: >-
@@ -593,12 +597,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          # "tests": Catch2 is among them. release.yml saves its build without it as vcpkg-macos-…,
-          # and under one key the first one stayed: every run here built Catch2 again, 28 s.
+          # "tests": Catch2 is among them, which release.yml's packages lack.
           key: vcpkg-macos-tests-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
           restore-keys: |
             vcpkg-macos-tests-${{ steps.tools.outputs.llvm }}-
-            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
             vcpkg-macos-
       - name: Restore ccache
         id: ccache-restore
@@ -657,7 +659,7 @@ jobs:
           key: ${{ steps.keys.outputs.ccache }}-${{ github.sha }}
       - name: Keep the objects for main
         if: >-
-          !cancelled() && github.event_name == 'pull_request' &&
+          github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           (steps.ccache-misses.outputs.misses != '0' ||
           !contains(steps.ccache-restore.outputs.cache-matched-key, '-main-'))
@@ -831,8 +833,8 @@ jobs:
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
-          key: vcpkg-clone-${{ steps.keys.outputs.baseline }}
-          restore-keys: vcpkg-clone-
+          key: vcpkg-clone-linux-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-linux-
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives

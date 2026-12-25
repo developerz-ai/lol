@@ -57,7 +57,8 @@ V operator+(V rows, const V& under) {
 // `elsewhere` are sent(), but for `esc`, which is done with there.
 class Obeys final : public ReplHandler {
 public:
-    explicit Obeys(Screen& screen, int elsewhere = -1) : screen_(screen), elsewhere_(elsewhere) {}
+    explicit Obeys(Screen& screen, int elsewhere = -1, bool been_here = false)
+        : screen_(screen), elsewhere_(elsewhere), been_here_(been_here) {}
 
     [[nodiscard]] std::optional<std::string> sent() override {
         std::string line;
@@ -103,6 +104,21 @@ public:
 
     [[nodiscard]] std::optional<std::string> recall() override { return std::nullopt; }
 
+    // A second look would bring them twice.
+    [[nodiscard]] std::vector<std::vector<Pastes::Piece>> earlier() override {
+        if (!been_here_) {
+            return {};
+        }
+        std::string log;
+        for (int i = 10; i < 30; ++i) {
+            log += std::format("row {}\n", i); // 7 bytes
+        }
+        return {{{.text = std::format("look {}", ++looks_)}},
+                {{.text = "one"}}, // entered again in this process: there once
+                {{.text = "count "}, {.text = std::move(log), .pasted = true}, {.text = " x"}},
+                {{.text = "/goal two\nlines"}}};
+    }
+
     [[nodiscard]] bool busy() const override { return true; }
 
     [[nodiscard]] bool pick(PicksKey key) override {
@@ -125,8 +141,10 @@ public:
 private:
     Screen& screen_;
     int elsewhere_;
+    bool been_here_; // an earlier lol left lines
     bool asks_ = false;
     bool leaves_ = false;
+    int looks_ = 0;
     std::atomic<bool> woken_{false};
 };
 
@@ -136,7 +154,11 @@ struct Stop {
 };
 
 // lol's own loop around the prompt, without a session.
-int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}, int elsewhere = -1) {
+int repl_child(const CompletionSource& offers,
+               bool asks_first,
+               Stop how = {},
+               int elsewhere = -1,
+               bool been_here = false) {
     sigset_t wakes{};
     sigemptyset(&wakes);
     sigaddset(&wakes, SIGCONT);
@@ -154,7 +176,7 @@ int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}, i
     if (!screen.open(asks_first ? std::nullopt : std::optional<std::size_t>{1})) {
         return 11;
     }
-    Obeys handler{screen, elsewhere};
+    Obeys handler{screen, elsewhere, been_here};
     Pastes pastes;
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
@@ -622,6 +644,125 @@ TEST_CASE("ui repl: up and down walk what was sent, and back to the draft", "[ui
     CHECK(window.shows(all + prompt({"❯ a draft", "  of two!"})));
 }
 
+TEST_CASE("ui repl: an older line that is changed leaves the draft as it was", "[ui][pty]") {
+    Window window{20, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    window.type("two\r");
+    const V sent{"", "❯ one", "", "❯ two"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("draft");
+    window.type(kUpKey);
+    window.type("!");
+    REQUIRE(window.shows(sent + prompt({"❯ two!"})));
+    window.type(kUpKey);
+    window.type("?");
+    REQUIRE(window.shows(sent + prompt({"❯ one?"})));
+    window.type(kDownKey); // each line as it was left
+    CHECK(window.shows(sent + prompt({"❯ two!"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ draft"})));
+    // A draft that Ctrl-Z took back a step is that one from here on.
+    window.type("s\x1a");
+    window.type(kUpKey);
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ draft"})));
+
+    // Esc leaves the older line, not the draft; on the draft it clears.
+    window.type(kUpKey);
+    window.type("!");
+    REQUIRE(window.shows(sent + prompt({"❯ two!!"})));
+    window.type("\x1b");
+    CHECK(window.shows(sent + prompt({"❯ draft"})));
+    window.type(kUpKey);
+    window.type(kUpKey);
+    window.type("\r"); // sent as changed
+    const auto all = sent + V{"", "❯ one?"};
+    REQUIRE(window.shows(all + prompt({"❯"})));
+
+    // For that prompt only: the history has what was entered.
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ one?"})));
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ two"})));
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ one"})));
+    window.type("\x1b");
+    CHECK(window.shows(all + prompt({"❯"})));
+}
+
+TEST_CASE("ui repl: a draft that reads like the line before: each step shows another",
+          "[ui][pty]") {
+    Window window{20, 60};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    window.type("two\r");
+    const V sent{"", "❯ one", "", "❯ two"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("two");
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kDownKey); // the draft
+    window.type("!");
+    CHECK(window.shows(sent + prompt({"❯ two!"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ two"})));
+    window.type(kDownKey);
+    CHECK(window.shows(sent + prompt({"❯ two!"})));
+}
+
+TEST_CASE("ui repl: up goes on into the lines of earlier lols", "[ui][pty]") {
+    Window window{20, 60, [] { return repl_child({}, false, {}, -1, true); }};
+    const auto prompt = [](const V& input) { return V{rule(60)} + input + V{rule(60), "status"}; };
+    REQUIRE(window.shows(prompt({"❯"})));
+    window.type("one\r");
+    const V sent{"", "❯ one"};
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("draft");
+    window.type(kUpKey); // they come below what is being edited, and move nothing
+    CHECK(window.shows(sent + prompt({"❯ one"})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ look 1"})));
+    window.type(kUpKey);
+    const std::string mark = "❯ count [pasted\u00a0#1:\u00a020\u00a0lines] x";
+    CHECK(window.shows(sent + prompt({mark})));
+    window.type(kUpKey);
+    CHECK(window.shows(sent + prompt({"❯ /goal two", "  lines"})));
+    window.type(kUpKey); // the oldest
+    CHECK(window.shows(sent + prompt({"❯ /goal two", "  lines"})));
+    for (int i = 0; i < 4; ++i) {
+        window.type(kDownKey);
+        window.type(kDownKey); // the one with two rows takes two
+    }
+    CHECK(window.shows(sent + prompt({"❯ draft"})));
+
+    // It is sent whole, and found by Ctrl-R.
+    window.type("\x1b"); // a search begins with the word at the cursor
+    REQUIRE(window.shows(sent + prompt({"❯"})));
+    window.type("\x12");
+    window.type("count");
+    REQUIRE(window.shows(sent + prompt({"history search❯ count", "3. " + mark.substr(4), ""})));
+    window.type("\r\r");
+    const auto counted = sent + V{"", mark, "172 bytes"};
+    REQUIRE(window.shows(counted + prompt({"❯"})));
+
+    // The next session of the process has them already.
+    window.type("clear\r");
+    const auto all = counted + V{"", "❯ clear"};
+    REQUIRE(window.shows(all + prompt({"❯"})));
+    window.type(kUpKey);
+    window.type(kUpKey);
+    window.type(kUpKey);
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ look 1"})));
+    window.type(kUpKey);
+    CHECK(window.shows(all + prompt({"❯ /goal two", "  lines"})));
+}
+
 TEST_CASE("ui repl: up and down move over the rows of a wrapped line first", "[ui][pty]") {
     Window window{12, 20};
     const auto prompt = [](const V& input) { return V{rule(20)} + input + V{rule(20), "status"}; };
@@ -876,6 +1017,23 @@ TEST_CASE("ui repl: a line sent from elsewhere leaves the draft and its cursor",
     REQUIRE(window.shows(both + under_rule({"❯"})));
     window.type("\x1b[A\x1b[A"); // it is in the history, as if typed
     CHECK(window.shows(both + under_rule({"❯ print 1"})));
+}
+
+TEST_CASE("ui repl: a line sent while an older line is on the prompt leaves the draft too",
+          "[ui][pty]") {
+    Linked linked;
+    auto& window = linked.window;
+    REQUIRE(window.shows(under_rule({"❯"})));
+    window.type("one\r");
+    window.type("draft");
+    window.type("\x1b[A!");
+    const V one{"", "❯ one"};
+    REQUIRE(window.shows(one + under_rule({"❯ one!"})));
+    linked.send("print 1");
+    const auto sent = one + V{"", "❯ print 1", "[sent]", "line 1"};
+    REQUIRE(window.shows(sent + under_rule({"❯ one!"})));
+    window.type("\x1b[B");
+    CHECK(window.shows(sent + under_rule({"❯ draft"})));
 }
 
 TEST_CASE("ui repl: a line sent while a menu is open, or a search, closes only that", "[ui][pty]") {

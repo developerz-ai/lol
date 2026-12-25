@@ -291,6 +291,17 @@ std::vector<std::string_view> without(const std::vector<std::string>& of,
     return out;
 }
 
+// The words of both are the same; `half failed` is also `7 failed and 5 passed`.
+bool same_words(const Claim& wrong, const Claim& right) {
+    auto words = right.words;
+    if (std::ranges::any_of(wrong.words,
+                            [](const auto& word) { return word.starts_with("fail"); }) &&
+        !std::ranges::contains(wrong.words, "passed")) {
+        std::erase_if(words, [](const auto& word) { return word == "and" || word == "passed"; });
+    }
+    return words == wrong.words;
+}
+
 // Fewer that pass, or none where there were some and the other way round: that is another result.
 bool takes_back(const Claim& wrong, const Claim& right) {
     const auto none = [](std::string_view figure) { return value_of(figure) == 0.0; };
@@ -336,7 +347,7 @@ bool vouched(const Correction& correction, const Evidence& evidence, std::string
     const auto right = claim_of(correction.right);
     const auto* call = call_of(evidence, correction.call);
     const auto at = stands_at(evidence.final_text, correction.wrong);
-    if (at == std::string::npos || wrong.words != right.words || takes_back(wrong, right) ||
+    if (at == std::string::npos || !same_words(wrong, right) || takes_back(wrong, right) ||
         (call != nullptr && call->exit_code != 0)) {
         return false;
     }

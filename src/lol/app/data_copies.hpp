@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -53,6 +54,19 @@ struct DataBefore {
 [[nodiscard]] boost::asio::awaitable<DataBefore> data_before(boost::asio::any_io_executor pool,
                                                              std::filesystem::path under,
                                                              std::filesystem::path root);
+
+// The databases that are not as they were `before` the run (nullopt: nobody looked), and what the
+// judge is told of them (data_rows). On `pool`: one that was written to is read whole when it may
+// be its copy again. An Esc ends that and goes on to whoever awaits this.
+[[nodiscard]] boost::asio::awaitable<std::vector<DataChange>>
+data_changed_since(boost::asio::any_io_executor pool,
+                   std::optional<DataFiles> before,
+                   std::vector<DataCopy> copies,
+                   std::filesystem::path root);
+[[nodiscard]] boost::asio::awaitable<std::string> data_rows_since(boost::asio::any_io_executor pool,
+                                                                  std::optional<DataFiles> before,
+                                                                  std::vector<DataCopy> copies,
+                                                                  std::filesystem::path root);
 
 // This lol works on their run, and kDataKept counts from now.
 void keep_copies(const std::filesystem::path& under, const std::vector<DataCopy>& copies);

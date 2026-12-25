@@ -9,15 +9,34 @@ import { moduleOf } from './includes';
 import { ctestResult, type StepOptions, type Steps } from './log';
 
 /**
- * The ctest arguments for `select`: a target the run did not build (`built` lists what it did;
- * undefined = everything) registers a `<target>_NOT_BUILT` placeholder that fails, so it is
- * excluded; a selection that matches nothing is red, never "passed".
+ * ctest's filter for a run that built only `built` (undefined: everything): each other target
+ * registers a `<target>_NOT_BUILT` placeholder that fails.
  */
-export function ctestArgs(
+export const onlyBuilt = (built: readonly string[] | undefined): string[] =>
+  built === undefined ? [] : ['-E', '_NOT_BUILT$'];
+
+/** The ctest arguments for `select`: one that matches nothing is red, never "passed". */
+export const ctestArgs = (
   select: readonly string[],
   built: readonly string[] | undefined,
-): string[] {
-  return [...select, ...(built === undefined ? [] : ['-E', '_NOT_BUILT$']), '--no-tests=error'];
+): string[] => [...select, ...onlyBuilt(built), '--no-tests=error'];
+
+/**
+ * The tests ctest lists with `filters`, as json. `-I` counts only the ones a run's other filters
+ * leave, so its numbers come from the list made with exactly those filters, never from another.
+ */
+export async function listTests(
+  run: Runner,
+  root: string,
+  preset: string,
+  script: string,
+  filters: readonly string[] = [],
+): Promise<string> {
+  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1', ...filters], {
+    cwd: root,
+  });
+  if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
+  return shown.stdout;
 }
 
 interface ShownTest {
@@ -51,11 +70,7 @@ export async function needTestedLabels(
   filter: readonly string[] = [],
 ): Promise<void> {
   if (labels.length === 0) return;
-  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1', ...filter], {
-    cwd: root,
-  });
-  if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
-  const missing = untestedLabels(shown.stdout, labels);
+  const missing = untestedLabels(await listTests(run, root, preset, script, filter), labels);
   if (missing.length > 0)
     throw red(
       `${script}: no test this run selects is tagged ${missing.map((m) => `[${m}]`).join(' ')}${filter.length > 0 ? ` (${filter.join(' ')})` : ''}, so the change is untested: tag the module's TEST_CASEs in tests/<module>_test.cpp, or run bin/check on the files`,
@@ -82,8 +97,8 @@ export function caseNames(source: string): string[] {
 }
 
 /**
- * The 1-based ctest numbers (for `-I 0,0,0,<n>,…`) of the cases named `names` under `prefix`
- * (catch_discover_tests' TEST_PREFIX), and the names ctest does not list.
+ * The 1-based numbers in the list `json` (listTests; for `-I 0,0,0,<n>,…`) of the cases named
+ * `names` under `prefix` (catch_discover_tests' TEST_PREFIX), and the names it does not have.
  */
 export function casesIn(
   json: string,
@@ -119,39 +134,39 @@ export interface Narrowed {
   readonly select: readonly string[];
 }
 
+/** `-I` for cases by their numbers in the list of the run's own filters. */
+const byNumber = (numbers: readonly number[]): string[] => ['-I', `0,0,0,${numbers.join(',')}`];
+
 /**
  * The ctest selection of `modules` and of single test files (`files`: path to source), which can
  * break nothing but their own cases: a module where only such files changed runs those cases, not
- * all of it (461 in [app]). Whole it runs when a case cannot be told by its name, or when every one
- * is a kind the run leaves out (`leftOut`, ctest's -LE): the change is never green untested.
+ * all of it (461 in [app]). Whole it runs when a case cannot be told by its name in `all` (every
+ * test), or when none is in `kept` (what the run's filters leave, listTests): the change is never
+ * green untested.
  */
 export function narrowed(
-  json: string,
+  all: string,
+  kept: string,
   modules: readonly string[],
   files: ReadonlyMap<string, string>,
-  leftOut: string,
 ): Narrowed {
-  const labels = ((JSON.parse(json) as { tests?: ShownTest[] }).tests ?? []).map(labelsOf);
-  const out = new RegExp(leftOut);
-  const runs = (n: number): boolean => !labels[n - 1]?.some((l) => out.test(l));
   const whole = new Set(modules);
   const own = new Set<number>();
   for (const [path, source] of files) {
     const module = moduleOf(path);
     if (module === undefined || whole.has(module)) continue;
-    const { numbers, missing } = casesIn(json, '', allNames(source) ?? ['']);
-    if (missing.length > 0 || !numbers.some(runs)) whole.add(module);
+    const names = allNames(source) ?? [''];
+    const { numbers } = casesIn(kept, '', names);
+    if (casesIn(all, '', names).missing.length > 0 || numbers.length === 0) whole.add(module);
     else for (const n of numbers) own.add(n);
   }
   const sorted = [...whole].sort();
   if (own.size === 0) return { modules: sorted, select: ['-L', `^(${sorted.join('|')})$`] };
-  labels.forEach((of, i) => {
-    if (of.some((l) => whole.has(l))) own.add(i + 1);
+  const tests = (JSON.parse(kept) as { tests?: ShownTest[] }).tests ?? [];
+  tests.forEach((t, i) => {
+    if (labelsOf(t).some((l) => whole.has(l))) own.add(i + 1);
   });
-  return {
-    modules: sorted,
-    select: ['-I', `0,0,0,${[...own].sort((a, b) => a - b).join(',')}`],
-  };
+  return { modules: sorted, select: byNumber([...own].sort((a, b) => a - b)) };
 }
 
 /** The name prefix of the end-to-end suite's ctest cases (tests/e2e/CMakeLists.txt). */
@@ -168,7 +183,7 @@ export const E2E_TARGETS = ['lol', 'lol_e2e_tests'] as const;
  * cases of the changed files by number, slow ones included. A case of those files that ctest does
  * not list is red: the change would otherwise go ungraded. A file with a case caseNames cannot
  * name runs every e2e case, slow ones included: one of them is the changed case. undefined when
- * there is nothing to run.
+ * there is nothing to run. `filters` are the run's own (listTests); that they leave none is red.
  */
 export async function e2eSelection(
   run: Runner,
@@ -176,6 +191,7 @@ export async function e2eSelection(
   preset: string,
   scope: readonly string[] | 'all',
   script: string,
+  filters: readonly string[],
 ): Promise<string[] | undefined> {
   if (scope === 'all') return ['-L', 'e2e', '-LE', 'slow'];
   const sources = scope.map((f) => readFileSync(join(root, f), 'utf8'));
@@ -185,14 +201,16 @@ export async function e2eSelection(
   if (each.includes(undefined)) return ['-L', 'e2e'];
   const names = each.flatMap((n) => n ?? []);
   if (names.length === 0) return undefined;
-  const shown = await run(['ctest', '--preset', preset, '--show-only=json-v1'], { cwd: root });
-  if (shown.code !== 0) throw red(`${script}: ctest --show-only failed: ${shown.stderr.trim()}`);
-  const { numbers, missing } = casesIn(shown.stdout, E2E_PREFIX, names);
+  const { missing } = casesIn(await listTests(run, root, preset, script), E2E_PREFIX, names);
   if (missing.length > 0)
     throw red(
       `${script}: ctest lists no e2e case named ${missing.map((m) => `"${m}"`).join(', ')}: rebuild lol_e2e_tests, or rename the case to plain text`,
     );
-  return ['-I', `0,0,0,${numbers.join(',')}`];
+  const kept = await listTests(run, root, preset, script, filters);
+  const { numbers } = casesIn(kept, E2E_PREFIX, names);
+  if (numbers.length === 0)
+    throw red(`${script}: ${filters.join(' ')} leaves out every e2e case that changed`);
+  return byNumber(numbers);
 }
 
 /** A whole ctest run past this is stuck: each case has its own timeout (120 s, e2e 300 s). */
@@ -200,6 +218,9 @@ export const TESTS_LIMIT_MS = 60 * 60_000;
 
 /** The file in a run's log dir that lists each rerun's verdict, one line per case. */
 export const RERUNS = 'reruns.txt';
+
+/** `text` as a regular expression of ctest's that matches it alone. */
+const literal = (text: string): string => text.replace(/[\\^$.|?*+()[\]]/g, '\\$&');
 
 /** Reruns of red cases a step may make: a broken build fails hundreds, and that is not flakiness. */
 const MAX_RERUNS = 5;
@@ -226,17 +247,21 @@ export async function ctestStep(
     const { failed } = await ctestResult(steps.logFor(name) ?? '');
     for (const entry of failed.slice(0, MAX_RERUNS)) {
       // "<n> - <name> (<how>)", then the case's labels when ctest is newer than 3.28.
-      const m = /^(\d+) - (.*) \([^)]*\)[^)]*$/.exec(entry);
+      const m = /^\d+ - (.*) \([^)]*\)[^)]*$/.exec(entry);
       if (m === null) continue;
       const again = await run(
-        ['ctest', '--preset', preset, '--output-on-failure', '-I', `0,0,0,${m[1]}`],
+        // By name: the number ctest prints is of a list without what the step's -E left out.
+        [
+          ...['ctest', '--preset', preset, '--output-on-failure', '--no-tests=error'],
+          ...['-R', `^${literal(m[1] ?? '')}$`],
+        ],
         {
           cwd: root,
           fds: steps.locks.map((l) => l.fd),
           ...(options.env === undefined ? {} : { env: options.env }),
         },
       );
-      const verdict = `${m[2]}: ${again.code === 0 ? 'passes alone: flaky' : 'fails alone too'}`;
+      const verdict = `${m[1]}: ${again.code === 0 ? 'passes alone: flaky' : 'fails alone too'}`;
       steps.say(verdict);
       // The run's log dir (tmp/lol/check/last/): CI's job summary lists the file.
       appendFileSync(join(steps.logs, RERUNS), `${verdict}\n`);

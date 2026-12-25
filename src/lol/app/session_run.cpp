@@ -29,7 +29,6 @@
 #include <chrono>
 #include <format>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -167,23 +166,6 @@ asio::awaitable<bool> builds_on(agent::Shell& shell, fs::path cwd, std::string c
     const auto r = co_await shell.run(std::format("git merge-base --is-ancestor {} HEAD", commit),
                                       std::move(cwd));
     co_return r && r->exit_code == 0;
-}
-
-// Where the copy of a database lies, by its path.
-std::map<std::string, std::string> by_path(const std::vector<DataCopy>& copies) {
-    std::map<std::string, std::string> out;
-    for (const auto& one : copies) {
-        if (!one.copy.empty()) {
-            out.emplace(one.path, one.copy.string());
-        }
-    }
-    return out;
-}
-
-// data_rows() of the databases as they were `before` the run; empty when nobody looked.
-asio::awaitable<std::string>
-data_rows_since(std::optional<DataFiles> before, std::vector<DataCopy> copies, fs::path root) {
-    co_return before ? data_rows(*before, root, by_path(copies)) : std::string{};
 }
 
 // "<fact>: a, b, c, d, e and 2 more.", in lines of 80 columns.
@@ -1163,14 +1145,13 @@ Outcome Session::run(Work work) {
     // The databases that are not as they were: git ignores most, so no diff shows them.
     const auto data_now = [this, &work] {
         const auto& run = work.run.so_far;
-        return run.data ? data_changed(*run.data,
-                                       repo_root_.empty() ? cwd_ : repo_root_,
-                                       by_path(run.copies))
-                        : std::vector<DataChange>{};
+        return data_changed_since(
+            blocking_.get_executor(), run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
     };
     const std::function<asio::awaitable<std::string>()> data = [this, &work] {
         const auto& run = work.run.so_far;
-        return data_rows_since(run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
+        return data_rows_since(
+            blocking_.get_executor(), run.data, run.copies, repo_root_.empty() ? cwd_ : repo_root_);
     };
     const auto asked = work.prompt;
     auto result = block_on([](Session& s,
@@ -1409,7 +1390,7 @@ Outcome Session::run(Work work) {
             const auto start = run_start(); // of the run, also when it stopped since
             lines.push_back(block_on(commits_left(run_shell(), cwd_, start.commit, start.at)));
         }
-        const auto changed_data = data_now();
+        const auto changed_data = block_on(data_now());
         const bool cut_short = by_esc || out.exit == Exit::budget;
         // Without git there is nothing to commit to; `changed` names the files. A plain line owes
         // neither a commit nor a push: the user says when.

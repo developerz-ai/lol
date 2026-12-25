@@ -214,6 +214,21 @@ TEST_CASE("ui screen: the preview shows the open block and gives way to committe
     CHECK(sink.vt().screen() == V{"Some bold text", "4", "5", "6", "7", "8", "9", rule(20)});
 }
 
+TEST_CASE("ui screen: what comes after a block that needed no byte goes below it", "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    const V block{"One.", "Two."};
+    screen.set_preview(block);
+    REQUIRE(screen.paint_now());
+    const auto before = sink.bytes().size();
+    screen.set_preview({});
+    REQUIRE(screen.print(block));
+    CHECK(sink.bytes().size() == before); // it stands there as it is
+    REQUIRE(screen.print(V{"done"}));
+    CHECK(sink.vt().screen() == V{"One.", "Two.", "done", rule(20), "", "", "", ""});
+}
+
 TEST_CASE("ui screen: a block that is done stands where its preview stood", "[ui]") {
     const Style color{.color = true};
     test::VtSink sink{16, 20};

@@ -1036,6 +1036,9 @@ std::expected<std::vector<Rule>, std::string> rules_of(const Args& args) {
                 r.alphabet = search::Alphabet::of(r.old, false);
                 if (r.alphabet) {
                     r.narrow_re.assign(r.alphabet->pattern(), kFlags);
+                    if (!search::is_ascii(r.old)) {
+                        r.re = r.narrow_re; // `é?` in a file of ASCII too: a character, not a byte
+                    }
                 }
             } catch (const boost::regex_error& err) {
                 return std::unexpected(

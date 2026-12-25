@@ -19,7 +19,8 @@ const env = {
   DEPS: 'dd',
 };
 const runsOf = (branch: string): string =>
-  `repos/o/r/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=pull_request&per_page=20`;
+  `repos/o/r/actions/workflows/ci.yml/runs?branch=${encodeURIComponent(branch)}&event=pull_request&status=success&per_page=20`;
+const commits = 'repos/o/r/pulls/7/commits?per_page=100';
 const artifacts = (...names: string[]) => ({
   artifacts: names.map((name) => ({ name, expired: false })),
 });
@@ -32,10 +33,19 @@ interface World {
   readonly from?: string;
 }
 
-/** A merge of PR 7 (branch feat/x, head d) into main: commit a on parent b, the tree the PR's green
- * run graded; two runs of the branch, 12 the newest. */
+/** A run of the branch, as GitHub lists it. */
+const runOf = (id: number, head: string, over: Record<string, unknown> = {}) => ({
+  id,
+  head_sha: sha(head),
+  conclusion: 'success',
+  created_at: '2026-12-21T00:00:00Z',
+  head_repository: { full_name: 'o/r' },
+  ...over,
+});
+
+/** A merge of PR 7 (branch feat/x, commits c and d) into main: commit a on parent b, the tree the
+ * PR's green run graded; two green runs of the branch, 12 on d and 11 on c. */
 function world({ changed = ['src/lol/net/a.cpp'], gh = {}, from = 'o/r' }: World = {}) {
-  const mine = { head_repository: { full_name: from }, created_at: '2026-12-21T00:00:00Z' };
   const answers: Record<string, unknown> = {
     [`repos/o/r/commits/${sha('a')}/pulls`]: [
       {
@@ -52,12 +62,8 @@ function world({ changed = ['src/lol/net/a.cpp'], gh = {}, from = 'o/r' }: World
       {
         workflow_runs: [{ status: 'completed', conclusion: 'success', html_url: 'https://run/12' }],
       },
-    [runsOf('feat/x')]: {
-      workflow_runs: [
-        { id: 12, ...mine },
-        { id: 11, ...mine },
-      ],
-    },
+    [commits]: [{ sha: sha('c') }, { sha: sha('d') }],
+    [runsOf('feat/x')]: { workflow_runs: [runOf(12, 'd'), runOf(11, 'c')] },
     'repos/o/r/actions/runs/12/artifacts?per_page=100': artifacts(),
     'repos/o/r/actions/runs/11/artifacts?per_page=100': artifacts(
       ...ccaches.map((name) => `objects-${name}`),
@@ -148,24 +154,26 @@ describe("main's caches after a merge", () => {
     expect(await plan({ gh: { [runsOf('feat/x')]: undefined } })).toMatchObject({ build: true });
   });
 
-  test('a run of a fork, or of an older pull request, on a branch of the same name is not its run', async () => {
-    const run = (id: number, repo: string, created_at: string) => ({
-      id,
-      head_repository: { full_name: repo },
-      created_at,
-    });
-    const p = await plan({
-      gh: {
-        [runsOf('feat/x')]: {
-          workflow_runs: [
-            run(12, 'them/r', '2026-12-21T00:00:00Z'),
-            run(11, 'o/r', '2026-12-19T23:59:59Z'),
-          ],
-        },
-        'repos/o/r/actions/runs/12/artifacts?per_page=100': artifacts('objects-tsan'),
-      },
-    });
-    expect(p).toMatchObject({ carry: [], build: true });
+  // Failure first: objects of a commit that was pushed away, from a run that ended red, became main's.
+  test('only a green run on a commit that was merged, from before the merge, has objects for main', async () => {
+    const others = {
+      'a commit pushed away, in a red run': runOf(11, 'f', { conclusion: 'failure' }),
+      'a red run': runOf(11, 'c', { conclusion: 'failure' }),
+      'a commit pushed away': runOf(11, 'f'),
+      'a fork that calls its branch the same': runOf(11, 'c', {
+        head_repository: { full_name: 'them/r' },
+      }),
+      'after the merge': runOf(11, 'c', { created_at: '2026-12-22T00:00:01Z' }),
+    };
+    for (const [what, other] of Object.entries(others)) {
+      // The merged head's own green run kept nothing.
+      const p = await plan({
+        gh: { [runsOf('feat/x')]: { workflow_runs: [runOf(12, 'd'), other] } },
+      });
+      expect({ what, carry: p.carry, build: p.build }).toEqual({ what, carry: [], build: true });
+    }
+    // Which commits were merged is not known: none is trusted.
+    expect(await plan({ gh: { [commits]: undefined } })).toMatchObject({ carry: [], build: true });
   });
 
   test('new packages: the objects are carried, and main builds, for the packages', async () => {
@@ -237,8 +245,11 @@ describe('warm.yml and ci.yml agree', () => {
   test('every artifact it looks for is one ci.yml keeps, and only from this repository', async () => {
     const kept = ci.split(/\n\s+- name: /).filter((s) => /^Keep the .* for main/.test(s));
     expect(kept.length).toBe(3);
-    for (const s of kept)
+    for (const s of kept) {
       expect(s).toMatch(/env\.KEEPS == 'true'|head\.repo\.full_name == github\.repository/);
+      // Failure first: a red leg kept 800 MB that no green run would ever hand over.
+      expect(s.slice(0, s.indexOf('uses:'))).not.toMatch(/cancelled\(\)|always\(\)|failure\(\)/);
+    }
     expect(jobBody(ci, 'build')).toMatch(
       /KEEPS: .*github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name == github\.repository/,
     );

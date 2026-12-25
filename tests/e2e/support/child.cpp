@@ -279,6 +279,10 @@ std::expected<Child, std::string> Child::spawn(const SpawnOptions& options) {
         sigset_t none;
         sigemptyset(&none);
         ::pthread_sigmask(SIG_SETMASK, &none, nullptr);
+        // What `nohup`, or the `&` of a script, has the tests ignore is not told to lol.
+        for (const int sig : {SIGHUP, SIGINT, SIGQUIT}) {
+            (void)::signal(sig, SIG_DFL);
+        }
         if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
             ::_exit(126);
         }

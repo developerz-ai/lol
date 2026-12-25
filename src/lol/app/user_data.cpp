@@ -8,6 +8,7 @@
 #include <deque>
 #include <format>
 #include <fstream>
+#include <stop_token>
 #include <string_view>
 #include <system_error>
 
@@ -61,7 +62,7 @@ DataFile seen(const fs::path& root, const std::string& path) {
 }
 
 // Byte for byte, and nothing waits in a `-wal` to go into `file`.
-bool same(const fs::path& file, const fs::path& copy) {
+bool same(const fs::path& file, const fs::path& copy, const std::stop_token& stop) {
     std::error_code error;
     if (const auto wal = fs::file_size(file.string() + "-wal", error); !error && wal > 0) {
         return false;
@@ -76,7 +77,7 @@ bool same(const fs::path& file, const fs::path& copy) {
     std::vector<char> b(a.size());
     for (std::uintmax_t left = size; left > 0;) {
         const auto part = static_cast<std::size_t>(std::min<std::uintmax_t>(left, a.size()));
-        if (!one.read(a.data(), static_cast<std::streamsize>(part)) ||
+        if (stop.stop_requested() || !one.read(a.data(), static_cast<std::streamsize>(part)) ||
             !other.read(b.data(), static_cast<std::streamsize>(part)) ||
             !std::equal(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(part), b.begin())) {
             return false;
@@ -120,12 +121,13 @@ DataFiles data_files(const fs::path& root, std::size_t most) {
 
 std::vector<DataChange> data_changed(const DataFiles& before,
                                      const fs::path& root,
-                                     const std::map<std::string, std::string>& copies) {
+                                     const std::map<std::string, std::string>& copies,
+                                     const std::stop_token& stop) {
     std::vector<DataChange> out;
     for (const auto& file : before.files) {
         const auto now = seen(root, file.path);
         const auto copy = copies.find(file.path);
-        if (now != file && (copy == copies.end() || !same(root / file.path, copy->second))) {
+        if (now != file && (copy == copies.end() || !same(root / file.path, copy->second, stop))) {
             out.push_back({.path = file.path,
                            .how = now.inode == 0            ? "deleted"
                                   : now.inode != file.inode ? "replaced"
@@ -135,17 +137,17 @@ std::vector<DataChange> data_changed(const DataFiles& before,
     return out;
 }
 
-std::string data_rows(const DataFiles& before,
-                      const fs::path& root,
-                      const std::map<std::string, std::string>& copies) {
+std::string data_rows(const std::vector<DataChange>& changed,
+                      const std::map<std::string, std::string>& copies,
+                      bool whole) {
     std::string out;
-    for (const auto& [path, how] : data_changed(before, root, copies)) {
+    for (const auto& [path, how] : changed) {
         const auto copy = copies.find(path);
         out += copy == copies.end()
                    ? std::format("{}: {}; no copy\n", path, how)
                    : std::format("{}: {}; as it was: {}\n", path, how, copy->second);
     }
-    if (!out.empty() && !before.whole) {
+    if (!out.empty() && !whole) {
         out += std::format("not looked at: what lies below the first {} entries\n", kDataEntries);
     }
     return out;

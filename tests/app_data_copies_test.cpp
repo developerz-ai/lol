@@ -1,6 +1,7 @@
 #include "lol/app/data_copies.hpp"
 
 #include "support/temp_dir.hpp"
+#include "support/tools_fakes.hpp"
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Transaction.h>
@@ -8,17 +9,23 @@
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <semaphore>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace lol::app;
@@ -337,4 +344,108 @@ TEST_CASE("data copies: an Esc while lol copies stops the run, and leaves no cop
     io.run();
     CHECK_THROWS_AS(copies.get(), boost::system::system_error); // else the run would go on
     CHECK(below(r.kept).empty());
+}
+
+TEST_CASE("data copies: whose they are is noted before the first of them is made", "[app]") {
+    // Before, a lol that made room while a large first copy was under way took it for one of a
+    // run that is over.
+    Rig r;
+    auto app = open(r.file);
+    app.exec("BEGIN EXCLUSIVE"); // the copy waits
+    std::jthread copying(
+        [&r] { (void)copy_data(r.kept, r.root, {"instance/app.sqlite"}, {.wait = 60s}); });
+    const auto noted = [&r] {
+        const auto files = below(r.kept);
+        return std::ranges::any_of(files, [](const auto& f) { return f.ends_with("/.lol"); });
+    };
+    const bool before_the_copy = lol::test::poll_until(noted);
+    prune_data_copies(r.kept, fs::file_time_type::clock::now(), 0);
+    CHECK(before_the_copy);
+    CHECK(noted());
+    app.exec("COMMIT");
+}
+
+TEST_CASE("data copies: a process that has the pid of a lol that is gone keeps nothing", "[app]") {
+    const Rig r;
+    const auto now = fs::file_time_type::clock::now();
+    const auto old = r.old_copy(3);
+    const auto run = old[0].copy.parent_path().parent_path();
+    // This test runs, and started at another time than the lol that wrote this.
+    std::ofstream(run / ".lol") << ::getpid() << " 1\n";
+    prune_data_copies(r.kept, now, 0);
+    CHECK(below(r.kept).empty());
+    // As a lol before v1.11 left it, the pid alone: nobody can tell, so it stays.
+    const auto older = r.old_copy(2);
+    std::ofstream(older[0].copy.parent_path().parent_path() / ".lol") << ::getpid();
+    prune_data_copies(r.kept, now, 0);
+    CHECK(fs::exists(older[0].copy));
+}
+
+TEST_CASE("data copies: a place that cannot be made is told, and nothing is left there", "[app]") {
+    const Rig r;
+    fs::create_directories(r.kept.parent_path());
+    std::ofstream(r.kept) << "a file";
+    const auto copies = copy_data(r.kept, r.root, {"instance/app.sqlite"});
+    CHECK(copies.at(0).copy.empty());
+    CHECK_FALSE(copies.at(0).why_not.empty());
+    CHECK(bytes(r.kept) == "a file");
+}
+
+TEST_CASE("data copies: what changed is read on the pool, and whoever asks waits for it",
+          "[app][concurrency]") {
+    const Rig r;
+    make(r.root / "small.db");
+    const auto before = data_files(r.root);
+    const auto copies = copy_data(r.kept, r.root, {"instance/app.sqlite", "small.db"});
+    fs::remove(r.file); // put back: only its bytes say that it is as it was
+    fs::copy_file(copies[0].copy, r.file);
+    open(r.root / "small.db").exec("DELETE FROM posts");
+    std::binary_semaphore busy{0};
+    asio::io_context io;
+    asio::thread_pool pool{1};
+    asio::post(pool, [&busy] { busy.acquire(); });
+    auto changed = asio::co_spawn(
+        io, data_changed_since(pool.get_executor(), before, copies, r.root), asio::use_future);
+    auto rows = asio::co_spawn(
+        io, data_rows_since(pool.get_executor(), before, copies, r.root), asio::use_future);
+    io.run_for(20ms);
+    CHECK(changed.wait_for(0s) == std::future_status::timeout); // the pool has no thread for it yet
+    busy.release();
+    io.restart();
+    io.run();
+    CHECK(changed.get() == std::vector<DataChange>{{"small.db", "changed"}});
+    CHECK(rows.get() == std::format("small.db: changed; as it was: {}\n", copies[1].copy.string()));
+    auto nobody_looked = asio::co_spawn(
+        io, data_rows_since(pool.get_executor(), {}, copies, r.root), asio::use_future);
+    io.restart();
+    io.run();
+    CHECK(nobody_looked.get().empty());
+}
+
+TEST_CASE("data copies: an Esc while lol compares ends that, and says nothing of the files",
+          "[app][concurrency]") {
+    // Large enough to be in the middle, and holes, so that it takes no room.
+    const Rig r;
+    const auto large = r.root / "large.db";
+    const auto copy = r.dir.path() / "large.db";
+    make(large);
+    fs::copy_file(large, copy);
+    auto before = data_files(r.root);
+    for (const auto& file : {large, copy}) {
+        fs::resize_file(file, std::uintmax_t{8} << 30U);
+    }
+    asio::io_context io;
+    asio::thread_pool pool{1};
+    asio::cancellation_signal esc;
+    // All that the read uses is handed over, and none of it may go before the read has ended.
+    std::vector<DataCopy> copies{{.path = "large.db", .copy = copy}};
+    auto changed = asio::co_spawn(
+        io,
+        data_changed_since(pool.get_executor(), std::move(before), std::move(copies), r.root),
+        asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    io.run_for(20ms);
+    esc.emit(asio::cancellation_type::terminal);
+    io.restart();
+    io.run();
+    CHECK_THROWS_AS(changed.get(), boost::system::system_error); // else it would say `changed`
 }

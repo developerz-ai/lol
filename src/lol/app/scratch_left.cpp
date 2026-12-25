@@ -31,7 +31,8 @@ struct Left {
 
 // Takes in what is at `path` itself. By its ctime: an unpacked archive keeps the dates its files
 // had where they were packed. Whose it is, by when it was made, which moving it here does not
-// change; where that or what is in it is not told, it is not the run's.
+// change; where that or what is in it is not told, it is not the run's. macOS moves that time back
+// along with the file's date, so an unpacked archive is as good as older there.
 void count(Left& left, const fs::path& path, std::chrono::system_clock::time_point began) {
     struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) {
@@ -107,7 +108,7 @@ std::string scratch_left(const fs::path& scratch,
                              names.empty() ? "" : ", ",
                              left.path.filename().string(),
                              size_text(left.size),
-                             left.made ? "" : ", beside older files");
+                             left.made ? "" : ", with files of an older date");
         paths += left.made ? " " + agent::shell_quote(left.path.string()) : "";
     }
     return std::format("Left on disk by this run: {}{}, in {}: {}. lol deletes the files there "

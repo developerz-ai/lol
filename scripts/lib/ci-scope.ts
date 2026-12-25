@@ -145,8 +145,10 @@ function tidyChoice(leg: Leg, files: number, shards: number): LegChoice | undefi
 export const tidyLegs = (files: number, max: number): number =>
   Math.min(max, Math.ceil(files / TIDY_FILES_PER_LEG));
 
-/** Has the leg a cache worth a run of its own on main? The bench's holds 3 MB, a nightly leg none. */
-export const isWarmed = (leg: Leg): boolean => leg.name !== BENCH_LEG && !leg.nightly;
+/** Has the leg a cache worth a run of its own on main? The bench's holds 3 MB; an end-to-end leg reads
+ * another leg's and saves none. */
+export const isWarmed = (leg: Leg): boolean =>
+  leg.name !== BENCH_LEG && !leg.nightly && !leg.name.endsWith('-e2e');
 
 /** Every leg, tidy in all its shards. */
 export function everyLeg(legs: readonly Leg[], why: string): CiScope {

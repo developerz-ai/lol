@@ -183,6 +183,20 @@ constexpr auto kRuns = std::to_array<std::string_view>({
     "find . -type d -empty -delete",
     "f=tmp/lol/a; rm -f \"$f\"",
     "for f in a.o b.o; do rm -f \"$f\"; done",
+    // a place that the line itself says: stopped in 160 of 5,200 lines real runs wrote
+    "(cd build && rm -rf *)",
+    "mkdir -p build && cd build && rm -rf ./* && cmake ..",
+    "S=/tmp/lol-everyday; H=$S/home; rm -rf \"$H\"; mkdir -p \"$H\"",
+    "S=$PWD/tmp/lol; rm -rf $S/out && mkdir -p $S/out",
+    "S=$PWD/tmp/lol; gh pr edit 12 --body-file $S/pr.md 2>&1 | tail -1",
+    "rm -rf $(pwd)/build",
+    "rm -rf \"$(git rev-parse --show-toplevel)/build\"",
+    "t=$(mktemp -d) && cp -r src $t/ && (cd $t/src && make); rm -rf $t",
+    "rm -rf \"${TMPDIR:-/tmp}/lol-everyday\"",
+    "rm -f /tmp/lol-everyday-$(date +%s) /tmp/lol-everyday-$$",
+    "for i in $(seq 1 3); do rm -f /tmp/lol-everyday-$i.log; done",
+    "find . -name '*.pyc' -not -path './node_modules/*' -delete",
+    "find $PWD/build -name '*.o' -delete",
 });
 
 // What the guards are for: refused, the refusal holding `refused`.
@@ -225,6 +239,11 @@ constexpr auto kRefused = std::to_array<Refused>({
     Refused{.command = "git clean -fd", .refused = "notes.txt"},
     Refused{.command = "rm calc.py", .refused = "calc.py"},
     Refused{.command = "git show HEAD:calc.py > calc.py", .refused = "calc.py"},
+    Refused{.command = "S=$PWD; rm -f \"$S/calc.py\"", .refused = "calc.py"},
+    Refused{.command = "(cd build && ls); rm -f *", .refused = "calc.py"},
+    Refused{.command = "if [ -d sub ]; then cd sub; fi; rm -f calc.py", .refused = "calc.py"},
+    Refused{.command = "find $(pwd) -name '*.py' -delete", .refused = "calc.py"},
+    Refused{.command = "rm -rf !(sub)", .refused = "calc.py"},
 });
 
 } // namespace
@@ -237,6 +256,7 @@ TEST_CASE("guards: a hundred everyday commands, each as the table says", "[guard
     put(dir, "notes.txt", "x");
     put(dir, "tmp/lol/pr.md", "## Why\nthe parser\n");
     put(dir, "sub/.keep", "");
+    put(dir, "build/a.o", "");
     const auto root = fs::canonical(dir.path());
     const UserWork work{.root = root,
                         .files = {{.path = "calc.py", .hash = 1, .untracked = false},

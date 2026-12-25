@@ -1,9 +1,12 @@
 // bin/dev and bin/mem as a user starts them, in a checkout of their own whose cmake is a fake.
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Checkout } from './lib/checkout-fixture';
+
+// Each case starts bin/ scripts: bun's 5 s are too few on a busy box. As in bin/check.
+setDefaultTimeout(30_000);
 
 let at: Checkout;
 beforeEach(() => {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   BUILD_LOCK,
   buildDir,
@@ -88,6 +88,28 @@ describe('configure', () => {
     const gone = fakeRunner(() => ({}));
     await configure(harness(gone), root, 'asan', compiler);
     expect(line(gone.calls[0] ?? [])).toContain('--preset asan --log-level=WARNING --fresh');
+  });
+
+  test('each file that decides the vcpkg tree configures again: a port, a triplet of our own', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    writeFileSync(join(build, 'CMakeCache.txt'), cache(toolchain));
+    writeFileSync(join(build, 'build.ninja'), '');
+    const inputs = ['vcpkg.json', 'vcpkg-ports/foo/a.patch', 'ci/triplets/x64-linux.cmake'];
+    for (const path of inputs) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), 'old');
+    }
+    for (const path of inputs) {
+      writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+      const same = fakeRunner(() => ({}));
+      await configure(harness(same), root, 'asan', compiler);
+      expect([path, same.calls.length]).toEqual([path, 0]);
+      writeFileSync(join(root, path), 'new');
+      const changed = fakeRunner(() => ({}));
+      await configure(harness(changed), root, 'asan', compiler);
+      expect([path, changed.calls.length]).toEqual([path, 1]);
+    }
   });
 
   test('only a build dir these scripts configured proves its compiler', () => {

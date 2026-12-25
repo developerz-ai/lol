@@ -2952,7 +2952,7 @@ TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the las
           "[tools][forge]") {
     std::string log;
     for (int i = 0; i < 900; ++i) {
-        log += std::format("warning: error-prone call deprecated, noise {:03}\n", i);
+        log += std::format("warning: an error of no weight, noise {:03}\n", i);
     }
     log += "src/parse.cpp:12:5: error: no member named 'x' in 'Token'\n";
     for (int i = 0; i < 150; ++i) {
@@ -2969,7 +2969,7 @@ TEST_CASE("digest_log ranks the real error over earlier noise, and keeps the las
     // ##[error] lines outrank plain noise as well.
     std::string marked = "##[error]the build broke here\n";
     for (int i = 0; i < 900; ++i) {
-        marked += std::format("error-prone noise {:03}\n", i);
+        marked += std::format("an error in noise {:03}\n", i);
     }
     for (int i = 0; i < 150; ++i) {
         marked += std::format("step output {}\n", i);

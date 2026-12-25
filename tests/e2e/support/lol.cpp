@@ -85,7 +85,7 @@ LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args,
 }
 
 std::optional<Exit> quit(Child& repl) {
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 30; ++i) {
         (void)repl.write("/exit\r"); // fails once lol is gone: the wait says so
         if (auto exit = repl.wait(std::chrono::seconds{2})) {
             return exit;

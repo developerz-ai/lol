@@ -6,9 +6,17 @@ import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { refuseNearMiss } from './lib/args';
 import { build, configure, provenCxx, useSeat } from './lib/cmake';
-import { ctestArgs, ctestStep, e2eSelection, narrowed, needTestedLabels } from './lib/ctest';
+import {
+  ctestArgs,
+  ctestStep,
+  e2eSelection,
+  listTests,
+  narrowed,
+  needTestedLabels,
+  onlyBuilt,
+} from './lib/ctest';
 import { run } from './lib/exec';
-import { EXIT, main, red } from './lib/exit';
+import { EXIT, main, usage } from './lib/exit';
 import { Git } from './lib/git';
 import { Holds } from './lib/holds';
 import { moduleOf } from './lib/includes';
@@ -41,14 +49,22 @@ tmp/lol/test@<name>/: for a run that nobody should wait for (a soak, other flags
 Output: one summary line with each step's time and the ccache hit rate; on failure the error lines.
 Full logs in tmp/lol/test/last/ (one dir per run; LOL_VERBOSE=1 streams them).
 
-Exit codes: 0 pass · 64 bad usage (a near miss of --changed, a bad LOL_SEAT) · 75 a tool, vcpkg or a C++23 compiler is missing · other: build or test failure`;
+Exit codes: 0 pass · 64 bad usage (a near miss of --changed, --changed with -I, -U or
+--rerun-failed, a bad LOL_SEAT) · 75 a tool, vcpkg or a C++23 compiler is missing · other: build or test failure`;
 
 const SCRIPT = 'bin/test';
 
-/** --changed (first), then ctest's arguments; a near miss of --changed is exit 64. */
+/** What picks ctest's cases by number or by an earlier run: --changed does that itself. */
+const PICKS = ['-I', '--tests-information', '-U', '--union', '--rerun-failed'];
+
+/** --changed (first), then ctest's arguments; a near miss of --changed is exit 64, and so is an
+ * argument that picks the cases in its place. */
 export function testArgs(argv: readonly string[]): { changed: boolean; ctest: string[] } {
   refuseNearMiss(argv, ['--changed']);
   const changed = argv[0] === '--changed';
+  const pick = changed ? argv.find((a) => PICKS.includes(a)) : undefined;
+  if (pick !== undefined)
+    throw usage(`${SCRIPT}: --changed picks the cases itself; without it, ${pick} may`);
   return { changed, ctest: argv.slice(changed ? 1 : 0) };
 }
 
@@ -135,20 +151,24 @@ if (import.meta.main) {
       let select: readonly string[] = [];
       if (part !== undefined) {
         const sources = part.files.map((f) => [f, readFileSync(join(root, f), 'utf8')] as const);
-        const shown = await run(['ctest', '--preset', 'debug', '--show-only=json-v1'], {
-          cwd: root,
-        });
-        if (shown.code !== 0)
-          throw red(`${SCRIPT}: ctest --show-only failed: ${shown.stderr.trim()}`);
-        const picked = narrowed(shown.stdout, part.modules, new Map(sources), FAST[1]);
-        await needTestedLabels(run, root, 'debug', picked.modules, SCRIPT, [...FAST, ...argv]);
+        const filters = [...chosen, ...onlyBuilt(targets)];
+        const picked = narrowed(
+          await listTests(run, root, 'debug', SCRIPT),
+          await listTests(run, root, 'debug', SCRIPT, filters),
+          part.modules,
+          new Map(sources),
+        );
+        await needTestedLabels(run, root, 'debug', picked.modules, SCRIPT, filters);
         select = picked.select;
       }
       const options = { cwd: root, env: await holds.testEnv(), heavy: true };
       await ctestStep(steps, run, root, 'debug', 'tests', ctest([...chosen, ...select]), options);
       passed.push((await ctestResult(steps.logFor('tests') ?? '')).passed);
     }
-    const e2eSelect = await e2eSelection(run, root, 'debug', e2e, SCRIPT);
+    const e2eSelect = await e2eSelection(run, root, 'debug', e2e, SCRIPT, [
+      ...argv,
+      ...onlyBuilt(targets),
+    ]);
     if (e2e.length > 0 && e2eSelect !== undefined) {
       // An empty intersection with the caller's filters is red (--no-tests=error).
       const options = { cwd: root, env: await holds.testEnv(), heavy: true };

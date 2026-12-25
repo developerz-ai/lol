@@ -78,10 +78,8 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 // estimate_tokens() knows nothing of the system prompt and the tools.
 [[nodiscard]] bool has_reading(const provider::Messages& history);
 
-// How long the vendor keeps what the last reply says it cached: Claude's marks last five minutes,
-// or an hour where they were asked to. A vendor that caches by itself does not say, and it is taken
-// for an hour: to write anew what is still cached costs far more than to send stale results once
-// more.
+// How long the vendor keeps what the last reply says it cached (provider::cache_life); five minutes
+// when there is no such reply.
 [[nodiscard]] std::chrono::minutes cache_life(const provider::Messages& history);
 
 // What the provider counted for the last request it answered, over what `prefix` tokens of system

@@ -622,6 +622,10 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
         out.alphabet = Alphabet::of(q.pattern, q.case_insensitive);
         if (out.alphabet) {
             out.narrow_re.assign(out.alphabet->pattern(), flags);
+            if (!is_ascii(q.pattern)) {
+                out.re =
+                    out.narrow_re; // `é?` finds a line of ASCII too: a character, not its last byte
+            }
         }
     } catch (const boost::regex_error& err) {
         const std::string_view what = err.what();

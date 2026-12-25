@@ -53,10 +53,11 @@ export async function ghJson(runner: Runner, root: string, path: string): Promis
 /** A merge on main that takes its PR's verdict: the run, and the PR as scripts/ci-warm.ts needs it. */
 export interface TakenRun {
   readonly url: string;
+  readonly number: number;
   readonly branch: string;
   /** The repository the PR came from: another one is a fork. */
   readonly from: string;
-  readonly openedAt: string;
+  readonly mergedAt: string;
 }
 
 /**
@@ -87,7 +88,6 @@ export async function takenRun(
         pulls as {
           number?: number;
           merged_at?: string | null;
-          created_at?: string;
           head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
         }[]
       ).find((p) => p.merged_at !== null && p.merged_at !== undefined)
@@ -118,12 +118,13 @@ export async function takenRun(
     | undefined;
   const newest = runs?.workflow_runs?.[0];
   if (newest?.status !== 'completed' || newest.conclusion !== 'success') return undefined;
-  if (newest.html_url === undefined) return undefined;
+  if (newest.html_url === undefined || pr?.number === undefined) return undefined;
   return {
     url: newest.html_url,
-    branch: pr?.head?.ref ?? '',
-    from: pr?.head?.repo?.full_name ?? '',
-    openedAt: pr?.created_at ?? '',
+    number: pr.number,
+    branch: pr.head?.ref ?? '',
+    from: pr.head?.repo?.full_name ?? '',
+    mergedAt: pr.merged_at ?? '',
   };
 }
 

@@ -239,7 +239,9 @@ std::map<pid_t, Process> group_of(pid_t pgid) {
 }
 
 std::map<pid_t, Process> session_of(pid_t leader) {
-    return processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; });
+    auto out = processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; });
+    std::erase_if(out, [](const auto& p) { return p.second.zombie; });
+    return out;
 }
 
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {

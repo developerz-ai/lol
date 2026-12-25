@@ -129,19 +129,21 @@ export function cacheValue(dir: string, key: string): string | undefined {
 export const DEPS_RECORD = 'lol-deps.sha256';
 
 /**
- * The hash of what decides the vcpkg tree: vcpkg.json, vcpkg-configuration.json and every overlay
- * port file, each as `path NUL content NUL`, in byte order.
+ * The hash of what decides the vcpkg tree, as cmake/vcpkg_installed.cmake's key has it: vcpkg.json,
+ * vcpkg-configuration.json, every overlay port file and lol's own triplets, each as `path NUL
+ * content NUL`, in byte order.
  */
 export function dependencySet(root: string): string {
-  const ports = join(root, 'vcpkg-ports');
-  const portFiles = existsSync(ports)
-    ? readdirSync(ports, { recursive: true, withFileTypes: true })
-        .filter((e) => e.isFile())
-        .map((e) => join(e.parentPath, e.name).slice(root.length + 1))
-        .sort()
-    : [];
+  const below = (dir: string): string[] =>
+    existsSync(join(root, dir))
+      ? readdirSync(join(root, dir), { recursive: true, withFileTypes: true })
+          .filter((e) => e.isFile())
+          .map((e) => join(e.parentPath, e.name).slice(root.length + 1))
+          .sort()
+      : [];
+  const files = [...below('vcpkg-ports'), ...below('ci/triplets')];
   const hash = createHash('sha256');
-  for (const file of ['vcpkg.json', 'vcpkg-configuration.json', ...portFiles]) {
+  for (const file of ['vcpkg.json', 'vcpkg-configuration.json', ...files]) {
     const path = join(root, file);
     if (!existsSync(path)) continue;
     hash.update(`${file}\0`).update(readFileSync(path)).update('\0');

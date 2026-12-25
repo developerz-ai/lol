@@ -207,7 +207,7 @@ TEST_CASE("scale: no statement of a day with lol reads a whole table", "[store]"
         statements = seen.work();
     }
     check_plans(db, statements);
-    // SQLite picks otherwise once it knows the tables (PRAGMA optimize, at every close).
+    // SQLite picks otherwise once it knows the tables (PRAGMA optimize, in the daily maintenance).
     REQUIRE(db.exec("ANALYZE"));
     check_plans(db, statements);
 }
@@ -241,7 +241,7 @@ TEST_CASE("scale: 5,000 sessions and 600,000 rows: what a turn asks stays small"
     const FakeClock clock;
     auto db = Db::open(dir.path() / "lol.db").value();
     fill(db, clock.at(), 5'000, 100, 20);
-    REQUIRE(db.exec("PRAGMA optimize"));
+    REQUIRE(db.exec("PRAGMA optimize = 0x10002")); // as store/maintenance.cpp does
 
     // In steps of SQLite's machine: the same on any computer, however busy. A thousand of them
     // are about 0.1 ms.

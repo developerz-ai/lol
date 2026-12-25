@@ -8,8 +8,10 @@
 # Pull requests and pushes to main that touch what goes into the binary, or its size budget, run
 # the `build` job alone: a broken or oversized release build shows before a tag, and main's run
 # warms the vcpkg cache a tag restores. Only a tag signs and publishes; no other run reaches the key or a write token.
-# A tag restores compiled objects and vcpkg packages from main's cache, so whatever a job on main runs
-# is trusted with the release: accepted, for a build of minutes. A pull request's cache reaches neither.
+# A tag restores compiled objects, vcpkg's clone and its packages from main's cache, from entries that
+# this workflow's own runs on main save: accepted, for a build of minutes. No other workflow saves under
+# one of their names (scripts/workflows.test.ts): not ci.yml, whose jobs on main run what a merged pull
+# request compiled (warm.yml). A pull request's own cache reaches neither.
 # A tag is graded first (preflight: the release skill's preconditions), before anything is built.
 # On a pull request and on main the memory budgets are graded on the musl binary too (budgets).
 # Spec: docs/idea/11-release-and-site.md. Secret: LOL_RELEASE_SIGNING_KEY (Ed25519 private PEM).
@@ -233,18 +235,19 @@ jobs:
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
-          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
-          restore-keys: vcpkg-clone-macos-
-      # ci.yml's macos job fills the same two: the same compiler, the same triplet.
+          key: vcpkg-clone-dist-macos-${{ steps.keys.outputs.baseline }}
+          restore-keys: vcpkg-clone-dist-macos-
+      # Not ci.yml's macos job's, though it builds the same: that one runs what a merged pull request
+      # compiled, and a release takes nothing from it.
       - name: Restore vcpkg packages
         id: vcpkg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
+          key: vcpkg-dist-macos-${{ steps.tools.outputs.llvm }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/triplets/arm64-osx.cmake') }}
           restore-keys: |
-            vcpkg-macos-${{ steps.tools.outputs.llvm }}-
-            vcpkg-macos-
+            vcpkg-dist-macos-${{ steps.tools.outputs.llvm }}-
+            vcpkg-dist-macos-
       - name: Restore ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -269,7 +272,7 @@ jobs:
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
-          key: vcpkg-clone-macos-${{ steps.keys.outputs.baseline }}
+          key: vcpkg-clone-dist-macos-${{ steps.keys.outputs.baseline }}
       - name: Save vcpkg packages
         if: success() && !startsWith(github.ref, 'refs/tags/') && steps.vcpkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -4,6 +4,7 @@
 #include "lol/agent/failover.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/repeat.hpp"
+#include "lol/provider/quirks.hpp"
 #include "lol/tools/todo_list.hpp"
 
 #include <boost/json/serialize.hpp>
@@ -316,10 +317,8 @@ bool has_reading(const provider::Messages& history) {
 
 std::chrono::minutes cache_life(const provider::Messages& history) {
     const auto at = last_reading(history);
-    const auto u = at < history.size() ? history[at].usage : provider::Usage{};
-    const bool five_minutes = u.cache_write > u.cache_write_hour;
-    return !five_minutes && u.cache_read + u.cache_write > 0 ? std::chrono::hours{1}
-                                                             : std::chrono::minutes{5};
+    return at < history.size() ? provider::cache_life(history[at].model, history[at].usage)
+                               : std::chrono::minutes{5};
 }
 
 double token_density(const provider::Messages& history, std::int64_t prefix) {

@@ -121,9 +121,14 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     let gone = false;
     channel.on('data', (bytes: Buffer) => {
       if (gone) return;
-      child.stdin.write(bytes);
+      let flushed: number | Promise<number>;
+      try {
+        child.stdin.write(bytes);
+        flushed = child.stdin.flush();
+      } catch {
+        return; // the program has ended and wants no input: as a real one, that is no error
+      }
       // As a real one: while the program does not read, no more is taken in.
-      const flushed = child.stdin.flush();
       if (!(flushed instanceof Promise)) return;
       channel.pause();
       void flushed.catch(() => undefined).then(() => channel.resume());

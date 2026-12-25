@@ -44,7 +44,8 @@ jobs:
 
   # An artifact of the PR's run becomes the cache entry its leg restores: the same path, main's key.
   # What a PR of this repository compiled is as trusted as the PR: who may push a branch here may push
-  # to main. No release is built from these: release.yml has objects of its own.
+  # to main. ci.yml's jobs on main run it; a release restores nothing that one of them, or this one,
+  # saves: release.yml's cache names are its own (scripts/workflows.test.ts).
   carry:
     needs: plan
     if: needs.plan.outputs.carry != '[]'

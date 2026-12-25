@@ -2,6 +2,7 @@
 
 #include "lol/app/log.hpp"
 #include "lol/config/scratchpad.hpp"
+#include "lol/os/fd.hpp"
 #include "lol/os/process.hpp"
 
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include <format>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace lol::app {
 
@@ -242,19 +244,16 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
     // With stdin, stdout or stderr closed, pipe2 hands out 0..2: the child's /dev/null
     // redirect would then overwrite its read end, and lol's own prints would land in the write
     // end. Both ends move above the standard descriptors first.
-    std::array<int, 2> fds{-1, -1};
+    std::array<os::Fd, 2> ends;
     for (std::size_t i = 0; i < raw.size(); ++i) {
-        fds[i] = ::fcntl(raw[i], F_DUPFD_CLOEXEC, 3);
+        ends[i] = os::Fd(::fcntl(raw[i], F_DUPFD_CLOEXEC, 3));
     }
     const int dup_errno = errno;
-    ::close(raw[0]);
-    ::close(raw[1]);
-    if (fds[0] < 0 || fds[1] < 0) {
-        for (const int fd : fds) {
-            if (fd >= 0) {
-                ::close(fd);
-            }
-        }
+    for (const int low : raw) {
+        const os::Fd gone(low); // before the fork: the child must hold no write end of the pipe
+    }
+    auto& [read_end, write_end] = ends;
+    if (!read_end || !write_end) {
         errno = dup_errno;
         return std::unexpected(errno_text("guard pipe"));
     }
@@ -272,29 +271,22 @@ std::expected<ProcessGuard, std::string> ProcessGuard::start(std::chrono::millis
     ::pthread_sigmask(SIG_BLOCK, &all, &was);
     const pid_t pid = ::fork();
     if (pid == 0) {
-        ::close(fds[1]);
-        guard_main(fds[0], grace.count(), terminal ? &*terminal : nullptr, was);
+        write_end.reset();
+        guard_main(read_end.get(), grace.count(), terminal ? &*terminal : nullptr, was);
     }
     ::pthread_sigmask(SIG_SETMASK, &was, nullptr);
     if (pid < 0) {
-        const auto err = errno_text("guard fork");
-        ::close(fds[0]);
-        ::close(fds[1]);
-        return std::unexpected(err);
+        return std::unexpected(errno_text("guard fork"));
     }
-    ::close(fds[0]);
-    return ProcessGuard(pid, fds[1]);
+    return ProcessGuard(pid, std::move(write_end));
 }
 
-ProcessGuard::ProcessGuard(ProcessGuard&& other) noexcept : pid_(other.pid_), fd_(other.fd_) {
-    other.pid_ = -1;
-    other.fd_ = -1;
+ProcessGuard::ProcessGuard(ProcessGuard&& other) noexcept
+    : pid_(std::exchange(other.pid_, -1)), pipe_(std::move(other.pipe_)) {
 }
 
 ProcessGuard::~ProcessGuard() {
-    if (fd_ >= 0) {
-        ::close(fd_); // EOF: the guard cleans up what is still listed and exits
-    }
+    pipe_.reset(); // EOF: the guard cleans up what is still listed and exits
     if (pid_ > 0) {
         int status = 0;
         while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
@@ -336,7 +328,7 @@ std::expected<void, std::string> ProcessGuard::send(char op, pid_t pgid) {
 
 std::expected<void, std::string> ProcessGuard::write_line(const std::string& msg) {
     const std::scoped_lock lock(mutex_);
-    const ssize_t n = ::write(fd_, msg.data(), msg.size()); // <= PIPE_BUF: atomic
+    const ssize_t n = ::write(pipe_.get(), msg.data(), msg.size()); // <= PIPE_BUF: atomic
     if (n != static_cast<ssize_t>(msg.size())) {
         return std::unexpected(errno_text("guard write"));
     }

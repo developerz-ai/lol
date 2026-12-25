@@ -696,6 +696,7 @@ TEST_CASE("grep: a character is one, whatever its bytes, by either engine", "[to
     (void)put(h.dir, "a.txt", "f\u00e9o\nfoo\nf\u2014o\n");
     (void)put(h.dir, "b.txt", "\u043f\u0440\u0438\u0432\u0435\u0442 \u041c\u0418\u0420\n");
     (void)put(h.dir, "c.txt", std::string("caf\u00e9 \U0001F600 na\u00efve x\xFFy\n"));
+    (void)put(h.dir, "d.txt", "fo\nf\u00e9\u00e9o\n");
     const std::vector<std::array<std::string, 2>> cases{
         {"f.o", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
         {"f[^x]o", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
@@ -704,7 +705,13 @@ TEST_CASE("grep: a character is one, whatever its bytes, by either engine", "[to
         {"f[\\w]o", "a.txt\n1:f\u00e9o\n2:foo"},
         {"^.{3}$", "a.txt\n1:f\u00e9o\n2:foo\n3:f\u2014o"},
         {"f[\u00e8-\u00ea]o", "a.txt\n1:f\u00e9o"},
-        {"^f\u00e9?o{1}$", "a.txt\n1:f\u00e9o"},
+        // A quantifier is for the character, on a line of ASCII as well.
+        {"^f\u00e9?o$", "a.txt\n1:f\u00e9o\n\nd.txt\n1:fo"},
+        {"^f\u00e9*o$", "a.txt\n1:f\u00e9o\n\nd.txt\n1:fo\n2:f\u00e9\u00e9o"},
+        {"^f\u00e9+o$", "a.txt\n1:f\u00e9o\n\nd.txt\n2:f\u00e9\u00e9o"},
+        {"^f\u00e9{0,1}o$", "a.txt\n1:f\u00e9o\n\nd.txt\n1:fo"},
+        {"^f\u00e9{2}o$", "d.txt\n2:f\u00e9\u00e9o"},
+        {"^f[\u00e9]?o$", "a.txt\n1:f\u00e9o\n\nd.txt\n1:fo"},
         {"caf\\b", "no matches"},
         {"\\bcaf\u00e9\\b", "c.txt\n1:caf\u00e9 \U0001F600 na\u00efve x\xFFy"},
         {"^[\u0430-\u044f]+ [\u0410-\u042f]{3}$",

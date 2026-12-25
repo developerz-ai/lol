@@ -771,6 +771,17 @@ TEST_CASE("edit: a regex takes a character whole, whatever its bytes", "[tools][
     CHECK(slurp(h.dir, "a.txt") == "tea\u00e9 \u2014 [na\u00ef|na\u00efve]\r\nteae\r\n");
     CHECK_FALSE(regex("[^\\x00-\\x7f]", "?").is_error);
     CHECK(slurp(h.dir, "a.txt") == "tea? ? [na?|na?ve]\r\nteae\r\n");
+    // A quantifier is for the character, in a file of ASCII as well.
+    const auto ascii = put(h.dir, "b.txt", "cafs cafe\n");
+    const auto r2 = h.call(
+        lol::tools::edit_tool(),
+        json::object{
+            {"path", ascii.string()},
+            {"edits",
+             json::array{json::object{{"old", "caf\u00e9?s"}, {"new", "bars"}, {"regex", true}}}}});
+    INFO(r2.content);
+    CHECK_FALSE(r2.is_error);
+    CHECK(slurp(h.dir, "b.txt") == "bars cafe\n");
 }
 
 TEST_CASE("edit: CRLF file keeps CRLF, BOM kept, untouched lines byte-identical", "[tools][edit]") {
