@@ -28,11 +28,12 @@ std::chrono::seconds patience() {
 // it by throwing.
 class PicksScreen::Shown {
 public:
-    Shown(PicksScreen& screen, std::vector<ui::Pick> picks) : screen_(screen) {
+    Shown(PicksScreen& screen, std::vector<ui::Pick> picks, bool waits) : screen_(screen) {
         {
             const std::scoped_lock lock(screen_.mutex_);
             screen_.form_.emplace(std::move(picks));
             screen_.begun_ = screen_.typing_;
+            screen_.waits_ = waits;
             screen_.wait_again_locked();
         }
         screen_.deps_.changed();
@@ -55,7 +56,8 @@ public:
     [[nodiscard]] std::optional<std::vector<ui::Pick>> settled() const {
         const std::scoped_lock lock(screen_.mutex_);
         const auto& form = screen_.form_;
-        if (!form || (!form->accepted() && std::chrono::steady_clock::now() < screen_.until_)) {
+        const auto& until = screen_.until_;
+        if (!form || (!form->accepted() && (!until || std::chrono::steady_clock::now() < *until))) {
             return std::nullopt;
         }
         return form->picks();
@@ -66,18 +68,19 @@ private:
 };
 
 void PicksScreen::wait_again_locked() {
-    until_ = std::chrono::steady_clock::now() + patience();
+    until_ = waits_ ? std::nullopt : std::optional{std::chrono::steady_clock::now() + patience()};
+    until_by_clock_ = std::chrono::system_clock::now() + patience();
 }
 
 boost::asio::awaitable<std::vector<agent::Decision>>
-PicksScreen::ask(std::vector<agent::Question> questions) {
+PicksScreen::ask(std::vector<agent::Question> questions, bool waits) {
     std::vector<ui::Pick> picks;
     for (const auto& q : questions) {
         picks.push_back(
             {.question = deps_.clean(q.text), .options = {}, .why = deps_.clean(q.why)});
         std::ranges::transform(q.options, std::back_inserter(picks.back().options), deps_.clean);
     }
-    const Shown shown(*this, std::move(picks));
+    const Shown shown(*this, std::move(picks), waits);
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
     for (;;) {
         if (const auto settled = shown.settled()) {
@@ -109,14 +112,25 @@ bool PicksScreen::key(ui::PicksKey key) {
     return true;
 }
 
-bool PicksScreen::answer(const std::string& line) {
+bool PicksScreen::answer(const std::string& line, bool elsewhere) {
     {
         const std::scoped_lock lock(mutex_);
-        if (!form_ || std::exchange(begun_, false)) {
+        if (!form_ || (!elsewhere && std::exchange(begun_, false))) {
             return false;
         }
         form_->answer(line);
         wait_again_locked();
+    }
+    deps_.changed();
+    return true;
+}
+
+bool PicksScreen::choose(std::span<const std::size_t> options) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!form_ || !form_->choose(options)) {
+            return false;
+        }
     }
     deps_.changed();
     return true;
@@ -136,13 +150,29 @@ std::size_t PicksScreen::waiting() const {
     return form_ ? form_->picks().size() : 0;
 }
 
+std::optional<PicksScreen::Open> PicksScreen::open() const {
+    const std::scoped_lock lock(mutex_);
+    if (!form_) {
+        return std::nullopt;
+    }
+    Open out;
+    for (const auto& pick : form_->picks()) {
+        out.questions.push_back({.text = pick.question, .options = pick.options, .why = pick.why});
+    }
+    if (until_) {
+        out.until = until_by_clock_;
+    }
+    return out;
+}
+
 std::vector<std::string> PicksScreen::render(std::size_t width, const ui::Style& style) const {
     const std::scoped_lock lock(mutex_);
     if (!form_) {
         return {};
     }
-    const auto left =
-        std::chrono::ceil<std::chrono::seconds>(until_ - std::chrono::steady_clock::now());
+    const auto left = until_.transform([](auto until) {
+        return std::chrono::ceil<std::chrono::seconds>(until - std::chrono::steady_clock::now());
+    });
     return form_->render(width, left, style);
 }
 

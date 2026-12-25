@@ -49,6 +49,72 @@ std::string all_widths(const RunView& run, const Style& style) {
 
 } // namespace
 
+TEST_CASE("ui status: the live spinner advances without new tokens", "[ui]") {
+    constexpr std::chrono::steady_clock::time_point start{};
+    for (const auto& run : {RunView{}, sample_run()}) {
+        const auto first = run_rows(run, 80, Style{}, start);
+        CHECK(first.back().starts_with("⠋"));
+        CHECK(run_rows(run, 80, Style{}, start + 99ms) == first);
+        CHECK(run_rows(run, 80, Style{}, start + 100ms).back().starts_with("⠙"));
+        CHECK(run_rows(run, 80, Style{}, start + 1s) == first);
+        CHECK_FALSE(run_rows(run, 80, Style{}).back().contains("⠋"));
+        for (std::size_t w = 0; w <= 100; ++w) {
+            const auto rows = run_rows(run, w, Style{.color = true}, start);
+            CHECK(text::width(rows.back()) <= w);
+        }
+    }
+}
+
+TEST_CASE("ui status: the spinner stands still while nothing works", "[ui]") {
+    constexpr std::chrono::steady_clock::time_point start{};
+    auto parked = sample_run();
+    parked.resumes_at = "14:05";
+    parked.stalled = true;
+    auto down = sample_run();
+    down.waits_for = "openrouter since 14:05";
+    CHECK(run_rows(down, 100, Style{}, start).back().starts_with("⠋")); // others still work
+    down.stalled = true;
+    for (const auto& run : {parked, down}) {
+        CHECK(run_rows(run, 100, Style{}, start) == run_rows(run, 100, Style{}));
+        CHECK(run_rows(run, 100, Style{}, start + 100ms) == run_rows(run, 100, Style{}));
+    }
+}
+
+TEST_CASE("ui status: one cell of the live rows moves, and nothing else", "[ui]") {
+    constexpr std::chrono::steady_clock::time_point start{};
+    const auto run = sample_run();
+    const auto before = run_rows(run, 100, Style{}, start);
+    const auto after = run_rows(run, 100, Style{}, start + 100ms);
+    REQUIRE(before.size() == 2);
+    REQUIRE(after.size() == 2);
+    CHECK(before[0] == after[0]); // the flight map
+    const auto cell = std::string_view{"⠋"}.size();
+    CHECK(before[1].substr(cell) == after[1].substr(cell));
+    CHECK(text::width(before[1].substr(0, cell)) == 1);
+}
+
+TEST_CASE("ui status: the effort stands after the models, when there is one", "[ui]") {
+    RunView run;
+    run.models = {"gpt-6.3-astra"};
+    const auto without = status_line(run, 100, Style{});
+    CHECK_FALSE(without.contains('('));
+    run.effort = "high";
+    CHECK(status_line(run, 100, Style{}) == " gpt-6.3-astra (high) · 0s · ETA ? · 0 tok");
+    CHECK(idle_line(run, 100, Style{}) == " gpt-6.3-astra (high) · 0 tok");
+    run.models = {"gpt-6.3-astra", "glm", "glm"};
+    CHECK(idle_line(run, 100, Style{}) == " gpt-6.3-astra + glm (high) · 0 tok");
+    run.models.clear(); // no model, nothing it is the effort of
+    CHECK(idle_line(run, 100, Style{}) == " 0 tok");
+    auto mapped = sample_run();
+    mapped.effort = "high";
+    CHECK_FALSE(flight_map(mapped, 200, Style{}).contains("high"));
+    CHECK_FALSE(paused_line("g", 200, Style{}).contains("high"));
+    for (std::size_t w = 0; w <= 120; ++w) {
+        CHECK(text::width(status_line(mapped, w, Style{.color = true})) <= w);
+        CHECK(text::width(idle_line(mapped, w, Style{.color = true})) <= w);
+    }
+}
+
 TEST_CASE("ui status: nothing known yet shows ? and no money", "[ui]") {
     RunView run;
     run.goal = "fix the flaky test";
@@ -56,6 +122,12 @@ TEST_CASE("ui status: nothing known yet shows ? and no money", "[ui]") {
     CHECK(line == " fix the flaky test · 0s · ETA ? · 0 tok");
     CHECK(line.find('$') == std::string::npos);   // unpriced: blank, never $0
     CHECK(flight_map(run, 100, Style{}).empty()); // no stages, no flight map
+}
+
+TEST_CASE("ui status: a plain line has no ETA, not even an unknown one", "[ui]") {
+    const RunView line{.goal = "what is here?", .plain = true, .tokens = 12'000};
+    CHECK_FALSE(status_line(line, 200, Style{}).contains("ETA"));
+    CHECK(status_line(RunView{.goal = "a run"}, 200, Style{}).contains("ETA ?"));
 }
 
 TEST_CASE("ui status: golden rows at 200/100/60/30 columns, plain and coloured", "[ui]") {

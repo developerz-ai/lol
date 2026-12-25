@@ -116,6 +116,7 @@ void append_message(std::vector<WireTurn>& turns,
 
 std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
     constexpr std::int64_t kMinBudget = 1024;
+    constexpr std::int64_t kHigh = 24576;
     std::int64_t budget = 0;
     switch (reasoning) {
     case Reasoning::low:
@@ -125,7 +126,14 @@ std::int64_t thinking_budget(Reasoning reasoning, std::int64_t max_tokens) {
         budget = 8192;
         break;
     case Reasoning::high:
-        budget = 24576;
+        budget = kHigh;
+        break;
+    case Reasoning::xhigh: // of 32k: more than `high`, with room for a long edit
+        budget =
+            std::max(kHigh, max_tokens / 6 * 5); // never less than `high`, of a short reply too
+        break;
+    case Reasoning::max:
+        budget = std::max(kHigh, max_tokens / 8 * 7);
         break;
     case Reasoning::off:
         return 0;
@@ -202,7 +210,8 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
     // other model thinks at its own level unless told one, so it is told the least.
     const bool least =
         request.reasoning == Reasoning::off && request.reasons && !detail::is_claude(model);
-    const auto reasoning = least ? Reasoning::low : request.reasoning;
+    const auto most = endpoint.quirks.over_high ? Reasoning::max : Reasoning::high;
+    const auto reasoning = least ? Reasoning::low : std::min(request.reasoning, most);
     if (thinking_form(endpoint, request) == ThinkingForm::adaptive) {
         if (const auto level = detail::effort(reasoning); !level.empty()) {
             body["thinking"] = {{"type", "adaptive"}};
@@ -215,7 +224,7 @@ net::Request encode_anthropic(const Endpoint& endpoint, const Request& request) 
         body["thinking"] = {{"type", "enabled"}, {"budget_tokens", budget}};
     }
 
-    detail::add_routing(body, endpoint);
+    detail::add_routing(body, endpoint, request.model);
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/messages"),
                              body,

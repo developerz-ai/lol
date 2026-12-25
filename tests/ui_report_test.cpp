@@ -14,6 +14,11 @@ TEST_CASE("ui report: empty sections are left out", "[ui]") {
     CHECK(render_report(r, 80, Style{}) == V{"done · 3m · 0 tok"});
 }
 
+TEST_CASE("ui report: an answer ends in one line", "[ui]") {
+    const Report r{.elapsed = 24s, .tokens = 31'000};
+    CHECK(render_report(r, 100, Style{}) == std::vector<std::string>{"done · 24s · 31k tok"});
+}
+
 TEST_CASE("ui report: the done report", "[ui]") {
     Report r;
     r.elapsed = 41min;
@@ -107,4 +112,25 @@ TEST_CASE("ui report: what nobody kept of the run has a row of its own", "[ui]")
           V{"unknown   what it changed under an older lol · what it cost before",
             "deferred  the docs",
             "done · 0s · 0 tok"});
+}
+
+TEST_CASE("ui report: what stands under a row of an item stands in from it, broken too", "[ui]") {
+    Report r;
+    r.unknown = {"nobody knows of these, however long the why is:\n  make test ARGS=1 "
+                 "ARGS=2 (exit 0)\n  make lint (exit 2)",
+                 "make docs"};
+    CHECK(render_report(r, 200, Style{}) ==
+          V{"unknown   nobody knows of these, however long the why is:",
+            "            make test ARGS=1 ARGS=2 (exit 0)",
+            "            make lint (exit 2)",
+            "          make docs",
+            "done · 0s · 0 tok"});
+    CHECK(render_report(r, 34, Style{}) == V{"unknown",
+                                             "  nobody knows of these, however",
+                                             "  long the why is:",
+                                             "    make test ARGS=1 ARGS=2 (exit",
+                                             "      0)",
+                                             "    make lint (exit 2)",
+                                             "  make docs",
+                                             "done · 0s · 0 tok"});
 }

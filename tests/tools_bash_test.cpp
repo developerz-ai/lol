@@ -17,11 +17,14 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/use_future.hpp>
+#include <boost/system/system_error.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -29,7 +32,10 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -608,6 +614,288 @@ TEST_CASE("a job moved to the background names a log only when it has one",
         const auto [reply, note] = note_of(std::move(args));
         CHECK(reply.contains("no log: the output is binary"));
         CHECK(note.contains("no log: the output is binary"));
+    }
+}
+
+namespace {
+
+// The user at the keyboard while a call runs; type() from any thread.
+class Typist {
+public:
+    lol::tools::UserLines lines() {
+        return {.waiting =
+                    [this] {
+                        const bool yes =
+                            typed_ && (taken_back_after_ < 0 || seen_ < taken_back_after_);
+                        seen_ += yes ? 1 : 0;
+                        return yes;
+                    },
+                .listen = [this](std::function<void()> wake) -> std::shared_ptr<void> {
+                    auto hold = std::make_shared<std::function<void()>>(std::move(wake));
+                    const std::scoped_lock lock(mutex_);
+                    wake_ = hold;
+                    return hold;
+                }};
+    }
+
+    void type() {
+        typed_ = true;
+        std::shared_ptr<std::function<void()>> wake;
+        {
+            const std::scoped_lock lock(mutex_);
+            wake = wake_.lock();
+        }
+        if (wake) {
+            (*wake)();
+        }
+    }
+
+    // As `↑` does: gone once it was seen so often.
+    void take_back_after(int seen) { taken_back_after_ = seen; }
+
+    // How often somebody asked and heard that a line waits.
+    [[nodiscard]] int seen() const { return seen_; }
+
+private:
+    std::mutex mutex_;
+    std::weak_ptr<std::function<void()>> wake_;
+    std::atomic<bool> typed_ = false;
+    std::atomic<int> seen_ = 0;
+    std::atomic<int> taken_back_after_ = -1;
+};
+
+constexpr milliseconds kNeverInATest = std::chrono::minutes(10);
+
+} // namespace
+
+TEST_CASE("a line the user types ends the wait for a foreground command, not the command",
+          "[tools][bash][concurrency]") {
+    // Two lines sat unread for 196 s behind a gate, until the user hit Esc.
+    lol::test::ToolHarness h;
+    h.services.bash.line_grace = milliseconds(100);
+    Typist user;
+    h.user = user.lines();
+    lol::test::TalkPipe gate(h.dir);
+    auto args =
+        cmd(std::format("echo started; touch up; read -r _ < '{}'; echo late", gate.path()));
+    const bool until = GENERATE(false, true);
+    if (until) {
+        args["until"] = "late";
+    }
+    const auto call = start_printed(h, std::move(args));
+    SECTION("while it runs") {
+        CHECK_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(20)));
+        std::jthread([&user] { user.type(); }).join(); // on its own thread, as the REPL posts
+    }
+    SECTION("before the call first looks") {
+        user.type();
+    }
+    const auto typed = std::chrono::steady_clock::now();
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    CHECK(std::chrono::steady_clock::now() - typed >= h.services.bash.line_grace);
+    const auto r = call->result.get();
+    INFO(r.content);
+    CHECK_FALSE(r.is_error);
+    CHECK(r.let_go);
+    CHECK(r.content.starts_with(
+        "the user wrote to you, so this went to the background as bg_1 (pgid "));
+    CHECK(r.content.ends_with(std::format("), not killed; a reminder arrives {}when it exits. Read "
+                                          "their line now.\noutput so far:\nstarted",
+                                          until ? "when a line matches `until`, and " : "")));
+    REQUIRE(h.tasks.running() == 1);
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return h.tasks.running() == 0; }));
+    const auto notes = h.agent.reminders->drain();
+    REQUIRE(notes.size() == (until ? 2 : 1));
+    CHECK(notes.back().contains("exited=0"));
+    CHECK(notes.back().contains("started\nlate"));
+}
+
+TEST_CASE("a command that ends soon after the user's line answers as ever",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.line_grace = kNeverInATest;
+    Typist user;
+    h.user = user.lines();
+    SECTION("the line comes while it runs") {
+        lol::test::TalkPipe gate(h.dir);
+        const auto call = start_printed(
+            h, cmd(std::format("touch up; read -r _ < '{}'; echo late", gate.path())));
+        user.type();
+        REQUIRE(lol::test::run_until(h.io, [&] { return user.seen() > 0; }));
+        CHECK_FALSE(call->done());
+        REQUIRE(gate.say("\n"));
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        const auto r = call->result.get();
+        CHECK(r.content.starts_with("exit=0 ("));
+        CHECK(r.content.ends_with("\nlate"));
+        CHECK_FALSE(r.let_go);
+    }
+    SECTION("the line waits before it starts") {
+        user.type();
+        CHECK(h.call(bash_tool(), cmd("echo quick")).content.ends_with("\nquick"));
+    }
+    CHECK(h.tasks.list().empty());
+}
+
+TEST_CASE("a line the user takes back leaves the command where it is",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.line_grace = milliseconds(1);
+    Typist user;
+    user.take_back_after(1);
+    h.user = user.lines();
+    lol::test::TalkPipe gate(h.dir);
+    const auto call = h.start(bash_tool(), cmd(std::format("read -r _ < '{}'", gate.path())));
+    user.type();
+    CHECK_FALSE(lol::test::run_until(h.io, [&] { return call->done(); }, milliseconds(50)));
+    CHECK(user.seen() == 1);
+    REQUIRE(gate.say("\n"));
+    REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+    CHECK(call->result.get().content.starts_with("exit=0"));
+}
+
+TEST_CASE("a line typed at any moment of a wait is never missed", "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.line_grace = milliseconds(1);
+    for (int i = 0; i < 12; ++i) {
+        Typist user;
+        h.user = user.lines();
+        const auto call = h.start(bash_tool(), cmd("exec sleep 30"));
+        const std::jthread typing([&user, i] {
+            std::this_thread::sleep_for(std::chrono::microseconds(700 * i));
+            user.type();
+        });
+        REQUIRE(lol::test::run_until(h.io, [&] { return call->done(); }));
+        CHECK(call->result.get().content.starts_with("the user wrote to you"));
+    }
+}
+
+TEST_CASE("an Esc while a command has its last moments after a line kills it as ever",
+          "[tools][bash][concurrency]") {
+    lol::test::ToolHarness h;
+    h.services.bash.line_grace = kNeverInATest;
+    Typist user;
+    h.user = user.lines();
+    pid_t pgid = 0;
+    h.services.on_spawn = [&](pid_t g, std::string_view) {
+        pgid = g;
+        return std::uint64_t{1};
+    };
+    const auto tool = bash_tool();
+    auto ctx = h.ctx();
+    const auto args = cmd("sleep 30 & sleep 30");
+    asio::cancellation_signal esc;
+    auto call = asio::co_spawn(
+        h.io, tool.run(args, ctx), asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    user.type();
+    REQUIRE(lol::test::run_until(h.io, [&] { return pgid != 0 && user.seen() > 0; }));
+    esc.emit(asio::cancellation_type::terminal);
+    REQUIRE(lol::test::run_until(
+        h.io, [&] { return call.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
+    CHECK_THROWS_AS(call.get(), boost::system::system_error);
+    CHECK(lol::test::run_until(
+        h.io, [&] { return group_members(pgid).empty() && zombie_children().empty(); }));
+    CHECK(h.tasks.list().empty());
+}
+
+TEST_CASE("a line the user types ends the wait for a slot of the heavy queue",
+          "[tools][bash][concurrency]") {
+    // A queue that is full, free or broken, and knows whether somebody still stands in it.
+    struct Queue final : HeavyGate {
+        enum class Is : std::uint8_t { full, free, broken };
+
+        Is is = Is::full;
+        int standing = 0;
+
+        boost::asio::awaitable<std::expected<std::unique_ptr<HeavyLease>, std::string>>
+        acquire(std::string) override {
+            struct Place {
+                int& n;
+
+                explicit Place(int& count) : n(count) { ++n; }
+
+                Place(const Place&) = delete;
+                Place& operator=(const Place&) = delete;
+                Place(Place&&) = delete;
+                Place& operator=(Place&&) = delete;
+
+                ~Place() { --n; }
+            } const place(standing);
+
+            if (is == Is::broken) {
+                throw std::runtime_error("the ledger is gone");
+            }
+            if (is == Is::full) {
+                asio::steady_timer never(co_await asio::this_coro::executor, kNeverInATest);
+                co_await never.async_wait(asio::use_awaitable);
+            }
+            co_return std::make_unique<HeavyLease>();
+        }
+    } queue;
+
+    lol::test::ToolHarness h;
+    h.services.heavy = &queue;
+    h.services.bash.line_grace = kNeverInATest;
+    Typist user;
+    h.user = user.lines();
+    const auto tool = bash_tool();
+    auto ctx = h.ctx();
+    const auto args = cmd("touch ran; make -q nothing >/dev/null 2>&1 || true");
+    asio::cancellation_signal esc;
+    const auto start = [&] {
+        return asio::co_spawn(
+            h.io, tool.run(args, ctx), asio::bind_cancellation_slot(esc.slot(), asio::use_future));
+    };
+    const auto over = [&h](std::future<ToolResult>& call) {
+        return lol::test::run_until(h.io, [&call] {
+            return call.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+    };
+    const auto gave_up = [&](std::future<ToolResult>& call) {
+        REQUIRE(over(call));
+        const auto r = call.get();
+        INFO(r.content);
+        CHECK(r.is_error);
+        CHECK(r.let_go);
+        CHECK(r.content.starts_with("not started: the user wrote to you"));
+        CHECK(r.waited > milliseconds(0));
+        CHECK(queue.standing == 0);
+        CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
+    };
+    SECTION("typed while it waits") {
+        auto call = start();
+        REQUIRE(lol::test::run_until(h.io, [&] { return queue.standing == 1; }));
+        std::jthread([&user] { user.type(); }).join();
+        gave_up(call);
+    }
+    SECTION("typed before") {
+        user.type();
+        auto call = start();
+        gave_up(call);
+    }
+    SECTION("typed before, and a slot is free") {
+        queue.is = Queue::Is::free;
+        user.type();
+        auto call = start();
+        REQUIRE(over(call));
+        CHECK(call.get().content.starts_with("exit=0"));
+        CHECK(std::filesystem::exists(h.dir / "ran"));
+    }
+    SECTION("an Esc") {
+        auto call = start();
+        REQUIRE(lol::test::run_until(h.io, [&] { return queue.standing == 1; }));
+        esc.emit(asio::cancellation_type::terminal);
+        REQUIRE(over(call));
+        CHECK_THROWS_AS(call.get(), boost::system::system_error);
+        CHECK(queue.standing == 0);
+        CHECK_FALSE(std::filesystem::exists(h.dir / "ran"));
+    }
+    SECTION("nobody types, and the queue fails") {
+        queue.is = Queue::Is::broken;
+        auto call = start();
+        REQUIRE(over(call));
+        CHECK_THROWS_AS(call.get(), std::runtime_error);
     }
 }
 
@@ -1550,6 +1838,58 @@ TEST_CASE("heavy: words in arguments never make a command heavy", "[tools][bash]
                               "npx cypress verify"}) {
         INFO(light);
         CHECK(weigh(light, {}) == Weight::light);
+    }
+}
+
+TEST_CASE("heavy: a program that only answers a question does none of its work", "[tools][bash]") {
+    for (const auto* asks : {"ninja -C build/debug -t commands lol_tests",
+                             "ninja -n",
+                             "make -n test",
+                             "make --dry-run",
+                             "ctest --test-dir build -N",
+                             "ctest --show-only=json-v1",
+                             "cargo --version",
+                             "cmake --version",
+                             "python -m pytest --collect-only -q",
+                             "gradle -v",
+                             "bin/check --help",
+                             "bin/test -h 2>&1"}) {
+        INFO(asks);
+        CHECK(weigh(asks, {}) == Weight::light);
+    }
+    for (const auto* works : {"cmake --build build -t lol", // a target
+                              "ninja -C build lol_tests",
+                              "make -j8 test",
+                              "npm test -- -n",
+                              "./integration-test.sh -h db.local", // a host
+                              "./build.sh --version 1.2",
+                              "./build.sh --version=1.2",
+                              "bin/test -R --help", // a test's name
+                              "pytest -k --version",
+                              "tsc -b -v", // verbose there, no version
+                              "npx tsc --build packages/a -v",
+                              "ninja test > -n"}) {
+        INFO(works);
+        CHECK(weigh(works, {}) != Weight::light);
+    }
+    CHECK(weigh("npx tsc -v", {}) == Weight::light);
+}
+
+TEST_CASE("heavy: a question to the repo's gate is no gate", "[tools][bash]") {
+    const std::vector<std::string> gates{"bin/check", "cd web && ./all"};
+    for (const auto* asks :
+         {"bin/check --help", "bin/check -h | head -20", "nice bin/check --help"}) {
+        INFO(asks);
+        CHECK(weigh(asks, gates) == Weight::light);
+    }
+    for (const auto* works : {"bin/check",
+                              "bin/check src/a.cpp",
+                              "bin/check --help; bin/check",
+                              "bin/check --help && bash -c 'bin/check'",
+                              "bin/check -R --help",
+                              "cd web && ./all"}) {
+        INFO(works);
+        CHECK(weigh(works, gates) == Weight::heavy);
     }
 }
 

@@ -1,12 +1,15 @@
 #include "lol/app/json_events.hpp"
 
 #include "lol/simd/utf8.hpp"
+#include "lol/ui/pulse.hpp"
 #include "lol/ui/report.hpp"
+#include "lol/ui/status.hpp"
 
 #include <boost/json/object.hpp>
 #include <boost/json/serialize.hpp>
 #include <boost/json/value.hpp>
 
+#include <algorithm>
 #include <format>
 #include <utility>
 
@@ -24,10 +27,54 @@ json::value number_or_null(const std::optional<std::int64_t>& v) {
     return v ? json::value(*v) : json::value(nullptr);
 }
 
+// `done` as its fragments: `net merged (#12) · config green`.
+std::vector<std::string> fragments(std::string_view text) {
+    constexpr std::string_view kSeparator = " · ";
+    std::vector<std::string> out;
+    while (!text.empty()) {
+        const auto at = std::min(text.find(kSeparator), text.size());
+        if (at > 0) {
+            out.emplace_back(text.substr(0, at));
+        }
+        text.remove_prefix(std::min(at + kSeparator.size(), text.size()));
+    }
+    return out;
+}
+
+std::int64_t seconds_of(std::chrono::seconds s) {
+    return s.count();
+}
+
 } // namespace
 
-JsonEvents::JsonEvents(Write write, Scrub scrub)
-    : write_(std::move(write)), scrub_(std::move(scrub)) {
+JsonEvents::Status status_of(const ui::RunView& view) {
+    return {.tokens = static_cast<std::int64_t>(view.tokens),
+            .tokens_subs = static_cast<std::int64_t>(view.tokens_subs),
+            .cost_usd = view.cost.usd,
+            .cost_estimated = view.cost.estimated,
+            .eta_s = view.eta.transform(seconds_of),
+            .eta_range_s = view.eta_range.transform(seconds_of),
+            .prs_merged = view.prs_merged,
+            .prs_opened = view.prs_opened,
+            .done_items = view.done,
+            .total_items = view.total};
+}
+
+JsonEvents::Pulse pulse_of(const ui::Pulse& pulse, const ui::PulseSnapshot& state) {
+    JsonEvents::Pulse e;
+    e.done = fragments(pulse.done);
+    e.now = fragments(pulse.now);
+    e.next = fragments(pulse.next);
+    e.eta_s = pulse.eta.transform(seconds_of);
+    e.eta_range_s = pulse.range.transform(seconds_of);
+    for (const auto& pr : state.prs) {
+        ++(pr.state == "merged" ? e.prs_merged : e.prs_open);
+    }
+    return e;
+}
+
+JsonEvents::JsonEvents(Write write, Scrub scrub, bool stamped)
+    : write_(std::move(write)), scrub_(std::move(scrub)), stamped_(stamped) {
 }
 
 std::string JsonEvents::clean(std::string_view s) const {
@@ -35,6 +82,11 @@ std::string JsonEvents::clean(std::string_view s) const {
 }
 
 void JsonEvents::emit(json::object&& event) {
+    if (stamped_) {
+        event["at"] = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    }
     // A model or a command can send any bytes, and a line that is not UTF-8 is not JSON.
     auto line = simd::valid_utf8(json::serialize(event));
     line += '\n';
@@ -188,7 +240,7 @@ void JsonEvents::notice(std::string_view text) {
     emit({{"t", "notice"}, {"text", clean(text)}});
 }
 
-void JsonEvents::ask(const std::vector<Question>& questions, std::string_view continue_with) {
+json::array JsonEvents::questions_of(const std::vector<Question>& questions) const {
     json::array list;
     for (const auto& q : questions) {
         json::object entry{{"q", clean(q.q)}, {"options", strings(q.options)}};
@@ -197,7 +249,45 @@ void JsonEvents::ask(const std::vector<Question>& questions, std::string_view co
         }
         list.emplace_back(std::move(entry));
     }
-    emit({{"t", "ask"}, {"questions", std::move(list)}, {"continue", clean(continue_with)}});
+    return list;
+}
+
+void JsonEvents::ask(const std::vector<Question>& questions, std::string_view continue_with) {
+    emit(
+        {{"t", "ask"}, {"questions", questions_of(questions)}, {"continue", clean(continue_with)}});
+}
+
+json::array JsonEvents::prs_of(const std::vector<ui::PrOutcome>& prs) const {
+    json::array list;
+    for (const auto& pr : prs) {
+        json::object one{{"number", pr.number}, {"state", pr.state}};
+        for (const auto& [name, value] :
+             {std::pair{"title", &pr.title}, {"repo", &pr.repo}, {"url", &pr.url}}) {
+            if (!value->empty()) {
+                one[name] = clean(*value);
+            }
+        }
+        list.push_back(std::move(one));
+    }
+    return list;
+}
+
+json::object JsonEvents::measured_of(const ui::Report& report) const {
+    json::object run{{"elapsed_s", report.elapsed.count()},
+                     {"tokens", report.tokens},
+                     {"tokens_subs", report.tokens_subs},
+                     {"cost_usd", number_or_null(report.cost.usd)},
+                     {"verified", strings(report.verified)},
+                     {"failed", strings(report.failed)},
+                     {"unknown", strings(report.unknown)},
+                     {"prs", prs_of(report.prs)}};
+    if (report.cost.estimated) {
+        run["cost_estimated"] = true;
+    }
+    if (!report.timings.empty()) {
+        run["timings"] = strings(report.timings);
+    }
+    return run;
 }
 
 void JsonEvents::done(int exit,
@@ -209,32 +299,7 @@ void JsonEvents::done(int exit,
         event["continue"] = clean(continue_with);
     }
     if (measured != nullptr) {
-        json::array prs;
-        for (const auto& pr : measured->prs) {
-            json::object one{{"number", pr.number}, {"state", pr.state}};
-            if (!pr.repo.empty()) {
-                one["repo"] = clean(pr.repo);
-            }
-            if (!pr.url.empty()) {
-                one["url"] = clean(pr.url);
-            }
-            prs.push_back(std::move(one));
-        }
-        json::object run{{"elapsed_s", measured->elapsed.count()},
-                         {"tokens", measured->tokens},
-                         {"tokens_subs", measured->tokens_subs},
-                         {"cost_usd", number_or_null(measured->cost.usd)},
-                         {"verified", strings(measured->verified)},
-                         {"failed", strings(measured->failed)},
-                         {"unknown", strings(measured->unknown)},
-                         {"prs", std::move(prs)}};
-        if (measured->cost.estimated) {
-            run["cost_estimated"] = true;
-        }
-        if (!measured->timings.empty()) {
-            run["timings"] = strings(measured->timings);
-        }
-        event["measured"] = std::move(run);
+        event["measured"] = measured_of(*measured);
     }
     emit(std::move(event));
 }

@@ -138,7 +138,10 @@ describe('testScope', () => {
 
   test('prose and tooling only: no ctest at all', () => {
     expect(
-      testScope(['docs/idea/a.md', 'README.md', 'bin/check', 'scripts/x.ts'], sources),
+      testScope(
+        ['docs/idea/a.md', 'README.md', 'bin/check', 'scripts/x.ts', 'web/app.config.ts'],
+        sources,
+      ),
     ).toEqual({ kind: 'none' });
   });
 

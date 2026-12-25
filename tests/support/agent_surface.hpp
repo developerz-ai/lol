@@ -31,8 +31,8 @@ public:
 // Nobody answers: the definitions are all that is read.
 class SilentAsker final : public Asker {
 public:
-    boost::asio::awaitable<std::vector<Decision>>
-    ask(std::vector<Question> /*questions*/) override {
+    boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> /*questions*/,
+                                                      bool /*waits*/) override {
         co_return std::vector<Decision>{};
     }
 

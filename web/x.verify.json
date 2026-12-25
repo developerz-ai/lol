@@ -1,0 +1,51 @@
+{
+  "steps": [
+    "typecheck",
+    "lint",
+    "boundaries",
+    "filesize",
+    "package-shape",
+    "errors",
+    "unit",
+    "contract",
+    "live",
+    "exercise",
+    "e2e",
+    "eval",
+    "drift",
+    "contract-diff",
+    "budgets",
+    "seo",
+    "i18n",
+    "policy",
+    "manifest"
+  ],
+  "skip": {
+    "job": "this app declares no job yet: x g job <name> writes one with its .job.test.ts, and then job moves from \"skip\" to \"steps\""
+  },
+  "strict": true,
+  "agentsMdMaxBytes": 14000,
+  "coverage": {
+    "lines": 95,
+    "funcs": 95,
+    "exclude": [
+      {
+        "glob": "apps/*/server.ts",
+        "why": "the container entry point: it boots the roles and lives as long as the process — bun run dev and the image exercise it"
+      },
+      {
+        "glob": "apps/*/prerender.ts",
+        "why": "the static build's entry point: x build --target static runs it, and the budgets step weighs what it writes"
+      },
+      {
+        "glob": "packages/relay/main.ts",
+        "why": "the relay's container entry point: wiring and signals, it lives as long as the process; commands.ts and run.ts hold what it does and are tested, the image's start test runs it"
+      }
+    ]
+  },
+  "rollingSince": "0",
+  "exercise": {
+    "unprovenMax": 0,
+    "statementsMax": 100
+  }
+}

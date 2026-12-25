@@ -1,0 +1,19 @@
+@use '../../../shared/tokens' as t;
+
+.vitals {
+  display: grid;
+  gap: t.space(6) t.space(12);
+
+  @include t.respond-to(md) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  // The last one stands over the column of facts below.
+  @include t.respond-to(xl) {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) t.rem(336px);
+  }
+}
+
+.old {
+  opacity: 0.55;
+}

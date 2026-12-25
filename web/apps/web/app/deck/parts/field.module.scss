@@ -1,0 +1,210 @@
+@use '../../../shared/tokens' as t;
+
+.field {
+  @include t.column(t.space(1));
+
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+
+  // A legend takes no part in the column of its fieldset.
+  > legend {
+    margin-block-end: t.space(1);
+  }
+}
+
+.label {
+  @include t.type(small);
+
+  padding: 0;
+  font-weight: t.weight(medium);
+}
+
+.hidden {
+  @include t.visually-hidden;
+}
+
+.note {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+  text-wrap: pretty;
+
+  &.wrong {
+    color: t.role('danger');
+  }
+}
+
+.box {
+  position: relative;
+
+  > button {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: t.space(1);
+    margin-block: auto;
+  }
+
+  &:has(> button) .input {
+    padding-inline-end: t.space(10);
+  }
+}
+
+.input {
+  @include t.type(body);
+  @include t.focus-ring($offset: 0);
+  @include t.transition(border-color);
+
+  display: block;
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding: t.rem(4px) t.space(2);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg');
+  font-family: inherit;
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    opacity: 1;
+  }
+
+  &:hover:not(:disabled) {
+    border-color: t.role('fg-muted');
+  }
+
+  &:disabled {
+    opacity: 0.55;
+  }
+
+  &[aria-invalid='true'] {
+    border-color: t.role('danger');
+  }
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    @include t.type(read);
+
+    min-block-size: t.touch(target);
+    padding-inline: t.space(3);
+  }
+}
+
+.area {
+  padding-block: t.space(2);
+  resize: vertical;
+  field-sizing: content;
+  max-block-size: 40dvh;
+}
+
+// The kit's list in the box of the other fields, with the kit's arrow.
+.select {
+  @include t.on-kit {
+    @include t.type(body);
+
+    display: flex;
+    min-block-size: t.space(8);
+    padding: 0;
+    background: t.role('bg');
+
+    > select {
+      align-self: stretch;
+      padding-block: t.rem(4px);
+      padding-inline: t.space(2) t.space(6);
+      cursor: pointer;
+    }
+
+    @media (pointer: coarse) {
+      @include t.type(read);
+
+      min-block-size: t.touch(target);
+
+      > select {
+        padding-inline-start: t.space(3);
+      }
+    }
+  }
+}
+
+.machine {
+  font-family: var(--font-mono);
+}
+
+// The kit's joined strip: equal parts, and the chosen one shaded instead of filled, so that it is
+// not taken for the button below.
+.choice {
+  @include t.on-kit {
+    display: grid;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+
+    > legend {
+      @include t.type(small);
+
+      margin-block-end: t.space(1);
+      padding: 0;
+      font-weight: t.weight(medium);
+    }
+
+    > label {
+      @include t.type(body);
+
+      justify-content: center;
+      min-block-size: t.space(8);
+      padding-inline: t.space(2);
+      background: none;
+      color: t.role('fg-muted');
+      text-align: center;
+
+      // The kit names the chosen one by four classes; this is one more.
+      &[for]:has([type='radio']:checked) {
+        border-color: t.role('line');
+        background: t.role('fg', 0.1);
+        color: t.role('fg-strong');
+
+        > :last-child > :first-child {
+          font-weight: t.weight(medium);
+        }
+      }
+
+      @media (pointer: coarse) {
+        min-block-size: t.touch(target);
+      }
+    }
+  }
+}
+
+.bare > legend {
+  @include t.visually-hidden;
+}
+
+.switch {
+  @include t.column(t.space(1));
+
+  > label {
+    justify-content: space-between;
+    gap: t.space(4);
+    min-block-size: t.space(8);
+
+    > :last-child {
+      @include t.type(body);
+
+      font-weight: t.weight(medium);
+    }
+
+    @media (pointer: coarse) {
+      min-block-size: t.touch(target);
+    }
+  }
+
+  // Beside the switch, not under it.
+  .note {
+    padding-inline-end: t.space(12);
+  }
+}

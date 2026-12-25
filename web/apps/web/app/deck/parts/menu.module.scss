@@ -1,0 +1,28 @@
+@use '../../../shared/tokens' as t;
+
+// The kit's menu in the deck's text and rows.
+.menu {
+  @include t.on-kit {
+    display: inline-flex;
+
+    > [role='menu'] {
+      min-inline-size: t.rem(200px);
+      max-inline-size: calc(100vw - #{t.space(4)});
+    }
+
+    [role='menuitem'] {
+      @include t.type(body);
+
+      min-block-size: t.space(8);
+      padding-block: 0;
+
+      &:focus {
+        background: t.role('fg', 0.08);
+      }
+
+      @media (pointer: coarse) {
+        min-block-size: t.touch(target);
+      }
+    }
+  }
+}

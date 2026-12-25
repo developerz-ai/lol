@@ -1,5 +1,6 @@
 #include "lol/provider/catalog.hpp"
 
+#include "lol/config/host_order.hpp"
 #include "lol/net/digest.hpp"
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/json_util.hpp"
@@ -27,10 +28,12 @@ struct Seller {
     std::string_view host, id;
 };
 
+constexpr std::string_view kOpenRouter = "openrouter"; // models.dev's id, and a gateway's word
+
 constexpr std::array<Seller, 10> kSellers{{
     {"api.openai.com", "openai"},
     {"api.anthropic.com", "anthropic"},
-    {"openrouter.ai", "openrouter"},
+    {"openrouter.ai", kOpenRouter},
     {"api.deepseek.com", "deepseek"},
     {"open.bigmodel.cn", "zhipuai"},
     {"api.moonshot.ai", "moonshotai"},
@@ -78,16 +81,36 @@ std::string unfit_by(const boost::json::object& m) {
                : "";
 }
 
-// capabilities.thinking: {supported, types: {enabled: {supported}, adaptive: {supported}}}.
-void read_thinking(const boost::json::object& caps, ModelInfo& info) {
-    const auto* thinking = json::object_at(caps, "thinking");
-    if (thinking == nullptr) {
-        return;
+// The levels among `words` that lol can ask for, the least first (`minimal` and `none` are none).
+std::vector<Reasoning> levels_of(const boost::json::array* words) {
+    std::vector<Reasoning> out;
+    for (std::size_t i = 1; i < kReasoningNames.size(); ++i) {
+        if (contains(words, kReasoningNames.at(i))) {
+            out.push_back(static_cast<Reasoning>(i));
+        }
     }
+    return out;
+}
+
+// capabilities.thinking: {supported, types: {enabled: {supported}, adaptive: {supported}}}, and
+// capabilities.effort: {supported, low: {supported}, …, max: {supported}}.
+void read_thinking(const boost::json::object& caps, ModelInfo& info) {
     const auto supported = [](const boost::json::object& o) -> std::optional<bool> {
         const auto* v = o.if_contains("supported");
         return v != nullptr && v->is_bool() ? std::optional{v->get_bool()} : std::nullopt;
     };
+    if (const auto* effort = json::object_at(caps, "effort")) {
+        for (std::size_t i = 1; i < kReasoningNames.size(); ++i) {
+            const auto* level = json::object_at(*effort, kReasoningNames.at(i));
+            if (level != nullptr && supported(*level) == true) {
+                info.efforts.push_back(static_cast<Reasoning>(i));
+            }
+        }
+    }
+    const auto* thinking = json::object_at(caps, "thinking");
+    if (thinking == nullptr) {
+        return;
+    }
     info.reasoning = supported(*thinking);
     const auto* types = json::object_at(*thinking, "types");
     if (types == nullptr) {
@@ -176,11 +199,15 @@ void each_object(const boost::json::object& o, std::string_view key, Each each) 
     }
 }
 
-// Who answers for a gateway's model, and in which format to ask (multi-ai-router's rows:
-// `resolved_model` on an alias, `owned_by` = the provider of an account behind it,
-// `preferred_dialect`).
+// Who answers for a gateway's model, how that is billed and in which format to ask
+// (multi-ai-router's rows: `resolved_model` on an alias, `owned_by` = the provider of an account
+// behind it, `billing_classes`, `preferred_dialect`).
 void read_gateway_row(const boost::json::object& m, ModelInfo& info) {
     const auto owner = json::string_at(m, "owned_by");
+    info.source = gateway_word(owner);
+    const auto* classes = json::array_at(m, "billing_classes");
+    info.also_metered = contains(classes, "metered") &&
+                        (contains(classes, "subscription") || contains(classes, "free"));
     info.stands_for = json::string_at(m, "resolved_model");
     if (info.stands_for.empty() && !says_vendor(info.id) && says_vendor(owner)) {
         info.stands_for = owner;
@@ -224,14 +251,17 @@ std::optional<ModelInfo> model_from_list_entry(const boost::json::object& m) {
                               .value_or(0);
     }
     // A gateway's own fields (multi-ai-router): `reasoning: {supported, effort?}` and how the key
-    // is billed for the model.
+    // is billed for the model. OpenRouter's `reasoning: {supported_efforts}`.
     if (const auto* r = json::object_at(m, "reasoning")) {
+        const auto* words = json::array_at(*r, "effort");
+        info.efforts =
+            levels_of(words != nullptr ? words : json::array_at(*r, "supported_efforts"));
         if (const auto* supported = r->if_contains("supported");
             supported != nullptr && supported->is_bool()) {
             info.reasoning = supported->get_bool();
         }
     }
-    info.billing = json::string_at(m, "billing_class");
+    info.billing = gateway_word(json::string_at(m, "billing_class"));
     if (!info.billing.empty()) {
         read_gateway_row(m, info);
     }
@@ -298,9 +328,10 @@ std::optional<std::int64_t> number_before(std::string_view text, std::string_vie
     return ec == std::errc{} && begin < end && value > 0 ? std::optional{value} : std::nullopt;
 }
 
-// v3: a v2 list does not say which prices vary, so it is simply not read and is fetched again.
+// v5: a v4 list lacks the levels a model thinks at and what only a gateway's catalog names (v3:
+// whose accounts serve a model), so it is simply not read and is fetched again.
 std::string list_key(const Endpoint& endpoint) {
-    return std::format("catalog:v3:{}:{}:{}",
+    return std::format("catalog:v5:{}:{}:{}",
                        endpoint.name,
                        endpoint_identity(endpoint.base_url),
                        to_string(endpoint.dialect));
@@ -334,7 +365,7 @@ struct Lookup {
     bool listed = false;
 };
 
-Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+Lookup lookup_as_written(const std::vector<ModelInfo>& models, std::string_view model) {
     if (const auto m = std::ranges::find(models, model, &ModelInfo::id); m != models.end()) {
         return {.match = &*m, .listed = true};
     }
@@ -348,6 +379,15 @@ Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
         }
     }
     return {.match = match, .listed = match != nullptr};
+}
+
+// The same for the model of a request, which may say on which host: "z-ai/glm-5.4:nitro".
+Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+    const auto found = lookup_as_written(models, model);
+    if (found.listed || !model.contains(':')) {
+        return found;
+    }
+    return lookup_as_written(models, config::listed_id(model));
 }
 
 // Whether models.dev could still price `model`: listed without a price, by a seller it knows.
@@ -479,6 +519,11 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
             if (const auto* r = m->if_contains("reasoning"); r != nullptr && r->is_bool()) {
                 info.reasoning = r->get_bool();
             }
+            each_object(*m, "reasoning_options", [&](const auto& option) {
+                if (json::string_at(option, "type") == "effort") {
+                    info.efforts = levels_of(json::array_at(option, "values"));
+                }
+            });
             if (const auto* shape = json::object_at(*m, "modalities")) {
                 if (const auto* inputs = json::array_at(*shape, "input")) {
                     info.images = contains(inputs, "image");
@@ -496,6 +541,11 @@ std::expected<ModelsDev, std::string> parse_models_dev(std::string_view body) {
         }
     }
     return out;
+}
+
+std::string_view billing_at(const std::string& base_url) {
+    const auto seller = models_dev_seller({.base_url = base_url});
+    return seller.empty() ? "" : seller.ends_with("-coding-plan") ? "subscription" : "metered";
 }
 
 std::string models_dev_seller(const Endpoint& endpoint) {
@@ -538,8 +588,8 @@ std::expected<std::string, std::string> models_dev_digest(std::string_view body)
     return boost::json::serialize(models);
 }
 
-// v4: what needed_of() keeps, with the prices of a long prompt.
-constexpr PublicDoc kModelsDev{.key = "models.dev:v4",
+// v5: what needed_of() keeps, with the levels a model thinks at.
+constexpr PublicDoc kModelsDev{.key = "models.dev:v5",
                                .url = Catalog::kModelsDevUrl,
                                .name = "models.dev",
                                .digest = models_dev_digest};
@@ -613,11 +663,13 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
     for (auto& m : models) {
         const ModelInfo* own = nullptr;
         std::optional<Pricing> own_price{};
-        if (!seller.empty()) {
+        const auto sold_by = m.source == kOpenRouter ? kOpenRouter : seller;
+        if (!sold_by.empty()) {
             // The exact id first, then its dialect alias; a price may come from the alias when
             // the exact entry has none.
-            const auto exact = dev.find(std::string{seller} + "/" + m.id);
-            const auto alias = dev.find(std::string{seller} + "/" + std::string{priced_id(m.id)});
+            const auto id = config::listed_id(m.id); // a gateway may list one as "…:floor"
+            const auto exact = dev.find(std::string{sold_by} + "/" + id);
+            const auto alias = dev.find(std::string{sold_by} + "/" + std::string{priced_id(id)});
             if (exact != dev.end()) {
                 own = &exact->second;
             } else if (alias != dev.end()) {
@@ -655,6 +707,9 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         if (!m.reasoning) {
             m.reasoning = d.reasoning;
         }
+        if (m.efforts.empty()) {
+            m.efforts = d.efforts;
+        }
         if (!m.images) {
             m.images = d.images;
         }
@@ -666,6 +721,26 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         }
     }
 }
+
+namespace {
+
+// A model only the gateway's catalog names: what an account that is billed by the token passes on.
+std::optional<ModelInfo> passed_on(const boost::json::object& entry) {
+    auto info = model_from_list_entry(entry);
+    const auto* providers = json::array_at(entry, "providers");
+    const auto* first =
+        providers == nullptr || providers->empty() ? nullptr : providers->front().if_string();
+    if (!info || first == nullptr) { // whose it is decides what it costs
+        return std::nullopt;
+    }
+    info->source = gateway_word(*first);
+    if (info->billing.empty()) { // before it said so itself (2.101)
+        info->billing = "metered";
+    }
+    return info;
+}
+
+} // namespace
 
 void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models) {
     boost::system::error_code ec{};
@@ -680,9 +755,13 @@ void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models
         if (entry == nullptr) {
             continue;
         }
-        const auto it = std::ranges::find(models, json::string_at(*entry, "id"), &ModelInfo::id);
+        auto it = std::ranges::find(models, json::string_at(*entry, "id"), &ModelInfo::id);
         if (it == models.end()) {
-            continue;
+            auto more = passed_on(*entry);
+            if (!more) {
+                continue;
+            }
+            it = models.insert(models.end(), std::move(*more));
         }
         // The smallest window and output of every account behind the name: what any takes.
         if (const auto context = json::int_at(*entry, "context_length"); context && *context > 0) {
@@ -787,11 +866,23 @@ boost::json::value to_json(const ModelInfo& m) {
     if (m.reasoning) {
         o["reasoning"] = *m.reasoning;
     }
+    if (!m.efforts.empty()) {
+        auto& efforts = o["efforts"].emplace_array();
+        for (const auto level : m.efforts) {
+            efforts.emplace_back(name_of(level));
+        }
+    }
     if (m.images) {
         o["images"] = *m.images;
     }
     if (!m.billing.empty()) {
         o["billing"] = m.billing;
+    }
+    if (!m.source.empty()) {
+        o["source"] = m.source;
+    }
+    if (m.also_metered) {
+        o["also_metered"] = true;
     }
     if (!m.stands_for.empty()) {
         o["stands_for"] = m.stands_for;
@@ -820,6 +911,8 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
                 .created = json::int_at(*o, "created").value_or(0),
                 .unfit = std::string{json::string_at(*o, "unfit")},
                 .billing = std::string{json::string_at(*o, "billing")},
+                .source = std::string{json::string_at(*o, "source")},
+                .also_metered = json::bool_at(*o, "also_metered"),
                 .stands_for = std::string{json::string_at(*o, "stands_for")},
                 .dialect = dialect_from_string(json::string_at(*o, "dialect"))};
     if (const auto* p = json::object_at(*o, "pricing")) {
@@ -837,6 +930,7 @@ std::optional<ModelInfo> model_from_json(const boost::json::value& v) {
     if (const auto* r = o->if_contains("reasoning"); r != nullptr && r->is_bool()) {
         m.reasoning = r->get_bool();
     }
+    m.efforts = levels_of(json::array_at(*o, "efforts"));
     if (const auto* i = o->if_contains("images"); i != nullptr && i->is_bool()) {
         m.images = i->get_bool();
     }
@@ -1207,6 +1301,9 @@ void Catalog::learn_context(const Endpoint& endpoint,
                             std::int64_t context) {
     // One lock across read, merge and write: two models learned at once must not drop either.
     const std::scoped_lock lock(mutex_);
+    const auto known = known_.find(endpoint.name);
+    const auto* listed = known == known_.end() ? nullptr : lookup(known->second.value, model).match;
+    const std::string id{listed != nullptr ? std::string_view{listed->id} : model};
     const auto key = context_key(endpoint);
     boost::json::object learned{};
     if (const auto raw = cache_.get(key)) {
@@ -1216,11 +1313,11 @@ void Catalog::learn_context(const Endpoint& endpoint,
             learned = std::move(*o);
         }
     }
-    learned[model] = context;
+    learned[id] = context;
     cache_.put(key, boost::json::serialize(learned));
-    if (const auto it = known_.find(endpoint.name); it != known_.end()) {
-        for (auto& m : it->second.value) {
-            if (m.id == model) {
+    if (known != known_.end()) {
+        for (auto& m : known->second.value) {
+            if (m.id == id) {
                 m.context = context;
             }
         }

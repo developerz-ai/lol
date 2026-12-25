@@ -2,8 +2,10 @@
 #include "support/repl.hpp"
 #include <unistd.h>
 
+#include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -17,6 +19,10 @@ using namespace std::chrono_literals;
 namespace {
 
 constexpr const char* kModel = "claude-e2e-1";
+
+std::int64_t thinking_budget(const std::string& request) {
+    return boost::json::parse(request).at("thinking").at("budget_tokens").as_int64();
+}
 
 // A main agent that answers `turns` prompts, each judged met.
 ScriptedModel answers(std::vector<std::string> turns) {
@@ -47,8 +53,33 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     CHECK(repl.shows("no MCP server configured"));
     repl.type("/mcp add x y");
     CHECK(repl.shows("/mcp only lists"));
+    repl.type("/effort");
+    CHECK(repl.shows("the default: ")); // the slider stands at `auto`
+    repl.press_alone("\x1b[C");
+    repl.press_alone("\x1b[C");
+    CHECK(repl.shows("a little thinking, for main and the workers"));
+    repl.press_alone("\r");
+    CHECK(repl.shows("thinking: low until you leave lol"));
+    repl.type("/effort");
+    CHECK(repl.shows("Enter takes it"));
+    repl.esc(); // leaves it as it was
+    repl.type("/effort auto");
+    CHECK(repl.shows("thinking: auto ("));
+    repl.type("/effort most");
+    CHECK(repl.shows("/effort most: on claude-e2e-1 it takes auto, off, low, medium, high"));
+    repl.type("/effort high");
+    // Its list does not say that it thinks, so nothing is sent, and the prompt claims nothing.
+    CHECK(
+        repl.shows("thinking: high until you leave lol · nobody says that claude-e2e-1 can think"));
+    CHECK_FALSE(repl.out().contains("(high)"));
     repl.type("/autocompact 50%");
-    CHECK(repl.shows("/autocompact: "));
+    CHECK(repl.shows("autocompact: 50% · at "));
+    repl.mark();
+    repl.type("/autocompact");
+    CHECK(repl.shows("Longer memory"));
+    repl.press_alone("\x1b[D");
+    repl.press_alone("\r");
+    CHECK(repl.shows("autocompact: auto · at "));
     repl.type("/autocompact 400%");
     CHECK(repl.shows("takes a percentage"));
     repl.type("/resume");
@@ -64,9 +95,10 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
     model.judge({ScriptedModel::met()});
     const Gate gate{"", "step"};
     model.main({{Call{"t0", "bash", gate.bash()}}, {Say{report("done at last")}}});
+    model.reasons();
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.reaches(here));
     repl.mark();
     repl.type("/usage");
@@ -76,10 +108,19 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
         repl.type(std::format("/{}", command));
         CHECK(repl.shows("runs between turns"));
     }
+    repl.mark();
+    repl.type("/effort high"); // the run's next request thinks more: nothing to wait for
+    CHECK(repl.shows("thinking: high until you leave lol"));
     here.open();
     CHECK(repl.shows("judge: met"));
+    // Main's request before and after it. This model is told a budget, not a level.
+    const auto asked = repl.asked();
+    REQUIRE(asked.size() > 1);
+    REQUIRE(asked[1].contains("tool_result"));
+    CHECK(thinking_budget(asked[1]) > thinking_budget(asked[0]));
     CHECK(repl.quit());
-    for (const auto* text : {"/usage", "/clear", "/resume", "/compact", "/autocompact"}) {
+    for (const auto* text :
+         {"/usage", "/clear", "/resume", "/compact", "/autocompact", "/effort"}) {
         INFO(text);
         CHECK(repl.asked_with(text) == 0);
     }
@@ -87,13 +128,17 @@ TEST_CASE("e2e: a housekeeping command typed while a run works never reaches the
 
 TEST_CASE("e2e: /clear starts a new session, /resume goes back to the old one", "[e2e]") {
     ScriptedModel model = answers({"first answer", "second answer"});
+    model.reasons();
     Repl repl{model};
     repl.start();
     repl.type("OLD-GOAL say hello");
     REQUIRE(repl.done());
+    repl.type("/effort high");
+    REQUIRE(repl.shows("thinking: high"));
     repl.mark();
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
+    CHECK(repl.shows("(high)")); // beside the model: set for this lol, not for the session
     repl.mark();
     repl.type("NEW-GOAL say hello");
     REQUIRE(repl.done());
@@ -179,7 +224,7 @@ TEST_CASE("e2e: /clear does not give --max-cost back", "[e2e]") {
     model.priced(1000).cached(100);
     Repl repl{model};
     repl.start({"--max-cost", "0.7"});
-    repl.type("say hello"); // the reply and the judge: $0.524
+    repl.type("/goal say hello"); // the reply and the judge: $0.524
     REQUIRE(repl.done());
     repl.type("/clear");
     REQUIRE(repl.shows("· session "));
@@ -239,7 +284,7 @@ TEST_CASE("e2e: !cmd never shows or sends the provider key", "[e2e]") {
     repl.type("!echo key=$ANTHROPIC_API_KEY");
     REQUIRE(repl.shows("(exit 0, "));
     repl.type("and?");
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK_FALSE(repl.out().contains("e2e-not-a-real-key"));
     CHECK(repl.asked_with("e2e-not-a-real-key") == 0);
     CHECK(repl.quit());
@@ -291,7 +336,7 @@ TEST_CASE("e2e: @agent text reaches that agent and not main", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "agent"};
-    repl.start({"go"});
+    repl.start({"/goal go"});
     REQUIRE(repl.reaches(here));
     // Tab learns the agents right after their first paint: by the second one it has them.
     REQUIRE(repl.shows("● worker:1"));
@@ -346,7 +391,7 @@ TEST_CASE("e2e: Esc pauses the run; nothing is asked until a line continues it",
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.mark();
     repl.esc();
@@ -382,7 +427,7 @@ TEST_CASE("e2e: a line queued before Esc continues the run at once", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.type("QUEUED-LINE use make");
     REQUIRE(repl.shows("⧗ queued  QUEUED-LINE"));
@@ -400,7 +445,7 @@ TEST_CASE("e2e: /goal replaces a paused run", "[e2e]") {
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));
@@ -434,10 +479,11 @@ TEST_CASE("e2e: a run that never got to work says why, once", "[e2e]") {
     std::filesystem::permissions(repl.root() / "notes.txt", std::filesystem::perms::none);
     repl.start();
     repl.mark();
+    const auto from = repl.out().size();
     repl.type(line);
     REQUIRE(repl.shows(why));
     REQUIRE(repl.quit());
-    auto shown = repl.since();
+    auto shown = repl.out().substr(from);
     constexpr std::string_view kTitle = "\x1b]2;"; // it names the reason, too
     for (auto at = shown.find(kTitle); at != std::string::npos; at = shown.find(kTitle)) {
         shown.erase(at, shown.find('\a', at) - at + 1);
@@ -455,7 +501,7 @@ TEST_CASE("e2e: quitting while paused keeps the run; lol -c waits for a line", "
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));
@@ -479,7 +525,7 @@ TEST_CASE("e2e: a line that continues a paused run brings its @path along, in -p
     Repl repl{model};
     std::ofstream(repl.root() / "more.txt") << "CONTENT-MORE";
     const Gate here{repl.root(), "step"};
-    repl.start({"FIRST-GOAL fix the build"});
+    repl.start({"/goal FIRST-GOAL fix the build"});
     REQUIRE(repl.reaches(here));
     repl.esc();
     REQUIRE(repl.shows("⏸ paused"));

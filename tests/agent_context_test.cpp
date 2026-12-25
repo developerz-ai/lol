@@ -75,6 +75,31 @@ TEST_CASE("system prompt: lol prompt, environment, instructions, skills, add-on"
     }
 }
 
+TEST_CASE("system prompt: main is told the repo's roles, and nothing where there are none",
+          "[agent][context]") {
+    // Failure first: a repo with 16 specialists, and main started plain workers all day: only the
+    // error of an unknown role named them.
+    const auto lib = lol::prompt::Library::builtin();
+    TempDir d;
+    fs::create_directories(d.path() / ".git");
+    const auto prompt = [&] {
+        const auto project = ProjectContext::discover(imports::find_roots(d.path(), {}), lib);
+        return split_volatile(system_prompt(lib, Environment{}, project, "tmp/lol").value_or(""));
+    };
+    CHECK_FALSE(prompt().stable.contains("\n# Roles\n"));
+    d.write(".claude/agents/ui-terminal.md",
+            "---\nname: ui-terminal\ndescription: \"Owns the REPL and the panel. Use for repl, "
+            "ansi.\"\n---\nYou draw.");
+    const auto told = prompt();
+    INFO(told.stable.substr(told.stable.find("\n# Skills\n")));
+    // In the cached block, and it says when a role is the one to take.
+    CHECK(told.stable.ends_with(
+        "\n\n# Roles\nAgents this repo or the user made, for `task {role}`. A slice in the area of "
+        "one goes to it, before a plain worker, because its file holds the rules of that area.\n"
+        "- ui-terminal: Owns the REPL and the panel.\n\n"));
+    CHECK(prompt().stable == told.stable); // byte for byte: the cache stays warm
+}
+
 TEST_CASE("model family from ids", "[agent][context]") {
     CHECK(model_family("claude-opus-5-5") == "claude");
     CHECK(model_family("z-ai/glm-5.4") == "glm");
@@ -489,7 +514,7 @@ TEST_CASE("system prompt: the scratchpad and its rule are in the volatile enviro
     auto without = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");
     REQUIRE(without);
     CHECK_FALSE(without->contains("- scratchpad:")); // none could be made: no line, no dead path
-    CHECK(without->contains("one-off scripts, temp files: the scratchpad"));
+    CHECK(without->contains("scripts, temp files: the scratchpad"));
 
     env.scratchpad = "/tmp/lol-1000/scratchpad/7";
     auto with = system_prompt(lol::prompt::Library::builtin(), env, ProjectContext{}, "tmp/lol");

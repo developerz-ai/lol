@@ -40,6 +40,9 @@ constexpr std::string_view kGoesOn = "↵";
 constexpr std::string_view kGoesOn = "←";
 #endif
 
+constexpr std::string_view kUpKey = "\x1b[A";
+constexpr std::string_view kDownKey = "\x1b[B";
+
 std::string rule(std::size_t cols) {
     return text::repeat("─", cols);
 }
@@ -50,17 +53,32 @@ V operator+(V rows, const V& under) {
 }
 
 // `print N` prints N lines, `count …` how many bytes it was sent, `ask` has questions wait on the
-// screen until Enter, `clear` goes on in another session; anything else prints none.
+// screen until Enter, `clear` goes on in another session; anything else prints none. The lines of
+// `elsewhere` are sent(), but for `esc`, which is done with there.
 class Obeys final : public ReplHandler {
 public:
-    explicit Obeys(Screen& screen) : screen_(screen) {}
+    explicit Obeys(Screen& screen, int elsewhere = -1) : screen_(screen), elsewhere_(elsewhere) {}
+
+    [[nodiscard]] std::optional<std::string> sent() override {
+        std::string line;
+        for (char c = 0; ::read(elsewhere_, &c, 1) == 1 && c != '\n';) {
+            line += c == '|' ? '\n' : c;
+        }
+        if (line == "esc") {
+            interrupt();
+        }
+        return line == "esc" ? std::nullopt : std::optional{line};
+    }
 
     void submit(Input input) override {
         constexpr std::string_view kPrint = "print ";
         V lines;
         asks_ = input.text == "ask";
         leaves_ = input.text == "clear";
-        if (input.text.starts_with("count ")) {
+        if (input.sent) {
+            lines.emplace_back("[sent]");
+        }
+        if (input.text.starts_with("count")) {
             lines.push_back(std::format("{} bytes", input.text.size()));
         } else if (input.text.starts_with(kPrint)) {
             for (int i = 1; i <= std::stoi(input.text.substr(kPrint.size())); ++i) {
@@ -106,6 +124,7 @@ public:
 
 private:
     Screen& screen_;
+    int elsewhere_;
     bool asks_ = false;
     bool leaves_ = false;
     std::atomic<bool> woken_{false};
@@ -117,7 +136,7 @@ struct Stop {
 };
 
 // lol's own loop around the prompt, without a session.
-int repl_child(const V& commands, bool asks_first, Stop how = {}) {
+int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}, int elsewhere = -1) {
     sigset_t wakes{};
     sigemptyset(&wakes);
     sigaddset(&wakes, SIGCONT);
@@ -135,7 +154,7 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
     if (!screen.open(asks_first ? std::nullopt : std::optional<std::size_t>{1})) {
         return 11;
     }
-    Obeys handler{screen};
+    Obeys handler{screen, elsewhere};
     Pastes pastes;
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
@@ -160,11 +179,12 @@ int repl_child(const V& commands, bool asks_first, Stop how = {}) {
         }
     }};
     do {
-        auto repl = Repl::create(screen, handler, pastes, {.color = false});
+        auto repl =
+            Repl::create(screen, handler, pastes, {.color = false, .typed = {}, .wake = elsewhere});
         if (!repl) {
             return 12;
         }
-        (*repl)->set_completions({.commands = commands});
+        (*repl)->set_completions(offers);
         if (!(*repl)->run()) {
             return 13;
         }
@@ -228,8 +248,11 @@ int shell_child(Stop how = {}) {
 // The child's terminal: plays what it writes, and answers what it asks.
 class Window {
 public:
-    Window(unsigned short rows, unsigned short cols, V commands = {}, bool asks_first = false)
-        : Window(rows, cols, [=] { return repl_child(commands, asks_first); }) {}
+    Window(unsigned short rows,
+           unsigned short cols,
+           CompletionSource offers = {},
+           bool asks_first = false)
+        : Window(rows, cols, [=] { return repl_child(offers, asks_first); }) {}
 
     Window(unsigned short rows, unsigned short cols, const std::function<int()>& child)
         : vt_(rows, cols), child_(rows, cols, child) {}
@@ -300,29 +323,29 @@ private:
 } // namespace
 
 TEST_CASE("ui repl: Tab's menu stands over the status line and gives its rows back", "[ui][pty]") {
-    Window window{16, 60, {"feature", "model", "planx"}};
+    Window window{16, 60, {.agents = {"feature", "model", "planx"}}};
     REQUIRE(window.child().ok());
     REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
-    window.type("/\t");
-    const V open{rule(60), "❯ /", " 1 /feature", " 2 /model", " 3 /planx", rule(60), "status"};
+    window.type("@\t");
+    const V open{rule(60), "❯ @", " 1 @feature", " 2 @model", " 3 @planx", rule(60), "status"};
     REQUIRE(window.shows(open));
     window.type("\x1b"); // closes it
-    REQUIRE(window.shows({rule(60), "❯ /", rule(60), "status"}));
+    REQUIRE(window.shows({rule(60), "❯ @", rule(60), "status"}));
     window.type("\t");
     REQUIRE(window.shows(open));
     window.type("\t\r"); // the first one is picked
-    REQUIRE(window.shows({rule(60), "❯ /feature", rule(60), "status"}));
+    REQUIRE(window.shows({rule(60), "❯ @feature", rule(60), "status"}));
     window.type("\r");
-    CHECK(window.shows({"", "❯ /feature", rule(60), "❯", rule(60), "status"}));
+    CHECK(window.shows({"", "❯ @feature", rule(60), "❯", rule(60), "status"}));
 }
 
 TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pty]") {
-    Window window{16, 60, {"feature", "model", "planx"}};
+    Window window{16, 60, {.agents = {"feature", "model", "planx"}}};
     REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
-    window.type("print 3\r/\t");
+    window.type("print 3\r@\t");
     const auto live = [](std::size_t cols) {
         return V{"", "❯ print 3", "line 1", "line 2", "line 3"} +
-               V{rule(cols), "❯ /", " 1 /feature", " 2 /model", " 3 /planx", rule(cols), "status"};
+               V{rule(cols), "❯ @", " 1 @feature", " 2 @model", " 3 @planx", rule(cols), "status"};
     };
     REQUIRE(window.shows(live(60)));
     window.resize(12, 40);
@@ -331,30 +354,173 @@ TEST_CASE("ui repl: a window that changes size leaves Tab's menu open", "[ui][pt
     CHECK(window.shows(live(60)));
     window.type("\t\r"); // and it still picks
     CHECK(window.shows(V{"", "❯ print 3", "line 1", "line 2", "line 3"} +
-                       V{rule(60), "❯ /feature", rule(60), "status"}));
+                       V{rule(60), "❯ @feature", rule(60), "status"}));
 }
 
 TEST_CASE("ui repl: more completions than the menu holds never leave its rows", "[ui][pty]") {
-    V commands;
+    V agents;
     for (int i = 10; i < 30; ++i) {
-        commands.push_back(std::format("c{}", i));
+        agents.push_back(std::format("c{}", i));
     }
-    Window window{16, 60, commands};
+    Window window{16, 60, {.agents = agents}};
     REQUIRE(window.shows({rule(60), "❯", rule(60), "status"}));
-    window.type("/\t");
+    window.type("@\t");
     const V open{rule(60),
-                 "❯ /c",
-                 " 1 /c10   4 /c13   7 /c16",
-                 " 2 /c11   5 /c14   8 /c17",
-                 " 3 /c12   6 /c15   9 /c18",
+                 "❯ @c",
+                 " 1 @c10   4 @c13   7 @c16",
+                 " 2 @c11   5 @c14   8 @c17",
+                 " 3 @c12   6 @c15   9 @c18",
                  "(more: type on)",
                  rule(60),
                  "status"};
     REQUIRE(window.shows(open));
     window.type("\x1b[6~"); // page down: no list of them all through the screen
-    REQUIRE(window.shows({rule(60), "❯ /c", rule(60), "status"}));
+    REQUIRE(window.shows({rule(60), "❯ @c", rule(60), "status"}));
     window.type("\t\x1bOP2\r"); // F1 neither; `2` picks the second
-    CHECK(window.shows({"", "❯ /c11", rule(60), "❯", rule(60), "status"}));
+    CHECK(window.shows({"", "❯ @c11", rule(60), "❯", rule(60), "status"}));
+}
+
+namespace {
+
+CompletionSource some_commands() {
+    return {.commands = {{.name = "goal", .takes = "<goal>", .does = "until it is done"},
+                         {.name = "model", .takes = "[name]", .does = "pick the model"},
+                         {.name = "effort",
+                          .takes = "[level]",
+                          .does = "how much it thinks",
+                          .words = {{.word = "auto", .means = "the default"},
+                                    {.word = "high", .means = "the most", .now = true}}},
+                         {.name = "compact", .takes = "", .does = "shorten it now"},
+                         {.name = "autocompact", .takes = "[N%]", .does = "or by itself"}}};
+}
+
+const std::string kGoal = "/goal <goal>       until it is done";
+const std::string kModel = "/model [name]      pick the model";
+const std::string kEffort = "/effort [level]    how much it thinks";
+const std::string kCompact = "/compact           shorten it now";
+const std::string kAuto = "/autocompact [N%]  or by itself";
+
+V live(std::string_view input, const V& under) {
+    return V{rule(60), "❯" + std::string{input.empty() ? "" : " "} + std::string{input}, rule(60)} +
+           under;
+}
+
+} // namespace
+
+TEST_CASE("ui repl: a command being typed shows what fits, in the status line's place",
+          "[ui][pty]") {
+    Window window{16, 60, some_commands()};
+    REQUIRE(window.shows(live("", {"status"})));
+    window.type("/");
+    REQUIRE(window.shows(live(
+        "/", {" ▸ " + kGoal, "   " + kModel, "   " + kEffort, "   " + kCompact, "   " + kAuto})));
+    window.type("co");
+    REQUIRE(window.shows(live("/co", {" ▸ " + kCompact, "   " + kAuto})));
+    window.type("\x1b[B\x1b[B"); // down, and no further
+    REQUIRE(window.shows(live("/co", {"   " + kCompact, " ▸ " + kAuto})));
+    window.type("x");
+    REQUIRE(window.shows(live("/cox", {"status"}))); // nothing fits
+    window.type("\x7f");
+    REQUIRE(window.shows(live("/co", {" ▸ " + kCompact, "   " + kAuto})));
+    window.type("\x1b"); // Esc clears the text
+    REQUIRE(window.shows(live("", {"status"})));
+    // Text that streams in above moves it along; a narrower window lays it out anew.
+    window.type("print 2\r/e");
+    const V said{"", "❯ print 2", "line 1", "line 2"};
+    REQUIRE(window.shows(said + live("/e", {" ▸ " + kEffort, "   " + kModel})));
+    window.type("\x0f"); // a row more in the frame behind it
+    window.type("\x7f\x7f");
+    CHECK(window.shows(said + live("", {"status", "agent"})));
+}
+
+TEST_CASE("ui repl: Tab puts the marked command on the prompt, Enter runs it", "[ui][pty]") {
+    Window window{20, 60, some_commands()};
+    REQUIRE(window.shows(live("", {"status"})));
+    window.type("/mo\t");
+    REQUIRE(window.shows(live("/model", {"status"})));
+    window.type("glm\r"); // behind the blank Tab left
+    V said{"", "❯ /model glm"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type("/co\x1b[B\r"); // the second one
+    said = said + V{"", "❯ /autocompact"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type("/go\r"); // one that needs a goal waits for it
+    REQUIRE(window.shows(said + live("/goal", {"status"})));
+    window.type("fix it\r");
+    said = said + V{"", "❯ /goal fix it"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type("/goal\r/compact\r/nosuch\r"); // in full, or unknown: sent as it is
+    said = said + V{"", "❯ /goal", "", "❯ /compact", "", "❯ /nosuch"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    // The history has what ran, not what was typed of it.
+    window.type("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
+    CHECK(window.shows(said + live("/autocompact", {"status"})));
+}
+
+TEST_CASE("ui repl: a command's words show after the blank, what holds now marked", "[ui][pty]") {
+    Window window{16, 60, some_commands()};
+    REQUIRE(window.shows(live("", {"status"})));
+    window.type("/effort ");
+    const V words{"     auto  the default", " ▸ ✓ high  the most"};
+    REQUIRE(window.shows(live("/effort", words)));
+    window.type("\x1b[A\t");
+    REQUIRE(window.shows(live("/effort auto", {" ▸   auto  the default"})));
+    window.type("\r");
+    REQUIRE(window.shows(V{"", "❯ /effort auto"} + live("", {"status"})));
+    window.type("/effort h\r");
+    CHECK(window.shows(V{"", "❯ /effort auto", "", "❯ /effort high"} + live("", {"status"})));
+}
+
+TEST_CASE("ui repl: a command from the history or a paste opens no list, but for Tab",
+          "[ui][pty]") {
+    Window window{16, 60, some_commands()};
+    REQUIRE(window.shows(live("", {"status"})));
+    window.type("one\r/compact\r");
+    const V said{"", "❯ one", "", "❯ /compact"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type(kUpKey);
+    REQUIRE(window.shows(said + live("/compact", {"status"})));
+    window.type(kUpKey); // and on, through it
+    REQUIRE(window.shows(said + live("one", {"status"})));
+    window.type("\x1b[B\t");
+    const V fitting{" ▸ " + kCompact, "   " + kAuto};
+    REQUIRE(window.shows(said + live("/compact", fitting)));
+    window.type("\x1b");
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type("\x1b[200~/co\x1b[201~");
+    REQUIRE(window.shows(said + live("/co", {"status"})));
+    window.type("m"); // typed on
+    REQUIRE(window.shows(said + live("/com", fitting)));
+    window.type("\x12"); // Ctrl-R has the rows
+    REQUIRE(window.shows(said + V{rule(60), "history search❯ com", "1. /compact", "", rule(60)} +
+                         V{"status"}));
+    window.type("\r");
+    CHECK(window.shows(said + live("/compact", {"status"})));
+}
+
+TEST_CASE("ui repl: in a window too low for the list its keys do what they do without it",
+          "[ui][pty]") {
+    Window window{4, 60, some_commands()}; // the rules and the prompt take it
+    REQUIRE(window.shows(live("", {})));
+    window.type("one\r");
+    const V said{"", "❯ one"};
+    REQUIRE(window.shows(said + live("", {})));
+    window.type("/mo\t\r"); // sent as it is
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("", {})));
+    window.type("/mo");
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("/mo", {})));
+    window.type("\x1b[A\x1b[A"); // the history's
+    REQUIRE(window.shows(said + V{"", "❯ /mo"} + live("one", {})));
+}
+
+TEST_CASE("ui repl: Enter on `/` alone takes the marked one, and no history is lost", "[ui][pty]") {
+    Window window{16, 60, some_commands()};
+    REQUIRE(window.shows(live("", {"status"})));
+    window.type("one\r/\x1b[B\r");
+    const V said{"", "❯ one", "", "❯ /model"};
+    REQUIRE(window.shows(said + live("", {"status"})));
+    window.type("\x1b[A\x1b[A");
+    CHECK(window.shows(said + live("one", {"status"})));
 }
 
 TEST_CASE("ui repl: an input longer than the window keeps to its rows", "[ui][pty]") {
@@ -404,13 +570,6 @@ TEST_CASE("ui repl: the input is laid out for the new window at once", "[ui][pty
     CHECK(window.shows(text +
                        V{rule(40), "❯ Xabcdefghijklmnopqrstuvwxyz", rule(40), "status", "agent"}));
 }
-
-namespace {
-
-constexpr std::string_view kUpKey = "\x1b[A";
-constexpr std::string_view kDownKey = "\x1b[B";
-
-} // namespace
 
 TEST_CASE("ui repl: up and down walk what was sent, and back to the draft", "[ui][pty]") {
     Window window{16, 60};
@@ -508,12 +667,13 @@ TEST_CASE("ui repl: the history has a message once, and a long paste as its mark
     const std::string mark = "❯ count [pasted\u00a0#1:\u00a020\u00a0lines]";
     REQUIRE(window.shows(sent + prompt({mark})));
     window.type("\r");
-    const auto counted = sent + V{"", mark, "146 bytes"};
+    // `count`, the 140 bytes of the paste, and around it the lines `<pasted #1>`, `</pasted #1>`.
+    const auto counted = sent + V{"", mark, "170 bytes"};
     REQUIRE(window.shows(counted + prompt({"❯"})));
     window.type(kUpKey);
     REQUIRE(window.shows(counted + prompt({mark})));
     window.type(" x\r");
-    const auto twice = counted + V{"", mark + " x", "148 bytes"};
+    const auto twice = counted + V{"", mark + " x", "172 bytes"};
     REQUIRE(window.shows(twice + prompt({"❯"})));
 
     // The next session of the process goes on with it, marks and all.
@@ -656,4 +816,130 @@ TEST_CASE("ui repl: `bg` leaves the terminal to the shell until `fg`", "[ui][pty
     window.type("fg\r");
     const V all = stopped + V{"$ clear", "$ bg", "", "[1]+  Stopped   lol", "$ fg", "lol"};
     CHECK(window.shows(all + V{rule(40), "❯", rule(40), "status"}));
+}
+
+namespace {
+
+// A prompt that takes lines from a pipe, too.
+struct Linked {
+    std::array<int, 2> pipe{-1, -1};
+    bool piped = ::pipe(pipe.data()) == 0;
+    Window window;
+
+    explicit Linked(const CompletionSource& offers = {}, const char* term = nullptr)
+        : window(16, 60, [this, offers, term] {
+            ::close(pipe[1]);
+            if (term != nullptr) {
+                ::setenv("TERM", term, 1); // NOLINT(concurrency-mt-unsafe): one thread
+            }
+            return repl_child(offers, false, {}, pipe[0]);
+        }) {}
+
+    ~Linked() {
+        ::close(pipe[0]);
+        ::close(pipe[1]);
+    }
+
+    Linked(const Linked&) = delete;
+    Linked& operator=(const Linked&) = delete;
+    Linked(Linked&&) = delete;
+    Linked& operator=(Linked&&) = delete;
+
+    void send(std::string_view line) const {
+        const auto bytes = std::string{line} + "\n";
+        CHECK(::write(pipe[1], bytes.data(), bytes.size()) == std::ssize(bytes));
+    }
+};
+
+V under_rule(const V& input) {
+    return V{rule(60)} + input + V{rule(60), "status"};
+}
+
+} // namespace
+
+TEST_CASE("ui repl: a line sent from elsewhere leaves the draft and its cursor", "[ui][pty]") {
+    Linked linked;
+    auto& window = linked.window;
+    REQUIRE(window.shows(under_rule({"❯"})));
+    window.type("ab cd\x1b[D\x1b[D");
+    REQUIRE(window.shows(under_rule({"❯ ab cd"})));
+    linked.send("print 1");
+    const V sent{"", "❯ print 1", "[sent]", "line 1"};
+    REQUIRE(window.shows(sent + under_rule({"❯ ab cd"})));
+    linked.send("esc"); // nothing to submit: the editor never stopped
+    const auto stopped = sent + V{"[interrupt]"};
+    REQUIRE(window.shows(stopped + under_rule({"❯ ab cd"})));
+    window.type("X");
+    REQUIRE(window.shows(stopped + under_rule({"❯ ab Xcd"})));
+    window.type("\r");
+    const auto both = stopped + V{"", "❯ ab Xcd"};
+    REQUIRE(window.shows(both + under_rule({"❯"})));
+    window.type("\x1b[A\x1b[A"); // it is in the history, as if typed
+    CHECK(window.shows(both + under_rule({"❯ print 1"})));
+}
+
+TEST_CASE("ui repl: a line sent while a menu is open, or a search, closes only that", "[ui][pty]") {
+    Linked linked{{.commands = {{.name = "feature"}, {.name = "fix"}}, .agents = {"one", "oat"}}};
+    auto& window = linked.window;
+    REQUIRE(window.shows(under_rule({"❯"})));
+    window.type("see @o\t");
+    REQUIRE(window.shows(under_rule({"❯ see @o", " 1 @one", " 2 @oat"})));
+    linked.send("first");
+    const V first{"", "❯ first", "[sent]"};
+    REQUIRE(window.shows(first + under_rule({"❯ see @o"})));
+    window.type(" \x12"
+                "fir");
+    REQUIRE(window.shows(first + under_rule({"history search❯ fir", "1. first", ""})));
+    linked.send("second");
+    const auto both = first + V{"", "❯ second", "[sent]"};
+    REQUIRE(window.shows(both + under_rule({"❯ see @o"})));
+    window.type("\x15/f"); // Ctrl-U, and a command: its list is no menu, and stays
+    const V list{rule(60), "❯ /f", rule(60), " ▸ /feature", "   /fix"};
+    REQUIRE(window.shows(both + list));
+    linked.send("third");
+    CHECK(window.shows(both + V{"", "❯ third", "[sent]"} + list));
+}
+
+TEST_CASE("ui repl: what is sent may end the prompt, and the next one has the draft", "[ui][pty]") {
+    Linked linked;
+    auto& window = linked.window;
+    window.type("draft");
+    REQUIRE(window.shows(under_rule({"❯ draft"})));
+    linked.send("clear");
+    const V cleared{"", "❯ clear", "[sent]"};
+    REQUIRE(window.shows(cleared + under_rule({"❯ draft"})));
+    window.type("!");
+    REQUIRE(window.shows(cleared + under_rule({"❯ draft!"})));
+    linked.send("on"); // or the next prompt is one to leave, too
+    linked.send("/exit");
+    CHECK(window.child().wait_exit() == 0);
+}
+
+TEST_CASE("ui repl: a long line that is sent shows as its mark and is read whole", "[ui][pty]") {
+    Linked linked{{.commands = {{.name = "goal"}}}};
+    auto& window = linked.window;
+    linked.send("count|b|c|d"); // four lines
+    const V counted{"", "❯ [pasted\u00a0#1:\u00a04\u00a0lines]", "[sent]", "11 bytes"};
+    REQUIRE(window.shows(counted + under_rule({"❯"})));
+    linked.send("/goal count|b|c|d"); // a command stays one
+    CHECK(window.shows(counted +
+                       V{"", "❯ /goal [pasted\u00a0#2:\u00a04\u00a0lines]", "[sent]", "11 bytes"} +
+                       under_rule({"❯"})));
+    linked.send(""); // nothing, as Enter on an empty prompt
+    linked.send("print 1");
+    CHECK(window.child().wait_for("line 1"));
+}
+
+TEST_CASE("ui repl: without the line editor a line can be sent, too", "[ui][pty]") {
+    Linked linked{{}, "dumb"};
+    auto& child = linked.window.child();
+    REQUIRE(child.wait_for("❯"));
+    linked.send("esc");
+    REQUIRE(child.wait_for("[interrupt]"));
+    linked.send("print 1");
+    REQUIRE(child.wait_for("line 1"));
+    linked.window.type("print 2\n");
+    REQUIRE(child.wait_for("line 2"));
+    linked.send("/exit");
+    CHECK(child.wait_exit() == 0);
 }

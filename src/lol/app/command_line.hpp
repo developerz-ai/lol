@@ -64,6 +64,9 @@ as_written(std::span<const Command> commands, std::size_t first, std::size_t las
 // The same with the command beside them that hides how they ended: `make test || true`.
 [[nodiscard]] std::string
 with_what_hides(std::span<const Command> commands, std::size_t first, std::size_t last);
+// Of such a text only what hides `check`, the one it begins with: `|| true`. All of it when it
+// begins with something else (`exit 0; make test`, the text of a script).
+[[nodiscard]] std::string_view what_hides(std::string_view written, std::string_view check);
 
 // Where `cd to` leads from `from`, empty for where it all began: `app`, `lib` → `app/lib`. What
 // only the shell knows (`~/x`, `$DIR`) stays as written.

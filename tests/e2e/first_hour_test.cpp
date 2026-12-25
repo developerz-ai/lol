@@ -96,7 +96,8 @@ TEST_CASE("e2e: a refused key says so once and names its variable", "[e2e]") {
         CHECK(ran.exit.code == (args.front() == "models" ? 1 : 2));
         CHECK(ran.err.contains("env.anthropic: 401 the key was refused"));
         CHECK_FALSE(ran.err.contains("env.anthropic: env.anthropic")); // the name was there twice
-        CHECK(ran.err.contains("fix: export ANTHROPIC_API_KEY=… (a key that works), or: lol init"));
+        CHECK(ran.err.contains(
+            "fix: export ANTHROPIC_API_KEY=… (a key that works), or: lol connect"));
         CHECK_FALSE(ran.err.contains("e2e-not-a-real-key"));
     }
 }
@@ -176,7 +177,8 @@ TEST_CASE("e2e: a key without credit: what to do, and the command goes on with t
 }
 
 TEST_CASE("e2e: the first start says what to type, later ones do not", "[e2e]") {
-    constexpr std::string_view kWelcome = "/help lists the commands";
+    constexpr std::string_view kWelcome =
+        "type what you want; /goal <what> works until it is done; / lists the commands";
     Repl repl{answers()};
     repl.start();
     CHECK(repl.shows(kWelcome));

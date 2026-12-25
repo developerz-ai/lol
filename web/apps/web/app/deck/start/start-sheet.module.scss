@@ -1,0 +1,57 @@
+@use '../../../shared/tokens' as t;
+
+.form {
+  @include t.column(t.space(4));
+}
+
+.what {
+  @include t.type(read);
+  @include t.focus-ring($offset: 0);
+  @include t.transition(border-color);
+
+  display: block;
+  inline-size: 100%;
+  max-block-size: 40dvh;
+  padding: t.space(3);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg-strong');
+  font-family: inherit;
+  resize: vertical;
+  field-sizing: content;
+  min-block-size: calc(3lh + 2 * #{t.space(3)});
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    opacity: 1;
+  }
+
+  &:hover {
+    border-color: t.role('fg-muted');
+  }
+}
+
+.where {
+  @include t.column(t.space(2));
+}
+
+.wait {
+  @include t.type(small);
+
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: t.space(1) t.space(3);
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+// Its words begin where the fields do, not its padding.
+.model {
+  margin-inline-start: calc(-1 * #{t.space(2)});
+
+  @media (pointer: coarse) {
+    margin-inline-start: calc(-1 * #{t.space(3)});
+  }
+}

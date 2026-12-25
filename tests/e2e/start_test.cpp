@@ -80,7 +80,7 @@ TEST_CASE("e2e: Esc while the first request waits for git pauses at once and kee
     Repl repl{answers(2)};
     const HeldGit git{repl.world(), kStatus};
     repl.start();
-    repl.type("THE-GOAL");
+    repl.type("/goal THE-GOAL");
     REQUIRE(repl.shows("THE-GOAL"));
     repl.esc();
     CHECK(repl.shows("⏸ paused", 5s)); // git still hangs
@@ -97,18 +97,18 @@ TEST_CASE("e2e: a line entered just before /exit is there for lol -c", "[e2e]") 
     Repl repl{answers(1)};
     const HeldGit git{repl.world(), kStatus};
     repl.start();
-    repl.type("THE-GOAL");
+    repl.type("/goal THE-GOAL");
     auto db = lol::store::Db::open(repl.world().home() / ".lol" / "lol.db").value();
     REQUIRE(within(20s, [&] { // its run has begun, and waits for git
         (void)repl.shows("\x01never\x01", 20ms);
         const auto session = lol::store::sessions::get(db, 1);
-        return session && session->title == "THE-GOAL";
+        return session && session->title == "/goal THE-GOAL";
     }));
     CHECK(repl.quit());
     CHECK(repl.asked().empty());
     git.release();
 
-    repl.start({"-c"}); // cut short like any run: it goes on by itself
+    repl.start({"-c"}); // cut short, like any run: it goes on by itself
     CHECK(repl.shows("going on with: THE-GOAL"));
     REQUIRE(repl.done());
     CHECK(repl.asked_with("THE-GOAL") > 0);

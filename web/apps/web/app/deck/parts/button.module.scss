@@ -1,0 +1,111 @@
+@use '../../../shared/tokens' as t;
+
+// The kit draws it: colours by tone, focus, the press, what is busy or not to be had. Ours are the
+// deck's text and heights, room for a finger, and grey words where a button stands in a list.
+
+.button {
+  @include t.on-kit {
+    @include t.type(body);
+
+    min-block-size: t.space(8);
+    max-inline-size: 100%;
+    padding-block: 0;
+    padding-inline: t.space(3);
+    font-family: inherit;
+    font-weight: t.weight(medium);
+
+    // The ring lies over the words: without a picture to take the place of, it would push them.
+    &[aria-busy='true']:not(.pictured) {
+      position: relative;
+
+      > :first-child {
+        position: absolute;
+      }
+
+      > :last-child {
+        opacity: 0.35;
+      }
+    }
+
+    @media (pointer: coarse) {
+      min-block-size: t.touch(target);
+      padding-inline: t.space(4);
+    }
+  }
+}
+
+.plain,
+.danger {
+  @include t.on-kit {
+    background: none;
+  }
+}
+
+.quiet {
+  @include t.on-kit {
+    color: t.role('fg-muted');
+
+    &:hover:not(:disabled) {
+      color: t.role('fg-strong');
+    }
+  }
+}
+
+.danger {
+  @include t.on-kit {
+    border-color: t.role('danger', 0.5);
+    color: t.role('danger');
+  }
+}
+
+.icon {
+  flex: none;
+}
+
+.titled {
+  display: contents;
+}
+
+.iconButton {
+  @include t.on-kit {
+    flex: none;
+    inline-size: t.space(8);
+    block-size: t.space(8);
+    padding: 0;
+    font-size: t.rem(16px);
+
+    &[aria-pressed='true'] {
+      background: t.role('fg', 0.1);
+      color: t.role('fg-strong');
+    }
+
+    @media (pointer: coarse) {
+      inline-size: t.touch(target);
+      block-size: t.touch(target);
+    }
+  }
+}
+
+.small {
+  &.button.button {
+    @include t.type(small);
+
+    min-block-size: t.rem(26px);
+    padding-inline: t.space(2);
+
+    @media (pointer: coarse) {
+      min-block-size: t.rem(36px);
+      padding-inline: t.space(3);
+    }
+  }
+
+  &.iconButton.iconButton {
+    inline-size: t.rem(26px);
+    block-size: t.rem(26px);
+
+    @media (pointer: coarse) {
+      inline-size: t.rem(36px);
+      block-size: t.rem(36px);
+    }
+  }
+}

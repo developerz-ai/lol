@@ -10,6 +10,13 @@ export interface DzReview {
   readonly nit: number;
 }
 
+/** Whatever does not approve blocks, and says which of them it is: a comment asks for no change. */
+const verdictOf = (state: string): string => {
+  if (state === 'APPROVED') return 'Approved.';
+  if (state === 'CHANGES_REQUESTED') return 'Changes requested.';
+  return `Not approved (${state.toLowerCase()}).`;
+};
+
 /**
  * undefined when the body lacks the head marker, or (older form) its verdict or counts line.
  *
@@ -25,8 +32,7 @@ export function parseDzReview(body: string, state?: string): DzReview | undefine
   if (head === undefined) return undefined;
   // A known state decides alone: text that quotes a verdict line can never outvote it.
   if (state !== undefined && state !== '') {
-    const verdict = state === 'APPROVED' ? 'Approved.' : 'Changes requested.';
-    return { head, verdict, critical: 0, major: 0, minor: 0, nit: 0 };
+    return { head, verdict: verdictOf(state), critical: 0, major: 0, minor: 0, nit: 0 };
   }
   const verdict = /\*\*Verdict: ([^*]+)\*\*/.exec(body)?.[1]?.trim();
   const counts = /Critical (\d+) · Major (\d+) · Minor (\d+) · Nit (\d+)/.exec(body);

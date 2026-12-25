@@ -37,7 +37,7 @@ description: Release the shop. Use for "release".
 ---
 1. make test
 ```
-An **agent** is a role for a helper: `.claude/agents/<name>.md`. Details and formats: [what lol loads](../idea/08-prompts-and-skills.md).
+An **agent** is a role for a helper: `.claude/agents/<name>.md`. lol tells the main agent which ones you have, by name and the first sentence of the description, so it hands `ui-terminal` the terminal work by itself; the helper shows on the screen under that name. Details and formats: [what lol loads](../idea/08-prompts-and-skills.md).
 
 ## MCP servers
 The servers you gave Claude Code, Codex, opencode, Cursor, Gemini CLI or VS Code are there already, with their environment and headers. One you switched off there stays off. For lol alone, list them in `.mcp.json` in the project, or in `~/.lol/mcp.json` for all projects. The format is the one Claude Code uses:
@@ -78,7 +78,7 @@ url = "https://searx.example.com"   # your own SearXNG, and nobody else
 ## Changing them while lol runs
 No restart: lol notices what you edit.
 
-- A new or changed command works on your next line, and Tab shows it.
+- A new or changed command works on your next line, and shows in the list under `/`.
 - Your rules (`CLAUDE.md`, `AGENTS.md`, …), skills and `~/.lol/config.toml` count from your next message. If you edit a rules file while lol works, it is told at its next step, and keeps to the new text.
 - An agent file counts for the next helper lol starts.
 - MCP servers count from lol's next step.

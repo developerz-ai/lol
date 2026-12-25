@@ -4,6 +4,7 @@
 #include "lol/app/observers.hpp"
 #include "lol/app/within.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
@@ -21,10 +22,11 @@
 #include <chrono>
 #include <exception>
 #include <format>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <random>
 #include <ranges>
-#include <set>
 #include <utility>
 
 namespace lol::app {
@@ -159,13 +161,58 @@ Tier tier_of(const std::optional<provider::Pricing>& pricing) {
     return pricing && pricing->in < kCheapInputUsdPerMtok ? Tier::cheap : Tier::smart;
 }
 
-provider::Reasoning effort_for(std::string_view agent, Tier tier) {
+namespace {
+
+// Is a judgment this agent's work? It is named by its role.
+bool judges(std::string_view agent) {
     const auto role = agent.substr(0, agent.find(':'));
-    const bool judgment = role == "judge" || role == "plan" || role == "review";
+    return role == "judge" || role == "plan" || role == "review";
+}
+
+} // namespace
+
+provider::Reasoning effort_for(std::string_view agent, Tier tier) {
     if (tier == Tier::cheap) {
-        return judgment ? provider::Reasoning::high : provider::Reasoning::medium;
+        return judges(agent) ? provider::Reasoning::high : provider::Reasoning::medium;
     }
-    return judgment ? provider::Reasoning::medium : provider::Reasoning::low;
+    return judges(agent) ? provider::Reasoning::medium : provider::Reasoning::low;
+}
+
+void ModelHub::set_effort(std::optional<provider::Reasoning> level) {
+    const std::scoped_lock lock(mutex_);
+    effort_ = level;
+}
+
+std::optional<provider::Reasoning> ModelHub::effort() const {
+    const std::scoped_lock lock(mutex_);
+    return effort_;
+}
+
+provider::Reasoning ModelHub::default_effort(std::string_view agent, const ModelRef& ref) const {
+    const auto info = deps_.catalog.find(ref.provider, ref.model);
+    return kReasonByDefault ? effort_for(agent, tier_of(info ? info->pricing : std::nullopt))
+                            : provider::Reasoning::off;
+}
+
+provider::Reasoning ModelHub::effort_of(std::string_view agent, const ModelRef& ref) const {
+    const auto own = default_effort(agent, ref);
+    const auto set = effort();
+    if (!set) {
+        return own;
+    }
+    // A verdict made cheap costs a round of the whole run, but the levels over `high` are for the
+    // work: a judge reads it, and is asked again each round.
+    return judges(agent) ? std::max(std::min(*set, provider::Reasoning::high), own) : *set;
+}
+
+std::vector<provider::Reasoning> ModelHub::efforts(const ModelRef& ref) const {
+    auto info = deps_.catalog.find(ref.provider, ref.model);
+    return info ? std::move(info->efforts) : std::vector<provider::Reasoning>{};
+}
+
+std::optional<bool> ModelHub::thinks(const ModelRef& ref) const {
+    const auto info = deps_.catalog.find(ref.provider, ref.model);
+    return info ? info->reasoning : std::nullopt;
 }
 
 std::vector<std::string_view> split_chain(std::string_view text) {
@@ -230,6 +277,14 @@ ModelHub::checked_fallbacks(const std::vector<config::Provider>& providers,
     return out;
 }
 
+std::span<const std::string> ModelHub::HubConfig::then(std::string_view ref) const {
+    auto it = fallbacks.find(ref);
+    if (it == fallbacks.end()) {
+        it = fallbacks.find(config::listed_id(ref));
+    }
+    return it == fallbacks.end() ? std::span<const std::string>{} : std::span{it->second};
+}
+
 std::shared_ptr<const ModelHub::HubConfig> ModelHub::snapshot() const {
     const std::scoped_lock lock(mutex_);
     return config_;
@@ -249,11 +304,13 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
     auto next = std::make_shared<const HubConfig>(HubConfig{.providers = std::move(providers),
                                                             .fallbacks = std::move(chains),
                                                             .generation = config_->generation + 1});
-    // Changed or gone: its connections, key, list and learned limits are of the old entry.
-    std::set<std::string, std::less<>> changed;
+    // Changed or gone: its connections, key, list, account and learned limits are of the old entry.
+    std::map<std::string, bool, std::less<>> changed; // → still at the same URL
     for (const auto& old : config_->providers) {
-        if (std::ranges::find(next->providers, old) == next->providers.end()) {
-            changed.insert(old.name);
+        const auto now = std::ranges::find(next->providers, old.name, &config::Provider::name);
+        const bool there = now != next->providers.end();
+        if (!there || *now != old) {
+            changed.emplace(old.name, there && now->url == old.url);
         }
     }
     // A router's key is its members' refs, `a/x|b/y`.
@@ -281,10 +338,19 @@ void ModelHub::reconfigure(std::vector<config::Provider> providers,
         }
     }
     std::erase_if(learned_, [&](const auto& limit) { return touched(limit.first); });
-    for (const auto& name : changed) {
+    for (const auto& [name, same_url] : changed) {
         resolved_keys_.erase(name);
         if (const auto it = listed_.find(name); it != listed_.end()) {
             listed_.erase(it);
+        }
+        // What was read of its account goes, and what is being read is dropped (read_account()).
+        deps_.gauge.forget(name);
+        if (const auto it = accounts_.find(name); it != accounts_.end()) {
+            if (same_url) {
+                it->second = {}; // the same server, so it tells: the new key's is due
+            } else {
+                accounts_.erase(it);
+            }
         }
     }
     // A route over untouched entries stays current; routes are found by their chain, so a chain
@@ -317,9 +383,7 @@ std::expected<void, provider::Error> ModelHub::set_fallbacks(std::string_view re
 std::vector<std::string> ModelHub::chain(std::string_view ref) const {
     std::vector<std::string> out{std::string{ref}};
     const auto snap = snapshot();
-    if (const auto it = snap->fallbacks.find(ref); it != snap->fallbacks.end()) {
-        out.insert(out.end(), it->second.begin(), it->second.end());
-    }
+    std::ranges::copy(snap->then(ref), std::back_inserter(out));
     return out;
 }
 
@@ -434,6 +498,9 @@ ModelHub::connect(const HubConfig& snap, const config::Provider& entry, std::str
                           .bearer = config::sends_bearer(entry.key),
                           .quirks = provider::quirks_for_host(provider::host_of(entry.url)),
                           .openrouter_routing = {}};
+    if (const auto sort = config::sort_at(entry.url, entry.sort); !sort.empty()) {
+        ep.openrouter_routing["sort"] = sort;
+    }
     auto caps = co_await provider::probe(deps_.transport, deps_.cache, ep);
     if (!caps) {
         co_return std::unexpected(std::move(caps.error()));
@@ -457,8 +524,9 @@ ModelHub::listing(std::string_view provider_name) {
         co_return listed;
     }
     // OpenRouter says what is left of the key's credit, a gateway how many of its accounts are
-    // ready. Only the screen shows it, so no list and no request waits for it.
-    if (provider::sells_credit(ep->base_url) ||
+    // ready (one that lists nothing may be a gateway without any). Only the screen shows it, so no
+    // list and no request waits for it.
+    if (provider::sells_credit(ep->base_url) || listed->models.empty() ||
         std::ranges::any_of(listed->models, [](const auto& m) { return !m.billing.empty(); })) {
         const std::scoped_lock lock(mutex_);
         accounts_.try_emplace(std::string{provider_name});
@@ -470,24 +538,92 @@ ModelHub::listing(std::string_view provider_name) {
 }
 
 bool ModelHub::account_due(std::string_view provider_name) const {
-    constexpr std::chrono::minutes kAge{5};
     const std::scoped_lock lock(mutex_);
     const auto it = accounts_.find(provider_name);
-    return it != accounts_.end() && deps_.clock.now() - it->second >= kAge;
+    return it != accounts_.end() && it->second.due(deps_.clock.now());
 }
 
-boost::asio::awaitable<void> ModelHub::read_account(const provider::Endpoint& endpoint) {
-    {
-        const std::scoped_lock lock(mutex_);
-        accounts_[endpoint.name] = deps_.clock.now(); // asked, whatever comes of it
+bool ModelHub::account_read(std::string_view provider_name) const {
+    const std::scoped_lock lock(mutex_);
+    const auto it = accounts_.find(provider_name);
+    return it != accounts_.end() && !it->second.due(deps_.clock.now());
+}
+
+boost::asio::awaitable<bool> ModelHub::account(std::string provider_name) {
+    if (account_due(provider_name)) {
+        co_await read_account(provider_name);
     }
-    auto reading = co_await provider::read_account(deps_.transport, endpoint);
-    if (!reading) {
-        log::warn("{}: account not read: {}", endpoint.name, provider::describe(reading.error()));
-        co_return;
+    const auto reading = deps_.gauge.reading(provider_name);
+    co_return reading && reading->account;
+}
+
+boost::asio::awaitable<std::expected<std::optional<provider::FuelReading>, provider::Error>>
+ModelHub::ask_account(std::string_view provider_name) {
+    const auto ep = co_await endpoint(provider_name, "");
+    if (!ep) {
+        co_return std::unexpected(ep.error());
     }
-    if (auto& got = *reading; got.has_value()) {
-        deps_.gauge.update(endpoint.name, std::move(got).value());
+    co_return co_await provider::read_account(deps_.transport, *ep);
+}
+
+boost::asio::awaitable<void> ModelHub::read_account(std::string provider_name) {
+    for (;;) {
+        const auto mine = std::make_shared<Done>(co_await asio::this_coro::executor);
+        std::shared_ptr<Done> busy;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (!std::ranges::contains(
+                    config_->providers, provider_name, &config::Provider::name)) {
+                co_return;
+            }
+            auto& reading = accounts_[provider_name].reading;
+            busy = reading;
+            if (!busy) {
+                reading = mine;
+            }
+        }
+        if (busy) {
+            (void)co_await busy->async_receive(asio::as_tuple(asio::use_awaitable));
+            if (account_read(provider_name)) {
+                co_return;
+            }
+            continue; // that one was given up on, or was of an old key: this one asks
+        }
+        std::exception_ptr stopped;
+        std::expected<std::optional<provider::FuelReading>, provider::Error> said;
+        try {
+            said = co_await ask_account(provider_name); // with the key the config has from here on
+        } catch (const std::exception&) {
+            stopped = std::current_exception();
+        }
+        const asio::cancellation_state esc = co_await asio::this_coro::cancellation_state;
+        const bool given_up =
+            stopped || (!said && esc.cancelled() != asio::cancellation_type::none);
+        bool current = false; // else a reload changed the entry: this was the old key's
+        {
+            const std::scoped_lock lock(mutex_);
+            const auto it = accounts_.find(provider_name);
+            current = it != accounts_.end() && it->second.reading == mine;
+            if (current) {
+                it->second.reading.reset();
+                if (!given_up) {
+                    it->second.asked = deps_.clock.now(); // whatever came of it
+                }
+                if (said && *said) {
+                    deps_.gauge.update(provider_name, **said);
+                }
+            }
+        }
+        mine->close();
+        if (stopped) {
+            std::rethrow_exception(stopped);
+        }
+        if (!said && !given_up) {
+            log::warn("{}: account not read: {}", provider_name, provider::describe(said.error()));
+        }
+        if (current) {
+            co_return;
+        }
     }
 }
 
@@ -508,7 +644,7 @@ ModelHub::refresh(std::string_view provider_name) {
     }
     auto refreshed = co_await deps_.catalog.refresh(*ep);
     if (account_due(provider_name)) {
-        co_await read_account(*ep);
+        co_await read_account(std::string{provider_name});
     }
     co_return refreshed;
 }
@@ -555,7 +691,8 @@ ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
                      .model = std::move(ref.model),
                      .reasons = info && info->reasoning == true,
                      .thinking_form = info ? info->thinking_form : std::nullopt,
-                     .stands_for = info ? info->stands_for : std::string{}};
+                     .stands_for = info ? info->stands_for : std::string{},
+                     .efforts = info ? info->efforts : std::vector<provider::Reasoning>{}};
 }
 
 provider::Target ModelHub::target_locked(Route& route, Member member) {
@@ -568,7 +705,8 @@ provider::Target ModelHub::target_locked(Route& route, Member member) {
             .model = std::move(member.model),
             .reasons = member.reasons,
             .thinking_form = member.thinking_form,
-            .stands_for = std::move(member.stands_for)};
+            .stands_for = std::move(member.stands_for),
+            .efforts = std::move(member.efforts)};
 }
 
 boost::asio::awaitable<std::optional<provider::Target>> ModelHub::stand_in(Route& route,
@@ -607,9 +745,7 @@ ModelHub::router(const ModelRef& ref, std::optional<provider::Error>& missed) {
         {
             const std::scoped_lock lock(mutex_);
             snap = config_;
-            if (const auto it = snap->fallbacks.find(ref.str()); it != snap->fallbacks.end()) {
-                names.insert(names.end(), it->second.begin(), it->second.end());
-            }
+            std::ranges::copy(snap->then(ref.str()), std::back_inserter(names));
             if (missed) {
                 names.erase(names.begin()); // asked for just now, in vain
             }
@@ -736,9 +872,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                 waiting.reset();
                 log::warn("waiting for {}: {}", ref->provider, provider::describe(error));
                 if (provider::gateway_verdict(error)) {
-                    if (auto ep = co_await endpoint(ref->provider, ref->model)) {
-                        co_await read_account(*ep); // the screen can say how the pool stands
-                    }
+                    co_await read_account(ref->provider); // the screen says how the pool stands
                 }
                 waiting.emplace(outages_, ref->provider, deps_.clock.now(), why_down(error));
             }
@@ -822,16 +956,14 @@ ModelHub::ask(const ModelRef& ref, const provider::Request& request, provider::E
     if (usable && !*usable) {
         co_return std::unexpected(unpriced(ref));
     }
-    // What is sent: the request, with the reasoning its tier and role ask for, unless its agent
-    // was given one. The router passes it on
+    // What is sent: the request, with the reasoning `/effort` or its tier and role ask for, unless
+    // its agent was given one. The router passes it on
     // only to a target that reasons (Target::reasons). Built for each send, so the router's
     // by-value copy is the only one.
     const auto sent = [&] {
         provider::Request out = request;
-        if (kReasonByDefault && !out.reasoning_chosen &&
-            out.reasoning == provider::Reasoning::off) {
-            const auto info = deps_.catalog.find(ref.provider, ref.model);
-            out.reasoning = effort_for(request.agent, tier_of(info ? info->pricing : std::nullopt));
+        if (!out.reasoning_chosen && out.reasoning == provider::Reasoning::off) {
+            out.reasoning = effort_of(request.agent, ref);
         }
         return out;
     };

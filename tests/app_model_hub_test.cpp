@@ -6,6 +6,7 @@
 #include "lol/app/model_hub.hpp"
 #include "lol/app/models.hpp"
 #include "lol/app/observers.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/refs.hpp"
 #include "lol/config/scrub.hpp"
 #include "lol/provider/probe.hpp"
@@ -79,9 +80,14 @@ class OpenRouter final : public provider::Transport {
 public:
     std::vector<net::Request> requests;
     bool lists = true;
-    bool hangs = false;      // the list never comes
-    bool gateway = false;    // its models have a billing class: it has a pool status too
-    bool pool_hangs = false; // that status never comes
+    bool hangs = false;        // the list never comes
+    bool gateway = false;      // its models have a billing class: it has a pool status too
+    bool pool_hangs = false;   // that status never comes
+    std::string pool_hangs_at; // the same for one of several
+    std::string pool = R"({"data":[{"id":"a","accounts":1,"available":1}]})";
+    unsigned pool_status = 200;
+    std::string credit = R"({"data":{"limit":50,"limit_remaining":41.7}})";
+    std::function<void()> on_account; // runs once, while what an account says is under way
     std::chrono::milliseconds slow{0};
     std::deque<std::variant<net::Response, net::Error>> script; // replies before the good one
     std::string before_error;        // what arrives before an error of the script
@@ -96,15 +102,15 @@ public:
             co_return response(503, "down"); // every price below is the router's own
         }
         if (url.ends_with("/key")) {
-            co_return response(200, R"({"data":{"limit":50,"limit_remaining":41.7}})");
+            co_return said_now(200, credit);
         }
         if (url.contains("/providers")) {
-            if (pool_hangs) {
+            if (pool_hangs || (!pool_hangs_at.empty() && url.starts_with(pool_hangs_at))) {
                 boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
                                                   std::chrono::minutes{1});
                 co_await forever.async_wait(boost::asio::use_awaitable);
             }
-            co_return response(200, R"({"data":[{"id":"a","accounts":1,"available":1}]})");
+            co_return said_now(pool_status, pool);
         }
         if (url.contains("/models")) {
             if (hangs) {
@@ -151,6 +157,21 @@ public:
         co_return reply;
     }
 
+    // What `body` is now: on_account comes too late to change this answer.
+    net::Response said_now(unsigned status, std::string body) {
+        if (auto hook = std::exchange(on_account, nullptr)) {
+            hook();
+        }
+        return response(status, std::move(body));
+    }
+
+    // How often it was asked what is left.
+    [[nodiscard]] std::ptrdiff_t accounts_asked() const {
+        return std::ranges::count_if(requests, [](const net::Request& q) {
+            return q.url.ends_with("/key") || q.url.ends_with("/providers");
+        });
+    }
+
     static bool has(const net::Request& request, std::string_view header) {
         return std::ranges::any_of(request.headers,
                                    [&](const auto& h) { return h.name == header; });
@@ -177,6 +198,7 @@ struct Rig {
     agent::test::RecordingObserver seen;
     std::string base{kBase};
     std::string key = "not-a-key";
+    std::string sort;
     std::string printed = "token-1"; // by a `!command` key
     int renewed = 0;
     std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
@@ -187,7 +209,8 @@ struct Rig {
 
     app::ModelHub hub(bool priced_only) {
         return app::ModelHub{
-            {config::Provider{.name = "openrouter", .profile = "", .url = base, .key = key}},
+            {config::Provider{
+                .name = "openrouter", .profile = "", .url = base, .key = key, .sort = sort}},
             keys,
             app::HubDeps{.transport = net,
                          .cache = kv,
@@ -283,6 +306,220 @@ TEST_CASE("hub: a gateway's pool status holds up no list and no request, its own
     CHECK(asked_pool() == 1); // by its owner, never on the way of a request
     std::ignore = run(hub.refresh("openrouter"));
     CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: a screen gets how the accounts stand the first time it asks", "[app][provider]") {
+    // Failure first: /model listed a provider nobody had used yet, its account was asked in the
+    // background, and the screen was drawn without it.
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    auto hub = r.hub(false);
+    const auto asked_pool = [&r] {
+        return std::ranges::count_if(
+            r.net.requests, [](const net::Request& q) { return q.url.contains("/providers"); });
+    };
+    CHECK_FALSE(run(hub.account("openrouter"))); // not listed: nobody knows yet that it tells
+    CHECK_FALSE(run(hub.account("nobody")));
+    CHECK(asked_pool() == 0);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+
+    // Two that want it at once ask once: the owner's refresh is under way beside the screen.
+    const auto [mine, theirs, refreshed] =
+        run(hub.account("openrouter") && hub.account("openrouter") && hub.refresh("openrouter"));
+    CHECK(mine);
+    CHECK(theirs);
+    CHECK(asked_pool() == 1);
+    CHECK(run(hub.account("openrouter")));
+    CHECK(asked_pool() == 1); // just read
+    r.clock.advance(std::chrono::minutes{5});
+    CHECK(run(hub.account("openrouter")));
+    CHECK(asked_pool() == 2);
+}
+
+TEST_CASE("hub: a screen that gave up on a slow account leaves it to the refresh",
+          "[app][provider]") {
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    r.net.pool_hangs = true;
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    const auto gives_up =
+        [](app::ModelHub& asked,
+           bool& hangs) -> boost::asio::awaitable<std::expected<bool, std::string>> {
+        auto known =
+            co_await app::within(std::chrono::milliseconds{20}, asked.account("openrouter"));
+        hangs = false; // from here on it answers
+        co_return known;
+    };
+    const auto [known, refreshed] =
+        run(gives_up(hub, r.net.pool_hangs) && hub.refresh("openrouter"));
+    CHECK_FALSE(known.has_value());
+    CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
+    CHECK(run(hub.account("openrouter")));
+}
+
+TEST_CASE("hub: an account that has nothing to tell is not asked at every screen",
+          "[app][provider]") {
+    // Failure first: each /model asked again, and waited for it.
+    const auto asks = [](Rig& r) {
+        auto hub = r.hub(false);
+        REQUIRE(run(hub.models("openrouter")).has_value());
+        for (int i = 0; i < 3; ++i) {
+            CHECK_FALSE(run(hub.account("openrouter")));
+        }
+        CHECK(r.net.accounts_asked() == 1);
+        r.clock.advance(std::chrono::minutes{5});
+        CHECK_FALSE(run(hub.account("openrouter")));
+        CHECK(r.net.accounts_asked() == 2);
+    };
+    Rig uncapped;
+    uncapped.net.credit = R"({"data":{"limit":null,"limit_remaining":null}})";
+    asks(uncapped);
+    for (const unsigned status : {404U, 503U}) {
+        Rig r;
+        r.base = "https://router.example.com/v1";
+        r.net.gateway = true;
+        r.net.pool_status = status;
+        asks(r);
+    }
+}
+
+namespace {
+
+config::Provider keyed(std::string name, std::string url, std::string key) {
+    return {.name = std::move(name), .profile = "", .url = std::move(url), .key = std::move(key)};
+}
+
+} // namespace
+
+TEST_CASE("hub: what the old key's account said goes with the key", "[app][provider]") {
+    // Failure first: "$41.70 of $50 left" stayed over a new key without a cap until lol ended.
+    Rig r;
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& provider) { told.push_back(provider); };
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    REQUIRE(run(hub.account("openrouter")));
+    r.gauge.mark_exhausted("openrouter", "z-ai/glm-5.3", r.clock.now() + std::chrono::hours{24});
+
+    // Another provider comes: this one is as it was.
+    const auto other = keyed("other", "https://llm.example.com/v1", "not-a-key");
+    hub.reconfigure({keyed("openrouter", r.base, r.key), other}, {});
+    CHECK(must(r.gauge.reading("openrouter")).label == "$41.70 of $50 left");
+    CHECK(r.gauge.exhausted_until("openrouter", "z-ai/glm-5.3", r.clock.now()).has_value());
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 1);
+
+    r.net.credit = R"({"data":{"limit":null,"limit_remaining":null}})";
+    hub.reconfigure({keyed("openrouter", r.base, "another-key"), other}, {});
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+    // Nor is the new key out of quota because the old one was.
+    CHECK_FALSE(r.gauge.exhausted_until("openrouter", "z-ai/glm-5.3", r.clock.now()).has_value());
+    // Its owner reads it after the next reply, with no list in between.
+    told.clear();
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(told == std::vector<std::string>{"openrouter"});
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2); // at once, not when the old answer is 5 minutes old
+
+    // At another address there may be no such account: a list says so first.
+    r.net.credit = R"({"data":{"limit":9,"limit_remaining":9}})";
+    hub.reconfigure({keyed("openrouter", "https://llm.example.com/v1", "another-key"), other}, {});
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2);
+}
+
+TEST_CASE("hub: a provider that went and came back is asked again", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    REQUIRE(run(hub.account("openrouter")));
+    hub.reconfigure({}, {});
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+    CHECK_FALSE(run(hub.account("openrouter")));
+    hub.reconfigure({keyed("openrouter", r.base, r.key)}, {});
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2);
+}
+
+TEST_CASE("hub: an account read while the config changes is the new key's", "[app][provider]") {
+    // Failure first: the old key's sources were stored after the reload, as just read.
+    using namespace boost::asio::experimental::awaitable_operators;
+    Rig r;
+    r.base = "https://router.example.com/v1";
+    r.net.gateway = true;
+    r.net.pool = R"({"data":[{"id":"zai","accounts":3,"available":3}]})";
+    auto hub = r.hub(false);
+    REQUIRE(run(hub.models("openrouter")).has_value());
+    r.net.on_account = [&] {
+        r.net.pool = R"({"data":[{"id":"kimi","accounts":2,"available":1}]})";
+        hub.reconfigure({keyed("openrouter", r.base, "another-key")}, {});
+    };
+    const auto [reader, waiter] = run(hub.account("openrouter") && hub.account("openrouter"));
+    CHECK(reader);
+    CHECK(waiter);
+    CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/2 ready");
+    CHECK(r.net.accounts_asked() == 2);
+    CHECK(run(hub.account("openrouter")));
+    CHECK(r.net.accounts_asked() == 2); // just read
+
+    // It is gone meanwhile: nothing is kept of it.
+    r.clock.advance(std::chrono::minutes{5});
+    r.net.on_account = [&] { hub.reconfigure({}, {}); };
+    CHECK_FALSE(run(hub.account("openrouter")));
+    CHECK_FALSE(r.gauge.reading("openrouter").has_value());
+}
+
+TEST_CASE("models: one slow router holds no screen, and the others' accounts are there",
+          "[app][provider][concurrency]") {
+    Rig r;
+    r.net.gateway = true;
+    r.net.pool_hangs_at = "https://slow.example.com";
+    const auto entry = [](std::string profile, std::string url) {
+        return config::Provider{.name = profile + ".router",
+                                .profile = profile,
+                                .url = std::move(url),
+                                .key = "not-a-key"};
+    };
+    app::ModelHub hub{{entry("work", "https://slow.example.com/v1"),
+                       entry("home", "https://router.example.com/v1"),
+                       entry("lab", "https://router2.example.com/v1")},
+                      r.keys,
+                      app::HubDeps{.transport = r.net,
+                                   .cache = r.kv,
+                                   .clock = r.clock,
+                                   .gauge = r.gauge,
+                                   .catalog = r.catalog}};
+    app::LiveScrubber scrubber;
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{"home.router/x"}; },
+                                       .accounts_wait = std::chrono::milliseconds{100}}};
+    CHECK(models.profile_in_use() == "home");
+    auto work = boost::asio::make_work_guard(io);
+    std::jthread thread([&] { io.run(); });
+    const auto listing = models.list();
+    REQUIRE(listing.providers.size() == 3);
+    CHECK_FALSE(r.gauge.reading("home.router").has_value());
+    const auto start = std::chrono::steady_clock::now();
+    models.read_accounts(listing);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{20}); // it hangs for 60
+    CHECK(r.gauge.reading("home.router").has_value());
+    CHECK(r.gauge.reading("lab.router").has_value());
+    CHECK_FALSE(r.gauge.reading("work.router").has_value());
+    work.reset();
+    blocking.join();
 }
 
 TEST_CASE("hub: OpenRouter is asked what is left of the key's credit, and nobody else is",
@@ -573,6 +810,73 @@ TEST_CASE("hub: --max-cost runs a priced model and refuses one without a price",
     for (auto i = before; i < r.net.requests.size(); ++i) {
         CHECK(r.net.requests[i].method == net::Method::get); // refused before anything was paid
     }
+}
+
+TEST_CASE("hub: OpenRouter is asked for the cheapest host, or the one the config says",
+          "[app][provider]") {
+    // `provider` of the last request that went out.
+    const auto routing = [](const Rig& r) {
+        const auto body = boost::json::parse(r.net.requests.back().body).as_object();
+        const auto* provider = body.if_contains("provider");
+        return provider == nullptr ? std::string{} : boost::json::serialize(*provider);
+    };
+    constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+    const auto asked = [&](std::string sort, std::string base, std::string model) {
+        Rig r;
+        r.sort = std::move(sort);
+        r.base = std::move(base);
+        auto hub = r.hub(false);
+        const auto reply = ask(hub, std::move(model));
+        REQUIRE(reply.has_value());
+        return routing(r);
+    };
+    const std::string base{kBase};
+    CHECK(asked("", "https://router.example.com/v1", kModel).empty()); // its own order stands
+    CHECK(asked("balanced", base, kModel) == R"({"require_parameters":true})");
+    CHECK(asked("", base, kModel) == R"({"sort":"price","require_parameters":true})");
+    CHECK(asked("latency", base, kModel) == R"({"sort":"latency","require_parameters":true})");
+    CHECK(asked("", "https://eu.openrouter.ai/api/v1", kModel) ==
+          R"({"sort":"price","require_parameters":true})");
+    CHECK(asked("latency", base, std::string{kModel} + ":nitro") ==
+          R"({"require_parameters":true})"); // the id says it
+}
+
+TEST_CASE("hub: a changed sort reaches the next request", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.requests.back().body.contains(R"("sort":"price")"));
+    hub.reconfigure({config::Provider{.name = "openrouter",
+                                      .profile = "",
+                                      .url = r.base,
+                                      .key = r.key,
+                                      .sort = "throughput"}},
+                    {});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.requests.back().body.contains(R"("sort":"throughput")"));
+}
+
+TEST_CASE("hub: a model on its fastest host keeps its price, window, level and fallbacks",
+          "[app][provider][failover]") {
+    Rig r;
+    auto hub = r.hub(true); // --max-cost: without a price it would be refused
+    constexpr auto kFastest = "openrouter/z-ai/glm-5.3:nitro";
+    REQUIRE(ask(hub, kFastest).has_value());
+    CHECK(r.net.requests.back().body.contains(R"("model":"z-ai/glm-5.3:nitro")"));
+    CHECK(hub.known_limits(kFastest).window == 1'048'576);
+    CHECK(hub.thinks({.provider = "openrouter", .model = "z-ai/glm-5.3:nitro"}) == true);
+    REQUIRE(r.usage.records.size() == 1);
+    CHECK(r.usage.records[0].model == "z-ai/glm-5.3:nitro");
+    CHECK(r.usage.records[0].cost_usd.has_value());
+
+    // What stands in for the model does so on any host, until the ending has a list of its own.
+    REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/anthropic/claude-test"})
+                .has_value());
+    CHECK(hub.chain(kFastest) ==
+          std::vector<std::string>{kFastest, "openrouter/anthropic/claude-test"});
+    REQUIRE(hub.set_fallbacks(kFastest, {"openrouter/z-ai/glm-5.3:free"}).has_value());
+    CHECK(hub.chain(kFastest).back() == "openrouter/z-ai/glm-5.3:free");
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").back() == "openrouter/anthropic/claude-test");
 }
 
 TEST_CASE("hub: an exact ref has a cost without --max-cost", "[app][provider]") {
@@ -1073,8 +1377,8 @@ TEST_CASE("hub: a list that is too old answers at once, and its owner is told", 
         });
     };
     // models.dev is down in this rig: an old copy stands in for it.
-    rig.kv.put("models.dev:v4", "{}");
-    rig.kv.put("models.dev:v4:fetched", R"({"at":1,"etag":""})");
+    rig.kv.put("models.dev:v5", "{}");
+    rig.kv.put("models.dev:v5:fetched", R"({"at":1,"etag":""})");
     REQUIRE(run(hub.models("openrouter")).has_value());
     const auto asked = lists();
     told.clear();
@@ -1758,6 +2062,30 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     // A spawner's choice always wins, off included: said, since left out it would think anyway.
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "worker:1", provider::Reasoning::low) == "low");
     CHECK(sent_reasoning("openrouter/z-ai/glm-5.3", "judge", provider::Reasoning::off) == "none");
+
+    // `/effort`: main and the workers think that much, from the next request on.
+    const std::string glm = "openrouter/z-ai/glm-5.3";
+    hub.set_effort(R::high);
+    CHECK(sent_reasoning(glm, "main") == "high");
+    CHECK(sent_reasoning(glm, "worker:1") == "high");
+    CHECK(sent_reasoning(glm + ":free", "main").empty()); // it cannot think
+    CHECK(sent_reasoning(glm, "worker:1", R::low) == "low");
+    hub.set_effort(R::off);
+    CHECK(sent_reasoning(glm, "main") == "none");
+    CHECK(sent_reasoning(glm, "judge") == "high"); // a judge keeps at least its own
+    CHECK(sent_reasoning(glm, "review:src/net") == "high");
+    // Over high: for main and the workers alone, and only as far as the model goes.
+    hub.set_effort(R::max);
+    CHECK(hub.effort_of("main", {.provider = "openrouter", .model = "z-ai/glm-5.3"}) == R::max);
+    CHECK(hub.effort_of("judge", {.provider = "openrouter", .model = "z-ai/glm-5.3"}) == R::high);
+    CHECK(sent_reasoning(glm, "main") == "high"); // its list names no level
+    hub.set_effort(std::nullopt);
+    CHECK(sent_reasoning(glm, "main") == "medium");
+
+    const app::ModelRef ref{.provider = "openrouter", .model = "z-ai/glm-5.3"};
+    CHECK(hub.thinks(ref) == true);
+    CHECK(hub.thinks({.provider = "openrouter", .model = "z-ai/glm-5.3:free"}) == false);
+    CHECK_FALSE(hub.thinks({.provider = "openrouter", .model = "never/listed"}).has_value());
 }
 
 TEST_CASE("failover: words set from one thread while agents read their chains on others",
@@ -2013,5 +2341,59 @@ TEST_CASE("failover: the words resolve to a chain that changes nothing until it 
     CHECK(hub.chain("dead/z-ai/glm-5.3").size() == 2);
 
     CHECK_FALSE(models.match_chain("nothing-like-it, then claude test", listing).has_value());
+    blocking.join();
+}
+
+TEST_CASE("models: which host is said in words, beside `then`, `from` and a full ref",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    app::LiveScrubber scrubber;
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{}; }}};
+    const app::ModelListing listing{
+        .providers = {{.name = "openrouter",
+                       .profile = "",
+                       .url = std::string{kBase},
+                       .models = {{.id = "z-ai/glm-5.3", .created = 0},
+                                  {.id = "anthropic/claude-test", .created = 0}}},
+                      {.name = "zai",
+                       .profile = "",
+                       .url = "https://api.z.ai/v4",
+                       .models = {{.id = "glm-5.9", .created = 0}}}},
+        .failed = {},
+        .without_list = {"dead"}};
+    const auto refs = [&](std::string_view text) {
+        return models.match_chain(text, listing).value_or(std::vector<std::string>{"none"});
+    };
+    // Neither is guessed away: the word is OpenRouter's, and what it was said of is not.
+    const auto other = models.match("glm 5.9, fastest", listing);
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error().message ==
+          "\"fastest\" says which of OpenRouter's hosts answers, and this is zai/glm-5.9");
+    CHECK(other.error().fix.contains("from openrouter"));
+    CHECK_FALSE(models.match("dead/glm fastest", listing).has_value()); // it has no list to check
+
+    CHECK(refs("glm 5.3, fastest, then claude test, cheapest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro",
+                                   "openrouter/anthropic/claude-test:floor"});
+    CHECK(refs("glm from openrouter, cheapest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:floor"});
+    CHECK(refs("openrouter/z-ai/glm-5.3 fastest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro"});
+    CHECK(refs("openrouter/z-ai/glm-5.3:nitro") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro"});
+
+    // What an agent names: a full ref needs no list.
+    const auto& agents = models.resolver();
+    CHECK(agents.resolve("openrouter/z-ai/glm-5.3, fastest") == "openrouter/z-ai/glm-5.3:nitro");
+    CHECK(agents.resolve("openrouter/z-ai/glm-5.3:floor") == "openrouter/z-ai/glm-5.3:floor");
+    CHECK_FALSE(agents.resolve("dead/z-ai/glm-5.3, fastest").has_value());
     blocking.join();
 }

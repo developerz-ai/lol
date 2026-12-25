@@ -15,7 +15,7 @@ Each of these was decided once, with its reason. A new argument is welcome in an
 | Not in lol | Why |
 |---|---|
 | permission prompts, allow lists, a safe mode, hooks, a settings screen | yolo is the only mode ([002](docs/decisions/002-yolo-only.md)) |
-| a sixth command, a new flag | few concepts; a new one needs a decision record ([003](docs/decisions/003-five-commands.md)) |
+| a new command or flag | few concepts; a new one needs a decision record ([003](docs/decisions/003-five-commands.md)) |
 | `/undo` | git protects the work ([010](docs/decisions/010-no-undo.md)) |
 | a full-screen interface, a GUI, an IDE plugin, telemetry | [not building](docs/idea/00-thesis.md#not-building) |
 | a `.lol/` directory in a user's repo | project state is `.claude/` ([004](docs/decisions/004-claude-dir-is-home.md)) |

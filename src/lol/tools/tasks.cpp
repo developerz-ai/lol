@@ -105,9 +105,7 @@ Job::Job(Strand strand, std::unique_ptr<Child> child, JobSpec spec)
             if (!spec_.silence_after_match) {
                 spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
             }
-            for (auto* w : waiters_) {
-                w->cancel();
-            }
+            wake_waiters();
             for (auto& fn : std::exchange(on_matched_, {})) {
                 fn(*matched_);
             }
@@ -319,9 +317,7 @@ void Job::settle() {
     spec_.heavy.reset(); // the slot is free the moment the command is done
     settled_ = true;
     watch_timer_.cancel();
-    for (auto* w : waiters_) {
-        w->cancel();
-    }
+    wake_waiters();
     on_matched_.clear(); // settled without a match: never called
     for (auto& fn : std::exchange(on_settled_, {})) {
         fn(*this);
@@ -348,19 +344,33 @@ void Job::on_matched(std::function<void(std::string_view)> fn) {
     });
 }
 
-asio::awaitable<Job::Waited> Job::wait_for(milliseconds limit) {
+void Job::wake_waiters() {
+    for (auto* w : waiters_) {
+        w->cancel();
+    }
+}
+
+void Job::look_again() {
+    asio::post(strand_, [self = shared_from_this()] { self->wake_waiters(); });
+}
+
+asio::awaitable<Job::Waited> Job::wait_for(milliseconds limit, std::function<bool()> call_off) {
     co_return co_await asio::co_spawn(
         strand_,
-        [](std::shared_ptr<Job> self, milliseconds window) -> asio::awaitable<Waited> {
+        [](std::shared_ptr<Job> self,
+           milliseconds window,
+           std::function<bool()> off) -> asio::awaitable<Waited> {
             const auto deadline = steady_clock::now() + window;
+            bool called_off = false;
             while (!self->settled_ && !self->matched_) {
+                called_off = off && off();
                 const auto now = steady_clock::now();
-                if (now >= deadline) {
+                if (called_off || now >= deadline) {
                     break;
                 }
                 asio::steady_timer t(self->strand_, deadline - now);
-                // settle() and a match cancel it; registered only while it lives, however this
-                // frame ends (a destroyed frame never resumes past the wait)
+                // settle(), a match and look_again() cancel it; registered only while it lives,
+                // however this frame ends (a destroyed frame never resumes past the wait)
                 const Registered registered(self->waiters_, &t);
                 (void)co_await t.async_wait(asio::as_tuple(asio::use_awaitable));
                 const auto cs = co_await asio::this_coro::cancellation_state;
@@ -368,8 +378,9 @@ asio::awaitable<Job::Waited> Job::wait_for(milliseconds limit) {
                     throw boost::system::system_error(asio::error::operation_aborted);
                 }
             }
-            co_return Waited{.settled = self->settled_, .matched = self->matched_};
-        }(shared_from_this(), limit),
+            co_return Waited{
+                .settled = self->settled_, .matched = self->matched_, .called_off = called_off};
+        }(shared_from_this(), limit, std::move(call_off)),
         asio::use_awaitable);
 }
 

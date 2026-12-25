@@ -140,6 +140,7 @@ struct ToolHarness {
     tools::AgentState agent;
     std::filesystem::path cwd = dir.path();
     std::filesystem::path repo_root;
+    tools::UserLines user; // who types while a call runs
     int calls = 0;
 
     ToolHarness() {
@@ -156,7 +157,8 @@ struct ToolHarness {
                           .session_id = "test-session",
                           .call_id = "call_" + std::to_string(++calls),
                           .services = services,
-                          .agent = agent};
+                          .agent = agent,
+                          .user = user};
     }
 
     // Calls a tool directly (no repair, no output bound); cwd changes are kept.

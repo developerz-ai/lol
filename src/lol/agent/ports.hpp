@@ -27,6 +27,8 @@ class Reminders;
 // executor to them; tests pass in-process fakes (tests/support/agent_fakes.hpp).
 namespace lol::agent {
 
+class Mailbox;
+
 // What a model takes, as far as anyone knows: 0 or nullopt = unknown.
 struct ModelLimits {
     std::int64_t window = 0;       // tokens, input and output together
@@ -97,6 +99,8 @@ struct CallContext {
     // Calls of this same tool in the reply this call came in (1 = alone): `task` sends two or
     // more to the background, so main stays reachable and each report wakes it as it lands.
     std::size_t same_tool = 1;
+    // The calling agent's: a call that waits long lets go for a line of the user's. Null: no mail.
+    std::shared_ptr<Mailbox> inbox{};
 };
 
 struct CallOutcome {
@@ -115,6 +119,9 @@ struct CallOutcome {
     std::chrono::steady_clock::duration waited{};
     // The run stops after this step (`ask` with nobody at the keyboard): TurnEnd::Status::asked.
     bool ends_run = false;
+    // It let go for a line of the user's before its command ended, which still runs or (is_error)
+    // never started: what stands behind it in the reply was written for after that command.
+    bool let_go = false;
 };
 
 class Toolbox {
@@ -216,6 +223,9 @@ public:
                           std::string_view /*model*/,
                           const provider::Usage& /*usage*/) {}
 
+    // Main's work goes to the judge: the evidence is collected, then on_judge().
+    virtual void on_judging() {}
+
     virtual void on_judge(const Verdict& /*verdict*/) {}
 
     // `✉ from → to: text`
@@ -237,6 +247,9 @@ public:
 
     // It answered again, or (not `answered`) nobody waits for it any more.
     virtual void on_wait_over(std::string_view /*provider*/, bool /*answered*/) {}
+
+    // The agent asks for a reply: `model` first, then what stands in for it.
+    virtual void on_ask(std::string_view /*agent*/, std::string_view /*model*/) {}
 
     // The agent's reply was cut off and is asked again: its text since its last other event is
     // void.

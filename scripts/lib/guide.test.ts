@@ -26,6 +26,7 @@ const commandsHpp = read('src/lol/agent/commands.hpp');
 const slash = new Set([
   ...quoted(commandsHpp, 'kRunCommands{'),
   ...quoted(commandsHpp, 'kHousekeeping{'),
+  ...quoted(commandsHpp, 'kClearToo{'),
   // A repo's own command named like one of lol's is `/l<name>`, l for local (agent/imports.cpp).
   ...(read('src/lol/agent/imports.cpp').includes('.name.insert(0, "l")')
     ? quoted(commandsHpp, 'kRunCommands{').map((n) => `l${n}`)
@@ -95,7 +96,8 @@ describe('the guide', () => {
       const sources =
         read('install.sh') +
         read('src/lol/update/self_update.hpp') +
-        read('src/lol/app/auto_staff.hpp');
+        read('src/lol/app/auto_staff.hpp') +
+        read('src/lol/app/link.hpp');
       expect(found.flags.filter((f) => !flags.has(f))).toEqual([]);
       expect(found.subcommands.filter((s) => !subcommands.has(s))).toEqual([]);
       expect(found.slash.filter((s) => !slash.has(s) && !own.includes(s))).toEqual([]);

@@ -157,6 +157,13 @@ std::string from_root(const std::string& dir, const fs::path& root) {
     return rel == "." ? "" : rel.empty() || rel.starts_with("..") ? dir : rel;
 }
 
+// check_facts()' `shown`, for a line that begins in `home`.
+std::function<std::string(const std::string&)> shown_from(std::string home, fs::path root) {
+    return [home = std::move(home), root = std::move(root)](const std::string& dir) {
+        return from_root(after_cd(home, dir), root);
+    };
+}
+
 std::string text_arg(const provider::ToolCall& call, std::string_view key) {
     const auto* v = call.args.if_contains(key);
     return v != nullptr && v->is_string() ? std::string(v->get_string()) : std::string{};
@@ -273,6 +280,9 @@ void RunFacts::begin(PlanProgress from, std::vector<agent::PrEntry> prs, SoFar s
     plan_ = std::move(from);
     files_ = std::move(so_far.files);
     earlier_checks_ = std::move(so_far.checks);
+    if (so_far.killed) { // it was at work when they were stored: they may have ended since
+        std::erase_if(earlier_checks_, was_cut_off);
+    }
     shell_prs_.begin(std::move(so_far.other_prs), std::move(so_far.unknown));
     begun_ = false;
     // main has none in flight now; an agent in the background works on into this run.
@@ -290,12 +300,16 @@ std::vector<FileChange> RunFacts::files() const {
 CheckRows RunFacts::check_rows() const {
     const std::scoped_lock lock(mutex_);
     const auto now = checks_locked();
-    const auto hidden = checks_.hidden();
+    auto hidden = checks_.hidden();
     auto earlier = earlier_checks_;
     std::erase_if(earlier, [&](const PastCheck& past) {
         return std::ranges::contains(now, past.command, &CheckList::Check::command) ||
                std::ranges::contains(hidden, past.command, &PastCheck::command);
     });
+    for (auto& cut : cut_off_locked(earlier)) {
+        std::erase_if(earlier, [&](const PastCheck& past) { return past.command == cut.command; });
+        hidden.push_back(std::move(cut));
+    }
     return rows_of(now, hidden, earlier);
 }
 
@@ -308,6 +322,7 @@ SoFar RunFacts::so_far(SoFar from) const {
         known.push_back({.command = std::move(check.command), .exit = check.exit});
     }
     add_checks(from.checks, std::move(known));
+    add_checks(from.checks, cut_off_locked(from.checks));
     from.other_prs = shell_prs_.others();
     from.unknown = shell_prs_.unknown();
     return from;
@@ -676,9 +691,7 @@ void RunFacts::note_checks_locked(const Pending& pending, const provider::ToolRe
     EndedCall ended{.line = line,
                     .result = result.content,
                     .beside = pending.beside,
-                    .shown = [&](const std::string& dir) {
-                        return from_root(after_cd(pending.home, dir), root_);
-                    }};
+                    .shown = shown_from(pending.home, root_)};
     // Its own time: the clock around it runs on while it waits for a heavy slot.
     const auto took = time_of(result.content)
                           .value_or(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -711,6 +724,29 @@ std::string RunFacts::home_locked(std::string_view agent) const {
 std::vector<CheckList::Check> RunFacts::checks() const {
     const std::scoped_lock lock(mutex_);
     return checks_locked();
+}
+
+std::vector<PastCheck> RunFacts::cut_off_locked(std::span<const PastCheck> known) const {
+    std::vector<PastCheck> out;
+    for (const auto& [key, pending] : calls_) {
+        if (key.first != "main") {
+            continue;
+        }
+        const auto after =
+            std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - pending.at);
+        // As if it had passed: which of them it was at, nobody knows.
+        for (const auto& check : check_facts(pending.call,
+                                             {.call_id = {}, .content = "exit=0"},
+                                             shown_from(pending.home, root_),
+                                             pending.scripts)) {
+            if (std::ranges::none_of(known, [&check](const PastCheck& past) {
+                    return past.command == check.command && past.exit > 0;
+                })) {
+                out.push_back(cut_off(check.command, after));
+            }
+        }
+    }
+    return out;
 }
 
 std::vector<CheckList::Check> RunFacts::checks_locked() const {

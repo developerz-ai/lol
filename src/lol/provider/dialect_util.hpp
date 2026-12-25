@@ -2,6 +2,7 @@
 
 // Helpers shared by the three dialect .cpp files. Internal to src/lol/provider.
 
+#include "lol/config/host_order.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/provider/session_key.hpp"
@@ -63,17 +64,7 @@ inline void malformed(std::string_view data, EventSink& out) {
 }
 
 [[nodiscard]] inline std::string_view effort(Reasoning reasoning) {
-    switch (reasoning) {
-    case Reasoning::low:
-        return "low";
-    case Reasoning::medium:
-        return "medium";
-    case Reasoning::high:
-        return "high";
-    case Reasoning::off:
-        break;
-    }
-    return "";
+    return reasoning == Reasoning::off ? std::string_view{} : name_of(reasoning);
 }
 
 // The same in the words the model takes (Quirks); empty: nothing is said. "Off" is said to a model
@@ -89,7 +80,8 @@ inline void malformed(std::string_view data, EventSink& out) {
     if (quirks.efforts == Efforts::low_high && request.reasoning == Reasoning::medium) {
         return "high";
     }
-    return effort(request.reasoning);
+    return effort(quirks.over_high ? request.reasoning
+                                   : std::min(request.reasoning, Reasoning::high));
 }
 
 // A thinking part's signature is whatever its producer needs back unchanged: an Anthropic
@@ -217,16 +209,22 @@ inline void add_cache_words(boost::json::object& body,
 
 // OpenRouter's `provider` object, in any format: the routing passed through, and
 // require_parameters so it routes only to upstreams that honour tools and every parameter sent
-// (contracts § 2).
-inline void add_routing(boost::json::object& body, const Endpoint& endpoint) {
+// (contracts § 2). A model asked for as `…:nitro` says its own order: no `sort` beside it.
+inline void
+add_routing(boost::json::object& body, const Endpoint& endpoint, std::string_view model) {
     if (!endpoint.quirks.require_parameters && endpoint.openrouter_routing.empty()) {
         return;
     }
     boost::json::object routing = endpoint.openrouter_routing;
+    if (config::has_own_order(model)) {
+        routing.erase("sort");
+    }
     if (endpoint.quirks.require_parameters) {
         routing["require_parameters"] = true;
     }
-    body["provider"] = std::move(routing);
+    if (!routing.empty()) {
+        body["provider"] = std::move(routing);
+    }
 }
 
 // Request::deny_data_collection, for the one gateway that takes it, in any format.

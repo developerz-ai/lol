@@ -1,0 +1,141 @@
+@use '../../../shared/tokens' as t;
+
+.burst {
+  @include t.type(small);
+
+  color: t.role('fg-muted');
+}
+
+.row {
+  @include t.focus-ring;
+  @include t.transition(color);
+
+  display: flex;
+  align-items: baseline;
+  gap: t.space(2);
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  padding-block: t.rem(2px);
+  padding-inline: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      color: t.role('fg');
+    }
+  }
+
+  // Room for a finger without room between the lines of text around it.
+  @media (pointer: coarse) {
+    position: relative;
+    padding-block: t.rem(6px);
+
+    &::after {
+      content: '';
+      position: absolute;
+      inset-block: t.rem(-6px);
+      inset-inline: 0;
+    }
+  }
+}
+
+.arrow {
+  flex: none;
+  align-self: center;
+  margin-inline-start: t.rem(-2px);
+  font-size: t.rem(14px);
+  transition: transform t.duration(fast) t.easing(out);
+}
+
+.open {
+  transform: rotate(90deg);
+}
+
+.words {
+  @include t.truncate;
+
+  min-inline-size: 0;
+}
+
+.verb {
+  color: inherit;
+}
+
+.subject {
+  @include t.machine;
+}
+
+.outcome {
+  @include t.figures;
+  @include t.truncate;
+
+  flex: none;
+  max-inline-size: 60%;
+}
+
+.bad {
+  color: t.role('danger');
+}
+
+.calls {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  padding-inline-start: t.space(5);
+  list-style: none;
+}
+
+.call {
+  min-inline-size: 0;
+}
+
+.detail {
+  display: grid;
+  gap: t.space(1);
+  margin-block: t.space(1) t.space(2);
+}
+
+.burst > .detail {
+  margin-inline-start: t.space(5);
+}
+
+.pre {
+  @include t.focus-ring;
+
+  margin: 0;
+  max-block-size: t.rem(320px);
+  padding: t.space(2) t.space(3);
+  border-radius: t.radius(md);
+  background: t.role('bg-soft');
+  color: t.role('fg');
+  font-family: var(--font-mono);
+  font-size: t.rem(12px);
+  line-height: t.rem(18px);
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+}
+
+.line {
+  display: block;
+}
+
+// The sign says it too: a colour never carries a meaning alone.
+.added {
+  color: t.role('success');
+}
+
+.gone {
+  color: t.role('danger');
+}
+
+.rest {
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,156 @@
+# Starts, queues, resumes and ends sessions. $1 says which; the rest is told at each.
+# Two relays may look after one server: the lock makes each step one step.
+# $run_text and $conf_text, set before this, are the files `run` and `tmux.conf` there.
+umask 077
+mkdir -p "$web" && exec 9>"$web/.lock" && flock -w 60 9 || exit 75
+
+put() { printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
+
+t() { tmux -u -L lol "$@"; }
+
+# The lol of before is gone from session $1. Its window can end a moment before it does, and a second
+# lol in one directory does not start.
+settle() {
+  local d=$web/$1 pid i
+  pid=$(grep -o '"pid":[0-9]*' "$d/state.json" 2>/dev/null | head -n 1)
+  pid=${pid#*:}
+  [[ $pid ]] || return 0
+  for ((i = 0; i < 100; i++)); do
+    # Its number may be somebody else's by now: only its environment says who it is.
+    tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | grep -qxF "LOL_LINK=$d" || return 0
+    ((i != 60)) || kill -9 "$pid" 2>/dev/null
+    sleep 0.1
+  done
+}
+
+launch() {
+  local id=$1 d=$web/$1 server=() pid i
+  settle "$id"
+  [[ -e $d/state.json ]] && mv -f "$d/state.json" "$d/was.json"
+  rm -f "$d/in" "$d/code" "$d/last" "$d/pid"
+  [[ $(cat "$web/run" 2>/dev/null) == "$run_text" ]] || put "$web/run" "$run_text"
+  [[ $(cat "$web/tmux.conf" 2>/dev/null) == "$conf_text" ]] || put "$web/tmux.conf" "$conf_text"
+  if ! t list-sessions &>/dev/null; then
+    # The tmux server in a scope of its own: one started plainly can end with this sign-in.
+    export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}
+    server=(systemd-run --user --scope --quiet --collect)
+    "${server[@]}" true &>/dev/null </dev/null || server=()
+  fi
+  # 9>&-: the tmux server would keep the lock for as long as it runs.
+  if pid=$("${server[@]}" tmux -u -L lol -f "$web/tmux.conf" new-session -d -P -F '#{pane_pid}' \
+    -s "$id" -x 120 -y 40 bash "$web/run" "$id" 2>&1 </dev/null 9>&-); then
+    put "$d/pid" "$pid"
+    # Until it is what it will be: on a slow server that takes seconds, and one that is neither
+    # queued nor alive in between would be taken for dead and started twice.
+    for ((i = 0; i < 600; i++)); do
+      alive "$id" || [[ -e $d/code || ! -e /proc/$pid ]] && break
+      sleep 0.05
+    done
+    ((${#server[@]} == 0)) || protect
+  else
+    put "$d/last" "$pid"
+    put "$d/code" 125
+  fi
+  rm -f "$d/queued"
+}
+
+# Where we may, the OOM killer is told to spare the tmux server: with it every session would go.
+protect() {
+  local pid
+  pid=$(t display-message -p '#{pid}') && ((pid > 1)) &&
+    if ((UID == 0)); then echo -600 >"/proc/$pid/oom_score_adj"; else
+      sudo -n sh -c 'echo -600 >"/proc/$1/oom_score_adj"' _ "$pid"
+    fi
+} &>/dev/null
+
+# Starts what waits, oldest first, while fewer than $1 lols work. One that waits for a person, or is
+# done, takes no place.
+fill() {
+  local limit=$1 busy=0 d id state
+  for d in "$web"/*/; do
+    d=${d%/} id=${d##*/}
+    [[ -e $d/closed || -e $d/queued || $(cat "$d/kind" 2>/dev/null) != lol ]] && continue
+    alive "$id" || continue
+    state=$(cat "$d/state.json" 2>/dev/null)
+    [[ -z $state || $state == *'"state":"working"'* ]] && busy=$((busy + 1))
+  done
+  for d in "$web"/*/queued; do
+    ((busy < limit)) && [[ -e $d ]] || break
+    d=${d%/queued}
+    launch "${d##*/}"
+    busy=$((busy + 1))
+  done
+}
+
+need_tmux() { command -v tmux >/dev/null || exit 5; }
+
+case $1 in
+new) # id kind dir model meta line limit
+  need_tmux
+  d=$web/$2
+  [[ -d $4 ]] || exit 4
+  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$4" || exit 1
+  [[ -z $5 ]] || put "$d/model" "$5"
+  [[ -z $7 ]] || put "$d/line" "$7"
+  # Last: from here on the probe sees it, and it must not look like one that has ended.
+  put "$d/meta.json" "$6" || exit 1
+  if [[ $3 == shell ]]; then launch "$2"; else fill "$8"; fi
+  [[ ! -e $d/queued ]] || echo queued
+  [[ ! -e $d/last ]] || cat "$d/last" >&2
+  ;;
+fill) # limit
+  need_tmux
+  fill "$2"
+  ;;
+resume) # id lol-session by-itself limit
+  need_tmux
+  d=$web/$2
+  [[ -d $d && ! -e $d/closed ]] || exit 3
+  [[ -d $(<"$d/dir") ]] || exit 4
+  if [[ $4 == yes ]]; then
+    if ! alive "$2" && [[ ! -e $d/queued ]]; then
+      tries=$(cat "$d/tries" 2>/dev/null)
+      ((${tries:-0} < 3)) || exit 6
+      : >"$d/queued" # first: nobody is to see it neither queued nor alive
+      put "$d/tries" $((${tries:-0} + 1))
+      [[ -z $3 ]] || put "$d/resume" "$3"
+    fi
+  else
+    rm -f "$d/tries"
+    if [[ -e $d/queued ]]; then
+      # Somebody does not want to wait: now, over the limit. It counts as working from here on, and
+      # the lock lets it leave the queue only once.
+      launch "$2"
+    elif ! alive "$2"; then
+      [[ -z $3 ]] || put "$d/resume" "$3"
+      : >"$d/queued"
+    fi
+  fi
+  fill "$5"
+  [[ ! -e $d/queued ]] || echo queued
+  [[ ! -e $d/last ]] || cat "$d/last" >&2
+  ;;
+end) # id limit
+  d=$web/$2
+  [[ -d $d ]] || exit 3
+  : >"$d/closed"
+  rm -f "$d/queued"
+  flock -u 9
+  if alive "$2"; then
+    if [[ -p $d/in ]]; then
+      into "$d" '{"t":"line","text":"/exit"}' 2
+      for ((i = 0; i < 50; i++)); do alive "$2" || break; sleep 0.1; done
+    fi
+    t kill-session -t "=$2" &>/dev/null
+  fi
+  # What it left in the background goes with it.
+  XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID} \
+    timeout 10 systemctl --user stop "lol-$2-*.scope" &>/dev/null
+  flock -w 30 9 && [[ -z $3 ]] || fill "$3"
+  # A week later nobody looks at it any more.
+  for old in $(find "$web" -mindepth 2 -maxdepth 2 -name closed -mtime +7 -printf '%h\n'); do
+    [[ ${old##*/} =~ ^[a-z0-9]+$ ]] && rm -rf -- "${web:?}/${old##*/}"
+  done
+  ;;
+esac
+exit 0

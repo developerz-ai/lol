@@ -1,9 +1,18 @@
-# 04 — The five commands
+# 04 — Commands
 
 Prompts live in `prompts/commands/*.md`, embedded in the binary. lol's own commands are **never overridden**: `/feature`, `/planx`, `/goal` and `/init` are always the built-in. A repo's own `.claude/commands/feature.md` or `planx.md` (any command file named like one of lol's commands, housekeeping included) is reached as `/lfeature`, `/lplanx`, `l` for local, and gets lol's doctrine footer (`/lfeature` and `/lgoal` are judged). `/init` does not write them: the repo's gate goes in `CLAUDE.md`, which the built-in reads.
 
-## A plain goal: no command needed
-Type the goal, no slash. lol sizes it and runs the whole thing in one go:
+## A plain line: a message
+Text without a command is what it is in any coding agent: lol answers it, or does what it says, and stops when the model ends its turn ([decision 027](../decisions/027-plain-line-is-a-message.md)).
+- No judge, no done-when list, no plan, no agents for what one context holds. It commits, pushes or opens a PR when the line or the repo's own rules ask for it.
+- How the work is done is the same as in a run: it reads before it writes, finds the cause, runs the check that proves the change, and keeps its hands off your data and your uncommitted work.
+- It may ask at any time, in words or with a screen of picks. A question at the end of a reply is answered by your next line.
+- Esc stops it; what you type next is the next message. It is never taken up by itself, at `lol -c` neither.
+- While a run (`/goal`, `/feature`) works or is paused, a plain line belongs to that run.
+- `lol "<text>"` opens the prompt with such a line. **`lol -p "<text>"` is a goal**, as nobody is there to say "go on".
+
+## `/goal <text>` — one line to done
+lol sizes it and runs the whole thing in one go:
 | Size | What lol does |
 |---|---|
 | small (one PR, about ten files or fewer that it can name) | does it directly, the `/feature` way, no plan dir, no agents |
@@ -14,7 +23,7 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
 **The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means, only, before its first change, what nobody but the dev can settle (as many rounds as the answers raise; without a user at the keyboard it stops with exit 4 instead, [decision 017](../decisions/017-ask-at-the-start.md)), and then says they can leave it: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
 
-This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
+The judge keeps it going until done ([03](03-agent-loop.md)). The other commands choose the path themselves: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
 ## `/planx <goal>` — plan only
 Writes a plan another agent (or a later `/feature`) executes with no other context. No source edits.
@@ -38,7 +47,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - Skip for a one-file fix: say so and do nothing.
 
 ## `/feature <goal>` — idea to merged, never stops early
-`/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
+A `/goal` that starts at the build: no sizing, no plan of its own.
 
 1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a question about scope.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
@@ -91,7 +100,7 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 Planned: progress, PRs and the plan's name per row.
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest. `lol --resume=id:83` takes exactly that session, which a script or a printed command needs: the other two mean another one as soon as something else runs here.
 - Restores the full history (compacted as stored, pictures left out), the model and the todo list (every item's status, PR, reason and needs). An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
-- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
+- **An unfinished `/feature` or `/goal` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. A plain line that was cut off is not taken up: the conversation is there, and lol waits for you. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
 - **The last report of a run is about all of it**, however often it stopped: the files changed, tokens, cost, checks, time at work (not the hours it lay stopped) and PRs of every lol that worked on it.
   - *The same run*: it goes on by itself, or a plain line is added to it. *A new one*: whatever is asked once it is done, and `/goal`, a command or a skill at any time. A new run counts from zero, in the same session too. A run on background news beside an open one counts for that one.
   - *Tokens and cost* are the sum of the session's `usage` rows since the run began, so a `kill -9` loses no reply that was billed. *Files* and *checks* are what the agents' calls reported, kept with the run ([07](07-storage.md)), and not what git sees changed since its start: in a dirty tree, or after a pull, that would name the work of others. A check from before a stop shows as `not known whether it still holds`, until it is run again.
@@ -100,8 +109,20 @@ Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the ne
 - The picker shows how a session ended: `done`, `paused`, or `stopped: <why>`.
 - A finished session resumes as a plain conversation with all its context.
 
+## `/effort [auto | off | low | medium | high | xhigh | max]` — how much it thinks
+lol picks the thinking by model and role ([02](02-providers-and-profiles.md) § Reasoning). `/effort high` is for the hard part, `/effort low` for routine edits: it holds for main and the workers from their next request on, a run in flight included, until lol exits, and stands beside the model under the prompt (`gpt-6.2-sol (high)`). `auto` is lol's pick again. Alone it is a slider, ←/→ and Enter, that says which level is the default here:
+```
+ Effort · gpt-6.2-sol
+   Faster                                       Smarter
+   ─▲──────────────────────────────────────────────────
+   auto    off    low    medium    high    xhigh    max
+   the default: low on gpt-6.2-sol, more for judges
+ ←/→ choose · Enter takes it · Esc leaves it
+```
+The slider has the levels this model really has ([02](02-providers-and-profiles.md) § Reasoning): Claude and GPT up to `max`, others stop earlier; where nobody says, `low`, `medium`, `high`. Typed, any level is taken: one the model lacks above `high` is sent as the most it has, and lol says so. `xhigh` and `max` are slow and dear, so lol never picks them. A level goes only to a model whose provider or the public catalog says that it can think; for another one lol says that none is sent. Judge, plan and review keep at least their own level and get `high` at most, and what main chose for one subagent wins ([decision 025](../decisions/025-effort.md)).
+
 ## `/model [ref]` — pick once, every role follows
-`/model` opens a fuzzy picker: profile → provider → model (or type a name: `/model opus`, `/model glm 5.4`). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
+`/model` first lists whose accounts there are, over all profiles, each with how it stands now and what is left of it; Enter opens the models of one, Esc goes back, and typing searches every model at once (or type a name: `/model opus`, `/model glm 5.4`). The models stand in blocks by whose accounts serve them and how that is paid (subscriptions, API, free), under how each source stands now, families together, each with its context, price and capability score; what is typed searches them ([10 § The model list](10-ui.md)). The choice is the persistent default (`lol.db`; `config.toml` holds only providers), and it applies between turns: `/model` while a run works says so and changes nothing.
 
 **`main` is what you picked, always.** The other roles run on it too, unless your words name a model for one. By default lol picks them from the same profile, by capability and price (auto staff, below): main is the boss, the plan role gets the strongest model, workers a cheap capable one; one model in the profile, no list, or no scores → every role runs on main.
 
@@ -120,6 +141,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 | `worker`, `explore`, `compact`, pulse | the cheapest within 15 points of top, and never dearer than main. Main keeps the role when it clears that floor and the pick would not save 40 % |
 | `judge`, `review` | the cheapest within 10 points of top from another family than the models that did the work; none → main |
 
+- **Main on a subscription** → only models that are paid for too, or free, are picked: a model billed by the token, as a router's OpenRouter account serves them, waits for your words.
 - **Never picked**: no score, no price, no tool calling, less than 128k context, a `:variant`, a `~latest` alias, free, preview, beta, deprecated or expiring, and any model that says it uses what is sent to it (the cheap "contributor" tiers). On OpenRouter such requests also carry `data_collection: "deny"`. Other gateways publish nothing about this: there lol only knows the name and the description.
 - `compact` also needs main's context window, and its input price must be under main's cached one: summing up on main reads main's cache.
 - **Main under the floor and nothing cheaper is good enough** → main codes, and only slices specified down to files, steps and checks.
@@ -128,7 +150,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
   - Main sees a short list, not the catalog: capability and price against its own. It is a ladder, cheapest first: the cheapest that is good enough (within 20 points of top, or as good as main), then only clear steps up (neither score inside the other's interval), and nothing that is dearer than main and no better; a step the next one beats for less than half as much again is left out. No step between main's price and ten times it → the cheapest there that is clearly better than main joins (without a score of main's: the cheapest good enough to code). At most six.
   - The ladder ends with the first step beyond ten times main's price. Words did not hold the cost: shown the strongest model at 40 times its own price, a cheap main put the hard job there nearly every time, "only where a miss costs more than its price" or not. What a step up cannot do still reaches the planner's model by itself (escalation, above).
   - No score for any of them → prices alone: the cheapest, the one nearest to three times main's price, the dearest within ten times it. Beyond that a price alone is no reason to pay it.
-  - Beside a main that costs nothing (a coding plan) the list says dollars per million tokens, at lol's mix.
+  - Beside a main that costs nothing (a free model) the list says dollars per million tokens, at lol's mix.
   - The list is there also when every role runs on main (one vendor, or nothing cheap enough to code), and it is fixed for the session, so the prompt cache holds.
 - **Spending above main** is bounded: $1.00 for the plan, $2.00 a run for plan, judge and escalations together. Planned: once the plan has landed, at most half of what the run is expected to cost, and a line that says that cost. `--max-cost` lowers them (a quarter of the cap for the plan, half for all of it) and counts everything; so do the limits themselves: a reply that was cut off or asked for again is billed, too. The limit is checked between replies, so one reply can pass it. A pick that does not fit gives way to the next cheaper one over its floor. One line says it up front: `planning with X (at most $1.00), coding with Y`.
 - **Picks that are late** (a first use, a slow model list) hold no run: they are asked for as the session opens, a run waits at most 1 s for them and starts on main alone. When they come, main is told at its next step who does what, and what it hands out from then on goes to them.
@@ -136,7 +158,7 @@ For a bigger goal lol plans with the smartest model, codes with the cheapest one
 - **A pick whose provider is down** (5xx, 429, no connection after the quick tries), or whose account is refused (its key, no credit left, too little for the dearer model), is not waited for: main answers that call, and the pick is asked again on the next one. Main itself is waited for ([15 § 2](15-contracts.md)).
 - **Who did what**: each agent row shows its model; a run that used several ends with a line `models: claude-fable-5.2 $0.62 · glm-5.4 $0.41`, plus `· N failover(s)` when a model stood in for another ([02](02-providers-and-profiles.md)); `/model` shows the staff after every pick: `staff: every role on X`, or `staff: main X · worker Y · judge Z` with only the roles that differ.
 - **Off**: "just opus". With "from now on" it is remembered until you pick a model with `/model`.
-- Order of precedence: your words (a model or a list, § Dynamic), then `model:` in a command or role file, then a plan seat's `Model` cell ([05](05-subagents.md)), then auto staff. Never across profiles: a work `/model` never spends a personal account.
+- Order of precedence: your words (a model or a list, § Dynamic), then `model:` in a command or role file, then a plan seat's `Model` cell ([05](05-subagents.md)), then auto staff. Auto staff never crosses profiles: a work `/model` never spends a personal account. Your words may ("workers gpt from personal", [02](02-providers-and-profiles.md) § Mixing).
 
 What it picks, worked out on the lists of 2026-12-16 (score; $ per million tokens at lol's mix):
 | Profile, main | plan | worker, explore | judge |

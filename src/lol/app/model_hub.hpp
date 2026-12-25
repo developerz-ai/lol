@@ -84,6 +84,22 @@ class ModelHub final : public agent::Model {
 public:
     ModelHub(std::vector<config::Provider> providers, config::KeyResolver& keys, HubDeps deps);
 
+    // `/effort`: how much main and the workers think from the next request on, in place of the
+    // tier's default; nullopt: the default again. Any thread.
+    void set_effort(std::optional<provider::Reasoning> level);
+    [[nodiscard]] std::optional<provider::Reasoning> effort() const;
+    // What lol itself gives `agent` on this model.
+    [[nodiscard]] provider::Reasoning default_effort(std::string_view agent,
+                                                     const ModelRef& ref) const;
+    // What `agent` thinks with on this model when nobody chose for the request. Who judges (judge,
+    // plan, review) never thinks less than its default: a cheap verdict costs a round. Nor over
+    // `high`: those levels are for the work.
+    [[nodiscard]] provider::Reasoning effort_of(std::string_view agent, const ModelRef& ref) const;
+    // As its provider or the public catalog says; a level is sent only to one that does.
+    [[nodiscard]] std::optional<bool> thinks(const ModelRef& ref) const;
+    // The levels it takes, `off` aside; empty: nobody says.
+    [[nodiscard]] std::vector<provider::Reasoning> efforts(const ModelRef& ref) const;
+
     // The configured providers now; reconfigure() replaces them. Any thread.
     [[nodiscard]] std::shared_ptr<const std::vector<config::Provider>> providers() const;
 
@@ -110,6 +126,10 @@ public:
     // was read minutes ago.
     [[nodiscard]] boost::asio::awaitable<std::expected<void, provider::Error>>
     refresh(std::string_view provider_name);
+    // For a screen about to show it: what is left on the account of a listed provider that tells
+    // it, asked now unless it was in the last minutes, whatever came of it then. True when it is
+    // known. Given up on, it is left to refresh().
+    [[nodiscard]] boost::asio::awaitable<bool> account(std::string provider_name);
 
     // A provider that is down, or cuts a reply off, does not end the call: it waits and asks again
     // (docs/idea/15-contracts.md § 2). Only what waiting can't cure comes back as an error.
@@ -164,10 +184,15 @@ private:
     boost::asio::awaitable<std::expected<bool, provider::Error>> look_up(const ModelRef& ref,
                                                                          bool alone);
     // What is left on the provider's account into the fuel gauge (provider::read_account); a
-    // failure is logged, never fatal.
-    boost::asio::awaitable<void> read_account(const provider::Endpoint& endpoint);
+    // failure is logged, never fatal. Who asks while it is read waits for that answer. When a
+    // reload changes the entry meanwhile, that answer is dropped and the new key's account read.
+    boost::asio::awaitable<void> read_account(std::string provider_name);
+    boost::asio::awaitable<std::expected<std::optional<provider::FuelReading>, provider::Error>>
+    ask_account(std::string_view provider_name);
     // It tells that, and was last asked minutes ago.
     [[nodiscard]] bool account_due(std::string_view provider_name) const;
+    // It was asked in the last minutes, and answered or failed.
+    [[nodiscard]] bool account_read(std::string_view provider_name) const;
 
     // The providers, the chains over them and their generation, published as one: a request
     // reads one snapshot, never providers of one config and chains of another.
@@ -175,6 +200,10 @@ private:
         std::vector<config::Provider> providers;
         std::map<std::string, std::vector<std::string>, std::less<>> fallbacks; // ref → then
         std::uint64_t generation = 0; // reconfigure() calls
+
+        // What stands in for `ref`; for "…/glm-5.4:nitro", which has no list of its own, what
+        // stands in for the model.
+        [[nodiscard]] std::span<const std::string> then(std::string_view ref) const;
     };
 
     // The [fallback] rows that fit `providers`; one that does not is left out, and said so.
@@ -203,6 +232,7 @@ private:
         bool reasons = false;
         std::optional<provider::ThinkingForm> thinking_form{};
         std::string stands_for{};
+        std::vector<provider::Reasoning> efforts{};
     };
 
     // `ref` looked up, then connected as `snap` has it; the error names it.
@@ -270,14 +300,24 @@ private:
     config::KeyResolver& keys_;
     HubDeps deps_;
     mutable std::mutex mutex_;
+    std::optional<provider::Reasoning> effort_;                                    // under mutex_
     std::map<std::string, std::string, std::less<>> resolved_keys_;                // provider →
     std::map<std::string, std::shared_ptr<provider::Provider>, std::less<>> live_; // name|dialect
     // "a/x|b/y" (a chain, from its first live member on) →
     std::map<std::string, std::shared_ptr<Route>, std::less<>> routers_;
     std::set<std::string, std::less<>> listed_; // providers asked once for their list
     std::map<std::string, std::shared_ptr<Done>, std::less<>> listing_; // closed when it is there
-    // Providers that say what is left on their account → when they were last asked.
-    std::map<std::string, provider::SystemTime, std::less<>> accounts_;
+
+    struct Account {
+        provider::SystemTime asked{};    // last, and it answered or failed
+        std::shared_ptr<Done> reading{}; // while it is asked; closed when that ends
+
+        [[nodiscard]] bool due(provider::SystemTime now) const {
+            return now - asked >= std::chrono::minutes{5};
+        }
+    };
+
+    std::map<std::string, Account, std::less<>> accounts_;     // providers that say what is left
     std::map<std::string, std::int64_t, std::less<>> learned_; // ref → window, listed or not
     Outages outages_;
     Relay relay_;

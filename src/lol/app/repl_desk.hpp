@@ -1,17 +1,22 @@
 #pragma once
 
 #include "lol/app/error.hpp"
+#include "lol/app/help.hpp"
+#include "lol/app/link.hpp"
+#include "lol/app/model_choices.hpp"
 #include "lol/app/picks_screen.hpp"
 #include "lol/app/pulser.hpp"
 #include "lol/app/run_board.hpp"
 #include "lol/app/screen_observer.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/title.hpp"
+#include "lol/ui/choice.hpp"
 #include "lol/ui/picker.hpp"
 #include "lol/ui/pulse.hpp"
 #include "lol/ui/repl.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
+#include "lol/ui/suggest.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -52,6 +57,7 @@ public:
         OpenSession open;
         std::function<void(ui::CompletionSource)> completions;
         std::filesystem::path launched_in; // where the user stands; `lol -w` works elsewhere
+        Link* link = nullptr;              // LOL_LINK; already among the session's observers
     };
 
     explicit ReplDesk(Deps deps);
@@ -76,6 +82,9 @@ public:
 
     void typing(std::string_view input) override { picks_.typing(input); }
 
+    // What came through LOL_LINK: an Esc and an answer are done with here.
+    [[nodiscard]] std::optional<std::string> sent() override;
+
     // A /resume or /clear goes on elsewhere, or /exit quits.
     [[nodiscard]] bool leaving() const override { return next_ != nullptr || quit_; }
 
@@ -93,16 +102,16 @@ public:
     // nullptr after /exit, and unless leaving(); take it once the REPL returned.
     [[nodiscard]] std::unique_ptr<Next> take_next() { return std::move(next_); }
 
-    // The live rows, the title, the 10-minute pulse and what Tab offers: called by the ticker.
+    // The live rows, the title, the 10-minute pulse and what the prompt offers: called by the
+    // ticker.
     void tick();
     // Blocks the ticker until the next tick is due: 10 Hz while something moves, slow otherwise.
     void wait_tick(const std::stop_token& stop);
 
 private:
-    // lol's own; asks nobody, reads nothing.
-    [[nodiscard]] static std::vector<std::string> own_commands();
-    // Every command there is, sorted: what Tab offers and /help lists.
-    [[nodiscard]] std::vector<std::string> commands() const;
+    // Tells the prompt what it can offer: lol's commands with the words they know, those of files_,
+    // and agents_.
+    void offer_locked();
 
     // A line that waits. `sent`: main's mailbox has it, for its next tool boundary.
     struct Queued {
@@ -148,6 +157,9 @@ private:
     void run(const Job& job);
     void compact();
     void say_end(const Job& job, const Outcome& outcome);
+    // LOL_LINK: where the REPL is now, and that a run or a plain line is over.
+    void tell_link_locked();
+    void tell_link_end(const Job& job, const Outcome& outcome);
     void say_paused(const std::string& goal);
     void finish_run();
     void start_locked(Job job);
@@ -165,10 +177,24 @@ private:
     bool housekeeping(const std::string& name, const std::string& args);
     void choose_model(const std::string& text);
     [[nodiscard]] std::string staff_text() const;
-    std::expected<ui::ModelChoice, ui::Error> pick_model(const ModelListing& listing);
+    std::expected<ui::ModelChoice, ui::Error> pick_model(ModelListing listing);
+    // `scores` outlives the facts.
+    [[nodiscard]] ModelListFacts list_facts(const provider::ScoreIndex& scores) const;
     void resume(const std::string& args);
     void clear();
     void switch_to(std::optional<std::int64_t> id, std::string model);
+    void effort(const std::string& typed);
+    void autocompact(const std::string& typed);
+    // What they take, and what each word comes to here.
+    // `auto`, then the levels main's model takes, `off` first.
+    [[nodiscard]] std::vector<ui::Command::Word> effort_words() const;
+    [[nodiscard]] std::string compacts(std::string_view policy) const;
+    // One of a few words, picked with the arrows in the frame rows; nullopt: left as it is.
+    [[nodiscard]] std::optional<std::size_t> choose(std::string title,
+                                                    ui::Choice::Ends ends,
+                                                    std::vector<ui::Choice::Option> options,
+                                                    std::size_t now);
+    void help();
     void usage();
     void status();
     void mcp(const std::string& args);
@@ -181,7 +207,10 @@ private:
     void pulse_written(std::expected<Pulser::Written, std::string> written);
     void show_title_locked(const TitleState& state);
     [[nodiscard]] TitleState title_locked(const ui::RunView& view) const;
-    [[nodiscard]] std::vector<std::string> frame_locked(const ui::RunView& view) const;
+    // The rows under the prompt. `running`: `view` is of the run at work; `held`: how many of the
+    // first rows are a question's.
+    [[nodiscard]] std::vector<std::string>
+    frame_locked(const ui::RunView& view, bool running, std::size_t& held) const;
     [[nodiscard]] std::filesystem::path attach_root() const;
 
     [[nodiscard]] std::size_t width() const { return screen_.size().cols; }
@@ -199,6 +228,9 @@ private:
 
     void say(std::string_view line) { out_.say(clean(line)); }
 
+    // Somebody at LOL_LINK waits for this thread: a picker gives way.
+    [[nodiscard]] bool wanted_elsewhere() const { return link_ != nullptr && link_->waiting(); }
+
     void set_picking(bool on);
 
     Session& session_;
@@ -210,6 +242,7 @@ private:
     OpenSession open_;
     std::function<void(ui::CompletionSource)> completions_;
     std::filesystem::path launched_in_;
+    Link* link_;
     std::unique_ptr<Next> next_;
     bool quit_ = false; // /exit: the REPL thread's own, like next_
 
@@ -233,7 +266,8 @@ private:
     std::deque<Queued> read_;        // taken by that run; an Esc can make it put some back
     std::vector<std::string> notes_; // `!cmd` output that came while the session was claimed
     bool running_ = false;
-    bool pulses_ = false;     // a run works, and the board is its own: a pulse may start
+    bool on_board_ = false;   // a run works, and the board is its own
+    bool pulses_ = false;     // and a pulse of it may start
     bool compacting_ = false; // what runs is a /compact
     bool claimed_ = false;
     bool leaving_ = false;              // no run starts here any more
@@ -244,11 +278,12 @@ private:
     std::optional<std::pair<std::string, std::chrono::steady_clock::time_point>> shell_command_;
     RunState state_ = RunState::idle;
     std::string state_reason_;
-    RunState rung_ = RunState::idle;                       // the state the bell last rang for
-    std::vector<std::string> agents_;                      // as last given to Tab
-    std::vector<std::string> commands_;                    // the same
-    std::chrono::steady_clock::time_point names_looked_{}; // worker thread: commands_' last look
-    bool completions_given_ = false;
+    std::string goal_; // the line the last run was started with, and when that was
+    std::optional<std::chrono::system_clock::time_point> goal_at_;
+    RunState rung_ = RunState::idle;  // the state the bell last rang for
+    std::vector<std::string> agents_; // as last offered at the prompt
+    std::vector<FileCommand> files_;  // the same
+    std::optional<std::chrono::steady_clock::time_point> files_looked_; // the ticker's
     ui::PulseSchedule schedule_;
 
     bool board_unfinished_ = false; // worker thread: board_ holds the run that can go on
@@ -258,11 +293,13 @@ private:
     std::jthread worker_; // last: stops and joins before the rest goes
 };
 
-// Which of `sessions` to resume, newest first, as picked in the frame rows; its index.
+// Which of `sessions` to resume, newest first, as picked in the frame rows; its index. None once
+// `leaves` says that somebody wants the thread.
 [[nodiscard]] std::expected<std::size_t, Error>
 pick_session(ui::Screen& screen,
              const ui::Style& style,
              std::span<const store::Session> sessions,
-             std::string typed = {});
+             std::string typed = {},
+             std::function<bool()> leaves = {});
 
 } // namespace lol::app

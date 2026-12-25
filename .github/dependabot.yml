@@ -1,5 +1,5 @@
-# Dependency updates: the workflows' actions and the Bun packages of scripts/ (bun.lock), each as one
-# pull request a month. The cooldown: a release is taken once it is 14 days old, so one that was
+# Dependency updates: the workflows' actions, the Bun packages of scripts/ (bun.lock), and web/'s
+# packages and base images, each as one pull request a month. The cooldown: a release is taken once it is 14 days old, so one that was
 # hijacked or is broken is found by others first; a security update does not wait.
 # The C++ libraries move by hand (vcpkg.json's builtin-baseline: one move, one PR, bin/check and the
 # size budget green): one step there changes and rebuilds all of them. So do the linters by checksum
@@ -28,3 +28,42 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: chore(deps)
+  # web/: the framework's packages are released together and only fit together, so they move as one.
+  # Its major is `bunx x upgrade`'s work, on that pull request's branch.
+  - package-ecosystem: bun
+    directory: /web
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    groups:
+      ultimate:
+        patterns: ["@ultimat3/*"]
+      web:
+        patterns: ["*"]
+        exclude-patterns: ["@ultimat3/*"]
+    commit-message:
+      prefix: chore(web)
+  # The images' base and the test services. Not Bun: every pin of it moves together (the runtime-pin
+  # guard, and the workflows' bun-version). Nor Postgres' major: its data has to move with it.
+  - package-ecosystem: docker
+    directory: /web/docker
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    ignore:
+      - dependency-name: oven/bun
+    commit-message:
+      prefix: chore(web)
+  - package-ecosystem: docker-compose
+    directory: /web/docker
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 14
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: chore(web)

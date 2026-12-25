@@ -1,0 +1,5 @@
+@use '../../../shared/tokens' as t;
+
+.fields {
+  @include t.column(t.space(5));
+}

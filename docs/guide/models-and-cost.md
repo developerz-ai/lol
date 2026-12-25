@@ -15,7 +15,40 @@ You need not choose: without a choice lol starts on the newest model of the stro
 model: glm → work/glm-5.4 · saved as the default
 staff: every role on glm-5.4
 ```
-Part of a name is enough. `/model` alone opens a list, and `lol models` prints it. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+Part of a name is enough. `/model` alone opens a list of whose accounts you can use, in every profile: subscriptions first, then what is billed by the token, then free, each with what is left of it.
+```
+ /model  ❯                                             Enter: its models · type: search all 196
+   subscriptions
+ ▸ ✓ ChatGPT      work       2 of 2 ready · week 53% used, resets Sun 00:01
+     z.ai         work       ready
+     Claude       personal   5 of 7 ready · 2 need login · week 58% used
+     Claude       work       needs login
+   API
+     OpenRouter   work       $185 of $200 left, resets 1 Jan
+```
+An OpenRouter key of your own also says which host is asked for: `cheapest host first` ([how to change it](providers.md#openrouter)).
+
+Enter opens the models of one, Esc comes back. What serves nothing now stays in the list, dim, and says why. A router that lol cannot reach, or whose key is missing, stands at the end under `not connected`; Enter there shows the fix. Behind each model stands what it holds and costs:
+```
+ /model · work · ChatGPT  ❯                           intel: Epoch AI, CC BY 4.0
+                model                      context   $ in / out per M      intel
+   subscription · ChatGPT · 2 of 2 ready · week 53% used, resets Sun 00:01
+ ▸ ✓ gpt        gpt-6.2-sol                   400k   sub ($1.25 / $10)       168
+```
+`sub` means that your plan pays; the price beside it is what the API would ask. `intel` is a public capability score, higher is better. Type to search the models of all profiles, words in any order: `glm`, `opus 5.5`, `free qwen`, `personal opus`, `sub`, `cheap`. A source with hundreds of models, like OpenRouter, shows the best of each family until you type. A budget in dollars comes from a multi-ai-router that tells it; an older one shows the share that is used.
+
+`lol models` prints the plain list. The choice stays until you change it. `lol -m "glm 5.4"` uses another model for one run only.
+
+## How much it thinks
+lol picks that by model and role. For a hard bug you can ask for more, for routine edits for less, also while it works. `/effort` opens a slider; ←/→ moves it, Enter takes it:
+```
+ Effort · gpt-6.2-sol
+   Faster                                       Smarter
+   ─▲──────────────────────────────────────────────────
+   auto    off    low    medium    high    xhigh    max
+   the default: low on gpt-6.2-sol, more for judges
+```
+`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. The slider shows the levels your model has: Claude and GPT go up to `max`, others stop earlier. `xhigh` and `max` are slow and expensive, so lol never picks them itself.
 
 ## What a task costs
 What your provider charges for the tokens. Five small tasks on real Python projects, one run each, all on GLM 5.1 (2026-12-16, an early lol):
@@ -66,7 +99,7 @@ A model can have fallbacks, tried in order when it fails ([decision 016](../deci
 ```
 /model glm 5.1, then openrouter/z-ai/glm-5.1
 ```
-The comma is optional and each part is any name `/model` takes; a command file's `model:` line takes the same words. To keep fallbacks, add a table to `~/.lol/config.toml`, with full names:
+The comma is optional and each part is any name `/model` takes, `glm fastest` too; a command file's `model:` line takes the same words. To keep fallbacks, add a table to `~/.lol/config.toml`, with full names:
 ```toml
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
@@ -89,7 +122,7 @@ Each agent row names the model that agent runs on. `/usage` shows the session an
 ```
 The last line is what is left on the account, for the two that say it: a [router's pool](providers.md#pool-your-subscriptions-and-keys), and the credit limit of an OpenRouter key (`openrouter · $41.70 of $50 left`). lol reads it again every 5 minutes while it works.
 
-A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
+A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. OpenRouter lists one price for a model and its hosts ask others, so such a part can be off, most of all with `fastest`. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
 There is none unless you set one. A big task can cost a lot.
@@ -107,6 +140,6 @@ fix: pick a model with a known price (lol models), or cap with --max-turns
 - A reply without token usage, or one that was cut off, counts by an estimate on the high side.
 
 ## Long conversations
-When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. `/compact` does it now. `/autocompact 60%` does it earlier, for every session from now on; `/autocompact auto` goes back to the default.
+When a conversation gets too long for the model, lol replaces the older part with a summary and goes on. It also does so just before a price step: from 100k tokens on, Claude Haiku 5.5 costs five times as much for the whole request, and GPT from 272k twice as much. By default that is at 70 % of a window over 500k tokens, and when it is full on a smaller one. `/compact` does it now. `/autocompact` opens a slider for it, from 50 % to never, that says at how many tokens each step is; what you take holds for every session from now on, and `auto` is the default again.
 
 Vendors keep a conversation for a while and charge a tenth for what they still have. So lol sends each request with the same beginning as the last one, also for your next line and after `lol -c` within the hour. A break of more than an hour, `/model` and `/compact` start it anew, and the next request pays the full price once.

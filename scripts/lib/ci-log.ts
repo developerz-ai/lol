@@ -29,6 +29,12 @@ const SANITIZER_SUMMARY = /^SUMMARY: \w+Sanitizer: /;
 const FRAME = /^#\d+ /;
 const CTEST_HEADER = 'The following tests FAILED:';
 const CTEST_ENTRY = /^\d+ - .+/;
+/** Bun's test runner: the error first, and the test it belongs to only after it. */
+const BUN_ERROR = /^error: /;
+const BUN_DETAIL = /^(?:Expected|Received|[-+] )/;
+const BUN_FRAME = /^at .*:\d+:\d+\)?$/;
+const BUN_TEST = /^\((pass|fail|skip|todo)\) (.+?)(?: \[[\d.]+m?s\])?$/;
+const BUN_WHY = /^\^ /;
 const STAGE = /^bin\/check: .*(?: is red after | refused to grade )/;
 /** A line that ends any report in progress: a stage verdict or a GitHub annotation. */
 const BOUNDARY = /^bin\/check: |^##\[/;
@@ -63,6 +69,9 @@ export class Causes {
   private catchGroup: { group: Group; left: number; expansion: boolean } | undefined;
   private sanitizer: { group: Group; frames: string[]; lol: string[]; left: number } | undefined;
   private inCtest: Group | undefined;
+  /** What Bun said since its last test: the next (fail) line is whose it is. */
+  private bunError: { lines: string[]; framed: boolean; note?: Group } | undefined;
+  private bunFailed: Group | undefined;
   /** The indented lines just read: before a red stage's verdict they are bin/check's digest of it. */
   private digest: string[] = [];
   stage = '';
@@ -99,6 +108,7 @@ export class Causes {
       if (this.last.length > TAIL) this.last.shift();
     }
     if (this.followCatch(text) || this.followSanitizer(text) || this.followCtest(text)) return;
+    this.followBun(line, text);
     if (STAGE.test(text)) {
       this.stage = text;
       // A stage whose output no extractor knows (the public tree, biome, a linter): its own digest.
@@ -110,7 +120,8 @@ export class Causes {
     }
     this.digest = line.startsWith('  ') ? [...this.digest, text].slice(-GROUP_CAP) : [];
     if (GH_ERROR.test(text)) {
-      this.open(text.replace(GH_ERROR, ''));
+      const note = this.open(text.replace(GH_ERROR, ''));
+      if (this.bunError !== undefined && note !== undefined) this.bunError.note ??= note;
       return;
     }
     if (SETUP_MISSING.test(text)) {
@@ -190,6 +201,40 @@ export class Causes {
     }
     this.inCtest = undefined;
     return false;
+  }
+
+  /**
+   * A failed Bun test: its name, then the error, what was expected and received, and the first line
+   * of ours in the stack. In CI Bun annotates the error too, before it names the test: that group
+   * becomes the test's, and stays as it is when no test follows (an error outside of one). It only
+   * looks: Bun's own lines are not indented, and an indented one is some stage's digest.
+   */
+  private followBun(line: string, text: string): void {
+    if (this.bunFailed !== undefined && BUN_WHY.test(text)) this.add(this.bunFailed, text);
+    const ended = BUN_TEST.exec(line);
+    if (ended !== null) {
+      this.bunFailed = ended[1] === 'fail' ? this.bunTest(`(fail) ${ended[2]}`) : undefined;
+      this.bunError = undefined;
+      return;
+    }
+    if (BUN_ERROR.test(line)) this.bunError = { lines: [text], framed: false };
+    const said = this.bunError;
+    if (said === undefined || said.lines.includes(text)) return;
+    const frame = !said.framed && BUN_FRAME.test(text) && !text.includes('node_modules/');
+    if (frame) said.framed = true;
+    // Two places are kept: the test's name goes first, and a long diff must not push out the frame.
+    if (frame || (BUN_DETAIL.test(line) && said.lines.length < GROUP_CAP - 2))
+      said.lines.push(text);
+  }
+
+  private bunTest(head: string): Group | undefined {
+    const key = head.slice(0, KEY_CHARS);
+    const group = this.seen.has(key) ? undefined : (this.bunError?.note ?? this.open(head));
+    if (group === undefined) return undefined;
+    this.seen.add(key);
+    group.lines[0] = clip(head);
+    for (const line of this.bunError?.lines ?? []) this.add(group, line);
+    return group;
   }
 
   /** The log's last non-empty lines, at most TAIL. */

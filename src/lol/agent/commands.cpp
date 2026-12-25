@@ -19,13 +19,15 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Appended to a repo's local `/lfeature`, `/lplanx`, `/linit`, `/lgoal`: the doctrine a repo file
-// cannot drop.
+constexpr std::string_view kGoalPrompt = "prompts/commands/goal.md";
+
+// Appended to a repo's local `/lfeature`, `/lplanx`, `/linit`, `/lgoal`, with the report of
+// kGoalPrompt: the doctrine a repo file cannot drop.
 constexpr std::string_view kFooter =
-    "\n\n---\nlol: questions go through `ask`, before your first change; after it, decide, say "
-    "why in the report, continue. End with the final report in the shape from the system prompt.";
+    "\n\n---\nlol: this is a run: go on until the whole request is done. Questions go through "
+    "`ask`, before your first change; after it, decide, say why in the report, continue.\n\n";
 constexpr std::string_view kJudgedFooter =
-    "\nRecord the done-when list with `done_when` once you have looked at the repo, before the "
+    "\n\nRecord the done-when list with `done_when` once you have looked at the repo, before the "
     "first change: the judge holds you to it after every turn.";
 
 std::string_view trim(std::string_view s) {
@@ -34,6 +36,15 @@ std::string_view trim(std::string_view s) {
         return {};
     }
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+}
+
+// `text` from its heading `## <title>` up to the next one; empty without it.
+std::string_view section(std::string_view text, std::string_view title) {
+    const auto from = text.find(std::format("## {}\n", title));
+    if (from == std::string_view::npos) {
+        return {};
+    }
+    return text.substr(from, text.find("\n## ", from) - from);
 }
 
 bool path_char(char c) {
@@ -173,7 +184,7 @@ Invocation parse_input(std::string_view line,
                        const tools::SkillSource* skills) {
     line = trim(line);
     if (!line.starts_with('/')) {
-        return Invocation{Invocation::Kind::goal, {}, std::string(line)};
+        return Invocation{Invocation::Kind::plain, {}, std::string(line)};
     }
     auto space = line.find_first_of(" \t\n");
     auto name = std::string(
@@ -205,7 +216,7 @@ Invocation parse_input(std::string_view line,
     if (name.find_first_of("/.") != std::string::npos) {
         // `/src/main.cpp crashes`: a path. Known names come first: a repo's `release.v2.md`
         // is the command `/release.v2`.
-        return Invocation{K::goal, {}, std::string(line)};
+        return Invocation{K::plain, {}, std::string(line)};
     }
     return Invocation{K::unknown, name, args};
 }
@@ -561,6 +572,52 @@ expand_command(const imports::CommandDef& def, std::string_view args, Shell& she
     co_return out;
 }
 
+std::string run_rules(const prompt::Library& library) {
+    const auto text = library.get(kGoalPrompt).value_or("");
+    const auto request = section(text, "Request");
+    if (request.empty()) {
+        return std::string(trim(text));
+    }
+    const auto from = static_cast<std::size_t>(request.data() - text.data());
+    return std::format(
+        "{}\n\n{}", trim(text.substr(0, from)), trim(text.substr(from + request.size())));
+}
+
+std::string without_prompts(std::string message, const prompt::Library& library) {
+    constexpr std::string_view kArgs = "{{args}}";
+    constexpr auto npos = std::string_view::npos;
+    if (const auto rules = run_rules(library); !rules.empty()) {
+        if (const auto at = message.find(rules); at != npos) {
+            message.erase(at, rules.size());
+        }
+    }
+    for (const auto name : kRunCommands) {
+        const auto tmpl = library.get(std::format("prompts/commands/{}.md", name)).value_or("");
+        const auto args = tmpl.find(kArgs);
+        if (args == npos) {
+            continue;
+        }
+        const auto before = tmpl.substr(0, args);
+        const auto at = message.find(before);
+        if (at == npos) {
+            continue;
+        }
+        // Below the request other places are filled in, each run its own way: it is known by what
+        // stands before the first and after the last of them.
+        const auto after = trim(tmpl.substr(args + kArgs.size()));
+        const auto first = after.substr(0, after.find("{{"));
+        const auto last = after.substr(after.contains("}}") ? after.rfind("}}") + 2 : 0);
+        const auto from = message.find(first, at + before.size());
+        const auto to = from == npos ? npos : message.find(last, from);
+        if (to != npos) {
+            const auto words = trim(std::string_view(message).substr(0, from)).size();
+            message.erase(words, to + last.size() - words);
+        }
+        message.replace(at, before.size(), std::format("/{} ", name));
+    }
+    return message;
+}
+
 boost::asio::awaitable<std::expected<Prepared, std::string>>
 prepare(const Invocation& inv,
         const prompt::Library& library,
@@ -573,9 +630,9 @@ prepare(const Invocation& inv,
     using K = Invocation::Kind;
     Prepared p;
     switch (inv.kind) {
-    case K::goal:
+    case K::plain:
         if (inv.args.empty()) {
-            co_return std::unexpected("nothing to do: type a goal");
+            co_return std::unexpected("nothing to do: the line is empty");
         }
         if (auto prompt = attach_files(inv.args, root)) {
             p.prompt = std::move(*prompt);
@@ -583,13 +640,18 @@ prepare(const Invocation& inv,
             co_return std::unexpected(prompt.error());
         }
         p.goal = inv.args;
-        p.judged = true; // a plain goal is /goal: the judge keeps it going (docs/idea/04)
         co_return p;
+    case K::goal:
+        if (inv.args.empty()) {
+            co_return std::unexpected("nothing to do: type a goal");
+        }
+        [[fallthrough]];
     case K::feature:
     case K::planx:
     case K::init: {
         p.goal = inv.args.empty() ? std::string("/") + inv.name : inv.args;
-        p.judged = inv.kind == K::feature;
+        p.run = true;
+        p.judged = inv.kind == K::goal || inv.kind == K::feature;
         auto tmpl = library.get(std::format("prompts/commands/{}.md", inv.name));
         if (!tmpl) {
             co_return std::unexpected(
@@ -624,7 +686,9 @@ prepare(const Invocation& inv,
         // `l` for local: the repo's own version of one of lol's run commands.
         if (inv.name.starts_with('l') &&
             std::ranges::contains(kRunCommands, std::string_view(inv.name).substr(1))) {
+            p.run = true;
             p.prompt += kFooter;
+            p.prompt += trim(section(library.get(kGoalPrompt).value_or(""), "The report"));
             p.judged = inv.name == "lfeature" || inv.name == "lgoal";
             if (p.judged) {
                 p.prompt += kJudgedFooter;

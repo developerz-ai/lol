@@ -1,0 +1,240 @@
+ /model · model  ❯                                    intel: Epoch AI, CC BY 4.0
+                model                      context   $ in / out per M      intel
+   subscription · openai-oauth · 2 of 2 ready · 5h 38% used, resets 14:05
+     gpt        gpt-6.3-astra                 872k   sub ($2.50 / $15)       175
+                gpt-6.2-astra                 872k   sub ($2.50 / $15)       173
+                gpt-6-astra                   872k   sub ($2.50 / $15)       169
+ ▸ ✓            gpt-6.2-sol                   400k   sub ($1.25 / $10)       168
+                gpt-6.1-terra                 400k   sub ($0.60 / $3)        167
+                gpt-6.1-sol                   400k   sub ($1.25 / $10)       165
+                gpt-6-sol                     400k   sub ($1.25 / $10)       163
+                gpt-6-luna                    400k   sub ($0.10 / $0.40)     157
+                gpt-reserve                   200k   sub
+     codex      codex-auto-review                    sub
+   subscription · zai · cooling until 13:13
+     glm        glm-5.4                       200k   sub ($0.60 / $2.20)     157
+                glm-5.3                       200k   sub ($0.60 / $2.20)     155
+                glm-5                         200k   sub ($0.60 / $2.20)     148
+                glm-5-turbo                   200k   sub ($1.20 / $4)
+                glm-4.7                       200k   sub ($0.60 / $2.20)     141
+                glm-4.5-air                   128k   sub ($0.20 / $1.10)
+   API · openrouter · 2 of 2 ready · $3.10 today
+     gpt        openai/gpt-6.3-astra          872k   $2.50 / $15             175
+                openai/gpt-6.2-sol            400k   $1.25 / $10             168
+                openai/gpt-6.1-terra          400k   $0.60 / $3              167
+     claude     …/claude-fable-5.2              1M   $3 / $15                172
+                …/claude-opus-5.5               1M   $5 / $25                171
+                …/claude-sonnet-5.5             1M   $3 / $15                166
+     gemini     google/gemini-4-argon           1M   $2 / $12                168
+     grok       x-ai/grok-4.7                 256k   $3 / $15                164
+     kimi       moonshotai/kimi-k3.1-pro      262k   $0.90 / $3.50           162
+                moonshotai/kimi-k3            262k   $0.60 / $2.50           158
+     qwen       qwen/qwen4-max                262k   $1.20 / $6              159
+     glm        z-ai/glm-5.4                  200k   $0.60 / $2.20           157
+     +10 more: type to search
+   free · cerebras
+     gpt        gpt-oss-120b                  131k   free                    139
+     qwen       qwen-3-235b                   131k   free
+   free · openrouter
+     glm        z-ai/glm-5.3:free             200k   free
+     gemma      …/gemma-4-31b-it:free         262k   free
+   ↓ 5 more: free · openrouter
+
+ /model · model  ❯ glm                                intel: Epoch AI, CC BY 4.0
+           model               context   $ in / out per M      intel
+   subscription · zai · cooling until 13:13
+ ▸   glm   glm-5.4                200k   sub ($0.60 / $2.20)     157
+           glm-5.3                200k   sub ($0.60 / $2.20)     155
+           glm-5                  200k   sub ($0.60 / $2.20)     148
+           glm-4.7                200k   sub ($0.60 / $2.20)     141
+           glm-5-turbo            200k   sub ($1.20 / $4)
+           glm-4.5-air            128k   sub ($0.20 / $1.10)
+   API · openrouter · 2 of 2 ready · $3.10 today
+     glm   z-ai/glm-5.4           200k   $0.60 / $2.20           157
+           z-ai/glm-5.3           200k   $0.55 / $2              155
+   free · openrouter
+     glm   z-ai/glm-5.3:free      200k   free
+
+ /model · model  ❯                                    intel: Epoch AI, CC BY 4.0
+              model                        context   $ in / out per M   intel
+   API · openrouter · $41.70 of $50 left
+ ▸   gpt      openai/gpt-6.3-astra            1.1M   $8 / $40             175
+              openai/gpt-6.2-astra            1.1M   $8 / $40             171
+              openai/gpt-6-astra              1.1M   $10 / $50            169
+     claude   anthropic/claude-fable-5.2        1M   $8 / $40             172
+              anthropic/claude-opus-5.5         1M   $4 / $20             168
+              anthropic/claude-fable-5.1        1M   $10 / $50            166
+     gemini   google/gemini-4-neon              1M   $3 / $15             170
+              google/gemini-4-carbon            1M   $4 / $20             169
+              google/gemini-4-argon             1M   $4 / $20             166
+     muse     meta/muse-wonder                  1M   $4 / $20             161
+     kimi     moonshotai/kimi-k3.1-pro          1M   $0.21 / $8.10        161
+     hy       tencent/hy4                       1M   $0.417 / $1.25       161
+     +291 more: type to search
+   free · openrouter
+     glm      z-ai/glm-5.3:free                 1M   free
+     alm      lab-14/alm-3.8-145b:free       32.8k   free
+     mlm      lab-26/mlm-3.0-157b:free       32.8k   free
+     slm      lab-18/slm-3.8-25b:free        32.8k   free
+     blm      lab-7/blm-3.2-169b:free        32.8k   free
+     hlm      lab-30/hlm-3.0-37b:free        32.8k   free
+     nlm      lab-19/nlm-3.4-181b:free       32.8k   free
+     tlm      lab-11/tlm-3.2-49b:free        32.8k   free
+     clm      lab-0/clm-3.6-193b:free        32.8k   free
+     ilm      lab-23/ilm-3.4-61b:free        32.8k   free
+     olm      lab-12/olm-3.8-205b:free       32.8k   free
+     ulm      lab-4/ulm-3.6-73b:free         32.8k   free
+     +25 more: type to search
+
+ /model · model  ❯ fable claude                       intel: Epoch AI, CC BY 4.0
+              model                           context   $ in / out per M   intel
+   API · openrouter · $41.70 of $50 left
+ ▸   claude   anthropic/claude-fable-5.2           1M   $8 / $40             172
+              anthropic/claude-fable-5.1           1M   $10 / $50            166
+              anthropic/claude-fable-5             1M   $10 / $50            164
+              …/claude-fable-5.2:batch             1M   $4 / $20
+              …/claude-fable-5.1:batch             1M   $5 / $25
+              …/claude-fable-5:batch               1M   $5 / $25
+              …/claude-fable-latest                1M   $8 / $40
+
+ /model · model  ❯                                                                                                intel: Epoch AI, CC BY 4.0
+                model                                    context   $ in / out per M      intel
+   subscription · openai-oauth · 2 of 2 ready · 5h 38% used, resets 14:05 · week 61% · 1.2M tok today
+     gpt        gpt-6.3-astra                               872k   sub ($2.50 / $15)       175
+                gpt-6.2-astra                               872k   sub ($2.50 / $15)       173
+                gpt-6-astra                                 872k   sub ($2.50 / $15)       169
+ ▸ ✓            gpt-6.2-sol                                 400k   sub ($1.25 / $10)       168
+                gpt-6.1-terra                               400k   sub ($0.60 / $3)        167
+                gpt-6.1-sol                                 400k   sub ($1.25 / $10)       165
+                gpt-6-sol                                   400k   sub ($1.25 / $10)       163
+                gpt-6-luna                                  400k   sub ($0.10 / $0.40)     157
+                gpt-reserve                                 200k   sub
+     codex      codex-auto-review                                  sub
+   subscription · zai · cooling until 13:13
+     glm        glm-5.4                                     200k   sub ($0.60 / $2.20)     157
+                glm-5.3                                     200k   sub ($0.60 / $2.20)     155
+                glm-5                                       200k   sub ($0.60 / $2.20)     148
+                glm-5-turbo                                 200k   sub ($1.20 / $4)
+                glm-4.7                                     200k   sub ($0.60 / $2.20)     141
+                glm-4.5-air                                 128k   sub ($0.20 / $1.10)
+   API · openrouter · 2 of 2 ready · $3.10 today
+     gpt        openai/gpt-6.3-astra                        872k   $2.50 / $15             175
+                openai/gpt-6.2-sol                          400k   $1.25 / $10             168
+                openai/gpt-6.1-terra                        400k   $0.60 / $3              167
+     claude     anthropic/claude-fable-5.2                    1M   $3 / $15                172
+                anthropic/claude-opus-5.5                     1M   $5 / $25                171
+                anthropic/claude-sonnet-5.5                   1M   $3 / $15                166
+     gemini     google/gemini-4-argon                         1M   $2 / $12                168
+     grok       x-ai/grok-4.7                               256k   $3 / $15                164
+     kimi       moonshotai/kimi-k3.1-pro                    262k   $0.90 / $3.50           162
+                moonshotai/kimi-k3                          262k   $0.60 / $2.50           158
+     qwen       qwen/qwen4-max                              262k   $1.20 / $6              159
+     glm        z-ai/glm-5.4                                200k   $0.60 / $2.20           157
+     +10 more: type to search
+   free · cerebras
+     gpt        gpt-oss-120b                                131k   free                    139
+     qwen       qwen-3-235b                                 131k   free
+   free · openrouter
+     glm        z-ai/glm-5.3:free                           200k   free
+     gemma      google/gemma-4-31b-it:free                  262k   free
+   ↓ 5 more: free · openrouter
+
+ /model · model  ❯ glm                                                                                            intel: Epoch AI, CC BY 4.0
+           model               context   $ in / out per M      intel
+   subscription · zai · cooling until 13:13
+ ▸   glm   glm-5.4                200k   sub ($0.60 / $2.20)     157
+           glm-5.3                200k   sub ($0.60 / $2.20)     155
+           glm-5                  200k   sub ($0.60 / $2.20)     148
+           glm-4.7                200k   sub ($0.60 / $2.20)     141
+           glm-5-turbo            200k   sub ($1.20 / $4)
+           glm-4.5-air            128k   sub ($0.20 / $1.10)
+   API · openrouter · 2 of 2 ready · $3.10 today
+     glm   z-ai/glm-5.4           200k   $0.60 / $2.20           157
+           z-ai/glm-5.3           200k   $0.55 / $2              155
+   free · openrouter
+     glm   z-ai/glm-5.3:free      200k   free
+
+ /model · model  ❯                                                                                                intel: Epoch AI, CC BY 4.0
+              model                        context   $ in / out per M   intel
+   API · openrouter · $41.70 of $50 left
+ ▸   gpt      openai/gpt-6.3-astra            1.1M   $8 / $40             175
+              openai/gpt-6.2-astra            1.1M   $8 / $40             171
+              openai/gpt-6-astra              1.1M   $10 / $50            169
+     claude   anthropic/claude-fable-5.2        1M   $8 / $40             172
+              anthropic/claude-opus-5.5         1M   $4 / $20             168
+              anthropic/claude-fable-5.1        1M   $10 / $50            166
+     gemini   google/gemini-4-neon              1M   $3 / $15             170
+              google/gemini-4-carbon            1M   $4 / $20             169
+              google/gemini-4-argon             1M   $4 / $20             166
+     muse     meta/muse-wonder                  1M   $4 / $20             161
+     kimi     moonshotai/kimi-k3.1-pro          1M   $0.21 / $8.10        161
+     hy       tencent/hy4                       1M   $0.417 / $1.25       161
+     +291 more: type to search
+   free · openrouter
+     glm      z-ai/glm-5.3:free                 1M   free
+     alm      lab-14/alm-3.8-145b:free       32.8k   free
+     mlm      lab-26/mlm-3.0-157b:free       32.8k   free
+     slm      lab-18/slm-3.8-25b:free        32.8k   free
+     blm      lab-7/blm-3.2-169b:free        32.8k   free
+     hlm      lab-30/hlm-3.0-37b:free        32.8k   free
+     nlm      lab-19/nlm-3.4-181b:free       32.8k   free
+     tlm      lab-11/tlm-3.2-49b:free        32.8k   free
+     clm      lab-0/clm-3.6-193b:free        32.8k   free
+     ilm      lab-23/ilm-3.4-61b:free        32.8k   free
+     olm      lab-12/olm-3.8-205b:free       32.8k   free
+     ulm      lab-4/ulm-3.6-73b:free         32.8k   free
+     +25 more: type to search
+
+ /model · model  ❯ fable claude                                                                                   intel: Epoch AI, CC BY 4.0
+              model                              context   $ in / out per M   intel
+   API · openrouter · $41.70 of $50 left
+ ▸   claude   anthropic/claude-fable-5.2              1M   $8 / $40             172
+              anthropic/claude-fable-5.1              1M   $10 / $50            166
+              anthropic/claude-fable-5                1M   $10 / $50            164
+              anthropic/claude-fable-5.2:batch        1M   $4 / $20
+              anthropic/claude-fable-5.1:batch        1M   $5 / $25
+              anthropic/claude-fable-5:batch          1M   $5 / $25
+              ~anthropic/claude-fable-latest          1M   $8 / $40
+
+ /model · model  ❯ 
+                model                      context
+   subscription · openai-oauth · 2 of 2 ready
+     gpt        gpt-6.3-astra                 872k
+                gpt-6.2-astra                 872k
+                gpt-6-astra                   872k
+ ▸ ✓            gpt-6.2-sol                   400k
+                gpt-6.1-terra                 400k
+                gpt-6.1-sol                   400k
+                gpt-6-sol                     400k
+                gpt-6-luna                    400k
+                gpt-reserve                   200k
+     codex      codex-auto-review
+   subscription · zai · cooling until 13:13
+     glm        glm-5.4                       200k
+                glm-5.3                       200k
+                glm-5                         200k
+                glm-5-turbo                   200k
+                glm-4.7                       200k
+                glm-4.5-air                   128k
+   API · openrouter · 2 of 2 ready · $3.10 today
+     gpt        openai/gpt-6.3-astra          872k
+                openai/gpt-6.2-sol            400k
+                openai/gpt-6.1-terra          400k
+     claude     …/claude-fable-5.2              1M
+                …/claude-opus-5.5               1M
+                …/claude-sonnet-5.5             1M
+     gemini     google/gemini-4-argon           1M
+     grok       x-ai/grok-4.7                 256k
+     kimi       moonshotai/kimi-k3.1-pro      262k
+                moonshotai/kimi-k3            262k
+     qwen       qwen/qwen4-max                262k
+     glm        z-ai/glm-5.4                  200k
+     +10 more: type to search
+   free · cerebras
+     gpt        gpt-oss-120b                  131k
+     qwen       qwen-3-235b                   131k
+   free · openrouter
+     glm        z-ai/glm-5.3:free             200k
+     gemma      …/gemma-4-31b-it:free         262k
+   ↓ 5 more: free · openrouter
+

@@ -220,9 +220,17 @@ private:
                 co_await give_way();
                 co_return CallOutcome{ok(c, "1: code")};
             }
-            // Every set in this walk holds this file or is its directory's alone.
-            const auto path = set.ends_with("**") ? set.substr(0, set.size() - 2) + "x.cpp" : set;
-            const auto allowed = walk.ownership_->authorize(agent, path);
+            const bool whole = set.ends_with("**");
+            const auto dir = whole ? set.substr(0, set.size() - 2) : std::string{};
+            auto path = whole ? dir + "x.cpp" : set;
+            auto allowed = walk.ownership_->authorize(agent, path);
+            if (whole &&
+                !allowed) { // claimed as a file, first: the rest of the directory is its own
+                walk.must(allowed.error().starts_with(path + " is owned by worker:" + path),
+                          agent + " is refused a file nobody claimed first: " + allowed.error());
+                path = dir + "y.cpp";
+                allowed = walk.ownership_->authorize(agent, path);
+            }
             walk.must(allowed.has_value(), agent + " lost its files while it runs");
             const Editing editing(walk, path, agent); // over too when the edit is stopped midway
             co_await give_way(1 + walk.pick(3));
@@ -366,7 +374,9 @@ private:
         } else if (what < 18) {
             note("main: Esc");
             hive_->cancel_all();
-        } else {
+        } else if (open_ == 0) {
+            // Between its calls, as main does. Read under one that waits for news (its third word
+            // to a silent agent), the news would be gone, and that call out for all of kNewsWait.
             read_mail();
         }
     }

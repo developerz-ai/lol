@@ -15,7 +15,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 **Spec drift (`CLAUDE.md` § Rules)**
 - Behaviour that differs from `docs/idea/` without the doc changed in the same PR. The doc wins.
-- A new command, flag or concept without a decision record in `docs/decisions/`. Five commands only (`/planx`, `/feature`, `/init`, `/resume`, `/model`).
+- A new command, flag or concept without a decision record in `docs/decisions/`. Seven commands (`/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`).
 - Docs, README or prompts describing unbuilt behaviour as existing.
 - A breaking change to what the v1 promise covers (`docs/decisions/014-v1-stability.md`: flags and exit codes, `--json` events, config keys, `lol.db` upgrades, the `.claude/` paths lol reads) without a major version.
 
@@ -59,9 +59,19 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 **Prompts and skills (`prompts/`, `skills/`)**
 - Provider-specific wording in a prompt meant for every provider; a rule without its why.
 
+**`web/` (hub and relay, decision 029; Bun and Ultimate, its rules are `web/CLAUDE.md`, not the C++ ones above)**
+- A user's SSH key, provider key, server address or code that reaches the hub (`web/apps/web`), its database, its logs or a push message. They are on the relay alone.
+- A relay query on boxes, sessions, keys, providers or uploads that is not scoped by the member of the request, or an id from the client used before that check. A token accepted without its audience being this relay's own address.
+- A stored key or password in the clear, sent back to the page, or in a log or an error text.
+- A command for a box built by pasting a name, path or text of a user into shell source instead of passing it as a quoted argument.
+- On a box: a file of the relay outside `~/.lol/web` (but for its marked part of `~/.lol/config.toml`, `authorized_keys`, and what a shown setup step installs), a daemon left there, or a clean-up that can reach a file of a repo, a volume or a tagged image.
+- A guard switched off or made a warning in `web/guards/shipped.json`, a floor lowered or a coverage exclusion without a real why in `web/x.verify.json`.
+- A change to `web/packages/protocol` that the hub or the relay of the version before cannot read: the two are updated a minute apart.
+- An import across the line: `src/` or `tests/` opening a file of `web/`, or `web/` one outside it.
+
 ## Gates that matter
 
-- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when any `bin/check (<leg>)` job or `revert-guard` is red. A docs-only change skips the build legs and `check` passes.
+- `check` — the aggregate job in `.github/workflows/ci.yml` and the one entry in `pr.required_checks`. It is red when any `bin/check (<leg>)` job, `web-verdict` or `revert-guard` is red. A docs-only change skips the build legs and `check` passes; a change under `web/` alone runs the `web-*` legs and no C++ leg, a C++ change no `web-*` leg.
 - A fake green is a finding: a skipped or loosened gate, a disabled test, a budget raised to pass.
 - `bin/check` locally, exit 0. Its header lists the steps. Exit 75 means a precondition was missing (the environment, not the change); 79 is a scoped run (`bin/check <paths>`) that passed and leaves the rest to CI; any other non-zero is red.
 - `bin/check-public-tree`: a finding names the file and rule only; fix the file, never widen the allowlist to pass.

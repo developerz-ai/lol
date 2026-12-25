@@ -19,6 +19,8 @@ class Observer;
 struct Mail {
     std::string from;
     std::string text;
+    // From "user", but not their words: the output of a `!cmd` they ran. It asks for nothing.
+    bool note = false;
 };
 
 // One participant's inbox. Many writers (other agents, the REPL), one reader (the owner's
@@ -36,6 +38,8 @@ public:
     // Unread mail, all of it or from `sender`.
     [[nodiscard]] std::size_t count() const;
     [[nodiscard]] std::size_t count(std::string_view sender) const;
+    // The user typed a line that waits here unread.
+    [[nodiscard]] bool user_waits() const;
 
     // Called after every post and every let go of expect(), from any thread, outside the lock.
     void on_post(std::function<void()> waker);
@@ -89,7 +93,10 @@ private:
     std::map<std::string, std::shared_ptr<Mailbox>, std::less<>> boxes_;
 };
 
-// `<lol-reminder>✉ from <sender>: …</lol-reminder>`, one per mail (contracts § 3).
+// `<lol-reminder>✉ from <sender>: …</lol-reminder>`, one per mail (contracts § 3). Behind a line
+// the user typed a second reminder says what it is: main read "also improve how it's working" at
+// the end of a tool result and never came to it. Of its own, so whoever keeps the line
+// (compact.hpp, lasting_in) has the user's words alone.
 [[nodiscard]] std::string render_mail(const Mail& mail);
 
 } // namespace lol::agent

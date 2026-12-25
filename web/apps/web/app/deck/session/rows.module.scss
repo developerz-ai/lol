@@ -1,0 +1,122 @@
+@use '../../../shared/tokens' as t;
+
+// What the user said: found at a glance when one scrolls back, so it has a ground of its own.
+.say {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0 t.space(4);
+  padding: t.space(3) t.space(4);
+  border-radius: t.radius(lg);
+  background: t.role('bg-soft');
+}
+
+.sayText {
+  @include t.type(read);
+
+  flex: 1 1 t.rem(200px);
+  margin: 0;
+  color: t.role('fg-strong');
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.command {
+  @include t.type(small);
+
+  margin-inline-end: t.space(2);
+  color: t.role('fg-muted');
+}
+
+.time {
+  @include t.type(micro);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.mark {
+  @include t.type(small);
+
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: t.space(4);
+  color: t.role('fg-muted');
+}
+
+.markText {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.table {
+  @include t.focus-ring;
+
+  margin: 0;
+  color: t.role('fg');
+  font-family: var(--font-mono);
+  font-size: t.rem(12px);
+  line-height: t.rem(18px);
+  tab-size: 4;
+  overflow-x: auto;
+}
+
+.cut {
+  @include t.rule(block-start);
+
+  margin-block-start: t.space(4);
+  padding-block-start: t.space(3);
+}
+
+.gaps {
+  margin: 0;
+  padding-inline-start: t.space(4);
+}
+
+.pulse {
+  display: grid;
+  margin: 0;
+
+  > div {
+    display: grid;
+    grid-template-columns: t.rem(44px) minmax(0, 1fr);
+    gap: t.space(2);
+  }
+
+  dt,
+  dd {
+    margin: 0;
+  }
+
+  dd {
+    color: t.role('fg');
+  }
+}
+
+.answers {
+  @include t.type(small);
+
+  display: grid;
+  gap: t.space(2);
+  margin: 0;
+  padding-inline-start: t.space(3);
+  border-inline-start: t.stroke(thick) solid t.role('line');
+}
+
+.answer {
+  dt {
+    color: t.role('fg-muted');
+  }
+
+  dd {
+    margin: 0;
+    color: t.role('fg-strong');
+  }
+}
+
+.by {
+  color: t.role('fg-muted');
+}

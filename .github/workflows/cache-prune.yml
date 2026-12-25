@@ -3,8 +3,8 @@ name: cache-prune
 # GitHub keeps 10 GB of caches and evicts the least recently used: main's, when PRs fill it up.
 # After each CI run this deletes what can never be restored again: every cache of a closed PR or a
 # deleted branch (a run by hand on a branch saves about 2 GB there, and a merge deletes the branch),
-# every cache saved under a tag (no other run can restore it), and every ccache, vcpkg and tidy
-# entry but the newest of its lineage on its ref. A lineage is the key without its trailing hash or
+# every cache saved under a tag (no other run can restore it), and every ccache, vcpkg, tidy
+# and bun-web entry but the newest of its lineage on its ref. A lineage is the key without its trailing hash or
 # commit (and a red build's -partial-<run>-<attempt>): ccache-<leg>-<deps>-<owner>, vcpkg-<cc>,
 # vcpkg-musl-<target>, vcpkg-clone, ... Restore keys pick the newest entry of a lineage anyway.
 # Not apt-<hash>: two runner images are out side by side for days, each with its own.
@@ -49,7 +49,7 @@ jobs:
             | (map(select(.ref | startswith("refs/pull/") and (IN($live[]) | not))) +
                map(select(.ref | startswith("refs/heads/") and . != "refs/heads/main" and (IN($heads[]) | not))) +
                map(select(.ref | test("^refs/(heads/refs/)?tags/"))) +
-               (map(select(.key | test("^(ccache|vcpkg|tidy)-"))
+               (map(select(.key | test("^(ccache|vcpkg|tidy|bun-web)-"))
                     | . + {lineage: (.key | sub("-[0-9a-f]{40,}(-partial-[0-9]+-[0-9]+)?$"; ""))})
                 | group_by([.ref, .lineage]) | map(sort_by(.createdAt) | .[:-1][])))
             | map(.id) | unique[]' <<< "$caches")

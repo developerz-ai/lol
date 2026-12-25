@@ -134,8 +134,8 @@ json::object json_of(const guards::UserWork& work) {
             {"incomplete", work.incomplete}};
 }
 
-std::optional<guards::UserWork> user_work_at(const json::object& run) {
-    const auto* v = run.if_contains("user_work");
+std::optional<guards::UserWork> user_work_at(const json::object& in) {
+    const auto* v = in.if_contains("user_work");
     const auto* o = v != nullptr ? v->if_object() : nullptr;
     const auto* listed = o != nullptr ? o->if_contains("files") : nullptr;
     const auto* files = listed != nullptr ? listed->if_array() : nullptr;
@@ -325,6 +325,14 @@ std::string to_json(const WorkState& state) {
         if (run->asked) {
             o["run"].as_object()["asked"] = true;
         }
+        if (run->as_message) {
+            o["run"].as_object()["as_message"] = true;
+        }
+    } else if (state.user_work) {
+        o["user_work"] = json_of(*state.user_work);
+    }
+    if (!state.message.empty()) {
+        o["message"] = state.message;
     }
     json::array todo;
     for (const auto& item : state.todo) {
@@ -369,6 +377,7 @@ WorkState work_state_from(std::string_view text) {
                                    .model = text_at(run, "model"),
                                    .plan = plan_at(run),
                                    .judged = flag_at(run, "judged"),
+                                   .as_message = flag_at(run, "as_message"),
                                    .paused = flag_at(run, "paused"),
                                    .user_work = user_work_at(run),
                                    .start_commit = text_at(run, "start_commit"),
@@ -394,6 +403,8 @@ WorkState work_state_from(std::string_view text) {
             }
         }
     }
+    state.message = text_at(*o, "message");
+    state.user_work = user_work_at(*o);
     if (const auto* v = o->if_contains("todo"); v != nullptr && v->is_array()) {
         for (const auto& entry : v->get_array()) {
             if (const auto* item = entry.if_object()) {
@@ -412,6 +423,26 @@ WorkState work_state_from(std::string_view text) {
     return state;
 }
 
+std::string cut_off_note(CutOff by) {
+    constexpr std::string_view kGoOn = "Go on with it only if the user's next message says so.";
+    switch (by) {
+    case CutOff::esc:
+        return std::format("<lol-reminder>The user stopped you here (Esc). {}</lol-reminder>",
+                           kGoOn);
+    case CutOff::closed:
+        return std::format(
+            "<lol-reminder>lol was closed here, before you were done: what your last step did may "
+            "be missing above, and its background commands and subagents ended with it. "
+            "{}</lol-reminder>",
+            kGoOn);
+    case CutOff::failed:
+        break;
+    }
+    return std::format("<lol-reminder>This was cut off here, before you were done. {}"
+                       "</lol-reminder>",
+                       kGoOn);
+}
+
 std::string after_stop(const Unfinished& run, std::string_view line) {
     if (run.asked) {
         return std::format("The user answers the questions you stopped to ask. The goal stands:\n"
@@ -425,8 +456,10 @@ std::string after_stop(const Unfinished& run, std::string_view line) {
                        line);
 }
 
-std::string after_resume(const Unfinished& run, std::string_view line) {
-    std::string out = std::format(
+std::string after_resume(const Unfinished& run, std::string_view line, std::string_view rules) {
+    std::string out{rules};
+    out += rules.empty() ? "" : "\n\n";
+    out += std::format(
         "lol was closed before this run was done. The workspace may have moved since: check it "
         "(git status, the PR, status.yml) before you act, then continue until the goal is met. "
         "Its background commands and subagents ended with it; their files, branches and "

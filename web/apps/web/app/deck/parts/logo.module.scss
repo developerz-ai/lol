@@ -1,0 +1,15 @@
+@use '../../../shared/tokens' as t;
+
+.logo {
+  display: block;
+  // Twice the grid it is drawn on: its edges are whole pixels.
+  block-size: t.rem(22px);
+  inline-size: auto;
+  color: t.role('fg-strong');
+  fill: currentcolor;
+}
+
+// Without its yellow the mouth is a hole: the sidebar is seen through it.
+.open {
+  fill: t.role('surface');
+}

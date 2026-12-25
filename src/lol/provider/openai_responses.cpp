@@ -150,7 +150,7 @@ net::Request encode_openai_responses(const Endpoint& endpoint, const Request& re
     }
     const auto session = detail::session_of(endpoint, request);
     detail::add_cache_words(body, endpoint, request, session);
-    detail::add_routing(body, endpoint);
+    detail::add_routing(body, endpoint, request.model);
     detail::add_data_policy(body, endpoint, request);
     return detail::json_post(api_url(endpoint.base_url, "/responses"),
                              body,

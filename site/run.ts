@@ -26,7 +26,22 @@ function split(rows: string[], ask: string): { said: string[]; live: string[] } 
   return { said: from < 0 ? [] : rows.slice(from, top), live };
 }
 
-export function cut(samples: Sample[], ask: string, cols: number): Screen {
+// A row without what moves by itself: the numbers (a clock, tokens) and lol's spinner.
+const still = (row: string) => bare(row).replace(/[\d.]+/g, "0").replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu, "⠋");
+const TICK = 3000; // ms: where only that moved it is a frame this often, or most of the page is clocks
+
+// ms: at work one frame at most this often where only the live rows changed. A busy machine is seen
+// between two rows of one change, and the page would grow with every such look.
+const BLINK = 250;
+
+export function cut(all: Sample[], ask: string, cols: number): Screen {
+  let kept: Sample | undefined;
+  const samples = all.filter((s) => {
+    const ticks = kept && s.rows.map(still).join("\n") === kept.rows.map(still).join("\n");
+    if (ticks && s !== all.at(-1) && s.at - (kept as Sample).at < TICK) return false;
+    kept = s;
+    return true;
+  });
   const table = new Map<string, number>();
   const id = (row: string) => {
     if (!table.has(row)) table.set(row, table.size);
@@ -44,9 +59,22 @@ export function cut(samples: Sample[], ask: string, cols: number): Screen {
     let shown = 0;
     while (shown < said.length && said[shown] === lines[shown]) shown++;
     const now = [shown, ...said.slice(shown), ...live]; // a line still being written is live
-    if (now.join() !== frames.at(-1)?.slice(1).join()) frames.push([at, ...now] as Frame);
+    const before = frames.at(-1);
+    if (now.join() === before?.slice(1).join()) continue;
+    const blink = before && said.length > 0 && before[1] === shown && at - before[0] < BLINK;
+    if (blink) frames[frames.length - 1] = [before[0], ...now] as Frame;
+    else frames.push([at, ...now] as Frame);
   }
-  return { cols, rows: [...table.keys()], lines, frames };
+  const every = [...table.keys()];
+  const used = [...new Set([...lines, ...frames.flatMap((f) => f.slice(2))])];
+  const at = new Map(used.map((old, i) => [old, i]));
+  const moved = (ids: number[]) => ids.map((i) => at.get(i) as number);
+  return {
+    cols,
+    rows: used.map((i) => every[i] as string),
+    lines: moved(lines),
+    frames: frames.map(([when, shown, ...live]) => [when, shown, ...moved(live)] as Frame),
+  };
 }
 
 const COLOURS = ["", "red", "green", "yellow", "blue", "magenta", "cyan"];
@@ -98,7 +126,7 @@ function lastScreen({ rows, lines }: Screen): string {
 // How long each frame stays, in ms: as recorded, but at most `most`, so a minute of work plays in
 // a few seconds, and a frame where only numbers move (a clock, tokens) flies by at `least`.
 export function pace({ rows, frames }: Screen, most = 260, least = 30): number[] {
-  const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => bare(rows[i] as string).replace(/[\d.]+/g, "0")).join("\n")}`;
+  const words = (f: Frame | undefined) => f && `${f[1]} ${f.slice(2).map((i) => still(rows[i] as string)).join("\n")}`;
   return frames.map((f, i) => {
     const next = frames[i + 1];
     if (!next) return most;

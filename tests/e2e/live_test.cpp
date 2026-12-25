@@ -46,7 +46,7 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
                 "ETA ~45 min (±15)");
     Repl repl{model};
     const Gate gate{repl.root(), "agent"};
-    repl.start({"LIVE-GOAL build it"});
+    repl.start({"/goal LIVE-GOAL build it"});
     REQUIRE(repl.reaches(gate));
 
     // The flight map and the status line: the stage with the todo's progress, the totals.
@@ -61,7 +61,7 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
     CHECK_FALSE(repl.out().contains("✗ worker:1"));
     // Only what changed something is printed.
     CHECK(repl.shows("✓ write new.txt +2"));
-    CHECK_FALSE(repl.out().contains("ROUTINE-OUTPUT"));
+    CHECK_FALSE(repl.out().contains("✓ bash")); // its row alone said what it ran
     // The window title: stage, progress, money.
     CHECK(repl.shows("\x1b]2;lol · "));
     CHECK(repl.shows("build 25%"));
@@ -141,7 +141,7 @@ TEST_CASE("e2e: the queue shows under the prompt and ↑ takes the last line bac
     REQUIRE(repl.shows("❯ LINE-TWO")); // the queue's row says LINE-TWO as well
     repl.esc();                        // drop it
     here.open();
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK(repl.asked_with("LINE-ONE") > 0);
     CHECK(repl.asked_with("LINE-TWO") == 0);
     CHECK(repl.quit());

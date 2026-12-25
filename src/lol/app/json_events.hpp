@@ -17,14 +17,18 @@ class value;
 } // namespace boost::json
 
 namespace lol::ui {
+struct PrOutcome;
+struct Pulse;
+struct PulseSnapshot;
 struct Report;
+struct RunView;
 } // namespace lol::ui
 
 namespace lol::app {
 
 // The `lol -p --json` stream (contracts § 6): one JSON object per line on stdout, flushed per
 // line so a script sees each event as it happens. Every string passes through `scrub` (the
-// key scrubber) before it is written, object keys included.
+// key scrubber) before it is written, object keys included. LinkEvents adds what only a REPL has.
 class JsonEvents {
 public:
     using Scrub = app::Scrub;
@@ -61,6 +65,8 @@ public:
         int prs_opened = 0;
         int done_items = 0;
         int total_items = 0;
+
+        bool operator==(const Status&) const = default;
     };
 
     struct Pulse {
@@ -77,9 +83,12 @@ public:
         std::string q;
         std::vector<std::string> options; // the recommended one first
         std::string why{};
+
+        bool operator==(const Question&) const = default;
     };
 
-    JsonEvents(Write write, Scrub scrub);
+    // `stamped`: each event has the time it was written, `at` in Unix milliseconds.
+    JsonEvents(Write write, Scrub scrub, bool stamped = false);
 
     void session(std::string_view id, const Staff& staff);
     void text(std::string_view agent, std::string_view delta);
@@ -123,14 +132,24 @@ public:
     // not report success.
     [[nodiscard]] bool failed() const noexcept { return failed_; }
 
-private:
+protected:
     void emit(boost::json::object&& event);
     [[nodiscard]] std::string clean(std::string_view s) const;
     [[nodiscard]] boost::json::array strings(const std::vector<std::string>& items) const;
+    [[nodiscard]] boost::json::array questions_of(const std::vector<Question>& questions) const;
+    [[nodiscard]] boost::json::array prs_of(const std::vector<ui::PrOutcome>& prs) const;
+    // `done.measured`.
+    [[nodiscard]] boost::json::object measured_of(const ui::Report& report) const;
 
+private:
     Write write_;
     Scrub scrub_;
+    bool stamped_ = false;
     bool failed_ = false;
 };
+
+// The numbers of the run on the board, and a pulse written from `state`, as their events have them.
+[[nodiscard]] JsonEvents::Status status_of(const ui::RunView& view);
+[[nodiscard]] JsonEvents::Pulse pulse_of(const ui::Pulse& pulse, const ui::PulseSnapshot& state);
 
 } // namespace lol::app

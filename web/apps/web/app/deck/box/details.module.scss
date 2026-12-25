@@ -1,0 +1,90 @@
+@use '../../../shared/tokens' as t;
+
+.part {
+  min-inline-size: 0;
+}
+
+.title {
+  @include t.type(body);
+  @include t.rule;
+
+  margin: 0 0 t.space(2);
+  padding-block-end: t.space(2);
+  font-weight: t.weight(semibold);
+}
+
+.line {
+  @include t.figures;
+  @include t.row(t.space(3), baseline, space-between);
+
+  margin: 0 0 t.space(1);
+}
+
+.dim {
+  @include t.type(small);
+
+  color: t.role('fg-muted');
+}
+
+.note {
+  @include t.type(small);
+
+  margin: t.space(2) 0 0;
+  color: t.role('fg-muted');
+}
+
+.rows {
+  @include t.type(small);
+  @include t.figures;
+
+  margin: t.space(2) 0;
+}
+
+.row {
+  @include t.row(t.space(4), baseline, space-between);
+
+  padding-block: t.rem(2px);
+
+  dt {
+    color: t.role('fg-muted');
+  }
+
+  dd {
+    margin: 0;
+    text-align: end;
+    overflow-wrap: anywhere;
+  }
+}
+
+.table {
+  @include t.type(small);
+  @include t.figures;
+
+  inline-size: 100%;
+  border-collapse: collapse;
+
+  th,
+  td {
+    inline-size: t.rem(64px);
+    padding: t.rem(2px) 0;
+    text-align: end;
+  }
+
+  th:first-child,
+  td:first-child {
+    inline-size: auto;
+    text-align: start;
+  }
+}
+
+.heads {
+  color: t.role('fg-muted');
+
+  th {
+    font-weight: t.weight(normal);
+  }
+}
+
+.process {
+  @include t.machine;
+}

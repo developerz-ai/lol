@@ -3,6 +3,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
+#include <ctime>
 #include <set>
 #include <string>
 
@@ -92,4 +94,45 @@ TEST_CASE("ui format: a model ref shortens to its last part", "[ui]") {
     CHECK(show::model("glm") == "glm");
     CHECK(show::model("").empty());
     CHECK(show::model("trailing/").empty());
+}
+
+TEST_CASE("ui format: a price per million tokens", "[ui]") {
+    CHECK(show::price(0) == "$0");
+    CHECK(show::price(0.0002) == "<$0.001");
+    CHECK(show::price(0.035) == "$0.035");
+    CHECK(show::price(0.05) == "$0.05");
+    CHECK(show::price(0.6) == "$0.60");
+    CHECK(show::price(2.5) == "$2.50");
+    CHECK(show::price(2.9999999) == "$3"); // a sum of parts per token
+    CHECK(show::price(1.2495) == "$1.25");
+    CHECK(show::price(15) == "$15");
+    CHECK(show::price(150) == "$150");
+}
+
+TEST_CASE("ui format: a time ahead says its day when it is not today", "[ui]") {
+    const auto at = [](int month, int day, int hour, int minute) {
+        std::tm tm{};
+        tm.tm_year = 126;
+        tm.tm_mon = month - 1;
+        tm.tm_mday = day;
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_isdst = -1;
+        return std::chrono::system_clock::from_time_t(std::mktime(&tm));
+    };
+    const auto now = at(12, 24, 9, 30);
+    CHECK(show::day_hm(at(12, 24, 14, 5), now) == "14:05");
+    CHECK(show::day_hm(at(12, 25, 0, 10), now) == "tomorrow 00:10");
+    CHECK(show::day_hm(at(12, 28, 9, 0), now) == "Mon 09:00");
+    CHECK(show::day_hm(at(12, 31, 9, 0), now) == "Dec 31 09:00"); // a Thursday, as today
+    CHECK(show::day_hm(at(12, 23, 9, 0), now) == "Dec 23 09:00");
+    CHECK(show::day_hm(at(12, 3, 9, 0), now) == "Dec 3 09:00"); // no gap where a digit is missing
+}
+
+TEST_CASE("ui format: facts that do not fit go whole, from the end", "[ui]") {
+    CHECK(show::whole_facts("2 of 2 ready · 5h 38% used", 60) == "2 of 2 ready · 5h 38% used");
+    CHECK(show::whole_facts("2 of 2 ready · 5h 38% used", 25) == "2 of 2 ready");
+    CHECK(show::whole_facts("2 of 2 ready · 5h 38% used", 11).empty());
+    CHECK(show::whole_facts("", 5).empty());
+    CHECK(show::one_line("a\nb\x1b[2Jc") == "a bc");
 }

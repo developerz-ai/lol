@@ -45,7 +45,9 @@ struct Cost {
 // NOLINTBEGIN(readability-redundant-member-init)
 struct RunView {
     std::string goal{};
+    bool plain = false;                // a plain line, or no run yet: nothing has an ETA
     std::vector<std::string> models{}; // orchestrator first, then worker models
+    std::string effort{};              // how much main's model thinks: `high`; empty = its default
     std::chrono::seconds elapsed{};
     std::optional<std::chrono::seconds> eta{};
     std::optional<std::chrono::seconds> eta_range{}; // ±; a wide one shows from when to when
@@ -58,6 +60,7 @@ struct RunView {
     Cost cost{};
     std::string fuel{};          // what the provider says is left: `82% left`, `OR $41 left`
     std::string resumes_at{};    // out of fuel until then: "14:05"
+    bool stalled = false;        // nobody works until fuel or a provider is back: no spinner
     std::string waits_for{};     // providers that are down: "openrouter since 14:05"
     std::vector<Stage> stages{}; // empty = no flight map (nothing built or planned yet)
     bool compacting = false;     // `ctx ↻`, only right before a compaction
@@ -79,8 +82,13 @@ struct RunView {
 
 // The rows of a run: the flight map when it has one, and the status line, which then leaves out
 // what the map says (ETA, PRs, tokens, cost, fuel): each fact once, and more room for the goal.
+// With `now` the status line begins with a spinner, one cell that turns every 100 ms while the run
+// works: it stands for nothing but that, so a run that waits for fuel or a provider has none.
 [[nodiscard]] std::vector<std::string>
-run_rows(const RunView& run, std::size_t width, const Style& style);
+run_rows(const RunView& run,
+         std::size_t width,
+         const Style& style,
+         std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
 
 // ` ⏸ paused · <goal> · your next line continues it, /clear drops it`: Esc stopped the run and
 // nothing is sent until the user types.

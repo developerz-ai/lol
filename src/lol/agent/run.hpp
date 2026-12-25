@@ -18,7 +18,7 @@
 
 namespace lol::agent {
 
-// The goal state of one judged run (`/feature`, a plain goal, `-p`): what `done_when` recorded
+// The goal state of one judged run (`/goal`, `/feature`, `-p`): what `done_when` recorded
 // and what the judge last said. Shared by the done_when tool and the driver.
 class Goal {
 public:
@@ -33,8 +33,10 @@ private:
     Pins pins_;
 };
 
-// `done_when {items: [string]}` → `recorded N items` (contracts § 3).
-[[nodiscard]] LocalTool done_when_tool(Goal& goal);
+// `done_when {items: [string]}` → `recorded N items` (contracts § 3). Where nobody judges it
+// records nothing and says so: it is offered all the same, as another tool block would be another
+// cached prefix, and the whole conversation new at each `/goal` typed in one.
+[[nodiscard]] LocalTool done_when_tool(Goal& goal, bool judged = true);
 
 struct RunResult {
     enum class Status {

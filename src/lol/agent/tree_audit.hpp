@@ -36,7 +36,7 @@ struct Changes {
     // One no other agent's edit tool made: a command's, or this agent's.
     struct Outside {
         std::string path;                 // root-relative
-        std::optional<std::string> owner; // another agent that holds it now
+        std::optional<std::string> owner; // another agent that holds it now, or whose edit is gone
     };
 
     std::vector<std::string> inside; // in the agent's claim

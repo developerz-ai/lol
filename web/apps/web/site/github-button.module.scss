@@ -1,0 +1,28 @@
+@use '../shared/tokens' as t;
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: t.space(3);
+  min-block-size: t.touch('target');
+  padding-inline: t.space(5);
+  border-radius: t.radius('md');
+  background: t.role('accent');
+  color: t.role('accent-fg');
+  font-weight: t.weight('medium');
+  text-decoration: none;
+
+  &:hover {
+    background: t.role('accent-strong');
+    color: t.role('accent-fg');
+  }
+
+  @include t.focus-ring;
+}
+
+.cat {
+  inline-size: t.rem(20px);
+  block-size: t.rem(20px);
+  fill: currentcolor;
+}

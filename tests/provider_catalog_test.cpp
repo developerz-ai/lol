@@ -1,4 +1,5 @@
 #include "lol/provider/catalog.hpp"
+#include "lol/provider/fuel.hpp"
 #include "lol/provider/probe.hpp"
 
 #include "support/provider_fakes.hpp"
@@ -51,6 +52,12 @@ Endpoint ep(std::string name, std::string base, Dialect d = Dialect::openai_chat
 
 lol::net::Response ok(std::string_view body) {
     return response(200, std::string{body});
+}
+
+std::vector<ModelInfo> rows_of(std::string_view list) {
+    auto rows = parse_model_list(list);
+    REQUIRE(rows.has_value());
+    return *std::move(rows);
 }
 
 } // namespace
@@ -244,7 +251,7 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     REQUIRE(run(catalog.models(second)).has_value());
     REQUIRE(t.requests.size() == 3);
 
-    const auto dev = kv.values.extract("models.dev:v4"); // reading it now would mean a fetch
+    const auto dev = kv.values.extract("models.dev:v5"); // reading it now would mean a fetch
     REQUIRE_FALSE(dev.empty());
     Catalog restarted(t, kv, clock);
     const auto warm = run(restarted.models(second));
@@ -480,7 +487,9 @@ TEST_CASE("catalog: a price that depends on who answers is not filled in from el
 }
 
 TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider][catalog]") {
-    // Failure first: it did not say that a price varies, and its made-up one let --max-cost run.
+    // Failure first: it did not say that a price varies, and its made-up one let --max-cost run;
+    // a v3 one does not say whose accounts serve a model.
+    const std::string version = GENERATE("catalog:v2", "catalog:v3");
     FakeTransport t;
     MemoryKv kv;
     FakeClock clock;
@@ -499,12 +508,12 @@ TEST_CASE("catalog: a list an earlier build cached is fetched again", "[provider
     MemoryKv old;
     for (const auto& [key, value] : kv.values) {
         const auto at = key.find("catalog:v");
-        old.put(at == std::string::npos ? key
-                                        : key.substr(0, at) + "catalog:v2" + key.substr(at + 10),
+        old.put(at == std::string::npos ? key : key.substr(0, at) + version + key.substr(at + 10),
                 value);
     }
-    REQUIRE(std::ranges::any_of(
-        old.values, [](const auto& row) { return row.first.starts_with("enriched:catalog:v2:"); }));
+    REQUIRE(std::ranges::any_of(old.values, [&](const auto& row) {
+        return row.first.starts_with("enriched:" + version + ":");
+    }));
     Catalog catalog(t, old, clock);
     t.push(list("-1"));
     REQUIRE(run(catalog.models(router)).has_value());
@@ -1106,6 +1115,47 @@ TEST_CASE("OpenRouter's Anthropic-view ids find their price", "[provider][catalo
     CHECK(catalog.find("openrouter", "anthropic/openai/gpt-test").has_value());
 }
 
+TEST_CASE("catalog: a model asked for on another host is the listed one", "[provider][catalog]") {
+    constexpr std::string_view kList = R"json({"data":[
+      {"id":"z-ai/glm-5.4","context_length":200000,"pricing":{"prompt":"0.000001","completion":"0.000004"}},
+      {"id":"z-ai/glm-5.4:free","context_length":65536,"pricing":{"prompt":"0","completion":"0"}}]})json";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto openrouter = ep("openrouter", "https://openrouter.ai/api/v1");
+    t.push(ok(kList));
+    t.push(ok("{}"));
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+    // `:turbo` is nobody's ending, and a provider may have a model of that name.
+    CHECK_FALSE(catalog.find("openrouter", "z-ai/glm-5.4:turbo").has_value());
+    t.push(ok(kList));
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+
+    // openrouter.ai/docs, Model Variants: never an entry of their own in the list.
+    for (const auto* ending : {":nitro", ":floor", ":exacto", ":online", ":nitro:exacto"}) {
+        CAPTURE(ending);
+        const auto asked = std::string{"z-ai/glm-5.4"} + ending;
+        const auto found = must(catalog.find("openrouter", asked));
+        CHECK(found.id == "z-ai/glm-5.4");
+        CHECK(found.context == 200000);
+        CHECK(must(catalog.run_price("openrouter", asked)).cap == Pricing{.in = 1, .out = 4});
+    }
+    // Not the paid one, whose window is wider and whose price is no zero.
+    CHECK(must(catalog.find("openrouter", "z-ai/glm-5.4:free:nitro")).context == 65536);
+
+    const auto before = t.requests.size();
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+    CHECK(t.requests.size() == before); // nothing was missed: no list is asked for again
+
+    // The window one host's refusal taught is the model's.
+    catalog.learn_context(openrouter, "z-ai/glm-5.4:nitro", 131072);
+    CHECK(must(catalog.find("openrouter", "z-ai/glm-5.4")).context == 131072);
+    Catalog later(t, kv, clock);
+    REQUIRE(run(later.models(openrouter)).has_value());
+    CHECK(must(later.find("openrouter", "z-ai/glm-5.4:nitro")).context == 131072);
+}
+
 TEST_CASE("alias lookups: exact seller key first, ambiguity is no match", "[provider][catalog]") {
     constexpr std::string_view kDev = R"json({"openrouter":{"id":"openrouter","models":{
       "anthropic/openai/gpt-test":{"id":"anthropic/openai/gpt-test","cost":{"input":2,"output":3}},
@@ -1196,6 +1246,90 @@ TEST_CASE("catalog: a gateway's row says what a name stands for and how to ask f
     CHECK_FALSE(plain->front().dialect);
 }
 
+TEST_CASE("catalog: a gateway's row says whose accounts serve a model, and whether metered ones do",
+          "[provider][catalog]") {
+    // multi-ai-router's GET /v1/models: `billing_class` is the class that serves the model now,
+    // `billing_classes` every one that may.
+    const auto list = rows_of(R"({"object":"list","data":[
+      {"id":"gpt-6.2-sol","owned_by":"openai-oauth","billing_class":"subscription",
+       "billing_classes":["subscription","metered"]},
+      {"id":"glm-5.4","owned_by":"zai","billing_class":"subscription",
+       "billing_classes":["subscription"]},
+      {"id":"gpt-chat","owned_by":"openai-oauth","billing_class":"metered",
+       "billing_classes":["subscription","metered"]},
+      {"id":"a/free","owned_by":"kilo","billing_class":"free","billing_classes":["metered","free"]},
+      {"id":"b/paid","owned_by":"openrouter","billing_class":"metered",
+       "billing_classes":["metered","a class of next year"]},
+      {"id":"older","owned_by":"zai","billing_class":"subscription"}]})");
+    REQUIRE(list.size() == 6);
+    CHECK(list[0].source == "openai-oauth");
+    CHECK(list[0].also_metered);
+    CHECK(list[1].source == "zai");
+    CHECK_FALSE(list[1].also_metered);
+    CHECK(list[2].billing == "metered"); // its subscriptions are out: metered ones answer now
+    CHECK(list[2].also_metered);
+    CHECK(list[3].also_metered);
+    CHECK_FALSE(list[4].also_metered); // nothing says that the other is cheaper
+    CHECK(list[5].source == "zai");
+    CHECK_FALSE(list[5].also_metered);
+    for (const auto& row : list) {
+        CHECK(must(model_from_json(to_json(row))) == row);
+    }
+
+    // Null, missing, another type: not said.
+    const auto odd = rows_of(R"({"data":[
+      {"id":"a","owned_by":null,"billing_class":"metered","billing_classes":null},
+      {"id":"b","billing_class":"metered","billing_classes":"metered"},
+      {"id":"c","owned_by":7,"billing_class":"subscription","billing_classes":[7,null,"metered"]},
+      {"id":"d","owned_by":"zai","billing_class":7,"billing_classes":["subscription","metered"]},
+      {"id":"e","owned_by":"zai","billing_class":null}]})");
+    REQUIRE(odd.size() == 5);
+    for (const auto& row : odd) {
+        CAPTURE(row.id);
+        CHECK(row.source.empty());
+        CHECK_FALSE(row.also_metered);
+    }
+
+    // Elsewhere `owned_by` is no source: OpenAI's list and local servers say "openai", "system".
+    CHECK(rows_of(kOpenAiList).at(0).source.empty());
+
+    // The server's words reach the screen: cut, as the pool's (reading_from_router_providers).
+    const std::string longest(500, 'x');
+    const auto cut = rows_of(std::format(
+        R"({{"data":[{{"id":"m","owned_by":"{0}","billing_class":"{0}"}}]}})", longest));
+    CHECK(cut.at(0).source == gateway_word(longest));
+    CHECK(cut.at(0).source.size() < 100);
+    CHECK(cut.at(0).billing == cut.at(0).source);
+}
+
+TEST_CASE("catalog: a model's source outlives the cache, models.dev and a learned window",
+          "[provider][catalog]") {
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    const auto router = ep("mar", "https://router.example.test");
+    t.push(ok(R"({"object":"list","data":[{"id":"gpt-test","owned_by":"openai-oauth",
+      "billing_class":"subscription","billing_classes":["subscription","metered"]}]})"));
+    t.push(ok(R"({"data":[{"id":"gpt-test","context_length":300000}]})")); // GET /v1/catalog
+    t.push(ok(kModelsDev));
+    const auto check = [&](Catalog& catalog) {
+        const auto listed = run(catalog.models(router));
+        REQUIRE(listed.has_value());
+        const auto& model = listed->models.at(0);
+        CHECK(model.name == "GPT Test"); // models.dev's
+        CHECK(model.source == "openai-oauth");
+        CHECK(model.also_metered);
+        CHECK(must(catalog.find("mar", "gpt-test")).source == "openai-oauth");
+    };
+    Catalog first(t, kv, clock);
+    check(first);
+    first.learn_context(router, "gpt-test", 200000);
+    const auto asked = t.requests.size();
+    Catalog second(t, kv, clock);
+    check(second);
+    CHECK(t.requests.size() == asked); // from lol.db
+}
+
 TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
           "[provider][catalog]") {
     std::vector<ModelInfo> models{ModelInfo{.id = "claude-sonnet-5-5", .context = 1000000},
@@ -1218,4 +1352,81 @@ TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
           Pricing{.in = 2, .out = 10, .cache_read = 0.1, .cache_write = 2.5});
     CHECK(models[1].context == 0);
     CHECK_FALSE(models[1].pricing);
+    CHECK(models.size() == 2); // nobody says whose `not-listed` is
+}
+
+TEST_CASE("catalog: what a router passes on to OpenRouter is listed, at OpenRouter's price",
+          "[provider][catalog]") {
+    // Failure first: an account with $168 left had no model in `/model`, though the router serves
+    // every one by name (multi-ai-router keeps them off `/v1/models`).
+    auto models = parse_model_list(R"json({"data":[
+      {"id":"glm-5.4","owned_by":"zai","billing_class":"subscription"}]})json")
+                      .value();
+    apply_gateway_catalog(R"json({"object":"catalog","data":[
+      {"id":"glm-5.4","providers":["zai"],"context_length":1000000},
+      {"id":"z-ai/glm-5.4","providers":["openrouter"],"context_length":1000000,
+       "max_output_tokens":131072,"pricing":null,"billing_class":"metered",
+       "billing_classes":["metered"],"preferred_dialect":"openai-chat",
+       "reasoning":{"supported":true,"effort":["low","high","max"]}},
+      {"id":"acme/older-router","providers":["nvidia"]},
+      {"id":"acme/nobodys","providers":[]}]})json",
+                          models);
+    REQUIRE(models.size() == 3);
+    CHECK(models[0].source == "zai");
+    CHECK(models[0].context == 1000000);
+    const auto& passed = models[1];
+    CHECK(passed.id == "z-ai/glm-5.4");
+    CHECK(passed.source == "openrouter");
+    CHECK(passed.billing == "metered");
+    CHECK(passed.max_output == 131072);
+    CHECK(passed.dialect == Dialect::openai_chat);
+    CHECK(passed.efforts == std::vector{Reasoning::low, Reasoning::high, Reasoning::max});
+    CHECK(models[2].billing == "metered"); // a router before 2.101 says no more than whose it is
+
+    const auto dev = parse_models_dev(R"json({
+      "openrouter":{"models":{"z-ai/glm-5.4":{"cost":{"input":1.4,"output":4.4}}}},
+      "nvidia":{"models":{"acme/older-router":{"cost":{"input":9,"output":9}}}},
+      "zai":{"models":{"glm-5.4":{"cost":{"input":1.4,"output":4.4}}}}})json")
+                         .value();
+    enrich(models, dev, "");
+    CHECK_FALSE(models[0].pricing); // a plan's, and nobody's price list is asked for it
+    CHECK(must(models[1].pricing) == Pricing{.in = 1.4, .out = 4.4});
+    CHECK_FALSE(models[2].pricing); // another seller's price is no price
+
+    std::vector<ModelInfo> ending{{.id = "z-ai/glm-5.4:floor", .source = "openrouter"}};
+    enrich(ending, dev, ""); // an operator may list one that OpenRouter does not
+    CHECK(must(ending[0].pricing) == Pricing{.in = 1.4, .out = 4.4});
+}
+
+TEST_CASE("catalog: the levels a model thinks at, as each list says them", "[provider][catalog]") {
+    using R = Reasoning;
+    const std::vector all{R::low, R::medium, R::high, R::xhigh, R::max};
+    const auto listed = parse_model_list(R"json({"data":[
+      {"id":"router","reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},
+      {"id":"openrouter","reasoning":{"supported_efforts":["max","high","low","none"]}},
+      {"id":"anthropic","capabilities":{"effort":{"supported":true,"low":{"supported":true},
+        "medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":false},
+        "max":{"supported":true}},"thinking":{"supported":true}}},
+      {"id":"odd","reasoning":{"supported":true,"effort":["minimal",7,"ultra"]}},
+      {"id":"unsaid"}]})json")
+                            .value();
+    REQUIRE(listed.size() == 5);
+    CHECK(listed[0].efforts == all);
+    CHECK(listed[1].efforts == std::vector{R::low, R::high, R::max});
+    CHECK(listed[2].efforts == std::vector{R::low, R::medium, R::high, R::max});
+    CHECK(listed[2].reasoning == true);
+    CHECK(listed[3].efforts.empty());
+    CHECK(listed[4].efforts.empty());
+    CHECK(must(model_from_json(to_json(listed[1]))) == listed[1]);
+
+    // A Claude behind a router whose list says nothing: models.dev knows it.
+    std::vector<ModelInfo> models{ModelInfo{.id = "claude-opus-5-6"}, listed[1]};
+    const auto dev = parse_models_dev(R"json({"anthropic":{"models":{
+      "claude-opus-5-6":{"reasoning":true,"reasoning_options":[{"type":"toggle"},
+        {"type":"effort","values":["low","medium","high","xhigh","max"]}]},
+      "openrouter":{"reasoning_options":[{"type":"effort","values":["low"]}]}}}})json")
+                         .value();
+    enrich(models, dev, "");
+    CHECK(models[0].efforts == all);
+    CHECK(models[1].efforts == listed[1].efforts); // its own list wins
 }

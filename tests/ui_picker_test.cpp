@@ -123,41 +123,6 @@ TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     CHECK(e.error().code == Code::io);
 }
 
-TEST_CASE("ui picker: /model walks profile → provider → model, skipping single options", "[ui]") {
-    const std::vector<ModelChoice> all{
-        {.profile = "work", .provider = "router", .model = "opus"},
-        {.profile = "work", .provider = "router", .model = "glm"},
-        {.profile = "home", .provider = "openrouter", .model = "kimi"},
-        {.profile = "home", .provider = "zai", .model = "glm"}};
-    using V = std::vector<std::string>;
-    CHECK(level_options(all, 0, "", "") == V{"work", "home"});
-    CHECK(level_options(all, 1, "home", "") == V{"openrouter", "zai"});
-    CHECK(level_options(all, 2, "work", "router") == V{"opus", "glm"});
-
-    test::VtSink sink{12, 60};
-    Screen screen{sink, opts(12, 60)};
-    REQUIRE(screen.open(1));
-    // Pick "work" (second key: down from "work"? no: type it), provider is single, then "glm".
-    test::ScriptedKeys keys{
-        {{text_key('w'), key(KeyKind::enter)}, {text_key('g'), key(KeyKind::enter)}}};
-    const auto c = run_model_picker(screen, keys, all, Style{});
-    REQUIRE(c.has_value());
-    CHECK(c->profile == "work");
-    CHECK(c->provider == "router");
-    CHECK(c->model == "glm");
-
-    // Typed ahead in one read: the keys the profile picker did not use go to the model picker.
-    test::ScriptedKeys ahead{
-        {{text_key('w'), key(KeyKind::enter), text_key('g'), key(KeyKind::enter)}}};
-    const auto typed = run_model_picker(screen, ahead, all, Style{});
-    REQUIRE(typed.has_value());
-    CHECK(typed.value_or(ModelChoice{}).model == "glm");
-
-    const auto none = run_model_picker(screen, keys, {}, Style{});
-    REQUIRE_FALSE(none.has_value());
-    CHECK(none.error().code == Code::invalid);
-}
-
 TEST_CASE("ui picker: /resume rows", "[ui]") {
     const std::vector<SessionSummary> sessions{
         {.age = 12min,

@@ -27,6 +27,9 @@ struct ToolResult {
     std::vector<std::filesystem::path> forget_on_spill{};
     // How long the call stood in the heavy queue: a wait, not work of its own (the run's watchdog).
     std::chrono::steady_clock::duration waited{};
+    // The call let go for a line of the user's before its command ended: `bash` moved it to the
+    // background, or (is_error) never started it.
+    bool let_go = false;
 };
 
 // The longest prefix of `text` of at most `max` bytes that ends on a character boundary: a cut
@@ -47,7 +50,8 @@ struct ToolResult {
                       .is_error = false,
                       .image = std::nullopt,
                       .forget_on_spill = {},
-                      .waited = {}};
+                      .waited = {},
+                      .let_go = false};
 }
 
 [[nodiscard]] inline ToolResult fail(std::string text) {
@@ -55,7 +59,8 @@ struct ToolResult {
                       .is_error = true,
                       .image = std::nullopt,
                       .forget_on_spill = {},
-                      .waited = {}};
+                      .waited = {},
+                      .let_go = false};
 }
 
 } // namespace lol::tools

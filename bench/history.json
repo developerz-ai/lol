@@ -115,5 +115,70 @@
       "stream_rss_mb": 21.855,
       "first_token_ms": 8.811
     }
+  },
+  {
+    "release": "v1.6.0",
+    "date": "2026-12-24",
+    "machine": "AMD EPYC 9V74 80-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51621934573",
+    "metrics": {
+      "startup_ms": 0.753,
+      "binary_mb": 16.512,
+      "idle_rss_mb": 12.203,
+      "stream_rss_mb": 21.816,
+      "first_token_ms": 8.461
+    }
+  },
+  {
+    "release": "v1.7.0",
+    "date": "2026-12-24",
+    "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51659107711",
+    "metrics": {
+      "startup_ms": 0.561,
+      "binary_mb": 16.739,
+      "idle_rss_mb": 12.406,
+      "stream_rss_mb": 26.223,
+      "first_token_ms": 6.381
+    }
+  },
+  {
+    "release": "v1.8.0",
+    "date": "2026-12-25",
+    "machine": "INTEL(R) XEON(R) PLATINUM 8573C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51708935667",
+    "metrics": {
+      "startup_ms": 0.711,
+      "binary_mb": 16.782,
+      "idle_rss_mb": 12.379,
+      "stream_rss_mb": 31.023,
+      "first_token_ms": 9.097
+    }
+  },
+  {
+    "release": "v1.9.0",
+    "date": "2026-12-25",
+    "machine": "AMD EPYC 7763 64-Core Processor, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51754819184",
+    "metrics": {
+      "startup_ms": 0.971,
+      "binary_mb": 16.848,
+      "idle_rss_mb": 12.629,
+      "stream_rss_mb": 24.367,
+      "first_token_ms": 10.095
+    }
+  },
+  {
+    "release": "v1.10.0",
+    "date": "2026-12-25",
+    "machine": "Intel(R) Xeon(R) 6975P-C, 4 cores, Ubuntu 24.04.5 LTS",
+    "source": "https://github.com/developerz-ai/lol/actions/runs/51787555537",
+    "metrics": {
+      "startup_ms": 0.568,
+      "binary_mb": 16.950,
+      "idle_rss_mb": 13.086,
+      "stream_rss_mb": 23.902,
+      "first_token_ms": 7.284
+    }
   }
 ]

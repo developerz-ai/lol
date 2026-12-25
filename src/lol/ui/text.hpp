@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,12 @@ namespace lol::ui::text {
 // terminal to wrap, so a copied URL is all of it.
 [[nodiscard]] std::vector<std::string>
 wrap_line(std::string_view s, std::size_t cols, std::size_t indent);
+
+// Rows of one sentence (escapes allowed, each at most `cols` - 1 columns) as one line: each but the
+// last is filled with blanks up to the window's edge, where the terminal goes on in the next row by
+// itself. So a copy has the sentence without lol's breaks. Any two rows have a blank between them,
+// also when a word longer than a row ends in the last column.
+[[nodiscard]] std::string soft_rows(std::span<const std::string> rows, std::size_t cols);
 
 // Hard-splits a line (escapes allowed) into rows of at most `cols` columns, the way the terminal
 // would wrap it; escape sequences stay with the text that follows them.

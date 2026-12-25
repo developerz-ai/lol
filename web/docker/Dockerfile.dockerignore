@@ -1,0 +1,30 @@
+# Secrets of whoever builds.
+**/.env*
+**/.npmrc
+**/.secrets.key
+
+**/node_modules
+**/.x
+**/dist
+**/*.tsbuildinfo
+**/coverage
+**/test-results
+**/playwright-report
+
+# Not read by a running hub, and an edit to one would build everything again.
+**/*.test.ts
+**/*.test.tsx
+**/test
+**/testing.ts
+apps/web/exercise.ts
+**/*.md
+.claude
+bin
+docker
+guards
+
+# The relay has an image of its own. Here: its manifest, for the lockfile, and the installer that
+# the hub hands out at /relay.sh.
+packages/relay/**
+!packages/relay/package.json
+!packages/relay/relay.sh

@@ -1,0 +1,134 @@
+@use '../../../shared/tokens' as t;
+
+.ask {
+  @include t.rule(block-start);
+  @include t.column(t.space(4));
+
+  margin-block-start: t.space(4);
+  padding-block-start: t.space(5);
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: t.space(1) t.space(4);
+}
+
+.title {
+  @include t.type(title);
+
+  margin: 0;
+  font-weight: t.weight(semibold);
+}
+
+.mark {
+  @include t.marked;
+
+  padding-inline: t.space(1);
+  border-radius: t.radius(sm);
+  box-decoration-break: clone;
+}
+
+.until,
+.why {
+  @include t.type(small);
+  @include t.figures;
+
+  margin: 0;
+  color: t.role('fg-muted');
+}
+
+.question {
+  @include t.column(t.space(2));
+
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.q {
+  @include t.type(read);
+
+  // A legend stands outside the gaps of its fieldset.
+  margin-block-end: t.space(2);
+  padding: 0;
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+
+  &:has(+ .why) {
+    margin-block-end: 0;
+  }
+}
+
+.options {
+  display: grid;
+  gap: t.space(2);
+}
+
+.option {
+  @include t.type(body);
+  @include t.focus-ring;
+  @include t.transition(background-color, border-color);
+
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: t.space(3);
+  min-block-size: t.touch(target);
+  padding-block: t.space(2);
+  padding-inline: t.space(4);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg-strong');
+  font-family: inherit;
+  font-weight: t.weight(medium);
+  text-align: start;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover:not(:disabled) {
+      border-color: t.role('fg-muted');
+      background: t.role('bg-soft');
+      color: t.role('fg-strong');
+    }
+  }
+
+  &[aria-pressed='true'] {
+    border-color: t.role('accent');
+    outline: t.stroke(hairline) solid t.role('accent');
+    outline-offset: 0;
+  }
+
+  &:active {
+    translate: 0 t.stroke(hairline);
+  }
+
+  &:disabled {
+    cursor: progress;
+
+    &:not([aria-busy='true'], [aria-pressed='true']) {
+      opacity: 0.45;
+    }
+  }
+}
+
+.optionText {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.best {
+  @include t.type(small);
+
+  flex: none;
+  color: t.role('fg-muted');
+  font-weight: t.weight(normal);
+}
+
+.foot {
+  display: flex;
+}

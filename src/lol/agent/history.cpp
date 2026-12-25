@@ -14,6 +14,14 @@ provider::Message user_message(std::string text) {
     return m;
 }
 
+void add_user_text(provider::Messages& history, std::string text) {
+    if (!history.empty() && history.back().role == provider::Role::user) {
+        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
+    } else {
+        history.push_back(user_message(std::move(text)));
+    }
+}
+
 std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& message) {
     std::vector<const provider::ToolCall*> out;
     for (const auto& part : message.parts) {
@@ -99,6 +107,16 @@ bool drop_images(provider::Messages& messages, std::string_view note) {
 
 std::string_view first_line(std::string_view text, std::size_t max) {
     return utf8_prefix(text.substr(0, text.find('\n')), max);
+}
+
+std::string opening(std::string_view text, std::size_t max) {
+    text = text.substr(0, text.find_last_not_of("\n ") + 1);
+    text = text.substr(std::min(text.find_first_not_of("\n "), text.size()));
+    const auto line = first_line(text, max);
+    const auto* const more = line.size() == text.size()  ? ""
+                             : text[line.size()] == '\n' ? " …"
+                                                         : "…";
+    return std::string{line} + more;
 }
 
 std::string folded(std::string_view text) {

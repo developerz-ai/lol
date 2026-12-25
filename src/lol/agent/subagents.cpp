@@ -3,6 +3,7 @@
 #include "lol/agent/ask.hpp"
 #include "lol/agent/claims.hpp"
 #include "lol/agent/files.hpp"
+#include "lol/agent/glob.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 #include "lol/agent/tree_audit.hpp"
@@ -48,6 +49,17 @@ constexpr std::array kBuiltinRoles = {
     std::string_view{"review"},
     std::string_view{"plan"},
     std::string_view{"advisor"},
+};
+
+// What lol itself goes by, beside the built-in roles: a member called `main` would join main's
+// mailbox.
+constexpr std::array kOwnNames = {
+    std::string_view{"main"},
+    std::string_view{"user"},
+    std::string_view{"lol"},
+    std::string_view{"all"},
+    std::string_view{"judge"},
+    std::string_view{"pulse"},
 };
 
 constexpr std::string_view kPlanFiles = "docs/plans/**";
@@ -131,6 +143,23 @@ std::string arg_string(const boost::json::object& args, std::string_view key) {
         return std::string(v->get_string());
     }
     return {};
+}
+
+std::expected<std::vector<std::string>, std::string>
+files_owned_of(const boost::json::object& args) {
+    std::vector<std::string> out;
+    const auto* f = args.if_contains("files_owned");
+    if (f == nullptr) {
+        return out;
+    }
+    const auto is_string = [](const boost::json::value& g) { return g.is_string(); };
+    if (!f->is_array() || !std::ranges::all_of(f->get_array(), is_string)) {
+        return std::unexpected(std::string{"files_owned must be a list of globs"});
+    }
+    for (const auto& g : f->get_array()) {
+        out.emplace_back(g.get_string());
+    }
+    return out;
 }
 
 // `task {thinking}`: unset, or one of the four levels; anything else names them.
@@ -219,6 +248,35 @@ std::string glob_label(std::string_view glob) {
     return std::string(glob);
 }
 
+// What a worker holds, for its name: the first of `globs` that is there, since a guess at a
+// directory says nothing; else the first. A few looks at the disk at most.
+std::string owned_label(const fs::path& cwd, const std::vector<std::string>& globs) {
+    for (const auto& g : std::span(globs).first(std::min(globs.size(), kRosterGlobs))) {
+        std::error_code ec;
+        if (const auto dir = literal_prefix(g); !dir.empty() && fs::exists(cwd / dir, ec)) {
+            return glob_label(g);
+        }
+    }
+    return glob_label(globs.front());
+}
+
+// Those of `globs` that look in a directory that does not exist, each of their alternatives: a new
+// one, or a wrong guess. One look at the disk for each, less than claiming it takes.
+std::vector<std::string> missing_paths(const fs::path& cwd, const std::vector<std::string>& globs) {
+    const auto is_missing = [&cwd](const std::string& path) {
+        const auto dir =
+            has_wildcard(path) ? fs::path(literal_prefix(path)) : fs::path(path).parent_path();
+        std::error_code ec;
+        return !fs::exists(cwd / dir, ec) && !ec;
+    };
+    std::vector<std::string> out;
+    std::ranges::copy_if(globs, std::back_inserter(out), [&](const std::string& g) {
+        const auto alternatives = glob_alternatives(g);
+        return alternatives && std::ranges::all_of(*alternatives, is_missing);
+    });
+    return out;
+}
+
 // What a read-only agent's brief is about, for its name (`explore:auth`): the first path it
 // names, else its first word that names a thing rather than an action.
 std::string topic_of(std::string_view prompt) {
@@ -284,6 +342,7 @@ struct Hive::Member {
     std::string name;
     std::string role;
     std::vector<std::string> files; // as claimed: under its worktree's directory there
+    std::string shared;             // what of `files` stayed with others when it last claimed them
     std::vector<std::string> models;
     std::string guess; // `task {model}` with a version nobody said: what lol took instead
     std::optional<provider::Reasoning> thinking; // `task {thinking}`; unset = tier and role
@@ -728,7 +787,7 @@ Hive::await_report(std::shared_ptr<Member> member, std::shared_ptr<Awaited> awai
                 co_return std::move(awaited->report);
             }
             // Not for what agents say to main: that would be a turn of main's for each word.
-            if (!stopped && box != nullptr && box->count("user") + box->count("lol") > 0) {
+            if (!stopped && box != nullptr && (box->user_waits() || box->count("lol") > 0)) {
                 awaited->left = true;
                 ++unreported_;
                 co_return std::nullopt;
@@ -817,15 +876,34 @@ std::optional<std::string> Hive::worktree_refusal_locked(std::string_view worktr
     return std::nullopt;
 }
 
-std::string Hive::unique_name_locked(std::string_view role, std::string label) {
-    // A name is one word: `send {to}` and `@name` in the REPL end it at a space.
-    for (auto& c : label) {
-        if (std::isspace(static_cast<unsigned char>(c)) != 0 ||
-            std::iscntrl(static_cast<unsigned char>(c)) != 0) {
-            c = '-';
-        }
+std::expected<void, std::string> Hive::take_files(Member& member) {
+    if (member.files.empty()) {
+        return {};
     }
-    auto base = label.empty() ? std::string(role) : std::format("{}:{}", role, label);
+    auto shared = deps_.ownership.claim(member.name, member.files);
+    if (!shared) {
+        return std::unexpected(std::move(shared.error()));
+    }
+    member.shared = std::move(*shared);
+    return {};
+}
+
+std::string
+Hive::unique_name_locked(std::string_view role, std::string_view label, bool of_repo) const {
+    // A name is one word: `send {to}` and `@name` in the REPL end it at a space.
+    const auto one_word = [](std::string_view text) {
+        std::string out(text);
+        std::ranges::replace_if(
+            out, [](unsigned char c) { return std::isspace(c) != 0 || std::iscntrl(c) != 0; }, '-');
+        return out;
+    };
+    const auto own = one_word(role);
+    // A role somebody wrote is known by its name; many workers run at once, and say what they hold.
+    if (of_repo && !std::ranges::contains(kOwnNames, own) &&
+        !std::ranges::contains(kBuiltinRoles, own) && !members_.contains(own)) {
+        return own;
+    }
+    const auto base = label.empty() ? own : std::format("{}:{}", own, one_word(label));
     if (!members_.contains(base) && !label.empty()) {
         return base;
     }
@@ -1139,7 +1217,7 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
     // Missed before: matched against the lists as they are now, not read again for each spawn.
     const auto id =
         missed ? deps_.resolver.resolve(role.model) : co_await deps_.resolver.find(role.model);
-    if (id) {
+    if (id && deps_.resolver.may_run_on(*id, role.model)) {
         lead_with(models, *id);
         co_return;
     }
@@ -1150,7 +1228,9 @@ asio::awaitable<void> Hive::use_role_model(const imports::RoleDef& role,
         }
     }
     deps_.observer.on_notice(
-        std::format("{} matches nothing served here: {} runs it", asked, models.front()));
+        id ? std::format(
+                 "{} is only in another profile, {}: {} runs it", asked, *id, models.front())
+           : std::format("{} matches nothing served here: {} runs it", asked, models.front()));
 }
 
 asio::awaitable<std::expected<Hive::Unstarted, std::string>>
@@ -1178,18 +1258,11 @@ Hive::spawn(const boost::json::object& args) {
     if (!thinking) {
         co_return std::unexpected(std::move(thinking.error()));
     }
-    std::vector<std::string> files;
-    if (const auto* f = args.if_contains("files_owned"); f != nullptr) {
-        if (!f->is_array()) {
-            co_return std::unexpected("files_owned must be a list of globs");
-        }
-        for (const auto& g : f->get_array()) {
-            if (!g.is_string()) {
-                co_return std::unexpected("files_owned must be a list of globs");
-            }
-            files.emplace_back(g.get_string());
-        }
+    auto asked = files_owned_of(args);
+    if (!asked) {
+        co_return std::unexpected(std::move(asked.error()));
     }
+    auto files = std::move(*asked);
     const bool read_only = read_only_role(role);
     if (advises && !files.empty()) {
         co_return std::unexpected("role advisor touches nothing: give it no files_owned");
@@ -1279,6 +1352,32 @@ Hive::spawn(const boost::json::object& args) {
     member->role_def = role_def;
     member->thinking = *thinking;
 
+    // Named by role and what it holds: its worktree (its PR), its files, or what it looks into.
+    std::string label;
+    if (!worktree.empty()) {
+        label = worktree;
+    } else if (!files.empty() && !read_only) {
+        label = owned_label(cwd, files);
+    } else if (read_only || role_def != nullptr) {
+        label = arg_string(args, "topic");
+        label = label.empty() ? topic_of(arg_string(args, "prompt")) : glob_label(label);
+    }
+
+    // Name and entry in one step, so two concurrent spawns never pick the same name; busy until
+    // its first run ends, so no follow-up slips in meanwhile.
+    {
+        std::scoped_lock lock(mu_);
+        member->name = unique_name_locked(role, label, role_def != nullptr);
+        member->busy = true;
+        members_[member->name] = member;
+    }
+    // Until run_member takes it: any way out of here, an Esc too, lets it go.
+    Unstarted held(*this, member, true);
+    // Before anything below waits: tasks of one reply claim in the order main wrote them.
+    if (auto ok = take_files(*member); !ok) {
+        co_return std::unexpected(std::move(ok.error()));
+    }
+
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
     // An advisor answers a hard question: the planner's (strongest) model.
     member->models = deps_.staff.models_for(advises              ? std::string_view("plan")
@@ -1294,33 +1393,6 @@ Hive::spawn(const boost::json::object& args) {
         member->guess = meant->guessed ? meant->how + "\n" : std::string{};
     } else if (role_def != nullptr) {
         co_await use_role_model(*role_def, member->models);
-    }
-
-    // Named by role and what it holds: its worktree (its PR), its files, or what it looks into.
-    std::string label;
-    if (!worktree.empty()) {
-        label = worktree;
-    } else if (!files.empty() && !read_only) {
-        label = glob_label(files.front());
-    } else if (read_only || role_def != nullptr) {
-        label = arg_string(args, "topic");
-        label = label.empty() ? topic_of(arg_string(args, "prompt")) : glob_label(label);
-    }
-
-    // Name and entry in one step, so two concurrent spawns never pick the same name; busy until
-    // its first run ends, so no follow-up slips in meanwhile.
-    {
-        std::scoped_lock lock(mu_);
-        member->name = unique_name_locked(role, label);
-        member->busy = true;
-        members_[member->name] = member;
-    }
-    // Until run_member takes it: any way out of here, an Esc too, lets it go.
-    Unstarted held(*this, member, true);
-    if (!claimed.empty()) {
-        if (auto ok = deps_.ownership.claim(member->name, claimed); !ok) {
-            co_return std::unexpected(ok.error());
-        }
     }
 
     // An advisor's whole context is prompts/advisor.md and main's brief: no repo, no environment.
@@ -1345,11 +1417,14 @@ Hive::spawn(const boost::json::object& args) {
         why = "not stated by the coordinator: infer it from the task, and say so in your report";
     }
     // Without files_owned it writes nowhere (every write is refused), but in its own worktree.
+    // What it owns, less what stays with others: the roster may only sum those paths up.
+    const auto less =
+        member->shared.empty() ? std::string{} : std::format(" (but {})", member->shared);
     auto shown = read_only && !files.empty()
                      ? std::format("{} only: your report file. Write your findings there; your "
                                    "final message is a few lines that point to it",
                                    files.front())
-                 : !files.empty()    ? join(files, ", ")
+                 : !files.empty()    ? join(files, ", ") + less
                  : !worktree.empty() ? std::string("every file of your worktree")
                                      : std::string("none: you are read-only, report what you find");
     auto roster = deps_.ownership.roster(member->name);
@@ -1562,12 +1637,6 @@ asio::awaitable<Hive::Report> Hive::run_member(std::shared_ptr<Member> member, s
                     member->beside = true;
                 }
             }
-        }
-    }
-    if (!member->files.empty()) {
-        // Re-claim on a follow-up; a fresh spawn already holds it.
-        if (auto claimed = deps_.ownership.claim(member->name, member->files); !claimed) {
-            co_return not_started("could not start: " + claimed.error());
         }
     }
     deps_.observer.on_agent(
@@ -1888,6 +1957,7 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
 
     std::shared_ptr<Member> member;
     std::optional<Unstarted> taken; // until run_member has it
+    bool spawned = false;           // not a follow-up
     std::string brief;
     if (auto id = arg_string(call.args, "id"); !id.empty()) {
         bool running = id == "all";
@@ -1940,6 +2010,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
             }
         }
         if (member) {
+            if (auto ok = take_files(*member); !ok) { // another agent has them by now
+                co_return error(call, std::format("agent {} could not start: {}", id, ok.error()));
+            }
             // An Esc during the reload ends this call: the member is let go, never left busy.
             std::expected<void, std::string> back;
             try {
@@ -1972,6 +2045,9 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
                                 member->worktree,
                                 prompt);
         }
+        if (!member->shared.empty()) { // its system prompt says who held what when it was spawned
+            brief = std::format("lol: {}: not yours to edit.\n\n{}", member->shared, brief);
+        }
         // Per call: a follow-up without `thinking` is back on the tier and role default.
         member->thinking = *thinking;
         member->agent->use_thinking(*thinking); // between its runs: it is not busy
@@ -1979,11 +2055,12 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
             escalate(*member);
         }
     } else {
-        auto spawned = co_await spawn(call.args);
-        if (!spawned) {
-            co_return error(call, spawned.error());
+        auto fresh = co_await spawn(call.args);
+        if (!fresh) {
+            co_return error(call, fresh.error());
         }
-        taken.emplace(std::move(*spawned));
+        spawned = true;
+        taken.emplace(std::move(*fresh));
         member = taken->member();
         brief = prompt;
         if (member->plans) { // a repo's own `plan` role brings its own brief
@@ -2001,6 +2078,19 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         const auto& model = member->models.front();
         if (const auto limits = co_await deps_.model.limits(model); limits.reasons != true) {
             notes += std::format("thinking ignored: {} does not reason\n", model);
+        }
+    }
+    // What main has to know of the files it named, a line each. Read before the agent runs: from
+    // then on the member is its own. One in the foreground shares with nobody, as it runs alone,
+    // and its report says what was not there.
+    std::string about_files;
+    if (background && !member->shared.empty()) {
+        about_files = "\n" + member->shared;
+    }
+    if (const auto asked = files_owned_of(call.args);
+        background && spawned && asked && !member->read_only && !member->plans) {
+        if (const auto missing = missing_paths(member->cwd, *asked); !missing.empty()) {
+            about_files += "\nno such path yet: " + some_of(missing);
         }
     }
     taken->hand_over();
@@ -2034,12 +2124,13 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         std::format(
             "{}started agent {} in the background. Its report wakes you: never poll it, ask "
             "for it or read its files meanwhile. With nothing else of yours to do, end your "
-            "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.{}",
+            "turn: the run goes on. New facts for it: task {{id: \"{}\", prompt}}.{}{}",
             notes,
             member->name,
             member->name,
             awaited ? " You waited for it until now, but there is word for you: see to that first."
-                    : "")}};
+                    : "",
+            about_files)}};
 }
 
 } // namespace lol::agent

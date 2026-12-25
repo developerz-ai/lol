@@ -1,0 +1,63 @@
+@use '../../../shared/tokens' as t;
+
+.row {
+  @include t.focus-ring($offset: 0);
+
+  display: grid;
+  grid-template: 'name goal prs state' auto / t.rem(152px) minmax(0, 1fr) t.rem(52px) t.rem(248px);
+  align-items: baseline;
+  column-gap: t.space(4);
+  margin-inline: calc(-1 * #{t.space(2)});
+  padding: t.rem(5px) t.space(2);
+  border-radius: t.radius(md);
+  color: t.role('fg');
+  text-decoration: none;
+
+  &:hover {
+    background: t.role('fg', 0.05);
+    color: t.role('fg');
+  }
+
+  // Two lines: which and how far, then what. By the room the list has, not the window: it stands
+  // beside meters on one page and beside a column of facts on another.
+  @container tasks (inline-size < #{t.rem(736px)}) {
+    grid-template:
+      'name state' auto
+      'goal goal' auto / minmax(0, 1fr) auto;
+    row-gap: 0;
+    padding-block: t.space(2);
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  grid-area: name;
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+}
+
+.goal {
+  @include t.truncate;
+
+  grid-area: goal;
+  color: t.role('fg-muted');
+}
+
+.prs {
+  @include t.figures;
+
+  grid-area: prs;
+  color: t.role('fg-muted');
+  text-align: end;
+
+  @container tasks (inline-size < #{t.rem(736px)}) {
+    display: none;
+  }
+}
+
+.state {
+  grid-area: state;
+  min-inline-size: 0;
+  text-align: end;
+}

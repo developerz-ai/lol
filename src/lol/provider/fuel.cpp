@@ -1,6 +1,7 @@
 #include "lol/provider/fuel.hpp"
 
 #include "lol/provider/json_util.hpp"
+#include "lol/simd/utf8.hpp"
 
 #include <boost/json/parse.hpp>
 
@@ -23,6 +24,10 @@ constexpr auto kLongWait = std::chrono::minutes{1};
 // The longest park a reset can ask for: a week's quota, and a day to spare. Past it the number is
 // wrong (a stray date, a far year), and the call fails as an error the user sees.
 constexpr auto kLongestPark = std::chrono::hours{24 * 8};
+constexpr double kMaxDollars = 1e12; // anything larger is no money
+// What is kept of a pool, as each reading() copies it: far more than any router has.
+constexpr std::size_t kMaxSources = 64;
+constexpr std::size_t kMaxWindows = 16; // of one source
 
 // Reads exactly `width` digits at `pos`.
 std::optional<int> digits(std::string_view s, std::size_t pos, std::size_t width) {
@@ -429,7 +434,6 @@ std::optional<FuelReading> reading_from_openrouter_key(std::string_view body) {
         cap != nullptr ? json::number_at(*cap, "limit_usd") : json::number_at(*data, "limit");
     const auto left = cap != nullptr ? json::number_at(*cap, "remaining_usd")
                                      : json::number_at(*data, "limit_remaining");
-    constexpr double kMaxDollars = 1e12; // anything larger is not a balance
     if (!limit || !left || !std::isfinite(*limit) || !std::isfinite(*left) || *limit <= 0 ||
         *limit > kMaxDollars || std::abs(*left) > kMaxDollars) {
         return std::nullopt; // no cap on this key: nothing to run out of
@@ -440,6 +444,107 @@ std::optional<FuelReading> reading_from_openrouter_key(std::string_view body) {
                        .left_fraction = std::clamp(*left / *limit, 0.0, 1.0),
                        .account = true};
 }
+
+std::string gateway_word(std::string_view said) {
+    constexpr std::size_t kLongest = 64;
+    return std::string{said.substr(0, simd::utf8_floor(said, kLongest))};
+}
+
+namespace {
+
+// Accounts, never below zero, and no more than a sum of them can hold.
+int accounts_at(const boost::json::object& o, std::string_view key) {
+    constexpr std::int64_t kMost = 1'000'000;
+    return static_cast<int>(std::clamp(json::int_at(o, key).value_or(0), std::int64_t{0}, kMost));
+}
+
+// {"subscription": 2, "metered": 1}: the class of most accounts, the first named of equals.
+std::string most_billed(const boost::json::object& provider) {
+    std::string most{};
+    int accounts = 0;
+    if (const auto* billing = json::object_at(provider, "billing")) {
+        for (const auto& entry : *billing) {
+            if (const int n = accounts_at(*billing, entry.key()); n > accounts) {
+                accounts = n;
+                most = gateway_word(entry.key());
+            }
+        }
+    }
+    return most;
+}
+
+// Money as a router writes it, a number: a string or a sum nobody has is none.
+std::optional<double> dollars_at(const boost::json::object& o, std::string_view key) {
+    const auto* v = o.if_contains(key);
+    const auto usd = v != nullptr && v->is_number() ? json::number_at(o, key) : std::nullopt;
+    return usd && *usd >= 0 && *usd <= kMaxDollars ? usd : std::nullopt;
+}
+
+std::vector<PoolWindow> windows_of(const boost::json::object& provider) {
+    std::vector<PoolWindow> windows{};
+    if (const auto* list = json::array_at(provider, "windows")) {
+        for (const auto& w : *list) {
+            if (windows.size() == kMaxWindows) {
+                break;
+            }
+            const auto* window = w.if_object();
+            if (window == nullptr) {
+                continue;
+            }
+            const auto name = json::string_at(*window, "window");
+            const auto used = json::number_at(*window, "used");
+            if (name.empty() || !used || !std::isfinite(*used)) {
+                continue;
+            }
+            windows.push_back({.name = gateway_word(name),
+                               .used = std::clamp(*used, 0.0, 1.0),
+                               .resets_at = parse_rfc3339(json::string_at(*window, "resets_at"))});
+            const auto limit = dollars_at(*window, "limit_usd");
+            const auto left = dollars_at(*window, "left_usd");
+            if (limit && left && *limit > 0 && *left <= *limit) {
+                windows.back().limit_usd = limit;
+                windows.back().left_usd = left;
+            }
+        }
+    }
+    return windows;
+}
+
+// Without both counts it is no reading: a zero lol made up would say the source was not used.
+std::optional<PoolUsage> usage_of(const boost::json::object& provider) {
+    constexpr std::int64_t kMost = 1'000'000'000'000'000;
+    const auto* usage = json::object_at(provider, "usage");
+    if (usage == nullptr) {
+        return std::nullopt;
+    }
+    const auto requests = json::int_at(*usage, "requests");
+    const auto tokens = json::int_at(*usage, "tokens");
+    if (!requests || !tokens) {
+        return std::nullopt;
+    }
+    const auto cost = json::number_at(*usage, "cost_usd");
+    return PoolUsage{.requests = std::clamp(*requests, std::int64_t{0}, kMost),
+                     .tokens = std::clamp(*tokens, std::int64_t{0}, kMost),
+                     .cost_usd = cost && *cost >= 0 && *cost <= kMaxDollars ? cost : std::nullopt};
+}
+
+std::optional<SystemTime> earliest_cooldown(const boost::json::object& provider) {
+    std::optional<SystemTime> earliest{};
+    if (const auto* cooling = json::array_at(provider, "cooling")) {
+        for (const auto& c : *cooling) {
+            const auto* entry = c.if_object();
+            const auto until = entry != nullptr
+                                   ? parse_rfc3339(json::string_at(*entry, "cooldown_until"))
+                                   : std::nullopt;
+            if (until) {
+                earliest = earliest ? std::min(*earliest, *until) : *until;
+            }
+        }
+    }
+    return earliest;
+}
+
+} // namespace
 
 std::optional<FuelReading> reading_from_router_providers(std::string_view body) {
     boost::system::error_code ec{};
@@ -453,24 +558,33 @@ std::optional<FuelReading> reading_from_router_providers(std::string_view body) 
     std::int64_t available = 0;
     std::int64_t login = 0;
     std::optional<SystemTime> earliest{};
+    std::vector<PoolSource> sources{};
     for (const auto& p : *data) {
         const auto* provider = p.if_object();
         if (provider == nullptr) {
             continue;
         }
-        accounts += json::int_at(*provider, "accounts").value_or(0);
-        available += json::int_at(*provider, "available").value_or(0);
-        login += json::int_at(*provider, "needs_reauth").value_or(0);
-        if (const auto* cooling = json::array_at(*provider, "cooling")) {
-            for (const auto& c : *cooling) {
-                const auto* entry = c.if_object();
-                const auto until = entry != nullptr
-                                       ? parse_rfc3339(json::string_at(*entry, "cooldown_until"))
-                                       : std::nullopt;
-                if (until) {
-                    earliest = earliest ? std::min(*earliest, *until) : *until;
-                }
-            }
+        PoolSource source{
+            .id = gateway_word(json::string_at(*provider, "id")),
+            .billing = most_billed(*provider),
+            .accounts = accounts_at(*provider, "accounts"),
+            // A router older than the states says only what is available.
+            .ready = accounts_at(*provider, provider->contains("active") ? "active" : "available"),
+            .cooling = accounts_at(*provider, "cooling_down"),
+            .exhausted = accounts_at(*provider, "exhausted"),
+            .needs_login = accounts_at(*provider, "needs_reauth"),
+            .disabled = accounts_at(*provider, "disabled"),
+            .back_at = earliest_cooldown(*provider),
+            .windows = windows_of(*provider),
+            .usage = usage_of(*provider)};
+        accounts += source.accounts;
+        available += accounts_at(*provider, "available"); // a cooling account counts
+        login += source.needs_login;
+        if (source.back_at) {
+            earliest = earliest ? std::min(*earliest, *source.back_at) : *source.back_at;
+        }
+        if (!source.id.empty() && sources.size() < kMaxSources) {
+            sources.push_back(std::move(source));
         }
     }
     if (accounts <= 0) {
@@ -485,7 +599,8 @@ std::optional<FuelReading> reading_from_router_providers(std::string_view body) 
                            static_cast<double>(available) / static_cast<double>(accounts),
                        .reset_at = earliest,
                        .exhausted = available == 0,
-                       .account = true};
+                       .account = true,
+                       .sources = std::move(sources)};
 }
 
 std::optional<SystemTime> usage_limit_reset(const Error& error, SystemTime now) {
@@ -545,6 +660,14 @@ void FuelGauge::mark_exhausted(std::string_view provider,
                                SystemTime until) {
     const std::scoped_lock lock(mutex_);
     spent_.insert_or_assign({std::string{provider}, std::string{model}}, until);
+}
+
+void FuelGauge::forget(std::string_view provider) {
+    const std::scoped_lock lock(mutex_);
+    if (const auto it = readings_.find(provider); it != readings_.end()) {
+        readings_.erase(it);
+    }
+    std::erase_if(spent_, [provider](const auto& s) { return s.first.first == provider; });
 }
 
 std::optional<FuelReading> FuelGauge::reading(std::string_view provider) const {

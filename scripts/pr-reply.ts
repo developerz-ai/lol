@@ -22,8 +22,8 @@ directory of *.json files (one per agent), are merged
   resolve   default true; --no-resolve makes every default false
 
 Coverage: nothing is posted unless the replies answer exactly the expected threads: every
-expected thread still open has one reply, and no reply names a thread outside them (a resolved
-one already holding that reply passes: a re-run). Each gap is listed.
+expected thread still open has one reply, and no reply names an open thread outside them. Each gap
+is listed. A reply to a thread resolved since is left out and named; the others are posted.
   --expect  bin/pr-threads output (--json saved, or its --split directory): the threads the round
             planned; default: the open threads of <pr>, read now. Comments and reviews in it
             ("kind" not "thread") are skipped: bin/pr-reply answers threads.
@@ -35,8 +35,9 @@ posted again, so a re-run after a failure never duplicates one; after a request 
 threads are read back, so a reply GitHub applied anyway counts as posted. GitHub's secondary rate
 limit is waited out with backoff (1, 2, 4, 8 min). One line per thread, then a total.
 
-Exit codes: 0 every reply on its thread and every requested resolve done · 1 any not, or a
-            coverage gap (nothing posted) · 64 usage · 75 gh or bun is missing`;
+Exit codes: 0 every reply on its thread and every requested resolve done, but for the ones left
+            out as resolved since · 1 any not, or a coverage gap (nothing posted) · 64 usage
+            · 75 gh or bun is missing`;
 
 /** The file's entries, checked; numeric thread ids stay strings for the lookup. */
 export function parseReplies(
@@ -83,7 +84,7 @@ export async function replyPr(
     /^\d+$/.test(id) ? byComment.get(id) : ids.has(id) ? id : undefined;
   const problems: string[] = [];
   const seen = new Set<string>();
-  const items: ReplyItem[] = [];
+  const named: ReplyItem[] = [];
   for (const e of entries) {
     const thread = toThread(e.thread);
     if (thread === undefined)
@@ -91,7 +92,7 @@ export async function replyPr(
     else if (seen.has(thread)) problems.push(`${e.thread}: thread ${thread} appears twice`);
     else {
       seen.add(thread);
-      items.push({ thread, body: e.body, resolve: e.resolve });
+      named.push({ thread, body: e.body, resolve: e.resolve });
     }
   }
   // What GitHub holds is the truth: a body already on its thread is not posted again, and after a
@@ -107,13 +108,14 @@ export async function replyPr(
     if (thread === undefined) problems.push(`expected ${id}: not a review thread on #${pr}`);
     else expected.add(thread);
   }
+  // A thread no longer open takes no new reply, planned or not: the reviewer closes one itself when
+  // it sees the fix. It is left out and named, and the others are answered; a reply meant for an
+  // open thread still stops the file, as that one is then without. One resolved with this very
+  // reply on it is a re-run's, already done.
+  const closed = named.filter((item) => !open.has(item.thread) && !onThread(before, item));
+  const items = named.filter((item) => !closed.includes(item));
   for (const item of items) {
-    // A thread no longer open takes no new reply, planned or not; one resolved with this very
-    // reply on it is a re-run's, already done.
-    if (!open.has(item.thread)) {
-      if (!onThread(before, item))
-        problems.push(`${item.thread}: not an open thread of #${pr} (resolved since)`);
-    } else if (!expected.has(item.thread))
+    if (open.has(item.thread) && !expected.has(item.thread))
       problems.push(`${item.thread}: not an expected thread of #${pr}`);
   }
   for (const t of threads) {
@@ -126,6 +128,8 @@ export async function replyPr(
     write(`bin/pr-reply: nothing posted: ${problems.length} problem(s); fix the replies\n`);
     return EXIT.red;
   }
+  for (const item of closed)
+    write(`${printable(`${item.thread}: resolved since, its reply was not posted`)}\n`);
   const posted = new Map(
     (
       await gh.replyAll(

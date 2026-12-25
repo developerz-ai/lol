@@ -48,16 +48,108 @@ TEST_CASE("ownership: globs overlap only where some path matches both", "[agent]
     CHECK_FALSE(globs_overlap(bomb, "x").has_value());
 }
 
-TEST_CASE("ownership: a claim is refused only on a real overlap", "[agent][ownership]") {
+TEST_CASE("ownership: sets that partly meet are both granted, the earliest claim owns the file",
+          "[agent][ownership]") {
     TempDir dir;
     Ownership own{dir.path()};
-    REQUIRE(own.claim("worker:src", {"src/**/*.cpp"}));
-    CHECK(own.claim("worker:tests", {"**/*.test.ts"}));
-    const auto refused = own.claim("worker:all", {"src/**"});
-    REQUIRE_FALSE(refused);
-    CHECK(refused.error().contains("overlaps"));
-    CHECK(own.owner_of("src/net/a.test.ts") == "worker:tests");
-    CHECK(own.owner_of("src/net/a.cpp") == "worker:src");
+    REQUIRE(own.claim("worker:src/ui", {"src/ui/**", "docs/idea/10-ui.md"}) == "");
+    // Failure first: a real run lost two turns of main to refusals like these.
+    CHECK(own.claim("worker:docs", {"docs/**"}) == "docs/idea/10-ui.md stays with worker:src/ui");
+    CHECK(own.owner_of("docs/idea/10-ui.md") == "worker:src/ui");
+    CHECK(own.owner_of("docs/idea/01-cli.md") == "worker:docs");
+    CHECK_FALSE(own.authorize("worker:docs", "docs/idea/10-ui.md"));
+    CHECK(own.authorize("worker:src/ui", "docs/idea/10-ui.md"));
+
+    REQUIRE(own.claim("worker:screen", {"src/app/*screen*"}) == "");
+    CHECK(own.claim("worker:repl", {"src/app/repl*"}) ==
+          "src/app/*screen* stays with worker:screen");
+    CHECK(own.owner_of("src/app/repl_screen.cpp") == "worker:screen"); // both match: the first
+    CHECK(own.owner_of("src/app/repl_desk.cpp") == "worker:repl");
+
+    // A directory is no file: it is granted less what is held in it.
+    CHECK(own.claim("worker:src", {"src"}) ==
+          "src/app/repl* stays with worker:repl; src/app/*screen* stays with worker:screen; "
+          "src/ui/** stays with worker:src/ui");
+    CHECK(own.owner_of("src/main.cpp") == "worker:src");
+}
+
+TEST_CASE("ownership: a claim is refused when it would not get what it names",
+          "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    REQUIRE(own.claim("worker:net", {"src/net/**"}));
+    REQUIRE(own.claim("worker:md", {"**/*.md"}));
+    REQUIRE(own.claim("worker:lib", {"lib", "tests/a.cpp"}));
+    REQUIRE(own.claim("worker:two", {"{one,two}/**/*"}));
+
+    struct Row {
+        std::vector<std::string> globs;
+        std::string_view met; // empty: granted
+    };
+
+    for (const auto& [globs, met] : std::vector<Row>{
+             {{"src/net/a.cpp"}, "src/net/** held by worker:net"}, // a file another holds
+             {{"docs/a.md"}, "**/*.md held by worker:md"},
+             {{"tests/a.cpp"}, "tests/a.cpp held by worker:lib"},
+             {{"free/**", "docs/a.md"}, "**/*.md held by worker:md"}, // one of several
+             {{"src/net/**"}, "src/net/** held by worker:net"},       // the same
+             {{"**/*.md"}, "**/*.md held by worker:md"},
+             {{"src/net"}, "src/net/** held by worker:net"}, // the same, spelled another way
+             {{"src/net/**/*"}, "src/net/** held by worker:net"},
+             {{"src/net/tls/*.cpp"}, "src/net/** held by worker:net"}, // wholly inside
+             {{"lib/**"}, "lib held by worker:lib"},
+             {{"lib/{x,y}/*.h"}, "lib held by worker:lib"},
+             {{"two/x/**"}, "{one,two}/**/* held by worker:two"},
+             {{"{one,lib}/**"}, "lib held by worker:lib"}, // each half inside another's
+             {{"{one,three}/**"}, ""},                     // half of it is free
+             {{"src/net*"}, ""},                           // src/network.cpp
+             {{"tests/*.cpp"}, ""},
+             {{"docs"}, ""}}) {
+        INFO(globs.back());
+        const auto claimed = own.claim("worker:new", globs);
+        CHECK(claimed.has_value() == met.empty());
+        if (!claimed) {
+            CHECK(claimed.error() ==
+                  std::format("files_owned {} overlaps {}; two agents never write one file",
+                              globs.back(),
+                              met));
+        }
+        own.release("worker:new");
+    }
+}
+
+TEST_CASE("ownership: what a released claim held goes to the next live one, in the order of time",
+          "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    REQUIRE(own.claim("worker:z", {"src/a.cpp"}));
+    REQUIRE(own.claim("worker:m", {"src/*.cpp"}));
+    REQUIRE(own.claim("worker:a", {"src/**"}));
+    CHECK(own.owner_of("src/a.cpp") == "worker:z");
+    // The same set claimed again keeps its place, and a refused one changes nothing.
+    CHECK(own.claim("worker:m", {"src/*.cpp"}) == "src/a.cpp stays with worker:z");
+    CHECK_FALSE(own.claim("worker:z", {"src/b.cpp"}));
+    CHECK(own.owner_of("src/b.cpp") == "worker:m");
+    own.release("worker:z");
+    CHECK(own.owner_of("src/a.cpp") == "worker:m");
+    CHECK(own.check_write("worker:m", "src/a.cpp"));
+    CHECK_FALSE(own.claim("worker:z", {"src/a.cpp"})); // held by now
+    own.release("worker:m");
+    CHECK(own.owner_of("src/a.cpp") == "worker:a");
+    own.release("worker:a");
+    CHECK(own.check_write("main", "src/a.cpp"));
+}
+
+TEST_CASE("ownership: a claim in the checkout never reaches into a worktree",
+          "[agent][ownership]") {
+    TempDir dir;
+    Ownership own{dir.path()};
+    // Failure first: `**/*.md` in the checkout took README.md from every worktree's worker.
+    REQUIRE(own.claim("worker:all", {"**"}));
+    CHECK(own.claim("worker:auth", {".claude/worktrees/auth"}) == "");
+    CHECK(own.owner_of(".claude/worktrees/auth/README.md") == "worker:auth");
+    CHECK(own.owner_of(".claude/agents/a.md") == "worker:all");
+    CHECK_FALSE(own.owner_of(".claude/worktrees/billing/README.md"));
 }
 
 TEST_CASE("ownership: a glob past the alternatives it expands is refused, never walked",
@@ -151,46 +243,86 @@ TEST_CASE("ownership: whatever is claimed, the index answers as each glob on its
         }
         return out + (wild && pick(6) == 0 ? "/**" : "");
     };
+
+    struct Claim {
+        std::string agent;
+        std::vector<std::string> globs;
+    };
+
     for (int board = 0; board < 60; ++board) {
         Ownership own{dir.path()};
-        std::map<std::string, std::vector<std::string>> held;
+        std::vector<Claim> held; // in the order of time
+        // The first claim that matches, but for `except`'s.
+        const auto owner = [&held](std::string_view path, std::string_view except = {}) {
+            const auto it = std::ranges::find_if(held, [&](const Claim& c) {
+                return c.agent != except && std::ranges::any_of(c.globs, [&](const std::string& g) {
+                           return glob_match_anchored(g, path);
+                       });
+            });
+            return it == held.end() ? std::optional<std::string>{} : std::optional{it->agent};
+        };
         for (int turn = 0; turn < 12; ++turn) {
             const auto agent = std::format("w{}", pick(5));
+            const auto is_agent = [&agent](const Claim& c) { return c.agent == agent; };
             if (pick(5) == 0) {
                 own.release(agent);
-                held.erase(agent);
+                std::erase_if(held, is_agent);
             }
             std::vector<std::string> globs;
             for (auto n = 1 + pick(3); n > 0; --n) {
                 globs.push_back(any(pick(2) == 0));
             }
-            bool free = true;
-            for (const auto& [holder, theirs] : held) {
-                for (const auto& mine : globs) {
-                    free = free && (holder == agent ||
-                                    std::ranges::none_of(theirs, [&](const std::string& g) {
-                                        return globs_overlap(mine, g).value_or(true);
-                                    }));
-                }
-            }
+            // Another has the path, or all of the directory of that name.
+            const auto taken = [&](const std::string& path) {
+                return owner(path, agent) ||
+                       (owner(path + "/new", agent) && owner(path + "/new/new", agent));
+            };
+            const auto wild = [](std::string_view g) { return g.find_first_of("*?{") < g.size(); };
             const auto claimed = own.claim(agent, globs);
             INFO(agent << " claims " << globs.front() << " and " << globs.size() - 1
-                       << " more: " << (claimed ? std::string("free") : claimed.error()));
-            REQUIRE(claimed.has_value() == free);
-            if (free) {
-                held[agent] = globs;
-            }
-            const auto path = any(false);
-            std::optional<std::string> owner;
-            for (const auto& [holder, theirs] : held) {
-                if (std::ranges::any_of(theirs, [&](const std::string& g) {
-                        return glob_match_anchored(g, path);
-                    })) {
-                    owner = holder;
+                       << " more: " << (claimed ? "granted, " + *claimed : claimed.error()));
+            if (!claimed) {
+                // Refused for one that would get nothing, or not the path it names.
+                const auto nothing_left = [&](const std::string& g) {
+                    if (!wild(g)) {
+                        return taken(g);
+                    }
+                    for (int i = 0; i < 40; ++i) {
+                        const auto path = any(false);
+                        if (glob_match_anchored(g, path) && !owner(path, agent)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                // `b/{a,c}` names two paths.
+                REQUIRE(std::ranges::any_of(globs, [&](const std::string& g) {
+                    return std::ranges::all_of(glob_alternatives(g).value(), nothing_left);
+                }));
+            } else {
+                // The same set again keeps its place; another is a new claim.
+                const auto last = std::ranges::find_if(held, is_agent);
+                if (last == held.end() || last->globs != globs) {
+                    REQUIRE(std::ranges::none_of(globs, [&](const std::string& g) {
+                        return !wild(g) && owner(g, agent).has_value();
+                    }));
+                    std::erase_if(held, is_agent);
+                    held.push_back({agent, globs});
                 }
             }
-            INFO(path);
-            REQUIRE(own.owner_of(path) == owner);
+            for (int i = 0; i < 4; ++i) {
+                const auto path = any(false);
+                INFO(path);
+                const auto now = owner(path);
+                REQUIRE(own.owner_of(path) == now);
+                // What it named and another keeps is said.
+                if (claimed && now && *now != agent &&
+                    std::ranges::any_of(globs, [&](const std::string& g) {
+                        return glob_match_anchored(g, path);
+                    })) {
+                    REQUIRE(claimed->contains("with " + *now));
+                }
+            }
         }
     }
 }

@@ -80,16 +80,22 @@ CallOutcome record_done_when(Goal& goal, const provider::ToolCall& call) {
 
 } // namespace
 
-LocalTool done_when_tool(Goal& goal) {
+LocalTool done_when_tool(Goal& goal, bool judged) {
     LocalTool tool;
     tool.def.name = "done_when";
     tool.def.description =
-        "Record the checkable done-when list for this goal: each item provable by a command, a "
-        "test, a URL or a PR state. Call it once you have looked at the repo and before the first "
-        "change; call again to refine. The judge holds you to this list after every turn.";
+        "In a run that lol's judge reads (/goal, /feature, -p), record its checkable done-when "
+        "list: each item provable by a command, a test, a URL or a PR state. Call it once you have "
+        "looked at the repo and before the first change; call again to refine. The judge holds you "
+        "to this list after every turn.";
     tool.def.schema = items_schema("one checkable item each");
-    tool.run = [&goal](const provider::ToolCall& call, const CallContext& /*ctx*/) {
-        return ready(record_done_when(goal, call));
+    tool.run = [&goal, judged](const provider::ToolCall& call, const CallContext& /*ctx*/) {
+        return ready(judged ? record_done_when(goal, call)
+                            : CallOutcome{provider::ToolResult{
+                                  call.id,
+                                  "not recorded: no judge reads this. Do what was asked, then end "
+                                  "your turn.",
+                                  true}});
     };
     return tool;
 }
@@ -524,6 +530,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
 
         auto pins = goal.pins();
         pins.user_lines = agent.user_lines();
+        observer.on_judging();
         // Esc during evidence or judging aborts them and ends the drive; a late verdict is dropped.
         auto collected = co_await on_behalf(
             agent, judging->evidence.collect(report.text(), judging->commands, pins.goal));

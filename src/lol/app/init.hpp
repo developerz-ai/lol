@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/app/connect.hpp"
 #include "lol/app/error.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/config/config.hpp"
@@ -35,6 +36,9 @@ struct InitIo {
     // Same, with echo off (keys).
     std::function<std::optional<std::string>(std::string_view prompt)> ask_secret;
     std::function<void(std::string_view line)> say;
+    // Set when nobody is at a terminal: how it ends when the input does, with a question open that
+    // Enter alone would not answer. Else that is a Ctrl-D.
+    std::optional<Error> unattended{};
 };
 
 // The live check: the provider's model ids (resolving its key spec), or why not.
@@ -44,6 +48,13 @@ using ListModels =
 // Persists the default model ref (`provider/model`) where /model keeps it (lol.db); empty
 // forgets it.
 using SaveDefault = std::function<std::expected<void, std::string>(std::string_view ref)>;
+
+// Signing in where a router offers it (connect.hpp), with the network and the clock behind it.
+// Empty: every key is typed.
+struct SignIn {
+    std::function<std::expected<std::optional<DeviceGrant>, NoList>(const config::Provider&)> find;
+    std::function<std::expected<std::string, NoKey>(const DeviceGrant&)> key;
+};
 
 // The model offered as the default: the newest of the strongest coding family listed, never a small
 // or special-purpose one (mini, embedding, audio, `:free`) while there is another; else the first.
@@ -58,7 +69,27 @@ using SaveDefault = std::function<std::expected<void, std::string>(std::string_v
                                                   const ListModels& list_models,
                                                   const SaveDefault& save_default,
                                                   std::string_view current_default = {},
-                                                  std::span<const config::Provider> from_env = {});
+                                                  std::span<const config::Provider> from_env = {},
+                                                  const SignIn& sign_in = {});
+
+// `lol connect <url> [profile]` (decision 028): nothing is asked that has an answer already.
+struct Connect {
+    std::string profile;         // or a provider's full name, `work.near`; empty: the host names it
+    std::string current_default; // the default model there is, if any
+};
+
+// `lol init <url>` (decision 026): one provider, by a sign-in where its origin offers one, else by
+// its key. One that is configured at that origin gets the new key in place of the old one, and
+// nothing else is asked; a new one is asked its name and the default model. With `connect` neither
+// is: it is the `router` of the profile, and the default model stays, or is the strongest one of
+// the new list where there is none.
+[[nodiscard]] std::expected<void, Error> init_url(const std::filesystem::path& config_file,
+                                                  std::string_view typed,
+                                                  const InitIo& io,
+                                                  const ListModels& list_models,
+                                                  const SaveDefault& save_default,
+                                                  const SignIn& sign_in,
+                                                  const std::optional<Connect>& connect = {});
 
 // The real terminal: prompts on stderr, input from stdin, echo off for secrets.
 [[nodiscard]] InitIo terminal_io();

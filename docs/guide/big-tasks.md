@@ -1,11 +1,19 @@
 # Big tasks
 
+## A line, or a goal
+| You type | lol |
+|---|---|
+| `why is the checkout slow?`, `rename total to sum` | answers, or does it, and stops. It commits or opens a pull request only when you say so |
+| `/goal make the checkout fast` | works until that is true: it plans, tests, ships, and a judge checks before it ends. You can leave |
+
+A big thing can be a plain line too: you then say yourself when to go on. The rest of this page is about goals.
+
 ## How to ask
 Say what you want to be true, in one line. lol reads the code, the docs, the tests and the open issues to work out the rest.
 ```
-add discount codes to the checkout
-make the test suite run in under a minute
-move the API from Express to Fastify
+/goal add discount codes to the checkout
+/goal make the test suite run in under a minute
+/goal move the API from Express to Fastify
 ```
 Write down only what it can't find out:
 
@@ -15,7 +23,7 @@ Write down only what it can't find out:
 
 `@path/to/file` attaches a file.
 
-| Your line is | lol |
+| Your goal is | lol |
 |---|---|
 | a question | answers it and changes nothing |
 | one pull request | does it, tests it, ships it. More than about ten files: with workers side by side |
@@ -39,10 +47,11 @@ Arrows change a pick, a typed line is your own answer, Enter accepts. The first 
 ```
  build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → ~<$1
  add discount codes and tax per countr… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
- ● worker:discou…   work/glm-5.4[200k]   write test_discount.py                   20s  13.3k · 6 t/s
- ● worker:tax.py    work/glm-5.4[200k]   write test_tax.py                        20s  13.2k · 5 t/s
+ ◐ main             work/claude-opus-5-5[1m]   waiting for 2 agents · 20s    1m  29.9k · 41 t/s
+ ● worker:discou…   work/glm-5.4[200k]         write test_discount.py        20s  13.3k ·  6 t/s
+ ● worker:tax.py    work/glm-5.4[200k]         write test_tax.py             20s  13.2k ·  5 t/s
 ```
-From the top: the stage, with a rough guess of the time left (`?` until lol has seen its pace), what was spent and what it will cost; the task, its models, its clock and its checklist; one row per agent, with its model, what it does, its time, its tokens and the speed of its last reply. The window title shows the state too, and the terminal bell rings when the run is over.
+From the top: the stage, with a rough guess of the time left (`?` until lol has seen its pace), what was spent and what it will cost; the task, its models, its clock and its checklist; one row per agent, the main one first, with its model, what it does now and for how long (`bash make test · 3m`), its time, its tokens and the speed of its last reply. An agent from your `.claude/agents/` shows under its own name. The window title shows the state too, and the terminal bell rings when the run is over.
 
 The main agent is the boss: it talks to you, decides and hands out the work. Independent parts go to workers in the background, 4 at a time by default, each on its own files. Say "with 8 agents" for more. Your machine sets the most it can take, 6 to 32, and `lol --width 3` sets your own cap. The plan goes to the strongest model, the workers to a cheaper one ([who runs on what](models-and-cost.md#who-runs-on-what)).
 
@@ -53,17 +62,19 @@ You can leave it alone. If you don't want to:
 
 | Do this | To |
 |---|---|
-| type a line, Enter | add to the task: "no PR, just commit". The agent reads it after its current step. Your line is part of the goal, for the judge too, and wins where it differs |
+| type a line, Enter | add to the task: "no PR, just commit". The agent reads it after its current step; a command that takes longer goes on in the background, so it never has to wait for one. Your line is part of the goal, for the judge too, and wins where it differs |
 | `↑` on an empty prompt | take that line back, if it has not been read yet |
 | `↑` and `↓` | get back what you typed before, to edit and send again. In a text of several lines they move the cursor first; `↓` past the newest is your draft again |
 | Ctrl-R | search what you typed before: type a part of it, Enter takes it |
-| Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0" |
+| Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0". After a plain line, Esc just stops it |
 | Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later |
 | `/goal <new task>` | drop a paused task and start another |
+| `/effort high` | have it think more from here on, or less: [how much it thinks](models-and-cost.md#how-much-it-thinks) |
 | `/status` | see how far it is. Every 10 minutes lol prints that by itself |
 | `@worker:tax.py <text>` | tell one agent something. Tab completes the name |
 | `!git log --oneline` | run a command yourself. The agent sees the output with your next line |
 | Ctrl-O, Ctrl-T | see the last tool calls, or all agents with their tokens and cost |
+| the mouse | select and copy like any text: a sentence that took three rows is one line when you paste it, and code has no extra blanks |
 
 A paused run says so, and waits as long as you like:
 ```

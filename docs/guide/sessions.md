@@ -17,7 +17,7 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 ```
 `/resume` does the same inside lol, without the session you are in. A number after `-r` is always a session from that list, never the start of a task.
 
-- A run that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since.
+- A goal that was cut off goes on by itself, from the last finished step. It first checks what has changed in the project since. After a plain line, lol waits for your next one.
 - A run that you paused with Esc, or that reached a limit you set, waits for your next line.
 - A finished one is a conversation you can go on with.
 - The report at the end covers the whole run, however often it stopped: files, tokens, cost, checks and the time lol worked, without the hours in between. What nobody could keep stands under `unknown`, such as the last moments before a power cut.
@@ -26,14 +26,14 @@ lol --resume=id:83   # exactly session 83, as a stopped run prints it
 
 `lol -c` goes on in the directory the session ran in, when it still exists in the same project; else the agent is told where it was and where it is now.
 
-`/clear` starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
+`/clear` (or `/reset`, or `/new`) starts a new session without leaving lol. Use it for a new topic: the old conversation would cost tokens and distract the model. `/clear` and `/resume` also stop commands and agents that the session you leave still has in the background.
 
 ## Several lols at once
 Different projects: open as many windows as you like. The window titles show which one is working, done or stuck. Heavy commands such as full test runs and builds wait for each other, also between projects, so they don't slow each other into timeouts.
 
 Same project: give each its own branch and directory.
 ```bash
-lol -w discounts "add discount codes to the checkout"
+lol -w discounts "/goal add discount codes to the checkout"
 ```
 This creates the worktree `.claude/worktrees/discounts` on the branch `lol/discounts` and works there:
 ```

@@ -1,5 +1,5 @@
 // bin/check-public-tree: the public tree names nothing private and carries no third-party source.
-// The rules live in lib/public-tree.ts; this lists the tracked files, reads them and reports.
+// The rules live in lib/public-tree.ts; this lists what git holds or would add, reads it and reports.
 //
 //   bin/check-public-tree [--self-test]
 //
@@ -21,7 +21,7 @@ import {
 
 const HELP = `bin/check-public-tree [--self-test]
 
-Fails when a tracked file names something private or carries third-party source: a home
+Fails when a file that git tracks, or that git add would take, names something private or carries third-party source: a home
 directory, a home-relative path into private config, a secret-store file, an agent scratch path,
 an internal host, a private repository, an email address, a private key, a secret token, a
 vendored dir, an archive or binary library, or a private word: one from PUBLIC_TREE_PRIVATE_WORDS
@@ -116,7 +116,8 @@ export function selfTest(): string[] {
 }
 
 /**
- * The tracked files under root, one at a time: regular files by content, symlinks by target
+ * The files under root that git tracks or would add, one at a time: a new file is public with the
+ * next commit, and a scan that skips it is green here and red in CI. Regular files by content, symlinks by target
  * string. Each is scanned and dropped before the next is read, so memory is one file, not the tree.
  */
 async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntry> {
@@ -124,7 +125,9 @@ async function* eachEntry(root: string, runner: Runner): AsyncGenerator<TreeEntr
   if (top.code !== 0 || top.stdout.trim() !== root) {
     throw red("check-public-tree: git answers for another repository's tree");
   }
-  const listed = await runner(['git', 'ls-files', '-z'], { cwd: root });
+  const listed = await runner(['git', 'ls-files', '-z', '-co', '--exclude-standard'], {
+    cwd: root,
+  });
   if (listed.code !== 0)
     throw red(`check-public-tree: git ls-files failed: ${listed.stderr.trim()}`);
   for (const path of listed.stdout.split('\0')) {
@@ -175,7 +178,7 @@ async function check(root: string, runner: Runner): Promise<number> {
     words.length === 0
       ? 'no private words (PUBLIC_TREE_PRIVATE_WORDS unset)'
       : `${words.length} private words${login.length > 0 ? ', the local login included' : ''}`;
-  const scanned = `scanned ${files} tracked files and ${links} symlink targets, ${wordsNote}`;
+  const scanned = `scanned ${files} files and ${links} symlink targets, ${wordsNote}`;
   if (findings.length === 0) {
     process.stderr.write(`check-public-tree: green, ${scanned}\n`);
     return EXIT.ok;

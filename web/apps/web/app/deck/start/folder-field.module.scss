@@ -1,0 +1,145 @@
+@use '../../../shared/tokens' as t;
+
+.field {
+  @include t.column(t.space(1));
+
+  min-inline-size: 0;
+}
+
+.label {
+  @include t.type(small);
+
+  font-weight: t.weight(medium);
+}
+
+.chosen {
+  @include t.type(body);
+  @include t.focus-ring($offset: 0);
+  @include t.transition(border-color);
+
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding-block: t.rem(4px);
+  padding-inline: t.space(2);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: t.role('bg');
+  color: t.role('fg');
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  > svg {
+    flex: none;
+    color: t.role('fg-muted');
+  }
+
+  &:hover {
+    border-color: t.role('fg-muted');
+  }
+
+  @media (pointer: coarse) {
+    @include t.type(read);
+
+    min-block-size: t.touch(target);
+    padding-inline: t.space(3);
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.note {
+  @include t.type(small);
+  @include t.truncate;
+
+  max-inline-size: 40%;
+  color: t.role('fg-muted');
+}
+
+.used {
+  @include t.type(small);
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.list {
+  @include t.column(t.space(1));
+
+  align-items: flex-start;
+
+  > * {
+    inline-size: 100%;
+  }
+
+  > button {
+    inline-size: auto;
+  }
+}
+
+.rows {
+  max-block-size: t.rem(264px);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.row {
+  @include t.type(body);
+  @include t.focus-ring($offset: calc(-1 * #{t.stroke(thick)}));
+  @include t.rule;
+
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding-inline: t.space(1);
+  border-block-start: 0;
+  border-inline: 0;
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &[aria-pressed='true'] {
+    color: t.role('fg-strong');
+    font-weight: t.weight(medium);
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      background: t.role('fg', 0.05);
+      color: t.role('fg-strong');
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.check {
+  flex: none;
+  inline-size: t.space(4);
+  line-height: 0;
+}
+
+.none {
+  @include t.type(small);
+
+  margin: 0;
+  color: t.role('fg-muted');
+}

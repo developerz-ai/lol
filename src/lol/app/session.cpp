@@ -253,7 +253,7 @@ Session::~Session() {
                                     : store::Result<bool>{false};
             if (!unused) {
                 log::warn("unused session: {}", unused.error().message);
-            } else if (!*unused) {
+            } else if (!*unused && end_status_.empty()) { // else it says how its last line ended
                 if (auto ok = store::sessions::set_status(*db_, session_id_, "done"); !ok) {
                     log::warn("session status: {}", ok.error().message);
                 }
@@ -771,8 +771,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             });
     });
     fanout_.add(*facts_); // first: who hears after it may ask it
-    if (ui != nullptr) {
-        fanout_.add(*ui);
+    for (auto* const hears : {ui, launch_.link}) {
+        if (hears != nullptr) {
+            fanout_.add(*hears);
+        }
     }
     roots_ = agent::imports::find_roots(cwd_, home_dir());
     // Stamp, then read: an edit while discovery reads is seen at the next look.
@@ -1048,11 +1050,15 @@ std::expected<std::string, std::string> Session::set_autocompact(std::string_vie
     return policy->str();
 }
 
-std::optional<std::int64_t> Session::compact_at() const {
-    const auto limits = hub_->known_limits(model());
-    agent::AgentSpec spec;
+agent::CompactPolicy Session::autocompact() const {
     const std::scoped_lock lock(agent_mutex_);
-    return agent::compact_threshold(autocompact_,
+    return autocompact_;
+}
+
+std::optional<std::int64_t> Session::compact_at(const agent::CompactPolicy& policy) const {
+    const auto limits = hub_->known_limits(model());
+    const agent::AgentSpec spec;
+    return agent::compact_threshold(policy,
                                     limits.window > 0 ? limits.window : spec.window,
                                     agent::reply_room(limits, spec.max_tokens),
                                     limits.dear_from);

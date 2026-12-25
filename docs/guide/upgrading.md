@@ -16,6 +16,47 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.8 to 1.9
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol connect <url> [profile]`** signs in to a router with one approval in the browser and no other question: `lol connect router.example.com work`. lol opens the browser when there is one, and says until when the key works. `lol init <url>` works as before.
+- **Two routers, or a router and any other provider, mix in one task**: "workers gpt from work". Without such words lol stays in the profile you are on ([how](providers.md#two-orgs-two-routers)).
+- **`/model` is in groups**: subscriptions, API, free, over all profiles. A router that lol cannot use, for one because its key is missing in this terminal, is in the list with the fix, where it used to be left out.
+- **"My claude" is the one you picked** when you name a model in a task, not a newer one of the family; a name that is not quite right ("hy4 flash or something like that") gets the nearest model of the account you named.
+- **`/reset` and `/new`** do what `/clear` does.
+- **`/effort` has `xhigh` and `max`** for the models that know them. lol never picks those by itself.
+- **On a subscription, lol by itself picks only models that are paid for or free**, never one that is billed by the token.
+- **A line that starts with `lol connect <address>`** was a prompt before; `lol -- connect …` still is.
+
+## From 1.7 to 1.8
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **A plain line is a message now**, as in Claude Code or Codex: lol answers it or does it, and stops. No judge reads it, nothing is committed or opened as a pull request unless you say so, and it may ask you something at any time.
+- **`/goal <what>` is what a plain line was**: it works until a judge finds it done, through to the merge, and goes on by itself after a crash. `/feature` is as before. If you relied on plain words for that, put `/goal` before them, also in `lol "/goal …"`.
+- **`lol -p`, `--json` and the GitHub action are unchanged**: exit 0 still means done and verified.
+- **`/` shows the commands** as you type, with what each one does.
+
+## From 1.6 to 1.7
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol init <url>` signs you in to a router**: it prints a link and a code, you open the link in any browser, log in to the router and pick what lol may use, and lol fetches its own key. It works over ssh. Any other provider, or a [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) before 2.100, is asked for its key as before. A router that is already configured gets the new key in place of the old one, which is also the cure for a key that is missing or refused ([Providers](providers.md)).
+- **`/model` starts with whose accounts there are**, over all your profiles: each subscription with how full it is, each API key with what is left of its budget. Enter opens the models of one, Esc goes back, and typing searches every model at once.
+- **`/usage` and `/model` call the vendors by name**: `ChatGPT` where it said `openai-oauth`. Both words find it.
+- **A profile you have not used yet shows how its accounts stand** the first time `/model` opens; it used to show nothing until the second.
+
+## From 1.5 to 1.6
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`/effort`** sets how much the model thinks: a slider from `off` to `high`, or `auto` for lol's own pick. It works in the middle of a run and holds until you leave lol.
+- **`/help`** says what every command does, your project's own and the skills too; `/` and Enter does the same.
+- **`/model` is a list you can read**: subscriptions, API and free models apart, by source and family, each with its context, price and capability score, and what is left of every account behind a router. Type any words of the name in any order.
+- **`/autocompact`** is a slider too. Its default is now 70 % of a window over 500k tokens (it was 60 %).
+- **Your line is read at once.** Typed while a test suite runs, it used to wait for the end of it; now the command goes on in the background and the agent reads your line.
+- **The main agent has a row**, and every row says what the agent does now and for how long.
+- **Your `.claude/agents/` are used without being asked for**, and show under their own names.
+- **Copy with the mouse gives back the text**: no line break where the window ended, no blanks before code. A paste of more than three lines is a mark on the prompt, and the agent is told what was pasted and what you wrote.
+- **Helpers whose files partly meet both start**: the first keeps the file, the second gets the rest. Before, the second was refused.
+
 ## From 1.4 to 1.5
 Your config, your sessions and your repos' `.claude/` are kept.
 

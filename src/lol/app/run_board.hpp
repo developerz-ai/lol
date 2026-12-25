@@ -48,13 +48,15 @@ public:
             return std::chrono::steady_clock::now();
         });
 
-    // A new run: the last one's facts go. `command` is `feature`, `planx`, … or empty for a plain
-    // goal. `spent` is the session's total before it. One that goes on after a stop used `earlier`:
-    // its report counts that in, while view() and rows() are of what this lol sees of it.
+    // A new run: the last one's facts go. `command` is `goal`, `feature`, … or empty when the user
+    // typed none. `spent` is the session's total before it. One that goes on after a stop used
+    // `earlier`: its report counts that in, while view() and rows() are of what this lol sees of
+    // it. `plain`: no run but a plain line, which has no end that an ETA or a map could show.
     void begin(std::string goal,
                std::string_view command,
                const Ledger::Totals& spent,
-               Earlier earlier = {});
+               Earlier earlier = {},
+               bool plain = false);
     // The run goes on after a pause: its facts and its time stay.
     void go_on();
     // A round of picks at the start of the run, added to the earlier ones, for the report.
@@ -73,7 +75,9 @@ public:
     // `compact_at`: the context size main compacts at, for the `ctx ↻` mark just before it.
     [[nodiscard]] ui::RunView view(const Ledger::Totals& spent,
                                    std::optional<std::int64_t> compact_at);
-    // Subagents in the order they started; with `main`, the main agent first (the Ctrl-T table).
+    // Subagents in the order they started; with `main`, the main agent first. The action of one at
+    // work is what it does now and `step` for how long: its longest call in flight, else
+    // `thinking` until a reply's first word, `writing` until its last, and then what it waits for.
     [[nodiscard]] std::vector<ui::AgentRow> rows(bool main = false) const;
     [[nodiscard]] ui::PulseSnapshot pulse_state() const;
     // How long the open items take at the pace of the finished ones; unset without evidence.
@@ -82,6 +86,10 @@ public:
     void set_eta(std::chrono::seconds eta, std::optional<std::chrono::seconds> range = {});
     // The done report: what this run used, changed, checked and left open.
     [[nodiscard]] ui::Report report(std::string outcome, const Ledger::Totals& spent) const;
+    // Its pull requests, those in other repos too, as its report has them.
+    [[nodiscard]] std::vector<ui::PrOutcome> pull_requests() const;
+    // The checklist as main last sent it.
+    [[nodiscard]] std::vector<tools::TodoItem> todo() const;
     // The last tool calls, newest last (Ctrl-O).
     [[nodiscard]] std::vector<ui::ToolLine> recent() const;
     // Out of fuel until then; unset when the time has passed or nothing is parked.
@@ -96,8 +104,11 @@ public:
                   const std::vector<std::string>& files) override;
     void
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
+    void on_judging() override;
     void on_judge(const agent::Verdict& verdict) override;
+    void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_text(std::string_view agent, std::string_view delta) override;
+    void on_ask(std::string_view agent, std::string_view model) override;
     void on_restart(std::string_view agent) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
     void on_park(std::chrono::system_clock::time_point until) override;
@@ -110,7 +121,7 @@ private:
     using TimePoint = std::chrono::steady_clock::time_point;
 
     struct Agent {
-        ui::AgentRow row;
+        ui::AgentRow row; // its action is its last call, until it ends
         TimePoint started;
         bool unpriced = false; // a reply of unknown cost: a sum without it would mislead
         // The reply in flight, for its output speed: when it was asked for (the agent's start or
@@ -118,6 +129,25 @@ private:
         // text: it is timed from the ask, its wait for the first token counted.
         TimePoint asked;
         std::optional<TimePoint> streaming;
+        // When its last reply was whole. Its calls follow at once; without any, its turn is over.
+        std::optional<TimePoint> replied;
+        // A command or a `pr` wait of its own went to the background. No event says when it ends.
+        bool left_running = false;
+        bool judged = false; // main's: the judge has its work now
+        std::string asks;    // the model it asks first; its row's is the one that answered last
+    };
+
+    struct Call {
+        provider::ToolCall call;
+        TimePoint since;
+    };
+
+    // What an agent does now, and since when.
+    struct Doing {
+        std::string what;
+        TimePoint since;
+        bool calls = false; // a tool of its own runs: that needs no provider
+        bool waits = false; // for its agents or a command
     };
 
     // All of one run; begin() starts over with a fresh one.
@@ -125,10 +155,12 @@ private:
         std::vector<std::string> decided;
         std::string goal;
         std::string command;
+        bool plain = false;
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
         std::vector<tools::TodoItem> todo;
-        TimePoint todo_at{}; // when main last sent it, and what it called since
+        std::map<int, std::string> pr_titles; // of those opened with pr_write
+        TimePoint todo_at{};                  // when main last sent it, and what it called since
         int calls_since = 0;
         bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
@@ -149,12 +181,19 @@ private:
     [[nodiscard]] std::pair<int, int> progress_locked() const;
     [[nodiscard]] std::pair<int, int> counted_locked() const; // as the list says
     [[nodiscard]] std::uint64_t subs_tokens_locked() const;
+    Agent* find_locked(std::string_view name);
     Agent& agent_locked(std::string_view name);
+    // Its next reply is asked for now.
+    void asks_locked(Agent& agent) const;
+    [[nodiscard]] Doing doing_locked(const Agent& agent) const;
+    // Out of fuel, or its provider is down: what its row says instead. Empty: it goes on.
+    [[nodiscard]] std::string held_up_locked(const Agent& agent, const Doing& now) const;
     void set_todo_locked(const provider::ToolCall& call);
     // main worked on for long without a word on its list: nobody knows what of it is done. Not
     // so while it waits for its workers, or for one long command.
     [[nodiscard]] bool todo_is_old_locked() const;
     [[nodiscard]] std::vector<ui::PrState> prs() const;
+    [[nodiscard]] std::vector<ui::PrOutcome> pull_requests_locked() const;
     void forget_calls_locked(std::string_view agent);
 
     std::shared_ptr<const RunFacts> facts_;
@@ -164,8 +203,8 @@ private:
     mutable std::mutex mutex_;
     Run run_;
     std::chrono::seconds before_pause_{};
-    std::optional<TimePoint> since_; // unset: the clock stands still
-    std::map<std::pair<std::string, std::string>, provider::ToolCall> calls_; // by agent, call id
+    std::optional<TimePoint> since_;                            // unset: the clock stands still
+    std::map<std::pair<std::string, std::string>, Call> calls_; // by agent, call id
     std::deque<ui::ToolLine> recent_;
     std::optional<std::chrono::system_clock::time_point> parked_;
     std::map<std::string, std::string, std::less<>> down_; // provider → "openrouter since 14:05"

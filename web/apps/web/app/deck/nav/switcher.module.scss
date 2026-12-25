@@ -1,0 +1,142 @@
+@use '../../../shared/tokens' as t;
+
+.dialog {
+  @include t.scrim-backdrop(0.5);
+
+  inline-size: min(t.rem(600px), 100vw - t.space(8));
+  max-inline-size: none;
+  max-block-size: min(t.rem(520px), 100dvh - t.space(16));
+  margin: 12dvh auto auto;
+  padding: 0;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(xl);
+  background: t.role('surface-raised');
+  color: t.role('fg');
+  box-shadow: t.shadow(lg);
+  overflow: hidden;
+
+  &[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  // The keyboard takes the lower half: the field stays on top, the list between them.
+  @include t.respond-down(md) {
+    inline-size: 100%;
+    block-size: 100dvh;
+    max-block-size: none;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+  }
+}
+
+.head {
+  @include t.row(0);
+  @include t.rule;
+
+  flex: none;
+
+  @include t.respond-down(md) {
+    @include t.safe-area-padding(block-start);
+
+    padding-inline-end: t.space(1);
+  }
+}
+
+// With a keyboard there is Escape, and beside the list there is room to click.
+.close {
+  @include t.respond-to(md) {
+    display: none;
+  }
+}
+
+.input {
+  @include t.type(read);
+
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: t.space(12);
+  padding-inline: t.space(4);
+  border: 0;
+  background: none;
+  color: t.role('fg-strong');
+  font-family: inherit;
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    opacity: 1;
+  }
+
+  // The one field of a dialog that opened for it: the caret is ring enough.
+  &:focus-visible {
+    outline: t.stroke(hairline) solid transparent;
+  }
+}
+
+.list {
+  flex: 1;
+  min-block-size: 0;
+  padding: t.space(1);
+  // The last row comes clear of a phone's home indicator.
+  padding-block-end: calc(#{t.space(1)} + #{t.safe-area-inset(block-end)});
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.row {
+  @include t.type(body);
+
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
+  inline-size: 100%;
+  min-block-size: t.space(8);
+  padding-inline: t.space(3);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  &[aria-selected='true'] {
+    background: t.role('fg', 0.09);
+    color: t.role('fg-strong');
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.name {
+  @include t.truncate;
+
+  flex: none;
+  max-inline-size: 60%;
+  font-weight: t.weight(medium);
+}
+
+.more {
+  @include t.truncate;
+
+  flex: 1;
+  color: t.role('fg-muted');
+}
+
+.on {
+  @include t.type(small);
+  @include t.truncate;
+
+  flex: none;
+  max-inline-size: 30%;
+  color: t.role('fg-muted');
+}
+
+.none {
+  margin: 0;
+  padding: t.space(3);
+  color: t.role('fg-muted');
+}

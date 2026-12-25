@@ -1,8 +1,8 @@
 # lol
 
-The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
+The coding agent CLI built for elite devs, with full access: it gets things done, efficient (good value per dollar), fast, good to build with. Yolo by design (no permission prompts), unattended from one ask to merged PRs. One C++23 binary, any OpenAI/Anthropic-compatible provider, seven commands (`/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`; a line without one is a message, answered without a judge), yolo only, asks only at the start (before main's first change; headless, it stops with exit 4 instead of guessing); one ask from a 100-line fix to a program of many large PRs.
 
-**Status `As of 2026-12-24`:** v1.5 on `main` (last plan `docs/plans/2026/12/23/105-v1-4-everywhere/`; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`; next: `next_step` in plan 105's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
+**Status `As of 2026-12-24`:** v1.8 on `main` (last plan `docs/plans/2026/12/23/105-v1-4-everywhere/`; what is released: `git describe --tags --abbrev=0 origin/main`), every module wired in `src/lol/app/`; next: `next_step` in plan 105's `status.yml`; the paid M7 and A/B eval runs (auto staff's too) were skipped (§ Limits). What is not built or not met is in `docs/idea/00-thesis.md` § Limits, the one list: read it, and never describe unbuilt behaviour as existing.
 
 ## Response rules
 Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final report: changed · verified · PRs · deferred · next.
@@ -38,6 +38,10 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `docs/plans/` | `/planx` output |
 | `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per area + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, perf-budgets, evals-and-ab, release), `settings.json` (allowlist) |
 | `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
+
+## Finding code: ulsp
+
+Ask the `ulsp` MCP server before a grep and read loop: `explore` for where something is and how it works, `relations` for who calls it. Before you change a symbol run `impact`, and fix the cause its callers share. Grep stays right for strings, comments and config.
 
 ## Commands
 ```bash

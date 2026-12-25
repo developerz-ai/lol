@@ -54,6 +54,7 @@ constexpr std::array kShapes{
     "kv replace {}: {e}"sv,
     "listing {e}"sv,
     "log: {e}"sv,
+    "LOL_LINK: {}: {e}: the run goes on, what cannot be written there is lost"sv,
     "maintenance {}: {}"sv,
     "maintenance: left to the newer lol: {e}"sv,
     "--max-cost reached: ${n}"sv,

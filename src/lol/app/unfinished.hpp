@@ -26,6 +26,9 @@ struct Unfinished {
     std::string model; // what its command's `model:` names; empty = the session's
     PlanProgress plan{};
     bool judged = true;
+    // A repo's command or a skill of the user's: its turn ends as a message's does, and it may ask
+    // at any time. False: one of lol's own runs, held until its report.
+    bool as_message = false;
     // Waits for a line: the user pressed Esc, or a cap was reached. Otherwise a resume goes on
     // by itself.
     bool paused = false;
@@ -48,13 +51,18 @@ struct Unfinished {
 // `/goal x` is a new goal, and so is a command; the same words without it are part of the run that
 // is open.
 [[nodiscard]] inline bool adds_to_open_run(const agent::Invocation& said) {
-    return said.kind == agent::Invocation::Kind::goal && said.name.empty();
+    return said.kind == agent::Invocation::Kind::plain;
 }
 
 // What lol.db keeps about a session's work besides its messages (sessions.run_json).
 struct WorkState {
     std::optional<Unfinished> run;
-    std::vector<tools::TodoItem> todo;
+    // The plain line at work; empty = none. No resume takes it up: it only knows that lol went away
+    // in the middle of it, and another lol here that this one is at work.
+    std::string message{};
+    // What was the user's at the last line, for the next one (agent::carried); a run has its own.
+    std::optional<guards::UserWork> user_work{};
+    std::vector<tools::TodoItem> todo{};
     Sent sent{}; // what the stored messages were last sent behind
 };
 
@@ -62,10 +70,22 @@ struct WorkState {
 // Text that does not parse is an empty state: the session still resumes as a conversation.
 [[nodiscard]] WorkState work_state_from(std::string_view json);
 
+// What cut a plain line off.
+enum class CutOff : std::uint8_t {
+    esc,
+    closed, // lol is gone, and what it had started with it
+    failed,
+};
+
+// What the conversation says where a plain line was cut off: the next one is only the next message,
+// and the model has to know that the last is not done.
+[[nodiscard]] std::string cut_off_note(CutOff by);
+
 // The user turn that goes on with a run in this lol: what the user typed since it stopped.
 [[nodiscard]] std::string after_stop(const Unfinished& run, std::string_view line);
 // The same after a resume, when the model may have lost the goal and the workspace may have
-// moved. `line` may be empty.
-[[nodiscard]] std::string after_resume(const Unfinished& run, std::string_view line);
+// moved. `line` may be empty, and so may `rules`: run_rules() for a conversation without them.
+[[nodiscard]] std::string
+after_resume(const Unfinished& run, std::string_view line, std::string_view rules = {});
 
 } // namespace lol::app

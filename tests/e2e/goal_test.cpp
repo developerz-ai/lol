@@ -42,7 +42,7 @@ TEST_CASE("e2e: a line typed mid-run still counts for the judge after an Esc or 
     const Gate at_one{repl.root(), "one"};
     const Gate at_two{repl.root(), "two"};
     repl.start();
-    repl.type("MAKE-IT-ASYNC");
+    repl.type("/goal MAKE-IT-ASYNC");
     REQUIRE(repl.reaches(at_one));
     repl.type("KEEP-THE-SERVER-SYNC");
     REQUIRE(repl.shows("⧗ queued  KEEP-THE-SERVER-SYNC")); // taken, not only echoed

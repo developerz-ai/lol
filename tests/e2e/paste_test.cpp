@@ -94,13 +94,15 @@ TEST_CASE("e2e: a pasted block waits on the prompt with its line breaks until En
     repl.press("why does this fail? ");
     repl.press(paste("Traceback:\r  File \"a.py\", line 1\r/clear\r!touch pwned\r\x03\x1b[A\x04"
                      "E\r\x1b[31mlast\x1b[0m\r"));
-    CHECK(repl.shows("last"));
+    CHECK(repl.shows(
+        "[pasted\u00A0#1:\u00A06\u00A0lines]")); // more than three: the words stay in sight
     CHECK(repl.asked().empty());
     repl.press(" <- here\r"); // typed right behind it
     REQUIRE(repl.done());
+    // The agent is told which of it was pasted.
     CHECK(sent_as_one(repl,
-                      "why does this fail? Traceback:\n  File \"a.py\", line 1\n/clear\n"
-                      "!touch pwned\nE\nlast\n <- here"));
+                      "why does this fail?\n<pasted #1>\nTraceback:\n  File \"a.py\", line 1\n"
+                      "/clear\n!touch pwned\nE\nlast\n</pasted #1>\n<- here"));
     CHECK_FALSE(std::filesystem::exists(repl.root() / "pwned"));
     CHECK(repl.quit());
     REQUIRE(repl.out().contains(kOff));
@@ -114,7 +116,7 @@ TEST_CASE("e2e: a thousand pasted lines show as one mark and are sent whole", "[
     REQUIRE(repl.done());
     CHECK(repl.since().contains("[pasted #1: 1000 lines]"));
     CHECK_FALSE(repl.since().contains("line 500 "));
-    CHECK(repl.asked_with(in_json("explain " + numbered(1000, "\n"))) > 0);
+    CHECK(repl.asked_with(in_json("explain\n<pasted #1>\n" + numbered(1000, "\n"))) > 0);
     CHECK(repl.quit());
 }
 
@@ -187,7 +189,8 @@ TEST_CASE("e2e: a paste of megabytes takes no time, and neither does the queue t
     gate.open();
     // Enter may be read before or after the run goes on: the line goes in this run or the next.
     REQUIRE(repl.sends("line 100000 "));
-    CHECK(repl.asked_with(in_json(numbered(100'000, "\n") + " so?")) > 0); // whole, then the edit
+    CHECK(repl.asked_with("line 1 ") > 0); // whole, then the edit
+    CHECK(repl.asked_with(in_json("</pasted #1>\nso?")) > 0);
     CHECK(repl.quit());
 }
 
@@ -215,7 +218,7 @@ TEST_CASE("e2e: a long paste still queued at /exit is there whole for lol -c", "
     model.judge({ScriptedModel::met()});
     Repl repl{model};
     repl.start();
-    repl.type("start");
+    repl.type("/goal start");
     REQUIRE(repl.reaches(gate));
     repl.press(paste(numbered(50, "\r")) + "\r");
     REQUIRE(repl.shows("queued  [pasted"));
@@ -319,10 +322,26 @@ TEST_CASE("e2e: every way out ends bracketed paste and gives the terminal back a
 
 TEST_CASE("e2e: /help lists the commands and asks no model", "[e2e]") {
     Repl repl{answers(1)};
+    const auto claude = repl.root() / ".claude";
+    std::filesystem::create_directories(claude / "commands");
+    std::filesystem::create_directories(claude / "skills/refunds");
+    std::ofstream(claude / "commands/ship-it.md")
+        << "---\ndescription: Ships the shop.\n---\nShip.\n";
+    std::ofstream(claude / "skills/refunds/SKILL.md")
+        << "---\nname: refunds\ndescription: Gives money back.\n---\nPay.\n";
     repl.start();
     repl.type("/help");
-    CHECK(repl.shows("/feature"));
-    CHECK(repl.since().contains("/status"));
+    CHECK(repl.shows("/ship-it")); // the repo's own command, and its skill
+    CHECK(repl.shows("Ships the shop"));
+    CHECK(repl.shows("/refunds"));
+    CHECK(repl.out().find("/ship-it") < repl.out().find("/refunds")); // commands, then skills
+    CHECK(repl.shows("/feature <goal>"));
+    CHECK(repl.shows("the same, straight to the build and the merged PR"));
+    CHECK(repl.shows("the last tool calls, or all agents")); // its last rows, the keys
+    repl.mark();
+    repl.press("\x1b[200~/\x1b[201~"); // pasted, no list is there to take from
+    repl.type("");
+    CHECK(repl.shows("/feature <goal>"));
     CHECK(repl.asked().empty());
     CHECK(repl.quit());
 }

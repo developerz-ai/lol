@@ -236,7 +236,7 @@ TEST_CASE("e2e: a plan whose PR merged is compacted once, before the first slice
     const auto session = r.open();
     r.watch.at = "merge";
     r.watch.then = [&] { session->queue("QUEUED-LINE", "QUEUED-LINE"); };
-    const auto out = session->run_line("build THE-GOAL");
+    const auto out = session->run_line("/goal build THE-GOAL");
     INFO(out.report);
     CHECK(out.exit == app::Exit::done);
     CHECK(r.compactions() == 1);
@@ -260,7 +260,7 @@ TEST_CASE("e2e: without a PR flow the plan's commit is the moment", "[e2e][plan]
            done()},
           false);
     const auto session = r.open();
-    const auto out = session->run_line("build THE-GOAL");
+    const auto out = session->run_line("/goal build THE-GOAL");
     INFO(out.report);
     CHECK(out.exit == app::Exit::done);
     CHECK(r.compactions() == 1);
@@ -271,7 +271,7 @@ TEST_CASE("e2e: without a PR flow the plan's commit is the moment", "[e2e][plan]
 
 TEST_CASE("e2e: no compaction after a plan when it does not pay, is off, or no build follows",
           "[e2e][plan]") {
-    std::string line = "build THE-GOAL";
+    std::string line = "/goal build THE-GOAL";
     std::string autocompact = "auto";
     int context = kBig;
     SECTION("a small context") {
@@ -285,6 +285,9 @@ TEST_CASE("e2e: no compaction after a plan when it does not pay, is off, or no b
     }
     SECTION("/feature is given one") {
         line = "/feature THE-GOAL";
+    }
+    SECTION("what a plain line planned is built when the user says so") {
+        line = "plan THE-GOAL";
     }
     Rig r({plan(), create(), merge(context), write("slice", "src/a.txt"), done()});
     const auto session = r.open();
@@ -301,7 +304,7 @@ TEST_CASE("e2e: when the summary after a plan fails, the run goes on with its fu
     Rig r({plan(), create(), merge(), bash("look", "ls", kBig), done()});
     r.script->summary = refusal();
     const auto session = r.open();
-    CHECK(session->run_line("build THE-GOAL").exit == app::Exit::done);
+    CHECK(session->run_line("/goal build THE-GOAL").exit == app::Exit::done);
     CHECK(r.compactions() == 1); // not tried again before every request
     CHECK(r.told("could not compact") == 1);
     CHECK(r.after("merge").contains("PLANNING-CHATTER"));
@@ -313,7 +316,7 @@ TEST_CASE("e2e: an Esc during the summary after a plan leaves the history as it 
     r.script->summary.event_gap = 5s;
     const auto session = r.open();
     r.script->on_compact = [&] { session->cancel(); };
-    CHECK(session->run_line("build THE-GOAL").paused);
+    CHECK(session->run_line("/goal build THE-GOAL").paused);
     CAPTURE(r.watch.notices);
     CHECK(r.watch.notices.empty());
     CHECK(session->run_line("go on").exit == app::Exit::done);
@@ -342,7 +345,7 @@ TEST_CASE("e2e: a resume knows how far the plan was", "[e2e][plan]") {
         const auto session = r.open();
         r.watch.at = stop_at;
         r.watch.then = [&] { session->cancel(); };
-        CHECK(session->run_line("build THE-GOAL").paused);
+        CHECK(session->run_line("/goal build THE-GOAL").paused);
     }
     r.watch.then = {};
     CHECK(r.compactions() == before);

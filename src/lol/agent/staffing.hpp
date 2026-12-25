@@ -80,7 +80,8 @@ struct StaffPicks {
 // strongest model the profile serves, workers and explorers to a cheap capable one, the judge
 // as judge_of() says. Strength is the score index's where it knows main, else the price: the
 // dearest fit model plans, the cheapest fit one under kCheapWorkerInput works. Unknown prices,
-// or nothing fit beside main: everything stays on main (`main` unset).
+// or nothing fit beside main: everything stays on main (`main` unset). With main on a subscription
+// nothing goes to a model that is billed by the token.
 [[nodiscard]] StaffPicks pick_staff(std::string_view main_ref,
                                     std::span<const ServedModel> served,
                                     const provider::ScoreIndex& scores);

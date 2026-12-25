@@ -20,24 +20,29 @@ inline constexpr std::size_t kRosterGlobs = 8;
 // The whole roster line; past it the remaining agents are counted.
 inline constexpr std::size_t kRosterBytes = 4096;
 
-// Who may write which paths while a hive runs: the file set is the lock (docs/idea/05). Paths
-// nobody claimed belong to the coordinator, `main`.
+// Who may write which paths while a hive runs: the file set is the lock (docs/idea/05). Sets may
+// partly meet: the earliest live claim that matches a path owns it. Paths nobody claimed belong to
+// the coordinator, `main`. A claim in the checkout never reaches into a worktree.
 class Ownership {
 public:
     explicit Ownership(std::filesystem::path root) : root_(std::move(root)) {}
 
-    // Claims `globs` for `agent`. Fails, naming the holder, when a glob overlaps a live claim, and
-    // refuses a glob with more `{a,b}` alternatives than are expanded (split it): every overlap is
-    // decided exactly, by the globs alone, in memory.
-    [[nodiscard]] std::expected<void, std::string> claim(std::string agent,
-                                                         std::vector<std::string> globs);
+    // Claims `globs` for `agent`, less what others hold already: the answer names that
+    // (`docs/a.md stays with worker:ui`), empty when nothing is. Fails, naming the holder, when a
+    // glob would get nothing, or not the path it names; and for one with more `{a,b}` alternatives
+    // than are expanded (split it). Decided by the globs alone, in memory, and granted when in
+    // doubt: each write asks again. The set the agent holds, claimed again, keeps its place in
+    // time.
+    [[nodiscard]] std::expected<std::string, std::string> claim(std::string agent,
+                                                                std::vector<std::string> globs);
+    // What it held goes to the next live claim that matches.
     void release(std::string_view agent);
 
     // The agent holding `path` (absolute or relative to the root); nullopt = unclaimed.
     [[nodiscard]] std::optional<std::string> owner_of(const std::filesystem::path& path) const;
 
-    // May `agent` write `path`? main may write anything unclaimed; a subagent only inside its
-    // own claim (none = nowhere). Claims match anchored at the root, as they overlap-check.
+    // May `agent` write `path`? main may write anything unclaimed; a subagent only what it owns
+    // (no claim = nowhere). Claims match anchored at the root.
     // The error is the tool result: `<path> is owned by <agent>, report the collision instead:
     // send {"to": "<agent>", "text": "need <path> changed: <the change>"}`.
     [[nodiscard]] std::expected<void, std::string>
@@ -64,6 +69,10 @@ public:
     // last_write()'s agent.
     [[nodiscard]] std::optional<std::string> last_writer(const std::filesystem::path& path,
                                                          std::uint64_t since = 0) const;
+    // The files whose last write since then was another agent's than `agent`, repo-relative, with
+    // the fingerprint it left; not one whose result is not known.
+    [[nodiscard]] std::map<std::string, std::uint64_t> left_by_others(std::string_view agent,
+                                                                      std::uint64_t since) const;
     // How many writes authorize() has allowed so far: a run's audit starts counting here.
     [[nodiscard]] std::uint64_t writes() const;
 
@@ -76,35 +85,49 @@ public:
     [[nodiscard]] const std::filesystem::path& root() const { return root_; }
 
 private:
-    // A claim's literal directory part, resolved through symlinked directories like relative().
-    [[nodiscard]] std::string resolve_claim(std::string_view glob) const;
-    // Do two claims share a path?
-    [[nodiscard]] static bool overlaps(std::string_view a, std::string_view b);
-    [[nodiscard]] std::optional<std::string> owner_locked(std::string_view rel) const;
-    [[nodiscard]] std::expected<void, std::string> allowed_locked(std::string_view agent,
-                                                                  std::string_view rel) const;
+    // One claimed path or glob, and the directories it holds with all that is below.
+    struct Glob {
+        std::string text;
+        std::vector<std::string> whole;
 
-    // One claimed path or glob, and who holds it: views into claims_.
+        bool operator==(const Glob&) const = default;
+    };
+
+    struct Claim {
+        std::uint64_t seq = 0; // the order in time: the lowest that matches a path owns it
+        std::vector<Glob> globs;
+    };
+
+    // The same, to be found by a path: views into claims_.
     struct Held {
         std::string_view glob;
         std::string_view holder;
+        std::string_view dir; // what it matches is this, or below it
+        std::uint64_t seq = 0;
     };
 
-    // The claims `at` or a directory it is in names, in paths_.
-    template <typename Visit>
-    bool any_above_locked(std::string_view at, Visit&& visit) const;
-    // Another agent's claim that shares a path with `glob`; nullopt = it is free for `agent`.
-    [[nodiscard]] std::optional<Held> met_locked(std::string_view agent,
-                                                 std::string_view glob) const;
+    // A claim's literal directory part, resolved through symlinked directories like relative().
+    [[nodiscard]] std::string resolve_claim(std::string_view glob) const;
+    [[nodiscard]] std::optional<std::string> owner_locked(std::string_view rel) const;
+    [[nodiscard]] std::expected<void, std::string> allowed_locked(std::string_view agent,
+                                                                  std::string_view rel) const;
+    // A claim of another agent, made before the `seq`-th, that has the path `spelled` names, or all
+    // a brace-free glob can match; nullopt = there is something to get.
+    [[nodiscard]] std::optional<Held>
+    taken_locked(std::string_view agent, std::uint64_t seq, std::string_view spelled) const;
+    // What of `globs` stays with others, in words.
+    [[nodiscard]] std::string
+    shared_locked(std::string_view agent, std::uint64_t seq, const std::vector<Glob>& globs) const;
     void index_locked();
 
     std::filesystem::path root_;
     mutable std::mutex mu_;
-    std::map<std::string, std::vector<std::string>, std::less<>> claims_; // agent → its globs
-    // The same, to be found by a path: an agent may hold thousands, and each write asks. Rebuilt
-    // when claims_ changes.
+    std::map<std::string, Claim, std::less<>> claims_; // agent → its claim
+    std::uint64_t claimed_ = 0;                        // the last claim's seq
+    // An agent may hold thousands of paths, and each write asks. Rebuilt when claims_ changes.
     std::vector<Held> paths_; // without a wildcard, sorted
-    std::vector<Held> globs_; // with one: tried in turn
+    std::vector<Held> dirs_;  // the directories that globs hold whole (`dir`), sorted
+    std::vector<Held> globs_; // with a wildcard, the earliest claim's first: tried in turn
 
     struct Write {
         std::string agent;

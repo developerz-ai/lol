@@ -16,6 +16,8 @@ import { type RunTmpOptions, runTmp } from './lib/run-tmp';
 import { shq } from './lib/terminal';
 import { cacheDir, KEEP_MS, TidyCache } from './lib/tidy-cache';
 import { configureLine, NEEDS_BUN, pickCxx, vcpkgRoot } from './lib/toolchain';
+import { BROWSERS } from './lib/web';
+import { COMPOSE } from './lib/web-stage';
 
 export const HELP = `Usage: bin/doctor [--prune]
 
@@ -26,7 +28,8 @@ binary cache, the shared vcpkg_installed trees); ccache (a full one evicts what 
 needs) and bin/tidy's cache of clean results; build dirs whose toolchain file or compiler is gone
 (a cleared /tmp, an upgrade), that no preset makes, that hold another user's files (a build in docker
 as root), or that nobody built in for 2 days (a seat's, LOL_SEAT: build/<preset>@<seat>, or one
-configured by hand); git locks left by a killed git; .claude/worktrees whose PR merged
+configured by hand); web/'s packages, and the Docker and Chrome its gate needs; git locks left by a
+killed git; .claude/worktrees whose PR merged
 or closed, whose pushed branch is gone from origin, or that landed on origin/main; disk use under
 tmp/ and free space.
   --prune   remove what it lists as stale:
@@ -323,6 +326,32 @@ export async function builds(r: Report, run: Runner, root: string): Promise<void
   }
 }
 
+/** web/'s packages, and what its gate (bin/check --only web) needs: only who works there misses it. */
+export async function web(
+  r: Report,
+  run: Runner,
+  root: string,
+  browsers: readonly string[] = BROWSERS[process.platform] ?? [],
+): Promise<void> {
+  const dir = join(root, 'web');
+  if (!existsSync(join(dir, 'package.json'))) return;
+  r.lines.push('web');
+  if (existsSync(join(dir, 'node_modules/.bin/x'))) ok(r, 'packages installed');
+  else fix(r, 'web/ has no packages: (cd web && bun install)');
+  const chrome = [process.env['CHROME_PATH'] ?? '', ...browsers].find((p) => existsSync(p));
+  if (chrome === undefined) note(r, 'no Chrome: bin/check --only web refuses (or set CHROME_PATH)');
+  else ok(r, chrome);
+  const up = await run([...COMPOSE, 'ps', '--services', '--status', 'running'], { cwd: dir });
+  const services = up.stdout.split('\n').filter((l) => l !== '');
+  if (up.code !== 0) note(r, 'docker does not answer: bin/check --only web refuses');
+  else if (services.length === 0) ok(r, 'docker; the test services are not running');
+  else
+    ok(
+      r,
+      `test services running (${services.join(', ')}), for every run here; stop them: (cd web && ${COMPOSE.join(' ')} down --volumes)`,
+    );
+}
+
 async function locks(r: Report, run: Runner, git: Git): Promise<void> {
   r.lines.push('git');
   const common = (
@@ -355,7 +384,8 @@ interface PrHead {
  * Output the tooling regenerates (cmake builds, bun install, the scripts' own logs). Anything else
  * untracked or ignored, tmp/notes.txt or a .env, is someone's work.
  */
-const REGENERABLE = /^(build\/|node_modules\/|tmp\/lol\/)/;
+const REGENERABLE =
+  /^(build\/|node_modules\/|tmp\/lol\/|web\/(.+\/)?node_modules\/|web\/\.x\/)|\.tsbuildinfo$/;
 
 /** Untracked, ignored or modified files outside build output: removing the worktree loses them. */
 async function localFiles(run: Runner, tree: string): Promise<string[]> {
@@ -563,6 +593,7 @@ export async function doctor(run: Runner, root: string, prune: boolean): Promise
   await ccache(r, run);
   await tidyCache(r, run, cacheDir(), prune);
   await builds(r, run, root);
+  await web(r, run, root);
   await locks(r, run, git);
   await worktrees(r, run, git, prune);
   await disk(r, run, root);

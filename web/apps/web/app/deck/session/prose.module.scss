@@ -1,0 +1,161 @@
+@use '../../../shared/tokens' as t;
+
+.prose {
+  @include t.type(read);
+  @include t.column(t.space(3));
+
+  color: t.role('fg');
+  overflow-wrap: anywhere;
+
+  p,
+  ul,
+  ol {
+    margin: 0;
+  }
+
+  ul,
+  ol {
+    padding-inline-start: t.space(5);
+  }
+
+  ul {
+    list-style-type: disc;
+  }
+
+  ul ul {
+    list-style-type: circle;
+  }
+
+  li + li {
+    margin-block-start: t.space(1);
+  }
+
+  li::marker {
+    color: t.role('fg-muted');
+  }
+
+  hr {
+    inline-size: 100%;
+    margin: 0;
+    border: 0;
+    border-block-start: t.stroke(hairline) solid t.role('line');
+  }
+}
+
+// A line break the agent wrote is one: its "Label: …" lines keep their shape.
+.lines {
+  white-space: pre-line;
+}
+
+.heading {
+  @include t.type(read);
+
+  margin: 0;
+  margin-block-start: t.space(1);
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+}
+
+.link {
+  @include t.focus-ring;
+
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: t.role('fg-muted');
+  text-underline-offset: 0.2em;
+
+  @media (hover: hover) {
+    &:hover {
+      text-decoration-color: currentcolor;
+    }
+  }
+}
+
+.code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  padding: 0.1em 0.3em;
+  border-radius: t.radius(sm);
+  background: t.role('bg-soft');
+  // A path breaks where the line ends, and each piece keeps its ground.
+  box-decoration-break: clone;
+}
+
+.block {
+  position: relative;
+}
+
+.pre {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  margin: 0;
+  padding: t.space(3);
+  padding-inline-end: t.space(12);
+  border-radius: t.radius(md);
+  background: t.role('bg-soft');
+  font-family: var(--font-mono);
+  tab-size: 2;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.copy {
+  position: absolute;
+  inset-block-start: t.space(1);
+  inset-inline-end: t.space(1);
+}
+
+.quote {
+  @include t.column(t.space(2));
+
+  margin: 0;
+  padding-inline-start: t.space(3);
+  border-inline-start: t.stroke(thick) solid t.role('line');
+  color: t.role('fg-muted');
+}
+
+.task {
+  list-style: none;
+  margin-inline-start: calc(-1 * #{t.space(5)});
+
+  input {
+    margin-inline-end: t.space(2);
+  }
+}
+
+.table {
+  @include t.type(body);
+  @include t.focus-ring;
+
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+
+  table {
+    border-collapse: collapse;
+  }
+
+  th,
+  td {
+    @include t.rule;
+
+    padding-block: t.space(1);
+    padding-inline: 0 t.space(5);
+    text-align: start;
+    vertical-align: baseline;
+  }
+
+  th {
+    color: t.role('fg-muted');
+    font-weight: t.weight(medium);
+  }
+
+  [data-align='end'] {
+    text-align: end;
+  }
+
+  [data-align='center'] {
+    text-align: center;
+  }
+}

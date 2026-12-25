@@ -169,14 +169,13 @@ void ScreenObserver::on_mail(std::string_view from, std::string_view to, std::st
         for (const auto& part : {std::string{report->gist}, short_tokens(report->cost)}) {
             rest += part.empty() ? "" : " · " + ui::text::sanitize(part);
         }
-        const auto cols = screen_.size().cols; // only plain text can be cut
-        print({who + ui::text::truncate(rest, cols - std::min(cols, ui::text::width(who)))});
+        say_row(who, rest);
         return;
     }
-    say_line(std::format("✉ {} → {}: {}",
-                         style_.agent(from, ui::text::sanitize(from)),
-                         style_.agent(to, ui::text::sanitize(to)),
-                         ui::text::sanitize(agent::first_line(text))));
+    say_row(std::format("✉ {} → {}: ",
+                        style_.agent(from, ui::text::sanitize(from)),
+                        style_.agent(to, ui::text::sanitize(to))),
+            ui::text::sanitize(agent::opening(text, text.size())));
 }
 
 void ScreenObserver::on_park(std::chrono::system_clock::time_point until) {
@@ -196,7 +195,7 @@ void ScreenObserver::on_wait(std::string_view provider,
     say_line(std::format("⏸ waiting for {} since {} ({}): goes on by itself",
                          provider,
                          ui::show::clock_hm(since),
-                         ui::text::sanitize(agent::first_line(why))));
+                         ui::text::sanitize(agent::opening(why))));
 }
 
 void ScreenObserver::on_wait_over(std::string_view provider, bool answered) {
@@ -218,7 +217,7 @@ void ScreenObserver::on_restart(std::string_view agent) {
 
 void ScreenObserver::on_notice(std::string_view text) {
     const std::scoped_lock lock(mutex_);
-    say_line("  " + ui::text::sanitize(agent::first_line(text)));
+    say_line("  " + ui::text::sanitize(agent::opening(text)));
 }
 
 void ScreenObserver::end_run(std::string_view report) {
@@ -248,9 +247,25 @@ void ScreenObserver::end_run(std::string_view report) {
     print(lines);
 }
 
-void ScreenObserver::say_all(const std::vector<std::string>& lines) {
+void ScreenObserver::show_all(const std::vector<std::string>& lines) {
     const std::scoped_lock lock(mutex_);
     print(lines);
+}
+
+void ScreenObserver::say_all(const std::vector<std::string>& lines) {
+    std::string text;
+    for (const auto& line : lines) {
+        text += (text.empty() ? "" : "\n") + line;
+    }
+    const std::scoped_lock lock(mutex_);
+    print(lines);
+    told(text);
+}
+
+void ScreenObserver::told(std::string_view text) const {
+    if (heard_ && !text.empty()) {
+        heard_(ui::text::strip_ansi(text));
+    }
 }
 
 void ScreenObserver::flush_text() {
@@ -260,7 +275,16 @@ void ScreenObserver::flush_text() {
 }
 
 void ScreenObserver::say_line(std::string_view line) {
-    print(ui::text::wrap_line(line, screen_.size().cols, 4));
+    const auto cols = screen_.size().cols;
+    print({ui::text::soft_rows(ui::text::wrap_line(line, cols - std::min(cols, 1UZ), 4), cols)});
+}
+
+void ScreenObserver::say_row(const std::string& head, std::string_view rest) {
+    const auto cols = screen_.size().cols;
+    const auto used = ui::text::width(head);
+    told(head + std::string{rest}); // whole: nobody there has this window's width
+    print({used < cols ? head + ui::text::truncate(rest, cols - used)
+                       : ui::text::truncate(ui::text::strip_ansi(head) + std::string{rest}, cols)});
 }
 
 void ScreenObserver::print(const std::vector<std::string>& lines) {

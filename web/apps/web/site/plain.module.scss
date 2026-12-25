@@ -1,0 +1,31 @@
+@use '../shared/tokens' as t;
+@use 'type';
+
+.page {
+  display: grid;
+  gap: t.space(10);
+  padding-block: t.space(5) t.space(10);
+
+  h1 {
+    @include type.headline;
+  }
+
+  p {
+    text-wrap: balance;
+  }
+
+  // With room beside the words the logo is the picture of the page.
+  @include t.respond-to(md) {
+    grid-template-columns: minmax(0, 1fr) 36%;
+    gap: t.space(16);
+    align-items: center;
+    min-block-size: 100dvh;
+  }
+}
+
+.page .mark {
+  @include t.respond-to(md) {
+    grid-area: 1 / 2;
+    inline-size: 100%;
+  }
+}

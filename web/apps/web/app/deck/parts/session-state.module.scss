@@ -1,0 +1,83 @@
+@use '../../../shared/tokens' as t;
+
+.word {
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}
+
+// The words themselves are marked once, on top of the page; in a list a dab is enough.
+.dot {
+  @include t.marked;
+
+  display: inline-block;
+  inline-size: t.rem(10px);
+  block-size: t.rem(10px);
+  border-radius: t.radius(sm);
+
+  .word:has(.unseen) & {
+    margin-inline-end: t.rem(3px);
+  }
+}
+
+.waits {
+  margin-inline-start: t.space(2);
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+}
+
+.unseen {
+  @include t.visually-hidden;
+}
+
+.progress {
+  @include t.figures;
+
+  display: grid;
+  grid-template-columns: minmax(t.rem(40px), 1fr) t.rem(56px) t.rem(80px);
+  align-items: baseline;
+  gap: t.space(2);
+  min-inline-size: 0;
+
+  > :first-child:not(:only-child) {
+    align-self: center;
+  }
+
+  // Two lines a task: nothing above it to stand in line with.
+  @container tasks (inline-size < #{t.rem(736px)}) {
+    grid-template-columns: t.rem(64px) auto auto;
+  }
+
+  // The percent alone.
+  &:has(> :only-child) {
+    display: inline;
+  }
+}
+
+.inline {
+  display: inline-grid;
+  grid-template-columns: t.rem(48px) auto auto;
+}
+
+.works {
+  @include t.figures;
+
+  color: t.role('fg-strong');
+  font-weight: t.weight(medium);
+
+  .left {
+    font-weight: t.weight(normal);
+  }
+}
+
+.percent {
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+  text-align: end;
+}
+
+.left {
+  color: t.role('fg-muted');
+  text-align: end;
+  white-space: nowrap;
+}

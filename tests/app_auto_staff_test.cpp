@@ -105,10 +105,12 @@ struct World {
     provider::Catalog catalog{web, kv, clock};
     config::KeyResolver keys{[](std::string_view) -> std::optional<std::string> { return {}; }, {}};
     std::string third; // the profile of `more`; "job": main's own
+    std::string mains = "https://one.example.test/v1";
+    std::string mores = "https://three.example.test/v1";
     std::vector<config::Provider> providers{
-        {.name = "work", .profile = "job", .url = "https://one.example.test/v1", .key = "k"},
+        {.name = "work", .profile = "job", .url = mains, .key = "k"},
         {.name = "mine", .profile = "home", .url = "https://two.example.test/v1", .key = "k"},
-        {.name = "more", .profile = third, .url = "https://three.example.test/v1", .key = "k"}};
+        {.name = "more", .profile = third, .url = mores, .key = "k"}};
     std::chrono::milliseconds first_use = std::chrono::minutes{5}; // a wait by accident shows
     app::ModelHub hub{
         providers,
@@ -129,6 +131,11 @@ struct World {
     agent::StaffPicks pick(const std::string& main) { return run(staff().pick(main)); }
 
     explicit World(std::string profile_of_more = "home") : third(std::move(profile_of_more)) {}
+
+    World(std::string profile_of_more, std::string url_of_main, std::string url_of_more)
+        : third(std::move(profile_of_more))
+        , mains(std::move(url_of_main))
+        , mores(std::move(url_of_more)) {}
 };
 
 boost::asio::awaitable<void>
@@ -172,6 +179,29 @@ TEST_CASE("auto staff: without the score index, prices stand for strength", "[ap
     CHECK(picks.any()); // pick_staff by price (agent/staffing.cpp), not all on main
     for (const auto* ref : {&picks.plan, &picks.worker, &picks.explore}) {
         CHECK(ref->starts_with("work/")); // never another profile
+    }
+}
+
+TEST_CASE("auto staff: main on its fastest host is staffed as on any", "[app][staff]") {
+    World w;
+    const auto plain = w.pick("work/z-ai/glm-5.4");
+    const auto fastest = w.pick("work/z-ai/glm-5.4:nitro");
+    CHECK(fastest.main.value_or(agent::Pick{}).ref == "work/z-ai/glm-5.4:nitro");
+    CHECK(fastest.plan == plain.plan);
+    CHECK(fastest.worker == plain.worker);
+}
+
+TEST_CASE("auto staff: a coding plan is not left for an API key beside it", "[app][staff]") {
+    // Neither list says how it is paid; the urls do.
+    const std::string plan = "https://api.z.ai/api/coding/paas/v4";
+    const std::string api = "https://openrouter.ai/api/v1";
+    World w{"job", plan, api};
+    const auto picks = w.pick("work/z-ai/glm-5.4");
+    for (const auto* ref : {&picks.plan, &picks.worker, &picks.explore, &picks.compact}) {
+        CHECK(ref->starts_with("work/"));
+    }
+    for (const auto& p : picks.choices) {
+        CHECK(p.ref.starts_with("work/"));
     }
 }
 

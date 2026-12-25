@@ -1,6 +1,7 @@
 #include "lol/agent/staff.hpp"
 
 #include "lol/agent/context.hpp"
+#include "lol/config/host_order.hpp"
 
 #include <boost/json.hpp>
 
@@ -92,10 +93,16 @@ void split(std::string_view text, std::string_view sep, Each&& each) {
     }
 }
 
-// The names in a mix: "a, b and c".
+// The names in a mix: "a, b and c". "glm, fastest" is one: glm, and which of its hosts.
 void names_in(std::string_view text, std::vector<std::string>& out) {
     split(text, ",", [&](std::string_view part) {
-        split(part, " and ", [&](std::string_view name) { out.emplace_back(name); });
+        split(part, " and ", [&](std::string_view name) {
+            if (config::is_host_word(name) && !out.empty()) {
+                out.back() += std::format(", {}", name);
+            } else {
+                out.emplace_back(name);
+            }
+        });
     });
 }
 
@@ -508,9 +515,21 @@ std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view
                          .guessed = true};
         }
     }
-    return resolver_.resolve(name).transform([&](const std::string& ref) {
-        return Named{.ref = ref, .how = std::format("{} → {}", name, ref)};
-    });
+    auto found = resolver_.resolve_said(name);
+    if (found) {
+        return Named{.ref = *found, .how = std::format("{} → {}", name, *found)};
+    }
+    // "hy4 flash or something like that": main takes one of these, and none is its guess then.
+    auto near = resolver_.near(name);
+    if (!near.empty()) {
+        found.error() += "; near it:";
+        const std::scoped_lock lock(mu_);
+        for (auto& ref : near) {
+            found.error() += " " + ref;
+            guesses_.push_back(std::move(ref));
+        }
+    }
+    return std::unexpected(std::move(found.error()));
 }
 
 boost::asio::awaitable<void> StaffBoard::read_lists_for(std::string names) const {

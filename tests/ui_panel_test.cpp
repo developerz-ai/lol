@@ -144,6 +144,35 @@ TEST_CASE("ui panel: queued messages under the prompt, newest last", "[ui]") {
     CHECK(queued_rows(V{"a long message"}, 20, Style{}) == V{" ⧗ queued  a long m…"});
 }
 
+TEST_CASE("ui panel: a long queued line shows its first words and how much there is", "[ui]") {
+    using V = std::vector<std::string>;
+    const V lines{"also in ui, the name of .claude/agents\n\nand then:\n- one\n- two\n- three\n- "
+                  "four\n"};
+    CHECK(queued_rows(lines, 61, Style{}) ==
+          V{" ⧗ queued  also in ui, the name of .claude/agents … (7 lines)"});
+    CHECK(queued_rows(lines, 60, Style{}) == V{" ⧗ queued  also in ui, the name of … (7 lines)"});
+    CHECK(queued_rows(lines, 200, Style{}) == // all of it fits: nothing is missing
+          V{" ⧗ queued  also in ui, the name of .claude/agents and then: - one - two - three - "
+            "four"});
+    const V line{"\nmake the waiting animation move while the first token is not there yet"};
+    CHECK(queued_rows(line, 60, Style{}) ==
+          V{" ⧗ queued  make the waiting animation move … (13 words)"});
+    // A long word is cut inside: more of it says more than a count of two words.
+    CHECK(queued_rows(V{"see https://example.com/" + std::string(80, 'x')}, 40, Style{}) ==
+          V{" ⧗ queued  see https://example.com/xxxx…"});
+    CHECK(queued_rows(V{std::string(80, 'x') + "\ny"}, 40, Style{}) ==
+          V{" ⧗ queued  " + std::string(18, 'x') + "… (2 lines)"});
+    for (std::size_t w = 12; w <= 120; ++w) {
+        INFO("width " << w);
+        for (const auto& q : {lines, line, V{std::string(300, 'x') + "\ny"}, V{"界界界\n界界界"}}) {
+            const auto rows = queued_rows(q, w, Style{.color = true});
+            REQUIRE(rows.size() == 1);
+            CHECK(text::width(rows[0]) <= w);
+            CHECK_FALSE(rows[0].contains('\n'));
+        }
+    }
+}
+
 TEST_CASE("ui panel: tool text cannot move the cursor; tabs count as drawn", "[ui]") {
     const ToolLine t{.ok = false,
                      .name = "bash\r",
@@ -324,7 +353,7 @@ TEST_CASE("ui panel: a row shows provider/model[window] and its output speed", "
                                 .out_tps = 84.4}};
     const auto wide = panel(rows, kNow, 100, Style{});
     REQUIRE(wide.size() == 1);
-    CHECK(wide[0].starts_with(" ● worker:x   router/gpt-6.2-sol[400k]   edit a.cpp"));
+    CHECK(wide[0].starts_with(" ● worker:x   work/gpt-6.2-sol[400k]   edit a.cpp"));
     CHECK(wide[0].ends_with("27m   239k · 84 t/s"));
     CHECK(text::width(wide[0]) <= 100);
     rows[0].model = "anthropic/claude-opus-5-5";
@@ -349,12 +378,111 @@ TEST_CASE("ui panel: a short row sheds the action, the speed, the time, the mode
         CHECK(text::width(lines[0]) <= w);
         return lines[0];
     };
-    // ` ● worker:x   router/gpt-6.2-sol[400k]` is 38 columns; time and tokens 13, the speed 9.
-    CHECK(at(60) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
-    CHECK(at(51) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k");
-    CHECK(at(38) == " ● worker:x   router/gpt-6.2-sol[400k]");
+    // ` ● worker:x   work/gpt-6.2-sol[400k]` is 36 columns; time and tokens 13, the speed 9.
+    CHECK(at(58) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
+    CHECK(at(49) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k");
+    CHECK(at(36) == " ● worker:x   work/gpt-6.2-sol[400k]");
     CHECK(at(20) == " ● worker:x");
     CHECK(at(8) == " ● work…");
+}
+
+TEST_CASE("ui panel: an action that takes long says how long, and is cut before that is", "[ui]") {
+    std::vector<AgentRow> rows{{.name = "main",
+                                .action = "bash heavy bin/check",
+                                .step = 9s,
+                                .elapsed = 27min,
+                                .tokens = 239'000,
+                                .model = "p/m"}};
+    const auto at = [&](std::size_t w) { return panel(rows, kNow, w, Style{}).at(0); };
+    CHECK_FALSE(at(100).contains(" · ")); // the first seconds say nothing
+    rows[0].step = 10s;
+    CHECK(at(100).starts_with(" ● main   p/m   bash heavy bin/check · 10s   "));
+    CHECK(at(100).ends_with("27m   239k"));
+    rows[0].step = 3min;
+    CHECK(at(50) == " ● main   p/m   bash heavy bin/… · 3m   27m   239k");
+    CHECK(at(38) == " ● main   p/m   bas… · 3m   27m   239k"); // whole, or not there at all
+    CHECK(at(37) == " ● main   p/m   bash he…   27m   239k");
+    rows[0].action = "edit src/lol/provider/dialects/openai_chat.cpp";
+    CHECK(at(60).contains("edit …/openai_chat.cpp · 3m"));
+    rows[0].action.clear();
+    CHECK_FALSE(at(100).contains(" · "));
+}
+
+TEST_CASE("ui panel: rows whose actions take long fit at every width, in line", "[ui]") {
+    std::vector<AgentRow> rows(4);
+    rows[0] = {.name = "main",
+               .action = "bash heavy bin/check",
+               .step = 3min,
+               .elapsed = 27min,
+               .tokens = 239'000,
+               .model = "anthropic/claude-opus-5-5",
+               .context_window = 1'000'000,
+               .out_tps = 84};
+    rows[1] = {.name = "prompt-skill-curation",
+               .action = "界界界界 edit prompts/system.md",
+               .step = 26h + 3min,
+               .elapsed = 27h,
+               .model = "zai/glm-5.4"};
+    rows[2] = {.name = "worker:a", .action = "thinking", .step = 0s, .model = "zai/glm-5.4"};
+    rows[3] = {.name = "ci", .state = AgentState::done, .action = "done", .model = "zai/glm-5.4"};
+    const Style color{.color = true};
+    for (std::size_t w = 0; w <= 200; ++w) {
+        INFO("width " << w);
+        const auto plain = panel(rows, kNow, w, Style{});
+        const auto painted = panel(rows, kNow, w, color);
+        REQUIRE(plain.size() == rows.size());
+        REQUIRE(painted.size() == rows.size());
+        for (std::size_t i = 0; i < plain.size(); ++i) {
+            CHECK(text::width(plain[i]) <= w);
+            CHECK(text::strip_ansi(painted[i]) == plain[i]);
+            // A time that is cut would be another time.
+            CHECK_FALSE(plain[i].contains(" · 3…"));
+            CHECK_FALSE(plain[i].contains(" · 1d…"));
+        }
+        if (plain[0].contains("bas")) { // the columns behind the action stand under each other
+            const auto times = [](const std::string& row, std::string_view time) {
+                return text::width(std::string_view{row}.substr(0, row.rfind(time)));
+            };
+            CHECK(times(plain[0], "27m") == times(plain[1], "1d03h") + 2);
+        }
+    }
+}
+
+TEST_CASE("ui panel: a specialist's name reads whole beside main's row from 100 columns", "[ui]") {
+    std::vector<AgentRow> rows(2);
+    rows[0] = {.name = "main",
+               .action = "waiting for 2 agents",
+               .step = 3min,
+               .model = "work.anthropic/claude-opus-5-5",
+               .context_window = 1'000'000,
+               .out_tps = 84};
+    rows[1] = {.name = "provider-dialects", .action = "thinking", .model = "zai/glm-5.4"};
+    CHECK(panel(rows, kNow, 99, Style{}).at(1).starts_with(" ● provider-dialects   zai/"));
+    rows.push_back({.name = "prompt-skill-curation", .action = "thinking", .model = "zai/glm-5.4"});
+    CHECK(panel(rows, kNow, 100, Style{}).at(2).starts_with(" ● prompt-skill-curation   zai/"));
+    rows.back().name += ":2";
+    const auto wide = panel(rows, kNow, 105, Style{});
+    CHECK(wide.at(2).starts_with(" ● prompt-skill-curation:2   zai/"));
+    CHECK(wide.at(0).contains("waiting for 2 ag… · 3m"));
+}
+
+TEST_CASE("ui panel: 80 columns keep what main does now, not how fast it writes", "[ui]") {
+    std::vector<AgentRow> rows{{.name = "main",
+                                .action = "bash heavy bin/check",
+                                .step = 3min,
+                                .elapsed = 27min,
+                                .tokens = 239'000,
+                                .model = "anthropic/claude-opus-5-5",
+                                .context_window = 1'000'000,
+                                .out_tps = 84},
+                               {.name = "provider-dialects", .model = "zai/glm-5.4"}};
+    CHECK(panel(rows, kNow, 80, Style{}).at(0) ==
+          " ● main             anthropic/claude-opus-5-5[1m]   bash heav… · 3m   27m   239k");
+    CHECK(panel(rows, kNow, 88, Style{})
+              .at(0)
+              .contains("   bash hea… · 3m   27m   239k · 84 t/s")); // room for both
+    // No room for an action, with or without it.
+    CHECK(panel(rows, kNow, 72, Style{}).at(0).ends_with("[1m]   27m   239k · 84 t/s"));
 }
 
 TEST_CASE("ui panel: the speed is a whole number under 1000, then compact", "[ui]") {
@@ -396,9 +524,9 @@ TEST_CASE("ui panel: a coloured row strips back to the plain one; plain has no e
             CHECK(text::strip_ansi(color[i]) == plain[i]);
         }
     }
-    // Name 11 wide (worker:slow), model 24, the action 54: what is left of 120.
+    // Name 11 wide (worker:slow), model 22, the action 56: what is left of 120.
     CHECK(panel(rows, kNow, 120, Style{})[0] ==
-          " ● worker:x      router/gpt-6.2-sol[400k]   edit a.cpp" + std::string(47, ' ') +
+          " ● worker:x      work/gpt-6.2-sol[400k]   edit a.cpp" + std::string(49, ' ') +
               "27m   239k · 84 t/s");
     const auto color = panel(rows, kNow, 120, Style{.color = true});
     const Style s{.color = true};

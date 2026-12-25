@@ -95,6 +95,10 @@ void Repl::start(std::vector<std::string> args, std::string_view typed_ahead) {
 void Repl::launch(std::vector<std::string> args, std::string_view typed_ahead) {
     child_ = std::make_unique<Child>(need(world_.start(repo_.root(), std::move(args), true)));
     mark_ = 0;
+    terminal_ = std::make_unique<ui::test::Vt>(static_cast<std::size_t>(kTerminalRows),
+                                               static_cast<std::size_t>(kTerminalCols));
+    read_ = 0;
+    seen_mark_ = 0;
     if (!typed_ahead.empty()) {
         REQUIRE(child_->wait_for_output("\x1b[6n", 60s)); // lol's first word to the terminal
         REQUIRE(child_->write(typed_ahead));
@@ -128,9 +132,37 @@ bool Repl::reaches(const Gate& gate) {
     return reads_until(60s, [&gate] { return std::filesystem::exists(gate.reached()); });
 }
 
+void Repl::look() {
+    const auto& out = child().out();
+    terminal_->feed(std::string_view{out}.substr(read_));
+    read_ = out.size();
+}
+
+void Repl::mark() {
+    // Not in the middle of an update of the screen: the rest of it would count as new.
+    (void)reads_until(1s, [&] {
+        look();
+        const std::string_view out = child().out();
+        const auto begun = out.rfind("\x1b[?2026h");
+        const auto ended = out.rfind("\x1b[?2026l");
+        return begun == std::string_view::npos ||
+               (ended != std::string_view::npos && ended > begun);
+    });
+    mark_ = child().out().size();
+    seen_mark_ = terminal_->seen().size();
+}
+
+std::string Repl::since() {
+    look();
+    return child().out().substr(mark_) + "\n" + terminal_->seen().substr(seen_mark_);
+}
+
 bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
-    const bool shown = reads_until(
-        limit, [&] { return std::string_view{child().out()}.substr(mark_).contains(text); });
+    const bool shown = reads_until(limit, [&] {
+        look();
+        return std::string_view{child().out()}.substr(mark_).contains(text) ||
+               std::string_view{terminal_->seen()}.substr(seen_mark_).contains(text);
+    });
     if (!shown) {
         UNSCOPED_INFO("never shown: " << text << "\nafter the mark:\n" << since());
     }

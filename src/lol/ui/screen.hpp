@@ -3,6 +3,7 @@
 #include "lol/ui/error.hpp"
 #include "lol/ui/links.hpp"
 #include "lol/ui/style.hpp"
+#include "lol/ui/suggest.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -27,7 +28,8 @@
 //   status …              ┘
 //
 // Every update is one write() wrapped in synchronized output, so the editor's own writes never
-// interleave with it. The frame repaints at most every `min_frame` (10 Hz), diffed per row.
+// interleave with it. The frame repaints at most every `min_frame` (10 Hz), and of a row only the
+// columns that changed: a terminal drops the mouse's selection once a cell under it is written.
 namespace lol::ui {
 
 struct Size {
@@ -108,8 +110,15 @@ public:
     // Replaces the preview rows (the open markdown block); painted by the next tick().
     void set_preview(std::span<const std::string> lines);
 
-    // Replaces the frame rows under the prompt; painted by the next tick().
-    void set_frame(std::vector<std::string> lines);
+    // Replaces the frame rows under the prompt; painted by the next tick(). An open list of
+    // commands stands in place of all but the first `held`.
+    void set_frame(std::vector<std::string> lines, std::size_t held = 0);
+
+    // The list of commands under the prompt, until the next one or the end of the input; an empty
+    // one gives the frame its rows back. Painted now.
+    [[nodiscard]] std::expected<void, Error> set_list(const CommandList& list);
+    // Whether a row of it is there: a low window can have none to spare.
+    [[nodiscard]] bool shows_list() const;
 
     // Sets the terminal title (OSC 2); sent with the next paint when it changed since the last one,
     // also when it changed back.
@@ -155,10 +164,10 @@ private:
     // How much of the requested preview, prompt block and frame fits the terminal; the requested
     // rows are kept whole, so a taller terminal shows them all again.
     struct Fit {
-        std::size_t preview = 0; // the preview's last rows
-        std::size_t block = 0;   // input rows in the prompt block (0 when no input)
-        std::size_t frame = 0;   // the frame's first rows
-        std::size_t room = 0;    // rows left for the frame and the preview
+        std::size_t preview = 0;          // the preview's last rows
+        std::size_t block = 0;            // input rows in the prompt block (0 when no input)
+        std::size_t room = 0;             // rows left for the frame and the preview
+        std::vector<std::string> frame{}; // the frame's first rows, the list's in their place
     };
 
     // The input as the terminal shows it, and where in it the editor's cursor is.
@@ -173,7 +182,7 @@ private:
     [[nodiscard]] std::vector<std::string> live_rows(std::span<const std::string> preview,
                                                      std::size_t block,
                                                      std::span<const std::string> frame) const;
-    [[nodiscard]] std::vector<std::string> shown_frame(const Fit& fit) const;
+    [[nodiscard]] std::vector<std::string> shown_frame(std::size_t room) const;
     [[nodiscard]] std::vector<std::string> shown_preview(const Fit& fit) const;
     [[nodiscard]] std::string fit_row(std::string_view row) const;
 
@@ -186,7 +195,7 @@ private:
     [[nodiscard]] std::expected<void, Error> redraw(std::span<const std::string> committed,
                                                     Cursor cursor);
     // The same with the rows under the preview left alone but for the frame's changed ones: they
-    // move, by scrolling and insert-line. redraw() when the live area's shape changed.
+    // move, by scrolling and insert-line. redraw() when the input takes more rows or fewer.
     [[nodiscard]] std::expected<void, Error> update(std::span<const std::string> committed);
     [[nodiscard]] std::expected<void, Error> paint_locked();
     [[nodiscard]] Size window() const;
@@ -231,6 +240,8 @@ private:
     // What the live area should show.
     std::vector<std::string> preview_;
     std::vector<std::string> frame_;
+    std::size_t held_ = 0; // of its rows, those the list leaves
+    CommandList list_;
     bool input_active_ = false;
     bool drawing_ = false; // the editor is about to draw its input and menu
     std::string input_;

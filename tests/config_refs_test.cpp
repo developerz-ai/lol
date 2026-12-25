@@ -219,6 +219,54 @@ TEST_CASE("refs: a full ref must agree with its from words", "[config][refs]") {
           "mar/claude-opus-5-5");
 }
 
+TEST_CASE("refs: a word for the host is for OpenRouter's models only", "[config][refs]") {
+    const auto providers = catalog();
+    const auto why = [&](std::string_view name, std::string_view profile = "") {
+        const auto found = resolve(name, providers, profile);
+        REQUIRE_FALSE(found.has_value());
+        return found.error();
+    };
+    // Never moved to OpenRouter for the word alone: what serves it may be paid for already.
+    CHECK(why("opus, fastest").code == Code::invalid);
+    CHECK_THAT(
+        why("opus, fastest").message,
+        ContainsSubstring("\"fastest\" says which of OpenRouter's hosts answers, and this is "
+                          "mar/claude-opus-5-5"));
+    CHECK_THAT(why("personal.zai/glm-5.4:nitro").message, ContainsSubstring("\":nitro\""));
+    CHECK_THAT(why("cheapest").message, ContainsSubstring("not which model"));
+    CHECK(why("cheapest").fix == "name the model too: glm, cheapest");
+    CHECK(why("llama 9, fastest").code == Code::no_match);
+    CHECK(why("openrouter/openai/gpt-9:nitro").code == Code::no_match);
+
+    CHECK(ref("gpt 6, fastest") == "openrouter/openai/gpt-6:nitro");
+    CHECK(ref("cheapest gpt 6") == "openrouter/openai/gpt-6:floor");
+    CHECK(ref("kimi k3 from openrouter, fastest") == "openrouter/moonshotai/kimi-k3:nitro");
+    CHECK(ref("kimi k3, fastest from openrouter") == "openrouter/moonshotai/kimi-k3:nitro");
+    CHECK(ref("openrouter/openai/gpt-6 fastest") == "openrouter/openai/gpt-6:nitro");
+    CHECK(ref("openrouter/openai/gpt-6:floor") == "openrouter/openai/gpt-6:floor");
+    CHECK(ref("gpt-6:nitro") == "openrouter/openai/gpt-6:nitro");
+    // A router's OpenRouter account takes the ending too, and the router passes it on.
+    CHECK(ref("mar/openrouter/moonshotai/kimi-k3, fastest") ==
+          "mar/openrouter/moonshotai/kimi-k3:nitro");
+    const std::vector<CatalogProvider> router{
+        {.name = "r",
+         .profile = "",
+         .url = "https://router.example.com",
+         .models = {{.id = "z-ai/glm-5.4", .sold_as = {"openrouter", "OpenRouter"}},
+                    {.id = "deepseek/deepseek-v4:floor", .sold_as = {"openrouter"}},
+                    {.id = "deepseek/deepseek-v4", .sold_as = {"openrouter"}}}}};
+    CHECK(resolve("glm, cheapest", router, "").value().ref() == "r/z-ai/glm-5.4:floor");
+    // One the router lists with its ending is that one.
+    CHECK(resolve("r/deepseek/deepseek-v4:floor", router, "").value().ref() ==
+          "r/deepseek/deepseek-v4:floor");
+
+    // The model in use is the same one on whatever host, and its plain name asks for no host.
+    CHECK(resolve("kimi", providers, "", "openrouter/moonshotai/kimi-k2:nitro").value().ref() ==
+          "openrouter/moonshotai/kimi-k2");
+    CHECK(lol::config::near("gpt 9, fastest", providers, "").at(0).ref() ==
+          "openrouter/openai/gpt-6");
+}
+
 TEST_CASE("refs: the resolution is one line", "[config][refs]") {
     const lol::config::Resolution resolution{.provider = "mar", .model = "claude-opus-5-5"};
     CHECK(lol::config::describe(" opus ", resolution) == "opus → mar/claude-opus-5-5");
@@ -239,6 +287,188 @@ TEST_CASE("refs: profile/provider/model, as the picker shows it, is the same ful
     // Two parts still win when the first names a provider: a router's own slashed ids.
     CHECK(ref("mar/zai/glm-5.4") == "mar/zai/glm-5.4");
     CHECK(ref("personal.zai/glm-5.4") == "personal.zai/glm-5.4");
+}
+
+TEST_CASE("refs: two routers, one in use: the other only when the words name it",
+          "[config][refs]") {
+    // Main on home's Claude, subagents on work's ChatGPT or OpenRouter.
+    const std::vector<std::string> claude{"anthropic-oauth", "Claude"};
+    const std::vector<std::string> chatgpt{"openai-oauth", "ChatGPT"};
+    const std::vector<std::string> openrouter{"openrouter", "OpenRouter"};
+    const std::vector<CatalogProvider> providers{
+        {.name = "home.router",
+         .profile = "home",
+         .url = "https://router.home.example",
+         .models = {{.id = "claude-opus-5-6", .created = 0, .sold_as = claude},
+                    {.id = "gpt-6.2-sol", .created = 0, .sold_as = chatgpt},
+                    {.id = "z-ai/glm-5.3:free", .created = 0, .sold_as = {"kilo", "Kilo"}},
+                    {.id = "deepseek/deepseek-v4.1-flash", .created = 0, .sold_as = openrouter}}},
+        {.name = "work.router",
+         .profile = "work",
+         .url = "https://router-ai.work.example",
+         .models = {{.id = "gpt-6.3-astra", .created = 0, .sold_as = chatgpt},
+                    {.id = "gpt-6.2-sol", .created = 0, .sold_as = chatgpt},
+                    {.id = "glm-5.3", .created = 0, .sold_as = {"zai", "z.ai"}},
+                    {.id = "z-ai/glm-5.4", .created = 0, .sold_as = openrouter},
+                    {.id = "MiniMax-M4", .created = 0, .sold_as = {"minimax", "MiniMax"}}}},
+        {.name = "env.openrouter",
+         .profile = "env",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "z-ai/glm-5.4", .created = 0}, {.id = "acme/one", .created = 0}}},
+    };
+    const auto want = [&](std::string_view name, std::string_view ref) {
+        INFO(name);
+        const auto found = resolve(name, providers, "home");
+        REQUIRE(found.has_value());
+        CHECK(found->ref() == ref);
+    };
+    // Nothing named: the one in use, also where the other's spelling fits better.
+    want("gpt", "home.router/gpt-6.2-sol");
+    want("chatgpt", "home.router/gpt-6.2-sol");
+    want("glm-5.3", "home.router/z-ai/glm-5.3:free");
+    want("openrouter deepseek", "home.router/deepseek/deepseek-v4.1-flash");
+    // Named, in any of the ways people say it.
+    for (const auto* name : {"gpt from work",
+                             "chatgpt from work",
+                             "ChatGPT on my work router",
+                             "gpt via work.router",
+                             "work chatgpt",
+                             "work/chatgpt",
+                             "work/gpt-6.3-astra",
+                             "gpt from router-ai.work.example"}) {
+        want(name, "work.router/gpt-6.3-astra");
+    }
+    want("gpt 6.2 from work", "work.router/gpt-6.2-sol");
+    want("gpt from chatgpt on work", "work.router/gpt-6.3-astra");
+    want("glm 5.3 from z.ai via work", "work.router/glm-5.3");
+    want("glm from work's openrouter", "work.router/z-ai/glm-5.4");
+    want("glm from work's z.ai", "work.router/glm-5.3");
+    want("deepseek from openrouter", "home.router/deepseek/deepseek-v4.1-flash");
+    // Only the other one has it.
+    want("minimax", "work.router/MiniMax-M4");
+    // Failure first: home's OpenRouter has the model and work's does not, and home's was taken for
+    // "deepseek from work openrouter": the words name whose account pays.
+    for (const auto* name : {"deepseek from work openrouter",
+                             "deepseek from work",
+                             "work openrouter deepseek",
+                             "work/deepseek"}) {
+        INFO(name);
+        CHECK_FALSE(resolve(name, providers, "home").has_value());
+    }
+    CHECK_FALSE(resolve("work/claude", providers, "home").has_value()); // work has none
+    // A name that is only a place is no model: `/model work` picked its newest.
+    for (const auto* name : {"work", "router", "work router", "router/glm-5.3 pro"}) {
+        INFO(name);
+        CHECK_FALSE(resolve(name, providers, "home").has_value());
+    }
+    // A file's `model:` stays with the accounts in use, unless it says where.
+    const auto file = [&](std::string_view name) {
+        const auto found = resolve(name, providers, "home");
+        REQUIRE(found.has_value());
+        return may_run_on(*found, name, providers, "home");
+    };
+    CHECK(file("gpt"));
+    CHECK_FALSE(file("minimax"));
+    CHECK(file("minimax from work"));
+    CHECK(file("work/minimax"));
+    CHECK(file("work.router/MiniMax-M4"));
+}
+
+TEST_CASE("refs: the unnamed profile answers to `default`", "[config][refs]") {
+    const std::vector<CatalogProvider> providers{
+        {.name = "home.router", .profile = "home", .url = "", .models = {{.id = "gpt-6.2-sol"}}},
+        {.name = "router", .profile = "", .url = "", .models = {{.id = "gpt-6.3-astra"}}}};
+    for (const auto* name : {"gpt from default", "default/gpt", "default/gpt-6.3-astra"}) {
+        INFO(name);
+        const auto found = resolve(name, providers, "home");
+        REQUIRE(found.has_value());
+        CHECK(found->ref() == "router/gpt-6.3-astra");
+    }
+}
+
+TEST_CASE("refs: what is paid for comes before what is billed by the token", "[config][refs]") {
+    // Failure first: 120 was taken for a version over 6, and "gpt from work" left the plan.
+    const std::vector<CatalogProvider> providers{
+        {.name = "work.router",
+         .profile = "work",
+         .url = "",
+         .models = {{.id = "gpt-6.3-astra",
+                     .sold_as = {"openai-oauth", "ChatGPT"},
+                     .billing = "subscription"},
+                    {.id = "openai/gpt-oss-120b",
+                     .created = 9,
+                     .sold_as = {"openrouter"},
+                     .billing = "metered"},
+                    {.id = "z-ai/glm-5.4", .sold_as = {"openrouter"}, .billing = "metered"}}}};
+    const auto ref = [&](std::string_view name, std::string_view in_use = {}) {
+        const auto found = resolve(name, providers, "work", in_use);
+        return found ? found->ref() : std::string{"none"};
+    };
+    CHECK(ref("gpt") == "work.router/gpt-6.3-astra");
+    CHECK(ref("gpt from work") == "work.router/gpt-6.3-astra");
+    CHECK(ref("gpt from openrouter") == "work.router/openai/gpt-oss-120b"); // said so
+    CHECK(ref("gpt oss") == "work.router/openai/gpt-oss-120b");
+    CHECK(ref("glm") == "work.router/z-ai/glm-5.4"); // there is no other
+    CHECK(ref("gpt", "work.router/openai/gpt-oss-120b") == "work.router/openai/gpt-oss-120b");
+}
+
+TEST_CASE("refs: planning with my claude, work with the other router's openrouter hy4 flash",
+          "[config][refs]") {
+    // As a router lists them: all of one age.
+    const std::vector<std::string> claude{"anthropic-oauth", "Claude"};
+    const std::vector<std::string> openrouter{"openrouter", "OpenRouter"};
+    std::vector<CatalogProvider> providers{
+        {.name = "home.router",
+         .profile = "home",
+         .url = "https://router.home.example",
+         .models = {{.id = "claude-haiku-5-5", .created = 7, .sold_as = claude},
+                    {.id = "claude-opus-5-6", .created = 7, .sold_as = claude},
+                    {.id = "claude-fable-5-2", .created = 7, .sold_as = claude},
+                    {.id = "tencent/hy4-flash", .created = 7, .sold_as = openrouter}}},
+        {.name = "work.router",
+         .profile = "work",
+         .url = "https://router-ai.work.example",
+         .models = {{.id = "tencent/hy4", .created = 1, .sold_as = openrouter},
+                    {.id = "tencent/hy4-flash", .created = 2, .sold_as = openrouter},
+                    {.id = "tencent/hy4.1-flash", .created = 9, .sold_as = openrouter},
+                    {.id = "deepseek/deepseek-v4.1-flash", .created = 5, .sold_as = openrouter},
+                    {.id = "gpt-6.3-astra", .created = 9, .sold_as = {"openai-oauth"}}}},
+    };
+    const auto ref = [&](std::string_view name, std::string_view in_use = {}) {
+        const auto found = resolve(name, providers, "home", in_use);
+        return found ? found->ref() : "none: " + found.error().message;
+    };
+    for (const auto* name : {"hy4 flash from work openrouter",
+                             "work openrouter hy4 flash",
+                             "openrouter hy4 flash from work",
+                             "work openrouter hy 4 flash",
+                             "hy4flash from work's openrouter",
+                             "work hy4-flash",
+                             "work/hy4 flash",
+                             "work/tencent/hy4-flash"}) {
+        INFO(name);
+        CHECK(ref(name) == "work.router/tencent/hy4-flash"); // as said, not the newer 4.1
+    }
+    CHECK(ref("hy4 flash") == "home.router/tencent/hy4-flash");
+
+    // "My claude" is the one that was picked, where there is one; a kind that was said is that.
+    CHECK(ref("claude") == "home.router/claude-opus-5-6");
+    CHECK(ref("claude", "home.router/claude-fable-5-2") == "home.router/claude-fable-5-2");
+    CHECK(ref("claude haiku", "home.router/claude-fable-5-2") == "home.router/claude-haiku-5-5");
+    CHECK(ref("gpt from work", "home.router/claude-fable-5-2") == "work.router/gpt-6.3-astra");
+    CHECK(ref("work/hy4", "work.router/tencent/hy4-flash") == "work.router/tencent/hy4");
+
+    // "Or something like that": what is there instead, the nearest first, and only there.
+    std::erase_if(providers[1].models, [](const auto& m) { return m.id == "tencent/hy4-flash"; });
+    CHECK(ref("hy4 flash from work") == "work.router/tencent/hy4.1-flash"); // a hy4 flash too
+    CHECK(ref("hy5 flash from work") == "none: no model matches \"hy5 flash from work\"");
+    const auto close = near("hy5 flash from work openrouter", providers, "home");
+    REQUIRE(close.size() == 3);
+    CHECK(close[0].ref() == "work.router/tencent/hy4.1-flash");
+    CHECK(close[1].ref() == "work.router/tencent/hy4");
+    CHECK(close[2].ref() == "work.router/deepseek/deepseek-v4.1-flash");
+    CHECK(near("work openrouter hy5 flash", providers, "home", 1) == std::vector{close[0]});
+    CHECK(near("kimi from work", providers, "home").empty()); // like none there
 }
 
 TEST_CASE("refs: a provider's bare name reaches its key from the env", "[config][refs]") {

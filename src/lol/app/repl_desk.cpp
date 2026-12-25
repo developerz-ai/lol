@@ -5,6 +5,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
+#include "lol/app/model_choices.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
@@ -23,6 +24,7 @@
 #include <format>
 #include <iterator>
 #include <ranges>
+#include <utility>
 
 namespace lol::app {
 
@@ -30,8 +32,8 @@ namespace {
 
 constexpr std::chrono::milliseconds kBusyTick{100}; // 10 Hz while something moves
 constexpr std::chrono::milliseconds kIdleTick{500}; // a resize still shows at once enough
-// Command names are a dozen directory stats: looked at this often, not at every tick.
-constexpr std::chrono::seconds kNamesEvery{3};
+// Command files are a dozen directory stats: looked at this often, not at every tick.
+constexpr std::chrono::seconds kFilesEvery{3};
 constexpr std::size_t kDetailLines = 40;        // of one output in the scrollback
 constexpr std::size_t kNoteCap = 16UZ * 1024;   // of a `!cmd`'s output in the context
 constexpr std::chrono::hours kShellTimeout{24}; // Esc ends it; this only bounds a forgotten one
@@ -82,6 +84,40 @@ std::string with_fix(const Error& e) {
     return e.message + (e.fix.empty() ? "" : " (fix: " + e.fix + ")");
 }
 
+RunState state_after(const Outcome& outcome) {
+    return outcome.paused             ? RunState::paused
+           : outcome.interrupted      ? RunState::idle // the user did that: nothing waits, no bell
+           : !outcome.blocked.empty() ? RunState::blocked
+           : outcome.exit == Exit::done ? RunState::done
+                                        : RunState::stopped;
+}
+
+std::chrono::system_clock::time_point clock_time(std::int64_t ns) {
+    return std::chrono::system_clock::time_point{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::nanoseconds{ns})};
+}
+
+// The terminal's keys until `leaves` says that the thread is wanted: then a Ctrl-C, which closes a
+// picker wherever in it the user is.
+class LeavingKeys final : public ui::KeySource {
+public:
+    LeavingKeys(ui::KeySource& keys, std::function<bool()> leaves)
+        : keys_(keys), leaves_(std::move(leaves)) {}
+
+    [[nodiscard]] std::expected<std::vector<ui::Key>, ui::Error>
+    read(std::chrono::milliseconds timeout) override {
+        if (leaves_ && leaves_()) {
+            return std::vector{ui::Key{.kind = ui::KeyKind::ctrl_c}};
+        }
+        return keys_.read(timeout);
+    }
+
+private:
+    ui::KeySource& keys_;
+    std::function<bool()> leaves_;
+};
+
 } // namespace
 
 ReplDesk::ReplDesk(Deps deps)
@@ -94,12 +130,14 @@ ReplDesk::ReplDesk(Deps deps)
     , open_(std::move(deps.open))
     , completions_(std::move(deps.completions))
     , launched_in_(std::move(deps.launched_in))
+    , link_(deps.link)
     , line_(std::make_shared<Line>(this))
     , picks_({.clean = [this](std::string_view text) { return clean(text); },
               .changed =
                   [this] {
                       const std::scoped_lock lock(mutex_);
                       poke_locked();
+                      tell_link_locked(); // now: a question answered at once was asked all the same
                   },
               .decided = [this](const auto& decisions) { decided(decisions); }})
     , schedule_(pulse_interval())
@@ -108,10 +146,17 @@ ReplDesk::ReplDesk(Deps deps)
               session_.session_secret(),
               [this](auto written) { pulse_written(std::move(written)); })
     , worker_([this](const std::stop_token& stop) { work(stop); }) {
-    if (const auto unfinished = session_.unfinished(); unfinished && unfinished->paused) {
+    if (const auto unfinished = session_.unfinished()) {
         const std::scoped_lock lock(mutex_);
-        paused_ = unfinished->goal; // before anything can wake the worker
-        state_ = RunState::paused;
+        goal_ = unfinished->goal;
+        if (unfinished->started_at > 0) {
+            goal_at_ = clock_time(unfinished->started_at);
+        }
+        board_.seed_todo(session_.todo());
+        if (unfinished->paused) {
+            paused_ = unfinished->goal; // before anything can wake the worker
+            state_ = RunState::paused;
+        }
     }
     // The session may still be calling an old waker when this desk goes: it reaches the desk only
     // through `line_`, which the destructor cuts.
@@ -195,14 +240,17 @@ std::string ReplDesk::brief(std::string_view text) const {
 }
 
 void ReplDesk::begin(const std::string& prompt) {
-    // Before the first key: a Tab pressed at once completes. The project's own commands, which
-    // take a look at its files, come with the first tick.
-    completions_({.commands = own_commands(), .agents = {}, .root = attach_root()});
+    {
+        // Before the first key, which finds a list. The project's own commands, which take a look
+        // at its files, come with the first tick.
+        const std::scoped_lock lock(mutex_);
+        offer_locked();
+    }
     const auto unfinished = session_.unfinished();
     if (!prompt.empty()) {
         // `lol "fix the test"`: the prompt from argv is the first line, as if typed.
-        out_.say_all(ui::asked_rows(clean(prompt), style_));
-        submit(ui::classify(prompt, {}));
+        out_.show_all(ui::asked_rows(clean(prompt), style_));
+        submit(ui::classify(prompt, {}, command_list(session_.file_commands())));
     } else if (unfinished && unfinished->paused) {
         say_paused(unfinished->goal);
     } else if (unfinished) {
@@ -214,8 +262,29 @@ void ReplDesk::begin(const std::string& prompt) {
 
 // --- what was typed -----------------------------------------------------------------------------
 
+std::optional<std::string> ReplDesk::sent() {
+    while (auto input = link_ == nullptr ? std::nullopt : link_->take()) {
+        if (auto* const line = std::get_if<Link::Line>(&*input)) {
+            return std::move(line->text);
+        }
+        if (const auto* const answer = std::get_if<Link::Answer>(&*input)) {
+            if (!picks_.choose(answer->picks)) {
+                say("an answer came through LOL_LINK that fits no question on the screen: ignored");
+            }
+        } else if (const auto* const refused = std::get_if<Link::Refused>(&*input)) {
+            say("LOL_LINK: " + refused->why);
+        } else if (busy()) {
+            interrupt();
+        }
+    }
+    return std::nullopt;
+}
+
 void ReplDesk::submit(ui::Input input) {
     using K = ui::Input::Kind;
+    if (link_ != nullptr) {
+        link_->say(typed_text(input));
+    }
     switch (input.kind) {
     case K::shell:
         shell(input.text);
@@ -229,24 +298,28 @@ void ReplDesk::submit(ui::Input input) {
             return;
         }
         if (housekeeping(input.name, input.text)) {
+            const std::scoped_lock lock(mutex_);
+            offer_locked(); // a word of theirs may hold now that did not
             return;
         }
         if (!std::ranges::contains(agent::kRunCommands, input.name) &&
             !std::ranges::contains(session_.command_names(), input.name)) {
             if (input.name == "help") {
-                std::string list;
-                for (const auto& name : commands()) {
-                    list += (list.empty() ? "/" : " · /") + name;
-                }
-                say(list);
+                help();
+            } else if (std::ranges::contains(agent::kClearToo, input.name) && input.text.empty()) {
+                (void)housekeeping("clear", {});
             } else {
-                say(std::format("/{}: no such command (Tab after / lists them)", input.name));
+                say(std::format("/{}: no such command (/help lists them)", input.name));
             }
             return;
         }
         break;
     case K::prompt:
-        if (picks_.answer(input.text)) {
+        if (picks_.answer(input.text, input.sent)) {
+            return;
+        }
+        if (input.text == "/") { // begun, and no list to take from: no task for a model
+            help();
             return;
         }
         break;
@@ -258,7 +331,10 @@ void ReplDesk::decided(const std::vector<agent::Decision>& decisions) {
     std::vector<std::string> lines;
     for (const auto& d : decisions) {
         lines.push_back(brief(agent::decision_line(d)));
-        say("decided: " + lines.back());
+        out_.show_all({"decided: " + lines.back()});
+    }
+    if (link_ != nullptr) {
+        link_->answered(decisions);
     }
     board_.decide(std::move(lines));
 }
@@ -487,7 +563,8 @@ void ReplDesk::run(const Job& job) {
         board_.begin(brief(goal),
                      job.command,
                      session_.ledger().totals(),
-                     goes_on ? session_.earlier() : Earlier{});
+                     goes_on ? session_.earlier() : Earlier{},
+                     /*plain=*/!goes_on && job.kind == Job::Kind::line && job.command.empty());
         // The list main keeps and the board shows: a new task starts its own (Session::run_input
         // clears the last one), a run that goes on or acts on background news keeps it.
         board_.seed_todo(goes_on || job.kind == Job::Kind::wake ? session_.todo()
@@ -508,7 +585,13 @@ void ReplDesk::run(const Job& job) {
     }
     {
         const std::scoped_lock lock(mutex_);
-        pulses_ = !quiet_; // the board is this run's now; after an Esc there is nothing to tell
+        on_board_ = true;
+        pulses_ = !quiet_; // after an Esc there is nothing to tell
+        if (goal_.empty() || (!goes_on && job.kind == Job::Kind::line)) {
+            goal_ = goes_on ? unfinished->goal : job.line; // none for news: nobody typed it
+            goal_at_ = std::chrono::system_clock::now();
+        }
+        tell_link_locked();
     }
     const auto run_typed = [&] {
         return job.command.empty() ? session_.run_text(job.line) : session_.run_line(job.line);
@@ -526,11 +609,10 @@ void ReplDesk::run(const Job& job) {
     board_.stop();
     pulser_.cancel(); // one of a run that is over says nothing
     // A run that ends for good has a report: main's own, which the screen shows if it does not yet.
-    const bool over = !outcome.paused && !session_.unfinished();
-    out_.end_run(over && (outcome.exit == Exit::done || outcome.exit == Exit::stopped)
-                     ? std::string_view{outcome.report}
-                     : std::string_view{});
+    const bool over = outcome.not_proven || (outcome.exit == Exit::done && !session_.unfinished());
+    out_.end_run(over ? std::string_view{outcome.report} : std::string_view{});
     say_end(job, outcome);
+    tell_link_end(job, outcome);
 
     const auto waiting = session_.unfinished();
     board_unfinished_ = waiting && job.kind != Job::Kind::wake;
@@ -539,21 +621,59 @@ void ReplDesk::run(const Job& job) {
     paused_ = waiting && waiting->paused && !session_.over_budget() ? std::optional{waiting->goal}
                                                                     : std::nullopt;
     state_reason_.clear();
-    if (outcome.paused) {
-        state_ = RunState::paused;
-    } else if (!outcome.blocked.empty()) {
-        state_ = RunState::blocked;
+    state_ = state_after(outcome);
+    if (state_ == RunState::blocked) {
         state_reason_ = outcome.blocked;
-    } else if (outcome.exit == Exit::done) {
-        state_ = RunState::done;
-    } else {
-        state_ = RunState::stopped;
-        state_reason_ = over ? kNotProven : agent::first_line(outcome.report, 60);
+    } else if (state_ == RunState::stopped) {
+        state_reason_ = outcome.not_proven ? kNotProven : agent::first_line(outcome.report, 60);
     }
 }
 
+void ReplDesk::tell_link_locked() {
+    if (link_ == nullptr || (running_ && !compacting_ && !on_board_)) {
+        return; // a run that is not on the board yet: what is there is the last one's
+    }
+    const auto view = board_.view(session_.ledger().totals(), std::nullopt);
+    const auto title = title_locked(view);
+    LinkNow now{.cwd = session_.cwd().string(),
+                .model = session_.model(),
+                .state = title.state,
+                .reason = title.reason,
+                .goal = goal_,
+                .started_at = goal_at_,
+                .todo = board_.todo(),
+                .prs = board_.pull_requests(),
+                .numbers = status_of(view),
+                .works = running_ && !compacting_};
+    if (auto open = picks_.open()) {
+        now.ask.emplace(LinkNow::Ask{.questions = {}, .until = open->until});
+        for (auto& q : open->questions) {
+            now.ask->questions.push_back(
+                {.q = std::move(q.text), .options = std::move(q.options), .why = std::move(q.why)});
+        }
+    }
+    link_->now(std::move(now), view.elapsed);
+}
+
+void ReplDesk::tell_link_end(const Job& job, const Outcome& outcome) {
+    if (link_ == nullptr) {
+        return;
+    }
+    const auto report = board_.report({}, session_.ledger().totals());
+    if (job.kind == Job::Kind::wake && report.tokens == 0 && !outcome.paused) {
+        return; // there was nothing to hear
+    }
+    {
+        const std::scoped_lock lock(mutex_);
+        tell_link_locked(); // its last list and numbers stand before its end
+    }
+    const auto state = outcome.interrupted ? RunState::stopped : state_after(outcome);
+    const bool ran = report.tokens > 0 || !report.changed.empty();
+    link_->ended(state, outcome.report, ran ? &report : nullptr);
+}
+
 void ReplDesk::say_paused(const std::string& goal) {
-    out_.say(ui::paused_line(brief(goal), width(), style_));
+    out_.show_all({ui::paused_line(brief(goal), width(), style_)});
 }
 
 void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
@@ -573,7 +693,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
             lines.emplace_back(rest.substr(0, end));
             rest.remove_prefix(std::min(end + 1, rest.size()));
         }
-        out_.say_all(lines);
+        out_.show_all(lines);
         return;
     }
     // Whole, but for a page of it: a provider says at the end what to do about its error.
@@ -590,9 +710,9 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     if (outcome.exit != Exit::done && report.tokens == 0 && report.changed.empty()) {
         // Nothing ran, so there is nothing to report but why. A run that is over has said it.
         if (why.empty()) {
-            say("stopped before it started");
-        } else if (outcome.exit != Exit::stopped || session_.unfinished()) {
-            out_.say_all(ui::text::wrap_line(why, width(), 2));
+            out_.show_all({outcome.interrupted ? "stopped" : "stopped before it started"});
+        } else if (!outcome.not_proven) {
+            out_.show_all(ui::text::wrap_line(why, width(), 2));
             if (refused) {
                 say(std::string{kRefusedFix});
             }
@@ -604,7 +724,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
                    : outcome.exit == Exit::budget ? "stopped: budget"
                                                   : "stopped";
     std::vector<std::string> lines;
-    if (outcome.exit == Exit::stopped && !session_.unfinished()) {
+    if (outcome.not_proven) {
         full.outcome += std::format(": {}", kNotProven); // the open gaps are its `deferred`
     } else if (outcome.exit != Exit::done && !why.empty()) {
         lines = ui::text::wrap_line(style_.paint(ui::Tone::red, "✗") + " " + why, width(), 2);
@@ -626,7 +746,7 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
     } else if (outcome.exit != Exit::done && !session_.over_budget() && session_.unfinished()) {
         lines.emplace_back("your next line continues it");
     }
-    out_.say_all(lines);
+    out_.show_all(lines);
 }
 
 // A run ended. What it never read is taken back; the first of it becomes the next run, in the
@@ -634,10 +754,12 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
 void ReplDesk::finish_run() {
     const std::scoped_lock lock(mutex_);
     running_ = false;
+    on_board_ = false;
     compacting_ = false;
     take_back_locked();
     read_.clear();
     poke_locked();
+    tell_link_locked();
     if (queued_.empty()) {
         return;
     }
@@ -711,6 +833,8 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
         mcp(args);
     } else if (name == "bug") {
         bug(args);
+    } else if (name == "effort") {
+        effort(args);
     } else if (name == "model") {
         if (const auto mine = claim(name)) {
             choose_model(args);
@@ -723,8 +847,7 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
         }
     } else if (name == "autocompact") {
         if (const auto mine = claim(name)) {
-            const auto set = session_.set_autocompact(args);
-            say("/autocompact: " + (set ? *set : set.error()));
+            autocompact(args);
         }
     } else if (name == "resume") {
         if (const auto mine = claim(name)) {
@@ -743,8 +866,10 @@ bool ReplDesk::housekeeping(const std::string& name, const std::string& args) {
 void ReplDesk::choose_model(const std::string& text) {
     const auto names = text.empty() ? std::vector<std::string>{} : std::vector{text};
     const auto listing = session_.models().list(session_.models().provider_of(text), names);
-    for (const auto& failed : listing.failed) {
-        say(std::format("no model list from {}\nfix: {}", failed.line, failed.fix));
+    if (!text.empty()) { // else each is a row of the list
+        for (const auto& failed : listing.failed) {
+            say(std::format("no model list from {}\nfix: {}", failed.line, failed.fix));
+        }
     }
     // The model, then what stands in for it ("glm 5.1, then openrouter/z-ai/glm-5.1").
     std::expected<std::vector<std::string>, Error> chain;
@@ -797,6 +922,192 @@ void ReplDesk::choose_model(const std::string& text) {
     say(staff_text()); // who does what now: the pick moved main, and the roles that follow it
 }
 
+void ReplDesk::help() {
+    auto rows = help_rows(session_.file_commands(), width(), style_);
+    for (auto& row : rows) {
+        row = session_.scrubber().scrub(row);
+    }
+    out_.say_all(rows);
+}
+
+// At once, also for a run in flight: its next request thinks as much as this says.
+void ReplDesk::effort(const std::string& typed) {
+    auto& hub = session_.hub();
+    const auto ref = split_ref(session_.model());
+    if (!ref) {
+        return; // a session has a model: it does not open without one
+    }
+    std::string word = typed;
+    if (word.empty()) {
+        const auto words = effort_words();
+        std::vector<ui::Choice::Option> options;
+        for (const auto& w : words) {
+            options.push_back({.word = w.word, .means = w.means});
+        }
+        const auto now = std::ranges::find(words, true, &ui::Command::Word::now) - words.begin();
+        const auto picked = choose(std::format("Effort · {}", ref->model),
+                                   {.left = "Faster", .right = "Smarter"},
+                                   std::move(options),
+                                   static_cast<std::size_t>(now));
+        if (!picked) {
+            return;
+        }
+        word = words.at(*picked).word;
+    }
+    const auto level = provider::reasoning_from(word);
+    if (!level && word != "auto") {
+        std::string takes;
+        for (const auto& w : effort_words()) {
+            takes += (takes.empty() ? "" : ", ") + w.word;
+        }
+        say(std::format("/effort {}: on {} it takes {}", word, ref->model, takes));
+        return;
+    }
+    hub.set_effort(level);
+    auto said = level ? std::format("thinking: {} until you leave lol", word)
+                      : std::format("thinking: auto ({} on {})",
+                                    provider::name_of(hub.default_effort("main", *ref)),
+                                    ref->model);
+    if (const auto thinks = hub.thinks(*ref); !thinks) {
+        said += std::format(" · nobody says that {} can think: no level is sent", ref->model);
+    } else if (!*thinks) {
+        said += std::format(" · {} does not think: no level is sent", ref->model);
+    } else if (const auto most =
+                   provider::within(level.value_or(provider::Reasoning::off), hub.efforts(*ref));
+               level && most != *level) {
+        said += std::format(
+            " · {} is not known to take that: it gets {}", ref->model, provider::name_of(most));
+    }
+    say(said);
+}
+
+std::vector<ui::Command::Word> ReplDesk::effort_words() const {
+    using Level = provider::Reasoning;
+    const auto ref = split_ref(session_.model());
+    if (!ref) {
+        return {};
+    }
+    const auto& hub = session_.hub();
+    auto levels = hub.efforts(*ref);
+    if (levels.empty()) {
+        levels = {Level::low, Level::medium, Level::high};
+    }
+    levels.insert(levels.begin(), Level::off);
+    const auto means = [](Level level) -> std::string_view {
+        switch (level) {
+        case Level::off:
+            return "no thinking: the fastest and cheapest";
+        case Level::low:
+            return "a little thinking";
+        case Level::medium:
+            return "more thinking";
+        case Level::high:
+            return "a lot of thinking: slower, and costs more";
+        case Level::xhigh:
+            return "still more, for long hard work: slow and dear";
+        case Level::max:
+            break;
+        }
+        return "all it can: the slowest and dearest by far";
+    };
+    std::vector<ui::Command::Word> words{
+        {.word = "auto",
+         .means = std::format("the default: {} on {}, more for judges",
+                              provider::name_of(hub.default_effort("main", *ref)),
+                              ref->model)}};
+    // Set on another model, a level this one lacks shows as what it gets: the next one it has.
+    const auto now = hub.effort();
+    const auto gets =
+        now ? std::ranges::lower_bound(levels, provider::within(*now, levels)) : levels.end();
+    const auto at =
+        now ? std::min(gets - levels.begin(), std::ssize(levels) - 1) + 1 : std::ptrdiff_t{0};
+    for (const auto level : levels) {
+        words.push_back({.word = std::string{provider::name_of(level)},
+                         .means = std::format("{}, for main and the workers until you leave lol",
+                                              means(level))});
+    }
+    words.at(static_cast<std::size_t>(at)).now = true;
+    return words;
+}
+
+// When `policy` (`auto`, `70%`, `off`) shortens the conversation with this model.
+std::string ReplDesk::compacts(std::string_view policy) const {
+    const auto parsed = agent::CompactPolicy::parse(policy);
+    const auto tokens = parsed ? session_.compact_at(*parsed) : std::nullopt;
+    const auto window = session_.context_window(session_.model());
+    if (!tokens) {
+        return "never: a full context stops the request";
+    }
+    return std::format("at {} tokens{}",
+                       ui::show::tokens(static_cast<std::uint64_t>(*tokens)),
+                       window > 0
+                           ? std::format(" of the {} this model holds",
+                                         ui::show::tokens(static_cast<std::uint64_t>(window)))
+                           : "");
+}
+
+void ReplDesk::autocompact(const std::string& typed) {
+    auto policy = typed;
+    if (policy.empty()) {
+        std::vector<ui::Choice::Option> options;
+        for (const auto* word : {"auto", "50%", "60%", "70%", "80%", "90%", "100%", "off"}) {
+            options.push_back({.word = word, .means = compacts(word)});
+        }
+        options.front().means =
+            "the default: 70% of a window over 500k, else when full. Here " + options.front().means;
+        const auto now = session_.autocompact().str();
+        if (!std::ranges::contains(options, now, &ui::Choice::Option::word)) {
+            // One typed once: in its place among the others.
+            const auto percent = [](std::string_view word) {
+                int n = 0;
+                std::from_chars(word.data(), word.data() + word.size(), n);
+                return n;
+            };
+            const auto above = std::ranges::find_if(
+                options.begin() + 1, options.end() - 1, [&](const ui::Choice::Option& option) {
+                    return percent(option.word) > percent(now);
+                });
+            options.insert(above, {.word = now, .means = compacts(now)});
+        }
+        const auto at = std::ranges::find(options, now, &ui::Choice::Option::word);
+        const auto picked =
+            choose(std::format("Auto-compact · {}", ui::show::model(session_.model())),
+                   {.left = "Shorter memory, cheaper", .right = "Longer memory"},
+                   options,
+                   static_cast<std::size_t>(at - options.begin()));
+        if (!picked) {
+            return;
+        }
+        policy = options[*picked].word;
+    }
+    const auto set = session_.set_autocompact(policy);
+    say(set ? std::format("autocompact: {} · {}", *set, compacts(*set))
+            : "/autocompact: " + set.error());
+}
+
+std::optional<std::size_t> ReplDesk::choose(std::string title,
+                                            ui::Choice::Ends ends,
+                                            std::vector<ui::Choice::Option> options,
+                                            std::size_t now) {
+    auto keys = ui::TtyKeys::open(STDIN_FILENO);
+    if (!keys) {
+        say(keys.error().message);
+        return std::nullopt;
+    }
+    set_picking(true);
+    ui::Choice choice{std::move(title), std::move(ends), std::move(options), now};
+    // A question of main's waits only so long: the slider must not hide it.
+    const auto picked = ui::run_choice(screen_, **keys, choice, style_, [this] {
+        return picks_.waiting() > 0 || wanted_elsewhere();
+    });
+    screen_.set_frame({});
+    set_picking(false);
+    if (!picked && picked.error().code != ui::Code::cancelled) {
+        say(picked.error().message);
+    }
+    return picked ? std::optional{*picked} : std::nullopt;
+}
+
 // Auto staff's own line when it picked; else who runs each role, which is main unless words
 // moved one.
 std::string ReplDesk::staff_text() const {
@@ -827,21 +1138,34 @@ std::string ReplDesk::staff_text() const {
                           : std::format("staff: main {}{}", main, others);
 }
 
-std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(const ModelListing& listing) {
-    std::vector<ui::ModelChoice> choices;
-    for (const auto& p : listing.providers) {
-        for (const auto& m : p.models) {
-            choices.push_back({.profile = p.profile.empty() ? "default" : p.profile,
-                               .provider = p.name,
-                               .model = m.id});
-        }
-    }
+ModelListFacts ReplDesk::list_facts(const provider::ScoreIndex& scores) const {
+    return {
+        .info = [this](std::string_view provider,
+                       std::string_view model) { return session_.model_info(provider, model); },
+        .account = [this](std::string_view provider) { return session_.account_reading(provider); },
+        .scrub = [this](std::string_view said) { return session_.scrubber().scrub(said); },
+        .scores = scores,
+        .current = session_.model()};
+}
+
+std::expected<ui::ModelChoice, ui::Error> ReplDesk::pick_model(ModelListing listing) {
+    auto& models = session_.models();
+    // The profile in use first, the others as they are configured.
+    std::ranges::stable_partition(
+        listing.providers,
+        [now = models.profile_in_use()](const auto& p) { return p.profile == now; });
+    models.read_accounts(listing);
+    const auto scores = session_.scores();
+    const auto facts = list_facts(scores);
+    const auto choices = model_choices(listing, facts);
+    const auto sources = model_sources(listing, facts, std::chrono::system_clock::now());
     auto keys = ui::TtyKeys::open(STDIN_FILENO);
     if (!keys) {
         return std::unexpected(std::move(keys.error()));
     }
+    LeavingKeys leaving(**keys, [this] { return wanted_elsewhere(); });
     set_picking(true);
-    auto picked = ui::run_model_picker(screen_, **keys, choices, style_);
+    auto picked = ui::run_model_picker(screen_, leaving, choices, sources, style_);
     screen_.set_frame({});
     set_picking(false);
     return picked;
@@ -874,7 +1198,8 @@ void ReplDesk::resume(const std::string& args) {
         --index;
     } else if (recent->size() > 1) {
         set_picking(true);
-        const auto picked = pick_session(screen_, style_, *recent);
+        const auto picked =
+            pick_session(screen_, style_, *recent, {}, [this] { return wanted_elsewhere(); });
         set_picking(false);
         if (!picked) {
             say("/resume: " + picked.error().message);
@@ -921,6 +1246,7 @@ void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
                         agents ? ". This session's agents were stopped for it" : ""));
         return;
     }
+    (*opened)->hub().set_effort(session_.hub().effort()); // until lol exits, not the session
     {
         const std::scoped_lock lock(mutex_);
         leaving_ = true;
@@ -953,6 +1279,19 @@ void ReplDesk::usage() {
     }
     if (const auto account = session_.account(); !account.empty()) {
         lines.push_back(" account  " + account);
+        const auto provider = session_.models().provider_of(session_.model());
+        if (const auto reading = session_.account_reading(provider);
+            reading && !reading->sources.empty()) {
+            auto pool = source_facts(reading->sources);
+            if (std::ranges::any_of(pool, &std::string::empty, &ui::SourceFacts::billing)) {
+                const provider::ScoreIndex unused;
+                add_billing(pool,
+                            model_choices(session_.models().list(provider), list_facts(unused)));
+            }
+            std::ranges::move(
+                ui::source_rows(pool, std::chrono::system_clock::now(), width(), style_),
+                std::back_inserter(lines));
+        }
     }
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);
@@ -1041,6 +1380,9 @@ void ReplDesk::pulse_written(std::expected<Pulser::Written, std::string> written
     if (pulse.eta) {
         board_.set_eta(*pulse.eta, pulse.range);
     }
+    if (link_ != nullptr) {
+        link_->pulse(pulse_of(pulse, state));
+    }
     const auto spent = session_.ledger().totals();
     const auto view = board_.view(spent, std::nullopt);
     auto lines = ui::render_pulse(pulse,
@@ -1055,7 +1397,7 @@ void ReplDesk::pulse_written(std::expected<Pulser::Written, std::string> written
     for (auto& l : lines) {
         l = session_.scrubber().scrub(l);
     }
-    out_.say_all(lines);
+    out_.show_all(lines);
 }
 
 void ReplDesk::mail(const std::string& to, const std::string& text) {
@@ -1146,14 +1488,15 @@ void ReplDesk::wait_tick(const std::stop_token& stop) {
     poked_ = false;
 }
 
-std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
+std::vector<std::string>
+ReplDesk::frame_locked(const ui::RunView& view, bool running, std::size_t& held) const {
     std::vector<std::string> frame;
-    const bool running = has_run_locked();
     frame = picks_.render(width(), style_); // none, most of the time
+    held = frame.size();
     if (compacting_) {
         frame.emplace_back(" ● compacting the conversation · Esc stops it");
     } else if (running) {
-        for (auto& row : ui::run_rows(view, width(), style_)) {
+        for (auto& row : ui::run_rows(view, width(), style_, std::chrono::steady_clock::now())) {
             frame.push_back(std::move(row));
         }
     } else if (paused_) {
@@ -1168,7 +1511,9 @@ std::vector<std::string> ReplDesk::frame_locked(const ui::RunView& view) const {
             std::format(" ● {} · !{}", ui::show::duration(took), brief(shell_command_->first)),
             width()));
     }
-    for (auto& row : ui::panel(board_.rows(), std::chrono::steady_clock::now(), width(), style_)) {
+    // Main's row while it works: what it does now, and for how long.
+    const auto agents = board_.rows(/*main=*/running && !compacting_);
+    for (auto& row : ui::panel(agents, std::chrono::steady_clock::now(), width(), style_)) {
         frame.push_back(std::move(row));
     }
     std::vector<std::string> waiting;
@@ -1232,24 +1577,41 @@ void ReplDesk::show_title_locked(const TitleState& state) {
     rung_ = state.state;
 }
 
-std::vector<std::string> ReplDesk::own_commands() {
-    std::vector<std::string> names(agent::kRunCommands.begin(), agent::kRunCommands.end());
-    names.insert(names.end(), agent::kHousekeeping.begin(), agent::kHousekeeping.end());
-    return names;
-}
-
-std::vector<std::string> ReplDesk::commands() const {
-    auto names = session_.command_names();
-    std::ranges::move(own_commands(), std::back_inserter(names));
-    std::ranges::sort(names);
-    const auto [first, last] = std::ranges::unique(names);
-    names.erase(first, last);
-    return names;
+void ReplDesk::offer_locked() {
+    auto commands = command_list(files_);
+    for (auto& c : commands) {
+        c.takes = session_.scrubber().scrub(c.takes);
+        c.does = session_.scrubber().scrub(c.does);
+        if (c.name == "effort") {
+            c.words = effort_words();
+        } else if (c.name == "autocompact") {
+            const auto now = session_.autocompact().str();
+            for (const std::string_view word : {"auto", "off"}) {
+                c.words.push_back(
+                    {.word = std::string{word}, .means = compacts(word), .now = word == now});
+            }
+            if (now != "auto" && now != "off") {
+                c.words.insert(c.words.begin() + 1,
+                               {.word = now, .means = compacts(now), .now = true});
+            }
+        }
+    }
+    completions_({.commands = std::move(commands), .agents = agents_, .root = attach_root()});
 }
 
 void ReplDesk::tick() {
+    bool begun = false; // asked before the view, which is then of the run at work
+    {
+        const std::scoped_lock lock(mutex_);
+        begun = on_board_;
+    }
     auto view = board_.view(session_.ledger().totals(), session_.compact_at());
     view.fuel = session_.fuel();
+    const auto main = split_ref(session_.model());
+    if (const auto set = session_.hub().effort();
+        set && main && session_.hub().thinks(*main) == true) {
+        view.effort = provider::name_of(*set);
+    }
     // The live staff, main first: what an idle REPL or a run before its first agent shows.
     std::vector<std::string> staff_models;
     {
@@ -1260,24 +1622,27 @@ void ReplDesk::tick() {
             staff_models.emplace_back(ui::show::model(worker));
         }
     }
-    // A command file added since shows at the next Tab after the next look.
+    // A command file added since is offered after the next look.
     const auto now = std::chrono::steady_clock::now();
-    const bool look = !completions_given_ || now - names_looked_ >= kNamesEvery;
-    auto names = look ? commands() : std::vector<std::string>{};
+    const bool look = !files_looked_ || now - *files_looked_ >= kFilesEvery;
     if (look) {
-        names_looked_ = now;
+        files_looked_ = now;
     }
+    auto files = look ? session_.file_commands() : std::vector<FileCommand>{};
     std::vector<std::string> frame;
+    std::size_t held = 0;
     {
         const std::scoped_lock lock(mutex_);
         sync_locked();
         // Idle, the last run's agents are not what the next one runs on; a run shows its agents
         // once it has some.
-        if (!has_run_locked() || view.models.empty()) {
+        const bool running = begun && has_run_locked();
+        if (!running || view.models.empty()) {
             view.models = std::move(staff_models);
         }
-        frame = frame_locked(view);
+        frame = frame_locked(view, running, held);
         show_title_locked(title_locked(view));
+        tell_link_locked();
         if (running_ && !compacting_ && !pulser_.hopeless() &&
             schedule_.due(view.elapsed, ui::fingerprint(board_.pulse_state()))) {
             (void)start_pulse_locked(); // one being written already is as good
@@ -1289,26 +1654,17 @@ void ReplDesk::tick() {
     // What is on the screen can be completed: Tab learns the names before the frame shows. They are
     // read after it was made, and an agent has its mailbox before its row, so none is missing.
     auto agents = session_.agents();
-    bool changed = false;
     {
         const std::scoped_lock lock(mutex_);
-        changed = !completions_given_ || agents != agents_ || (look && names != commands_);
-        completions_given_ = true;
-        agents_ = agents;
         if (look) {
-            commands_ = names;
-        } else if (changed) {
-            names = commands_; // only new agents to tell Tab of
+            files_ = std::move(files);
         }
-    }
-    if (changed) {
-        completions_(
-            {.commands = std::move(names), .agents = std::move(agents), .root = attach_root()});
-    }
-    {
-        const std::scoped_lock lock(mutex_);
+        if (look || agents != agents_) {
+            agents_ = std::move(agents);
+            offer_locked();
+        }
         if (!picking_) { // a picker owns the rows while it is open
-            screen_.set_frame(std::move(frame));
+            screen_.set_frame(std::move(frame), held);
         }
     }
     say_checklist_news();
@@ -1316,14 +1672,15 @@ void ReplDesk::tick() {
 
 void ReplDesk::say_checklist_news() {
     if (board_.take_checklist_news()) {
-        out_.say_all(ui::checklist(board_.checklist(), /*whole=*/false, width(), style_));
+        out_.show_all(ui::checklist(board_.checklist(), /*whole=*/false, width(), style_));
     }
 }
 
 std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
                                                const ui::Style& style,
                                                std::span<const store::Session> sessions,
-                                               std::string typed) {
+                                               std::string typed,
+                                               std::function<bool()> leaves) {
     const auto now = std::chrono::system_clock::now();
     std::vector<ui::SessionSummary> summaries;
     summaries.reserve(sessions.size());
@@ -1341,7 +1698,8 @@ std::expected<std::size_t, Error> pick_session(ui::Screen& screen,
             Error{.exit = Exit::config, .message = keys.error().message, .fix = {}});
     }
     ui::Picker picker{"/resume", ui::resume_rows(summaries, screen.size().cols), true};
-    auto picked = ui::run_picker(screen, **keys, picker, style);
+    LeavingKeys leaving(**keys, std::move(leaves));
+    auto picked = ui::run_picker(screen, leaving, picker, style);
     screen.set_frame({});
     if (!picked) {
         return std::unexpected(Error{.exit = Exit::config,

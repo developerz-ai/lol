@@ -4,6 +4,7 @@
 #include "lol/app/bug_report.hpp"
 #include "lol/app/command_line.hpp"
 #include "lol/tools/heavy.hpp"
+#include "lol/ui/format.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,9 @@ namespace {
 
 constexpr std::size_t kKept = 50; // commands: a run of days stays bounded
 constexpr std::size_t kNameLength = 80;
+// PastCheck::exit of a check that was cut off, stored with the run; its `hidden_by` says after how
+// long.
+constexpr int kCutOff = -2;
 
 // Whether `line` runs `command`: `bin/check src` does run `bin/check`, `bin/check-it` does not.
 bool runs(std::string_view line, std::string_view command) {
@@ -235,25 +239,118 @@ std::string what_runs(std::string_view command) {
     return out;
 }
 
+constexpr std::size_t kShown = 5; // rows of each kind
+
+void tell_more(std::vector<std::string>& rows, std::size_t more) {
+    if (more > 0) {
+        rows.push_back(std::format("and {} earlier check{}", more, more == 1 ? "" : "s"));
+    }
+}
+
 // The last few, which say how it stands, and how many came before them.
 void keep_last(std::vector<std::string>& rows) {
-    constexpr std::size_t kShown = 5;
-    if (rows.size() <= kShown) {
-        return;
-    }
-    const auto more = rows.size() - kShown;
+    const auto more = rows.size() - std::min(rows.size(), kShown);
     rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(more));
-    rows.insert(rows.begin(), std::format("{} earlier check{}", more, more == 1 ? "" : "s"));
+    tell_more(rows, more);
+}
+
+// `command` as a row names it: what is cut ends in `…`, after a whole word when one ends near.
+// Shorter than any name that was cut to be kept (kNameLength), so that those say so too.
+std::string shown(std::string_view command) {
+    constexpr std::size_t kLongest = kNameLength - 4;
+    if (command.size() <= kLongest) {
+        return std::string{command};
+    }
+    const auto gap = command.rfind(' ', kLongest);
+    return gap != command.npos && gap > kLongest / 2
+               ? std::string{command.substr(0, gap)} + " …"
+               : std::string{agent::first_line(command, kLongest)} + "…";
+}
+
+// A check nobody can tell of.
+struct Untold {
+    enum class Was : std::uint8_t { green, hidden, red }; // the later, the longer it stays
+
+    std::string row{}; // `make lint (exit 2)`
+    Was was = Was::green;
+    std::string why{};     // behind the row: `, before the last change: src/a.cpp`
+    std::string why_all{}; // over several rows: `before the last change (src/a.cpp):`
+};
+
+// Why, over the checks it holds for.
+std::string standing_over(const Standing& standing) {
+    return standing.still == Still::changed
+               ? std::format("before the last change ({}):", named(standing.files))
+               : std::format("not known whether they still hold, {}:", doubt(standing));
+}
+
+// The rows of `checks`, a reason that several share told once, over them.
+std::vector<std::string> told_once(std::vector<Untold> checks) {
+    std::size_t more = 0;
+    for (const auto was : {Untold::Was::green, Untold::Was::hidden}) {
+        for (auto it = checks.begin(); checks.size() > kShown && it != checks.end();) {
+            const bool goes = it->was == was;
+            it = goes ? checks.erase(it) : std::next(it);
+            more += goes ? 1U : 0U;
+        }
+    }
+    std::vector<std::vector<Untold>> reasons; // the one with the newest check last
+    for (auto& check : checks) {
+        const auto same = std::ranges::find_if(reasons, [&check](const auto& those) {
+            return !check.why_all.empty() && those.front().why_all == check.why_all;
+        });
+        if (same == reasons.end()) {
+            reasons.push_back({std::move(check)});
+        } else {
+            same->push_back(std::move(check));
+            std::rotate(same, std::next(same), reasons.end());
+        }
+    }
+    std::vector<std::string> out;
+    for (auto& those : reasons) {
+        if (those.size() == 1) {
+            out.push_back(those.front().row + those.front().why);
+            continue;
+        }
+        std::ranges::stable_partition(
+            those, [](const Untold& check) { return check.was == Untold::Was::red; });
+        auto row = those.front().why_all;
+        for (const auto& check : those) {
+            row += "\n  " + check.row;
+        }
+        out.push_back(std::move(row));
+    }
+    tell_more(out, more);
+    return out;
 }
 
 } // namespace
 
+PastCheck cut_off(std::string_view command, std::chrono::milliseconds after) {
+    return {.command = std::string{agent::first_line(command, kNameLength)},
+            .exit = kCutOff,
+            .hidden_by = "stopped after " +
+                         ui::show::duration(std::chrono::floor<std::chrono::seconds>(after))};
+}
+
+bool was_cut_off(const PastCheck& check) {
+    return check.exit == kCutOff;
+}
+
 CheckRows rows_of(std::span<const CheckList::Check> checks,
                   std::span<const PastCheck> hidden,
                   std::span<const PastCheck> earlier) {
+    using Was = Untold::Was;
     CheckRows out;
+    std::vector<Untold> unknown;
     const auto ended = [](const auto& check) {
-        return std::format("{} (exit {})", check.command, check.exit);
+        return std::format("{} (exit {})", shown(check.command), check.exit);
+    };
+    const auto stood = [&](const auto& check, const Standing& standing, const Standing& of_all) {
+        unknown.push_back({.row = ended(check),
+                           .was = check.exit == 0 ? Was::green : Was::red,
+                           .why = standing_text(standing),
+                           .why_all = standing_over(of_all)});
     };
     std::vector<std::string> green; // whole suites, never by a name cut short: two may share it
     for (const auto& check : checks) {
@@ -265,15 +362,25 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
         return std::ranges::find(green, what_runs(command)) != green.end();
     };
     const auto not_told = [&](const PastCheck& check) {
-        if (!is_green(check.command)) {
-            out.unknown.push_back(
-                std::format("{} (result hidden: {})", check.command, check.hidden_by));
+        if (is_green(check.command)) {
+            return;
         }
+        if (was_cut_off(check)) {
+            unknown.push_back({.row = std::format("{} ({})", shown(check.command), check.hidden_by),
+                               .was = Was::red}); // it may have been: as little to be missed
+            return;
+        }
+        const auto by = what_hides(check.hidden_by, check.command);
+        unknown.push_back({.row = shown(check.command),
+                           .was = Was::hidden,
+                           .why = std::format(" (result hidden: {})", by),
+                           .why_all = std::format("result hidden by {}:", by)});
     };
     for (const auto& past : earlier) {
         if (past.hidden_by.empty()) {
-            out.unknown.push_back(ended(past) +
-                                  standing_text({.why = "the run was stopped after it"}));
+            stood(past,
+                  {.why = "the run was stopped after it"},
+                  {.why = "the run was stopped after them"});
         } else {
             not_told(past);
         }
@@ -286,28 +393,30 @@ CheckRows rows_of(std::span<const CheckList::Check> checks,
             no_run = &check;
         } else if (still == Still::holds) {
             (check.exit == 0 ? out.verified : out.failed)
-                .push_back(check.exit == 0 ? check.command : ended(check));
+                .push_back(check.exit == 0 ? shown(check.command) : ended(check));
         } else if (still == Still::unknown ||
                    (check.exit != 0 && check.suite && !is_green(check.whole))) {
             // A gate that was red, and that nobody ran again after the fix, is no small thing.
-            out.unknown.push_back(ended(check) + standing_text(check.standing));
+            stood(check, check.standing, check.standing);
         } else {
             older = &check;
         }
     }
     std::ranges::for_each(hidden, not_told);
+    const auto nothing = [&] {
+        return out.failed.empty() && out.verified.empty() && unknown.empty();
+    };
     // One of older files only when it is all there is: silence would read as "nothing was checked".
-    if (older != nullptr && older == &checks.back() && out.failed.empty() && out.verified.empty() &&
-        out.unknown.empty()) {
-        out.unknown.push_back(ended(*older) + standing_text(older->standing));
+    if (older != nullptr && older == &checks.back() && nothing()) {
+        stood(*older, older->standing, older->standing);
     }
-    if (no_run != nullptr && out.failed.empty() && out.verified.empty() && out.unknown.empty()) {
-        out.unknown.push_back(
-            std::format("{} did not run (exit {})", no_run->command, no_run->exit));
+    if (no_run != nullptr && nothing()) {
+        unknown.push_back(
+            {.row = std::format("{} did not run (exit {})", shown(no_run->command), no_run->exit)});
     }
     keep_last(out.failed);
     keep_last(out.verified);
-    keep_last(out.unknown);
+    out.unknown = told_once(std::move(unknown));
     return out;
 }
 

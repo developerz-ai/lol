@@ -26,7 +26,7 @@ A coding agent for your terminal that finishes without you: it plans, writes, te
 ```bash
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 cd your-repo
-lol "add discount codes to the checkout"
+lol "/goal add discount codes to the checkout"
 ```
 The script checks the release's signature, then asks which provider to use. You need Linux (x86_64 or aarch64) or macOS 15 or newer on Apple silicon, `git`, OpenSSL 3 (not on a Mac), [`gh`](https://cli.github.com) logged in for pull requests, and a model: a key in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY`, or any URL that speaks one of their APIs, a local server too.
 
@@ -35,28 +35,29 @@ The script checks the release's signature, then asks which provider to use. You 
 **[The guide](docs/guide/README.md)**: [first task](docs/guide/start.md) · [big tasks](docs/guide/big-tasks.md) · [when you walk away](docs/guide/long-runs.md) · [models and cost](docs/guide/models-and-cost.md) · [scripts](docs/guide/scripts.md) · [when something goes wrong](docs/guide/trouble.md)
 
 ## What is different
-- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your line and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
+- **It ends when the work is done, not when the model stops talking.** A separate check, the judge, compares the result with your goal and wants proof for every item: a command that ran, and how it ended. If something is missing, the run goes on.
 - **It doesn't need you there.** If only you can decide something, it asks before its first change, never after. Through an outage, a usage limit or a cut-off reply it waits and goes on; after a crash or a reboot, `lol -c` does.
 - **It goes to the merge.** It waits for CI, fixes what is red, answers every review comment, and merges only on green with no thread open. With no remote it stops at a commit.
 - **It splits big asks.** First a plan in your repo, then workers side by side, 4 at a time by default, each on its own files.
 - **It mixes your models.** A strong one plans, a cheaper one writes, one of another family judges, [when your providers have them](docs/guide/models-and-cost.md#who-runs-on-what).
 - **It runs in CI.** `uses: developerz-ai/lol@v1` turns [a labelled issue](docs/guide/ci.md#a-label-becomes-a-pull-request) into a pull request for you to merge, or runs a task of yours.
+- **It shows every server on one page.** [lol.developerz.ai](docs/guide/web.md) shows what lol does on each of your servers, and lets you start and steer it from the phone. Your keys stay on a relay you run.
 - **It takes your repo as it is.** It reads the rules, commands, skills and MCP servers you wrote for Claude Code, Codex, opencode, Cursor or Gemini CLI.
 
-Plain text is all you need. The five commands are for more control: `/planx` stops after the plan, `/feature` builds one, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
+**Or just talk to it.** All of that is `/goal`. A line without it is a message, as in any coding agent: a question gets its answer, a small edit gets done, and lol stops there. `/planx` stops after the plan, `/feature` goes straight to the build, `/init` writes the repo's `CLAUDE.md`, `/resume` goes on with an earlier session, `/model` picks the model, and `/effort` sets how much it thinks until you exit. In a script, `lol -p "…"` exits 0 when the work is done and verified, 4 when it needs an answer from you.
 
-**Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL and one key. When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
+**Several plans, one address.** Two Claude plans, a ChatGPT plan and an API key can work as one provider: [multi-ai-router](https://github.com/developerz-ai/multi-ai-router), our open-source server that you host, puts them behind one URL. `lol connect router.example.com` signs you in with one approval in the browser, from a remote machine too. Two routers mix in one task: "workers gpt from work". When an account hits its limit the next one takes over, and lol's status line shows what is left: `pool 4/5 ready`. [Set it up](docs/guide/providers.md#pool-your-subscriptions-and-keys)
 
 ## Measured
-By `bench/run.sh` on the v1.5.0 release binary, on a GitHub runner, 2026-12-24 ([the run](https://github.com/developerz-ai/lol/actions/runs/51531949059), [every release](https://developerz-ai.github.io/lol/measured.html)).
+By `bench/run.sh` on the v1.10.0 release binary, on a GitHub runner, 2026-12-25 ([the run](https://github.com/developerz-ai/lol/actions/runs/51787555537), [every release](https://developerz-ai.github.io/lol/measured.html)).
 
 | | measured | budget |
 |---|---|---|
-| `lol -v`, from start to exit | 0.8 ms | 3 ms |
-| memory, waiting for you | 12.0 MiB | 25 MiB |
-| memory, six agents streaming, with the programs lol starts | 21.9 MiB | 40 MiB |
-| the one file to install | 16.2 MiB | 17 MiB |
-| first token, from a local test server | 8.8 ms | 10 ms |
+| `lol -v`, from start to exit | 0.6 ms | 3 ms |
+| memory, waiting for you | 13.1 MiB | 25 MiB |
+| memory, six agents streaming, with the programs lol starts | 23.9 MiB | 40 MiB |
+| the one file to install | 16.9 MiB | 17 MiB |
+| first token, from a local test server | 7.3 ms | 10 ms |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.

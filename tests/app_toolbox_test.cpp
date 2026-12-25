@@ -1,6 +1,7 @@
 // RegistryToolbox: per-agent tool state, the turn that the MCP loop guards key on, and which
 // tools may run beside each other.
 
+#include "lol/agent/mailbox.hpp"
 #include "lol/agent/ownership.hpp"
 #include "lol/agent/toolset.hpp"
 #include "lol/app/toolbox.hpp"
@@ -346,6 +347,41 @@ TEST_CASE("toolbox: the time a call stood in the heavy queue reaches the loop", 
     const auto outcome = test::run(h.io, box.call(call, ctx));
     CHECK(outcome.result.content == "built");
     CHECK(outcome.waited == std::chrono::seconds{90}); // the watchdog leaves it out
+}
+
+TEST_CASE("toolbox: only a line the user typed takes an agent from its foreground command",
+          "[app][concurrency]") {
+    test::ToolHarness h;
+    h.services.bash.line_grace = std::chrono::milliseconds{1};
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::bash_tool()));
+    tools::LocalExecutor executor{registry};
+    app::RegistryToolbox box{registry, executor, h.services, {{}, h.dir.path(), "s"}};
+    agent::Observer observer;
+    agent::PostOffice post{observer};
+    const auto inbox = post.join("main");
+    test::TalkPipe gate{h.dir};
+    provider::ToolCall call;
+    call.id = "c";
+    call.name = "bash";
+    call.args = {{"command", "read -r _ < '" + gate.path() + "'"}};
+    const agent::CallContext ctx{.agent = "main", .cwd = h.cwd, .inbox = inbox};
+    auto ran = asio::co_spawn(h.io, box.call(call, ctx), asio::use_future);
+    const auto over = [&ran] {
+        return ran.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    };
+    REQUIRE(post.send("worker:a", "main", "halfway there"));
+    REQUIRE(inbox->post({.from = "user", .text = "The user ran `ls`", .note = true}));
+    CHECK_FALSE(test::run_until(h.io, over, std::chrono::milliseconds{100}));
+    REQUIRE(post.send("user", "main", "also the docs"));
+    REQUIRE(test::run_until(h.io, over));
+    const auto out = ran.get();
+    INFO(out.result.content);
+    CHECK_FALSE(out.result.is_error);
+    CHECK(out.result.content.starts_with("the user wrote to you, so this went to the background"));
+    CHECK(out.let_go);
+    CHECK(h.tasks.running() == 1);
+    CHECK(inbox->count() == 3); // the loop's to read
 }
 
 TEST_CASE("toolbox: a write by any name outside the agent's files is refused", "[app][owner]") {

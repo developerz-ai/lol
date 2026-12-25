@@ -21,6 +21,9 @@ struct PrOutcome {
     std::string state{}; // merged · open · closed
     std::string repo{};  // `owner/name` when it is not this one
     std::string url{};   // where it is, when known
+    std::string title{}; // when lol opened it
+
+    bool operator==(const PrOutcome&) const = default;
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -58,7 +61,8 @@ struct Report {
 // ```
 // The head is the last row, as a test runner's: however long the rest is, whether it is done, where
 // the PR is and what changed stand right over the prompt. Empty sections are left out. The items of
-// one share a row when they fit it, else each has its own.
+// one share a row when they fit it, else each has its own. An item may be of several lines: what is
+// told once, and under it what it is about, two columns in.
 [[nodiscard]] std::vector<std::string>
 render_report(const Report& report, std::size_t width, const Style& style);
 

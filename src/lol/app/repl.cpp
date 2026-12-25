@@ -1,5 +1,6 @@
 #include "lol/ui/repl.hpp"
 
+#include "lol/app/link.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/repl_desk.hpp"
 #include "lol/app/run.hpp"
@@ -45,6 +46,7 @@ struct Window {
     cli::Run flags; // as they now are: a later session gets what is left of --max-cost
     const std::filesystem::path& cwd;
     std::optional<termios> terminal; // before lol changed it: for the process guard
+    Link* link;                      // LOL_LINK's; null without one
     ui::Pastes pastes{};
     std::string typed; // before the first prompt was there
 };
@@ -66,18 +68,25 @@ std::string typed_before(int terminal) {
     return out;
 }
 
+// The terminal went away under lol: the user did not leave.
+bool hung_up(int terminal) {
+    pollfd in{.fd = terminal, .events = POLLIN, .revents = 0};
+    return ::poll(&in, 1, 0) > 0 && (in.revents & (POLLHUP | POLLERR)) != 0;
+}
+
 // What stands above the first prompt of a session: which one this is, the very first time what to
 // type, and, the first time in a repo without instructions, how to give it some.
 void greet(Window& w, Session& session, std::string_view what) {
     const auto& scrubber = session.scrubber();
-    w.out.say(scrubber.scrub(
-        std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what)));
+    w.out.show_all({scrubber.scrub(
+        std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what))});
     if (session.once("welcome")) {
-        w.out.say("say what you want done, in your own words; /help lists the commands");
+        w.out.show_all(
+            {"type what you want; /goal <what> works until it is done; / lists the commands"});
     }
     const auto& where = session.repo_root().empty() ? session.cwd() : session.repo_root();
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {
-        w.out.say("no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)");
+        w.out.show_all({"no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)"});
     }
     if (session.stopped_unexpectedly()) {
         w.out.say("lol stopped unexpectedly last time: /bug makes a report");
@@ -85,6 +94,23 @@ void greet(Window& w, Session& session, std::string_view what) {
     for (const auto& warning : session.warnings()) {
         w.out.say(scrubber.scrub(warning));
     }
+}
+
+// The keys that stay out of the link are those `session` knows.
+void scrub_link(Link& link, const Session& session) {
+    link.scrub_with([&session](std::string_view text) { return session.scrubber().scrub(text); });
+}
+
+// The user works in `session` from now on.
+void tell_link(Link& link, Session& session) {
+    const auto staff = session.staff_now();
+    link.session(session.id(),
+                 {.main = session.model(),
+                  .worker = staff.worker.all(),
+                  .explore = staff.explore.first(),
+                  .judge = staff.judge.first(),
+                  .plan = staff.plan.first()});
+    session.ledger().tell([&link](const auto& record) { link.on_spent(record); });
 }
 
 // The session's board, told of its events from the first one on.
@@ -108,7 +134,8 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                                     .cwd = w.cwd,
                                     .pick = {},
                                     .resume_id = id,
-                                    .terminal = w.terminal},
+                                    .terminal = w.terminal,
+                                    .link = w.link},
                              &w.out);
     };
     ReplDesk desk(
@@ -121,13 +148,16 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
          .open = open,
          .completions =
              [&editor](ui::CompletionSource source) { editor->set_completions(std::move(source)); },
-         .launched_in = w.cwd});
-    auto repl = ui::Repl::create(w.screen,
-                                 desk,
-                                 w.pastes,
-                                 ui::ReplOptions{.color = w.style.color,
-                                                 .quit_window = std::chrono::milliseconds{2000},
-                                                 .typed = std::exchange(w.typed, {})});
+         .launched_in = w.cwd,
+         .link = w.link});
+    auto repl =
+        ui::Repl::create(w.screen,
+                         desk,
+                         w.pastes,
+                         ui::ReplOptions{.color = w.style.color,
+                                         .quit_window = std::chrono::milliseconds{2000},
+                                         .typed = std::exchange(w.typed, {}),
+                                         .wake = w.link == nullptr ? -1 : w.link->waiting_fd()});
     if (!repl) {
         return std::unexpected(std::move(repl.error()));
     }
@@ -147,7 +177,11 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                 desk.wait_tick(stop);
             }
         });
-        if (auto ran = (*repl)->run(); !ran) {
+        auto ran = (*repl)->run();
+        if (w.link != nullptr && (!ran || hung_up(STDIN_FILENO))) {
+            w.link->cut(); // before the run is stopped: the link says that it was at work
+        }
+        if (!ran) {
             return std::unexpected(std::move(ran.error()));
         }
     }
@@ -158,11 +192,23 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
 
 } // namespace
 
-int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
+int run_repl(const cli::Run& run,
+             const std::filesystem::path& cwd,
+             const std::filesystem::path& link_dir) {
     if (::isatty(STDIN_FILENO) == 0 || ::isatty(STDOUT_FILENO) == 0) {
         std::println(stderr, "lol: the REPL needs a terminal");
         std::println(stderr, "fix: lol -p \"<prompt>\" for scripts and pipes");
         return code(Exit::config);
+    }
+    std::unique_ptr<Link> link; // outlives every session, whose agents tell it things to the end
+    if (!link_dir.empty()) {
+        auto opened = Link::open(link_dir, cwd);
+        if (!opened) {
+            std::println(stderr, "lol: {}", opened.error().message);
+            std::println(stderr, "fix: {}", opened.error().fix);
+            return code(opened.error().exit);
+        }
+        link = std::move(*opened);
     }
     // A terminal an earlier program left O_NONBLOCK: blocking while lol runs, as it was after.
     const ui::Blocking blocking({STDIN_FILENO, STDOUT_FILENO});
@@ -210,6 +256,9 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                                           .min_frame = std::chrono::milliseconds{100},
                                           .links = ui::Links{links, cwd}});
     ScreenObserver out(screen, style, width);
+    if (link) {
+        out.tell([&link](std::string_view text) { link->on_notice(text); });
+    }
     // Once: for the picker, else when the session is there.
     std::optional<std::expected<void, ui::Error>> opened;
     std::string typed;
@@ -231,8 +280,13 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         return pick_session(screen, style, sessions, std::exchange(typed, {}));
     };
     std::unique_ptr<RunBoard> board; // outlives the session, whose agents report to it to the end
-    auto session = Session::open(
-        Launch{.run = run, .cwd = cwd, .pick = pick, .resume_id = {}, .terminal = terminal}, &out);
+    auto session = Session::open(Launch{.run = run,
+                                        .cwd = cwd,
+                                        .pick = pick,
+                                        .resume_id = {},
+                                        .terminal = terminal,
+                                        .link = link.get()},
+                                 &out);
     if (const auto ok = open_screen(); !ok) {
         std::println(stderr, "lol: {}", ok.error().message);
         return code(Exit::config);
@@ -245,6 +299,11 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         if (!session.error().fix.empty()) {
             std::println(stderr, "fix: {}", session.error().fix);
         }
+        if (link) { // whoever waits there sees no stderr
+            const auto& fix = session.error().fix;
+            link->on_notice(session.error().message + (fix.empty() ? "" : "\nfix: " + fix));
+            link->bye();
+        }
         return code(session.error().exit);
     }
     Window window{.screen = screen,
@@ -253,14 +312,19 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
                   .flags = run,
                   .cwd = cwd,
                   .terminal = terminal,
+                  .link = link.get(),
                   .typed = std::move(typed)};
+    if (link) {
+        scrub_link(*link, **session);
+        tell_link(*link, **session);
+    }
     board = watch(**session);
     greet(window, **session, "");
     // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
     // stop token cancels the request in flight, so exit never waits on the network.
     std::jthread update_check([&out](const std::stop_token& stop) {
         if (const auto newer = newer_release(stop)) {
-            out.say(update::banner_line(*newer));
+            out.show_all({update::banner_line(*newer)});
         }
     });
 
@@ -279,8 +343,14 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
         }
         (*session)->finish_background();
         window.flags = std::move((*next)->flags);
+        if (link) {
+            scrub_link(*link, *(*next)->session); // what the old one's end still tells, too
+        }
         *session =
             std::move((*next)->session); // the old one ends here, with its commands and agents
+        if (link) {
+            tell_link(*link, **session); // so nothing of the old one stands behind this
+        }
         board = watch(**session);
         greet(window, **session, " · session " + std::to_string((*session)->id()));
     }
@@ -289,6 +359,13 @@ int run_repl(const cli::Run& run, const std::filesystem::path& cwd) {
     (*session)->finish_background();
     if (auto closed = screen.close(); !closed) {
         log::warn("screen close: {}", closed.error().message);
+    }
+    if (link) { // while the session can still scrub: nothing is told once it is gone
+        if (failure.empty() && !hung_up(STDIN_FILENO)) {
+            link->bye();
+        } else {
+            link->cut();
+        }
     }
     session->reset();
     log::close();

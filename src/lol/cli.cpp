@@ -88,6 +88,13 @@ bool all_digits(std::string_view word) {
     return !word.empty() && std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; });
 }
 
+// Could be a server's: `router.example.com`, `localhost:8080`, `https://…`. A word is none.
+bool is_address(std::string_view word) {
+    return word.starts_with("http://") || word.starts_with("https://") ||
+           word.starts_with("localhost") ||
+           (word.find_first_of(".:") < word.size() - 1 && !word.starts_with('.'));
+}
+
 bool is_word(std::string_view text) {
     return std::ranges::all_of(
         text, [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
@@ -111,10 +118,27 @@ struct Subcommand {
 };
 
 constexpr std::array kSubcommands{
-    Subcommand{.name = "init", .usage = "usage: lol init", .help = R"(usage: lol init
+    Subcommand{.name = "connect",
+               .usage = "usage: lol connect <url> [profile]",
+               .help = R"(usage: lol connect <url> [profile]
 
-  Add providers (URL + key) and pick the default model.
-  Saved to ~/.lol/config.toml, mode 0600; run it again to change or remove one.
+  lol connect router.example.com        sign in to a router: open the link it prints,
+                                        in any browser, and approve. That is all
+  lol connect router.example.com work   the same, as the profile "work". Several
+                                        routers, a profile each: mix their models in
+                                        words, "workers gpt from work"
+
+  Run it again for a new key: it takes the old one's place. A provider that has no
+  sign-in is asked for its key. Saved to ~/.lol/config.toml, mode 0600.
+)"},
+    Subcommand{.name = "init", .usage = "usage: lol init [url]", .help = R"(usage: lol init [url]
+
+  lol init        add providers (URL + key), pick the default model; run it again to
+                  change or remove one
+  lol init <url>  the one at that address, asking for its name and the default model;
+                  a router: lol connect <url>, which asks nothing
+
+  Saved to ~/.lol/config.toml, mode 0600.
 
   A key in the environment needs no init: ANTHROPIC_API_KEY, OPENAI_API_KEY,
   OPENROUTER_API_KEY, ZAI_API_KEY.
@@ -162,13 +186,14 @@ const Subcommand* subcommand(std::string_view name) {
 }
 
 // What people type for a command, as other CLIs name it too, and the command.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kCommands{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kCommands{{
     {"init", "lol init"},
+    {"connect", "lol connect <url>"},
     {"models", "lol models"},
     {"use", "lol use"},
     {"update", "lol update"},
     {"bug", "lol bug"},
-    {"login", "lol init"},
+    {"login", "lol connect <url>"},
     {"upgrade", "lol update"},
     {"help", "lol -h"},
     {"version", "lol -v"},
@@ -262,18 +287,31 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
     if (sub.name == "use") {
         return Use{.profile = std::string{rest.empty() ? std::string_view{} : rest.front()}};
     }
-    if (!rest.empty()) { // init
-        return usage_error(sub, "takes no arguments");
+    if (sub.name == "connect") {
+        if (rest.empty() || rest.size() > 2 ||
+            std::ranges::any_of(rest, [](auto word) { return word.starts_with('-'); })) {
+            return usage_error(sub,
+                               "takes a URL, and a profile if you like (when it is your prompt: "
+                               "lol -- connect …)");
+        }
+        return Init{.url = std::string{rest.front()},
+                    .connect = true,
+                    .profile = std::string{rest.size() == 2 ? rest.back() : std::string_view{}}};
     }
-    return Init{};
+    if (rest.size() > 1 || (rest.size() == 1 && rest.front().starts_with('-'))) { // init
+        return usage_error(sub, "takes one URL, no flags");
+    }
+    return Init{.url = std::string{rest.empty() ? std::string_view{} : rest.front()}};
 }
 
 } // namespace
 
 std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
     if (!args.empty()) {
-        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`.
-        const bool prompt = args.front() == "use" && args.size() > 2;
+        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`, and
+        // `lol connect the form to the API` the one it was before `connect`.
+        const bool prompt = (args.front() == "use" && args.size() > 2) ||
+                            (args.front() == "connect" && args.size() > 2 && !is_address(args[1]));
         if (const auto* sub = subcommand(args.front()); sub != nullptr && !prompt) {
             return parse_subcommand(*sub, args.subspan(1));
         }
@@ -429,18 +467,19 @@ std::string_view help_text(std::string_view topic) {
     if (const auto* sub = subcommand(topic)) {
         return sub->help;
     }
-    return R"(lol — one line in, merged pull requests out: a coding agent for the terminal
+    return R"(lol — a coding agent for the terminal: ask it, or give it a goal and walk away
 
 First time: set a provider key, ANTHROPIC_API_KEY, OPENAI_API_KEY,
 OPENROUTER_API_KEY or ZAI_API_KEY, or run `lol init` for any other provider.
 Commit your own work. Then, in your project:
 
-  lol "fix the flaky test"
+  lol "why is the checkout slow?"      answers, or does what you say, and stops
+  lol "/goal make the checkout fast"   works until it is done and merged
 
 It runs commands, pushes and merges as you, and never asks for permission.
 
   lol [prompt]            interactive, in this directory (prompt sent first)
-  lol -p | --print "…"    for scripts: run to done, print the report, exit
+  lol -p | --print "…"    for scripts: a goal, run to done; prints the report
   lol -c | --continue     continue the last session here
   lol -r | --resume [n]   pick a session kept here, or go on with the nth
   lol --resume=id:<n>     resume exactly session <n>, as a stopped run prints it
@@ -450,7 +489,8 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
   lol --width <n>         at most n subagents at once (default: by machine)
-  lol init                add providers (URL + key), pick the default model
+  lol connect <url> [p]   sign in to a router, as profile p: one link to approve
+  lol init                add or change providers by hand (URL + key)
   lol models [profile]    list the models each provider serves
   lol use [profile]       start on another profile's model, in every repo
   lol update [--pre]      update lol (--pre: to a test version too)
@@ -458,12 +498,12 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol -- <prompt…>        everything after -- is the prompt, including flags
   lol -v | --version      version
   lol -h | --help         this help
-  lol <subcommand> -h     help for init, models, use, update or bug
+  lol <subcommand> -h     help for connect, init, models, use, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
   4 needs input: it stopped to ask; answer with the command it prints
 
-Inside: /planx  /feature  /init  /resume  /model, and /help for the rest
+Inside: /goal /feature /planx /init /resume /model /effort, and / for the rest
 Guide: https://developerz-ai.github.io/lol/guide/
 )";
 }

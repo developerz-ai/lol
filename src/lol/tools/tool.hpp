@@ -55,6 +55,15 @@ resolve_action(const Args& args,
                std::span<const std::string_view> allowed,
                std::string_view fallback);
 
+// The lines the user typed that this agent has not read, for a call that would keep it from them
+// for long. Both empty: nobody types to it.
+struct UserLines {
+    std::function<bool()> waiting{}; // asked from any thread
+    // `wake` is called at each new one, on whatever thread it came in on, until the hold goes; one
+    // call may still be under way then.
+    std::function<std::shared_ptr<void>(std::function<void()> wake)> listen{};
+};
+
 // Everything one tool call may touch. Built by the agent per call; references outlive the call.
 struct Ctx {
     std::filesystem::path cwd{};         // the session cwd; bash moves it when a command cd's
@@ -71,6 +80,7 @@ struct Ctx {
     std::size_t context_window = 0;
     // files_owned enforcement for subagents: empty = may write anywhere.
     std::function<std::expected<void, std::string>(const std::filesystem::path&)> may_write{};
+    UserLines user{};
 
     // A tool path argument resolved against the session cwd, lexically normalised.
     [[nodiscard]] std::filesystem::path resolve(std::string_view path) const;

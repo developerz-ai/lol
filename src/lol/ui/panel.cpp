@@ -22,10 +22,15 @@ constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
-constexpr std::size_t kActionRoomy = 24; // what is left beyond this, a long name may have
-constexpr std::size_t kActionMax = 60;   // a wide terminal keeps time and tokens near the action
-constexpr std::size_t kSpeedMax = 8;     // `9.9k t/s`, `120k t/s`
-constexpr double kSlowTps = 20;          // a reply slower than this reads yellow
+constexpr std::size_t kActionSays = 14; // `bash hea… · 3m`: with less, the speed gives its room
+// What is left beyond this, a long name may have: with main on `anthropic/claude-opus-5-5[1m]` and
+// a speed, 100 columns show `prompt-skill-curation` whole.
+constexpr std::size_t kActionRoomy = 19;
+constexpr std::size_t kActionMax = 60; // a wide terminal keeps time and tokens near the action
+constexpr std::chrono::seconds kStepFrom{10}; // what took less is no wait
+constexpr std::size_t kStepBeside = 4;        // of the action, else its time stands for nothing
+constexpr std::size_t kSpeedMax = 8;          // `9.9k t/s`, `120k t/s`
+constexpr double kSlowTps = 20;               // a reply slower than this reads yellow
 
 std::string glyph(AgentState state, const Style& style) {
     switch (state) {
@@ -55,11 +60,11 @@ std::string window(std::uint64_t tokens) {
     return out;
 }
 
-// A row's model in its parts: `router/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
-// with a 400k window. The provider loses its profile (staff never crosses profiles, so it is
-// noise); the model is its last part (show::model); the window is unknown → no brackets. The ref's
-// shape is the config's (`[<profile>.]<provider>/<model>`), split here because `ui` sits below
-// `config` (12-architecture § dependency rule).
+// A row's model in its parts: `work/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
+// with a 400k window. The provider loses its profile, but a `router` its name instead: with two of
+// them only `work/` and `home/` say which. The model is its last part (show::model); the window is
+// unknown → no brackets. The ref's shape is the config's (`[<profile>.]<provider>/<model>`), split
+// here because `ui` sits below `config` (12-architecture § dependency rule).
 struct RowModel {
     std::string provider, name, window;
 
@@ -72,7 +77,8 @@ RowModel row_model(const AgentRow& row) {
     if (const auto slash = ref.find('/'); slash != std::string_view::npos) {
         auto provider = ref.substr(0, slash);
         if (const auto dot = provider.find('.'); dot != std::string_view::npos) {
-            provider.remove_prefix(dot + 1);
+            const auto own = provider.substr(dot + 1);
+            provider = own == "router" ? provider.substr(0, dot) : own;
         }
         m.provider = one_line(provider) + "/";
     }
@@ -151,8 +157,27 @@ std::size_t name_cap(const Columns& cols, std::size_t usual, std::size_t width) 
     return std::clamp(width - std::min(width, rest), kNameMax, kNameWide);
 }
 
+// `bash heavy bin/check · 3m`, exactly `room` columns: the action is cut, its time never.
+std::string action_cell(const AgentRow& row, std::size_t room, const Style& s) {
+    const auto action = one_line(row.action);
+    const auto cut = [&action](std::size_t cols) {
+        return text::fit(text::truncate_path(action, cols), cols);
+    };
+    if (row.state == AgentState::done) {
+        return s.paint(Tone::dim, cut(room));
+    }
+    const auto took = " · " + show::duration(row.step);
+    const auto took_w = text::width(took);
+    if (action.empty() || row.step < kStepFrom || took_w + kStepBeside > room) {
+        return cut(room);
+    }
+    const auto shown = text::truncate_path(action, room - took_w);
+    return shown + s.paint(Tone::dim, took) + text::repeat(" ", room - took_w - text::width(shown));
+}
+
 // ` ● name   provider/model[window]   action …   27m   239k · 84 t/s`. When the row is short the
-// action goes first, then the speed, then the time and tokens, then the model: the name stays.
+// speed goes first where the action then has room; else the action does, then the speed, then the
+// time and tokens, then the model: the name stays.
 std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width, const Style& s) {
     const auto times = s.paint(Tone::dim,
                                " " + text::fit_right(show::duration(row.elapsed), kElapsedCols) +
@@ -162,7 +187,8 @@ std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width
     const auto fast = s.paint(row.out_tps < kSlowTps ? Tone::yellow : Tone::green,
                               text::fit_right(tps, cols.speed));
     // A row without a speed ends at its tokens: no trailing blanks.
-    const auto rate = tps.empty() ? std::string{} : s.paint(Tone::dim, " · ") + fast;
+    const auto rate =
+        tps.empty() || cols.speed == 0 ? std::string{} : s.paint(Tone::dim, " · ") + fast;
     const std::size_t rate_w = cols.speed == 0 ? 0 : 3 + cols.speed;
     const auto model = cols.model == 0 ? std::string{} : "   " + model_cell(row, cols.model, s);
     const std::size_t model_room = cols.model == 0 ? 0 : 3 + cols.model;
@@ -171,10 +197,8 @@ std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width
                        s.agent(row.name, text::fit(one_line(row.name), cols.name));
     const std::size_t fixed = fixed_cols(cols) + cols.name;
     if (fixed + kActionMin <= width) {
-        const auto room = std::min(width - fixed, kActionMax);
-        const auto action = text::fit(text::truncate_path(one_line(row.action), room), room);
         line += model;
-        line += "   " + (row.state == AgentState::done ? s.paint(Tone::dim, action) : action);
+        line += "   " + action_cell(row, std::min(width - fixed, kActionMax), s);
         return line + times + rate;
     }
     for (const auto right_w : {times_w + rate_w, times_w}) {
@@ -194,6 +218,51 @@ std::string row_line(const AgentRow& row, const Columns& cols, std::size_t width
 
 std::string table_cell(std::optional<double> usd) {
     return usd ? show::money(*usd) : "";
+}
+
+// What was typed, on one row: all of it when it fits, else its first words and how much there is:
+// `also in ui, the name of … (7 lines)`.
+std::string queued_text(std::string_view typed, std::size_t room) {
+    constexpr std::size_t kWordsMin = 12; // columns; with less, the count would push the words out
+    std::string all;
+    std::size_t lines = 0;
+    std::size_t blank = 0; // lines without a word since the last with one: text only between two
+    const auto safe = text::sanitize(typed);
+    for (const auto line : text::lines(safe)) {
+        if (line.find_first_not_of(' ') == std::string_view::npos) {
+            ++blank;
+            continue;
+        }
+        lines += all.empty() ? 1 : 1 + blank;
+        blank = 0;
+        all += (all.empty() ? "" : " ") + std::string{line};
+    }
+    if (text::width(all) <= room) {
+        return all;
+    }
+    std::size_t words = 0;
+    for (std::size_t at = all.find_first_not_of(' '); at != std::string::npos;
+         at = all.find_first_not_of(' ', all.find(' ', at))) {
+        ++words;
+    }
+    const auto count =
+        lines > 1 ? std::format(" ({} lines)", lines) : std::format(" ({} words)", words);
+    const auto count_w = text::width(count);
+    if (room < kWordsMin + 2 + count_w) {
+        return text::truncate(all, room);
+    }
+    const auto keep = room - 2 - count_w; // beside ` …`
+    auto head = text::first_row(all, keep);
+    if (all[head.size()] != ' ') { // inside a word: back to the one before
+        const auto end = head.rfind(' ');
+        head = head.substr(0, end == std::string_view::npos ? 0 : end);
+    }
+    head = head.substr(0, head.find_last_not_of(' ') + 1);
+    if (text::width(head) * 2 >= keep) {
+        return std::string{head} + " …" + count;
+    }
+    // A long word (a URL, a path) is where it ends: some of that says more than none.
+    return lines > 1 ? text::truncate(all, room - count_w) + count : text::truncate(all, room);
 }
 
 } // namespace
@@ -222,7 +291,15 @@ std::vector<std::string> panel(std::span<const AgentRow> rows,
             rows_shown, [](const AgentRow& r) { return speed(r.out_tps); }, kSpeedMax),
     };
     const auto name = [](const AgentRow& r) { return one_line(r.name); };
-    cols.name = column(rows_shown, name, name_cap(cols, column(rows_shown, name, kNameMax), width));
+    const auto usual = column(rows_shown, name, kNameMax);
+    const auto action_room = [&](std::size_t speed) {
+        const auto rest = usual + fixed_cols({.name = 0, .model = cols.model, .speed = speed});
+        return width - std::min(width, rest);
+    };
+    if (action_room(cols.speed) < kActionSays && action_room(0) >= kActionMin) {
+        cols.speed = 0; // what an agent does says more than how fast it writes
+    }
+    cols.name = column(rows_shown, name, name_cap(cols, usual, width));
     std::vector<std::string> out;
     out.reserve(shown + 1);
     for (std::size_t i = 0; i < shown; ++i) {
@@ -372,9 +449,7 @@ queued_rows(std::span<const std::string> queued, std::size_t width, const Style&
     }
     const auto room = width > 11 ? width - 11 : 1; // " ⧗ queued  " takes 11
     for (auto i = skip; i < queued.size(); ++i) {
-        auto one = text::sanitize(queued[i]);
-        std::ranges::replace(one, '\n', ' ');
-        out.push_back(style.paint(Tone::dim, " ⧗ queued  ") + text::truncate(one, room));
+        out.push_back(style.paint(Tone::dim, " ⧗ queued  ") + queued_text(queued[i], room));
     }
     return out;
 }

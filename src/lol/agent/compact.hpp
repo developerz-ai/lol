@@ -37,7 +37,7 @@ struct CompactPolicy {
 // A window past this compacts at kBigWindowRatio of it: long contexts get slow and blurry before
 // they are full. A smaller one compacts only when full, less the next reply and a 5 % margin.
 inline constexpr std::int64_t kBigWindow = 500'000;
-inline constexpr double kBigWindowRatio = 0.60;
+inline constexpr double kBigWindowRatio = 0.70;
 // Where a longer prompt costs more, all of it (ModelLimits::dear_from), it compacts this much (in
 // %) before that: room for the summary's own request, and little to lose if the run ends here.
 inline constexpr std::int64_t kBeforeDearPercent = 3;
@@ -60,7 +60,7 @@ inline constexpr std::int64_t kEarlyElidePercent = 50;
 
 // Tokens at which this window compacts; nullopt = never (`off`). `dear_from`: the prompt size from
 // which the model's price is higher for the whole request, 0 = one price. A percentage the user
-// set stands as it is.
+// set stands as it is, up to where the window is full: past that the next request does not fit.
 [[nodiscard]] std::optional<std::int64_t> compact_threshold(const CompactPolicy& policy,
                                                             std::int64_t window,
                                                             std::int64_t max_output,
@@ -96,8 +96,9 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::int64_t min_tokens,
                                     std::pmr::memory_resource& arena);
 
-// What survives every compaction word for word: the goal, the done-when list, the judge's last
-// gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 § Compaction).
+// What survives every compaction word for word: a judged run's rules, the goal, the done-when list,
+// the judge's last gaps, the plan, what is done, the run's PRs and the todo list (docs/idea/03 §
+// Compaction). Of a conversation, the line at work alone.
 // NOLINTBEGIN(readability-redundant-member-init): designated initializers may omit fields
 struct Pins {
     std::string goal{};
@@ -115,10 +116,13 @@ struct Pins {
     std::vector<std::string> user_lines{};
     // The user's answers to `ask` (`Q: … A: …`), from the run's start on.
     std::vector<std::string> decisions{};
+    std::string rules{};   // run_rules(): they stood in the prompt that the summary replaces
+    std::string message{}; // the plain line at work, which is no goal
 
     [[nodiscard]] bool empty() const {
-        return goal.empty() && user_lines.empty() && decisions.empty() && todo.empty() &&
-               brief.empty() && plan_dir.empty() && done.empty() && ledger.empty();
+        return rules.empty() && goal.empty() && message.empty() && user_lines.empty() &&
+               decisions.empty() && todo.empty() && brief.empty() && plan_dir.empty() &&
+               done.empty() && ledger.empty();
     }
 
     [[nodiscard]] std::string render() const;

@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,14 +44,19 @@ public:
     bool key(PicksKey key);
     // The user's own words for the marked pick; the next one is marked then.
     void answer(std::string text);
+    // One option of each pick, by index, and every pick is accepted. False, and nothing changed:
+    // these are not as many as there are picks, or one is no option of its pick.
+    [[nodiscard]] bool choose(std::span<const std::size_t> options);
 
     // Every pick is as the user wants it.
     [[nodiscard]] bool accepted() const noexcept { return accepted_; }
 
     [[nodiscard]] const std::vector<Pick>& picks() const noexcept { return picks_; }
 
+    // `left`: until the answers are taken as they stand. Unset: a message's questions, which wait
+    // for the user, and which Esc ends.
     [[nodiscard]] std::vector<std::string>
-    render(std::size_t width, std::chrono::seconds left, const Style& style) const;
+    render(std::size_t width, std::optional<std::chrono::seconds> left, const Style& style) const;
 
 private:
     std::vector<Pick> picks_;

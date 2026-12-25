@@ -59,17 +59,34 @@ void PicksForm::answer(std::string text) {
     row_ = std::min(row_ + 1, picks_.size() - 1);
 }
 
-std::vector<std::string>
-PicksForm::render(std::size_t width, std::chrono::seconds left, const Style& style) const {
+bool PicksForm::choose(std::span<const std::size_t> options) {
+    if (!std::ranges::equal(options, picks_, [](std::size_t option, const Pick& pick) {
+            return option < pick.options.size();
+        })) {
+        return false;
+    }
+    for (std::size_t i = 0; i < picks_.size(); ++i) {
+        picks_[i].chosen = options[i];
+        picks_[i].own.clear();
+        picks_[i].touched = true;
+    }
+    accepted_ = true;
+    return true;
+}
+
+std::vector<std::string> PicksForm::render(std::size_t width,
+                                           std::optional<std::chrono::seconds> left,
+                                           const Style& style) const {
     const bool touched = std::ranges::any_of(picks_, &Pick::touched);
+    const auto count = std::format("{} pick{}", picks_.size(), picks_.size() == 1 ? "" : "s");
     std::vector<std::string> out;
     out.push_back(
         style.paint(Tone::bold,
-                    text::truncate(std::format(" ? Before I start: {} pick{} ({} in {} s)",
-                                               picks_.size(),
-                                               picks_.size() == 1 ? "" : "s",
-                                               touched ? "accepting" : "defaults",
-                                               std::max<std::int64_t>(left.count(), 0)),
+                    text::truncate(left ? std::format(" ? Before I start: {} ({} in {} s)",
+                                                      count,
+                                                      touched ? "accepting" : "defaults",
+                                                      std::max<std::int64_t>(left->count(), 0))
+                                        : std::format(" ? {}, when you are ready", count),
                                    width)));
     std::size_t q_cols = 0;
     for (const auto& p : picks_) {
@@ -114,10 +131,10 @@ PicksForm::render(std::size_t width, std::chrono::seconds left, const Style& sty
     }
     out.push_back(style.paint(
         Tone::dim,
-        text::truncate(picks_.size() == 1
-                           ? " ←/→ choose · Enter accepts · or type your own · Esc pauses"
-                           : " ←/→ choose · ↑/↓ next pick · Enter accepts all · or type your own "
-                             "· Esc pauses",
+        text::truncate(std::format(" ←/→ choose{} · or type your own · Esc {}",
+                                   picks_.size() == 1 ? " · Enter accepts"
+                                                      : " · ↑/↓ next pick · Enter accepts all",
+                                   left ? "pauses" : "stops"),
                        width)));
     return out;
 }

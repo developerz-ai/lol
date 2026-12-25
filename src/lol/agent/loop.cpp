@@ -229,15 +229,6 @@ std::string in_one(const std::vector<std::string>& lines) {
     return text;
 }
 
-// A user's turn. After an Esc mid-stream the last message is an unanswered one: extended.
-void add_user_text(provider::Messages& history, std::string text) {
-    if (!history.empty() && history.back().role == provider::Role::user) {
-        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
-    } else {
-        history.push_back(user_message(std::move(text)));
-    }
-}
-
 // Text on the message a request ends with: the next tool result, or the user turn.
 void tell(provider::Messages& history, const std::string& text) {
     if (history.empty() || history.back().role == provider::Role::assistant) {
@@ -443,10 +434,12 @@ std::vector<std::string> Agent::collect_mail(std::vector<std::string>* from_user
         (from_user != nullptr && mail.from == "user" ? *from_user : out)
             .push_back(render_mail(mail));
         if (mail.from == "user") {
-            if (user_lines_.size() == kUserLinesKept) {
-                user_lines_.erase(user_lines_.begin());
+            if (!mail.note) { // a `!cmd`'s output does not win over the goal
+                if (user_lines_.size() == kUserLinesKept) {
+                    user_lines_.erase(user_lines_.begin());
+                }
+                user_lines_.push_back(mail.text);
             }
-            user_lines_.push_back(mail.text);
             repeats_.clear(); // they may have asked for just that
             seen_results_.clear();
             unsent_.push_back(std::move(mail));
@@ -1003,7 +996,8 @@ asio::awaitable<CallOutcome> Agent::run_one(const provider::ToolCall& call, std:
                                                 CallContext{.agent = spec_.name,
                                                             .cwd = services_.cwd,
                                                             .window = room(),
-                                                            .same_tool = same_tool});
+                                                            .same_tool = same_tool,
+                                                            .inbox = services_.inbox});
         outcome.result.call_id = call.id;
         if (outcome.malformed) {
             dead_call(outcome.result.content);
@@ -1042,6 +1036,8 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
     auto stopped = [&](std::size_t k) {
         return batch_of[k] != kNoBatch && failed.contains(batch_of[k]);
     };
+    // Once a command let go for the user's line: why nothing that acts runs behind it.
+    std::string let_go;
     auto number_in_batch = [&](std::size_t k) {
         return static_cast<std::size_t>(std::ranges::count(batch_of.first(k + 1), batch_of[k]));
     };
@@ -1072,6 +1068,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
         }
         if (stopped(i)) {
             outcomes[i] = skipped_in_batch(*calls[i], failed.at(batch_of[i]));
+            ran[i] = Ran::skipped;
+            ++i;
+            continue;
+        }
+        // Written for after that command: a lint on half an install, an edit under a codemod.
+        if (!let_go.empty() && !services_.tools.parallel_safe(*calls[i])) {
+            outcomes[i].result = error_result(calls[i]->id, let_go);
             ran[i] = Ran::skipped;
             ++i;
             continue;
@@ -1126,7 +1129,13 @@ Agent::run_calls(const std::vector<const provider::ToolCall*>& calls,
                                             : std::move(results[k - i]);
             }
         }
-        i = j;
+        for (; i < j; ++i) {
+            if (outcomes[i].let_go) {
+                let_go = std::format(
+                    "not run: the command before it {}; read the user's line first",
+                    outcomes[i].result.is_error ? "did not start" : "still runs in the background");
+            }
+        }
     }
     co_return outcomes;
 }
@@ -1253,7 +1262,8 @@ void Agent::put_back_unsent() {
             history_.pop_back();
         }
     }
-    user_lines_.resize(user_lines_.size() - std::min(user_lines_.size(), unsent_.size()));
+    const auto typed = static_cast<std::size_t>(std::ranges::count(unsent_, false, &Mail::note));
+    user_lines_.resize(user_lines_.size() - std::min(user_lines_.size(), typed));
     services_.inbox->put_back(std::exchange(unsent_, {}));
 }
 
@@ -1457,6 +1467,7 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
         const auto from = std::min(model_index_, spec_.models.size() - 1);
         models.assign(spec_.models.begin() + static_cast<std::ptrdiff_t>(from), spec_.models.end());
     }
+    services_.observer.on_ask(spec_.name, models.empty() ? req.model : models.front());
     try {
         out.reply =
             co_await asio::co_spawn(strand_,
@@ -1718,10 +1729,10 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                                                std::accumulate(spec_.cut_waits.begin(),
                                                                spec_.cut_waits.end(),
                                                                std::chrono::milliseconds{})));
-                why.message +=
-                    spec_.role == "main"
-                        ? ": `lol -c` goes on from here, after `/model` with another model"
-                        : "";
+                if (spec_.role == "main") {
+                    why.message +=
+                        std::format(": {}, after `/model` with another model", spec_.go_on);
+                }
             }
             co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }

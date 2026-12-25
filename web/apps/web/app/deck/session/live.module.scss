@@ -1,0 +1,22 @@
+@use '../../../shared/tokens' as t;
+
+.live {
+  @include t.type(small);
+
+  display: flex;
+  align-items: baseline;
+  gap: t.space(2);
+  margin: 0;
+  color: t.role('fg');
+}
+
+.words {
+  @include t.truncate;
+}
+
+.since {
+  @include t.figures;
+
+  flex: none;
+  color: t.role('fg-muted');
+}

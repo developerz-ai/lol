@@ -1,21 +1,21 @@
 # 00 — Thesis
 
-**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal; it plans, builds, verifies, ships, and tells you what it did. If only you can settle something, it asks at the start, before its first change; then never again. Without you at the keyboard (`lol -p`) it stops and says what it needs instead of guessing.
+**lol is a terminal coding agent for busy devs who don't have time to answer an AI.** You give it a goal (`/goal`); it plans, builds, verifies, ships, and tells you what it did. A line without one is a message, as in any coding agent ([027](../decisions/027-plain-line-is-a-message.md)). If only you can settle something, it asks at the start, before its first change; then never again. Without you at the keyboard (`lol -p`) it stops and says what it needs instead of guessing.
 
 ## Why another one
 | They do | lol does |
 |---|---|
 | Ask permission per tool call, per file, per command | Never. The repo's hygiene guards are the only brakes, and they redirect, never ask |
-| Stop when the model ends its turn, done or not | `/feature` runs until a judge confirms the goal is met (built-in `/goal`) |
+| Stop when the model ends its turn, done or not | `/goal` and `/feature` run until a judge confirms the goal is met |
 | One vendor, or one provider at a time | Profiles → providers → models. Mix any two in one run: Kimi K3 via the router's OpenRouter, GLM via z.ai |
-| 40 slash commands, settings screens, modes | 5 commands: `/planx`, `/feature`, `/init`, `/resume`, `/model` |
+| 40 slash commands, settings screens, modes | 7 commands: `/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort` |
 | Their own config dir; ignore yours | Reads `.claude/`, `CLAUDE.md`, `AGENTS.md`, `.opencode/`, `.codex/`, as-is |
 | Node/Python runtime, 200 MB of deps, 1 s cold start | One static C++23 binary, ms startup, `lol update` swaps it in place |
 | Generic system prompt | A doctrine distilled from thousands of real daily runs ([08-prompts-and-skills.md](08-prompts-and-skills.md)) |
 
 ## Who it's for
 - **Busy devs** who run AI on many repos and have no time to answer it.
-- **Newcomers**, who gain even more: they don't know how to steer an AI yet, and with lol they don't need to. Planning, proving, root-causing, shipping a PR and cleaning up are built into the system prompt, the skills and the judge. Plain words in, senior-engineer behaviour out. No prompt craft, no `/goal`, no CLAUDE.md required (lol reads the code when there is none).
+- **Newcomers**, who gain even more: they don't know how to steer an AI yet, and with lol they don't need to. Planning, proving, root-causing, shipping a PR and cleaning up are built into the system prompt, the skills and the judge. Plain words in, senior-engineer behaviour out. No prompt craft, no CLAUDE.md required (lol reads the code when there is none).
 
 ## Principles
 0. **The dev decides; the agent executes.** The human is the boss and their time is the scarcest resource in the loop. The agent works for them: never makes them wait, answer, or redo; an explicit instruction from the dev always wins; they can redirect at any moment (queued message, Esc) and the agent folds it in without friction.
@@ -36,7 +36,7 @@
 A `/feature` run on a real repo goes from prompt to merged PR **without a single human message**, more often than Claude Code + `/goal` on the same task set. Measured by the eval in [13-roadmap.md](13-roadmap.md).
 
 ## Not building
-GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
+A GUI in the CLI, IDE plugin, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI. The web page for many servers ([19](19-web.md)) is a program of its own beside the CLI, which never needs it.
 
 ## Limits
 `As of 2026-12-23`, v1.4 (plan [2026/12/23/105](../plans/2026/12/23/105-v1-4-everywhere/overview.md)) on top of v1.3.0. What lol knowingly ships with: each item is a choice with its reason, or carries a number. Linux (x86_64, aarch64) and macOS 15 or newer on Apple silicon ([decision 022](../decisions/022-macos-arm64.md)); no Windows, no Intel Mac.
@@ -44,6 +44,8 @@ GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (p
 Not built, by choice:
 - `/mcp add` ([08](08-prompts-and-skills.md)): `/mcp` lists the servers; one is added in `.mcp.json`, `~/.lol/mcp.json` or any other agent's config.
 - Account pools in lol: the router has them. lol shows a router's pool (`GET /v1/providers`: `pool 4/5 ready, 1 needs login`) and what is left of an OpenRouter key's credit limit in `/usage`; the balance behind a key without a limit only an OpenRouter account key may read ([02](02-providers-and-profiles.md) § Fuel).
+- One account of a router's pool cannot be picked in `/model`, only whose accounts (ChatGPT, Claude, z.ai) serve a model: which of several takes a request is the router's to say, as it knows which has room.
+- `/effort xhigh` and `max` ask for more thinking in the same reply of at most 32k tokens ([15](15-contracts.md)), so a long thought is cut off and asked for again another way sooner than in a CLI that lets a reply run to the model's own limit. Neither level was measured: lol never picks them.
 - The M7 comparison with Claude Code, and the paid A/B runs of the reasoning default, the PR-program prompts and auto staff: not run. The harness, tasks and dry runs are built (plan 2026/12/18/101); the owner skipped the paid runs for v1.0.0 and v1.1, so lol is not yet measured against Claude Code on real models.
 - Reasoning is requested by default for models the catalog marks as able to reason, by the model's tier ([02](02-providers-and-profiles.md) § Reasoning: a smart model low, medium for judge, plan and review; a cheap one a level more), before the A/B above has shown it costs at most 1.3×.
 - Auto staff is on by default ([04](04-commands.md) § Auto staff; `LOL_AUTO_STAFF=0` turns it off), the owner's call: in the one comparison so far it cost more and took longer than main alone, and the A/B that would settle it is owed.
@@ -75,7 +77,7 @@ Known gaps:
 - Auto staff ([04](04-commands.md)) judges by one general score, not a coding score, and only OpenRouter can be asked to keep requests from hosts that store them. Its spending limits are checked between replies, so one reply can pass them.
 - The first use of a provider without a default model picked waits for its model list, up to 5 s, and so does its first request (the list holds the context window). A git that hangs holds the first request, not the prompt, for up to 10 s, or until an Esc.
 - Kimi, MiniMax and OpenAI's Responses API are proven through OpenRouter only, not on the vendors' own hosts ([02](02-providers-and-profiles.md) § Tried on real servers).
-- OpenRouter picks the host of an open-weight model, and lol only asks for tool support and one host per session. What the same work costs there differs by up to three times: 10 loops of 12 steps on deepseek-v4.1-flash cost $0.0034 to $0.0094 each (2026-12-23), as the hosts cached 61 to 87 % of the input. Their price lists don't say that, so lol doesn't choose by them.
+- OpenRouter picks the host of an open-weight model. lol asks it to prefer the cheapest, or the fastest where you say so ([decision 031](../decisions/031-openrouter-sort.md)), and for tool support and one host per session; it names no host itself. What the same work costs there differs all the same: 10 loops of 12 steps on deepseek-v4.1-flash cost $0.0034 to $0.0094 each (2026-12-23, before lol asked for the cheapest), as the hosts cached 61 to 87 % of the input. The cheapest host can be a slow one, or serve a smaller quantization of the model; lol does not check that.
 - Tool output reaches the model's provider as it is: a command that prints a key shows it to that provider ([02](02-providers-and-profiles.md)).
 - What is typed before the prompt appears is kept, but a single line over 4,095 bytes is cut by the terminal itself. Where a background command still runs as a run starts, lol reads git before it asks the model, and an Esc takes effect only once git has answered.
 - A resize relies on the terminal wrapping long rows and keeping the cursor on its character, as tmux does ([10](10-ui.md) § Implementation): one that cuts them may lose rows of text above the prompt when made narrower. In tmux, a much narrower window can leave a copy of the prompt's old rows in the scrollback. Code is coloured by a small lexer, not a parser: keywords, strings, numbers and comments of the common languages; any other block is plain.

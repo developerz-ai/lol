@@ -2,6 +2,7 @@
 
 #include "lol/app/log.hpp"
 #include "lol/app/within.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/provider/public_doc.hpp"
 #include "lol/provider/scores.hpp"
@@ -118,9 +119,11 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
         using Op = decltype(asio::co_spawn(here, listed({}), asio::deferred));
         std::vector<Op> ops;
         std::vector<std::string> names;
+        std::vector<std::string_view> paid; // how, for models whose list does not say
         for (const auto& p : *providers) {
             if (p.profile == mine->profile) { // a work model never spends a personal account
                 names.push_back(p.name);
+                paid.push_back(provider::billing_at(p.url));
                 ops.push_back(asio::co_spawn(here, listed(p.name), asio::deferred));
             }
         }
@@ -133,9 +136,14 @@ asio::awaitable<agent::StaffPicks> AutoStaff::pick(std::string main_ref) {
             }
         }
         std::vector<agent::ServedModel> served;
+        const auto listed_main = config::listed_id(main_ref);
         for (std::size_t i = 0; i < names.size(); ++i) {
             for (auto& m : lists[i]) {
                 auto full = names[i] + "/" + m.id;
+                if (full == listed_main) {
+                    full = main_ref; // it may say which host: "…/glm-5.4:nitro"
+                }
+                m.billing = m.billing.empty() ? std::string{paid[i]} : std::move(m.billing);
                 served.push_back({.ref = std::move(full), .info = std::move(m)});
             }
         }

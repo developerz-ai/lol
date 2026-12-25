@@ -367,6 +367,24 @@ asio::awaitable<std::string> next_mail(std::shared_ptr<Mailbox> box, std::string
     co_return "nothing came";
 }
 
+using Order = boost::json::object; // what main calls `task` with
+
+// Main's calls, one after the other: each answer, once the report it brought is in.
+asio::awaitable<std::vector<std::string>>
+in_background(std::shared_ptr<Hive> hive, Rig& rig, std::vector<Order> orders) {
+    const auto box = rig.post.join("main");
+    std::vector<std::string> out;
+    for (auto& args : orders) {
+        args["background"] = true;
+        const auto said = co_await task(hive, std::move(args));
+        out.push_back(said.result.content);
+        if (!said.result.is_error) {
+            (void)co_await next_mail(box);
+        }
+    }
+    co_return out;
+}
+
 struct SpawnsAndWorktrees {
     CallOutcome spawned;
     CallOutcome reader;
@@ -2066,6 +2084,9 @@ TEST_CASE("hive: one agent alone, and nobody types: its report is the call's res
     alone.rig.provider.respond([&alone](const auto&) {
         // What the agents say to each other is no reason for a turn of main's.
         std::ignore = alone.rig.post.send("worker:a", "main", "halfway there");
+        // Nor is what a `!cmd` of the user printed: it asks for nothing.
+        std::ignore =
+            alone.rig.post.box("main")->post({.from = "user", .text = "$ ls\na.cpp", .note = true});
         return FakeProvider::Reply(say("Status: done"));
     });
     const auto out = play_main(alone.rig, alone.main_model);
@@ -2120,6 +2141,88 @@ TEST_CASE("hive: an Esc stops main and its lone agent, before and after a typed 
     // Stopped with the call still waiting, its report is the call's; else it is mail.
     CHECK(times(out.read, "cancelled before it finished") == (typed ? 0 : 1));
     CHECK(out.read.contains("started agent worker:a in the background") == typed);
+}
+
+TEST_CASE("hive: a set that others hold a part of is granted, and main and the agent are told",
+          "[agent][hive]") {
+    Rig rig;
+    rig.dir.write("docs/idea/10-ui.md", "");
+    REQUIRE(rig.ownership.claim("worker:src/ui", {"docs/idea/10-ui.md"}));
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return in_background(std::move(hive),
+                             rig,
+                             {Order{{"prompt", "x"}, {"files_owned", {"docs/**"}}},
+                              Order{{"prompt", "y"}, {"files_owned", {"docs/idea/10-ui.md"}}}});
+    });
+    // Failure first: refused, a turn of main's for each glob that only might meet another.
+    INFO(said.at(0));
+    CHECK(said.at(0).starts_with("started agent worker:docs in the background."));
+    CHECK(said.at(0).ends_with("\ndocs/idea/10-ui.md stays with worker:src/ui"));
+    CHECK(said.at(1) == "files_owned docs/idea/10-ui.md overlaps docs/idea/10-ui.md held by "
+                        "worker:src/ui; two agents never write one file");
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 1);
+    CHECK(reqs[0].system.contains("docs/** (but docs/idea/10-ui.md stays with worker:src/ui)"));
+}
+
+TEST_CASE("hive: a follow-up is told what others took of its files since", "[agent][hive]") {
+    Rig rig;
+    rig.provider.respond([&rig](const auto& req) {
+        if (req.messages.size() == 3) { // while it goes on
+            CHECK_FALSE(rig.ownership.authorize("worker:lib", "lib/a.cpp"));
+            CHECK(rig.ownership.authorize("worker:lib", "lib/b.cpp"));
+        }
+        return FakeProvider::Reply(say("Status: done"));
+    });
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> hv, Rig& r) -> asio::awaitable<std::string> {
+            (void)co_await in_background(
+                hv, r, {Order{{"prompt", "x"}, {"files_owned", {"lib/**"}}}});
+            (void)r.ownership.claim("worker:other", {"lib/a.cpp"}).value();
+            co_return (
+                co_await in_background(hv, r, {Order{{"id", "worker:lib"}, {"prompt", "more"}}}))
+                .at(0);
+        }(std::move(hive), rig);
+    });
+    INFO(said);
+    CHECK(said.ends_with("\nlib/a.cpp stays with worker:other"));
+    const auto reqs = rig.provider.requests();
+    REQUIRE(reqs.size() == 2);
+    CHECK(text_of(reqs[1].messages.back())
+              .starts_with("lol: lib/a.cpp stays with worker:other: not yours to edit.\n\nmore"));
+}
+
+TEST_CASE("hive: globs in a directory that is not there are said, and name no agent",
+          "[agent][hive]") {
+    Rig rig;
+    rig.dir.write("src/app/repl.cpp", "");
+    rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return in_background(
+            std::move(hive),
+            rig,
+            {Order{{"prompt", "x"},
+                   {"files_owned",
+                    boost::json::array{"src/commands/**",
+                                       "src/app/repl*",
+                                       "src/app/new.cpp",
+                                       "src/{app,none}/*.hpp",
+                                       "src/{no,none}/*.hpp",
+                                       "tools/new.cpp",
+                                       "**/*.md"}}},
+             Order{{"id", "worker:src/app/repl"}, {"prompt", "go on"}}, // once is enough
+             Order{{"role", "plan"}, {"prompt", "plan it"}},
+             Order{{"prompt", "y"}, {"files_owned", {"src/fresh/**"}}}});
+    });
+    INFO(said.at(0));
+    // Failure first: `worker:src/commands`, after a directory that main made up.
+    CHECK(said.at(0).starts_with("started agent worker:src/app/repl in the background."));
+    CHECK(said.at(0).ends_with(
+        "\nno such path yet: src/commands/**, src/{no,none}/*.hpp, tools/new.cpp"));
+    CHECK_FALSE(said.at(1).contains("no such path"));
+    CHECK_FALSE(said.at(2).contains("no such path")); // a plan's directory is new by design
+    CHECK(said.at(3).starts_with("started agent worker:src/fresh ")); // nothing better to say
 }
 
 TEST_CASE("hive: a fault while an agent's work is looked over is its error, not the end of lol",

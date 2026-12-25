@@ -19,7 +19,8 @@ export const HELP = `Usage: bin/test [--changed] [ctest args]
   --changed    only the modules changed against origin/main (committed or not), plus every module
                whose sources include a changed header; every fast test when a changed file
                belongs to no module (src/main.cpp, CMake, prompts/, ...); slow and e2e skipped;
-               a change no test can see (docs, bin/, scripts/) builds nothing; a changed
+               a change no test here can see (docs, bin/, scripts/, web/: bin/check <its paths>
+               runs web/'s own) builds nothing; a changed
                tests/e2e/*_test.cpp builds lol_e2e_tests and runs that file's cases (every e2e
                case but the slow ones when the e2e harness or fixtures changed)
 Builds only what the run grades: lol_tests for module labels; lol_tests and lol for the fast tests;

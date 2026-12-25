@@ -260,7 +260,8 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                     }
                 }
                 request.model = target->model;
-                request.reasoning = target->reasons ? wanted : Reasoning::off;
+                request.reasoning =
+                    target->reasons ? within(wanted, target->efforts) : Reasoning::off;
                 request.reasons = target->reasons;
                 request.thinking_form = target->thinking_form;
                 request.stands_for = target->stands_for;

@@ -4,8 +4,10 @@
 #include "lol/ui/text.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <format>
 #include <iterator>
+#include <optional>
 #include <utility>
 
 namespace lol::ui {
@@ -20,6 +22,7 @@ constexpr std::string_view kRestore = "\x1b"
                                       "8";
 constexpr std::string_view kEraseBelow = "\x1b[J";
 constexpr std::string_view kEraseLine = "\x1b[2K";
+constexpr std::string_view kEraseRight = "\x1b[K";
 constexpr std::string_view kUnder = "\r\n";
 constexpr std::string_view kAskCursor = "\x1b[6n";
 constexpr std::string_view kMarkPastes = "\x1b[?2004h";
@@ -50,6 +53,141 @@ std::string erase_up(std::size_t up) {
         out += move_rows(1) + std::string{kEraseBelow} + move_rows(-1);
     }
     return out;
+}
+
+// The attributes a character has. Only what Style paints with is told apart.
+struct Look {
+    std::size_t color = 0; // its SGR code, 0 without
+    std::size_t flags = 0; // a bit per code: bold 1, dim 2, italic 3, underline 4, strike 9
+
+    friend bool operator==(const Look&, const Look&) = default;
+
+    // Applies `ESC [ … m`; false when it is not one of Style's.
+    bool apply(std::string_view sgr) noexcept {
+        std::size_t code = 0; // `ESC [ m` is `ESC [ 0 m`
+        const auto digits = sgr.substr(2, sgr.size() - 3);
+        const auto* const first = digits.data();
+        const auto* const end = first + digits.size();
+        if (!digits.empty() && std::from_chars(first, end, code).ptr != end) {
+            return false; // several at once
+        }
+        const auto bit = [](std::size_t n) { return std::size_t{1} << n; };
+        if (code == 0) {
+            *this = {};
+        } else if ((code >= 1 && code <= 4) || code == 9) {
+            flags |= bit(code);
+        } else if (code == 22) {
+            flags &= ~(bit(1) | bit(2));
+        } else if (code == 23 || code == 24 || code == 29) {
+            flags &= ~bit(code - 20);
+        } else if (code >= 30 && code <= 37) {
+            color = code;
+        } else if (code == 39) {
+            color = 0;
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // The sequence that sets these attributes and no other.
+    [[nodiscard]] std::string sgr() const {
+        std::string out = "\x1b[0";
+        for (std::size_t code = 1; code <= 9; ++code) {
+            out += (flags >> code & 1U) != 0 ? std::format(";{}", code) : "";
+        }
+        return out + (color != 0 ? std::format(";{}m", color) : "m");
+    }
+};
+
+// A column of a row: its character, none in the second one of a wide character.
+struct Column {
+    std::string_view glyph;
+    Look look;
+
+    friend bool operator==(const Column&, const Column&) = default;
+};
+
+// `row` (escapes: only SGR) by column. nullopt when a column may not be where it is counted, as
+// terminals do not agree how wide an emoji is or a character with a mark on it, and for an SGR lol
+// does not paint with.
+std::optional<std::vector<Column>> columns_of(std::string_view row) {
+    std::vector<Column> out;
+    Look look;
+    while (!row.empty()) {
+        if (row.front() == '\x1b') {
+            const auto sgr = row.substr(0, row.find('m') + 1);
+            if (sgr.size() < 3 || !look.apply(sgr)) {
+                return std::nullopt;
+            }
+            row.remove_prefix(sgr.size());
+            continue;
+        }
+        const auto glyph = text::first_row(row.substr(0, row.find('\x1b')), 1); // its marks too
+        const auto cols = text::width(glyph);
+        const auto characters = std::ranges::count_if(
+            glyph, [](char c) { return (static_cast<unsigned char>(c) & 0xC0U) != 0x80U; });
+        if (cols == 0 || characters != 1 || static_cast<unsigned char>(glyph.front()) >= 0xF0U) {
+            return std::nullopt;
+        }
+        out.push_back({.glyph = glyph, .look = look});
+        if (cols == 2) {
+            out.push_back({.glyph = {}, .look = look});
+        }
+        row.remove_prefix(glyph.size());
+    }
+    return out;
+}
+
+// Makes `was`, which stands on row `at`, into `now`: writes the columns that differ and no other.
+std::string changed(std::string_view was, std::string_view now, std::size_t at) {
+    if (was == now) {
+        return {};
+    }
+    const auto old = columns_of(was);
+    const auto next = columns_of(now);
+    if (!old || !next) {
+        return cup(at, 1) + std::string{kEraseLine} + std::string{now};
+    }
+    std::string out;
+    const auto same = [&](std::size_t c) { return c < old->size() && (*old)[c] == (*next)[c]; };
+    for (std::size_t c = 0; c < next->size(); ++c) {
+        if (same(c)) {
+            continue;
+        }
+        out += cup(at, c + 1);
+        Look look;
+        for (; c < next->size() && (!same(c) || (*next)[c].glyph.empty()); ++c) {
+            const auto& column = (*next)[c];
+            if (column.look != look) {
+                look = column.look;
+                out += look.sgr();
+            }
+            out += column.glyph;
+        }
+        out += look == Look{} ? "" : Look{}.sgr();
+    }
+    if (next->size() < old->size()) {
+        out += cup(at, next->size() + 1) + std::string{kEraseRight};
+    }
+    return out;
+}
+
+// `row` without the blanks it ends in, those under a colour too: a copy would have them.
+std::string without_end_blanks(std::string_view row) {
+    std::string escapes;
+    while (!row.empty()) {
+        const auto escape = std::min(row.rfind('\x1b'), row.size());
+        if (row.ends_with(' ')) {
+            row.remove_suffix(1);
+        } else if (escape < row.size() && text::width(row.substr(escape)) == 0) {
+            escapes.insert(0, row.substr(escape));
+            row = row.substr(0, escape);
+        } else {
+            break;
+        }
+    }
+    return std::string{row} + escapes;
 }
 
 // Lines for the scrollback and how many rows they take. The terminal wraps the long ones itself:
@@ -106,7 +244,7 @@ std::expected<void, Error> Screen::emit(const std::string& bytes) {
 
 std::string Screen::fit_row(std::string_view row) const {
     if (text::width(row) <= options_.size.cols) {
-        return std::string{row};
+        return without_end_blanks(row);
     }
     return text::truncate(text::strip_ansi(row), options_.size.cols);
 }
@@ -159,8 +297,8 @@ Screen::Fit Screen::fit() const {
     f.block = input_active_ ? std::min(block_rows_, max_block_rows()) : 0;
     const auto fixed = (input_active_ ? 1 + f.block : 0) + 1; // prompt block, frame rule
     f.room = max_live > fixed ? max_live - fixed : 0;
-    f.frame = std::min(frame_.size(), f.room);
-    f.preview = std::min({preview_.size(), kPreviewMaxRows, f.room - f.frame});
+    f.frame = shown_frame(f.room);
+    f.preview = std::min({preview_.size(), kPreviewMaxRows, f.room - f.frame.size()});
     return f;
 }
 
@@ -169,8 +307,13 @@ std::size_t Screen::frame_room() const {
     return fit().room;
 }
 
-std::vector<std::string> Screen::shown_frame(const Fit& fit) const {
-    return {frame_.begin(), frame_.begin() + static_cast<std::ptrdiff_t>(fit.frame)};
+std::vector<std::string> Screen::shown_frame(std::size_t room) const {
+    const auto own = std::min(list_.empty() ? frame_.size() : held_, room);
+    std::vector<std::string> rows{frame_.begin(),
+                                  frame_.begin() + static_cast<std::ptrdiff_t>(own)};
+    std::ranges::move(list_.render(options_.size.cols, room - own, options_.style),
+                      std::back_inserter(rows));
+    return rows;
 }
 
 std::vector<std::string> Screen::shown_preview(const Fit& fit) const {
@@ -209,7 +352,7 @@ std::vector<std::string> Screen::live_rows(std::span<const std::string> preview,
 }
 
 std::expected<void, Error> Screen::redraw(std::span<const std::string> committed, Cursor cursor) {
-    const auto shown = fit();
+    auto shown = fit();
     const auto rows = options_.size.rows;
     const auto top = rows + 1 - std::min(rows, blank_below_ + drawn_height_); // when placed
     const auto down = std::exchange(cursor_down_, std::nullopt).value_or(cursor_down());
@@ -234,9 +377,8 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
         out += options_.links.linked(line);
         out += kUnder;
     }
-    auto frame = shown_frame(shown);
     auto preview = shown_preview(shown);
-    const auto live = live_rows(preview, shown.block, frame);
+    const auto live = live_rows(preview, shown.block, shown.frame);
     for (std::size_t i = 0; i < live.size(); ++i) {
         out += live[i];
         if (i + 1 < live.size()) {
@@ -250,7 +392,7 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
     drawn_height_ = live.size();
     drawn_block_top_ = shown.preview;
     drawn_block_ = shown.block;
-    drawn_frame_ = std::move(frame);
+    drawn_frame_ = std::move(shown.frame);
     drawn_preview_ = std::move(preview);
     layout_dirty_ = false;
 
@@ -281,21 +423,23 @@ std::expected<void, Error> Screen::redraw(std::span<const std::string> committed
 }
 
 std::expected<void, Error> Screen::update(std::span<const std::string> committed) {
-    const auto shown = fit();
+    auto shown = fit();
     const auto rows = options_.size.rows;
     const auto lines = lines_of(committed, options_.size.cols);
     // Rows above the rule: what is committed now, then the preview. What is under them moves.
     const auto was = drawn_preview_.size();
     const auto above = lines.rows + shown.preview;
-    const auto under = drawn_height_ - was;
-    if (!placed_ || layout_dirty_ || shown.frame != drawn_frame_.size() ||
-        shown.block != drawn_block_ || above + under > rows) {
+    const auto frame_was = drawn_frame_.size();
+    const auto to_frame = drawn_height_ - was - frame_was; // the prompt block and the rules
+    const auto height = above + to_frame + shown.frame.size();
+    if (!placed_ || layout_dirty_ || shown.block != drawn_block_ || height > rows) {
         return redraw(committed, input_active_ ? Cursor::keep : Cursor::end);
     }
     const auto grows = above > was ? above - was : 0;
     const auto shrinks = was > above ? was - above : 0;
-    const auto scrolls = grows > blank_below_ ? grows - blank_below_ : 0;
-    const auto top = rows + 1 - blank_below_ - drawn_height_ - scrolls;
+    const auto had = drawn_height_ + blank_below_;
+    const auto scrolls = height > had ? height - had : 0;
+    const auto top = rows + 1 - had - scrolls;
 
     std::string out;
     if (scrolls > 0) {
@@ -311,43 +455,48 @@ std::expected<void, Error> Screen::update(std::span<const std::string> committed
         return at < was ? cup(top + at, 1) + std::string{kEraseLine} : std::string{};
     };
     std::size_t at = 0;
-    for (const auto& [line, height] : lines.all) {
-        for (std::size_t i = 0; i < height; ++i) {
+    for (const auto& [line, takes] : lines.all) {
+        for (std::size_t i = 0; i < takes; ++i) {
             out += erase(at + i);
         }
         out += cup(top + at, 1);
         out += options_.links.linked(line);
-        at += height;
+        at += takes;
     }
     auto preview = shown_preview(shown);
+    const auto dimmed = [&](const std::string& row) {
+        return options_.style.paint(Tone::dim, fit_row(row));
+    };
     for (const auto& row : preview) {
-        if (at >= was || row != drawn_preview_[at]) {
-            out += erase(at) + cup(top + at, 1);
-            out += options_.style.paint(Tone::dim, fit_row(row));
-        }
+        out += at < was ? changed(dimmed(drawn_preview_[at]), dimmed(row), top + at)
+                        : cup(top + at, 1) + dimmed(row);
         ++at;
     }
-    auto frame = shown_frame(shown);
-    for (std::size_t i = 0; i < frame.size(); ++i) {
-        if (frame[i] != drawn_frame_[i]) {
-            out += cup(top + above + under - frame.size() + i, 1);
-            out += kEraseLine;
-            out += fit_row(frame[i]);
-        }
+    const auto frame_top = top + above + to_frame;
+    for (std::size_t i = 0; i < shown.frame.size(); ++i) { // a row more is blank so far
+        out += changed(
+            i < frame_was ? fit_row(drawn_frame_[i]) : "", fit_row(shown.frame[i]), frame_top + i);
+    }
+    if (const auto end = top + height; shown.frame.size() < frame_was && end <= rows) {
+        out += erase_from(end);
     }
     if (out.empty()) {
         return {};
     }
-    out = std::string{kSave} + out + std::string{kRestore} +
-          move_rows(static_cast<std::ptrdiff_t>(grows) - static_cast<std::ptrdiff_t>(scrolls) -
-                    static_cast<std::ptrdiff_t>(shrinks));
+    // The cursor goes with its row: the editor's in the input, else the last one.
+    auto moved = static_cast<std::ptrdiff_t>(grows) - static_cast<std::ptrdiff_t>(scrolls) -
+                 static_cast<std::ptrdiff_t>(shrinks);
+    if (!input_active_) {
+        moved += std::ssize(shown.frame) - static_cast<std::ptrdiff_t>(frame_was);
+    }
+    out = std::string{kSave} + out + std::string{kRestore} + move_rows(moved);
     if (options_.sync) {
         out = std::string{kSyncOn} + out + std::string{kSyncOff};
     }
-    blank_below_ = blank_below_ + scrolls + shrinks - grows;
-    drawn_height_ = preview.size() + under;
+    blank_below_ = had + scrolls - height;
+    drawn_height_ = height - lines.rows;
     drawn_block_top_ = preview.size();
-    drawn_frame_ = std::move(frame);
+    drawn_frame_ = std::move(shown.frame);
     drawn_preview_ = std::move(preview);
     return emit(out);
 }
@@ -422,13 +571,26 @@ void Screen::set_preview(std::span<const std::string> lines) {
     preview_ = std::move(rows);
 }
 
-void Screen::set_frame(std::vector<std::string> lines) {
+void Screen::set_frame(std::vector<std::string> lines, std::size_t held) {
     std::ranges::transform(lines, lines.begin(), text::printable);
     const std::scoped_lock lock{mutex_};
-    if (lines.size() != frame_.size()) {
-        layout_dirty_ = true;
-    }
     frame_ = std::move(lines);
+    held_ = std::min(held, frame_.size());
+}
+
+std::expected<void, Error> Screen::set_list(const CommandList& list) {
+    const std::scoped_lock lock{mutex_};
+    if (list == list_) {
+        return {};
+    }
+    list_ = list;
+    resized();
+    return open_ ? update({}) : std::expected<void, Error>{};
+}
+
+bool Screen::shows_list() const {
+    const std::scoped_lock lock{mutex_};
+    return !list_.empty() && fit().frame.size() > held_;
 }
 
 void Screen::set_title(std::string_view title) {
@@ -462,8 +624,9 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
         return false;
     }
     const bool moved = resized();
-    const bool pending = layout_dirty_ || shown_frame(fit()) != drawn_frame_ ||
-                         shown_preview(fit()) != drawn_preview_ || title_ != drawn_title_ ||
+    const auto shown = fit();
+    const bool pending = layout_dirty_ || shown.frame != drawn_frame_ ||
+                         shown_preview(shown) != drawn_preview_ || title_ != drawn_title_ ||
                          title_moved_;
     // A new size is drawn at once: the next one is told from what is on the screen by then.
     if (!moved && (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame))) {
@@ -540,6 +703,7 @@ std::expected<void, Error> Screen::end_input() {
     cursor_down_ = cursor_down_.value_or(cursor_down()) + 1; // the editor ended its last row
     input_active_ = false;
     input_.clear();
+    list_ = {};
     block_rows_ = 0;
     if (!open_) {
         return {};

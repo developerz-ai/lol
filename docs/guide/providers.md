@@ -7,27 +7,38 @@ lol finds the rest itself: the API format, the model names, their context size, 
 ## Pool your subscriptions and keys
 Two Claude plans, a ChatGPT plan and an API key can work as one provider. [multi-ai-router](https://github.com/developerz-ai/multi-ai-router) is a server you run yourself: you add the accounts to it once, and it gives you one address and one key. When a plan reaches its limit, the router sends the next request to another account that has the model. The logins stay on your server. Pool accounts that are yours to use that way: each plan has its own terms.
 
-**Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), create a key in its console, and run `lol init`:
+**Point lol at it.** Start the router and add your accounts ([its quick start](https://github.com/developerz-ai/multi-ai-router#-quick-start)), then give lol its address:
 ```
-provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL)
-> 7
-name > router
-url > https://router.example.com
-key (hidden) ['-' none] > $ROUTER_KEY
-✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
+$ lol connect router.example.com
+  your browser opens; sign in and approve, here or on any other machine:
+    https://router.example.com/connect?code=WDJB-MJHT
+  the page shows the code WDJB-MJHT · valid for 10 min · waiting…
+  signed in · the key works until 25 Mar 2027
+  ✓ router: 4 models (claude-opus-5-5, claude-sonnet-5-5, gpt-6.2-sol, …)
+  ✓ saved /home/me/.lol/config.toml (0600) — run `lol` in any repo
+  main model: router/claude-opus-5-5 (change it: /model)
 ```
-By hand, the same in `~/.lol/config.toml`:
+Sign in to the router, compare the code and approve: lol goes on by itself, there is nothing to paste. The link works in any browser, on your phone too, so lol can run on a remote machine that has none. The page has everything ticked and a key that lasts 90 days; you can leave out providers or accounts, or choose another time, also never. The router makes a key for this machine, and lol saves it. You can change or revoke it in the router's console.
+
+Run the same command again when the key has expired, or to choose other accounts: the provider keeps its name and gets the new key. The old key stays valid on the router until you revoke it there.
+
+A router without this sign-in, such as an older multi-ai-router, is asked for a key instead: create one in its console. To use a key of your own on any router, for example from a variable, write it by hand in `~/.lol/config.toml`:
 ```toml
 [router]
 url = "https://router.example.com"
 key = "$ROUTER_KEY"
 ```
 
-**What lol shows of the pool.** `/usage` has a line for it:
+**What lol shows of the pool.** `/usage` has it, by how each source is paid:
 ```
  account  router · pool 3/5 ready, 1 needs login
+ subscriptions
+   ChatGPT             2 of 2 ready          5h 38% used, resets 14:05 · week 61% · 1.2M tok today
+   z.ai                1 of 2 ready          1 needs login
+ API
+   OpenRouter          cooling until 13:13   $3.10 today
 ```
-In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
+How much of a plan's window is used, and what your key used today, comes from a multi-ai-router that tells it (2.99 or newer); an older one shows only which accounts are ready. `/model` has the same facts over each source's models. In a big run the status line shows it too. lol reads it in the background, every 5 minutes while it works, so no request waits for it.
 
 **When an account can't go on:**
 
@@ -52,6 +63,15 @@ In a big run the status line shows it too. lol reads it in the background, every
 export OPENROUTER_API_KEY=…
 ```
 That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude models for caching. Free models work too; when their daily limit is reached, the run waits for the next day. `/usage` shows what is left of the key's credit limit, if you gave it one: ` account  openrouter · $41.70 of $50 left`.
+
+An open model has many hosts at OpenRouter, some ten times as expensive as others. lol asks for the cheapest. For another choice, say so in `~/.lol/config.toml`:
+```toml
+[openrouter]
+url = "https://openrouter.ai/api/v1"
+key = "$OPENROUTER_API_KEY"
+sort = "throughput"      # the fastest; or "latency", "balanced" (OpenRouter's own mix), "price"
+```
+Or for one model, in words: `/model glm from openrouter, fastest`, and `cheapest` for the other way. lol then shows the model as OpenRouter writes it, `z-ai/glm-5.4:nitro` (`:floor` for the cheapest). A fast host can cost several times as much: the same small job on DeepSeek V4.1 Flash cost three times as much on the fastest (2026-12-25).
 
 ## z.ai
 ```bash
@@ -85,19 +105,16 @@ key = "$VLLM_API_KEY"   # only if the server was started with --api-key
 Start the server with tool calling on (`vllm serve <model> --enable-auto-tool-choice --tool-call-parser <parser>`), or the model can't use lol's tools. On `localhost` lol starts from the settings local servers need; on another host it learns them from the first request the server refuses.
 
 ## Several providers at once
-Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key ([switch between them](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
+Each table is a provider; a dotted name groups them into a profile (`[personal.zai]`), and a work profile never spends a personal key unless you name one of its models ([switch between them, or mix](#two-orgs-two-routers)). Which model each role runs on, and what stands in when one goes down: [Models and cost](models-and-cost.md).
 
 ## Two orgs, two routers
-You work for two orgs, and each pools its accounts behind [a router of its own](#pool-your-subscriptions-and-keys). Give each router a profile in `~/.lol/config.toml`:
-```toml
-[work.router]
-url = "https://router.work.example.com"
-key = "$WORK_ROUTER_KEY"
-
-[personal.router]
-url = "https://router.example.com"
-key = "$PERSONAL_ROUTER_KEY"
+You work for two orgs, and each pools its accounts behind [a router of its own](#pool-your-subscriptions-and-keys). Connect to each under a profile of its own:
+```bash
+lol connect router.work.example.com work
+lol connect router.example.com personal
 ```
+Each asks for one approval in the browser and nothing else. By hand it is two tables in `~/.lol/config.toml`, `[work.router]` and `[personal.router]`, each with `url` and `key`.
+
 Then say which one you are on:
 ```
 $ lol use personal
@@ -109,3 +126,9 @@ $ lol use
 It holds for every repo until the next `lol use` or `/model`. lol does not look at whose repo it is in, so switch before you start in the other org's: its code goes to the router in use. The first line of a session names it: `lol · personal.router/claude-opus-5-5 · ~/src/app`.
 
 Going back to a profile brings back the model it had when you left it with `lol use`. A profile new to `lol use` starts on its strongest coding model. `lol use p` is enough when only one profile starts with `p`. A session that is open keeps its model, and so does one you go on with (`lol -c`). For one run, name the model: `lol -m work.router/glm-5.4`.
+
+**Mix them in one task** by saying so. With your main model on `personal`:
+```
+❯ /goal build the import page, workers gpt from work
+```
+Your model plans and decides on the personal router, the workers run on the GPT models of the other one. Any words that name a model do: `gpt from work`, `work/gpt`, `work openrouter hy4 flash`. "Plan with my claude, then work with hy4 flash from work or something like that" is fine too: your Claude is the one you picked with `/model`, and when the other router lacks a model, lol takes the nearest one it has there, never one of another account. It works the same with an OpenRouter key or any other provider beside a router (`kimi k3 from openrouter`). Without such words everything stays in the profile you are on.

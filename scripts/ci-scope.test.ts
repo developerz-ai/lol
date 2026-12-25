@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { gradedBefore, outputLines, scopeHere, takenVerdict } from './ci-scope';
 import { everyLeg } from './lib/ci-scope';
 import { fakeRunner, line } from './lib/fake-runner';
-import type { Leg } from './lib/workflow';
+import type { Leg, WebLeg } from './lib/workflow';
 
 const sha = (c: string): string => c.repeat(40);
 const env = {
@@ -222,14 +222,17 @@ test('an error of its own runs every leg (fails closed), and says so', async () 
   expect(scope.why).toContain('scope failed (git exploded)');
 });
 
-test('stdout is exactly the three output lines', () => {
-  expect(outputLines(everyLeg(legs, 'x'), undefined)).toBe(
+const webLegs: WebLeg[] = [{ name: 'web-unit', part: 'unit,job' }];
+
+test('stdout is exactly the four output lines', () => {
+  expect(outputLines(everyLeg(legs, 'x'), webLegs, undefined)).toBe(
     'legs=[{"name":"clang-19","cc":"c","cxx":"c++","args":"--only asan,e2e","shard":"1/1"},' +
-      '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\nwhy=x: every leg\ntaken=\n',
+      '{"name":"gcc-14","cc":"g","cxx":"g++","args":"--only asan","shard":"1/1"}]\n' +
+      'web=[{"name":"web-unit","part":"unit,job"}]\nwhy=x: every leg\ntaken=\n',
   );
   // Taken: every leg's verdict. The lint job is none of them and runs again.
-  expect(outputLines(everyLeg(legs, 'x'), 'https://run/1')).toBe(
-    "legs=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
+  expect(outputLines(everyLeg(legs, 'x'), webLegs, 'https://run/1')).toBe(
+    "legs=[]\nweb=[]\nwhy=this tree is the one its PR's green run graded: lint only\ntaken=https://run/1\n",
   );
 });
 
@@ -240,6 +243,8 @@ test('warm: the legs with a cache that a taken verdict left out, else none', () 
   );
   const names = (out: string) =>
     (JSON.parse(/^legs=(.*)$/m.exec(out)?.[1] ?? '') as { name: string }[]).map((l) => l.name);
-  expect(names(outputLines(every, 'https://run/1', true))).toEqual(['clang-19', 'tidy-1']);
-  expect(names(outputLines(every, undefined, true))).toEqual([]); // ci.yml builds on main itself
+  const taken = outputLines(every, webLegs, 'https://run/1', true);
+  expect(names(taken)).toEqual(['clang-19', 'tidy-1']);
+  expect(taken).toContain('\nweb=[]\n');
+  expect(names(outputLines(every, webLegs, undefined, true))).toEqual([]); // ci.yml builds on main itself
 });

@@ -6,7 +6,7 @@ One record per one-way door. Format: context · decision · consequences · date
 |---|---|
 | [001](001-cpp23-single-binary.md) | C++23, one static binary |
 | [002](002-yolo-only.md) | Yolo is the only mode: no permission system |
-| [003](003-five-commands.md) | Five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`); /goal folded into /feature |
+| [003](003-five-commands.md) | Original five commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`), amended by 025 and 027 |
 | [004](004-claude-dir-is-home.md) | `.claude/` is the project dir; `~/.lol/lol.db` is the user state |
 | [005](005-linux-first.md) | Linux first; macOS after v1 (superseded by [022](022-macos-arm64.md)) |
 | [006](006-site-generator.md) | The Pages site is a dependency-free Bun script, not an Ultimate app |
@@ -28,3 +28,10 @@ One record per one-way door. Format: context · decision · consequences · date
 | [022](022-macos-arm64.md) | macOS on Apple silicon is a released platform: macOS 15 or newer, LLVM's libc++ linked in, one platform seam (`src/lol/os/`), the release signed for `ssh-keygen` too |
 | [023](023-github-action.md) | `developerz-ai/lol@v1`, a GitHub Action around `lol -p`: started only by people with write access, the label `lol` on an issue is a task; `v1` is a branch that moves after a verified release |
 | [024](024-lol-use.md) | `lol use <profile>` switches the one default model to another profile, for every repo; the repo's org decides nothing |
+| [025](025-effort.md) | Sixth command: `/effort` sets how much main and the workers think, at once and until lol exits |
+| [026](026-init-url.md) | `lol init <url>` signs in to a router with the OAuth device grant, from a machine without a browser; anywhere else it asks for a key |
+| [027](027-plain-line-is-a-message.md) | A plain line at the prompt is a message, done and answered without a judge; `/goal` and `/feature` run until the judge confirms, and so does `lol -p` |
+| [028](028-connect-and-mix.md) | `lol connect <url> [profile]` signs in to a router and asks nothing; several routers mix by words, and lol by itself never leaves the profile in use |
+| [029](029-web-and-relay.md) | lol on the web: `lol.developerz.ai` signs in and lists, a relay the user runs reaches the servers over SSH; the hub holds no key |
+| [030](030-link.md) | `LOL_LINK=<dir>`: events, state and an input FIFO beside an interactive lol, for a program that shows it elsewhere |
+| [031](031-openrouter-sort.md) | OpenRouter: `sort = "price"` by default, `throughput`, `latency` or `balanced` in `config.toml`, `cheapest` and `fastest` in words |

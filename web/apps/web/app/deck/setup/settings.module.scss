@@ -1,0 +1,168 @@
+@use '../../../shared/tokens' as t;
+
+.settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  inline-size: 100%;
+  max-inline-size: t.rem(960px);
+  padding: t.space(4) t.space(4) t.space(12);
+
+  @include t.respond-to(md) {
+    grid-template-columns: t.rem(180px) minmax(0, 1fr);
+    gap: t.space(8);
+    align-items: start;
+    padding: t.space(6) t.space(6) t.space(16);
+  }
+}
+
+.nav {
+  display: grid;
+
+  @include t.respond-down(md) {
+    // A page of one section: the way back is in the header.
+    .settings:not(.list) & {
+      display: none;
+    }
+  }
+
+  @include t.respond-to(md) {
+    margin-inline-start: calc(-1 * #{t.space(2)});
+  }
+}
+
+.link {
+  @include t.type(body);
+  @include t.focus-ring($offset: 0);
+  @include t.transition(background-color, color);
+
+  display: flex;
+  align-items: center;
+  min-block-size: t.space(8);
+  padding-inline: t.space(2);
+  border-radius: t.radius(md);
+  color: t.role('fg-muted');
+  text-decoration: none;
+
+  @media (hover: hover) {
+    &:hover {
+      background: t.role('fg', 0.07);
+      color: t.role('fg-strong');
+    }
+  }
+
+  @include t.respond-to(md) {
+    &[aria-current='page'] {
+      background: t.role('fg', 0.1);
+      color: t.role('fg-strong');
+      font-weight: t.weight(medium);
+    }
+  }
+
+  @include t.respond-down(md) {
+    @include t.type(read);
+    @include t.rule;
+
+    min-block-size: t.touch(target);
+    padding-inline: 0;
+    border-radius: 0;
+    color: t.role('fg');
+  }
+}
+
+.content {
+  min-inline-size: 0;
+
+  @include t.respond-down(md) {
+    .list & {
+      display: none;
+    }
+  }
+}
+
+.group {
+  @include t.column(t.space(3));
+
+  padding-block: t.space(5);
+
+  & + & {
+    @include t.rule(block-start);
+  }
+
+  &:first-child {
+    padding-block-start: 0;
+  }
+}
+
+.head {
+  @include t.row(t.space(3), center, space-between);
+
+  min-inline-size: 0;
+}
+
+.words {
+  display: grid;
+  min-inline-size: 0;
+}
+
+.name {
+  @include t.truncate;
+
+  margin: 0;
+  color: t.role('fg-strong');
+  font-size: inherit;
+  font-weight: t.weight(semibold);
+}
+
+.sub {
+  @include t.type(small);
+  @include t.truncate;
+
+  color: t.role('fg-muted');
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li + li {
+    @include t.rule(block-start);
+  }
+}
+
+.row {
+  @include t.row(t.space(3), center, space-between);
+
+  min-inline-size: 0;
+  padding-block: t.space(1);
+
+  .name {
+    font-weight: t.weight(medium);
+  }
+}
+
+.edit {
+  padding-block: t.space(3);
+}
+
+.address {
+  @include t.machine;
+}
+
+// Compared by eye: never cut.
+.print {
+  @include t.type(small);
+
+  color: t.role('fg-muted');
+  overflow-wrap: anywhere;
+}
+
+.me {
+  @include t.row(t.space(3), center, flex-start);
+}
+
+.avatar {
+  inline-size: t.space(8);
+  block-size: t.space(8);
+  border-radius: t.radius(full);
+}

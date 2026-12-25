@@ -66,6 +66,11 @@ stream_all(std::string_view doc, std::size_t chunk, std::size_t width, Style sty
     return out;
 }
 
+// The rows of `doc` on a terminal of `cols` columns.
+V rows(std::string_view doc, std::size_t cols) {
+    return test::rows_of(render_markdown(doc, cols, Style{}), cols);
+}
+
 } // namespace
 
 TEST_CASE("ui markdown: escapes in model text never reach the terminal", "[ui]") {
@@ -89,7 +94,7 @@ TEST_CASE("ui markdown: entities and links cannot smuggle control bytes", "[ui]"
 TEST_CASE("ui markdown: no text can hide the order it is in", "[ui]") {
     CHECK(render_markdown("run `a\u202eb` &#8238;c [x](http://e.com/\u2066y)\n", 80, Style{}) ==
           V{"run a\ufffdb \ufffdc x (http://e.com/\ufffdy)"});
-    CHECK(render_markdown("```\nif (a\u2067) {\n```\n", 80, Style{}) == V{"  if (a\ufffd) {"});
+    CHECK(render_markdown("```\nif (a\u2067) {\n```\n", 80, Style{}) == V{"if (a\ufffd) {"});
 }
 
 TEST_CASE("ui markdown: a word wider than the row stays whole, for the terminal to wrap", "[ui]") {
@@ -97,8 +102,13 @@ TEST_CASE("ui markdown: a word wider than the row stays whole, for the terminal 
     for (const auto& style : {Style{}, Style{.color = true}}) {
         auto lines = render_markdown("see `" + url + "` now\nand `" + url + "`\n- x\n", 30, style);
         std::ranges::transform(lines, lines.begin(), text::strip_ansi);
-        // One line, so a click or a copy gets all of it; nothing else shares its rows.
-        CHECK(lines == V{"see", url, "now", "and", url, "", "• x"});
+        // In one piece, so a click or a copy gets all of it; nothing else shares its rows.
+        const auto alone = [](std::string_view word) {
+            return std::string{word} + std::string(30 - (word.size() % 30), ' ');
+        };
+        REQUIRE(url.size() ==
+                90); // the last of its rows is full: the blank after it opens the next
+        CHECK(lines == V{alone("see") + url + " now", alone("and") + url, "", "• x"});
     }
 }
 
@@ -109,12 +119,30 @@ TEST_CASE("ui markdown: a line break the model wrote is one, and labels keep the
                           Style{}) ==
           V{"The average is 0.", "", "Root cause: a", "Changed:   b", "Verified:  c"});
     // A long one goes on under its text.
-    CHECK(render_markdown(
-              "Changed:  src/a.cpp, src/b.cpp, src/c.cpp\nNext:     nothing\n", 31, Style{}) ==
-          V{"Changed:  src/a.cpp, src/b.cpp,", "          src/c.cpp", "Next:     nothing"});
+    CHECK(rows("Changed:  src/a.cpp, src/b.cpp, src/c.cpp\nNext:     nothing\n", 32) ==
+          V{"Changed:  src/a.cpp, src/b.cpp, ↩", "          src/c.cpp", "Next:     nothing"});
     // A paragraph of one line has no labels, whatever its first word ends with.
-    CHECK(render_markdown("Note: this is just some prose\n", 16, Style{}) ==
-          V{"Note: this is", "just some prose"});
+    CHECK(rows("Note: this is just some prose\n", 16) == V{"Note: this is ↩", "just some prose"});
+}
+
+TEST_CASE("ui markdown: a sentence is one line to copy, whatever rows it takes", "[ui]") {
+    // Each row but the last goes on to the window's edge, with a blank before the next word.
+    CHECK(render_markdown("one two three four\n", 10, Style{}) == V{"one two   three     four"});
+    CHECK(render_markdown("0123 56789 1\n", 10, Style{}) == V{"0123      56789 1"}); // not `56789`
+    CHECK(render_markdown("# one two three\n", 10, Style{}) == V{"one two   three"});
+    // A list item hangs under its text: blanks again, no line break.
+    CHECK(rows("- one two three four five\n  1. six seven eight\n", 20) ==
+          V{"• one two three ↩", "  four five", "  1. six seven ↩", "     eight"});
+    // The model's own breaks stay, and so do its paragraphs.
+    CHECK(rows("one two three  \nfour\n\nfive\n", 10) ==
+          V{"one two ↩", "three", "four", "", "five"});
+    // The blanks that fill a row have no colour, no line under them.
+    CHECK(render_markdown("**one two three**\n", 10, Style{.color = true}) ==
+          V{"\x1b[1mone two\x1b[0m   \x1b[1mthree\x1b[0m"});
+    // A quote's bar would be copied into the middle of the sentence: there the rows are lines.
+    CHECK(
+        render_markdown("> one two three four five\n>\n> - six seven eight nine\n", 20, Style{}) ==
+        V{"│ one two three four", "│ five", "│ • six seven eight", "│   nine"});
 }
 
 TEST_CASE("ui markdown: empty input renders nothing", "[ui]") {
@@ -129,14 +157,16 @@ TEST_CASE("ui markdown: golden render at 100 and 60 columns, plain and coloured"
     std::string color;
     for (const std::size_t w : {100UZ, 60UZ}) {
         const auto p = render_markdown(kDoc, w, Style{});
-        for (const auto& l : p) {
-            if (!l.starts_with("  int main")) {
-                CHECK(text::width(l) <= w);
+        for (const auto& l : p) { // every row but a line's last ends in the last column
+            for (const auto& row : text::split_cols(l, w)) {
+                CHECK((l.ends_with(row) || (text::width(row) == w && row.ends_with(' '))));
             }
         }
-        plain += std::format("width {}\n{}", w, test::joined(p));
+        plain += std::format("width {}\n{}", w, test::joined(test::rows_of(p, w)));
         color += std::format(
-            "width {}\n{}", w, test::joined(render_markdown(kDoc, w, Style{.color = true})));
+            "width {}\n{}",
+            w,
+            test::joined(test::rows_of(render_markdown(kDoc, w, Style{.color = true}), w)));
     }
     test::check_golden("markdown_plain", plain);
     test::check_golden("markdown_color", color);
@@ -157,15 +187,15 @@ TEST_CASE("ui markdown: a table too wide for the row wraps its cells in their co
             "                   │ early              │",
             "store              │ One lock           │ WAL mode"});
     // Too narrow for columns: a record per row, its cells named, on one line when they fit.
-    CHECK(render_markdown(kTable, 30, Style{}) == V{"src/net/client.cpp",
-                                                    "  Finding: A POST is sent",
-                                                    "  twice when the server closes",
-                                                    "  early",
-                                                    "  Fix: Send an idempotency key",
-                                                    "store",
-                                                    "  Finding: One lock",
-                                                    "  Fix: WAL mode"});
-    CHECK(render_markdown(kTable, 36, Style{}).back() == "  Finding: One lock · Fix: WAL mode");
+    CHECK(rows(kTable, 31) == V{"src/net/client.cpp",
+                                "  Finding: A POST is sent ↩",
+                                "  twice when the server closes ↩",
+                                "  early",
+                                "  Fix: Send an idempotency key",
+                                "store",
+                                "  Finding: One lock",
+                                "  Fix: WAL mode"});
+    CHECK(render_markdown(kTable, 37, Style{}).back() == "  Finding: One lock · Fix: WAL mode");
     // A path gets the room before the sentence does; one too long even so breaks between its parts.
     CHECK(render_markdown("| file | what it is about |\n|---|---|\n"
                           "| docs/idea/06-worktrees-and-queues.md | one sentence of some length, "
@@ -193,10 +223,7 @@ TEST_CASE("ui markdown: a table too wide for the row wraps its cells in their co
               std::string_view{"| 模型 | 说明 |\n|:-:|--:|\n| 快 | 每秒处理的数量比以前多三倍 |\n"},
               std::string_view{"| n |\n|---|\n| 1 |\n"},
               std::string_view{"| only | a header |\n|---|---|\n"}}) {
-            const auto lines = render_markdown(table, w, Style{});
-            for (const auto& l : lines) {
-                CHECK(text::width(l) <= w);
-            }
+            const auto lines = test::rows_of(render_markdown(table, w, Style{}), w);
             golden += test::joined(lines) + "\n";
         }
     }
@@ -212,8 +239,8 @@ TEST_CASE("ui markdown: a table cuts no name in the middle, it turns into record
                                                    "Stream │ src/lol/provider/",
                                                    "       │ openai_chat_stream.cpp"});
     // Here that part has none.
-    CHECK(render_markdown(table, 28, Style{}) ==
-          V{"Stream", "  Where:", "  src/lol/provider/openai_chat_stream.cpp"});
+    CHECK(rows(table, 28) ==
+          V{"Stream", "  Where: ↩", "  src/lol/provider/openai_ch ↩", "at_stream.cpp"});
     // A name whose style changes on the way is one name.
     for (const auto* const name : {"`stream`ReaderFactory", "stream**Reader**Factory"}) {
         std::string shown;
@@ -275,7 +302,7 @@ TEST_CASE("ui markdown: code keeps its blanks, in a block, a sentence and a tabl
             return lines;
         };
         CHECK(show("```sh\ncat <<E\ntwo  \n   \n\nE\n```\n") ==
-              V{"  cat <<E", "  two  ", "     ", "", "  E"});
+              V{"cat <<E", "two  ", "   ", "", "E"});
         CHECK(show("Set `a  b` and `c  ` now\n") == V{"Set a  b and c   now"});
         CHECK(show("| k | v |\n|---|---|\n| `a  b` | `c   d  ` |\n") ==
               V{"k    │ v", "─────┼────────", "a  b │ c   d  "});
@@ -289,21 +316,43 @@ TEST_CASE("ui markdown: code keeps its blanks, in a block, a sentence and a tabl
                                       "ls     -l     --sort=si │ some",
                                       "ze --reverse            │"});
     // No room for columns: a record.
-    CHECK(render_markdown("| key | value |\n|---|---|\n| `a  b` | `c   d` some more words |\n",
-                          14,
-                          Style{}) == V{"a  b", "  value: c   d", "  some more", "  words"});
+    CHECK(rows("| key | value |\n|---|---|\n| `a  b` | `c   d` some more words |\n", 14) ==
+          V{"a  b", "  value: ↩", "  c   d some ↩", "  more words"});
 }
 
 TEST_CASE("ui markdown: a code block shows line by line, not when it closes", "[ui]") {
     MarkdownStream stream{80, Style{.color = true}};
     CHECK(stream.feed("Look:\n```cpp\nint") == V{"Look:"});
-    CHECK(stream.pending() == "  int"); // previewed where it will be
-    CHECK(stream.feed(" x;\n/* a\n") == V{"", "  \x1b[35mint\x1b[39m x;", "  \x1b[2m/* a\x1b[22m"});
-    CHECK(stream.pending() == "  ");
-    CHECK(stream.feed("b */ y;\n``") == V{"  \x1b[2mb */\x1b[22m y;"}); // the comment goes on
+    CHECK(stream.pending() == "int"); // previewed where it will be
+    CHECK(stream.feed(" x;\n/* a\n") == V{"", "\x1b[35mint\x1b[39m x;", "\x1b[2m/* a\x1b[22m"});
+    CHECK(stream.pending().empty());
+    CHECK(stream.feed("b */ y;\n``") == V{"\x1b[2mb */\x1b[22m y;"}); // the comment goes on
     CHECK(stream.feed("`\nAfter").empty());
     CHECK(stream.pending() == "After");
     CHECK(stream.finish() == V{"", "After"});
+}
+
+TEST_CASE("ui markdown: code stands at the margin, in a list too: a copy is the code", "[ui]") {
+    // Blank rows tell it from the text around it, as nothing before a line may.
+    CHECK(render_markdown("1. Clone it:\n   ```sh\n   git clone x\n     cd x\n   ```\n   Then:\n"
+                          "2. Build it:\n\n   ```\n   make\n   ```\n\nDone.\n",
+                          80,
+                          Style{}) == V{"1. Clone it:",
+                                        "",
+                                        "git clone x",
+                                        "  cd x",
+                                        "",
+                                        "   Then:",
+                                        "2. Build it:",
+                                        "",
+                                        "make",
+                                        "",
+                                        "Done."});
+    // An item that starts with it keeps its mark.
+    CHECK(render_markdown("- ```\n  a\n\n  b\n  ```\n- c\n", 80, Style{}) ==
+          V{"•", "", "a", "", "b", "", "• c"});
+    // A quoted one has the bar of its quote.
+    CHECK(render_markdown("> ```\n> a\n> ```\n> b\n", 80, Style{}) == V{"│ a", "│ b"});
 }
 
 TEST_CASE("ui markdown: a fence that is not one, not at the margin or never closed", "[ui]") {
@@ -357,7 +406,7 @@ TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui
         lines += stream.feed("\n").size();
     }
     CHECK(lines == 20'000);
-    CHECK(held == 23);
+    CHECK(held == 21);
 }
 
 TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]") {

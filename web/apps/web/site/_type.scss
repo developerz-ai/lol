@@ -1,0 +1,8 @@
+// The one large size there is: the deck's steps are an instrument's, and end where this begins.
+@use '../shared/tokens' as t;
+
+@mixin headline {
+  font-size: clamp(2.25rem, 1.1rem + 4vw, 4rem);
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+}

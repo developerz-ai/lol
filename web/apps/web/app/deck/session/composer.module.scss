@@ -1,0 +1,224 @@
+@use '../../../shared/tokens' as t;
+
+.composer {
+  @include t.safe-area-padding(block-end, t.space(3));
+
+  flex: none;
+  inline-size: 100%;
+  max-inline-size: calc(68ch + 2 * #{t.space(6)});
+  margin-inline: auto;
+  padding-inline: t.space(6);
+  font-size: t.rem(16px);
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(2);
+    padding-block-end: max(#{t.space(2)}, #{t.safe-area-inset(block-end)});
+  }
+}
+
+.box {
+  @include t.transition(border-color);
+
+  position: relative;
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('bg');
+
+  &:hover {
+    border-color: t.role('fg-muted');
+  }
+
+  // The field has no edge of its own: the ring goes round what belongs to it.
+  &:has(.field:focus-visible) {
+    border-color: t.role('focus');
+    outline: t.stroke(hairline) solid t.role('focus');
+  }
+}
+
+.field {
+  @include t.type(read);
+
+  display: block;
+  inline-size: 100%;
+  min-block-size: t.rem(44px);
+  max-block-size: 40dvh;
+  padding-block: t.rem(10px) t.space(1);
+  padding-inline: t.space(3);
+  border: 0;
+  background: none;
+  color: t.role('fg-strong');
+  font-family: inherit;
+  resize: none;
+  field-sizing: content;
+
+  &::placeholder {
+    color: t.role('fg-muted');
+    opacity: 1;
+  }
+
+  &:focus-visible {
+    outline: none;
+  }
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  padding: t.space(1);
+}
+
+.as {
+  display: flex;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.way {
+  @include t.type(small);
+  @include t.focus-ring;
+  @include t.transition(background-color, color);
+
+  min-block-size: t.rem(26px);
+  padding-inline: t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  cursor: pointer;
+
+  &[aria-pressed='true'] {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-strong');
+    font-weight: t.weight(medium);
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.rem(36px);
+    padding-inline: t.space(3);
+  }
+}
+
+.hint {
+  @include t.type(small);
+  @include t.truncate;
+
+  flex: 1;
+  color: t.role('fg-muted');
+
+  // The words in the field say it on a phone; two buttons and a hint do not fit.
+  @include t.respond-down(sm) {
+    .bar:has(.as) & {
+      visibility: hidden;
+    }
+  }
+}
+
+.stop {
+  @include t.type(small);
+  @include t.focus-ring;
+  @include t.transition(background-color, border-color);
+
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: t.space(1);
+  min-block-size: t.space(8);
+  padding-inline: t.space(2);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(md);
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  font-weight: t.weight(medium);
+  cursor: pointer;
+
+  > svg {
+    font-size: t.rem(12px);
+    fill: currentcolor;
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      border-color: t.role('fg-muted');
+      background: t.role('bg-soft');
+      color: t.role('fg-strong');
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.rem(40px);
+    padding-inline: t.space(3);
+  }
+}
+
+.send {
+  @include t.focus-ring;
+  @include t.transition(background-color, opacity);
+
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  inline-size: t.space(8);
+  block-size: t.space(8);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(md);
+  background: t.role('accent');
+  color: t.role('accent-fg');
+  font-size: t.rem(18px);
+  cursor: pointer;
+
+  &:disabled {
+    background: t.role('fg', 0.1);
+    color: t.role('fg-muted');
+    cursor: default;
+  }
+
+  @media (hover: hover) {
+    &:hover:not(:disabled) {
+      background: t.role('accent-strong');
+      color: t.role('accent-fg');
+    }
+  }
+
+  @media (pointer: coarse) {
+    inline-size: t.rem(40px);
+    block-size: t.rem(40px);
+  }
+}
+
+.files {
+  @include t.type(small);
+
+  display: flex;
+  flex-wrap: wrap;
+  gap: t.space(1) t.space(2);
+  margin: 0;
+  padding: t.space(2);
+  padding-block-end: 0;
+  list-style: none;
+}
+
+.file {
+  @include t.figures;
+
+  display: flex;
+  align-items: center;
+  max-inline-size: 100%;
+  padding-inline-start: t.space(2);
+  border-radius: t.radius(md);
+  background: t.role('bg-soft');
+
+  &.bad {
+    background: t.role('danger-soft');
+    color: t.role('danger');
+  }
+}
+
+.fileName {
+  @include t.truncate;
+}

@@ -1,0 +1,65 @@
+# 19 — lol on the web: every server, one page
+
+`lol.developerz.ai` shows every server you work on, what lol does on each, and lets you start, steer and close work from a browser or a phone. It replaces a window per server: one terminal for the agent, one for `htop`, one for `df -h`. [Decision 029](../decisions/029-web-and-relay.md) says why this exists beside "the window is the dashboard" ([18](18-fleet.md)).
+
+## Three parts
+| Part | Is | Holds |
+|---|---|---|
+| **Hub** (`web/apps/web`, `lol.developerz.ai`) | sign-in with GitHub, the pages, the list of a user's relays, push messages | GitHub id, login, name, avatar; relay addresses; push subscriptions. **No key, no server address, no code** |
+| **Relay** (`web/packages/relay`, image `ghcr.io/developerz-ai/lol-relay`) | one container a person or a team runs; keeps an SSH connection to each server and speaks one WebSocket to the browser | per member: SSH key, provider keys (both encrypted at rest), the list of servers |
+| **Box** (any Linux server with SSH) | where lol works, in tmux, under `~/workspace/<org>/<repo>` | the code, the sessions, `~/.lol/` |
+
+The browser talks to the relay directly, so terminals and agent text never pass the hub. Nothing but lol and tmux is installed on a box: the relay runs its scripts over SSH and leaves no daemon.
+
+## Signing in and trust
+- GitHub, no organisations, no roles. A session lasts 90 days from its last use. The numeric GitHub id is the only identity: no mail address is asked for or stored, and the GitHub App has no permission.
+- The hub signs a short token (Ed25519, 1 hour) naming the GitHub user and **one** relay as audience. A relay checks it against the hub's public key (`/.well-known/jwks.json`) and its own address, so a token given to one relay is refused by every other.
+- The hub signs a second kind, the notify token: 90 days, for one user and one relay. It opens nothing on a relay. The relay sends it back with `POST /api/notify` to reach that user's devices, and it is dead as soon as the user takes the relay off their list. A signing key that is replaced therefore stays published for 90 days.
+- A relay has a password. Who knows it can join, once; after that the sign-in is enough. The join link, `/deck#/join/<address>~<password>`, carries it in the URL fragment, which no server sees.
+- Every place of the page is in the fragment (`/deck#/session/<relay>/<session>`): one static page, kept on the device, and the hub never learns which server or session somebody looks at.
+- A member sees and reaches **only their own** boxes, sessions, keys and providers. Every request is answered from the member's own rows.
+
+## A relay in one line
+```
+curl -fsSL https://lol.developerz.ai/relay.sh | sh
+```
+installs Docker where there is none, starts the container with `--restart unless-stopped` and a volume, and prints the join link. TLS is the container's own, from Let's Encrypt: for `RELAY_HOST`, or without one for the public address under `sslip.io`, else under `nip.io`, else for the bare address (a certificate of six days, renewed by itself); the first that works is kept. Behind an ingress `RELAY_TLS=off` serves plain HTTP.
+
+## A box
+Added with an address (`root@203.0.113.7`, several lines at once). The relay signs in with the member's key, or once with a password, which puts the key there and is then forgotten. Then, each step shown and each safe to run again:
+
+| Step | Does |
+|---|---|
+| system | tmux, git, curl, ripgrep, gh where missing (needs sudo; without it, says so and goes on) |
+| memory | swap where there is none, earlyoom, sshd and tmux kept out of the OOM killer's reach |
+| lol | installs or updates lol |
+| providers | writes the member's providers into `~/.lol/config.toml`, between two marks, everything else left alone |
+| github | `gh` signed in: from another box of the same member, or by a code the page shows |
+| workspace | `~/workspace` |
+
+## Work
+A **session** is a lol or a plain shell in its own tmux window on a socket of its own (`tmux -L lol`), so it outlives the browser, the relay and the network. Two tasks run on a box at a time by default (`limit`): a server is out of CPU and memory long before a model is out of tokens. The next one waits in the box's queue and starts by itself.
+
+- **New task**: box, folder (`~/workspace/*/*`, latest first, or `org/repo` to clone), what to do. It is a `/goal` unless you say "just a message".
+- **Session page**: the agent (its words, its tool calls folded, the questions it asks as buttons, the report at the end) and the terminal are two views of the same lol, both live ([15 § 14](15-contracts.md)). More shells open beside it.
+- **Done**: the report, the pull requests, and two buttons: **New task here** (`/clear`, same folder) and **Close**.
+- lol that died with its server (a reboot, the OOM killer) with work left goes on by itself, `lol --resume=id:<n>`, at most three times.
+
+## Bird's-eye view
+One row per box: CPU, memory, disk, and under it each session with its repo, its goal in a line, how far it is and how long it still takes. Percent is time done of time expected, `elapsed ÷ (elapsed + ETA)`; without an ETA it is the todo list's. **Yellow means it needs you**: a question, a finished run you have not looked at, a blocked one. Nothing else is yellow. A push message says the same when the page is closed.
+
+## Care of the box
+Whoever brings a server mostly does not watch it. The relay does:
+
+| Sees | Does |
+|---|---|
+| disk over 80 % | warns, with what can be freed and how much |
+| disk over 90 % | offers to free package caches, dangling images, build cache unused for a week, old browsers, journals and crash dumps; nothing goes by itself yet (`AUTO_CLEAN`). Never a file of a repo, a volume, a tagged image |
+| memory | each session runs in a cgroup of its own with a ceiling below the machine's, so a runaway test dies and not the server |
+| load | tells it; the queue already keeps a third task away |
+
+## Files, git, code
+Not on the first screen. The page shows results: pull requests, todo list, report. A terminal is one tap away for the rest.
+
+## Limits
+What is not built or not met stands in [00 § Limits](00-thesis.md#limits).
