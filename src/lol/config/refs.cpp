@@ -4,8 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <format>
+#include <functional>
+#include <iterator>
+#include <optional>
 #include <ranges>
+#include <utility>
 
 namespace lol::config {
 
@@ -70,20 +76,29 @@ std::string_view trim(std::string_view s) {
     return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-// Splits "<name> from <words>" at the last " from ".
+// Splits "<name> from <words>" at the first " from ", " on " or " via ": "gpt from chatgpt on
+// work".
 std::pair<std::string_view, std::string_view> split_from(std::string_view query) {
     const auto lowered = lowercase(query);
-    const auto at = lowered.rfind(" from ");
+    std::size_t at = std::string::npos;
+    std::size_t end = 0;
+    for (const std::string_view word : {" from ", " on ", " via "}) {
+        if (const auto found = lowered.find(word); found < at) {
+            at = found;
+            end = found + word.size();
+        }
+    }
     if (at == std::string::npos) {
         return {query, {}};
     }
-    return {trim(query.substr(0, at)), trim(query.substr(at + 6))};
+    return {trim(query.substr(0, at)), trim(query.substr(end))};
 }
 
-// The words after "from", compacted, without articles: "the router's openrouter" → router,
-// openrouter.
+// The words after "from", compacted, without articles and further ones of its kind: "the router's
+// openrouter" → router, openrouter.
 std::vector<std::string> narrowing_words(std::string_view from) {
-    static constexpr std::array<std::string_view, 5> kArticles{"the", "a", "an", "my", "our"};
+    static constexpr std::array<std::string_view, 8> kSmall{
+        "the", "a", "an", "my", "our", "from", "on", "via"};
     std::vector<std::string> out;
     for (auto&& part : std::views::split(from, ' ')) {
         std::string_view word{part.begin(), part.end()};
@@ -94,7 +109,7 @@ std::vector<std::string> narrowing_words(std::string_view from) {
             }
         }
         auto compacted = compact(word);
-        if (!compacted.empty() && std::ranges::find(kArticles, compacted) == kArticles.end()) {
+        if (!compacted.empty() && !std::ranges::contains(kSmall, compacted)) {
             out.push_back(std::move(compacted));
         }
     }
@@ -113,10 +128,16 @@ std::string_view host_of(std::string_view url) {
     return url;
 }
 
+// As people type it, and `lol use` shows it.
+std::string_view profile_of(const CatalogProvider& provider) {
+    return provider.profile.empty() ? "default" : std::string_view{provider.profile};
+}
+
 // What a "from" word can name about a provider: its name segments, host labels and registrable
 // domain ("api.z.ai" → "zai").
 std::vector<std::string> provider_terms(const CatalogProvider& provider) {
-    std::vector<std::string> terms;
+    std::vector<std::string> terms{
+        compact(profile_of(provider)), compact(provider.name), compact(host_of(provider.url))};
     for (auto&& part : std::views::split(std::string_view{provider.name}, '.')) {
         terms.push_back(compact(std::string_view{part.begin(), part.end()}));
     }
@@ -142,21 +163,71 @@ std::vector<std::string> id_prefix_terms(std::string_view id) {
     return terms;
 }
 
+// `word` is the model's vendor, or whose account serves it.
+bool names_account(std::string_view word, const CatalogModel& model) {
+    return std::ranges::contains(id_prefix_terms(model.id), word) ||
+           std::ranges::contains(model.sold_as, word, compact);
+}
+
+// What `word` may say of a model beside its id: that, or a part of its provider's name.
+bool names_seller(std::string_view word,
+                  const CatalogProvider& provider,
+                  const CatalogModel& model) {
+    for (auto&& part : std::views::split(std::string_view{provider.name}, '.')) {
+        if (compact(std::string_view{part.begin(), part.end()}) == word) {
+            return true;
+        }
+    }
+    return names_account(word, model);
+}
+
+// `name` without the words that names_seller() takes for this model: "work openrouter hy 4 flash" →
+// "hy4flash". Empty when there are none, or nothing is left that tells one model from another.
+std::string
+without_seller(std::string_view name, const CatalogProvider& provider, const CatalogModel& model) {
+    std::string left;
+    bool named = false;
+    for (const auto& word : tokens(name)) {
+        const bool seller = names_seller(word, provider, model);
+        named = named || seller;
+        left += seller ? std::string{} : word;
+    }
+    return named && left.size() > 1 ? left : std::string{};
+}
+
+// `word` is the provider's profile, or its whole name: whoever says it means no other account.
+bool is_place(std::string_view word, const CatalogProvider& provider) {
+    return compact(profile_of(provider)) == word || compact(provider.name) == word;
+}
+
+// Nothing in `words` names a place that `model` of `provider` is not from. `openrouter` can be
+// both, a provider and whose account a gateway's model is.
+bool from_there(const std::vector<std::string>& words,
+                std::span<const CatalogProvider> catalog,
+                const CatalogProvider& provider,
+                const CatalogModel& model) {
+    return std::ranges::all_of(words, [&](const std::string& word) {
+        return is_place(word, provider) || names_seller(word, provider, model) ||
+               std::ranges::none_of(catalog, [&](const auto& p) { return is_place(word, p); });
+    });
+}
+
 struct Candidate {
     const CatalogProvider* provider;
     const CatalogModel* model;
     std::size_t order; // position in the catalog
 };
 
-// Each "from" word scores 2 when it names the provider itself and 1 when it names the id's
-// prefix: "from z.ai" prefers provider `zai` over a router's `zai/…` id; "the router's
-// openrouter" prefers the router's `openrouter/…` ids over OpenRouter itself.
+// Each "from" word scores 2 when it names the provider itself, or the account behind a gateway,
+// and 1 when it names the id's prefix: "from z.ai" prefers provider `zai` over a router's `zai/…`
+// id; "the router's openrouter" prefers the router's `openrouter/…` ids over OpenRouter itself.
 std::size_t narrowing_score(const Candidate& c, const std::vector<std::string>& words) {
     const auto own = provider_terms(*c.provider);
     const auto prefix = id_prefix_terms(c.model->id);
     std::size_t score = 0;
     for (const auto& word : words) {
-        if (std::ranges::find(own, word) != own.end()) {
+        if (std::ranges::find(own, word) != own.end() ||
+            std::ranges::contains(c.model->sold_as, word, compact)) {
             score += 2;
         } else if (std::ranges::find(prefix, word) != prefix.end()) {
             score += 1;
@@ -212,22 +283,35 @@ std::vector<std::int64_t> version_of(std::string_view id) {
     return out;
 }
 
-using Match = bool (*)(std::string_view name, std::string_view id);
+using Match = bool (*)(std::string_view name,
+                       const CatalogProvider& provider,
+                       const CatalogModel& model);
 
-bool exact_id(std::string_view name, std::string_view id) {
-    return iequals(name, id);
+bool exact_id(std::string_view name,
+              const CatalogProvider& /*provider*/,
+              const CatalogModel& model) {
+    return iequals(name, model.id);
 }
 
-bool path_suffix(std::string_view name, std::string_view id) {
+bool path_suffix(std::string_view name,
+                 const CatalogProvider& /*provider*/,
+                 const CatalogModel& model) {
+    const std::string_view id = model.id;
     return id.size() > name.size() && id.at(id.size() - name.size() - 1) == '/' &&
            iequals(id.substr(id.size() - name.size()), name);
 }
 
 // The whole id, or its end after a slash, spelled another way: "zai/glm-4.6" → "z-ai/glm-4.6", and
 // never "z-ai/glm-4.6v", which only starts the same.
-bool same_letters(std::string_view name, std::string_view id) {
+// Who sells it may be named beside it: "openrouter hy4 flash" → "tencent/hy4-flash", never the
+// newer "tencent/hy4.1-flash".
+bool same_letters(std::string_view name,
+                  const CatalogProvider& provider,
+                  const CatalogModel& model) {
     const auto wanted = compact(name);
-    while (compact(id) != wanted) {
+    const auto alone = without_seller(name, provider, model);
+    std::string_view id = model.id;
+    while (compact(id) != wanted && (alone.empty() || compact(id) != alone)) {
         const auto slash = id.find('/');
         if (slash == std::string_view::npos) {
             return false;
@@ -237,13 +321,16 @@ bool same_letters(std::string_view name, std::string_view id) {
     return true;
 }
 
-// Every word of the name is a token of the id, or its vendor's name: "kimi k3" →
-// "moonshotai/kimi-k3", "glm/zai" → "z-ai/glm-5.4". Numbers in a row are one version: "opus 5.5" is
-// not "claude-opus-5.6".
-bool all_tokens(std::string_view name, std::string_view id) {
-    const auto have = tokens(id);
-    const auto vendor = id_prefix_terms(id);
+// Every word of the name is a token of the id, or names who sells it: "kimi k3" →
+// "moonshotai/kimi-k3", "glm/zai" → "z-ai/glm-5.4", "chatgpt". Numbers in a row are one version:
+// "opus 5.5" is not "claude-opus-5.6".
+bool all_tokens(std::string_view name, const CatalogProvider& provider, const CatalogModel& model) {
+    if (std::ranges::contains(model.sold_as, compact(name), compact)) { // "z.ai" is two tokens
+        return true;
+    }
+    const auto have = tokens(model.id);
     const auto wanted = tokens(name);
+    bool of_the_model = false; // a provider's name alone would be every model it has
     // "k3.1" is k3, 1: one version. "70b" is a size and "0731" a date, wherever they stand.
     const auto goes_on = [](const std::string& t) {
         return is_digit(t.front()) && t.back() != 'b' && std::ranges::count_if(t, is_digit) < 3;
@@ -252,18 +339,28 @@ bool all_tokens(std::string_view name, std::string_view id) {
         const bool version = std::ranges::any_of(*at, is_digit) && at->back() != 'b';
         const auto end =
             version ? std::find_if_not(std::next(at), wanted.end(), goes_on) : std::next(at);
-        if (std::search(have.begin(), have.end(), at, end) == have.end() &&
-            !std::ranges::contains(vendor, *at)) {
+        const bool in_id = std::search(have.begin(), have.end(), at, end) != have.end();
+        if (!in_id && !names_seller(*at, provider, model)) {
             return false;
         }
+        of_the_model = of_the_model || in_id || names_account(*at, model);
         at = end;
     }
-    return true;
+    return of_the_model;
 }
 
 // The name's letters and digits are a run of the id's: "opus5" → "claude-opus-5-5".
-bool compact_run(std::string_view name, std::string_view id) {
-    return compact(id).contains(compact(name));
+bool compact_run(std::string_view name,
+                 const CatalogProvider& provider,
+                 const CatalogModel& model) {
+    const auto id = compact(model.id);
+    const auto alone = without_seller(name, provider, model);
+    return id.contains(compact(name)) || (!alone.empty() && id.contains(alone));
+}
+
+// The letters of a word that may go on with a version: "hy4" → "hy".
+std::string_view stem(std::string_view word) {
+    return word.substr(0, std::min(word.find_first_of("0123456789"), word.size()));
 }
 
 Error no_match(std::string_view what) {
@@ -272,7 +369,13 @@ Error no_match(std::string_view what) {
                  .fix = "lol models"};
 }
 
-Resolution pick(std::vector<Candidate> candidates, std::string_view default_profile) {
+Resolution
+pick(std::vector<Candidate> candidates, std::string_view default_profile, std::string_view in_use) {
+    for (const auto& c : candidates) {
+        if (Resolution r{.provider = c.provider->name, .model = c.model->id}; r.ref() == in_use) {
+            return r;
+        }
+    }
     const bool any_default = std::ranges::any_of(
         candidates, [&](const Candidate& c) { return c.provider->profile == default_profile; });
     if (any_default) {
@@ -301,7 +404,8 @@ Resolution pick(std::vector<Candidate> candidates, std::string_view default_prof
 
 std::expected<Resolution, Error> resolve(std::string_view name,
                                          std::span<const CatalogProvider> catalog,
-                                         std::string_view default_profile) {
+                                         std::string_view default_profile,
+                                         std::string_view in_use) {
     // Plain locals, not structured bindings: the lambda below captures them.
     const auto split = split_from(trim(name));
     const std::string_view model_part = split.first;
@@ -311,19 +415,31 @@ std::expected<Resolution, Error> resolve(std::string_view name,
     }
 
     const auto words = narrowing_words(from_part);
-    const auto candidates_for = [&](Match match) {
+    // Of `profile` alone, where one is given.
+    const auto candidates_for = [&](Match match, const std::string_view* profile = nullptr) {
         std::vector<Candidate> candidates;
         std::size_t order = 0;
         for (const auto& provider : catalog) {
             for (const auto& model : provider.models) {
-                if (match(model_part, model.id)) {
+                if ((profile == nullptr || provider.profile == *profile) &&
+                    match(model_part, provider, model) &&
+                    from_there(words, catalog, provider, model)) {
                     candidates.push_back(
                         Candidate{.provider = &provider, .model = &model, .order = order});
                 }
                 ++order;
             }
         }
-        return narrow(std::move(candidates), words);
+        auto kept = narrow(std::move(candidates), words);
+        if (std::ranges::any_of(kept, [](const Candidate& c) {
+                return c.model->billing == "subscription";
+            })) { // paid for already: a bill by the token is for words that leave no other
+            std::erase_if(kept, [&](const Candidate& c) {
+                return c.model->billing == "metered" &&
+                       c.provider->name + "/" + c.model->id != in_use;
+            });
+        }
+        return kept;
     };
 
     // 1. A full ref is exact: `<provider>/<id>`, or `<profile>/<provider>/<id>` as the picker
@@ -366,6 +482,17 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 }
             }
         }
+        if (provider == catalog.end() && candidates_for(exact_id).empty()) {
+            // `work/gpt`: any name, in the profile `work`.
+            std::vector<CatalogProvider> there;
+            std::ranges::copy_if(catalog, std::back_inserter(there), [&](const auto& p) {
+                return iequals(profile_of(p), provider_name);
+            });
+            if (!there.empty()) {
+                return resolve(
+                    name.substr(name.find('/') + 1), there, there.front().profile, in_use);
+            }
+        }
         if (provider != catalog.end()) {
             const auto model = std::ranges::find_if(
                 provider->models, [&](const CatalogModel& m) { return iequals(m.id, id); });
@@ -378,7 +505,7 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 return Resolution{.provider = provider->name, .model = model->id};
             }
             if (auto exact = candidates_for(exact_id); !exact.empty()) {
-                return pick(std::move(exact), default_profile);
+                return pick(std::move(exact), default_profile, in_use);
             }
             return std::unexpected(
                 Error{.code = Code::no_match,
@@ -388,14 +515,97 @@ std::expected<Resolution, Error> resolve(std::string_view name,
     }
 
     // 2–3. Exact id, path suffix, the same letters, tokens, compact run: the first level with a
-    // (narrowed) match wins, so a precise match never loses to a looser one.
-    for (const Match match :
-         std::array<Match, 5>{exact_id, path_suffix, same_letters, all_tokens, compact_run}) {
-        if (auto candidates = candidates_for(match); !candidates.empty()) {
-            return pick(std::move(candidates), default_profile);
+    // (narrowed) match wins, so a precise match never loses to a looser one. In the profile in use
+    // first, unless the words say where: another one's account is not spent on a better spelling.
+    const auto best_of = [&](const std::string_view* profile) -> std::optional<Resolution> {
+        for (const Match match :
+             std::array<Match, 5>{exact_id, path_suffix, same_letters, all_tokens, compact_run}) {
+            if (auto candidates = candidates_for(match, profile); !candidates.empty()) {
+                return pick(std::move(candidates), default_profile, in_use);
+            }
+        }
+        return std::nullopt;
+    };
+    if (words.empty()) {
+        if (auto here = best_of(&default_profile)) {
+            return std::move(*here);
         }
     }
+    if (auto anywhere = best_of(nullptr)) {
+        return std::move(*anywhere);
+    }
     return std::unexpected(no_match(name));
+}
+
+bool may_run_on(const Resolution& found,
+                std::string_view name,
+                std::span<const CatalogProvider> catalog,
+                std::string_view default_profile) {
+    const auto provider = std::ranges::find(catalog, found.provider, &CatalogProvider::name);
+    if (provider == catalog.end() || provider->profile == default_profile) {
+        return true;
+    }
+    const auto lowered = lowercase(trim(name));
+    const auto [model_part, from_part] = split_from(lowered);
+    auto words = narrowing_words(from_part);
+    std::ranges::move(tokens(model_part), std::back_inserter(words));
+    return lowered.starts_with(lowercase(provider->name) + "/") ||
+           std::ranges::any_of(words, [&](const auto& word) { return is_place(word, *provider); });
+}
+
+std::vector<Resolution> near(std::string_view name,
+                             std::span<const CatalogProvider> catalog,
+                             std::string_view default_profile,
+                             std::size_t most) {
+    const auto [model_part, from_part] = split_from(trim(name));
+    auto said = narrowing_words(from_part);
+    const auto wanted = tokens(model_part);
+    said.insert(said.end(), wanted.begin(), wanted.end());
+    const auto there = [&](const CatalogProvider& p) {
+        return std::ranges::any_of(said, [&](const auto& word) { return is_place(word, p); });
+    };
+    const bool anywhere_named = std::ranges::any_of(catalog, there);
+
+    struct Near {
+        Resolution model;
+        std::size_t shared = 0;
+        std::int64_t created = 0;
+    };
+
+    std::vector<Near> found;
+    for (const auto& p : catalog) {
+        if (anywhere_named ? !there(p) : p.profile != default_profile) {
+            continue;
+        }
+        for (const auto& m : p.models) {
+            const auto have = tokens(m.id);
+            std::size_t shared = 0;
+            // Of the first word, the family: "hy4 flash" is a hy first, then a flash.
+            std::size_t weight = 4;
+            for (const auto& word : wanted) {
+                if (names_seller(word, p, m)) {
+                    continue; // all of an account's models share that
+                }
+                const auto root = stem(word);
+                shared += std::ranges::contains(have, word) ? 2 * weight : 0;
+                shared += root.size() > 1 && std::ranges::contains(have, root, stem) ? weight : 0;
+                weight = 1;
+            }
+            if (shared > 0) {
+                found.push_back({.model = {.provider = p.name, .model = m.id},
+                                 .shared = shared,
+                                 .created = m.created});
+            }
+        }
+    }
+    std::ranges::stable_sort(found, std::ranges::greater{}, [](const Near& n) {
+        return std::pair{n.shared, n.created};
+    });
+    std::vector<Resolution> out;
+    for (auto& n : found | std::views::take(most)) {
+        out.push_back(std::move(n.model));
+    }
+    return out;
 }
 
 std::string describe(std::string_view name, const Resolution& resolution) {

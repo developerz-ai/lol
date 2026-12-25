@@ -951,6 +951,29 @@ TEST_CASE("router: reasoning goes only to a target that reasons, decided per tar
     CHECK_FALSE(effort(5));
 }
 
+TEST_CASE("router: a level a target does not take becomes the highest it does",
+          "[provider][router][reasoning]") {
+    using R = Reasoning;
+    const auto sent = [](R wanted, std::vector<R> takes) {
+        World w;
+        w.transport.push_fixture("openrouter/text.sse");
+        auto router = w.router({{.provider = &w.first, .model = "m", .efforts = std::move(takes)}});
+        auto request = hello();
+        request.reasoning = wanted;
+        RecordingSink sink;
+        REQUIRE(run(router.stream(request, sink)).has_value());
+        const auto body = boost::json::parse(w.transport.requests.at(0).body).as_object();
+        return std::string{body.at("reasoning_effort").as_string()};
+    };
+    const std::vector all{R::low, R::medium, R::high, R::xhigh, R::max};
+    CHECK(sent(R::max, all) == "max");
+    CHECK(sent(R::xhigh, all) == "xhigh");
+    CHECK(sent(R::max, {R::low, R::high, R::xhigh}) == "xhigh");
+    CHECK(sent(R::xhigh, {R::low, R::high, R::max}) == "high"); // never more than was asked for
+    CHECK(sent(R::max, {}) == "high");       // nobody says what it takes: another word may be a 400
+    CHECK(sent(R::low, {R::high}) == "low"); // up to high the quirks know the words
+}
+
 TEST_CASE("router: a gateway's refusal no wait cures ends the call at once with its sentence",
           "[provider][router]") {
     for (const auto* fixture :

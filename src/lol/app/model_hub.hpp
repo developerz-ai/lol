@@ -92,10 +92,13 @@ public:
     [[nodiscard]] provider::Reasoning default_effort(std::string_view agent,
                                                      const ModelRef& ref) const;
     // What `agent` thinks with on this model when nobody chose for the request. Who judges (judge,
-    // plan, review) never thinks less than its default: a cheap verdict costs a round.
+    // plan, review) never thinks less than its default: a cheap verdict costs a round. Nor over
+    // `high`: those levels are for the work.
     [[nodiscard]] provider::Reasoning effort_of(std::string_view agent, const ModelRef& ref) const;
     // As its provider or the public catalog says; a level is sent only to one that does.
     [[nodiscard]] std::optional<bool> thinks(const ModelRef& ref) const;
+    // The levels it takes, `off` aside; empty: nobody says.
+    [[nodiscard]] std::vector<provider::Reasoning> efforts(const ModelRef& ref) const;
 
     // The configured providers now; reconfigure() replaces them. Any thread.
     [[nodiscard]] std::shared_ptr<const std::vector<config::Provider>> providers() const;
@@ -225,6 +228,7 @@ private:
         bool reasons = false;
         std::optional<provider::ThinkingForm> thinking_form{};
         std::string stands_for{};
+        std::vector<provider::Reasoning> efforts{};
     };
 
     // `ref` looked up, then connected as `snap` has it; the error names it.

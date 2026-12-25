@@ -198,7 +198,14 @@ provider::Reasoning ModelHub::effort_of(std::string_view agent, const ModelRef& 
     if (!set) {
         return own;
     }
-    return judges(agent) ? std::max(*set, own) : *set;
+    // A verdict made cheap costs a round of the whole run, but the levels over `high` are for the
+    // work: a judge reads it, and is asked again each round.
+    return judges(agent) ? std::max(std::min(*set, provider::Reasoning::high), own) : *set;
+}
+
+std::vector<provider::Reasoning> ModelHub::efforts(const ModelRef& ref) const {
+    auto info = deps_.catalog.find(ref.provider, ref.model);
+    return info ? std::move(info->efforts) : std::vector<provider::Reasoning>{};
 }
 
 std::optional<bool> ModelHub::thinks(const ModelRef& ref) const {
@@ -673,7 +680,8 @@ ModelHub::member(std::shared_ptr<const HubConfig> snap, ModelRef ref) {
                      .model = std::move(ref.model),
                      .reasons = info && info->reasoning == true,
                      .thinking_form = info ? info->thinking_form : std::nullopt,
-                     .stands_for = info ? info->stands_for : std::string{}};
+                     .stands_for = info ? info->stands_for : std::string{},
+                     .efforts = info ? info->efforts : std::vector<provider::Reasoning>{}};
 }
 
 provider::Target ModelHub::target_locked(Route& route, Member member) {
@@ -686,7 +694,8 @@ provider::Target ModelHub::target_locked(Route& route, Member member) {
             .model = std::move(member.model),
             .reasons = member.reasons,
             .thinking_form = member.thinking_form,
-            .stands_for = std::move(member.stands_for)};
+            .stands_for = std::move(member.stands_for),
+            .efforts = std::move(member.efforts)};
 }
 
 boost::asio::awaitable<std::optional<provider::Target>> ModelHub::stand_in(Route& route,

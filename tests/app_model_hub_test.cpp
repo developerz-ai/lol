@@ -1308,8 +1308,8 @@ TEST_CASE("hub: a list that is too old answers at once, and its owner is told", 
         });
     };
     // models.dev is down in this rig: an old copy stands in for it.
-    rig.kv.put("models.dev:v4", "{}");
-    rig.kv.put("models.dev:v4:fetched", R"({"at":1,"etag":""})");
+    rig.kv.put("models.dev:v5", "{}");
+    rig.kv.put("models.dev:v5:fetched", R"({"at":1,"etag":""})");
     REQUIRE(run(hub.models("openrouter")).has_value());
     const auto asked = lists();
     told.clear();
@@ -2005,6 +2005,11 @@ TEST_CASE("reasoning: by the model's tier and the agent's role", "[app][provider
     CHECK(sent_reasoning(glm, "main") == "none");
     CHECK(sent_reasoning(glm, "judge") == "high"); // a judge keeps at least its own
     CHECK(sent_reasoning(glm, "review:src/net") == "high");
+    // Over high: for main and the workers alone, and only as far as the model goes.
+    hub.set_effort(R::max);
+    CHECK(hub.effort_of("main", {.provider = "openrouter", .model = "z-ai/glm-5.3"}) == R::max);
+    CHECK(hub.effort_of("judge", {.provider = "openrouter", .model = "z-ai/glm-5.3"}) == R::high);
+    CHECK(sent_reasoning(glm, "main") == "high"); // its list names no level
     hub.set_effort(std::nullopt);
     CHECK(sent_reasoning(glm, "main") == "medium");
 

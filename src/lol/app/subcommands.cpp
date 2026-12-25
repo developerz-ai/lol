@@ -212,8 +212,13 @@ public:
                     },
                 .key =
                     [this, say = std::move(say)](const DeviceGrant& grant) {
-                        auto key = block_on(
-                            until_signal(app::sign_in(transport_, clock_, grant, machine(), say)));
+                        auto key = block_on(until_signal(app::sign_in(transport_,
+                                                                      clock_,
+                                                                      grant,
+                                                                      machine(),
+                                                                      say,
+                                                                      kAnswerWithin,
+                                                                      open_in_browser)));
                         if (::isatty(STDIN_FILENO) != 0) {
                             // An Enter typed while it waited is no answer to the next question.
                             ::tcflush(STDIN_FILENO, TCIFLUSH);
@@ -446,8 +451,11 @@ int run_init_command(const cli::Init& init) {
                                "ZAI_API_KEY)"}
                 : Error{.exit = Exit::stopped,
                         .message = "there is no terminal to type the answer in; nothing saved",
-                        .fix = std::format("run it in a terminal (over ssh: ssh -t): lol init {}",
-                                           init.url)};
+                        .fix = std::format("run it in a terminal (over ssh: ssh -t): lol {} {}{}{}",
+                                           init.connect ? "connect" : "init",
+                                           init.url,
+                                           init.profile.empty() ? "" : " ",
+                                           init.profile)};
     }
     const ListModels list_models = [&k](const config::Provider& p) { return k.live_ids(p); };
     const SaveDefault save_default =
@@ -463,7 +471,15 @@ int run_init_command(const cli::Init& init) {
     const auto done =
         init.url.empty()
             ? run_init(*path, io, list_models, save_default, saved->value_or(""), from_env, sign_in)
-            : init_url(*path, init.url, io, list_models, save_default, sign_in);
+            : init_url(*path,
+                       init.url,
+                       io,
+                       list_models,
+                       save_default,
+                       sign_in,
+                       init.connect ? std::optional{Connect{.profile = init.profile,
+                                                            .current_default = saved->value_or("")}}
+                                    : std::nullopt);
     if (!done) {
         print_error(done.error().message, done.error().fix);
         return code(done.error().exit);

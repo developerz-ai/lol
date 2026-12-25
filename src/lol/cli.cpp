@@ -88,6 +88,13 @@ bool all_digits(std::string_view word) {
     return !word.empty() && std::ranges::all_of(word, [](char c) { return c >= '0' && c <= '9'; });
 }
 
+// Could be a server's: `router.example.com`, `localhost:8080`, `https://…`. A word is none.
+bool is_address(std::string_view word) {
+    return word.starts_with("http://") || word.starts_with("https://") ||
+           word.starts_with("localhost") ||
+           (word.find_first_of(".:") < word.size() - 1 && !word.starts_with('.'));
+}
+
 bool is_word(std::string_view text) {
     return std::ranges::all_of(
         text, [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
@@ -111,14 +118,25 @@ struct Subcommand {
 };
 
 constexpr std::array kSubcommands{
+    Subcommand{.name = "connect",
+               .usage = "usage: lol connect <url> [profile]",
+               .help = R"(usage: lol connect <url> [profile]
+
+  lol connect router.example.com        sign in to a router: open the link it prints,
+                                        in any browser, and approve. That is all
+  lol connect router.example.com work   the same, as the profile "work". Several
+                                        routers, a profile each: mix their models in
+                                        words, "workers gpt from work"
+
+  Run it again for a new key: it takes the old one's place. A provider that has no
+  sign-in is asked for its key. Saved to ~/.lol/config.toml, mode 0600.
+)"},
     Subcommand{.name = "init", .usage = "usage: lol init [url]", .help = R"(usage: lol init [url]
 
-  lol init                      add providers (URL + key), pick the default model;
-                                run it again to change or remove one
-  lol init router.example.com   sign in to a router: open the link it prints, in
-                                any browser, and approve. Any other provider is
-                                asked for its key. One that is configured there
-                                gets the new key in place of the old one.
+  lol init        add providers (URL + key), pick the default model; run it again to
+                  change or remove one
+  lol init <url>  the one at that address, asking for its name and the default model;
+                  a router: lol connect <url>, which asks nothing
 
   Saved to ~/.lol/config.toml, mode 0600.
 
@@ -168,13 +186,14 @@ const Subcommand* subcommand(std::string_view name) {
 }
 
 // What people type for a command, as other CLIs name it too, and the command.
-constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kCommands{{
+constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kCommands{{
     {"init", "lol init"},
+    {"connect", "lol connect <url>"},
     {"models", "lol models"},
     {"use", "lol use"},
     {"update", "lol update"},
     {"bug", "lol bug"},
-    {"login", "lol init"},
+    {"login", "lol connect <url>"},
     {"upgrade", "lol update"},
     {"help", "lol -h"},
     {"version", "lol -v"},
@@ -268,6 +287,17 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
     if (sub.name == "use") {
         return Use{.profile = std::string{rest.empty() ? std::string_view{} : rest.front()}};
     }
+    if (sub.name == "connect") {
+        if (rest.empty() || rest.size() > 2 ||
+            std::ranges::any_of(rest, [](auto word) { return word.starts_with('-'); })) {
+            return usage_error(sub,
+                               "takes a URL, and a profile if you like (when it is your prompt: "
+                               "lol -- connect …)");
+        }
+        return Init{.url = std::string{rest.front()},
+                    .connect = true,
+                    .profile = std::string{rest.size() == 2 ? rest.back() : std::string_view{}}};
+    }
     if (rest.size() > 1 || (rest.size() == 1 && rest.front().starts_with('-'))) { // init
         return usage_error(sub, "takes one URL, no flags");
     }
@@ -278,8 +308,10 @@ std::expected<Command, ParseError> parse_subcommand(const Subcommand& sub,
 
 std::expected<Command, ParseError> parse(std::span<const std::string_view> args) {
     if (!args.empty()) {
-        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`.
-        const bool prompt = args.front() == "use" && args.size() > 2;
+        // `lol use tabs in the Makefile` is the prompt it was before there was a `use`, and
+        // `lol connect the form to the API` the one it was before `connect`.
+        const bool prompt = (args.front() == "use" && args.size() > 2) ||
+                            (args.front() == "connect" && args.size() > 2 && !is_address(args[1]));
         if (const auto* sub = subcommand(args.front()); sub != nullptr && !prompt) {
             return parse_subcommand(*sub, args.subspan(1));
         }
@@ -457,7 +489,8 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol --max-cost <usd>    stop at this spend (off unless passed)
   lol --max-turns <n>     stop after n model turns (off unless passed)
   lol --width <n>         at most n subagents at once (default: by machine)
-  lol init [url]          add providers (URL + key); a url: sign in to a router
+  lol connect <url> [p]   sign in to a router, as profile p: one link to approve
+  lol init                add or change providers by hand (URL + key)
   lol models [profile]    list the models each provider serves
   lol use [profile]       start on another profile's model, in every repo
   lol update [--pre]      update lol (--pre: to a test version too)
@@ -465,7 +498,7 @@ It runs commands, pushes and merges as you, and never asks for permission.
   lol -- <prompt…>        everything after -- is the prompt, including flags
   lol -v | --version      version
   lol -h | --help         this help
-  lol <subcommand> -h     help for init, models, use, update or bug
+  lol <subcommand> -h     help for connect, init, models, use, update or bug
 
 Exit codes of -p: 0 done · 1 stopped · 2 config or provider · 3 budget ·
   4 needs input: it stopped to ask; answer with the command it prints

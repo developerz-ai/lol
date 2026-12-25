@@ -53,17 +53,32 @@ std::expected<void, Error> Session::choose_models() {
             }
         }
     }
-    if (wanted.empty()) {
+    const bool by_default = wanted.empty();
+    std::string stored;
+    {
         const std::scoped_lock lock(db_mutex_); // the probe for the forge may be writing
-        if (auto stored = store::kv::get(*db_, kDefaultModelKey); stored) {
-            if (const std::optional<std::string>& value = *stored; value.has_value()) {
-                wanted = *value;
-            }
-        }
+        stored = store::kv::get(*db_, kDefaultModelKey).value_or(std::nullopt).value_or("");
     }
-    if (const auto ref = split_ref(wanted);
-        ref &&
-        std::ranges::any_of(providers_, [&](const auto& p) { return p.name == ref->provider; })) {
+    const auto here = [&](const std::string& model) { // its provider is configured
+        const auto ref = split_ref(model);
+        return ref && std::ranges::contains(providers_, ref->provider, &config::Provider::name);
+    };
+    if (by_default) {
+        wanted = stored;
+    } else if (main_model_.empty() && here(stored)) {
+        main_model_ = stored; // `-m opus` is the one of the profile in use
+    }
+    if (const auto ref = split_ref(wanted); by_default && ref && !here(wanted)) {
+        // Nobody typed it, so it is no typo, and what looks like it is another account.
+        const auto& profile = providers_.front().profile;
+        return std::unexpected(setup_error(
+            std::format("your default model is {}, and {} is not set up in this terminal",
+                        wanted,
+                        ref->provider),
+            std::format("lol use {} (or set its key again)",
+                        profile.empty() ? "default" : profile)));
+    }
+    if (here(wanted)) {
         main_model_ = wanted;
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.
@@ -182,12 +197,38 @@ std::expected<void, std::string> Session::save_default(const std::string& model,
     return {};
 }
 
+namespace {
+
+// The providers of the other profiles, for main to know what the user means by one of them. They
+// are other accounts, so nothing goes there unasked.
+std::string elsewhere(std::string_view main_ref, const std::vector<config::Provider>& providers) {
+    const auto main = split_ref(main_ref);
+    const auto mine =
+        std::ranges::find(providers, main ? main->provider : "", &config::Provider::name);
+    std::string names;
+    std::string example;
+    for (const auto& p : providers) {
+        if (mine != providers.end() && p.profile != mine->profile) {
+            names += (names.empty() ? "" : ", ") + p.name;
+            example = example.empty() ? (p.profile.empty() ? p.name : p.profile) : example;
+        }
+    }
+    return names.empty() ? std::string{}
+                         : std::format("\n  - Other accounts, only for a model the user asks for "
+                                       "there (`gpt from {}` in `task {{model}}` or "
+                                       "`set_models`): {}",
+                                       example,
+                                       names);
+}
+
+} // namespace
+
 agent::Environment Session::environment_for(const agent::Staff& staff, std::string brief) {
     auto env = repo_probe_.environment.valid()
                    ? repo_probe_.environment.get()
                    : block_on(agent::probe_environment(*probe_shell_, cwd_, {}, {}));
     env.model = staff.main;
-    env.staff = std::move(brief);
+    env.staff = std::move(brief) + elsewhere(staff.main, *hub_->providers());
     env.scratchpad = scratchpad().string();
     env.prs = forge_;
     for (const auto& file : data_files(repo_root_.empty() ? cwd_ : repo_root_).files) {

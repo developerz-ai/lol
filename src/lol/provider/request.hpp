@@ -5,10 +5,10 @@
 #include "lol/provider/message.hpp"
 #include "lol/provider/messages.hpp"
 #include "lol/provider/quirks.hpp"
+#include "lol/provider/reasoning.hpp"
 
 #include <boost/json/object.hpp>
 
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -22,10 +22,6 @@ struct ToolDef {
     std::string description{};
     boost::json::object schema{}; // JSON Schema of the args object
 };
-
-enum class Reasoning : std::uint8_t { off, low, medium, high };
-// By its number, as the user types it.
-inline constexpr std::array<std::string_view, 4> kReasoningNames{"off", "low", "medium", "high"};
 
 struct Request {
     std::string model{};

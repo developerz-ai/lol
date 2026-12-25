@@ -143,6 +143,33 @@ TEST_CASE("auto staff: a meh main on OpenRouter plans high, codes cheap, checks 
     CHECK(judge(picks, {"openrouter/openai/gpt-6-luna"}) == "openrouter/google/gemini-4-hydrogen");
 }
 
+TEST_CASE("auto staff: a main on a subscription is never left for a bill", "[agent][staff]") {
+    // Failure first: a router that lists what its OpenRouter account serves had the plans go to the
+    // dearest of those, billed by the token, with main on a plan that is paid for.
+    const auto billed = [](std::string ref, double in, double out, std::string billing) {
+        auto m = priced(std::move(ref), in, out);
+        m.info.billing = std::move(billing);
+        return m;
+    };
+    std::vector<ServedModel> models{billed("p/mid", 2, 8, "subscription"),
+                                    billed("p/small", 0.6, 2, "subscription"),
+                                    billed("p/dear", 10, 50, "metered"),
+                                    billed("p/penny", 0.1, 0.3, "metered")};
+    const auto picks = pick_staff("p/mid", models, ScoreIndex{});
+    CHECK(picks.plan == "p/mid");
+    CHECK(picks.worker == "p/small");
+    CHECK(picks.explore == "p/small");
+    CHECK(std::ranges::none_of(picks.choices, [](const auto& choice) {
+        return choice.ref == "p/dear" || choice.ref == "p/penny";
+    }));
+
+    // Main itself billed by the token: all of them are fair.
+    models[0].info.billing = "metered";
+    const auto open = pick_staff("p/mid", models, ScoreIndex{});
+    CHECK(open.plan == "p/dear");
+    CHECK(open.worker == "p/penny");
+}
+
 TEST_CASE("auto staff: one family serves a plan and a worker, and main judges", "[agent][staff]") {
     const auto claude = served("anthropic", "https://api.anthropic.com");
     const auto picks = pick_staff("anthropic/claude-sonnet-5-5", claude, index());

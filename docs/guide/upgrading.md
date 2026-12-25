@@ -16,6 +16,18 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.8 to 1.9
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **`lol connect <url> [profile]`** signs in to a router with one approval in the browser and no other question: `lol connect router.example.com work`. lol opens the browser when there is one, and says until when the key works. `lol init <url>` works as before.
+- **Two routers, or a router and any other provider, mix in one task**: "workers gpt from work". Without such words lol stays in the profile you are on ([how](providers.md#two-orgs-two-routers)).
+- **`/model` is in groups**: subscriptions, API, free, over all profiles. A router that lol cannot use, for one because its key is missing in this terminal, is in the list with the fix, where it used to be left out.
+- **"My claude" is the one you picked** when you name a model in a task, not a newer one of the family; a name that is not quite right ("hy4 flash or something like that") gets the nearest model of the account you named.
+- **`/reset` and `/new`** do what `/clear` does.
+- **`/effort` has `xhigh` and `max`** for the models that know them. lol never picks those by itself.
+- **On a subscription, lol by itself picks only models that are paid for or free**, never one that is billed by the token.
+- **A line that starts with `lol connect <address>`** was a prompt before; `lol -- connect …` still is.
+
 ## From 1.7 to 1.8
 Your config, your sessions and your repos' `.claude/` are kept.
 

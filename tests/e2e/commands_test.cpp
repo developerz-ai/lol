@@ -66,7 +66,7 @@ TEST_CASE("e2e: housekeeping commands answer without a model", "[e2e]") {
     repl.type("/effort auto");
     CHECK(repl.shows("thinking: auto ("));
     repl.type("/effort most");
-    CHECK(repl.shows("/effort most: it takes auto, off, low, medium or high"));
+    CHECK(repl.shows("/effort most: on claude-e2e-1 it takes auto, off, low, medium, high"));
     repl.type("/effort high");
     // Its list does not say that it thinks, so nothing is sent, and the prompt claims nothing.
     CHECK(

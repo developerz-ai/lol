@@ -85,11 +85,12 @@ TEST_CASE("e2e: the first /model says how every profile's accounts stand, the on
     REQUIRE(repl.shows("Enter: its models"));
     const auto screen = repl.since();
     INFO(screen);
-    const auto in_use = screen.find("Claude    subscription   3 of 4 ready · 1 needs login");
-    const auto other = screen.find("ChatGPT   subscription   2 of 2 ready");
+    const auto in_use = screen.find("Claude    work   3 of 4 ready · 1 needs login");
+    const auto other = screen.find("ChatGPT   home   2 of 2 ready");
     CHECK(in_use != std::string::npos);
     CHECK(other != std::string::npos);
     CHECK(in_use < other);
+    CHECK(screen.find("subscriptions") < in_use);
     repl.esc();
     CHECK(repl.shows("model: work.router/claude-e2e-1 (unchanged)"));
     REQUIRE(repl.quit());

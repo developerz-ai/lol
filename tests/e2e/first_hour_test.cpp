@@ -96,7 +96,8 @@ TEST_CASE("e2e: a refused key says so once and names its variable", "[e2e]") {
         CHECK(ran.exit.code == (args.front() == "models" ? 1 : 2));
         CHECK(ran.err.contains("env.anthropic: 401 the key was refused"));
         CHECK_FALSE(ran.err.contains("env.anthropic: env.anthropic")); // the name was there twice
-        CHECK(ran.err.contains("fix: export ANTHROPIC_API_KEY=… (a key that works), or: lol init"));
+        CHECK(ran.err.contains(
+            "fix: export ANTHROPIC_API_KEY=… (a key that works), or: lol connect"));
         CHECK_FALSE(ran.err.contains("e2e-not-a-real-key"));
     }
 }

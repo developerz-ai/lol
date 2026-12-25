@@ -251,7 +251,7 @@ TEST_CASE("catalog: a warm start never reads models.dev; the enriched list expir
     REQUIRE(run(catalog.models(second)).has_value());
     REQUIRE(t.requests.size() == 3);
 
-    const auto dev = kv.values.extract("models.dev:v4"); // reading it now would mean a fetch
+    const auto dev = kv.values.extract("models.dev:v5"); // reading it now would mean a fetch
     REQUIRE_FALSE(dev.empty());
     Catalog restarted(t, kv, clock);
     const auto warm = run(restarted.models(second));
@@ -1311,4 +1311,77 @@ TEST_CASE("catalog: a gateway's own catalog gives window, output and prices",
           Pricing{.in = 2, .out = 10, .cache_read = 0.1, .cache_write = 2.5});
     CHECK(models[1].context == 0);
     CHECK_FALSE(models[1].pricing);
+    CHECK(models.size() == 2); // nobody says whose `not-listed` is
+}
+
+TEST_CASE("catalog: what a router passes on to OpenRouter is listed, at OpenRouter's price",
+          "[provider][catalog]") {
+    // Failure first: an account with $168 left had no model in `/model`, though the router serves
+    // every one by name (multi-ai-router keeps them off `/v1/models`).
+    auto models = parse_model_list(R"json({"data":[
+      {"id":"glm-5.4","owned_by":"zai","billing_class":"subscription"}]})json")
+                      .value();
+    apply_gateway_catalog(R"json({"object":"catalog","data":[
+      {"id":"glm-5.4","providers":["zai"],"context_length":1000000},
+      {"id":"z-ai/glm-5.4","providers":["openrouter"],"context_length":1000000,
+       "max_output_tokens":131072,"pricing":null,"billing_class":"metered",
+       "billing_classes":["metered"],"preferred_dialect":"openai-chat",
+       "reasoning":{"supported":true,"effort":["low","high","max"]}},
+      {"id":"acme/older-router","providers":["nvidia"]},
+      {"id":"acme/nobodys","providers":[]}]})json",
+                          models);
+    REQUIRE(models.size() == 3);
+    CHECK(models[0].source == "zai");
+    CHECK(models[0].context == 1000000);
+    const auto& passed = models[1];
+    CHECK(passed.id == "z-ai/glm-5.4");
+    CHECK(passed.source == "openrouter");
+    CHECK(passed.billing == "metered");
+    CHECK(passed.max_output == 131072);
+    CHECK(passed.dialect == Dialect::openai_chat);
+    CHECK(passed.efforts == std::vector{Reasoning::low, Reasoning::high, Reasoning::max});
+    CHECK(models[2].billing == "metered"); // a router before 2.101 says no more than whose it is
+
+    const auto dev = parse_models_dev(R"json({
+      "openrouter":{"models":{"z-ai/glm-5.4":{"cost":{"input":1.4,"output":4.4}}}},
+      "nvidia":{"models":{"acme/older-router":{"cost":{"input":9,"output":9}}}},
+      "zai":{"models":{"glm-5.4":{"cost":{"input":1.4,"output":4.4}}}}})json")
+                         .value();
+    enrich(models, dev, "");
+    CHECK_FALSE(models[0].pricing); // a plan's, and nobody's price list is asked for it
+    CHECK(must(models[1].pricing) == Pricing{.in = 1.4, .out = 4.4});
+    CHECK_FALSE(models[2].pricing); // another seller's price is no price
+}
+
+TEST_CASE("catalog: the levels a model thinks at, as each list says them", "[provider][catalog]") {
+    using R = Reasoning;
+    const std::vector all{R::low, R::medium, R::high, R::xhigh, R::max};
+    const auto listed = parse_model_list(R"json({"data":[
+      {"id":"router","reasoning":{"supported":true,"effort":["low","medium","high","xhigh","max"]}},
+      {"id":"openrouter","reasoning":{"supported_efforts":["max","high","low","none"]}},
+      {"id":"anthropic","capabilities":{"effort":{"supported":true,"low":{"supported":true},
+        "medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":false},
+        "max":{"supported":true}},"thinking":{"supported":true}}},
+      {"id":"odd","reasoning":{"supported":true,"effort":["minimal",7,"ultra"]}},
+      {"id":"unsaid"}]})json")
+                            .value();
+    REQUIRE(listed.size() == 5);
+    CHECK(listed[0].efforts == all);
+    CHECK(listed[1].efforts == std::vector{R::low, R::high, R::max});
+    CHECK(listed[2].efforts == std::vector{R::low, R::medium, R::high, R::max});
+    CHECK(listed[2].reasoning == true);
+    CHECK(listed[3].efforts.empty());
+    CHECK(listed[4].efforts.empty());
+    CHECK(must(model_from_json(to_json(listed[1]))) == listed[1]);
+
+    // A Claude behind a router whose list says nothing: models.dev knows it.
+    std::vector<ModelInfo> models{ModelInfo{.id = "claude-opus-5-6"}, listed[1]};
+    const auto dev = parse_models_dev(R"json({"anthropic":{"models":{
+      "claude-opus-5-6":{"reasoning":true,"reasoning_options":[{"type":"toggle"},
+        {"type":"effort","values":["low","medium","high","xhigh","max"]}]},
+      "openrouter":{"reasoning_options":[{"type":"effort","values":["low"]}]}}}})json")
+                         .value();
+    enrich(models, dev, "");
+    CHECK(models[0].efforts == all);
+    CHECK(models[1].efforts == listed[1].efforts); // its own list wins
 }

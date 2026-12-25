@@ -15,18 +15,18 @@ You need not choose: without a choice lol starts on the newest model of the stro
 model: glm → work/glm-5.4 · saved as the default
 staff: every role on glm-5.4
 ```
-Part of a name is enough. `/model` alone opens a list of whose accounts you can use, in every profile: how each is paid, and what is left of it.
+Part of a name is enough. `/model` alone opens a list of whose accounts you can use, in every profile: subscriptions first, then what is billed by the token, then free, each with what is left of it.
 ```
  /model  ❯                                             Enter: its models · type: search all 196
-   work
- ▸ ✓ ChatGPT      subscription   2 of 2 ready · week 53% used, resets Sun 00:01
-     z.ai         subscription   ready
-     Claude       subscription   needs login
-     OpenRouter   API            $185 of $200 left, resets 1 Jan
-   personal
-     Claude       subscription   5 of 7 ready · 2 need login · week 58% used
+   subscriptions
+ ▸ ✓ ChatGPT      work       2 of 2 ready · week 53% used, resets Sun 00:01
+     z.ai         work       ready
+     Claude       personal   5 of 7 ready · 2 need login · week 58% used
+     Claude       work       needs login
+   API
+     OpenRouter   work       $185 of $200 left, resets 1 Jan
 ```
-Enter opens the models of one, Esc comes back. What serves nothing now stays in the list, dim, and says why. Behind each model stands what it holds and costs:
+Enter opens the models of one, Esc comes back. What serves nothing now stays in the list, dim, and says why. A router that lol cannot reach, or whose key is missing, stands at the end under `not connected`; Enter there shows the fix. Behind each model stands what it holds and costs:
 ```
  /model · work · ChatGPT  ❯                           intel: Epoch AI, CC BY 4.0
                 model                      context   $ in / out per M      intel
@@ -41,12 +41,12 @@ Enter opens the models of one, Esc comes back. What serves nothing now stays in 
 lol picks that by model and role. For a hard bug you can ask for more, for routine edits for less, also while it works. `/effort` opens a slider; ←/→ moves it, Enter takes it:
 ```
  Effort · gpt-6.2-sol
-   Faster                       Smarter
-   ─▲──────────────────────────────────
-   auto    off    low    medium    high
+   Faster                                       Smarter
+   ─▲──────────────────────────────────────────────────
+   auto    off    low    medium    high    xhigh    max
    the default: low on gpt-6.2-sol, more for judges
 ```
-`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. Some vendors know fewer levels and take the nearest.
+`/effort high` does the same in one line. It holds until you leave lol; `auto` leaves it to lol again. More thinking costs more tokens and time. The slider shows the levels your model has: Claude and GPT go up to `max`, others stop earlier. `xhigh` and `max` are slow and expensive, so lol never picks them itself.
 
 ## What a task costs
 What your provider charges for the tokens. Five small tasks on real Python projects, one run each, all on GLM 5.1 (2026-12-16, an early lol):

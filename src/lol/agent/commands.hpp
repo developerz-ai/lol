@@ -31,6 +31,8 @@ inline constexpr std::array<std::string_view, 11> kHousekeeping{"autocompact",
                                                                 "resume",
                                                                 "status",
                                                                 "usage"};
+// What other CLIs call /clear. A repo's own command of that name wins.
+inline constexpr std::array<std::string_view, 2> kClearToo{"new", "reset"};
 
 // `text` with each `@path` at a word start followed by that file's content in <file> blocks at
 // the end (capped per file and in total). Paths are relative to `root`; one that is no file stays

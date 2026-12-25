@@ -60,11 +60,11 @@ std::string window(std::uint64_t tokens) {
     return out;
 }
 
-// A row's model in its parts: `router/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
-// with a 400k window. The provider loses its profile (staff never crosses profiles, so it is
-// noise); the model is its last part (show::model); the window is unknown → no brackets. The ref's
-// shape is the config's (`[<profile>.]<provider>/<model>`), split here because `ui` sits below
-// `config` (12-architecture § dependency rule).
+// A row's model in its parts: `work/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
+// with a 400k window. The provider loses its profile, but a `router` its name instead: with two of
+// them only `work/` and `home/` say which. The model is its last part (show::model); the window is
+// unknown → no brackets. The ref's shape is the config's (`[<profile>.]<provider>/<model>`), split
+// here because `ui` sits below `config` (12-architecture § dependency rule).
 struct RowModel {
     std::string provider, name, window;
 
@@ -77,7 +77,8 @@ RowModel row_model(const AgentRow& row) {
     if (const auto slash = ref.find('/'); slash != std::string_view::npos) {
         auto provider = ref.substr(0, slash);
         if (const auto dot = provider.find('.'); dot != std::string_view::npos) {
-            provider.remove_prefix(dot + 1);
+            const auto own = provider.substr(dot + 1);
+            provider = own == "router" ? provider.substr(0, dot) : own;
         }
         m.provider = one_line(provider) + "/";
     }

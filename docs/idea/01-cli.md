@@ -17,7 +17,8 @@ lol --max-cost <usd>        stop at this spend (off unless passed)
 lol --max-turns <n>         stop after n model turns (off unless passed)
 lol --width <n>             at most n subagents at once (default: sized to the machine, 05)
 lol -- <prompt…>            everything after -- is the prompt, also words that start with -
-lol init [url]              set up lol: add providers (url + key), checks each, pick the default model; with a url: sign in to the router there, or give its key (§ Install)
+lol connect <url> [profile] sign in to a router, as that profile: one link to approve, nothing else asked (§ Install)
+lol init [url]              set up lol: add providers (url + key), checks each, pick the default model; with a url: the one there, asking for its name and the default model (§ Install)
 lol models [profile]        list models each provider serves (GET /v1/models; its age on stderr)
 lol use [profile]           new sessions start on this profile, in every repo; alone: the profiles, the one in use marked (02 § Profiles)
 lol update [--pre]          self-update from GitHub Releases (signed SHA256SUMS checked, atomic rename; --pre: pre-releases too)
@@ -27,7 +28,7 @@ lol -h | --help             this table; lol <subcommand> -h: that subcommand's h
 ```
 Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subcommand given an argument it does not take exits 2 with its usage line; an unknown flag exits 2 (`unknown flag --x (lol -h)`), with the flag or command it is a typo or two from: `unknown flag --modle: did you mean --model? (lol -h)`.
 
-One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever. `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came.
+One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever. `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came. So is `lol connect` with more than one word after it whose first is no address: "connect the form to the API".
 
 `lol -h` starts with what a first run needs: a key or `lol init`, then one example.
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
@@ -45,7 +46,7 @@ A line without a command is a message: lol answers it, or does what it says, and
 | `/effort [level]` | how much main and the workers think, also in the run in flight: `off`, `low`, `medium`, `high`, or `auto` for lol's own pick; alone a slider; until lol exits ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
 
-Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear`, `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md): 70 % of a window over 500k tokens, else when full; alone a slider that says for each step at how many tokens that is), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, and the words `/effort` and `/autocompact` take; `/help`, or `/` alone, lists every command with what it does: lol's own by what they are for (work, model, session), then the project's commands and the skills with the first sentence of their description, then the keys. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. What you type while lol starts is its first input: a line you ended with Enter is sent, the rest waits on the prompt. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
+Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` quits as the line editor does), `/clear` (also `/reset` and `/new`, as other CLIs call it, unless the repo has a command of that name), `/compact` (now; refused once `--max-cost` is spent), `/autocompact [N% | auto | off]` (sets the threshold, persisted; `auto` = the default rule in [03](03-agent-loop.md): 70 % of a window over 500k tokens, else when full; alone a slider that says for each step at how many tokens that is), `/usage`, `/status` (progress pulse now; with no run working, what lol knows, without a model call), `/mcp` (list servers + state), `/bug [what went wrong]` (§ Bug reports). Tab completes all of them, and the words `/effort` and `/autocompact` take; `/help`, or `/` alone, lists every command with what it does: lol's own by what they are for (work, model, session), then the project's commands and the skills with the first sentence of their description, then the keys. lol answers these itself, also while a run works: none is ever sent to a model. `/clear`, `/resume`, `/compact`, `/autocompact` and `/model` need the session to themselves, so during a run they say so and change nothing. `/clear` starts a new session; the old one stays in `/resume`. Leaving a session (`/clear`, `/resume`, `/exit`) ends its background commands and subagents. What you type while lol starts is its first input: a line you ended with Enter is sent, the rest waits on the prompt. A line still queued at `/exit` is stored with the session, and the model reads it when `lol -c` goes on; a queued command is named and dropped. `--max-cost` covers the whole lol, across both.
 
 **Planned, not built:** `/mcp add [--global] <name> <command…|url>` (today: edit `.mcp.json` or `~/.lol/mcp.json`; the next turn picks it up, [08](08-prompts-and-skills.md#when-a-change-takes-effect)).
 
@@ -91,17 +92,23 @@ lol init
 - A key that is already in the shell is no question: with no config yet, `lol init` checks it (`✓ $OPENROUTER_API_KEY: 214 models (…)`) and asks only for another provider and the default model. Without another provider it writes no config.
 - `lol init` (shell) sets up lol; `/init` (REPL) sets up a repo ([04](04-commands.md)).
 
-**`lol init <url>`** is the short way for one provider ([decision 026](../decisions/026-init-url.md)). A router that has a sign-in gives lol a key of its own, and the browser can be on any machine:
+**`lol connect <url> [profile]`** is the short way to a router ([decision 028](../decisions/028-connect-and-mix.md)): it gives lol a key of its own once you approve, the browser can be on any machine, and there is nothing to type or paste:
 ```
-lol init router.example.com
-  name [router], or profile.name to keep accounts apart >
-  sign in to let lol in:
+lol connect router.example.com work
+  your browser opens; sign in and approve, here or on any other machine:
     https://router.example.com/connect?code=WDJB-MJHT
   the page shows the code WDJB-MJHT · valid for 10 min · waiting…
-  ✓ router: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
-  default model [claude-opus-5-5] >
+  signed in · the key works until 25 Mar 2027
+  ✓ work.router: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
   ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
+  start on it: lol use work · or mix it in: "workers gpt from work"
 ```
+- The provider is `<profile>.router` (`work.router`), or that of a preset at its address (`work.zai`); a dotted profile is the full name; without one the host names it, as in `lol init <url>`. In that profile the same address gets the new key in place of the old one. Its name at another address → exit 2 before any sign-in, and the way out: another profile.
+- The default model stays. Where there is none, or its provider is gone, it becomes the strongest coding model of the new list, and lol says which.
+- The browser is opened where there may be one: stdin is a terminal, no `SSH_CONNECTION`, on Linux a `DISPLAY` or `WAYLAND_DISPLAY`, and `xdg-open` (macOS: `open`). Else the first line says `sign in to let lol in, in any browser:`.
+- It asks only what it cannot know: the key where there is no sign-in, and which provider when several are at that address and no profile is given.
+
+**`lol init <url>`** does the same and asks more ([decision 026](../decisions/026-init-url.md)): the name of a new provider and the default model. For both:
 - A bare host is https, on this machine http. `http://` to any other host is refused, as everywhere in lol: the key would go out in clear text.
 - A provider that is configured at the same scheme, host and port keeps its name and its URL and gets the new key in place of the old one; nothing else is asked. With several there, the one whose URL is the typed one is meant, else lol asks which.
 - Where there is no sign-in, the key is asked for, as by `lol init`.
@@ -111,7 +118,7 @@ lol init router.example.com
 
 No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL.
 
-**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol init <its url>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
+**A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
  A repo with no instruction files works as-is; the banner suggests `/init` once.
 
 ## Bug reports

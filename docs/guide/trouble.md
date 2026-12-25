@@ -6,15 +6,17 @@ Most errors come with a `fix:` line. Try that first.
 | lol says | Do this |
 |---|---|
 | `no provider configured` | the `fix:` line under it says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([Start](start.md#give-it-a-key)) |
-| `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol init <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names that too |
-| `the code expired before anybody signed in`, `the sign-in was denied at …` | nothing was saved. Run `lol init <url>` again and approve within the time it says; the code on the page must be the one in your terminal |
+| `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names that too |
+| `the code expired before anybody signed in`, `the sign-in was denied at …` | nothing was saved. Run `lol connect <url>` again and approve within the time it says; the code on the page must be the one in your terminal |
 | `its sign-in is at https://…, not at https://…` | the router calls itself by another address than the one you typed. If you know it, run the command in the `fix:` line; else set the router's own public URL |
 | `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
 | `… model list is not JSON`, `404 model list` | the URL is a web page, not an API: it often ends in `/v1` or `/api/v1` ([recipes](providers.md)) |
 | `provider error: … 402 …`, `… credit balance is too low` | add credit, or go on with another model: the `fix:` line has the command, and the run is kept |
 | `cannot write …` (install.sh) | mostly a `sudo` that left `~/.local/bin` to root: run the command after `fix:`, or set `LOL_INSTALL_DIR` to a directory of yours |
 | `lol: command not found` | the shell you installed from does not have the new `PATH` yet: open a new one, or run the `export PATH=…` line the installer printed last |
-| `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol init <url>`, as the `fix:` line has it |
+| `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
+| `work.router is at https://…` | that profile already has a router, at another address. Give this one another profile: `lol connect <url> <profile>` |
+| `/model` shows no accounts of a router | look under `not connected` at the end of the list: Enter on it says why and what to do |
 | `unknown key "model" in [work] — only url and key are read` | delete that line from `~/.lol/config.toml` |
 | `no model matches "opsu": did you mean …?` | `lol models` lists the names |
 | `no command modles: did you mean lol models?` | one mistyped word is not sent to a model. If it is your prompt: `lol -- modles` |

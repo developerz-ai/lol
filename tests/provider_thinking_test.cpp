@@ -209,6 +209,59 @@ TEST_CASE("model list: Anthropic's capabilities say the thinking form", "[provid
     CHECK(must(model_from_json(to_json((*list)[0]))).thinking_form == ThinkingForm::adaptive);
 }
 
+TEST_CASE("thinking: a level over high that is refused is high from then on",
+          "[provider][thinking]") {
+    FakeTransport transport;
+    transport.push(
+        response(400,
+                 R"({"type":"error","error":{"type":"invalid_request_error",)"
+                 R"("message":"output_config.effort: 'max' is not supported by this model"}})",
+                 {{"content-type", "application/json"}}));
+    transport.push_fixture("anthropic/text.sse");
+    transport.push_fixture("anthropic/text.sse");
+    Provider p(anthropic("https://gateway.example.test/anthropic"), {.transport = transport});
+    const auto request = thinking("claude-opus-5-5", Reasoning::max);
+    RecordingSink sink;
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    REQUIRE(run(p.stream(request, sink)).has_value());
+    REQUIRE(transport.requests.size() == 3);
+    CHECK(transport.requests[0].body.contains(R"("effort":"max")"));
+    CHECK(transport.requests[1].body.contains(R"("effort":"high")"));
+    CHECK(transport.requests[2].body.contains(R"("effort":"high")"));
+}
+
+TEST_CASE("thinking: as a budget each level is more than the last, with room for the answer",
+          "[provider][thinking]") {
+    std::int64_t last = 0;
+    for (const auto level :
+         {Reasoning::low, Reasoning::medium, Reasoning::high, Reasoning::xhigh, Reasoning::max}) {
+        auto request = thinking("glm-5.4", level);
+        request.max_tokens = 32'000;
+        const auto body = boost::json::parse(
+            encode_anthropic(anthropic("https://gateway.example.test/anthropic"), request).body);
+        const auto budget = body.at("thinking").at("budget_tokens").to_number<std::int64_t>();
+        CHECK(budget > last);
+        CHECK(budget <= 28'000);
+        last = budget;
+    }
+    // Failure first: of a reply of 16k, `xhigh` was less than `high`.
+    for (const std::int64_t reply : {2'048, 8'192, 16'384, 24'000, 30'000, 64'000}) {
+        std::int64_t before = 0;
+        for (const auto level : {Reasoning::high, Reasoning::xhigh, Reasoning::max}) {
+            auto request = thinking("glm-5.4", level);
+            request.max_tokens = reply;
+            const auto body = boost::json::parse(
+                encode_anthropic(anthropic("https://gateway.example.test/anthropic"), request)
+                    .body);
+            const auto budget = body.at("thinking").at("budget_tokens").to_number<std::int64_t>();
+            INFO(reply);
+            CHECK(budget >= before);
+            CHECK(budget <= reply - 1'024);
+            before = budget;
+        }
+    }
+}
+
 TEST_CASE("cache ttl: a host that refuses it gets five-minute marks from then on",
           "[provider][thinking]") {
     FakeTransport transport;

@@ -1,71 +1,77 @@
  /model  ❯                                                                                                    Enter: its models · type: search all 202
-   work
- ▸ ✓ Kilo         free           ready
-   home
-     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
-     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
-     Kimi         subscription   disabled
-     MiniMax      subscription   disabled
-     z.ai         subscription   disabled
-     Gemini       API            2 of 2 ready
-     NVIDIA       API            ready
-     OpenRouter   API            $185 of $200 left, resets 1 Jan
-     Kilo         free           ready
+   subscriptions
+     Claude       home   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+     ChatGPT      home   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
+     Kimi         home   disabled
+     MiniMax      home   disabled
+     z.ai         home   disabled
+   API
+     Gemini       home   2 of 2 ready
+     NVIDIA       home   ready
+     OpenRouter   home   $185 of $200 left, resets 1 Jan
+   free
+ ▸ ✓ Kilo         work   ready
+     Kilo         home   ready
 
  /model  ❯                                                  Enter: its models · type: search all 202
-   work
- ▸ ✓ Kilo         free           ready
-   home
-     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
-     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
-     Kimi         subscription   disabled
-     MiniMax      subscription   disabled
-     z.ai         subscription   disabled
-     Gemini       API            2 of 2 ready
-     NVIDIA       API            ready
-     OpenRouter   API            $185 of $200 left, resets 1 Jan
-     Kilo         free           ready
+   subscriptions
+     Claude       home   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
+     ChatGPT      home   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
+     Kimi         home   disabled
+     MiniMax      home   disabled
+     z.ai         home   disabled
+   API
+     Gemini       home   2 of 2 ready
+     NVIDIA       home   ready
+     OpenRouter   home   $185 of $200 left, resets 1 Jan
+   free
+ ▸ ✓ Kilo         work   ready
+     Kilo         home   ready
 
  /model  ❯          Enter: its models · type: search all 202
-   work
- ▸ ✓ Kilo         free   ready
-   home
-     Claude       sub    5 of 7 ready · 2 need login
-     ChatGPT      sub    cooling until Sat 21:58
-     Kimi         sub    disabled
-     MiniMax      sub    disabled
-     z.ai         sub    disabled
-     Gemini       API    2 of 2 ready
-     NVIDIA       API    ready
-     OpenRouter   API    $185 of $200 left, resets 1 Jan
-     Kilo         free   ready
+   subscriptions
+     Claude       home   5 of 7 ready · 2 need login
+     ChatGPT      home   cooling until Sat 21:58
+     Kimi         home   disabled
+     MiniMax      home   disabled
+     z.ai         home   disabled
+   API
+     Gemini       home   2 of 2 ready
+     NVIDIA       home   ready
+     OpenRouter   home   $185 of $200 left, resets 1 Jan
+   free
+ ▸ ✓ Kilo         work   ready
+     Kilo         home   ready
 
  /model  ❯                                                  Enter: its models · type: search all 202
-   work
- ▸ ✓ Kilo         free           ready
-   home
-     Claude       subscription   5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
-     ChatGPT      subscription   cooling until Sat 21:58 · week 100% used, resets Sat 21:58
-     Kimi         subscription   disabled
-     MiniMax      subscription   disabled
-   ↓ 5 more: z.ai, Gemini, NVIDIA, OpenRouter, Kilo
+   API
+     Gemini       home   2 of 2 ready
+     NVIDIA       home   ready
+     OpenRouter   home   $185 of $200 left, resets 1 Jan
+   free
+ ▸ ✓ Kilo         work   ready
+     Kilo         home   ready
 
- /model · home · Claude  ❯ 
-              model               context   $ in / out per M
-   subscription · Claude · 5 of 7 ready · 2 need login · 5h 0% used, resets 21:20 · week 58%
- ▸   claude   claude-opus-5-6          1M   sub
-              claude-opus-5-5          1M   sub
-              claude-haiku-5-5         1M   sub
-              claude-sonnet-5-5        1M   sub
-              claude-fable-5-2         1M   sub
-              claude-fable-5-1         1M   sub
-              claude-opus-5            1M   sub
-              claude-fable-5           1M   sub
-              claude-sonnet-5          1M   sub
-              claude-opus-4-8          1M   sub
-              claude-opus-4-7          1M   sub
-              claude-opus-4-6          1M   sub
-     +8 more: type to search
+ /model · home · Kilo  ❯ 
+                 model                                  context   $ in / out per M
+   API · Kilo · ready
+ ▸   beam        reflection/beam-contributor                 1M
+     glyph       stealth/glyph-cluster                     256k
+     tinsel      stealth/tinsel-alpha
+   free · Kilo
+     flint       recursive/flint-v1.1:free                 262k   free
+     glm         z-ai/glm-5.3:free                                free
+     ernie       baidu/ernie-5.5-flash-preview:free               free
+     dots        dots-studio/dots-3-note-preview:free             free
+     gemma       google/gemma-4-31b-it:free                       free
+     ling        inclusionai/ling-3.2-flash:free                  free
+     free        kilo-auto/free                            256k   free
+     lfm         liquid/lfm-3-1.7b:free                    262k   free
+     muse        meta/muse-ember-1.1:free                         free
+     nemotron    nvidia/nemotron-3.5-super-vl:free           1M   free
+     particle    particle-ai/particle-1:free                 1M   free
+     intellect   prime-intellect/intellect-4:free            1M   free
+     +11 more: type to search
 
  /model  ❯ glm
            model                   $ in / out per M

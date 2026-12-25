@@ -229,10 +229,11 @@ std::optional<std::expected<Checked, NoKey>> sign_in_at(const InitIo& io,
         return failed(std::format("{}: {}", provider.name, found.error().why),
                       std::move(found.error().look));
     }
-    const std::optional<DeviceGrant> grant = std::move(*found);
+    std::optional<DeviceGrant> grant = std::move(*found);
     if (!grant) {
         return std::nullopt;
     }
+    grant->profile = provider.profile.empty() ? provider.name : provider.profile;
     auto key = sign_in.key(*grant);
     if (!key) {
         return std::unexpected(std::move(key.error()));
@@ -279,10 +280,11 @@ std::expected<Checked, Error> get_key(const InitIo& io,
                 }
                 const auto& none = got->error();
                 if (after == AfterNoKey::end || none.end == NoKey::End::stopped) {
-                    return std::unexpected(
-                        Error{.exit = none.end == NoKey::End::failed ? Exit::config : Exit::stopped,
-                              .message = none.why + "; nothing saved",
-                              .fix = none.look.empty() ? init_command(provider.url) : none.look});
+                    return std::unexpected(Error{
+                        .exit = none.end == NoKey::End::failed ? Exit::config : Exit::stopped,
+                        .message = none.why + "; nothing saved",
+                        .fix = none.look.empty() ? connect_command(provider.url, provider.profile)
+                                                 : none.look});
                 }
                 io.say("  ✗ " + none.why);
                 if (!none.look.empty()) {
@@ -560,6 +562,67 @@ target_of(const InitIo& io, const config::Config& cfg, const std::string& url) {
     const bool whole = !is_preset || parsed->target != "/";
     return Target{.provider = unkeyed(std::move(*name), whole ? url : std::string{preset->url}),
                   .key_hint = is_preset ? preset->key_hint : std::string_view{}};
+}
+
+// The same for `lol connect`, which asks only what nobody can guess: which one of several.
+std::expected<Target, Error> target_in(const InitIo& io,
+                                       const config::Config& cfg,
+                                       const std::string& url,
+                                       const std::string& profile) {
+    const auto refused = [&](std::string why) {
+        return std::unexpected(
+            setup_error(std::move(why), std::format("lol connect {} <another profile>", url)));
+    };
+    const auto parsed = net::parse_url(url);
+    if (!parsed) { // full_url read it before
+        return std::unexpected(setup_error(parsed.error().message));
+    }
+    const auto* const at =
+        std::ranges::find_if(kPresets, [&](const Preset& p) { return same_origin(p.url, url); });
+    const auto* const preset = at == kPresets.end() ? nullptr : at;
+    const auto added = [&](std::string name) {
+        // A bare host of a preset stands for its API, which is not at the root.
+        const bool whole = preset == nullptr || parsed->target != "/";
+        return Target{.provider = unkeyed(std::move(name), whole ? url : std::string{preset->url}),
+                      .key_hint = preset == nullptr ? std::string_view{} : preset->key_hint};
+    };
+    if (profile.empty()) {
+        const bool known = std::ranges::any_of(
+            cfg.providers, [&](const auto& p) { return same_origin(p.url, url); });
+        return known ? target_of(io, cfg, url) : added(name_for(cfg, *parsed, preset));
+    }
+    std::vector<config::Provider> there;
+    std::ranges::copy_if(cfg.providers, std::back_inserter(there), [&](const auto& p) {
+        return same_origin(p.url, url) &&
+               (lower(p.name) == lower(profile) ||
+                lower(p.profile.empty() ? "default" : p.profile) == lower(profile));
+    });
+    if (there.size() == 1) {
+        return Target{.provider = there.front(), .known = true};
+    }
+    if (there.size() > 1) {
+        return refused(std::format("{} has {} providers there: name one, as {}",
+                                   profile,
+                                   there.size(),
+                                   there.front().name));
+    }
+    const std::string own{preset == nullptr ? std::string_view{"router"} : preset->name};
+    const auto name = lower(profile) == "default" ? own
+                      : profile.contains('.')     ? profile
+                                                  : std::format("{}.{}", profile, own);
+    if (!valid_name(name)) {
+        return refused(std::format("{} is no profile's name: letters, digits, '_' or '-'",
+                                   ui::show::one_line(profile)));
+    }
+    for (const auto& p : cfg.providers) {
+        if (lower(p.name) == lower(name)) {
+            return refused(std::format("{} is at {}", p.name, p.url));
+        }
+    }
+    if (const auto problem = name_problem(cfg, name)) {
+        return refused(*problem);
+    }
+    return added(name);
 }
 
 // Resolves the typed default against the checked catalogs: `provider/model` exact, whichever
@@ -900,17 +963,19 @@ std::expected<void, Error> init_url(const std::filesystem::path& config_file,
                                     const InitIo& io,
                                     const ListModels& list_models,
                                     const SaveDefault& save_default,
-                                    const SignIn& sign_in) {
+                                    const SignIn& sign_in,
+                                    const std::optional<Connect>& connect) {
     const auto url = full_url(typed);
     if (!url) {
         return std::unexpected(setup_error(
-            "init: " + url.error(), "lol init https://… (your router's or provider's address)"));
+            url.error(), "lol connect https://… (your router's or provider's address)"));
     }
     const auto before = load(config_file);
     if (!before) {
         return std::unexpected(before.error());
     }
-    const auto target = target_of(io, *before, *url);
+    const auto target =
+        connect ? target_in(io, *before, *url, connect->profile) : target_of(io, *before, *url);
     if (!target) {
         return std::unexpected(target.error());
     }
@@ -940,6 +1005,35 @@ std::expected<void, Error> init_url(const std::filesystem::path& config_file,
         got->provider.name = other->second;
     }
     std::string default_ref;
+    if (connect) {
+        const auto& p = got->provider;
+        const std::string_view now = connect->current_default;
+        const bool usable = now.starts_with("env.") ||
+                            std::ranges::any_of(saved->config.providers, [&](const auto& other) {
+                                return now.starts_with(other.name + "/");
+                            });
+        io.say(saved_at(config_file));
+        if (!usable && !got->models.empty()) {
+            default_ref = std::format("{}/{}", p.name, suggest_default(got->models));
+            io.say("  main model: " + ui::show::one_line(default_ref) + " (change it: /model)");
+        } else if (!target->known) {
+            const auto& place = p.profile.empty() ? p.name : p.profile;
+            const auto in_use =
+                std::ranges::find_if(saved->config.providers, [&](const auto& other) {
+                    return now.starts_with(other.name + "/");
+                });
+            // `lol use` goes from one profile to another: in one there is `/model`.
+            const bool beside =
+                in_use != saved->config.providers.end() && in_use->profile == p.profile;
+            io.say(std::format(
+                "  start on it: {} · or mix it in: \"workers gpt from {}\"",
+                beside ? "/model"
+                       : std::format("lol use {}", p.profile.empty() ? "default" : p.profile),
+                place));
+        }
+        return default_ref.empty() ? std::expected<void, Error>{}
+                                   : store_default(save_default, default_ref);
+    }
     if (!target->known) {
         const std::vector<Checked> checked{std::move(*got)};
         if (auto picked = ask_default(io, checked)) {

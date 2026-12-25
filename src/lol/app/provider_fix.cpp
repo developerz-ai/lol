@@ -15,7 +15,7 @@ bool from_env(const config::Provider& p) {
 }
 
 std::string change_key(const config::Provider& p) {
-    const auto again = init_command(p.url);
+    const auto again = connect_command(p.url, from_env(p) ? std::string_view{} : p.profile);
     return p.key.starts_with('$')
                ? std::format("export {}=… (a key that works), or: {}", p.key.substr(1), again)
                : again;
@@ -73,13 +73,17 @@ std::string shown_origin(const net::Url& url) {
     return out;
 }
 
-std::string init_command(std::string_view url) {
+std::string connect_command(std::string_view url, std::string_view profile) {
     const auto at = net::parse_url(url);
     if (!at) {
         return "lol init";
     }
     const auto path = at->target.substr(0, at->target.find('?'));
-    return std::format("lol init {}{}", shown_origin(*at), path == "/" ? "" : path);
+    return std::format("lol connect {}{}{}{}",
+                       shown_origin(*at),
+                       path == "/" ? "" : path,
+                       profile.empty() ? "" : " ",
+                       profile);
 }
 
 std::string NoList::fix() const {

@@ -353,7 +353,7 @@ TEST_CASE("ui panel: a row shows provider/model[window] and its output speed", "
                                 .out_tps = 84.4}};
     const auto wide = panel(rows, kNow, 100, Style{});
     REQUIRE(wide.size() == 1);
-    CHECK(wide[0].starts_with(" ● worker:x   router/gpt-6.2-sol[400k]   edit a.cpp"));
+    CHECK(wide[0].starts_with(" ● worker:x   work/gpt-6.2-sol[400k]   edit a.cpp"));
     CHECK(wide[0].ends_with("27m   239k · 84 t/s"));
     CHECK(text::width(wide[0]) <= 100);
     rows[0].model = "anthropic/claude-opus-5-5";
@@ -378,10 +378,10 @@ TEST_CASE("ui panel: a short row sheds the action, the speed, the time, the mode
         CHECK(text::width(lines[0]) <= w);
         return lines[0];
     };
-    // ` ● worker:x   router/gpt-6.2-sol[400k]` is 38 columns; time and tokens 13, the speed 9.
-    CHECK(at(60) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
-    CHECK(at(51) == " ● worker:x   router/gpt-6.2-sol[400k]   27m   239k");
-    CHECK(at(38) == " ● worker:x   router/gpt-6.2-sol[400k]");
+    // ` ● worker:x   work/gpt-6.2-sol[400k]` is 36 columns; time and tokens 13, the speed 9.
+    CHECK(at(58) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k · 84 t/s");
+    CHECK(at(49) == " ● worker:x   work/gpt-6.2-sol[400k]   27m   239k");
+    CHECK(at(36) == " ● worker:x   work/gpt-6.2-sol[400k]");
     CHECK(at(20) == " ● worker:x");
     CHECK(at(8) == " ● work…");
 }
@@ -524,9 +524,9 @@ TEST_CASE("ui panel: a coloured row strips back to the plain one; plain has no e
             CHECK(text::strip_ansi(color[i]) == plain[i]);
         }
     }
-    // Name 11 wide (worker:slow), model 24, the action 54: what is left of 120.
+    // Name 11 wide (worker:slow), model 22, the action 56: what is left of 120.
     CHECK(panel(rows, kNow, 120, Style{})[0] ==
-          " ● worker:x      router/gpt-6.2-sol[400k]   edit a.cpp" + std::string(47, ' ') +
+          " ● worker:x      work/gpt-6.2-sol[400k]   edit a.cpp" + std::string(49, ' ') +
               "27m   239k · 84 t/s");
     const auto color = panel(rows, kNow, 120, Style{.color = true});
     const Style s{.color = true};

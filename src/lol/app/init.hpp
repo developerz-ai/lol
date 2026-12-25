@@ -72,15 +72,24 @@ struct SignIn {
                                                   std::span<const config::Provider> from_env = {},
                                                   const SignIn& sign_in = {});
 
+// `lol connect <url> [profile]` (decision 028): nothing is asked that has an answer already.
+struct Connect {
+    std::string profile;         // or a provider's full name, `work.near`; empty: the host names it
+    std::string current_default; // the default model there is, if any
+};
+
 // `lol init <url>` (decision 026): one provider, by a sign-in where its origin offers one, else by
 // its key. One that is configured at that origin gets the new key in place of the old one, and
-// nothing else is asked; a new one is asked its name and the default model.
+// nothing else is asked; a new one is asked its name and the default model. With `connect` neither
+// is: it is the `router` of the profile, and the default model stays, or is the strongest one of
+// the new list where there is none.
 [[nodiscard]] std::expected<void, Error> init_url(const std::filesystem::path& config_file,
                                                   std::string_view typed,
                                                   const InitIo& io,
                                                   const ListModels& list_models,
                                                   const SaveDefault& save_default,
-                                                  const SignIn& sign_in);
+                                                  const SignIn& sign_in,
+                                                  const std::optional<Connect>& connect = {});
 
 // The real terminal: prompts on stderr, input from stdin, echo off for secrets.
 [[nodiscard]] InitIo terminal_io();

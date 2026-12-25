@@ -733,7 +733,7 @@ std::string Session::command_model(const std::string& named) {
     if (!provider.empty() && listing.providers.empty()) {
         return named; // a full ref, and its provider has no list or did not answer
     }
-    const auto chain = models_->match_chain(named, listing);
+    const auto chain = models_->match_chain(named, listing, /*of_a_file=*/true);
     if (!chain) {
         // Another tool's id, in a file written for that tool (08 § Commands).
         fanout_.on_notice(std::format(

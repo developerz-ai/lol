@@ -291,6 +291,22 @@ std::vector<std::string> resume_rows(std::span<const SessionSummary> sessions, s
     return out;
 }
 
+namespace {
+
+// Why a source that was opened has nothing to pick, and what to do.
+std::vector<std::string> no_models(const SourceList::Row& source) {
+    if (source.cut_off) {
+        return {source.state, source.fix.empty() ? std::string{} : "fix: " + source.fix};
+    }
+    if (source.idle || source.state.empty()) {
+        return {"no models now · " + source.state};
+    }
+    return {std::format("it lists none · one you know by name: /model {}/<model>",
+                        show::one_line(source.provider))};
+}
+
+} // namespace
+
 ModelPicker::ModelPicker(std::vector<ModelChoice> models, std::vector<Source> sources)
     : models_(std::move(models))
     , states_(std::move(sources))
@@ -371,8 +387,13 @@ ModelPicker::render(std::size_t width, std::size_t max_rows, const Style& style)
     if (open_) {
         auto rows = open_->render(width, max_rows, style);
         if (!searches_ && sources_.rows()[marked_].models.empty()) {
-            const auto why = "   no models now · " + sources_.rows()[marked_].state;
-            rows.back() = style.paint(Tone::dim, text::truncate(why, width));
+            rows.resize(1); // the title
+            for (const auto& said : no_models(sources_.rows()[marked_])) {
+                for (const auto& row : text::wrap(said, width > 3 ? width - 3 : 1)) {
+                    rows.push_back(style.paint(Tone::dim, "   " + row));
+                }
+            }
+            rows.resize(std::min(rows.size(), max_rows + 1));
         }
         return rows;
     }

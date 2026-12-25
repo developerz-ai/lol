@@ -10,6 +10,7 @@
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/error.hpp"
 #include "lol/provider/public_doc.hpp"
+#include "lol/provider/reasoning.hpp"
 #include "lol/provider/seams.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -61,6 +62,8 @@ struct ModelInfo {
     bool price_varies = false; // listed at -1 (OpenRouter's routers): who answers sets the price
     std::optional<bool> tools{};
     std::optional<bool> reasoning{};
+    std::vector<Reasoning>
+        efforts{};                // how much it can be told to think, `off` aside; empty: unsaid
     std::optional<bool> images{}; // takes image input
     // Anthropic's list: `capabilities.thinking.types.adaptive.supported`. Unset: not said.
     std::optional<ThinkingForm> thinking_form{};
@@ -113,15 +116,22 @@ parse_model_list(std::string_view body);
 // The models.dev provider id of the seller behind an endpoint ("" when unknown).
 [[nodiscard]] std::string models_dev_seller(const Endpoint& endpoint);
 
+// How a provider that is no gateway is paid, where its url says it: `metered` at a vendor's or
+// seller's API, `subscription` at a coding plan's; else empty.
+[[nodiscard]] std::string_view billing_at(const std::string& base_url);
+
 // Fills fields the provider's list left unknown; the provider's own values win. Limits and names
 // come from any entry of the same model; a price only from `seller`'s entry for that exact id, so
 // an unknown seller (a local server, a router lol has no table for) never gets someone else's.
+// What a gateway serves through its OpenRouter account costs what OpenRouter asks for it.
 void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_view seller);
 
 // multi-ai-router's `GET /v1/catalog` ({"data": [{id, context_length, max_output_tokens,
 // pricing: {input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok,
 // long_context: {from_prompt_tokens, …the same…}}}]}) onto the listed models: its window, output
-// and prices win (null = unknown, kept).
+// and prices win (null = unknown, kept). A model that only this list has is added: it is where the
+// router names what a metered account passes on (OpenRouter's hundreds), which `/v1/models` leaves
+// out.
 void apply_gateway_catalog(std::string_view body, std::vector<ModelInfo>& models);
 
 // The real context limit a context-overflow error states, e.g. "maximum context length is

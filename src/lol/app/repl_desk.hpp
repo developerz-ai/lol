@@ -178,6 +178,7 @@ private:
     void effort(const std::string& typed);
     void autocompact(const std::string& typed);
     // What they take, and what each word comes to here.
+    // `auto`, then the levels main's model takes, `off` first.
     [[nodiscard]] std::vector<ui::Command::Word> effort_words() const;
     [[nodiscard]] std::string compacts(std::string_view policy) const;
     // One of a few words, picked with the arrows in the frame rows; nullopt: left as it is.

@@ -43,6 +43,9 @@ struct Target {
     // How the model list says it takes thinking (Request::thinking_form); unset = not said.
     std::optional<ThinkingForm> thinking_form{};
     std::string stands_for{}; // Request::stands_for, from the model list
+    // The levels its list says it takes (ModelInfo::efforts): a request for a higher one asks for
+    // the highest of them.
+    std::vector<Reasoning> efforts{};
 };
 
 struct UsageRecord {

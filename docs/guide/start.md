@@ -24,9 +24,9 @@ If one of these is set in your shell, you are done. `lol init` checks the key an
 | OpenRouter | `OPENROUTER_API_KEY` |
 | z.ai | `ZAI_API_KEY` |
 
-Have a router? Give `lol init` its address and sign in; there is no key to copy ([how](providers.md#pool-your-subscriptions-and-keys)):
+Have a router? Connect to it and approve in the browser; there is no key to copy ([how](providers.md#pool-your-subscriptions-and-keys)):
 ```bash
-lol init router.example.com
+lol connect router.example.com
 ```
 For anything else, a local server too, run `lol init`. Any URL that speaks the OpenAI or the Anthropic API works ([recipes](providers.md)):
 ```
@@ -43,9 +43,9 @@ $ lol init
 ```
 The key is not shown while you type. Three things can stand in for it: `$MY_KEY` (an environment variable), `!pass show my-key` (a command that prints it) and `-` (none, for a server that needs no key). Enter takes what the brackets show. If the URL turns out to be wrong, or nothing answers there, `lol init` says so and asks for the URL again.
 
-Run `lol init` again to add, replace or delete a provider, or `lol init <url>` to give the one at that URL a new key. The file it replaces stays as `config.toml.bak`.
+Run `lol init` again to add, replace or delete a provider, or `lol connect <url>` to give the one at that URL a new key. The file it replaces stays as `config.toml.bak`.
 
-`lol -h` lists every command and flag, and a mistyped one gets the right one named; `init`, `models`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
+`lol -h` lists every command and flag, and a mistyped one gets the right one named; `connect`, `init`, `models`, `use`, `update` and `bug` have their own `-h`. Each short flag has a long form: `lol --help`, `lol --version`, `lol --print` (`-p`), `lol --continue`, `lol --resume`, `lol --model`, `lol --worktree`.
 
 You need not pick a model now: lol starts on a strong one of your provider's and names it in its first line ([which model](models-and-cost.md#which-model)).
 

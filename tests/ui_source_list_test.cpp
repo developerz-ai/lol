@@ -112,27 +112,65 @@ TEST_CASE("ui source list: nothing listed is nothing to draw, a source without a
     CHECK(SourceList{{}, silent}.rows().empty());
 }
 
-TEST_CASE("ui source list: whose accounts there are, by profile, what is paid first", "[ui]") {
+TEST_CASE("ui source list: whose accounts there are, what is paid for first", "[ui]") {
     const auto rows = screen(picker());
     CHECK(rows.front() ==
           " /model  ❯" + std::string(52, ' ') + "Enter: its models · type: search all 7");
     CHECK(V(rows.begin() + 1, rows.end()) ==
-          V{"   work",
-            "     ChatGPT      subscription   2 of 2 ready · week 53% used, resets Sun 00:01",
-            " ▸ ✓ z.ai         subscription   ready",
-            "     Claude       subscription   needs login",
-            "     OpenRouter   API            $185 of $200 left, resets 1 Jan",
-            "     Kilo         free           ready",
-            "   home",
-            "     Claude       subscription   5 of 7 ready · 2 need login · week 58% used",
-            "     z.ai         subscription",
-            "     Kimi         subscription   disabled"});
+          V{"   subscriptions",
+            "     ChatGPT      work   2 of 2 ready · week 53% used, resets Sun 00:01",
+            " ▸ ✓ z.ai         work   ready",
+            "     Claude       home   5 of 7 ready · 2 need login · week 58% used",
+            "     z.ai         home",
+            "     Claude       work   needs login",
+            "     Kimi         home   disabled",
+            "   API",
+            "     OpenRouter   work   $185 of $200 left, resets 1 Jan",
+            "   free",
+            "     Kilo         work   ready"});
+}
+
+TEST_CASE("ui source list: a router that gave no list is a row that says why", "[ui]") {
+    // Failure first: with the keys of both routers unset, `/model` opened on OpenRouter's models,
+    // and what was wrong stood in the lines above it.
+    const Whose own{"env", "openrouter", "OpenRouter", kApi};
+    auto gone = source({"work", "router", "work.router", ""}, "key $WORK_KEY is not set");
+    gone.cut_off = true;
+    gone.fix = "export WORK_KEY=… (a key that works), or: lol connect https://r.example work";
+    auto using_it = model(own, "acme/one");
+    using_it.current = true;
+    ModelPicker p{{using_it}, {source(own, "$41 of $50 left"), gone}};
+    const auto rows = screen(p);
+    CHECK(V(rows.begin() + 1, rows.end()) ==
+          V{"   API",
+            " ▸ ✓ OpenRouter    env    $41 of $50 left",
+            "   not connected",
+            "     work.router   work   key $WORK_KEY is not set"});
+    p.key(key(KeyKind::down));
+    CHECK(p.key(key(KeyKind::enter)) == FormState::open);
+    CHECK(
+        screen(p) ==
+        V{" /model · work · work.router  ❯ ",
+          "   key $WORK_KEY is not set",
+          "   fix: export WORK_KEY=… (a key that works), or: lol connect https://r.example work"});
+    for (std::size_t room = 1; room < 6; ++room) { // however narrow, never more than there is room
+        CHECK(screen(p, 24, room).size() <= room + 1);
+    }
+    CHECK(p.key(key(KeyKind::esc)) == FormState::open);
+}
+
+TEST_CASE("ui source list: one that lists nothing but serves takes a name", "[ui]") {
+    ModelPicker p{{model(kZai, "glm-5.4")}, {source(kOpenRouter, "$168 of $200 left")}};
+    p.key(key(KeyKind::down));
+    p.key(key(KeyKind::enter));
+    CHECK(screen(p).back() ==
+          "   it lists none · one you know by name: /model work.router/<model>");
 }
 
 TEST_CASE("ui source list: one that serves nothing now is dim, also without colour it says why",
           "[ui]") {
     const auto rows = picker().render(100, 40, Style{.color = true});
-    CHECK(rows.at(4).starts_with("     \x1b[2mClaude\x1b[22m"));
+    CHECK(rows.at(6).starts_with("     \x1b[2mClaude\x1b[22m"));
     CHECK(rows.at(2).starts_with("     ChatGPT "));
     auto plain = rows;
     std::ranges::transform(plain, plain.begin(), [](const auto& l) { return text::strip_ansi(l); });
@@ -180,8 +218,10 @@ TEST_CASE("ui model picker: Enter opens a source, Esc comes back to it, then lea
 
 TEST_CASE("ui model picker: a source without a model now opens and says why", "[ui]") {
     auto p = picker();
-    p.key(key(KeyKind::down));
-    CHECK(marked(screen(p)) == " ▸   Claude       subscription   needs login");
+    for (int n = 0; n < 3; ++n) {
+        p.key(key(KeyKind::down));
+    }
+    CHECK(marked(screen(p)) == " ▸   Claude       work   needs login");
     CHECK(p.key(key(KeyKind::enter)) == FormState::open);
     CHECK(screen(p) == V{" /model · work · Claude  ❯ ", "   no models now · needs login"});
     CHECK(p.key(key(KeyKind::enter)) == FormState::open); // nothing to pick
@@ -263,9 +303,10 @@ TEST_CASE("ui model picker: a long title leaves room for what is typed", "[ui]")
         screen(p, 80).front().starts_with(" /model · personal · Claude (router-at-home)  ❯ opus"));
 }
 
-TEST_CASE("ui model picker: one profile needs no heading", "[ui]") {
+TEST_CASE("ui model picker: one profile needs no column", "[ui]") {
     ModelPicker p{{model(kZai, "glm-5.4"), model(kChatGpt, "gpt-6.2-sol")}, {}};
-    CHECK(screen(p).at(1) == " ▸   ChatGPT   subscription");
+    CHECK(screen(p).at(1) == "   subscriptions");
+    CHECK(screen(p).at(2) == " ▸   ChatGPT");
     p.key(key(KeyKind::enter));
     CHECK(screen(p).front().starts_with(" /model · ChatGPT  ❯"));
     type(p, "gpt");
@@ -280,21 +321,22 @@ TEST_CASE("ui source list: the marked row stays in view, what is cut off is name
             INFO(room << " rows, " << n << " down");
             CHECK(rows.size() <= room + 1);
             CHECK_FALSE(marked(rows).empty());
-            CHECK((room == 1 || rows.at(1) == "   work" || rows.at(1) == "   home"));
+            CHECK((room == 1 || rows.at(1) == "   subscriptions" || rows.at(1) == "   API" ||
+                   rows.at(1) == "   free"));
             p.key(key(KeyKind::down));
         }
-        CHECK(marked(screen(p, 100, room)).contains("Kimi")); // the last one
+        CHECK(marked(screen(p, 100, room)).contains("Kilo")); // the last one
     }
-    CHECK(screen(picker(), 100, 6).back() == "   ↓ 4 more: Kilo, Claude, z.ai, Kimi");
+    CHECK(screen(picker(), 100, 6).back() == "   ↓ 4 more: Claude, Kimi, OpenRouter, Kilo");
 }
 
-TEST_CASE("ui source list: when narrow how it stands stays, how it is paid gets short", "[ui]") {
-    CHECK(screen(picker(), 60).at(5) == "     OpenRouter   API    $185 of $200 left, resets 1 Jan");
-    CHECK(screen(picker(), 60).at(2) == "     ChatGPT      sub    2 of 2 ready · week 53% used");
-    CHECK(screen(picker(), 50).at(5) == "     OpenRouter   $185 of $200 left, resets 1 Jan");
-    CHECK(screen(picker(), 40).at(5) == "     OpenRouter   $185 of $200 left");
-    CHECK(screen(picker(), 40).at(8) == "     Claude       5 of 7 ready");
-    CHECK(screen(picker(), 34).at(4) == "     Claude       needs login");
+TEST_CASE("ui source list: when narrow whose it is stays, of how it stands what fits", "[ui]") {
+    CHECK(screen(picker(), 60).at(9) == "     OpenRouter   work   $185 of $200 left, resets 1 Jan");
+    CHECK(screen(picker(), 60).at(2) == "     ChatGPT      work   2 of 2 ready · week 53% used");
+    CHECK(screen(picker(), 50).at(9) == "     OpenRouter   work   $185 of $200 left");
+    CHECK(screen(picker(), 40).at(4) == "     Claude       home   5 of 7 ready");
+    // No room for both: how it stands.
+    CHECK(screen(picker(), 34).at(6) == "     Claude       needs login");
 }
 
 TEST_CASE("ui source list: no row is wider than the terminal, nor drives it", "[ui]") {

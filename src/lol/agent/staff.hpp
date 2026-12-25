@@ -77,10 +77,29 @@ public:
     [[nodiscard]] virtual std::expected<std::string, std::string>
     resolve(std::string_view ref) const = 0;
 
-    // The same, with the lists read first when `ref` matches nothing in them.
+    // The same for words the user said ("my claude"): of those that fit, the model in use, which
+    // they picked, and not a newer one.
+    [[nodiscard]] virtual std::expected<std::string, std::string>
+    resolve_said(std::string_view ref) const {
+        return resolve(ref);
+    }
+
+    // As resolve(), with the lists read first when `ref` matches nothing in them.
     [[nodiscard]] virtual boost::asio::awaitable<std::expected<std::string, std::string>>
     find(std::string ref) const {
         co_return resolve(ref);
+    }
+
+    // A file's `model: <name>` may run on `ref`: it stays with the user's accounts in use, or the
+    // name says whose it is. What the user types may always.
+    [[nodiscard]] virtual bool may_run_on(const std::string& /*ref*/,
+                                          std::string_view /*name*/) const {
+        return true;
+    }
+
+    // Full refs of what `ref`, which matches nothing, may have meant; the nearest first.
+    [[nodiscard]] virtual std::vector<std::string> near(std::string_view /*ref*/) const {
+        return {};
     }
 };
 
