@@ -165,7 +165,8 @@ std::expected<std::optional<std::string>, Error> keep_reason(const fs::path& rep
     if (const auto begun = worktrees::work_begun(wt.path, wt.branch, run);
         begun != worktrees::Begun::yes &&
         (begun == worktrees::Begun::unknown ||
-         head_still_for(wt.path, options.now, run).value_or({}) < kGivenUp)) {
+         head_still_for(wt.path, options.now, run)
+                 .value_or(std::chrono::system_clock::duration::zero()) < kGivenUp)) {
         return std::optional<std::string>{std::format(
             "{} has no commits of its own yet: work not started is not merged", wt.branch)};
     }

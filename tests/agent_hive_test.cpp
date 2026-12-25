@@ -1512,16 +1512,17 @@ asio::awaitable<void> fill_the_line(std::shared_ptr<Hive> hive, Rig& rig) {
     (void)co_await task(hive,
                         {{"prompt", "hold"}, {"files_owned", {"h/**"}}, {"background", true}});
     (void)co_await wait_until([&] { return rig.arrived.load() == 1; });
-    const auto order = [&](boost::json::object args) -> asio::awaitable<void> {
+    const auto order = [](std::shared_ptr<Hive> to,
+                          boost::json::object args) -> asio::awaitable<void> {
         args["background"] = true;
-        (void)co_await task(hive, std::move(args));
+        (void)co_await task(to, std::move(args));
     };
-    co_await order({{"prompt", "first"}, {"files_owned", {"a/**"}}});
-    co_await order({{"prompt", "second"}, {"files_owned", {"b/**"}}});
-    co_await order({{"prompt", "stopped"}, {"files_owned", {"c/**"}}});
-    co_await order({{"prompt", "reader"}, {"role", "explore"}});
-    co_await order({{"id", "worker:o"}, {"prompt", "follow-up"}});
-    co_await order({{"prompt", "third"}, {"files_owned", {"d/**"}}});
+    co_await order(hive, {{"prompt", "first"}, {"files_owned", {"a/**"}}});
+    co_await order(hive, {{"prompt", "second"}, {"files_owned", {"b/**"}}});
+    co_await order(hive, {{"prompt", "stopped"}, {"files_owned", {"c/**"}}});
+    co_await order(hive, {{"prompt", "reader"}, {"role", "explore"}});
+    co_await order(hive, {{"id", "worker:o"}, {"prompt", "follow-up"}});
+    co_await order(hive, {{"prompt", "third"}, {"files_owned", {"d/**"}}});
     (void)co_await task(hive, {{"id", "worker:c"}, {"stop", true}});
     rig.release = true;
     for (int reports = 0; reports < 7; ++reports) {
@@ -1540,9 +1541,11 @@ TEST_CASE("hive: of those that wait, a slice under way goes first, then readers,
         ran.push_back(last_text(req));
         return ran.back() == "hold" ? calls({call("h", "hold", {})}) : say("Status: done");
     });
-    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
-        co_await fill_the_line(std::move(hive), rig);
-        co_return 0;
+    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<int> {
+            co_await fill_the_line(std::move(h), r);
+            co_return 0;
+        }(std::move(hive), rig);
     });
     // Failure first: as they came, so the follow-up and the reader waited for every worker.
     CHECK(ran == std::vector<std::string>{
@@ -1582,8 +1585,9 @@ TEST_CASE("hive: new work for a cheap worker is no failed check, and brings no d
                   Rig& r,
                   const auto& ran,
                   std::string& says) -> asio::awaitable<std::vector<std::string>> {
-            const auto next = [&](std::string prompt) -> asio::awaitable<void> {
-                (void)co_await task(h, {{"id", "worker:src"}, {"prompt", std::move(prompt)}});
+            const auto next = [](std::shared_ptr<Hive> to,
+                                 std::string prompt) -> asio::awaitable<void> {
+                (void)co_await task(to, {{"id", "worker:src"}, {"prompt", std::move(prompt)}});
             };
             (void)co_await task(h, {{"prompt", "slice 1"}, {"files_owned", {"src/**"}}});
             // Failure first: the third of these ran on the planner's model, 40 times as dear, and
@@ -1591,14 +1595,14 @@ TEST_CASE("hive: new work for a cheap worker is no failed check, and brings no d
             for (const auto* prompt :
                  {"slice 2", "slice 3", "dies", "slice 4", "no key", "slice 5"}) {
                 ran();
-                co_await next(prompt);
+                co_await next(h, prompt);
             }
             says = "Status:     partial (half done)";
-            co_await next("slice 6");
+            co_await next(h, "slice 6");
             says = "Status: done";
-            co_await next("the red one"); // a first failure: it said so itself
+            co_await next(h, "the red one"); // a first failure: it said so itself
             (void)co_await task(h, {{"role", "review"}, {"prompt", "review src"}});
-            co_await next("it leaks"); // the second: a reviewer did
+            co_await next(h, "it leaks"); // the second: a reviewer did
             std::vector<std::string> out;
             for (const auto& asked : r.provider.requests()) {
                 out.push_back(asked.model);
@@ -1628,14 +1632,16 @@ TEST_CASE(
                      .choices = {}});
     rig.staff.run_on(rig.staff.base());
     rig.provider.respond([](const auto&) { return FakeProvider::Reply(say("Status: done")); });
-    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
-        (void)co_await task(hive, {{"prompt", "x"}, {"files_owned", {"src/**"}}});
-        for (int i = 0; i < 2; ++i) {
-            rig.commands.record(
-                CommandRecord{.agent = "main", .command = "make test", .exit_code = 1});
-            (void)co_await task(hive, {{"id", "worker:src"}, {"prompt", "still red"}});
-        }
-        co_return 0;
+    (void)with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<int> {
+            (void)co_await task(h, {{"prompt", "x"}, {"files_owned", {"src/**"}}});
+            for (int i = 0; i < 2; ++i) {
+                r.commands.record(
+                    CommandRecord{.agent = "main", .command = "make test", .exit_code = 1});
+                (void)co_await task(h, {{"id", "worker:src"}, {"prompt", "still red"}});
+            }
+            co_return 0;
+        }(std::move(hive), rig);
     });
     const auto asked = rig.provider.requests();
     REQUIRE(asked.size() == 3);
@@ -2166,14 +2172,16 @@ TEST_CASE("hive: a PR whose head the forge moved is still the one of the worker 
         bool let_go = false;
     };
 
-    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) -> asio::awaitable<Said> {
-        Said out;
-        auto got = co_await task(hive, {{"prompt", "land"}, {"worktree", "one"}});
-        out.first = got.result.content;
-        out.let_go = rig.worktrees.holds.at("one").expired();
-        got = co_await task(hive, {{"id", "worker:one"}, {"prompt", "and more"}}, "t2");
-        out.second = got.result.content;
-        co_return out;
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<Said> {
+            Said out;
+            auto got = co_await task(h, {{"prompt", "land"}, {"worktree", "one"}});
+            out.first = got.result.content;
+            out.let_go = r.worktrees.holds.at("one").expired();
+            got = co_await task(h, {{"id", "worker:one"}, {"prompt", "and more"}}, "t2");
+            out.second = got.result.content;
+            co_return out;
+        }(std::move(hive), rig);
     });
     // Failure first: main read of no PR, and the worktree was held to the end of the run.
     INFO(said.first);

@@ -71,6 +71,28 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "access": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "expiresAt": {
+                      "type": "number"
+                    },
+                    "notify": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "token": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token",
+                    "expiresAt",
+                    "notify"
+                  ],
+                  "type": "object"
+                },
                 "address": {
                   "minLength": 1,
                   "type": "string"
@@ -87,7 +109,8 @@
               "required": [
                 "id",
                 "name",
-                "address"
+                "address",
+                "access"
               ],
               "type": "object"
             },

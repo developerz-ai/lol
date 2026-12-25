@@ -84,8 +84,9 @@ TEST_CASE("tests: git is the same whoever runs them, and wherever", "[os]") {
     const lol::test::TempDir dir;
     const auto said = [&dir](const std::string& command) {
         const auto file = dir / "said";
+        // What it says is what counts: `grep` ends with 1 when it finds nothing.
         // NOLINTNEXTLINE(concurrency-mt-unsafe): one thread here
-        (void)std::system(
+        [[maybe_unused]] const int code = std::system(
             std::format(
                 "cd '{}' && {{ {}; }} > '{}' 2>&1", dir.path().string(), command, file.string())
                 .c_str());

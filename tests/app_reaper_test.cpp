@@ -32,9 +32,9 @@ namespace {
 std::function<int()> leads(std::function<int(const sigset_t& term)> body) {
     return [body = std::move(body)] {
         sigset_t term{};
-        ::sigemptyset(&term);
-        ::sigaddset(&term, SIGTERM);
-        ::sigprocmask(SIG_BLOCK, &term, nullptr);
+        sigemptyset(&term); // macros on macOS: no `::`
+        sigaddset(&term, SIGTERM);
+        ::pthread_sigmask(SIG_BLOCK, &term, nullptr);
         ::setpgid(0, 0); // last: the test waits for it
         return body(term);
     };

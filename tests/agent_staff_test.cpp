@@ -760,8 +760,8 @@ TEST_CASE("staff: a job goes to a model far dearer than main only by the user's 
     struct Told : Priced {
         StaffBoard plain;
 
-        explicit Told(const ModelResolver& resolver)
-            : plain{Staff::all("r/glm-main"), resolver, [](const Staff&, bool) {
+        explicit Told(const ModelResolver& as_written)
+            : plain{Staff::all("r/glm-main"), as_written, [](const Staff&, bool) {
                         return std::expected<void, std::string>{};
                     }} {
             plain.offer(board.picks());
@@ -772,7 +772,7 @@ TEST_CASE("staff: a job goes to a model far dearer than main only by the user's 
             });
         }
 
-        StaffBoard::Job job(std::string_view ref, std::string_view role = "worker") {
+        StaffBoard::Job placed(std::string_view ref, std::string_view role = "worker") {
             const auto got = plain.for_job(ref, role);
             REQUIRE(got);
             return *got;
@@ -780,47 +780,47 @@ TEST_CASE("staff: a job goes to a model far dearer than main only by the user's 
     } t{names};
 
     // Failure first: main read the planner's name on its staff line and put each hard job there.
-    const auto hard = t.job("r/claude-big");
+    const auto hard = t.placed("r/claude-big");
     CHECK(hard.ref == "r/gpt-big"); // the top of the list
     CHECK(hard.note ==
           "r/claude-big costs 40x main's price, and the user did not ask for it: r/gpt-big does "
           "this job. What fails its check twice goes to the planner's model by itself; a plan's "
           "`strong` seat, or the user's word for the strongest: model \"strong\"");
-    CHECK(t.job("r/llama-huge").ref == "r/gpt-big"); // one it knows of from its training
+    CHECK(t.placed("r/llama-huge").ref == "r/gpt-big"); // one it knows of from its training
     // What is on the list was shown with its price, and what costs little needs no leave.
     for (const auto* ref : {"r/gpt-big", "r/gpt-mid", "r/muse-small", "r/glm-main", "r/unpriced"}) {
-        CHECK(t.job(ref).ref == ref);
-        CHECK(t.job(ref).note.empty());
+        CHECK(t.placed(ref).ref == ref);
+        CHECK(t.placed(ref).note.empty());
     }
     CHECK(t.plain.bar("r/gpt-big"));
-    CHECK(t.job("r/claude-big").ref == "r/gpt-mid");
+    CHECK(t.placed("r/claude-big").ref == "r/gpt-mid");
     // The plan is the planner's, and a review a judge's.
-    CHECK(t.job("r/claude-big", "plan").ref == "r/claude-big");
-    CHECK(t.job("r/llama-huge", "plan").ref == "r/claude-big");
+    CHECK(t.placed("r/claude-big", "plan").ref == "r/claude-big");
+    CHECK(t.placed("r/llama-huge", "plan").ref == "r/claude-big");
 
     SECTION("the user named its family") {
         t.plain.heard("claude for the hard parts, please");
-        CHECK(t.job("r/claude-big").ref == "r/claude-big");
-        CHECK(t.job("r/llama-huge").ref == "r/gpt-mid");
+        CHECK(t.placed("r/claude-big").ref == "r/claude-big");
+        CHECK(t.placed("r/llama-huge").ref == "r/gpt-mid");
     }
     SECTION("the user's words gave it a role") {
         REQUIRE(t.plain.apply({{"role", "explore"}, {"model", "r/llama-huge"}}));
-        CHECK(t.job("r/llama-huge").ref == "r/llama-huge");
+        CHECK(t.placed("r/llama-huge").ref == "r/llama-huge");
     }
     SECTION("no list: main does it") {
         t.plain.main_is("r/glm-main");
         t.plain.offer({});
-        CHECK(t.job("r/claude-big").ref == "r/glm-main");
+        CHECK(t.placed("r/claude-big").ref == "r/glm-main");
     }
     SECTION("main is paid for by a subscription: what is billed by the token waits for the user") {
         t.rates["r/glm-main"].paid_for = true;
-        CHECK(t.job("r/unlisted-cheap").ref == "r/unlisted-cheap"); // no price: not known
+        CHECK(t.placed("r/unlisted-cheap").ref == "r/unlisted-cheap"); // no price: not known
         t.rates["r/unlisted-cheap"] = {.price = 0.2};
-        const auto job = t.job("r/unlisted-cheap");
+        const auto job = t.placed("r/unlisted-cheap");
         CHECK(job.ref == "r/gpt-mid");
         CHECK(job.note.contains("$0.2 per million tokens beside a main that costs nothing more"));
         t.rates["r/unlisted-cheap"].paid_for = true;
-        CHECK(t.job("r/unlisted-cheap").ref == "r/unlisted-cheap");
+        CHECK(t.placed("r/unlisted-cheap").ref == "r/unlisted-cheap");
     }
 }
 

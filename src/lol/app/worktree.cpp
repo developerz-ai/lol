@@ -1032,6 +1032,7 @@ auto on_pool(const boost::asio::any_io_executor& pool, F f)
     // Shared with the job: it may outlive the one that waits for it.
     const auto out = std::make_shared<std::optional<std::invoke_result_t<F&>>>();
     co_await run_on(pool, [out, job = std::move(f)] { out->emplace(job()); });
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): run_on ends once the job has run
     co_return std::move(**out);
 }
 

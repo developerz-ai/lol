@@ -365,8 +365,7 @@ TEST_CASE("a command runs only once whoever ends it knows its group", "[tools][p
             ::raise(SIGKILL);
             return 0;
         };
-        (void)Child::spawn(io.get_executor(), spec);
-        ::_exit(1);
+        ::_exit(Child::spawn(io.get_executor(), spec) ? 2 : 1); // never comes here
     }
     ::close(fds[1]);
     pid_t pgid = -1;

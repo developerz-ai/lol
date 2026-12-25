@@ -656,7 +656,11 @@ Region region_of(std::string_view text,
             continue;
         }
         const auto weight = telling(old_line(each.line)) * kUnit / in_file.seen;
-        if (weight == 0 || (work += in_file.seen) > kMaxVoteWork) {
+        if (weight == 0) {
+            continue;
+        }
+        work += in_file.seen;
+        if (work > kMaxVoteWork) {
             continue;
         }
         for (const auto i : in_file.at) {

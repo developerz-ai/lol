@@ -422,15 +422,16 @@ asio::awaitable<ToolResult> pr_logs_action(const Args& args, Ctx& ctx) {
             continue;
         }
         out += digest_log(*log, 5, tail, most);
-        if (saved) {
-            out += "\nfull log: " + path.string();
-        } else if (ec) {
-            out += std::format("\nfull log not saved: {}: {}", dir.string(), ec.message());
-        } else if (auto w = write_private(path, *log); !w) {
-            out += "\nfull log not saved: " + w.error();
-        } else {
-            out += "\nfull log: " + path.string();
+        std::string unsaved; // why
+        if (!saved && ec) {
+            unsaved = std::format("{}: {}", dir.string(), ec.message());
+        } else if (!saved) {
+            if (auto w = write_private(path, *log); !w) {
+                unsaved = w.error();
+            }
         }
+        out +=
+            unsaved.empty() ? "\nfull log: " + path.string() : "\nfull log not saved: " + unsaved;
     }
     co_return ok(out + elsewhere);
 }
