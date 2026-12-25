@@ -35,4 +35,3 @@ One record per one-way door. Format: context · decision · consequences · date
 | [029](029-web-and-relay.md) | lol on the web: `lol.developerz.ai` signs in and lists, a relay the user runs reaches the servers over SSH; the hub holds no key |
 | [030](030-link.md) | `LOL_LINK=<dir>`: events, state and an input FIFO beside an interactive lol, for a program that shows it elsewhere |
 | [031](031-openrouter-sort.md) | OpenRouter: `sort = "price"` by default, `throughput`, `latency` or `balanced` in `config.toml`, `cheapest` and `fastest` in words |
-||||||| bbbcd84f
