@@ -51,6 +51,23 @@ jobs:
           # the list itself is never in the tree. Empty on a fork's PR; the other rules still run.
           PUBLIC_TREE_PRIVATE_WORDS: ${{ secrets.PUBLIC_TREE_PRIVATE_WORDS }}
 
+  # A PR's run ends where lint is red: that is said within a minute, and the next push asks again.
+  # Four pushes of 2026-12-25 went on for 17 to 37 minutes behind it, 114 to 229 of machine time each.
+  # No leg waits for this job, so a green run is no slower; a leg it ends still saves its ccache.
+  stop:
+    needs: lint
+    if: >-
+      failure() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # ends this run; a fork's token may not
+    steps:
+      - run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # Which legs this change can break: scripts/ci-scope.ts, the module `bin/test --changed` and
   # `bin/ci --list` use too, so laptop and CI answer the same. It fails closed: a path it does not
   # know, or an error of its own, runs every leg; the nightly and a run by hand run every leg.

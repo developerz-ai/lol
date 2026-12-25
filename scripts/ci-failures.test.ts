@@ -186,6 +186,15 @@ test('each failed job: conclusion, the steps that did not succeed, stage, cause,
   expect(w.out.at(-1)).toBe('bin/ci-failures: #7 at aaaaaaaaa: 3 failed job(s)\n');
 });
 
+test('what red lint has ended is not reported beside it; a job cancelled for another reason is', async () => {
+  const lint: Job = { ...setup, id: '110', name: 'lint' };
+  const w = world([lint, cancelled]);
+  expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);
+  expect(w.out.at(-1)).toBe('bin/ci-failures: #7 at aaaaaaaaa: 1 failed job(s)\n');
+  expect(w.text()).toContain('lint (ci) · failure · repro: bin/ci lint\n');
+  expect(await ciFailures(world([cancelled]).deps, { pr: 7 }, plain)).toBe(1);
+});
+
 test('a timed-out job with nothing recognised shows its last lines; nothing failed is exit 0', async () => {
   const w = world([timedOut]);
   expect(await ciFailures(w.deps, { pr: 7 }, plain)).toBe(1);

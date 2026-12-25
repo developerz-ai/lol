@@ -165,7 +165,10 @@ export async function ciFailures(
   for (const r of runs) {
     // The attempt read above, pinned: a re-run started since is another attempt's jobs.
     const failed = (await deps.gh.jobsOf(r.id, r.attempt)).filter((j) => FAILED.has(j.conclusion));
-    for (const j of failed) failures.push(await readJob(deps, r, j, pr));
+    // Red lint ends the run (ci.yml's `stop`): what was cancelled with it has nothing to say.
+    const stopped = failed.some((j) => j.name === 'lint' && j.conclusion === 'failure');
+    for (const j of failed)
+      if (!stopped || j.conclusion !== 'cancelled') failures.push(await readJob(deps, r, j, pr));
   }
   if (options.json) deps.write(`${JSON.stringify(failures, null, 2)}\n`);
   else for (const f of failures) deps.write(show(f));
