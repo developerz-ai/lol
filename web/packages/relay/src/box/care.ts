@@ -35,10 +35,10 @@ const AUTO_IDS: readonly (typeof RECLAIM_IDS)[number][] = [
 
 /**
  * Off: nothing is deleted on a server unless a person asked for it; over 90 % it is only offered.
- * Before it is turned on this must have been tried on a real, full server and not only on the stand-ins
- * of the tests: docker's build cache and nameless images (one of `docker commit` and one of
- * `docker import` stay), `pnpm store prune`, `uv cache prune` and apt, with named volumes, stopped
- * containers and a repo with uncommitted work beside them that must be the same afterwards.
+ * It was tried on one full server, an Ubuntu 24.04 in a virtual machine with docker 29, pnpm, uv and
+ * apt: named volumes, stopped containers, images of `docker commit` and `docker import`, and a repo
+ * with uncommitted work were the same afterwards. Not tried: an older docker, which keeps the images
+ * a build has replaced, and ccache, Go and cargo in use.
  */
 const AUTO_CLEAN = false;
 

@@ -153,6 +153,11 @@ export class Steps {
     return next;
   }
 
+  /** Once what was asked for last is written there, or could not be. */
+  async synced(): Promise<void> {
+    await this.#syncing.catch(() => undefined);
+  }
+
   async #github(): Promise<Outcome> {
     const now = await signIn(this.#env.line, null);
     if (now.state !== 'skipped') return now;

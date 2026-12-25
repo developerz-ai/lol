@@ -168,3 +168,30 @@ test('all a page can ask of a server and its sessions gets there', async () => {
   await it.until(() => it.session(next.id)?.state === 'working');
   expect(it.host.box().name).toBe('renamed');
 });
+
+test('a session that starts right after the box came back has the providers of now', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.providers = [{ name: 'before', url: 'https://a.example.com', key: null, sort: null }];
+  it.host.open();
+  await online(it);
+  sshd.cut();
+  await it.until(() => it.host.box().state === 'offline');
+  it.providers = [{ name: 'now', url: 'https://b.example.com', key: null, sort: null }];
+  // What the box is takes a while to say: nothing waits for that.
+  await sshd.write('bin/hostname', '#!/bin/sh\nuntil [ -e ~/named ]; do sleep 0.02; done\n', 0o755);
+  await online(it);
+  // What lol would read, at the moment it starts.
+  await sshd.shell('mv .local/bin/lol real && mkdir -p .local/bin');
+  await sshd.write(
+    '.local/bin/lol',
+    '#!/bin/sh\n[ -e ~/read ] || cp ~/.lol/config.toml ~/read\nexec bash ~/real "$@"\n',
+    0o755,
+  );
+  await it.host.start({ dir: '~', kind: 'lol' });
+  while ((await sshd.read('read')) === null) await Bun.sleep(5);
+  expect(await sshd.read('read')).toContain('[now]');
+  await sshd.write('named', '');
+});

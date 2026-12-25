@@ -245,6 +245,8 @@ export class Host implements BoxHost {
       return;
     }
     this.#become(this.#steps.fresh() ? 'setup' : 'online', 'done');
+    // They may have changed while it was away, and a session can start from here on.
+    if (!this.#steps.fresh()) this.syncProviders();
     void this.#watchOver(turn);
     for (const follow of this.#follows) this.#go(follow);
     await this.#prepare(turn);
@@ -347,7 +349,6 @@ export class Host implements BoxHost {
   }
 
   syncProviders(): void {
-    // Offline: every connection begins with it anyway.
     if (this.#line.up) void this.#steps.providers().catch(() => undefined);
   }
 
@@ -417,6 +418,7 @@ export class Host implements BoxHost {
     if (input.kind === 'lol' && state === 'failed') {
       throw refuse('no_lol', detail ?? 'lol could not be installed there.', 'Run the setup again.');
     }
+    await this.#steps.synced(); // lol reads its providers once, when it starts
     return this.#sessions.start(input);
   }
 
