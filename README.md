@@ -56,7 +56,7 @@ By `bench/run.sh` on the v1.9.0 release binary, on a GitHub runner, 2026-12-25 (
 | memory, waiting for you | 12.6 MiB | 25 MiB |
 | memory, six agents streaming, with the programs lol starts | 24.4 MiB | 40 MiB |
 | the one file to install | 16.8 MiB | 17 MiB |
-| first token, from a local test server | 10.1 ms | 10 ms |
+| first token, from a local test server | 10.1 ms | 10 ms, missed |
 
 - **On real models:** 5 of 5 small tasks on real Python projects done with no message from a person, $2.34 in all. One run each, on GLM 5.1, with an early lol ([record](evals/results/2026-12-16-lol-live-glm-5.1.md)).
 - **The judge errs:** on its own test cases it sent finished work back in 4 of 76 verdicts, and refused all 76 with a planted defect ([record](evals/results/2026-12-23-judge-v1.4-gpt-6-luna.md)). Expect worse on work it was not tuned on.
