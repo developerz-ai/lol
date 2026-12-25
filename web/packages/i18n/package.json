@@ -1,0 +1,17 @@
+{
+  "name": "@web/i18n",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Flat catalogs with loud misses",
+  "exports": {
+    ".": "./src/index.ts",
+    "./deck": "./src/deck.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ../../tsconfig.json"
+  },
+  "dependencies": {
+    "@ultimat3/i18n": "33.2.0"
+  }
+}

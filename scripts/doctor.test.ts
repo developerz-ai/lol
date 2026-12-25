@@ -11,7 +11,17 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { builds, bunVersion, ccache, doctor, github, linters, testDir, tidyCache } from './doctor';
+import {
+  builds,
+  bunVersion,
+  ccache,
+  doctor,
+  github,
+  linters,
+  testDir,
+  tidyCache,
+  web,
+} from './doctor';
 import { BUILD_LOCK } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
@@ -406,6 +416,35 @@ describe('what makes a setup slow or answers wrong', () => {
     expect(await said()).toMatch(/note .*gh auth login/);
     expect(await said(0)).toMatch(/note .*REST quota is used up.*12:04 UTC\n.*ok .*4000 GraphQL/);
     expect(await said(9)).toMatch(/^ {2}ok .*9 REST/);
+  });
+});
+
+describe('web/', () => {
+  const said = async (dir: string, code: number, stdout = '', browsers: string[] = []) => {
+    const r = { lines: [], fixes: 0 };
+    await web(r, fakeRunner(() => ({ code, stdout })).run, dir, browsers);
+    return { fixes: r.fixes, text: (r.lines as string[]).join('\n') };
+  };
+
+  test('a checkout without it says nothing', async () => {
+    expect(await said(join(scratch, 'none'), 0)).toEqual({ fixes: 0, text: '' });
+  });
+
+  test('no packages is a FIX; what only its gate needs is a note', async () => {
+    const dir = mkdtempSync(join(scratch, 'web-'));
+    mkdirSync(join(dir, 'web'));
+    writeFileSync(join(dir, 'web/package.json'), '{}');
+    const bare = await said(dir, 1);
+    expect(bare.fixes).toBe(1);
+    expect(bare.text).toContain('FIX   web/ has no packages: (cd web && bun install)');
+    expect(bare.text).toContain('note  docker does not answer');
+    mkdirSync(join(dir, 'web/node_modules/.bin'), { recursive: true });
+    writeFileSync(join(dir, 'web/node_modules/.bin/x'), '');
+    const ready = await said(dir, 0, 'postgres\n', [join(dir, 'web/package.json')]);
+    expect(ready.fixes).toBe(0);
+    expect(ready.text).not.toContain('note');
+    expect(ready.text).toContain('test services running (postgres)');
+    expect(ready.text).toContain('down --volumes');
   });
 });
 

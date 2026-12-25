@@ -1,0 +1,248 @@
+// What the relay knows and the page shows: boxes, their vitals, the sessions on them.
+
+/** Milliseconds since the epoch. */
+export type Millis = number;
+
+export interface Me {
+  /** `gh:<GitHub user id>`: stays when a login is renamed. */
+  readonly uid: string;
+  readonly login: string;
+  readonly name: string;
+  readonly avatar: string | null;
+}
+
+export interface RelayInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+}
+
+/** Used and total bytes. */
+export interface Meter {
+  readonly used: number;
+  readonly total: number;
+}
+
+export interface Proc {
+  readonly pid: number;
+  readonly name: string;
+  /** Percent of the whole machine, 0–100. */
+  readonly cpu: number;
+  /** Bytes. */
+  readonly mem: number;
+}
+
+export interface Vitals {
+  readonly at: Millis;
+  /** Percent of all cores, 0–100. */
+  readonly cpu: number;
+  readonly load: readonly [number, number, number];
+  readonly mem: Meter;
+  readonly swap: Meter;
+  /** The filesystem of `~/workspace`. */
+  readonly disk: Meter;
+  /** Bytes a second. */
+  readonly net: { readonly rx: number; readonly tx: number };
+  /** The processes that use the most, at most five. */
+  readonly top: readonly Proc[];
+}
+
+/** One point of a box's recent past, for its lines. */
+export interface Sample {
+  readonly at: Millis;
+  /** Percent, 0–100. */
+  readonly cpu: number;
+  readonly mem: number;
+  /** Bytes a second. */
+  readonly rx: number;
+  readonly tx: number;
+}
+
+export interface Facts {
+  readonly hostname: string;
+  readonly os: string;
+  readonly arch: string;
+  readonly cores: number;
+  readonly ram: number;
+  readonly disk: number;
+  readonly bootedAt: Millis;
+  readonly sudo: boolean;
+  readonly docker: boolean;
+  /** Version of lol, `null` where there is none. */
+  readonly lol: string | null;
+  /** The GitHub login of `gh`, `null` when it is not signed in. */
+  readonly gh: string | null;
+}
+
+/** Why something does not work, and what to do about it. */
+export interface Problem {
+  readonly code: string;
+  readonly message: string;
+  readonly fix?: string;
+  /** With `host_key_changed`: the fingerprint the server shows now, `SHA256:…`. */
+  readonly seen?: string;
+}
+
+export type StepId = 'connect' | 'system' | 'memory' | 'lol' | 'providers' | 'github' | 'workspace';
+export type StepState = 'todo' | 'doing' | 'done' | 'skipped' | 'failed';
+
+export interface Step {
+  readonly id: StepId;
+  readonly state: StepState;
+  readonly detail?: string;
+}
+
+export type AlertKind = 'disk' | 'memory' | 'load' | 'oom';
+
+export interface Alert {
+  readonly kind: AlertKind;
+  readonly level: 'warn' | 'bad';
+  /** Percent for disk and memory, load per core for load, the killed program for oom. */
+  readonly value: number | string;
+  readonly at: Millis;
+}
+
+/** Something that can go because it is made again by itself. */
+export interface Reclaim {
+  readonly id: string;
+  readonly bytes: number;
+}
+
+export interface Care {
+  readonly alerts: readonly Alert[];
+  /** Unset until somebody asked, or the disk was over its limit. */
+  readonly reclaim?: readonly Reclaim[];
+  readonly lastClean?: { readonly at: Millis; readonly freed: number; readonly auto: boolean };
+}
+
+export type BoxState = 'connecting' | 'setup' | 'online' | 'offline' | 'refused';
+
+export interface Box {
+  readonly id: string;
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+  readonly user: string;
+  readonly state: BoxState;
+  /** Set while `state` is offline or refused. */
+  readonly why?: Problem;
+  /** Place in the list. */
+  readonly order: number;
+  /** How many lols work here at once; more wait in the queue. */
+  readonly limit: number;
+  readonly facts?: Facts;
+  readonly vitals?: Vitals;
+  readonly setup: readonly Step[];
+  readonly care: Care;
+}
+
+export interface Dir {
+  /** Absolute. */
+  readonly path: string;
+  /** `org/repo` when it lies at `~/workspace/<org>/<repo>`, else the path from home. */
+  readonly name: string;
+  readonly branch: string | null;
+  readonly usedAt: Millis;
+}
+
+export type SessionKind = 'lol' | 'shell';
+
+export type SessionState =
+  /** Waits for a free place on its box. */
+  | 'queued'
+  | 'starting'
+  /** Waits for the next line. Also a shell. */
+  | 'idle'
+  | 'working'
+  /** Its questions wait for an answer. */
+  | 'asking'
+  | 'paused'
+  /** Out of fuel, or the provider is down: goes on by itself. */
+  | 'parked'
+  | 'done'
+  /** Only a person can go on: a payment, a refused key. */
+  | 'blocked'
+  | 'stopped'
+  /** Its process is gone. */
+  | 'ended';
+
+export interface Pr {
+  readonly number: number;
+  /** `owner/repo` when it is not the session's own. */
+  readonly repo?: string;
+  readonly title?: string;
+  readonly url?: string;
+  readonly state: string;
+}
+
+export interface Question {
+  readonly q: string;
+  /** The recommended one first. */
+  readonly options: readonly string[];
+  readonly why?: string;
+}
+
+export interface Ask {
+  readonly questions: readonly Question[];
+  /** The first options are taken then; `null`: it waits for the answer. */
+  readonly until: Millis | null;
+}
+
+export interface Session {
+  readonly id: string;
+  readonly box: string;
+  readonly kind: SessionKind;
+  /** Of a shell opened beside a lol: that session. */
+  readonly beside: string | null;
+  /** A tmux session somebody else started on this box; it can be looked at, not closed. */
+  readonly external: boolean;
+  readonly dir: string;
+  /** As `Dir.name`. */
+  readonly name: string;
+  readonly state: SessionState;
+  readonly reason?: string;
+  /** What it was asked to do, as typed. */
+  readonly goal: string | null;
+  /** 0–100; `null` when nobody can say. */
+  readonly percent: number | null;
+  readonly eta: { readonly seconds: number; readonly range: number | null } | null;
+  readonly startedAt: Millis;
+  readonly changedAt: Millis;
+  readonly todo: { readonly done: number; readonly total: number };
+  readonly prs: readonly Pr[];
+  readonly tokens: number;
+  readonly costUsd: number | null;
+  readonly costEstimated: boolean;
+  readonly model: string | null;
+  readonly ask: Ask | null;
+  /** The run ended or asks, and this member has not opened it since. */
+  readonly unseen: boolean;
+}
+
+/** Which host OpenRouter picks: decision 031. */
+export type Sort = 'price' | 'throughput' | 'latency' | 'balanced';
+
+export interface Provider {
+  /** As in lol's config: `openrouter`, `work.router`. */
+  readonly name: string;
+  readonly url: string;
+  /** The last four characters of the key, `null` when it has none. */
+  readonly key: string | null;
+  /** Only where the URL is OpenRouter's. */
+  readonly sort: Sort | null;
+  readonly models: number | null;
+  readonly why?: Problem;
+  readonly addedAt: Millis;
+}
+
+export interface SshKey {
+  readonly publicKey: string;
+  readonly fingerprint: string;
+  /** Made by the relay, or brought by the member. */
+  readonly source: 'made' | 'brought';
+}
+
+export interface Defaults {
+  /** A model ref for new sessions; `null`: lol's own default. */
+  readonly model: string | null;
+}

@@ -1,0 +1,330 @@
+// One member while the relay runs: a host per box, the pages connected, and what flows between.
+import type { Box, Me, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
+import type { BoxEnv, BoxHost, BoxSpec, KeyPair, Ssh } from './box/port';
+import { History } from './history';
+import { type Notifier, needsYou, noticeOf } from './notify';
+import type { Page } from './page';
+import { Pages } from './pages';
+import { refuse } from './problem';
+import { ProviderDesk, type ProviderDeskParts } from './providers/desk';
+import type { Dial } from './reach';
+import type { MemberStore } from './store/member-store';
+import type { Uploads } from './uploads';
+
+export interface MemberParts {
+  readonly ssh: Ssh;
+  readonly dial: Dial;
+  readonly notifier: Notifier;
+  readonly uploads: Uploads;
+  readonly log: (line: string, thrown?: unknown) => void;
+  readonly providers: Omit<ProviderDeskParts, 'store' | 'push' | 'changed'>;
+}
+
+/** Enough for a team's whole fleet, and a bound on what one member can make the relay hold. */
+const MOST_BOXES = 100;
+const DEFAULT_LIMIT = 2;
+/** A box that hangs does not hold up a new key, or a goodbye. */
+const DISTRUST_WITHIN = 5_000;
+
+const shownKey = ({ publicKey, fingerprint, source }: SshKey): SshKey => ({
+  publicKey,
+  fingerprint,
+  source,
+});
+
+export class Member {
+  readonly pages: Pages;
+  readonly providers: ProviderDesk;
+  private readonly hosts = new Map<string, BoxHost>();
+  private readonly watched = new Set<string>();
+  private readonly pasts = new Map<string, History>();
+  /** Without its private half; still known when an operator deleted the rows. */
+  private key: SshKey;
+
+  constructor(
+    public me: Me,
+    readonly store: MemberStore,
+    private readonly parts: MemberParts,
+  ) {
+    this.pages = new Pages(parts.log);
+    this.providers = new ProviderDesk({
+      ...parts.providers,
+      store,
+      push: (key, push) => this.push(key, push),
+      changed: () => this.each((host) => host.syncProviders()),
+    });
+    this.key = shownKey(store.key());
+    for (const spec of store.boxes()) this.makeHost(spec).open();
+  }
+
+  private each(act: (host: BoxHost) => void): void {
+    for (const host of this.hosts.values()) act(host);
+  }
+
+  private push(key: string, push: Push): void {
+    for (const page of this.pages) page.push(key, push);
+  }
+
+  private makeHost(spec: BoxSpec): BoxHost {
+    const { id } = spec;
+    const env: BoxEnv = {
+      spec,
+      key: () => this.store.key(),
+      providers: () => this.store.providers(),
+      defaults: () => ({ model: this.store.model() }),
+      notes: this.store.notes(id),
+      member: this.me.uid,
+      dial: this.parts.dial,
+      githubToken: () => this.githubToken(id),
+    };
+    const isMine = () => this.hosts.get(id) === host;
+    const host: BoxHost = this.parts.ssh.host(env, {
+      box: (box) => {
+        if (!isMine()) return; // a last word of one that was removed
+        for (const page of this.pages) page.drop(`vitals:${id}`);
+        this.push(`box:${id}`, { t: 'box', box });
+      },
+      vitals: (vitals) => {
+        if (!isMine()) return;
+        this.pasts.get(id)?.add(vitals);
+        this.push(`vitals:${id}`, { t: 'vitals', box: id, vitals });
+      },
+      session: (session) => {
+        if (isMine()) this.changed(host, session);
+      },
+      sessionGone: (session) => {
+        if (isMine()) this.gone(id, session);
+      },
+    });
+    this.hosts.set(id, host);
+    this.pasts.set(id, new History());
+    return host;
+  }
+
+  private async githubToken(except: string): Promise<string | null> {
+    for (const [id, host] of this.hosts) {
+      if (id === except) continue;
+      // A box that is offline has none to give: the next one is asked.
+      const token = await host.githubToken().catch(() => null);
+      if (token !== null) return token;
+    }
+    return null;
+  }
+
+  private changed(host: BoxHost, session: Session): void {
+    this.push(`session:${session.id}`, { t: 'session', session });
+    if (session.kind !== 'lol') return;
+    const before = this.store.state(session.id);
+    if (before === session.state) return;
+    this.store.setState(session.box, session.id, session.state);
+    // Without a state before it, the session is new here and nobody waits for its end.
+    if (before === null || !needsYou(session.state)) return;
+    for (const page of this.pages) if (page.sees(session.id)) return;
+    void this.tell(host, session);
+  }
+
+  private async tell(host: BoxHost, session: Session): Promise<void> {
+    try {
+      const token = this.store.notifyToken();
+      if (token === null) return;
+      const notice = noticeOf(session, host.box());
+      const sent = await this.parts.notifier.send(this.me.uid, token, notice);
+      // A page that connected meanwhile may have brought a fresh one.
+      if (sent === 'refused' && this.store.notifyToken() === token) this.store.setNotifyToken(null);
+    } catch (thrown) {
+      this.parts.log('a push message failed', thrown);
+    }
+  }
+
+  private gone(box: string, session: string): void {
+    this.store.setState(box, session, null);
+    this.push(`session:${session}`, { t: 'session.gone', session });
+    for (const page of this.pages) page.forget((id) => id === session);
+    this.parts.uploads.endSession(session);
+  }
+
+  connect(page: Page): void {
+    this.pages.add(page);
+  }
+
+  disconnect(page: Page): void {
+    page.end();
+    this.pages.delete(page);
+    this.rewatch();
+  }
+
+  snapshot(relay: Snapshot['relay']): Snapshot {
+    const hosts = [...this.hosts.values()];
+    return {
+      me: this.me,
+      relay,
+      boxes: hosts.map((host) => host.box()).sort((a, b) => a.order - b.order),
+      sessions: hosts.flatMap((host) => host.sessions()),
+      providers: this.providers.list(),
+      key: this.key,
+      defaults: { model: this.store.model() },
+    };
+  }
+
+  /** The member's own box, else `not_found`, as for one that does not exist. */
+  host(box: string): BoxHost {
+    const host = this.hosts.get(box);
+    if (host === undefined) throw refuse('not_found', 'This server is not on your list.');
+    return host;
+  }
+
+  history(box: string): readonly Sample[] {
+    this.host(box);
+    return this.pasts.get(box)?.list() ?? [];
+  }
+
+  hostOf(session: string): BoxHost {
+    const host = this.hosts.get(session.split('.', 1)[0] ?? '');
+    if (host === undefined) throw refuse('not_found', 'This session is gone.');
+    return host;
+  }
+
+  addBox(
+    input: Pick<BoxSpec, 'host' | 'port' | 'user'> & {
+      readonly name?: string;
+      readonly password?: string;
+    },
+  ): Box {
+    const { host, port, user, password } = input;
+    const boxes = this.store.boxes();
+    if (boxes.some((box) => box.host === host && box.port === port && box.user === user)) {
+      throw refuse('exists', `${user}@${host} is on your list already.`);
+    }
+    if (boxes.length >= MOST_BOXES) {
+      throw refuse('too_many', `A member has at most ${MOST_BOXES} servers on a relay.`);
+    }
+    const spec: BoxSpec = {
+      id: crypto.randomUUID().replaceAll('-', '').slice(0, 12),
+      name: input.name ?? host,
+      host,
+      port,
+      user,
+      order: boxes.length,
+      limit: DEFAULT_LIMIT,
+    };
+    this.store.addBox(spec);
+    const made = this.makeHost(spec);
+    made.open(password === undefined ? undefined : { password });
+    const box = made.box();
+    this.push(`box:${spec.id}`, { t: 'box', box });
+    return box;
+  }
+
+  editBox(
+    id: string,
+    change: { readonly name?: string; readonly limit?: number; readonly order?: number },
+  ): Box {
+    const host = this.host(id);
+    const before = this.store.boxes();
+    const old = before.find((box) => box.id === id);
+    if (old === undefined) throw refuse('not_found', 'This server is not on your list.');
+    const edited = { ...old, name: change.name ?? old.name, limit: change.limit ?? old.limit };
+    const others = before.filter((box) => box.id !== id);
+    const place = Math.min(change.order ?? before.indexOf(old), others.length);
+    const after = [...others.slice(0, place), edited, ...others.slice(place)].map((box, order) => ({
+      ...box,
+      order,
+    }));
+    const moved = after.filter((box) => box.id === id || before[box.order]?.id !== box.id);
+    this.store.saveBoxes(moved);
+    for (const spec of moved) {
+      const its = this.host(spec.id);
+      its.edit(spec);
+      this.push(`box:${spec.id}`, { t: 'box', box: its.box() });
+    }
+    return host.box();
+  }
+
+  async removeBox(id: string): Promise<void> {
+    const host = this.host(id);
+    this.hosts.delete(id);
+    this.pasts.delete(id);
+    this.watched.delete(id);
+    for (const { id: session } of host.sessions()) this.gone(id, session);
+    for (const page of this.pages) {
+      page.forget((session) => session.startsWith(`${id}.`));
+      page.drop(`vitals:${id}`);
+    }
+    this.store.removeBox(id);
+    this.push(`box:${id}`, { t: 'box.gone', box: id });
+    await host.close();
+  }
+
+  /** A box is watched while any page watches it. */
+  rewatch(): void {
+    for (const [id, host] of this.hosts) {
+      const on = [...this.pages].some((page) => page.watching.has(id));
+      if (on === this.watched.has(id)) continue;
+      if (on) this.watched.add(id);
+      else this.watched.delete(id);
+      host.watch(on);
+    }
+  }
+
+  /**
+   * The new key goes to every box that answers before it takes the old one's place, and the old one
+   * leaves those that took it: it may be replaced because somebody else has it.
+   */
+  async changeKey(key: KeyPair): Promise<void> {
+    const old = this.key;
+    const took: BoxHost[] = [];
+    await Promise.all(
+      this.online().map(async (host) => {
+        try {
+          await host.trust(key);
+          took.push(host);
+        } catch (thrown) {
+          this.parts.log('a box did not take a key', thrown);
+        }
+      }),
+    );
+    this.store.setKey(key);
+    this.key = shownKey(key);
+    await this.distrust(took, old, { leaving: false });
+    // One that did not take the old key may take this one; by itself it does not ask again.
+    this.each((host) => {
+      if (host.box().state === 'refused') host.open();
+    });
+  }
+
+  private online(): readonly BoxHost[] {
+    return [...this.hosts.values()].filter((host) => host.box().state === 'online');
+  }
+
+  /** Only a key the relay made: the member's own may have been there before, as their only way in. */
+  private async distrust(
+    hosts: readonly BoxHost[],
+    key: SshKey,
+    how: { readonly leaving: boolean },
+  ): Promise<void> {
+    if (key.source !== 'made') return;
+    const done = hosts.map((host) =>
+      host.distrust(key.publicKey, how).catch((thrown) => {
+        this.parts.log('a box kept an old key', thrown);
+      }),
+    );
+    await Promise.race([Promise.all(done), Bun.sleep(DISTRUST_WITHIN)]);
+  }
+
+  /** For good: the key that is deleted here is taken off the boxes that can be reached. */
+  async leave(code: number, why: string): Promise<void> {
+    this.pages.close(code, why);
+    await this.distrust(this.online(), this.key, { leaving: true });
+    await this.close(code, why);
+  }
+
+  /** `why` tells the pages; the boxes and what runs on them stay as they are. */
+  async close(code: number, why: string): Promise<void> {
+    this.pages.close(code, why);
+    this.providers.close();
+    this.parts.uploads.endMember(this.me.uid);
+    const hosts = [...this.hosts.values()];
+    this.hosts.clear();
+    await Promise.allSettled(hosts.map((host) => host.close()));
+  }
+}

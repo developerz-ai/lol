@@ -1,0 +1,198 @@
+import { afterEach, describe, expect, mock, test } from 'bun:test';
+import type { LinkEvent } from '@web/protocol';
+import { aHub, deckOver, HOME, signedOut, why } from '../../../test/deck';
+import { aBox, aSession, settle } from '../../../test/relay';
+
+// The browser's Solid: under `bun test` its name answers the server's, where nothing reacts.
+mock.module('solid-js', () => require('../../../../../node_modules/solid-js/dist/solid.js'));
+const { flush } = await import('solid-js');
+const { createDeck, hostOf } = await import('./deck');
+
+const { open, stopAll } = deckOver(createDeck, flush);
+afterEach(stopAll);
+
+describe('looking and not looking', () => {
+  const start = async () => {
+    const world = open();
+    await settle();
+    await world.welcome({ boxes: [aBox('b1'), aBox('b2')], sessions: [aSession('s1', 'b1')] });
+    await settle();
+    return world;
+  };
+
+  test('boxes somebody looks at are named to the relay, once for all that open together', async () => {
+    const { deck, host } = await start();
+    const asked = () => host.socket.asked.filter((each) => each.t === 'box.watch');
+    const before = asked().length;
+    const stop = [deck.watch('home/b1'), deck.watch('home/b2'), deck.watch('home/b1')];
+    deck.watch('gone/b1')();
+    await settle();
+    expect(asked()).toHaveLength(before + 1);
+    expect(asked().at(-1)?.boxes).toEqual(['b1', 'b2']);
+    stop[0]?.();
+    stop[1]?.();
+    await settle();
+    expect(asked().at(-1)?.boxes).toEqual(['b1']);
+    host.show(false);
+    expect(asked().at(-1)?.boxes).toEqual([]);
+    host.show(true);
+    expect(asked().at(-1)?.boxes).toEqual(['b1']);
+  });
+
+  test('hidden for a while it lets go of what it follows, and comes back to the same byte', async () => {
+    const { deck, host } = await start();
+    const heard: string[] = [];
+    const seen: (readonly LinkEvent[])[] = [];
+    const stop = deck.follow('home/s1', {
+      start: (from) => void heard.push(`start ${from}`),
+      events: (batch) => {
+        heard.push(`${batch.from}-${batch.to}`);
+        seen.push(batch.events);
+      },
+    });
+    await host.socket.answer('session.open', { from: 10, todo: [] });
+    host.socket.push({ t: 'events', session: 's1', from: 10, to: 20, events: [] });
+    const screen: string[] = [];
+    const term = deck.terminal(
+      'home/s1',
+      { cols: 80, rows: 24 },
+      { open: () => screen.push('open'), data: () => screen.push('data'), end: () => undefined },
+    );
+    await host.socket.answer('term.open', { term: 4 });
+    host.socket.term(4, new Uint8Array([1]));
+    term.write('x');
+    term.size(90, 24);
+    expect(host.socket.bytes).toHaveLength(1);
+    expect(host.socket.last('term.size')).toMatchObject({ term: 4, cols: 90 });
+
+    host.show(false);
+    await host.pass(10_000);
+    host.show(true);
+    host.show(false);
+    expect(host.socket.last('session.leave')).toBeUndefined();
+    await host.pass(30_000);
+    expect(host.socket.last('session.leave')).toMatchObject({ session: 's1' });
+    expect(host.socket.last('term.close')).toMatchObject({ term: 4 });
+    host.show(true);
+    await settle();
+    expect(host.socket.last('session.open')).toMatchObject({ session: 's1', from: 20 });
+    await host.socket.answer('session.open', { from: 20, todo: [] });
+    await host.socket.answer('term.open', { term: 5 });
+    host.socket.push({ t: 'term.end', term: 5 });
+    expect(heard).toEqual(['start 10', '10-20']);
+    expect(screen).toEqual(['open', 'data', 'open']);
+    stop();
+    expect(
+      await why(
+        Promise.resolve(deck.follow('gone/s', { start: () => undefined, events: () => undefined })),
+      ),
+    ).toBe('it worked');
+  });
+
+  test('a session on a relay that is not there fails in words', () => {
+    const { deck } = open(aHub([]));
+    const said: string[] = [];
+    deck.follow('gone/s', {
+      start: () => undefined,
+      events: () => undefined,
+      failed: (problem) => said.push(problem.code),
+    });
+    expect(said).toEqual(['offline']);
+  });
+
+  test('the clock ticks, and a stopped deck leaves nothing behind', async () => {
+    const { deck, host } = await start();
+    expect(deck.now()).toBe(host.time);
+    deck.stop();
+    expect(host.listeners).toBe(0);
+    expect(host.socket.closed).toBe(true);
+    expect(host.read('lol.deck')).toContain('b1');
+  });
+});
+
+describe('relays come and go', () => {
+  test('a wrong password joins nothing and leaves no row', async () => {
+    const { deck, host, world } = open(aHub([]));
+    await settle();
+    const joined = why(deck.join({ address: 'https://new.example.com', password: 'no' }));
+    await settle();
+    host.socket.onopen?.();
+    await settle();
+    await host.socket.refuse('hello', 'bad_password');
+    expect(await joined).toBe('bad_password');
+    flush();
+    expect(deck.relays()).toEqual([]);
+    expect(world.removed).toEqual(['new']);
+  });
+
+  test('joined, renamed, left', async () => {
+    const { deck, host, world, welcome } = open(aHub([]));
+    await settle();
+    const joining = deck.join({ address: 'https://new.example.com', password: 'yes', name: 'n' });
+    await settle();
+    await welcome({ boxes: [aBox('b1')] });
+    const relay = await joining;
+    flush();
+    expect(relay.name).toBe('n');
+    expect(deck.boxIds()).toEqual(['new/b1']);
+    await deck.rename('new', 'other');
+    flush();
+    expect(world.renamed).toEqual([['new', 'other']]);
+    expect(deck.relays()[0]?.name).toBe('other');
+    const left = deck.leave('new');
+    await settle();
+    await host.socket.answer('leave', null);
+    await left;
+    flush();
+    expect(deck.relays()).toEqual([]);
+    expect(deck.boxIds()).toEqual([]);
+    expect(world.removed).toEqual(['new']);
+  });
+
+  test('joining one that is there keeps it, whatever comes of it; one that is gone can be left', async () => {
+    const { deck, host, world } = open();
+    await settle();
+    const again = why(deck.join({ address: HOME.address, password: 'no' }));
+    await settle();
+    host.socket.onopen?.();
+    await settle();
+    await host.socket.refuse('hello', 'not_member');
+    expect(await again).toBe('not_member');
+    flush();
+    expect(deck.relays()).toHaveLength(1);
+    expect(world.removed).toEqual([]);
+    deck.relays()[0]?.retry();
+    expect(host.sockets).toHaveLength(3);
+    await deck.leave('home');
+    expect(world.removed).toEqual(['home']);
+  });
+
+  test('signed out while asking for a token', async () => {
+    const world = aHub();
+    const { signedOut: out } = open({
+      ...world,
+      hub: {
+        ...world.hub,
+        access: async () => {
+          throw signedOut;
+        },
+      },
+    });
+    await settle();
+    expect(out()).toBe(1);
+  });
+
+  test('a file goes to its relay with a token', async () => {
+    const { deck, host } = open();
+    await settle();
+    host.onPost = () => ({ id: 'u', at: 3, path: 'tmp/a.png' });
+    expect(await deck.upload('home/s1', new File(['abc'], 'a.png'))).toBe('tmp/a.png');
+    expect(host.posted[0]?.url.href).toStartWith('https://home.example.com/upload?session=s1');
+    expect(host.posted[0]?.token).toBe('t');
+  });
+});
+
+test('an address in a sentence is its host', () => {
+  expect(hostOf('https://relay.example.com:8443')).toBe('relay.example.com:8443');
+  expect(hostOf('relay')).toBe('relay');
+});

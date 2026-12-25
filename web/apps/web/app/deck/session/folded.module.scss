@@ -1,0 +1,33 @@
+@use '../../../shared/tokens' as t;
+
+.line {
+  @include t.type(small);
+  @include t.focus-ring;
+
+  display: grid;
+  grid-template-columns: t.rem(20px) minmax(0, 1fr);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: t.role('fg-muted');
+  font-family: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      color: t.role('fg-strong');
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+    align-items: center;
+  }
+}
+
+.sign {
+  padding-block-start: t.rem(3px);
+  font-size: t.rem(14px);
+  line-height: 0;
+}

@@ -1,0 +1,122 @@
+# Watches a box for as long as the relay is connected, and prints JSON lines:
+#   home      once: the home directory, the address of the tmux socket
+#   vitals    each reading; oom: a program the kernel killed for memory
+#   others    tmux sessions that are not lol's, when they changed
+#   session   one of ours, when anything about it changed; gone: it is off the list
+#   ready     after the first look at all sessions
+# Its input is its remote control: `fast`, `slow`, `now` (look at the sessions), `all` (and at the
+# rest), or an empty line (still there). When that ends, or nothing comes for five minutes, it ends too.
+# $1: the awk program. $2: /proc, or what a test has in its place.
+export LC_ALL=C
+proc=${2:-/proc} disk=$HOME
+[[ -d $HOME/workspace ]] && disk=$HOME/workspace
+sock=${TMUX_TMPDIR:-/tmp}/tmux-$UID/default
+
+# mawk would else wait for a full buffer of input.
+awk=(awk)
+awk -W version 2>&1 </dev/null | grep -qi '^mawk' && awk=(awk -W interactive)
+exec > >(exec "${awk[@]}" -v page="$(getconf PAGESIZE 2>/dev/null || echo 4096)" "$1")
+
+# What changes from one moment to the next is read with nothing but bash: no process is started for
+# it. /proc/stat has a line per core and a very long one for the interrupts, so only its first.
+brief() {
+  local line
+  read -r line <"$proc/stat" && printf '%s\n' "$line"
+  while read -r line; do
+    case $line in Mem[TA]* | Swap[TF]*) printf '%s\n' "$line" ;; esac
+  done <"$proc/meminfo"
+  read -r line <"$proc/loadavg" && printf '%s\n' "$line"
+  read -r line <"$proc/uptime" && printf '%s\n' "$line"
+  while read -r line; do printf '%s\n' "$line"; done <"$proc/net/dev"
+}
+
+# And the processes, the disk, the kernel's kills and other people's tmux: three processes and most
+# of the cost, so only in every fifth reading.
+vitals() { # full
+  brief
+  if [[ -n $1 ]]; then
+    cat "$proc/vmstat" "$proc"/[0-9]*/stat 2>/dev/null
+    stat -f -c '@disk %S %b %f %a' "$disk"
+  fi
+  echo @end
+  [[ -z $1 ]] || others
+}
+
+others() {
+  [[ -S $sock ]] && tmux -u list-sessions \
+    -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
+  echo @others
+}
+
+declare -A was=()
+# No process is started for a session that did not change: this runs every few seconds.
+sessions() {
+  local m d id meta state queued live code tries bye said last key here=' '
+  for m in "$web"/*/meta.json; do
+    d=${m%/meta.json} id=${m%/meta.json}
+    id=${id##*/}
+    [[ -r $m && ! -e $d/closed ]] || continue
+    here+="$id "
+    meta= state= code=null tries=0 queued=false live=false bye=false
+    [[ -r $d/state.json ]] && IFS= read -r -d '' state <"$d/state.json"
+    [[ -e $d/queued ]] && queued=true
+    alive "$id" && live=true
+    [[ -r $d/code ]] && read -r code <"$d/code"
+    [[ -r $d/tries ]] && read -r tries <"$d/tries"
+    key=$queued$live$code$tries$state
+    [[ ${was[$id]-} == "$key" ]] && continue
+    was[$id]=$key
+    said=null last=
+    if [[ $live$queued == falsefalse ]]; then
+      tail -n 1 "$d/events.jsonl" 2>/dev/null | grep -q '"t":"bye"' && bye=true
+      if [[ -z $state ]]; then
+        # It never got to work: what lol said about it, or what stood on the screen.
+        said=$(tail -c 16384 "$d/events.jsonl" 2>/dev/null | grep -a '^{.*"t":"notice".*}$' | tail -n 1)
+        [[ -r $d/last ]] && IFS= read -r -d '' last <"$d/last"
+        last=${last//\\/\\\\} last=${last//\"/\\\"} last=${last//$'\n'/\\n} last=${last//[[:cntrl:]]/ }
+      fi
+    fi
+    IFS= read -r -d '' meta <"$m"
+    state=${state//$'\n'/ }
+    printf '{"t":"session","id":"%s","queued":%s,"live":%s,"code":%s,"tries":%s,"bye":%s,"meta":%s,"state":%s,"said":%s,"last":"%s"}\n' \
+      "$id" "$queued" "$live" "${code:-null}" "${tries:-0}" "$bye" "${meta//$'\n'/ }" "${state:-null}" "${said:-null}" "$last"
+  done
+  for id in "${!was[@]}"; do
+    [[ $here == *" $id "* ]] && continue
+    unset "was[$id]"
+    printf '{"t":"gone","id":"%s"}\n' "$id"
+  done
+}
+
+home=${HOME//\\/\\\\}
+printf '{"t":"home","home":"%s"}\n' "${home//\"/\\\"}"
+sessions
+echo '{"t":"ready"}'
+vitals full
+
+# Vitals every `every` beats; sessions at each, as they cost next to nothing. The second reading
+# comes soon: only two of them tell a speed.
+beat=0.5 every=1 n=99 since=99 quiet=0 mode=slow
+while :; do
+  if IFS= read -r -t "$beat" word; then
+    quiet=0
+    case $word in
+    fast | slow) mode=$word ;;
+    now) n=$((n - 1)) ;;
+    all) n=99 since=99 ;;
+    *) continue ;;
+    esac
+  elif (($? <= 128)); then
+    exit 0
+  else
+    quiet=$((quiet + ${beat%.*}))
+    ((quiet > 300)) && exit 0
+  fi
+  if [[ $mode == fast ]]; then beat=2 every=1 full=5; else beat=5 every=6 full=1; fi
+  sessions
+  n=$((n + 1))
+  if ((n >= every)); then
+    n=0 since=$((since + 1))
+    if ((since >= full)); then since=0; vitals full; else vitals ''; fi
+  fi
+done

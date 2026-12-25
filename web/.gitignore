@@ -1,0 +1,15 @@
+node_modules/
+.x/
+/dist/
+packages/*/dist/
+*.tsbuildinfo
+.env
+.env.*.local
+.env.production
+/coverage/
+playwright-report/
+test-results/
+repro/bundle-*.json
+/.claude/worktrees/
+# The repository root ignores .env.*; these defaults are committed and hold no secret.
+!.env.development

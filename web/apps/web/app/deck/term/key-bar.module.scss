@@ -1,0 +1,50 @@
+@use '../../../shared/tokens' as t;
+
+// One row over the phone's keyboard. The keys share the width: ten of them fit 360 points.
+.bar {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  flex: none;
+  padding-inline: t.space(1);
+  background: t.role('bg-soft');
+  touch-action: manipulation;
+}
+
+.key {
+  @include t.type(body);
+
+  display: grid;
+  place-items: center;
+  min-block-size: t.touch(target);
+  padding: 0;
+  border: 0;
+  border-radius: t.radius(sm);
+  background: none;
+  color: t.role('fg');
+  font-family: var(--font-mono);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+
+  &:active {
+    background: t.role('fg', 0.12);
+    color: t.role('fg-strong');
+  }
+}
+
+.word {
+  @include t.type(small);
+
+  font-family: var(--font-sans);
+}
+
+.once {
+  background: t.role('fg', 0.14);
+  color: t.role('fg-strong');
+}
+
+.locked {
+  background: t.role('accent');
+  color: t.role('accent-fg');
+}

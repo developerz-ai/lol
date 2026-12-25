@@ -1,0 +1,23 @@
+@use '../../../shared/tokens' as t;
+
+.page {
+  inline-size: 100%;
+  max-inline-size: t.rem(1480px);
+  padding-inline: t.space(6);
+  padding-block-end: t.space(10);
+
+  @include t.respond-down(md) {
+    padding-inline: t.space(4);
+  }
+}
+
+.boxes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.first {
+  padding-block: t.space(6);
+  color: t.role('fg-muted');
+}

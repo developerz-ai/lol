@@ -1,0 +1,131 @@
+@use '../../../shared/tokens' as t;
+
+// The kit's dialog and drawer, as wide as a form wants to be and with the deck's heads: a rule,
+// no fill, the title in the size that is read. What lies behind is darker and not blurred: it is
+// still being worked on, and one may want to read it.
+
+@mixin inside {
+  &::backdrop {
+    backdrop-filter: none;
+  }
+
+  > div > header {
+    padding-block: t.space(2);
+    padding-inline: t.space(5) t.space(2);
+
+    h2 {
+      @include t.type(read);
+
+      font-weight: t.weight(semibold);
+    }
+
+    button {
+      inline-size: t.space(8);
+      block-size: t.space(8);
+      font-size: t.rem(20px);
+
+      @media (pointer: coarse) {
+        inline-size: t.touch(target);
+        block-size: t.touch(target);
+      }
+    }
+  }
+
+  > div > footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: t.space(2);
+    background: none;
+  }
+}
+
+.around {
+  display: contents;
+}
+
+.dialog {
+  @include t.on-kit {
+    @include inside;
+
+    --dialog-max: #{t.rem(480px)};
+  }
+}
+
+.broad {
+  @include t.on-kit {
+    --dialog-max: #{t.rem(720px)};
+  }
+}
+
+// From the bottom, where the thumb is, as high as what is in it.
+.drawer {
+  @include t.on-kit {
+    @include inside;
+
+    max-block-size: calc(100dvh - #{t.space(10)});
+    border-start-start-radius: t.radius(xl);
+    border-start-end-radius: t.radius(xl);
+    overflow: hidden;
+
+    &[open] {
+      display: flex;
+    }
+
+    > div {
+      flex: 1;
+      min-inline-size: 0;
+      block-size: auto;
+    }
+
+    > div > footer {
+      @include t.safe-area-padding(block-end, t.space(3));
+
+      // Under a thumb both buttons are as wide as they can be.
+      > * {
+        flex: 1;
+      }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      animation: rise t.duration(base) t.easing(out);
+    }
+  }
+}
+
+// What opens it is a menu, or a button elsewhere: not the one the kit puts beside it.
+.confirm {
+  display: contents;
+
+  > div > button {
+    display: none;
+  }
+
+  dialog {
+    @include inside;
+
+    p {
+      @include t.type(body);
+
+      text-wrap: pretty;
+    }
+  }
+
+  form button {
+    @include t.type(body);
+
+    min-block-size: t.space(8);
+    padding-block: 0;
+    padding-inline: t.space(3);
+    font-weight: t.weight(medium);
+
+    @media (pointer: coarse) {
+      min-block-size: t.touch(target);
+    }
+  }
+}
+
+@keyframes rise {
+  from {
+    transform: translateY(100%);
+  }
+}

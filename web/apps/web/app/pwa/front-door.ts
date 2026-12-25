@@ -1,0 +1,93 @@
+// Answers the framework gives one way and this app needs another, each at the last moment
+// before it leaves. Ultimate has no setting for them (`As of 33.2`): a route cannot name its
+// worker strategy, a manifest cannot name its start page or an icon of its own.
+import { clearSessionCookie, readSessionCookie } from '@ultimat3/auth';
+import { isAnonymous } from '@ultimat3/core';
+import type { Middleware, RequestContext, UltimateRequest } from '@ultimat3/http';
+import { asset } from '@ultimat3/render';
+import { appAuth } from '../auth/auth';
+import { nobodyCookie } from '../auth/cookie';
+import { DECK_PATH, SIGN_IN_PATH } from '../auth/settings';
+import { WorkerRuleError } from './errors';
+
+const DECK_RULE = '{"p":"^/deck/?$","s":"networkFirst","c":"precache"}';
+
+/**
+ * The deck's page is the same for everybody and changes only with a release, so the kept copy
+ * answers at once, on any network. A new release is picked up by its new worker, on the next open.
+ */
+export function deckFirst(worker: string): string {
+  if (!worker.includes(DECK_RULE)) throw new WorkerRuleError();
+  return worker.replace(DECK_RULE, DECK_RULE.replace('networkFirst', 'cacheFirst'));
+}
+
+/**
+ * The framework shrinks one square to every icon. A launcher that cuts a circle wants the ground up
+ * to the edge and the mark well inside, one that cuts nothing wants round corners: so each is drawn
+ * (`dev/pictures.ts`).
+ */
+const appIcons = () =>
+  (
+    [
+      ['assets/icon-192.png', 192, 'any'],
+      ['assets/icon-512.png', 512, 'any'],
+      ['assets/icon-maskable-192.png', 192, 'maskable'],
+      ['assets/icon-maskable-512.png', 512, 'maskable'],
+      ['assets/icon-mono-512.png', 512, 'monochrome'],
+    ] as const
+  ).map(([path, size, purpose]) => ({
+    src: asset(path),
+    sizes: `${size}x${size}`,
+    type: 'image/png',
+    purpose,
+  }));
+
+/** An installed app opens the deck, not the page that explains it. */
+export const asInstalled = (manifest: string): string =>
+  JSON.stringify({ ...JSON.parse(manifest), start_url: DECK_PATH, icons: appIcons() });
+
+const EDITS: Readonly<Record<string, (text: string) => string>> = {
+  '/sw.js': deckFirst,
+  '/manifest.webmanifest': asInstalled,
+};
+
+/** The worker fetches `/` as well, to keep it: it must get the page and not the deck under its name. */
+const isVisit = (request: UltimateRequest): boolean =>
+  (request.header('sec-fetch-mode') ?? 'navigate') === 'navigate';
+
+/** Whoever has a session goes on to the deck; whether it is still good is asked there. */
+const toDeck = (): Response =>
+  new Response(null, {
+    status: 302,
+    headers: { location: DECK_PATH, 'cache-control': 'private, no-store' },
+  });
+
+/**
+ * The sign-in page: somebody who is in goes on to the deck, unless it has something to say. Anybody
+ * else loses what is left of a session that ran out, above all the name the page goes by.
+ */
+const atSignIn = (request: UltimateRequest, ctx: RequestContext, page: Response): Response => {
+  if (!isAnonymous(ctx.actor)) return ctx.url.searchParams.has('why') ? page : toDeck();
+  const headers = new Headers(page.headers);
+  headers.append('set-cookie', nobodyCookie());
+  if (readSessionCookie(request.raw, appAuth().sessions.policy) !== null) {
+    headers.append('set-cookie', clearSessionCookie(appAuth().sessions.policy));
+  }
+  return new Response(page.body, { status: page.status, headers });
+};
+
+export const frontDoor =
+  (cookieName: () => string): Middleware =>
+  async (request, ctx, next) => {
+    if (request.method !== 'GET') return await next(request, ctx);
+    const signedIn = (request.cookie(cookieName()) ?? '') !== '';
+    if (request.pathname === '/' && signedIn && isVisit(request)) return toDeck();
+    const response = await next(request, ctx);
+    if (request.pathname === SIGN_IN_PATH) return atSignIn(request, ctx, response);
+    const edit = EDITS[request.pathname];
+    if (edit === undefined || response.status !== 200) return response;
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.delete('etag');
+    return new Response(edit(await response.text()), { status: 200, headers });
+  };

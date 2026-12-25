@@ -1,0 +1,8 @@
+{
+  "severity": {
+    "animated-layout-script": "error",
+    "legacy-jsx-attribute": "error",
+    "raw-motion-script": "error",
+    "unawaited-enqueue": "error"
+  }
+}

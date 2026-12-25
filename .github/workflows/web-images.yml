@@ -1,0 +1,167 @@
+name: web-images
+
+# The two images of web/ (docs/idea/19-web.md): ghcr.io/developerz-ai/lol-web, the hub, and
+# ghcr.io/developerz-ai/lol-relay. After ci is green for a push to main it builds the ones of which
+# something they hold has changed (scripts/web-images.ts), starts each as production does, and only
+# then makes its tags: sha-<7 of the commit>, made once and never moved, and latest. Production takes
+# the newest sha- image by itself, so nothing but this job may make such a tag, no image is ever
+# deleted, and `created` is the time of the build.
+# A pull request that changes a Dockerfile or the lockfile builds and starts them, and pushes nothing.
+# On workflow_run: GitHub takes this file from main, and `scope` lets only main's own pushes through,
+# so what is checked out and run beside the token is a commit of main that ci has graded.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only a push to this repository's main: see above
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    paths:
+      - 'web/docker/**'
+      - 'web/bun.lock'
+      - 'scripts/web-images.ts'
+      - '.github/workflows/web-images.yml'
+  # The first images, or one more try: both, of main's tip.
+  workflow_dispatch:
+
+concurrency:
+  # On main one run at a time, never cut in the middle of a push. A waiting one gives way to a newer
+  # one, which compares with what is published and so builds what both would have.
+  group: web-images-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run: { shell: bash } # with pipefail
+
+env:
+  LOL_IMAGE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  scope:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read # what latest was made of, while the packages are private too
+    outputs:
+      build: ${{ steps.scope.outputs.build }}
+      images: ${{ steps.scope.outputs.images }}
+    steps:
+      # The history: how far main has gone since the commit latest was made of.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.LOL_IMAGE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true # what makes a published image comes from no cache another run could have written
+      - name: Log in to the registry
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+      - id: scope
+        run: bun scripts/web-images.ts scope | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: scope
+    if: needs.scope.outputs.build != '[]'
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    # Each architecture on its own machine: Bun under emulation is slow, and crashes.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # not for a fork's pull request: GitHub makes it read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.scope.outputs.build) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.LOL_IMAGE_SHA }}", persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      # The default builder keeps neither provenance nor a cache in the registry.
+      - run: docker buildx create --use --driver docker-container
+      - name: Build it and start it
+        if: github.event_name == 'pull_request'
+        run: bun scripts/web-images.ts build "$IMAGE" "$ARCH"
+      - name: Log in to the registry
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+      - name: Build it, start it, push it without a tag
+        if: github.event_name != 'pull_request'
+        run: bun scripts/web-images.ts build "$IMAGE" "$ARCH" --push "$RUNNER_TEMP/digests"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: ${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: [scope, build]
+    # Also when the other image's build is red: without its own digests this one's job is red.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      needs.scope.result == 'success' && needs.scope.outputs.images != '[]'
+    name: ${{ matrix.image }} (tags)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write # the tags, and the attestation beside them
+      id-token: write # sign the provenance attestation
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.scope.outputs.images) }}
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ env.LOL_IMAGE_SHA }}", persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.image }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+      - id: tag
+        run: bun scripts/web-images.ts tag "$IMAGE" "$RUNNER_TEMP/digests" | tee -a "$GITHUB_OUTPUT"
+      # gh attestation verify oci://ghcr.io/developerz-ai/<image>:<tag> --repo developerz-ai/lol
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/developerz-ai/${{ matrix.image }}
+          subject-digest: ${{ steps.tag.outputs.digest }}
+          push-to-registry: true

@@ -1,0 +1,226 @@
+{
+  "addServer": "Add server",
+  "ago": "{time} ago",
+  "alert": {
+    "disk": "Disk almost full",
+    "diskFree": "Disk almost full: {free} left",
+    "diskHigh": "Disk fills up: {free} left",
+    "load": "Overloaded: load {load} per core",
+    "memory": "Memory almost full: {free} left",
+    "memoryPlain": "Memory almost full",
+    "oom": "{name} was ended: out of memory"
+  },
+  "back": "Back",
+  "box": {
+    "connecting": "connecting",
+    "full": "full, the next one waits",
+    "gone": "This server is not on the list any more.",
+    "letIn": "Give access",
+    "menu": "More for this server",
+    "noAnswer": "The server does not answer.",
+    "nothing": "Nothing runs here.",
+    "offline": "offline",
+    "refused": "no access",
+    "remove": "Remove server",
+    "seen": "last seen {time} ago",
+    "settingUp": "is set up",
+    "setup": "Setup",
+    "setupAgain": "Run the setup again"
+  },
+  "broken": {
+    "title": "This page broke.",
+    "words": "Your servers and tasks go on. Load the page again; if it stays like this, look at Servers and open it from there."
+  },
+  "busy": "Working on it",
+  "close": "Close",
+  "copied": "Copied",
+  "copy": "Copy",
+  "disk": {
+    "cleaned": "{size} freed {time} ago",
+    "cleanedItself": "{size} freed by itself {time} ago",
+    "free": "{size} free"
+  },
+  "edit": {
+    "limit": "Tasks at a time",
+    "limitHint": "More wait in line. Memory is what runs out first.",
+    "limitWrong": "A number from 1 to {most}.",
+    "name": "Name",
+    "save": "Save",
+    "title": "Name and limit"
+  },
+  "facts": {
+    "cores_one": "1 core, {ram}",
+    "cores_other": "{count} cores, {ram}",
+    "github": "GitHub",
+    "limit": "Tasks at a time",
+    "lol": "lol",
+    "machine": "Machine",
+    "none": "not installed",
+    "signedOut": "not signed in",
+    "system": "System",
+    "title": "About",
+    "uptime": "Up for"
+  },
+  "fleet": {
+    "connecting": "Connecting to your servers.",
+    "title": "Servers"
+  },
+  "free": {
+    "done": "{size} freed on {name}.",
+    "label": "Free space",
+    "nothing": "Nothing on {name} can go by itself. What is left is yours.",
+    "size": "Free {size}",
+    "what": "Deletes caches, unused images and old logs. Never a file of a folder."
+  },
+  "github": {
+    "notGithub": "This relay sent something that is no code of GitHub. Do not type it anywhere. Ask whoever runs the relay.",
+    "open": "Open GitHub",
+    "signIn": "Sign in to GitHub",
+    "type": "Type this code at GitHub. The rest happens by itself."
+  },
+  "hide": "Hide",
+  "justNow": "just now",
+  "keep": "Keep it",
+  "keys": {
+    "home": "All servers",
+    "session": "The first nine tasks",
+    "title": "Keys"
+  },
+  "left": "{time} left",
+  "meter": {
+    "cpu": "cpu",
+    "disk": "disk",
+    "memory": "mem"
+  },
+  "nav": {
+    "home": "All servers",
+    "label": "Servers and tasks",
+    "settings": "Settings"
+  },
+  "needs": {
+    "count_one": "1 waits for you",
+    "count_other": "{count} wait for you",
+    "more": "and {count} more",
+    "questions_one": "{first} And one more question.",
+    "questions_other": "{first} And {count} more questions.",
+    "title": "Waits for you"
+  },
+  "newTask": "New task",
+  "newTerminal": "Terminal",
+  "noGoal": "no task yet",
+  "notices": "Notices",
+  "ofSteps": "{done} of {total}",
+  "processes": {
+    "name": "Program",
+    "title": "Top programs"
+  },
+  "prs_one": "1 PR",
+  "prs_other": "{count} PRs",
+  "reclaim": {
+    "browsers": "Older test browsers",
+    "builds": "Go and C build caches",
+    "crashes": "Old crash dumps",
+    "dockerBuild": "Docker build cache",
+    "dockerImages": "Docker images without a name",
+    "journal": "Old system logs",
+    "packages": "Package caches"
+  },
+  "relay": {
+    "mine": "I installed it anew",
+    "settings": "Open settings",
+    "sure": "Trust it",
+    "sureTitle": "Trust the new {name}?",
+    "sureWords": "From then on it is your relay: it gets the keys you enter and reaches the servers you add. Only do this if you installed it yourself.",
+    "trying": "Trying again.",
+    "tryingOld": "Trying again. This is how it was {time} ago."
+  },
+  "reload": "Load again",
+  "remove": {
+    "title": "Remove {name}?",
+    "words": "The relay forgets it. The server keeps its files, and tasks that run there go on without you."
+  },
+  "retry": "Try again",
+  "selected": "Selected",
+  "short": {
+    "disk": "disk full",
+    "load": "overloaded",
+    "memory": "memory full"
+  },
+  "show": "Show",
+  "state": {
+    "asking": "asks you",
+    "blocked": "stuck",
+    "done": "done",
+    "ended": "ended",
+    "idle": "ready",
+    "parked": "waits",
+    "paused": "paused",
+    "queued": "in line",
+    "shell": "terminal",
+    "starting": "starts",
+    "stopped": "stopped",
+    "working": "works"
+  },
+  "step": {
+    "connect": "Connection",
+    "doing": "now",
+    "github": "GitHub",
+    "lol": "lol",
+    "memory": "Memory",
+    "now": "Setting up: {name}, {at} of {of}",
+    "providers": "Providers",
+    "system": "Tools",
+    "workspace": "Folder for work"
+  },
+  "store": {
+    "badAddress": "This cannot be the address of a relay.",
+    "badAddressFix": "It is https:// and the name of a host, nothing after it.",
+    "badAnswer": "{address} says something this page does not understand.",
+    "badAnswerFix": "Load the page again. If it stays like this, bring the relay up to date.",
+    "cancelled": "The upload was stopped.",
+    "interrupted": "The connection was lost before {address} answered.",
+    "interruptedFix": "Look whether it was done before you do it again.",
+    "noHub": "This site does not answer.",
+    "noNetwork": "This device is offline.",
+    "offline": "There is no connection to {address}.",
+    "offlineFix": "Try again when it is back.",
+    "relayChanged": "Another relay answers at {address} than before.",
+    "relayChangedFix": "Did you install yours anew? If not, take it off your list: somebody else may have its address now.",
+    "relayUnknown": "This relay is not on your list any more.",
+    "relayUnknownFix": "Join it again with its link.",
+    "relaysFull": "Your list of relays is full.",
+    "relaysFullFix": "Take one off that you no longer use.",
+    "signedOut": "You are signed out.",
+    "tooLarge": "The file is too large.",
+    "tooLargeFix": "At most 25 MB.",
+    "unreachable": "{address} does not answer.",
+    "unreachableFix": "Is the machine on?"
+  },
+  "switch": {
+    "folder": "new task in this folder",
+    "none": "Nothing fits “{typed}”.",
+    "open": "Switch to a task, server or folder",
+    "placeholder": "Task, server or folder",
+    "server": "server",
+    "short": "Switch"
+  },
+  "tab": "{name} · lol",
+  "tabWaiting": "({waiting}) {name} · lol",
+  "tasks": "Tasks",
+  "unloaded": {
+    "title": "This part of the page did not load.",
+    "words": "Check the connection and try again. If it stays like this, load the page again."
+  },
+  "vital": {
+    "cpu": "CPU",
+    "disk": "Disk",
+    "inOut": "{in} in, {out} out",
+    "load": "load {load}",
+    "loadOf": "load {load} of {cores}",
+    "memory": "Memory",
+    "network": "Network",
+    "of": "{used} of {total}",
+    "span": "The last {time}"
+  },
+  "workedFor": "for {time}"
+}

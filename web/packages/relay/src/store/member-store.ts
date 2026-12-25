@@ -1,0 +1,222 @@
+// The rows of one member. Each statement names the member, so an id of somebody else finds nothing.
+import type { Database, SQLQueryBindings } from 'bun:sqlite';
+import type { Millis, SessionState, Sort } from '@web/protocol';
+import type { BoxSpec, KeyPair, Notes, ProviderSecret } from '../box/port';
+import type { Seal } from '../secret';
+
+export interface StoredProvider extends ProviderSecret {
+  readonly models: number | null;
+  readonly addedAt: Millis;
+}
+
+interface ProviderRow {
+  readonly name: string;
+  readonly url: string;
+  readonly key: Uint8Array | null;
+  readonly sort: Sort | null;
+  readonly models: number | null;
+  readonly addedAt: Millis;
+}
+
+const BOX = 'id, name, host, port, user, place AS "order", most AS "limit"';
+const MINE = 'box IN (SELECT id FROM boxes WHERE member = ?)';
+
+export class MemberStore {
+  constructor(
+    private readonly db: Database,
+    private readonly seal: Seal,
+    private readonly uid: string,
+  ) {}
+
+  private run(sql: string, ...values: SQLQueryBindings[]): number {
+    return this.db.query(sql).run(...values).changes;
+  }
+
+  boxes(): readonly BoxSpec[] {
+    return this.db
+      .query<BoxSpec, [string]>(`SELECT ${BOX} FROM boxes WHERE member = ? ORDER BY place, id`)
+      .all(this.uid);
+  }
+
+  addBox(box: BoxSpec): void {
+    this.run(
+      'INSERT INTO boxes (id, member, name, host, port, user, place, most) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      box.id,
+      this.uid,
+      box.name,
+      box.host,
+      box.port,
+      box.user,
+      box.order,
+      box.limit,
+    );
+  }
+
+  saveBoxes(boxes: readonly BoxSpec[]): void {
+    this.db.transaction(() => {
+      for (const box of boxes) {
+        this.run(
+          'UPDATE boxes SET name = ?, place = ?, most = ? WHERE id = ? AND member = ?',
+          box.name,
+          box.order,
+          box.limit,
+          box.id,
+          this.uid,
+        );
+      }
+    })();
+  }
+
+  removeBox(id: string): void {
+    this.run('DELETE FROM boxes WHERE id = ? AND member = ?', id, this.uid);
+  }
+
+  notes(box: string): Notes {
+    const { db, uid } = this;
+    return {
+      get: (name) =>
+        db
+          .query<{ value: string }, [string, string, string]>(
+            `SELECT value FROM notes WHERE box = ? AND name = ? AND ${MINE}`,
+          )
+          .get(box, name, uid)?.value ?? null,
+      set: (name, value) => {
+        if (value === null) {
+          this.run(`DELETE FROM notes WHERE box = ? AND name = ? AND ${MINE}`, box, name, uid);
+          return;
+        }
+        // From the member's own box or not at all: a note that comes after the box is gone has no row.
+        this.run(
+          `INSERT INTO notes (box, name, value) SELECT id, ?, ? FROM boxes WHERE id = ? AND member = ?
+           ON CONFLICT (box, name) DO UPDATE SET value = excluded.value`,
+          name,
+          value,
+          box,
+          uid,
+        );
+      },
+      names: (prefix) =>
+        db
+          .query<{ name: string }, [string, string, string, string]>(
+            `SELECT name FROM notes WHERE box = ? AND substr(name, 1, length(?)) = ? AND ${MINE} ORDER BY name`,
+          )
+          .all(box, prefix, prefix, uid)
+          .map((row) => row.name),
+    };
+  }
+
+  /** The state a session had when the relay last heard of it. */
+  state(session: string): SessionState | null {
+    return (
+      this.db
+        .query<{ state: SessionState }, [string, string]>(
+          `SELECT state FROM states WHERE session = ? AND ${MINE}`,
+        )
+        .get(session, this.uid)?.state ?? null
+    );
+  }
+
+  setState(box: string, session: string, state: SessionState | null): void {
+    if (state === null) {
+      this.run(`DELETE FROM states WHERE session = ? AND ${MINE}`, session, this.uid);
+      return;
+    }
+    this.run(
+      `INSERT INTO states (session, box, state) SELECT ?, id, ? FROM boxes WHERE id = ? AND member = ?
+       ON CONFLICT (session) DO UPDATE SET state = excluded.state`,
+      session,
+      state,
+      box,
+      this.uid,
+    );
+  }
+
+  key(): KeyPair {
+    const row = this.db
+      .query<Omit<KeyPair, 'privateKey'> & { readonly private: Uint8Array }, [string]>(
+        'SELECT public AS publicKey, fingerprint, source, private FROM keys WHERE member = ?',
+      )
+      .get(this.uid);
+    if (row === null) return { publicKey: '', fingerprint: '', source: 'made', privateKey: '' };
+    const { private: sealed, ...open } = row;
+    return { ...open, privateKey: this.seal.open(`key:${this.uid}`, sealed) };
+  }
+
+  setKey(key: KeyPair): void {
+    this.run(
+      `INSERT INTO keys (member, public, fingerprint, source, private) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (member) DO UPDATE SET public = excluded.public,
+         fingerprint = excluded.fingerprint, source = excluded.source, private = excluded.private`,
+      this.uid,
+      key.publicKey,
+      key.fingerprint,
+      key.source,
+      this.seal.seal(`key:${this.uid}`, key.privateKey),
+    );
+  }
+
+  private sealPlace(name: string): string {
+    return `provider:${this.uid}:${name}`;
+  }
+
+  providers(): readonly StoredProvider[] {
+    return this.db
+      .query<ProviderRow, [string]>(
+        `SELECT name, url, key, sort, models, added_at AS addedAt FROM providers
+         WHERE member = ? ORDER BY added_at, name`,
+      )
+      .all(this.uid)
+      .map((row) => ({
+        ...row,
+        key: row.key === null ? null : this.seal.open(this.sealPlace(row.name), row.key),
+      }));
+  }
+
+  saveProvider(provider: StoredProvider): void {
+    this.run(
+      `INSERT INTO providers (member, name, url, key, sort, models, added_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (member, name) DO UPDATE SET url = excluded.url, key = excluded.key,
+         sort = excluded.sort, models = excluded.models`,
+      this.uid,
+      provider.name,
+      provider.url,
+      provider.key === null ? null : this.seal.seal(this.sealPlace(provider.name), provider.key),
+      provider.sort,
+      provider.models,
+      provider.addedAt,
+    );
+  }
+
+  removeProvider(name: string): boolean {
+    return this.run('DELETE FROM providers WHERE member = ? AND name = ?', this.uid, name) > 0;
+  }
+
+  model(): string | null {
+    return (
+      this.db
+        .query<{ model: string | null }, [string]>('SELECT model FROM members WHERE uid = ?')
+        .get(this.uid)?.model ?? null
+    );
+  }
+
+  setModel(model: string | null): void {
+    this.run('UPDATE members SET model = ? WHERE uid = ?', model, this.uid);
+  }
+
+  /** What lets the relay send this member a push message through the hub. */
+  notifyToken(): string | null {
+    const row = this.db
+      .query<{ notify: Uint8Array | null }, [string]>('SELECT notify FROM members WHERE uid = ?')
+      .get(this.uid);
+    return row?.notify ? this.seal.open(`notify:${this.uid}`, row.notify) : null;
+  }
+
+  setNotifyToken(token: string | null): void {
+    this.run(
+      'UPDATE members SET notify = ? WHERE uid = ?',
+      token === null ? null : this.seal.seal(`notify:${this.uid}`, token),
+      this.uid,
+    );
+  }
+}

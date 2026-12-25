@@ -1,0 +1,19 @@
+@use '../../../shared/tokens' as t;
+
+.keys {
+  @include t.on-kit {
+    @include t.type(micro);
+
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    color: t.role('fg-muted');
+    font-family: inherit;
+
+    // No keyboard, no key to name.
+    @media (hover: none) {
+      display: none;
+    }
+  }
+}

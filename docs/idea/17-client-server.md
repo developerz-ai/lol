@@ -16,5 +16,7 @@ Every tool call goes through `Executor` (`src/lol/tools/executor.hpp`): `co_awai
 ## Revisit when
 Someone needs one agent session to drive several boxes at once, or a team wants to share one box's tools without giving out ssh access.
 
+The web page ([19](19-web.md), [decision 029](../decisions/029-web-and-relay.md)) is neither: loop and tools stay together in one lol on the box, and a relay shows and steers it over ssh.
+
 ## Limits
 Nothing here is scheduled.

@@ -36,7 +36,7 @@
 A `/feature` run on a real repo goes from prompt to merged PR **without a single human message**, more often than Claude Code + `/goal` on the same task set. Measured by the eval in [13-roadmap.md](13-roadmap.md).
 
 ## Not building
-GUI, IDE plugin, cloud service, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI.
+A GUI in the CLI, IDE plugin, telemetry, plugin marketplace, a hooks system (pre/post-tool scripts), git hooks, per-tool permissions, prompt-injection filters, "plan mode" toggles, a settings UI. Extension = skills, repo commands, MCP. Quality = `bin/check` + CI. The web page for many servers ([19](19-web.md)) is a program of its own beside the CLI, which never needs it.
 
 ## Limits
 `As of 2026-12-23`, v1.4 (plan [2026/12/23/105](../plans/2026/12/23/105-v1-4-everywhere/overview.md)) on top of v1.3.0. What lol knowingly ships with: each item is a choice with its reason, or carries a number. Linux (x86_64, aarch64) and macOS 15 or newer on Apple silicon ([decision 022](../decisions/022-macos-arm64.md)); no Windows, no Intel Mac.

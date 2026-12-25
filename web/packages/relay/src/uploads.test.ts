@@ -1,0 +1,117 @@
+import { expect, test } from 'bun:test';
+import { MAX_UPLOAD_BYTES, UPLOAD_PART_BYTES } from '@web/protocol';
+import { refuse } from './problem';
+import { caught } from './testing/caught';
+import { type Part, readPart, UPLOAD_IDLE, UPLOADS_EACH, Uploads } from './uploads';
+
+const text = (value: string) => new TextEncoder().encode(value);
+
+const make = () => {
+  const clock = { now: 0 };
+  const uploads = new Uploads(() => clock.now);
+  const got: string[] = [];
+  const write = async (body: ReadableStream<Uint8Array>) => {
+    got.push(await new Response(body).text());
+    return { path: 'up/a.txt' };
+  };
+  const part = (bytes: string, at: number, id: string | null = null, more = {}): Part => ({
+    member: 'gh:1',
+    session: 'b.1',
+    size: 6,
+    at,
+    id,
+    bytes: text(bytes),
+    ...more,
+  });
+  return { clock, uploads, got, write, part };
+};
+
+test('parts that do not fit together are refused', async () => {
+  const { uploads, write, part } = make();
+  const code = async (one: Part) => (await caught(() => uploads.take(one, write))).code;
+  expect(await code(part('ab', 2))).toBe('invalid');
+  expect(await code(part('ab', 0, null, { size: MAX_UPLOAD_BYTES + 1 }))).toBe('too_large');
+  expect(await code(part('ab', 0, 'made-up'))).toBe('not_found');
+  const { id } = await uploads.take(part('ab', 0), write);
+  expect(await code(part('ef', 4, id))).toBe('invalid');
+  expect(await code(part('cdefg', 2, id))).toBe('invalid');
+  expect(await code(part('cd', 2, id, { member: 'gh:2' }))).toBe('not_found');
+  expect(await code(part('cd', 2, id, { session: 'b.2' }))).toBe('not_found');
+});
+
+test('a file arrives whole, also when a part or the last answer comes twice', async () => {
+  const { uploads, got, write, part } = make();
+  const { id } = await uploads.take(part('ab', 0), write);
+  expect(await uploads.take(part('cd', 2, id), write)).toEqual({ id, at: 4, path: null });
+  expect(await uploads.take(part('cd', 2, id), write)).toEqual({ id, at: 4, path: null });
+  const last = { id, at: 6, path: 'up/a.txt' };
+  expect(await uploads.take(part('ef', 4, id), write)).toEqual(last);
+  expect(await uploads.take(part('ef', 4, id), write)).toEqual(last);
+  expect(got).toEqual(['abcdef']);
+  const empty = await uploads.take(part('', 0, null, { size: 0 }), write);
+  expect(empty.path).toBe('up/a.txt');
+});
+
+test('one part at a time', async () => {
+  const { uploads, part } = make();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const slow = async (body: ReadableStream<Uint8Array>) => {
+    const reader = body.getReader();
+    await reader.read();
+    await promise;
+    while (!(await reader.read()).done);
+    return { path: 'p' };
+  };
+  const { id } = await uploads.take(part('ab', 0), slow);
+  const second = uploads.take(part('cd', 2, id), slow);
+  expect((await caught(() => uploads.take(part('ef', 4, id), slow))).code).toBe('invalid');
+  resolve();
+  expect((await second).at).toBe(4);
+});
+
+test('what the box says of a file that failed is what the page hears', async () => {
+  const { uploads, part } = make();
+  const full = async (body: ReadableStream<Uint8Array>) => {
+    await body.getReader().read();
+    throw refuse('no_space', 'The disk is full.');
+  };
+  const send = async () => {
+    const { id } = await uploads.take(part('ab', 0), full);
+    await uploads.take(part('cd', 2, id), full);
+  };
+  expect((await caught(send)).code).toBe('no_space');
+});
+
+test('an upload that stops goes by itself, with its session, or with its member', async () => {
+  const { clock, uploads, part } = make();
+  const ends: string[] = [];
+  const watch = (name: string) => async (body: ReadableStream<Uint8Array>) => {
+    await new Response(body).text().catch(() => ends.push(name));
+    return { path: 'p' };
+  };
+  await uploads.take(part('ab', 0), watch('idle'));
+  clock.now += UPLOAD_IDLE + 1;
+  await uploads.take(part('ab', 0, null, { session: 'b.2' }), watch('session'));
+  await uploads.take(part('ab', 0, null, { session: 'b.3' }), watch('member'));
+  uploads.sweep();
+  await Bun.sleep(1);
+  expect(ends).toEqual(['idle']);
+  uploads.endSession('b.2');
+  uploads.endMember('gh:1');
+  await Bun.sleep(1);
+  expect(ends).toEqual(['idle', 'session', 'member']);
+});
+
+test('a member sends a few files at once and no more', async () => {
+  const { uploads, write, part } = make();
+  for (let n = 0; n < UPLOADS_EACH; n += 1) await uploads.take(part('ab', 0), write);
+  expect((await caught(() => uploads.take(part('ab', 0), write))).code).toBe('too_many');
+  await uploads.take(part('ab', 0, null, { member: 'gh:2' }), write);
+});
+
+test('a part is measured by what came, not by what was said', async () => {
+  const post = (size: number) =>
+    new Request('https://a.example.com', { method: 'POST', body: new Uint8Array(size) });
+  expect((await readPart(post(UPLOAD_PART_BYTES))).length).toBe(UPLOAD_PART_BYTES);
+  expect((await caught(() => readPart(post(UPLOAD_PART_BYTES + 1)))).code).toBe('too_large');
+});

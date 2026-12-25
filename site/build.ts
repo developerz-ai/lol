@@ -126,10 +126,10 @@ export function readStatus(readme: string): string {
 
 const DESCRIPTION = "A coding agent for the terminal that works without you: from one line to merged pull requests, no permission prompts. One signed binary for Linux and macOS, any OpenAI- or Anthropic-compatible provider.";
 
-// docs/assets/logo-dark.svg in the colours of the page: its bars are the text's, its smile a
-// variable's.
+// docs/assets/logo-dark.svg in the page: its bars take the colour of the text. The face has the same
+// colours on every ground, and a class to laugh by.
 export function inlineLogo(svg: string): string {
-  const out = svg.trim().replace(/<title>.*?<\/title>/, "").replace(' role="img" aria-label="lol"', ' class="logo" aria-hidden="true"').replace('fill="#ececf1"', 'fill="currentColor"').replace('fill="#ffe14a"', 'class="smile"');
+  const out = svg.trim().replace(/<title>.*?<\/title>/, "").replace(' role="img" aria-label="lol"', ' class="logo" aria-hidden="true"').replace('fill="#fafafc"', 'fill="currentColor"').replace("<g><circle", '<g class="smile"><circle');
   for (const part of ['class="logo"', "currentColor", 'class="smile"']) if (!out.includes(part)) throw new Error(`docs/assets/logo-dark.svg is not drawn as the site expects: no ${part}`);
   return out;
 }

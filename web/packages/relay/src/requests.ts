@@ -1,0 +1,141 @@
+// What a page may send, checked before anything looks at it. Unknown keys are dropped.
+import { t } from '@ultimat3/schema';
+import type { Call, Input } from '@web/protocol';
+import { refuse } from './problem';
+
+const id = t.string.min(1).max(200);
+const text = t.string.max(256 * 1024);
+/** No leading dash and no space: it ends up in a command line one day. */
+const host = t.string.max(253).pattern(/^[A-Za-z0-9_:][A-Za-z0-9._:-]*$/);
+const user = t.string.max(64).pattern(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\$?$/);
+const name = t.string.min(1).max(80);
+const cells = t.number.int().min(1).max(1000);
+const none = t.object({});
+const ofBox = t.object({ box: id });
+const ofSession = t.object({ session: id });
+
+interface Reads<T> {
+  safeParse(
+    value: unknown,
+  ): { readonly value: T; readonly issues?: undefined } | { readonly issues: readonly Issue[] };
+}
+interface Issue {
+  readonly message: string;
+  readonly path?: readonly (PropertyKey | { readonly key: PropertyKey })[] | undefined;
+}
+
+const SHAPES: { readonly [C in Call]: unknown } = {
+  hello: t.object({
+    protocol: t.number.int(),
+    token: t.string.min(1).max(8192),
+    password: t.string.max(1024).optional(),
+    notify: t.string.max(8192).optional(),
+  }),
+  renew: t.object({ token: t.string.min(1).max(8192) }),
+  leave: none,
+  'box.add': t.object({
+    host,
+    port: t.number.int().min(1).max(65535),
+    user,
+    name: name.optional(),
+    password: t.string.max(1024).optional(),
+  }),
+  'box.edit': t.object({
+    box: id,
+    name: name.optional(),
+    limit: t.number.int().min(1).max(20).optional(),
+    order: t.number.int().min(0).max(1000).optional(),
+  }),
+  'box.remove': ofBox,
+  'box.setup': ofBox,
+  'box.reconnect': t.object({
+    box: id,
+    password: t.string.max(1024).optional(),
+    accept: t.string
+      .max(200)
+      .pattern(/^SHA256:[A-Za-z0-9+/]+=*$/)
+      .optional(),
+  }),
+  'box.watch': t.object({ boxes: t.array(id, { max: 200 }) }),
+  'box.history': ofBox,
+  'box.dirs': ofBox,
+  'box.clone': t.object({
+    box: id,
+    repo: t.string.max(200).pattern(/^[A-Za-z0-9_][A-Za-z0-9_.-]*\/[A-Za-z0-9_.][A-Za-z0-9_.-]*$/),
+  }),
+  'box.reclaim': ofBox,
+  'box.clean': t.object({ box: id, ids: t.array(id, { max: 50 }) }),
+  'box.github': ofBox,
+  'session.start': t.object({
+    box: id,
+    dir: t.string.min(1).max(4096),
+    kind: t.enum(['lol', 'shell']),
+    line: text.optional(),
+    model: t.string.min(1).max(200).optional(),
+    beside: id.optional(),
+  }),
+  'session.open': t.object({ session: id, from: t.number.int().min(0).optional() }),
+  'session.leave': ofSession,
+  'session.earlier': t.object({ session: id, before: t.number.int().min(0) }),
+  'session.say': t.object({ session: id, text: text.min(1) }),
+  'session.esc': ofSession,
+  'session.answer': t.object({
+    session: id,
+    picks: t.array(t.number.int().min(0).max(100), { min: 1, max: 20 }),
+  }),
+  'session.reset': ofSession,
+  'session.resume': ofSession,
+  'session.seen': ofSession,
+  'session.close': ofSession,
+  'term.open': t.object({ session: id, cols: cells, rows: cells }),
+  'term.size': t.object({ term: t.number.int().min(1), cols: cells, rows: cells }),
+  'term.seen': t.object({
+    term: t.number.int().min(1),
+    bytes: t.number.int().min(0).max(Number.MAX_SAFE_INTEGER),
+  }),
+  'term.close': t.object({ term: t.number.int().min(1) }),
+  'provider.set': t.object({
+    name: t.string.max(80),
+    url: t.string.min(1).max(2048),
+    key: t.string.max(4096).optional(),
+    sort: t.enum(['price', 'throughput', 'latency', 'balanced']).optional(),
+  }),
+  'provider.remove': t.object({ name: t.string.max(80) }),
+  'provider.connect': t.object({
+    url: t.string.min(1).max(2048),
+    name: t.string.max(80).optional(),
+  }),
+  'provider.models': none,
+  'defaults.set': t.object({ model: t.string.min(1).max(200).nullable() }),
+  'key.set': t.object({
+    privateKey: t.string.min(1).max(64 * 1024),
+    passphrase: t.string.max(1024).optional(),
+  }),
+  'key.make': none,
+};
+
+/** For what a person types; anything else is a fault of the page, and the schema's words do. */
+const PLAIN: Readonly<Record<string, string>> = {
+  host: 'This is not the address of a server. It looks like 203.0.113.7 or box.example.com.',
+  user: 'This is not a user name on a server.',
+  port: 'A port is a number from 1 to 65535.',
+  repo: 'A repository looks like acme/shop.',
+};
+
+export const isCall = (name: unknown): name is Call =>
+  typeof name === 'string' && Object.hasOwn(SHAPES, name);
+
+/** The checked input; throws the `invalid` the page shows. */
+export const readInput = <C extends Call>(call: C, frame: unknown): Input<C> => {
+  const read = (SHAPES[call] as Reads<Input<C>>).safeParse(frame);
+  if (read.issues === undefined) return read.value;
+  const issue = read.issues[0];
+  const at = (issue?.path ?? [])
+    .map((step) => String(typeof step === 'object' ? step.key : step))
+    .join('.');
+  const plain = Object.hasOwn(PLAIN, at) ? PLAIN[at] : undefined;
+  throw refuse(
+    'invalid',
+    plain ?? `${call} ${at}: ${issue?.message ?? 'not understood'}`.replace(' :', ':'),
+  );
+};

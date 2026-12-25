@@ -54,11 +54,13 @@ const homeRe = /(?:^|[^A-Za-z0-9_.-])(\/(?:home|Users)\/[A-Za-z0-9_.-]+)/gm;
 const homeOkRe = /^\/(home|Users)\/(runner|user|app|you|me)$/;
 const scratchRe = /\/tmp\/claude-[0-9]+\//;
 const hostRe = new RegExp(`([a-z0-9-]+\\.)+${domainRe}(\\.[a-z0-9-]+)*`, 'gim');
-const hostOkRe = new RegExp(`^www\\.${domainRe}$`, 'i');
+/** The public ones: the site, the hub (docs/idea/19-web.md) and the docs of what it is built with. */
+const hostOkRe = new RegExp(`^(www|lol|ultimate)\\.${domainRe}$`, 'i');
 const repoRe = new RegExp(`(github\\.com/|^|[^A-Za-z0-9_./-])${orgsRe}/[A-Za-z0-9_.-]+`, 'gim');
 const repoTailRe = new RegExp(`${orgsRe}/[a-z0-9_.-]+$`);
 // A local part starts with a letter or digit: `+@pytest.mark.skip` in a diff fixture is no address.
-const emailRe = /[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Nor is the n of an escaped line break: '\n@a.png'.
+const emailRe = /(?<!\\)[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const emailOkRe =
   /(@(example\.(com|org|net)|users\.noreply\.github\.com)|^no-?reply@[a-z0-9.-]+|^git@github\.com)$/;
 /**
@@ -72,6 +74,8 @@ const b = 'BEGIN';
 const keyRe = new RegExp(`-----${b} ([A-Z]+ )?PRIVATE KEY-----`);
 const tokenRe =
   /(sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{32,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})/;
+/** The one file there that every server has and that holds nothing secret. */
+const publicSsh = (rest: string): boolean => /^authorized_keys[;,.:]?$/.test(rest);
 // The ssh, aws, gnupg and config dot-dirs of a home (written ~, $HOME or ${HOME}, bare, quoted
 // or JSON-escaped), config only outside a public tool's dir: a model's own text in an eval
 // transcript once leaked one this way.
@@ -164,7 +168,8 @@ function textRules(text: string, words: readonly string[]): string[] {
   }
   if (scratchRe.test(text)) found.push(RULES.scratch);
   for (const m of matches(privatePathRe, text)) {
-    if (m[1] !== 'config' || !publicConfig(m[2] ?? '')) {
+    const rest = m[2] ?? '';
+    if (!(m[1] === 'config' && publicConfig(rest)) && !(m[1] === 'ssh' && publicSsh(rest))) {
       found.push(RULES.privatePath);
       break;
     }

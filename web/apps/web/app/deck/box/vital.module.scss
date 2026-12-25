@@ -1,0 +1,86 @@
+@use '../../../shared/tokens' as t;
+
+.vital {
+  @include t.column(t.space(2));
+
+  min-inline-size: 0;
+
+  // On a phone the line stands beside the figure: three of them fit above the fold.
+  @include t.respond-down(md) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 38%;
+    align-items: end;
+    gap: t.space(4);
+  }
+}
+
+.words {
+  @include t.figures;
+
+  display: grid;
+  grid-template: 'label label' auto 'figure note' auto / auto minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: t.space(2);
+  min-inline-size: 0;
+
+  @include t.respond-down(md) {
+    grid-template: 'label' auto 'figure' auto 'note' auto / minmax(0, 1fr);
+  }
+}
+
+.label {
+  @include t.type(small);
+
+  grid-area: label;
+  color: t.role('fg-muted');
+}
+
+.figure {
+  @include t.type(figure);
+
+  grid-area: figure;
+  color: t.role('fg-strong');
+  font-weight: t.weight(semibold);
+  letter-spacing: t.tracking(tight);
+}
+
+.note {
+  @include t.type(small);
+  @include t.truncate;
+
+  grid-area: note;
+  color: t.role('fg-muted');
+}
+
+.plot {
+  @include t.rule;
+
+  position: relative;
+  block-size: t.space(12);
+  touch-action: pan-y;
+}
+
+.line {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: visible;
+
+  path {
+    fill: none;
+    stroke: t.role('fg-muted');
+    stroke-width: t.stroke(thick);
+    stroke-linejoin: round;
+    stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+  }
+}
+
+.cross {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(var(--part) * 100%);
+  inline-size: t.stroke(hairline);
+  background: t.role('fg-strong');
+  pointer-events: none;
+}

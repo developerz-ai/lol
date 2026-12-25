@@ -66,6 +66,7 @@ jobs:
       pull-requests: read # the PR a merge commit came from
     outputs:
       legs: ${{ steps.scope.outputs.legs }}
+      web: ${{ steps.scope.outputs.web }}
       why: ${{ steps.scope.outputs.why }}
       taken: ${{ steps.scope.outputs.taken }}
     env:
@@ -88,6 +89,14 @@ jobs:
         - { name: tidy-6, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 6/8 }
         - { name: tidy-7, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 7/8 }
         - { name: tidy-8, cc: clang-19, cxx: clang++-19, args: "--only tidy", shard: 8/8 }
+      # The parts of web/'s gate (bin/check --only web, LOL_WEB_PART), as `x verify plan` cuts it. A
+      # step in no part, or in two, is red in web-verdict. A slow suite takes a second runner with
+      # "live 1/2" and "live 2/2".
+      WEB_LEGS: |
+        - { name: web-unit, part: "unit,contract,job" }
+        - { name: web-live, part: "live" }
+        - { name: web-static, part: "lint,boundaries,filesize,package-shape,errors,exercise,eval,drift,contract-diff,budgets,seo,i18n,policy,manifest,roadmap" }
+        - { name: web-e2e, part: "typecheck,e2e" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # A pull_request checkout is the merge commit; HEAD^1 is the base.
@@ -108,11 +117,12 @@ jobs:
           WHY: ${{ steps.scope.outputs.why }}
           TAKEN: ${{ steps.scope.outputs.taken }}
           LEGS: ${{ steps.scope.outputs.legs }}
+          WEB: ${{ steps.scope.outputs.web }}
         run: |
           {
             echo "### scope"
             echo
-            echo "- legs: $(jq -r 'map(.name) | if length == 0 then "none" else join(", ") end' <<< "$LEGS")"
+            echo "- legs: $(jq -rs 'add | map(.name) | if length == 0 then "none" else join(", ") end' <<< "$LEGS $WEB")"
             echo "- why: $WHY"
             [[ -z $TAKEN ]] || echo "- verdict taken from $TAKEN"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -420,6 +430,74 @@ jobs:
           path: ~/.cache/ccache
           key: ${{ env.CCACHE_KEY }}-${{ github.sha }}
 
+  # web/ (the hub and the relay): its own gate in parts, side by side. Nothing of the C++ side runs
+  # for it, and it for nothing of the C++ side.
+  web:
+    needs: changes
+    if: >-
+      !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.web != '[]'
+    name: bin/check (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20 # a hang, not the cost: the target is under 5
+    strategy:
+      fail-fast: false # the verdict wants every part's document
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.web) }}
+    env:
+      LOL_WEB_PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # HEAD^1 is a PR's base: the contract-diff step compares with it, by the name it looks for.
+        with: { fetch-depth: 2, persist-credentials: false }
+      - if: github.event_name == 'pull_request'
+        run: git update-ref refs/remotes/origin/main HEAD^1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Cache web/'s packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ hashFiles('web/bun.lock') }}
+          restore-keys: bun-web-
+      - run: bin/check --only web
+      # A red part's too: without its document the verdict would call the part missing.
+      - name: Keep the part's document
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: tmp/lol/check/last/web-part.json
+          if-no-files-found: error
+          overwrite: true # a re-run's replaces what it re-ran
+          retention-days: 1
+
+  # The parts' documents folded into the one verdict of `x verify`: every step in one part, every
+  # slice of a suite there, the coverage floor over all of them.
+  web-verdict:
+    needs: [changes, web]
+    if: ${{ !cancelled() && needs.web.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Cache web/'s packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ hashFiles('web/bun.lock') }}
+          restore-keys: bun-web-
+      - run: bun install --frozen-lockfile
+        working-directory: web
+      # One directory per artifact: every document has the same name.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: web-*, path: tmp/lol/web-parts }
+      - run: bun scripts/web-gate.ts --merge tmp/lol/web-parts
+
   # macOS on Apple silicon (docs/decisions/022-macos-arm64.md): the debug build and the fast tests
   # whenever a leg runs, every other test at night and by hand. No sanitizer, tidy or bench: those
   # grade code the Linux legs share, and this runner has 3 cores.
@@ -601,7 +679,7 @@ jobs:
   # and grades every job in `needs`: no build passes only when the scope chose no leg.
   check:
     if: always()
-    needs: [lint, changes, build, macos, revert-guard, action]
+    needs: [lint, changes, build, web, web-verdict, macos, revert-guard, action]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -610,7 +688,10 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           BUILD: ${{ needs.build.result }}
           MACOS: ${{ needs.macos.result }}
+          WEB: ${{ needs.web.result }}
+          WEB_VERDICT: ${{ needs.web-verdict.result }}
           LEGS: ${{ needs.changes.outputs.legs }}
+          WEB_LEGS: ${{ needs.changes.outputs.web }}
           WHY: ${{ needs.changes.outputs.why }}
           TAKEN: ${{ needs.changes.outputs.taken }}
           GUARD: ${{ needs.revert-guard.result }}
@@ -618,7 +699,7 @@ jobs:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           WARM: ${{ inputs.warm == true }}
         run: |
-          echo "lint=$LINT changes=$CHANGES build=$BUILD macos=$MACOS revert-guard=$GUARD action=$ACTION legs=$LEGS"
+          echo "lint=$LINT changes=$CHANGES build=$BUILD macos=$MACOS web=$WEB web-verdict=$WEB_VERDICT revert-guard=$GUARD action=$ACTION legs=$LEGS web legs=$WEB_LEGS"
           echo "why: $WHY"
           [[ -z $TAKEN ]] || echo "verdict taken from $TAKEN"
           [[ $LINT == success || ($LINT == skipped && $WARM == true) ]] || exit 1
@@ -626,6 +707,8 @@ jobs:
           [[ $CHANGES == success ]] || { echo "changes failed: which legs to run is unknown; rerun the workflow" >&2; exit 1; }
           [[ $GUARD == success || ($GUARD == skipped && $GITHUB_EVENT_NAME != pull_request) ]] || exit 1
           [[ $MACOS == success || ($MACOS == skipped && $LEGS == '[]') ]] || exit 1
+          [[ $WEB == success || ($WEB == skipped && $WEB_LEGS == '[]') ]] || exit 1
+          [[ $WEB_VERDICT == success || ($WEB_VERDICT == skipped && $WEB_LEGS == '[]') ]] || exit 1
           [[ $BUILD == success ]] && exit 0
           [[ $BUILD == skipped && $LEGS == '[]' ]] && exit 0
           exit 1

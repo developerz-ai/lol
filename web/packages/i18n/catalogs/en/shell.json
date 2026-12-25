@@ -1,0 +1,8 @@
+{
+  "brand": "lol",
+  "deck": {
+    "description": "Every server, and what lol does on it.",
+    "loading": "Loading your servers",
+    "title": "Servers"
+  }
+}

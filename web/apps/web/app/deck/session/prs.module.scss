@@ -1,0 +1,57 @@
+@use '../../../shared/tokens' as t;
+
+.prs {
+  @include t.type(body);
+
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pr {
+  @include t.focus-ring;
+  @include t.rule;
+
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: t.space(2);
+  padding-block: t.space(1);
+  color: inherit;
+  text-decoration: none;
+
+  li:last-child > & {
+    border-block-end: 0;
+  }
+
+  @media (hover: hover) {
+    &[href]:hover .prTitle {
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+    }
+  }
+
+  @media (pointer: coarse) {
+    padding-block: t.rem(10px);
+  }
+}
+
+.number {
+  @include t.figures;
+
+  color: t.role('fg-muted');
+}
+
+.prTitle {
+  @include t.truncate;
+}
+
+.prState {
+  @include t.type(small);
+
+  color: t.role('fg-muted');
+
+  &.merged {
+    color: t.role('success');
+  }
+}

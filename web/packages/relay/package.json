@@ -1,0 +1,22 @@
+{
+  "name": "@web/relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The relay: SSH to a member's servers on one side, one WebSocket to the page on the other",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ../../tsconfig.json"
+  },
+  "dependencies": {
+    "@ultimat3/core": "33.2.0",
+    "@ultimat3/schema": "33.2.0",
+    "@web/protocol": "0.0.0",
+    "ssh2": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/ssh2": "^1.15.6"
+  }
+}

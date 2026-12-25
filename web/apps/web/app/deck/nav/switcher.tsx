@@ -1,0 +1,217 @@
+// Anywhere in a few letters: tasks, servers, folders on them, and what can be done.
+// Ours: the kit's `CommandPalette` does not tell a screen reader which row is picked, leaves the page
+// behind it in reach of the keyboard, and a row of it has no room for the state of a task.
+
+import type { JSX } from '@solidjs/web';
+import { iconX } from '@ultimat3/ui/icons/x';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  For,
+  onSettled,
+  Show,
+} from 'solid-js';
+import { IconButton } from '../parts/button';
+import { SessionStateView } from '../parts/session-state';
+import { goalOf } from '../parts/state';
+import { useT } from '../parts/text';
+import { useDeck } from '../store/context';
+import { quiet } from '../store/relay';
+import type { DeckId } from '../store/types';
+import { find, type Target } from './find';
+import { useNav } from './nav';
+import { startHere } from './start-here';
+import styles from './switcher.module.scss';
+
+interface Folder {
+  readonly box: DeckId;
+  readonly path: string;
+  readonly name: string;
+}
+
+export function Switcher(props: { readonly onClose: () => void }): JSX.Element {
+  const t = useT();
+  const deck = useDeck();
+  const nav = useNav();
+  const id = createUniqueId();
+  const [typed, setTyped] = createSignal('');
+  const [at, setAt] = createSignal(0);
+  const [folders, setFolders] = createSignal<readonly Folder[]>([]);
+  let dialog: HTMLDialogElement | undefined;
+  let list: HTMLDivElement | undefined;
+
+  onSettled(() => {
+    dialog?.showModal();
+    for (const box of deck.boxIds()) {
+      if (deck.box(box)?.state !== 'online') continue;
+      void deck
+        .call(box, 'box.dirs', { box })
+        .then((dirs) => {
+          const found = dirs.map((dir) => ({ box, path: dir.path, name: dir.name }));
+          setFolders((all) => [...all, ...found]);
+        })
+        // A server that does not answer has no folders to offer.
+        .catch(quiet);
+    }
+  });
+
+  const boxName = (box: DeckId): string => deck.box(box)?.name ?? '';
+  const targets = createMemo((): readonly Target[] => {
+    const waiting = deck.needs();
+    const sessions = [...waiting, ...deck.sessionIds().filter((one) => !waiting.includes(one))];
+    return [
+      ...sessions.flatMap((one): Target[] => {
+        const session = deck.session(one);
+        if (session === undefined) return [];
+        return [
+          {
+            id: one,
+            kind: 'session',
+            name: session.name,
+            more: goalOf(session) ?? '',
+            on: boxName(session.box),
+            run: () => nav.go({ at: 'session', session: one }),
+          },
+        ];
+      }),
+      ...deck.boxIds().map(
+        (box): Target => ({
+          id: box,
+          kind: 'box',
+          name: boxName(box),
+          more: deck.box(box)?.host ?? '',
+          on: t('deck.switch.server'),
+          run: () => nav.go({ at: 'box', box }),
+        }),
+      ),
+      {
+        id: 'new',
+        kind: 'action',
+        name: t('deck.newTask'),
+        more: '',
+        on: '',
+        run: () => nav.open(startHere(deck, nav.place())),
+      },
+      {
+        id: 'add',
+        kind: 'action',
+        name: t('deck.addServer'),
+        more: '',
+        on: '',
+        run: () => nav.open({ name: 'add-box' }),
+      },
+      {
+        id: 'settings',
+        kind: 'action',
+        name: t('deck.nav.settings'),
+        more: '',
+        on: '',
+        run: () => nav.go({ at: 'settings' }),
+      },
+      ...folders().map(
+        (dir): Target => ({
+          id: `${dir.box}:${dir.path}`,
+          kind: 'folder',
+          name: dir.name,
+          more: t('deck.switch.folder'),
+          on: boxName(dir.box),
+          run: () => nav.open({ name: 'start', box: dir.box, dir: dir.path }),
+        }),
+      ),
+    ];
+  });
+  const found = createMemo(() => find(targets(), typed()));
+  const picked = (): number => Math.min(at(), found().length - 1);
+  createEffect(picked, (row) => {
+    list?.children[row]?.scrollIntoView?.({ block: 'nearest' });
+  });
+
+  const keys = (event: KeyboardEvent): void => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step !== undefined) {
+      event.preventDefault();
+      setAt((picked() + step + found().length) % Math.max(1, found().length));
+    } else if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault();
+      found()[picked()]?.run();
+    }
+  };
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog by itself
+    <dialog
+      ref={(el) => {
+        dialog = el;
+      }}
+      class={styles.dialog}
+      closedby="any"
+      aria-label={t('deck.switch.open')}
+      onClose={() => props.onClose()}
+      onClick={(event) => {
+        if (event.target === dialog) dialog?.close();
+      }}
+    >
+      <div class={styles.head}>
+        <input
+          class={styles.input}
+          type="search"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={id}
+          aria-activedescendant={found().length === 0 ? undefined : `${id}-${picked()}`}
+          aria-label={t('deck.switch.open')}
+          placeholder={t('deck.switch.placeholder')}
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          autofocus
+          value={typed()}
+          onInput={(event) => {
+            setTyped(event.currentTarget.value);
+            setAt(0);
+          }}
+          onKeyDown={keys}
+        />
+        <span class={styles.close}>
+          <IconButton icon={iconX} label={t('deck.close')} onClick={() => dialog?.close()} />
+        </span>
+      </div>
+      <div
+        id={id}
+        ref={(el) => {
+          list = el;
+        }}
+        class={styles.list}
+        role="listbox"
+        aria-label={t('deck.switch.open')}
+      >
+        <For
+          each={found()}
+          keyed={(target) => target.id}
+          fallback={<p class={styles.none}>{t('deck.switch.none', { typed: typed() })}</p>}
+        >
+          {(target, row) => (
+            <button
+              type="button"
+              id={`${id}-${row()}`}
+              role="option"
+              tabindex={-1}
+              class={styles.row}
+              aria-selected={row() === picked() ? 'true' : 'false'}
+              onPointerMove={() => setAt(row())}
+              onClick={() => target().run()}
+            >
+              <span class={styles.name}>{target().name}</span>
+              <span class={styles.more}>{target().more}</span>
+              <span class={styles.on}>{target().on}</span>
+              <Show when={target().kind === 'session' ? deck.session(target().id) : undefined}>
+                {(session) => <SessionStateView session={session()} short />}
+              </Show>
+            </button>
+          )}
+        </For>
+      </div>
+    </dialog>
+  );
+}

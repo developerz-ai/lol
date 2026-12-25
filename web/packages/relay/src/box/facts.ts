@@ -1,0 +1,25 @@
+// What a box is, read when it connects and after a setup.
+import type { Facts } from '@web/protocol';
+import { refuse } from '../problem';
+import common from './scripts/setup/common.sh' with { type: 'text' };
+import factsScript from './scripts/setup/facts.sh' with { type: 'text' };
+import type { Line } from './ssh/line';
+
+export const readFacts = async (line: Pick<Line, 'run'>): Promise<Facts> => {
+  const ran = await line.run(`${common}${factsScript}`);
+  const [hostname, os, arch, cores, ram, disk, booted, sudo, docker, lol, gh] = ran.out.split('\0');
+  if (gh === undefined) throw refuse('box_failed', ran.err || 'The server did not say what it is.');
+  return {
+    hostname: hostname ?? '',
+    os: os ?? 'Linux',
+    arch: arch ?? '',
+    cores: Math.max(1, Number(cores) || 1),
+    ram: Number(ram) || 0,
+    disk: Number(disk) || 0,
+    bootedAt: (Number(booted) || 0) * 1000,
+    sudo: sudo === 'yes',
+    docker: docker === 'yes',
+    lol: lol || null,
+    gh: gh || null,
+  };
+};

@@ -1,0 +1,202 @@
+// What the relay knows, field by field (`@web/protocol`, model.ts).
+import type {
+  Alert,
+  Ask,
+  Box,
+  Care,
+  Defaults,
+  Dir,
+  Facts,
+  Me,
+  Meter,
+  Pr,
+  Problem,
+  Proc,
+  Provider,
+  Question,
+  Reclaim,
+  RelayInfo,
+  Sample,
+  Session,
+  SshKey,
+  Step,
+  TodoItem,
+  Vitals,
+} from '@web/protocol';
+import {
+  amount,
+  either,
+  type Fit,
+  flag,
+  id,
+  list,
+  moment,
+  number,
+  oneOf,
+  orNull,
+  percent,
+  row,
+  text,
+} from './fit';
+
+export const problem = row<Problem>({ code: text, message: text }, { fix: text, seen: text });
+const meter = row<Meter>({ used: amount, total: amount }, {});
+export const texts = list(text);
+
+export const me = row<Me>({ uid: id, login: text, name: text, avatar: orNull(text) }, {});
+export const relayInfo = row<RelayInfo>({ id, name: text, version: text }, {});
+
+const load: Fit<Vitals['load']> = (value) => {
+  const [one, five, fifteen] = list(amount)(value) ?? [];
+  return one === undefined || five === undefined || fifteen === undefined
+    ? undefined
+    : [one, five, fifteen];
+};
+
+export const vitals = row<Vitals>(
+  {
+    at: moment,
+    cpu: percent,
+    load,
+    mem: meter,
+    swap: meter,
+    disk: meter,
+    net: row<Vitals['net']>({ rx: amount, tx: amount }, {}),
+    top: list(row<Proc>({ pid: amount, name: text, cpu: percent, mem: amount }, {})),
+  },
+  {},
+);
+
+export const junk = list(row<Reclaim>({ id, bytes: amount }, {}));
+
+const care = row<Care>(
+  {
+    alerts: list(
+      row<Alert>(
+        {
+          kind: oneOf('disk', 'memory', 'load', 'oom'),
+          level: oneOf('warn', 'bad'),
+          value: either(number, text),
+          at: moment,
+        },
+        {},
+      ),
+    ),
+  },
+  {
+    reclaim: junk,
+    lastClean: row<NonNullable<Care['lastClean']>>({ at: moment, freed: amount, auto: flag }, {}),
+  },
+);
+
+const step = row<Step>(
+  {
+    id: oneOf('connect', 'system', 'memory', 'lol', 'providers', 'github', 'workspace'),
+    state: oneOf('todo', 'doing', 'done', 'skipped', 'failed'),
+  },
+  { detail: text },
+);
+
+export const box = row<Box>(
+  {
+    id,
+    name: text,
+    host: text,
+    port: amount,
+    user: text,
+    state: oneOf('connecting', 'setup', 'online', 'offline', 'refused'),
+    order: number,
+    limit: amount,
+    setup: list(step),
+    care,
+  },
+  {
+    why: problem,
+    vitals,
+    facts: row<Facts>(
+      {
+        hostname: text,
+        os: text,
+        arch: text,
+        cores: amount,
+        ram: amount,
+        disk: amount,
+        bootedAt: moment,
+        sudo: flag,
+        docker: flag,
+        lol: orNull(text),
+        gh: orNull(text),
+      },
+      {},
+    ),
+  },
+);
+
+export const pr = row<Pr>({ number: amount, state: text }, { repo: text, title: text, url: text });
+export const question = row<Question>({ q: text, options: texts }, { why: text });
+const ask = row<Ask>({ questions: list(question), until: orNull(moment) }, {});
+
+export const session = row<Session>(
+  {
+    id,
+    box: id,
+    kind: oneOf('lol', 'shell'),
+    beside: orNull(id),
+    external: flag,
+    dir: text,
+    name: text,
+    state: oneOf(
+      'queued',
+      'starting',
+      'idle',
+      'working',
+      'asking',
+      'paused',
+      'parked',
+      'done',
+      'blocked',
+      'stopped',
+      'ended',
+    ),
+    goal: orNull(text),
+    percent: orNull(percent),
+    eta: orNull(row<NonNullable<Session['eta']>>({ seconds: amount, range: orNull(amount) }, {})),
+    startedAt: moment,
+    changedAt: moment,
+    todo: row<Session['todo']>({ done: amount, total: amount }, {}),
+    prs: list(pr),
+    tokens: amount,
+    costUsd: orNull(amount),
+    costEstimated: flag,
+    model: orNull(text),
+    ask: orNull(ask),
+    unseen: flag,
+  },
+  { reason: text },
+);
+
+export const provider = row<Provider>(
+  {
+    name: text,
+    url: text,
+    key: orNull(text),
+    sort: orNull(oneOf('price', 'throughput', 'latency', 'balanced')),
+    models: orNull(amount),
+    addedAt: moment,
+  },
+  { why: problem },
+);
+export const key = row<SshKey>(
+  { publicKey: text, fingerprint: text, source: oneOf('made', 'brought') },
+  {},
+);
+export const defaults = row<Defaults>({ model: orNull(text) }, {});
+export const sample = row<Sample>(
+  { at: moment, cpu: percent, mem: percent, rx: amount, tx: amount },
+  {},
+);
+export const dir = row<Dir>({ path: text, name: text, branch: orNull(text), usedAt: moment }, {});
+
+export const todo = list(
+  row<TodoItem>({ text, state: oneOf('pending', 'in_progress', 'done', 'dropped') }, { pr: text }),
+);

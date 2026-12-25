@@ -1,0 +1,45 @@
+{
+  "home": {
+    "awayBody": "Close the page and lol goes on. You get a message when it has a question or is done.",
+    "awayTitle": "It works without you",
+    "card": "The page on a phone, beside the logo: servers, their tasks, and a question that waits.",
+    "copied": "Copied",
+    "copy": "Copy the command",
+    "description": "lol writes the code on your servers. See every task on every one, start work and answer questions, from any phone.",
+    "docs": "What lol is",
+    "guide": "Guide",
+    "headline": "lol writes the code on your servers.",
+    "headlineYou": "You steer from any phone.",
+    "keysBody": "They are kept, encrypted, on a relay: a container you start with one line on any server. This site sees no key, no server address and no code.",
+    "keysTitle": "Your keys stay with you",
+    "logo": "lol",
+    "phone": "The page on a phone: two tasks wait for you, one with a question, and below them each server with its load and its tasks.",
+    "picture": "The same page on a wide screen: every server with its processor, memory and disk, and beside it each task with its progress and the time that is left.",
+    "seeBody": "Which task runs where, how far it is and how long it still takes. One click opens a terminal.",
+    "seeTitle": "You see every server",
+    "signIn": "Sign in with GitHub",
+    "source": "Source code",
+    "title": "lol on your servers, from any phone"
+  },
+  "newTab": "(opens in a new tab)",
+  "offline": {
+    "deck": "Open your servers",
+    "description": "This page is not kept on this device. Your servers are.",
+    "title": "You are offline"
+  },
+  "push": {
+    "body": "{body}",
+    "title": "{title}"
+  },
+  "signIn": {
+    "description": "Sign in with GitHub to see your servers.",
+    "lede": "GitHub tells this site who you are: your id, name and picture. Nothing else is asked for.",
+    "title": "Sign in",
+    "why": {
+      "again": "That sign-in took too long, or was opened twice. Start it again.",
+      "broken": "The sign-in failed here, not at GitHub. Try again; if it stays so, tell us on GitHub.",
+      "cancelled": "GitHub says the sign-in was cancelled. Nothing was changed.",
+      "github": "GitHub did not answer as it should. Try again in a minute."
+    }
+  }
+}

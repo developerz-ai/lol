@@ -1,0 +1,54 @@
+@use '../../../shared/tokens' as t;
+
+// Clear of the bar under the thumb.
+.region {
+  @include t.on-kit {
+    inset-block-end: calc(#{t.space(12)} + #{t.safe-area-inset(block-end)});
+
+    @include t.respond-to(md) {
+      inset-block-end: 0;
+    }
+
+    ol {
+      inline-size: min(#{t.rem(560px)}, 100vw - #{t.space(6)});
+    }
+
+    li {
+      align-items: center;
+      padding: t.space(2) t.space(2) t.space(2) t.space(4);
+      overflow-wrap: anywhere;
+
+      // It is the news, not a note on it.
+      p {
+        @include t.type(body);
+
+        color: t.role('fg');
+      }
+
+      button {
+        flex: none;
+
+        @media (pointer: coarse) {
+          min-inline-size: t.touch(target);
+          min-block-size: t.touch(target);
+        }
+      }
+    }
+  }
+}
+
+.plain {
+  @include t.type(body);
+
+  position: fixed;
+  inset-inline: t.space(3);
+  inset-block-end: calc(#{t.space(16)} + #{t.safe-area-inset(block-end)});
+  z-index: t.z(toast);
+  max-inline-size: t.rem(560px);
+  margin: 0 auto;
+  padding: t.space(3) t.space(4);
+  border: t.stroke(hairline) solid t.role('line');
+  border-radius: t.radius(lg);
+  background: t.role('surface-raised');
+  color: t.role('danger');
+}

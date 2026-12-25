@@ -1,0 +1,175 @@
+import { Database } from 'bun:sqlite';
+import { afterAll, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BoxSpec, KeyPair } from '../box/port';
+import { Unsealable } from '../secret';
+import { migrate, STEPS } from './schema';
+import { backup, Store } from './store';
+
+const SECRET = 'a secret that is long enough for this';
+const home = mkdtempSync(join(tmpdir(), 'relay-store-'));
+afterAll(() => rmSync(home, { recursive: true }));
+
+const me = { uid: 'gh:1', login: 'ann', name: 'Ann', avatar: null };
+const key: KeyPair = {
+  publicKey: 'pub',
+  fingerprint: 'fp',
+  source: 'made',
+  privateKey: 'PRIVATE-1',
+};
+const box: BoxSpec = {
+  id: 'b1',
+  name: 'one',
+  host: '203.0.113.7',
+  port: 22,
+  user: 'root',
+  order: 0,
+  limit: 2,
+};
+const provider = {
+  name: 'p',
+  url: 'https://a.example.com',
+  key: 'KEY-OF-P-1',
+  sort: null,
+  models: 3,
+  addedAt: 5,
+};
+
+test('data of a newer relay is refused, and a step that fails changes nothing', () => {
+  const db = new Database(':memory:', { strict: true });
+  db.run('PRAGMA user_version = 99');
+  expect(() => migrate(db)).toThrow('step 99');
+
+  const old = new Database(':memory:', { strict: true });
+  migrate(old);
+  const broken = [...STEPS, 'CREATE TABLE extra (x TEXT); CREATE TABLE members (x TEXT);'];
+  expect(() => migrate(old, broken)).toThrow();
+  expect(old.query('PRAGMA user_version').get()).toEqual({ user_version: STEPS.length });
+  expect(old.query("SELECT 1 FROM sqlite_master WHERE name = 'extra'").get()).toBeNull();
+});
+
+test('a file of an older relay takes the new steps and keeps its rows', () => {
+  const path = join(home, 'old.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  store.of(me.uid).addBox(box);
+  store.close();
+  const db = new Database(path, { strict: true });
+  migrate(db, [...STEPS, "ALTER TABLE boxes ADD COLUMN colour TEXT NOT NULL DEFAULT 'blue'"]);
+  expect(db.query('SELECT id, member, colour FROM boxes').all()).toEqual([
+    { id: 'b1', member: 'gh:1', colour: 'blue' },
+  ]);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: STEPS.length + 1 });
+  db.close();
+});
+
+test('another secret is found when the store opens', () => {
+  const path = join(home, 'secret.db');
+  Store.open(path, SECRET).close();
+  try {
+    Store.open(path, 'another secret that is long enough');
+    expect.unreachable();
+  } catch (thrown) {
+    expect(Unsealable.is(thrown)).toBe(true);
+  }
+});
+
+test('no key and no token stands readable in the file', () => {
+  const path = join(home, 'plain.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  const mine = store.of(me.uid);
+  mine.saveProvider(provider);
+  mine.setNotifyToken('NOTIFY-TOKEN-1');
+  expect(mine.key()).toEqual(key);
+  expect(mine.providers()).toEqual([provider]);
+  expect(mine.notifyToken()).toBe('NOTIFY-TOKEN-1');
+  store.close();
+  const bytes = readFileSync(path, 'latin1');
+  for (const secret of ['PRIVATE-1', 'KEY-OF-P-1', 'NOTIFY-TOKEN-1']) {
+    expect(bytes).not.toContain(secret);
+  }
+});
+
+test('the rows of a member are reached only as that member', () => {
+  const store = Store.open(':memory:', SECRET);
+  store.join(me, key, 1);
+  store.join({ ...me, uid: 'gh:2', login: 'mallory' }, { ...key, privateKey: 'other' }, 2);
+  const [mine, theirs] = [store.of('gh:1'), store.of('gh:2')];
+  mine.addBox(box);
+  mine.saveProvider(provider);
+  mine.notes('b1').set('host-key', 'abc');
+  mine.setState('b1', 'b1.1', 'working');
+
+  theirs.saveBoxes([{ ...box, name: 'stolen' }]);
+  theirs.removeBox('b1');
+  theirs.notes('b1').set('host-key', 'evil');
+  theirs.notes('b1').set('host-key', null);
+  theirs.setState('b1', 'b1.1', 'done');
+  theirs.setState('b1', 'b1.1', null);
+  expect(theirs.removeProvider('p')).toBe(false);
+  expect(theirs.boxes()).toEqual([]);
+  expect(theirs.providers()).toEqual([]);
+  expect(theirs.notes('b1').get('host-key')).toBeNull();
+  expect(theirs.notes('b1').names('')).toEqual([]);
+  expect(theirs.state('b1.1')).toBeNull();
+
+  expect(mine.boxes()).toEqual([box]);
+  expect(mine.notes('b1').get('host-key')).toBe('abc');
+  expect(mine.state('b1.1')).toBe('working');
+  expect(mine.providers()).toEqual([provider]);
+});
+
+test('notes are found by the start of their name and go with the box', () => {
+  const store = Store.open(':memory:', SECRET);
+  store.join(me, key, 1);
+  const mine = store.of(me.uid);
+  mine.addBox(box);
+  const notes = mine.notes('b1');
+  notes.set('queue:2', 'b');
+  notes.set('queue:1', 'a');
+  notes.set('queue:1', 'a2');
+  notes.set('seen%', 'x');
+  notes.set('seen_1', 'y');
+  expect(notes.names('queue:')).toEqual(['queue:1', 'queue:2']);
+  expect(notes.names('seen%')).toEqual(['seen%']); // no wildcard
+  expect(notes.get('queue:1')).toBe('a2');
+  notes.set('queue:1', null);
+  expect(notes.get('queue:1')).toBeNull();
+  mine.removeBox('b1');
+  notes.set('late', 'z');
+  expect(notes.names('')).toEqual([]);
+});
+
+test('who leaves takes everything along; the relay keeps its id', () => {
+  const store = Store.open(':memory:', SECRET);
+  const id = store.id();
+  store.join(me, key, 86_400_000);
+  store.of(me.uid).addBox(box);
+  expect(store.listed()).toEqual([{ login: 'ann', uid: 'gh:1', joinedAt: 86_400_000, boxes: 1 }]);
+  store.rename({ ...me, login: 'anna' });
+  expect(store.members()[0]?.login).toBe('anna');
+  store.leave(me.uid);
+  expect(store.has(me.uid)).toBe(false);
+  expect(store.of(me.uid).boxes()).toEqual([]);
+  expect(store.of(me.uid).key().privateKey).toBe('');
+  expect(store.of(me.uid).model()).toBeNull();
+  expect(store.of(me.uid).notifyToken()).toBeNull();
+  expect(store.id()).toBe(id);
+});
+
+test('a backup made in use is whole', () => {
+  const path = join(home, 'live.db');
+  const store = Store.open(path, SECRET);
+  store.join(me, key, 1);
+  const copy = join(home, 'copy.db');
+  backup(path, copy);
+  store.leave(me.uid);
+  const restored = Store.open(copy, SECRET);
+  expect(restored.of(me.uid).key()).toEqual(key);
+  restored.close();
+  store.close();
+  expect(() => backup(path, copy)).toThrow(); // never over a file that is there
+});

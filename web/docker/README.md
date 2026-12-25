@@ -1,0 +1,53 @@
+# docker
+
+| File | Is |
+|---|---|
+| `Dockerfile` | the hub, `ghcr.io/developerz-ai/lol-web` |
+| `relay.Dockerfile` | the relay, `ghcr.io/developerz-ai/lol-relay`: [packages/relay/README.md](../packages/relay/README.md) |
+| `docker-compose.test.yml`, `test-services.env` | the Postgres that the tests run against |
+
+`.github/workflows/web-images.yml` at the repository's root builds both images, starts them and
+pushes them. By hand, from `web/`:
+
+```sh
+docker buildx build -f docker/Dockerfile --build-arg BUILD_ID=$(git rev-parse HEAD) --load -t lol-web:try .
+```
+
+## Running the hub
+
+One image, two roles. `ROLE=migrate` applies the migrations that are missing and exits; it goes first
+at every release, and running it twice does no harm. `ROLE=web` serves. There is no worker, no
+scheduler, no Redis and no NATS: two replicas share a Postgres 18 and nothing else.
+
+It runs as user 1000 with a read-only root. `/tmp` and `/app/.x` are writable mounts, and nothing in
+them has to survive. `/healthz` says that it is alive, `/readyz` that it may have traffic; the second
+says 503 from SIGTERM on. Metrics are on `METRICS_PORT`, for inside the cluster only.
+
+It calls `github.com`, `api.github.com` and the push services of the browsers.
+
+| Key | Secret | Value |
+|---|---|---|
+| `DATABASE_URL` | yes | `postgres://user:password@host/name` |
+| `APP_URL` | | `https://lol.developerz.ai` |
+| `GITHUB_CLIENT_ID` | | of the GitHub App |
+| `GITHUB_CLIENT_SECRET` | yes | of the GitHub App |
+| `SESSION_SECRET` | yes | `openssl rand -hex 32` |
+| `ULTIMATE_CURSOR_SECRET` | yes | `openssl rand -hex 32` |
+| `HUB_SIGNING_KEY` | yes | `openssl genpkey -algorithm ed25519 -outform DER \| base64 -w0` |
+| `HUB_SIGNING_KEY_OTHER` | yes | only while the key is changed, see below |
+| `ULTIMATE_VAPID_PUBLIC_KEY` | | `bunx x vapid create` prints both |
+| `ULTIMATE_VAPID_PRIVATE_KEY` | yes | a new pair makes every device ask again |
+| `ULTIMATE_ENV` | | `production` |
+| `ROLE`, `PORT`, `METRICS_PORT` | | `web`, `3000`, `9090` |
+| `TRUSTED_PROXY_HOPS` | | how many proxies stand in front: rate limits count by address |
+
+A web role that lacks one of them does not start, and names all that are missing. One that cannot be
+right (a secret that is too short, an address without https, the key of `x dev`) is refused as well.
+
+**The GitHub App** has the callback `<APP_URL>/auth/sso/github/callback`, no permission and no webhook.
+People are known by GitHub's number for them, so nobody's mail address is asked for.
+
+**A new signing key**, without signing anybody out: put it in `HUB_SIGNING_KEY_OTHER` and deploy; swap
+the two and deploy; after 90 days, the life of the longest token, take the old one out. If the key
+has leaked, take it out at once: every page gets new tokens by itself when it is next opened, and a
+relay sends no messages until then.

@@ -1,0 +1,41 @@
+@use '../../../shared/tokens' as t;
+
+.page {
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
+  padding-inline: t.space(6);
+  @include t.rule;
+
+  @media (pointer: coarse) {
+    padding-inline: t.space(4) t.space(1);
+    gap: t.space(1);
+  }
+}
+
+.end {
+  margin-inline-start: auto;
+}
+
+.panels {
+  flex: 1;
+  min-block-size: 0;
+}
+
+.panel {
+  block-size: 100%;
+  min-block-size: 0;
+  overflow: hidden;
+
+  &[hidden] {
+    display: none;
+  }
+}

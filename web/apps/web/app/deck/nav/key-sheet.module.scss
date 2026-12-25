@@ -1,0 +1,19 @@
+@use '../../../shared/tokens' as t;
+
+.keys {
+  margin: 0;
+}
+
+.row {
+  @include t.row(t.space(4), baseline, space-between);
+
+  padding-block: t.space(2);
+
+  & + & {
+    @include t.rule(block-start);
+  }
+}
+
+.combo {
+  margin: 0;
+}

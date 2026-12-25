@@ -7,8 +7,8 @@ import { includers, isTooling, moduleOf } from './includes';
 const GLOBAL_TIDY_INPUTS =
   /(^|\/)\.clang-tidy$|^(CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake\/|vcpkg-ports\/)/;
 
-/** Prose and repo metadata: no test can see it. */
-const INERT = /^(docs\/|\.claude\/|\.dz\/|\.github\/)|^[^/]*\.md$/;
+/** Prose, repo metadata, and web/, whose tests are its own: no C++ test can see it. */
+const INERT = /^(docs\/|web\/|\.claude\/|\.dz\/|\.github\/)|^[^/]*\.md$/;
 
 export interface TidyInputs {
   /** tidyScopeKind's answer. */

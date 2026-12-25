@@ -13,7 +13,7 @@ The same binary scales up without new concepts: a few lols in tmux panes, or the
 | One small process per window ([12](12-architecture.md) budgets), shared `lol.db` + heavy queue per box ([06](06-worktrees-and-queues.md)) | 4 lols on a VPS don't fight for RAM or OOM on gates |
 
 ## Not building
-Cross-box dashboards, `ps` across hosts, push-notification integrations, run queues. The windows, the titles and the bell cover it; anything more is a separate tool.
+In the CLI: cross-box dashboards, `ps` across hosts, push notifications, run queues. The windows, the titles and the bell cover it. The separate tool for more is the web page: every box, its sessions and their progress, also from a phone ([19](19-web.md)).
 
 ## Limits
 Titles need a terminal that honours OSC 0/2 (VS Code, tmux with `set-titles on`, most emulators).

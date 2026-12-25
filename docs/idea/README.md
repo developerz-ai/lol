@@ -23,3 +23,4 @@ Read in order the first time; each file stands alone after that. `As of 2026-12-
 | [16-systems-tricks.md](16-systems-tricks.md) | memory, sockets, processes, SQLite, terminal, fs, MCP tricks |
 | [17-client-server.md](17-client-server.md) | parked: agent here, tools there; the Executor seam we keep |
 | [18-fleet.md](18-fleet.md) | one bash window to 40 VS Code windows: same binary, terminal title + bell |
+| [19-web.md](19-web.md) | lol.developerz.ai: every server on one page, the relay, sessions, care of the box |

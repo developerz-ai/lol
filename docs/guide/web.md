@@ -1,0 +1,100 @@
+# All your servers, one page
+
+`lol.developerz.ai` shows every server you work on and what lol does on each: how far it is, how long it still takes, and whether it waits for you. You start work there, answer lol's questions and open a terminal, from a browser or a phone. lol itself needs none of it: `ssh` and `lol` work as before.
+
+There are three parts:
+
+| Part | Is | Knows |
+|---|---|---|
+| the page | `lol.developerz.ai`, the same for everybody | your GitHub id, name and picture, the addresses of your relays, and where to send your messages |
+| your relay | one container that you or your team runs | your SSH key, your provider keys, your list of servers |
+| your servers | any Linux machine with SSH | the code, the sessions, `~/.lol/` |
+
+Your browser talks to your relay directly. Keys, terminals and what lol writes never pass the page's server.
+
+## Set it up
+**1. Start a relay**, on any Linux server with a public address and the ports 80 and 443 free. It can be one of the servers you work on.
+```bash
+curl -fsSL https://lol.developerz.ai/relay.sh | sh
+```
+It installs Docker if there is none, starts the relay, gets a certificate, and prints a link. Without a name of your own the relay goes by the server's address, such as `203-0-113-7.sslip.io`. With one, point it at the server first:
+```bash
+curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_HOST=relay.example.com sh
+```
+
+**2. Open the link, sign in with GitHub, and press Join.** GitHub passes on your id, login, name and picture, no mail address and no repository. You stay signed in for 90 days after your last visit.
+
+The link holds the relay's password. Who has the link can join, so give it to your team and to nobody else. You need it once; from then on your sign-in is enough. Each member sees only the servers they added themselves, and not the others' keys. **Whoever runs the relay could read them**, encrypted or not: join only one whose owner you trust.
+
+**3. Add your servers**, by address, several lines at once:
+```
+root@203.0.113.7
+dev@box-1.example.com
+```
+A piece of your ssh config works too. The relay signs in with an SSH key it made for you, or one of your own. To let it in, give the server's password once (it puts the key there and forgets the password), or run the command the page shows on the server yourself. Then it sets the server up, and the page shows each step:
+
+| Step | Does |
+|---|---|
+| Tools | installs what is missing of tmux, git, curl, ripgrep and gh |
+| Memory | a swap file of 2 to 8 GB where there is no swap, and earlyoom, which ends the program that eats the memory before the server hangs |
+| lol | installs or updates it |
+| Providers | writes your providers into `~/.lol/config.toml`, between two marks. What you wrote there yourself stays, and wins over an entry of the same name from here |
+| GitHub | signs `gh` in: as on another server of yours, or with a code you type at GitHub |
+| Folder for work | `~/workspace` |
+
+Tools and Memory need root, or `sudo` without a password. Without it, the page says what is missing and the command for it, and the rest goes on. Every step can run again.
+
+**4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
+
+## Give it work
+**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. You can close the page: it goes on.
+
+A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
+
+A task's page shows what lol says and does, its questions as buttons, and at the end the report and the pull requests. **Terminal** shows the same lol as it looks in a terminal, and you can open shells beside it. Afterwards: **New task here** in the same folder, or **Close**.
+
+**Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
+
+## On the phone
+Open the page and add it to the home screen. In Settings, under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. On an iPhone or iPad this works only from the home screen.
+
+## What it does for your servers
+| When | It |
+|---|---|
+| a disk is over 80 % full | tells you, and shows what can go and how much that is |
+| a disk is over 90 % full | deletes what is made again by itself, at most once an hour: the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Never a file of a repository, a volume or an image with a name |
+| memory or load stays high | tells you |
+| memory runs out | ends the task that took it, not the server |
+| the server restarts | starts unfinished tasks again, at most three times each |
+
+## Behind an ingress
+If something else already answers on 443, let it do the TLS:
+```bash
+docker run -d --name lol-relay --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -v lol-relay:/data \
+  -e RELAY_TLS=off -e RELAY_HOST=relay.example.com \
+  ghcr.io/developerz-ai/lol-relay:latest
+docker exec lol-relay relay join   # the link
+```
+Your ingress must pass WebSockets on. Every setting, and what a Kubernetes deployment needs, is in [the relay's README](../../web/packages/relay/README.md).
+
+## Update and remove
+- **Update the relay**: run the same `curl` line again. Your data and the password stay.
+- **See the link again**: `docker exec lol-relay relay join`. Who is in: `docker exec lol-relay relay members`.
+- **Take somebody out**: `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows when two have the same login. Their keys and servers go from the relay at once. Change the password too, or the old link lets them back in: `curl -fsSL https://lol.developerz.ai/relay.sh | RELAY_PASSWORD=<new> sh`.
+- **Remove a server**: its menu, **Remove server**. The relay forgets it. Nothing is stopped or deleted there: tasks go on, and `tmux -L lol ls` shows them.
+- **Leave a relay**: Settings, **Leave relay**. It deletes your servers, providers and key there.
+- **Delete your account**: Settings, **Delete account**. The site forgets you. Your relay and your servers stay as they are.
+- **Remove the relay**: `curl -fsSL https://lol.developerz.ai/relay.sh | sh -s -- --uninstall`, and `docker volume rm lol-relay` for its data, your keys with it. What runs on your servers goes on.
+
+## What is left on a server
+The relay leaves no program of its own running there. To take everything away, close the tasks first, then:
+
+| Delete | It is |
+|---|---|
+| `~/.lol/web` | a folder for each task, deleted by itself a week after you close the task |
+| the lines between `# >>> lol on the web >>>` and `# <<< lol on the web <<<` in `~/.lol/config.toml` | your providers. The file as it was before is `~/.lol/config.toml.before-web` |
+| the line that ends in ` lol` in `~/.ssh/authorized_keys` | the relay's key, when you added the server with a password |
+| the swap file, `sudo swapoff -a` first, with its line in `/etc/fstab` that names it, and `/etc/default/earlyoom` | from the Memory step |
+
+The tools, `gh`'s sign-in, `~/workspace` and lol itself stay. [Remove lol](trouble.md#remove).

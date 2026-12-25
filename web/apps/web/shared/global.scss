@@ -1,0 +1,27 @@
+// The app document's global layer, and the only stylesheet in this app that emits top-level CSS:
+// @ultimat3/ui's custom properties and reset, then what is lol's own.
+//
+// Exactly one file, imported for its side effect by `global.ts`, never `@use`d from a
+// `*.module.scss`: each module is a separate Sass compilation and would repeat the `:root` block.
+@use '@ultimat3/ui/global.scss';
+@use '@ultimat3/ui/tokens' as t;
+
+// The highlighter. It marks what waits for a person and nothing else, so it is not a role a
+// component could pick up by accident. The same yellow in both themes, always with ink on it.
+:root {
+  --color-mark: 255 225 74;
+  --color-mark-fg: 24 24 29;
+}
+
+:root {
+  caret-color: t.role('fg-strong');
+  accent-color: t.role('fg-strong');
+  scrollbar-color: t.role('line') transparent;
+  // A phone in landscape, or somebody's own larger text: never a text the browser blew up.
+  text-size-adjust: 100%;
+}
+
+::selection {
+  background: t.role('fg', 0.22);
+  color: t.role('fg-strong');
+}
