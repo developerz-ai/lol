@@ -33,6 +33,15 @@ const AUTO_IDS: readonly (typeof RECLAIM_IDS)[number][] = [
   'builds',
 ];
 
+/**
+ * Off: nothing is deleted on a server unless a person asked for it; over 90 % it is only offered.
+ * Before it is turned on this must have been tried on a real, full server and not only on the stand-ins
+ * of the tests: docker's build cache and nameless images (one of `docker commit` and one of
+ * `docker import` stay), `pnpm store prune`, `uv cache prune` and apt, with named volumes, stopped
+ * containers and a repo with uncommitted work beside them that must be the same afterwards.
+ */
+const AUTO_CLEAN = false;
+
 type Level = Alert['level'];
 type Measured = 'disk' | 'memory' | 'load';
 
@@ -104,6 +113,8 @@ export interface KeeperEnv {
   /** The disk is another one now. */
   cleaned(): void;
   now?(): number;
+  /** Instead of `AUTO_CLEAN`. */
+  readonly auto?: boolean;
 }
 
 export class Keeper {
@@ -182,10 +193,11 @@ export class Keeper {
     if (!same) this.#env.changed();
   }
 
-  /** Over 80 % it finds out what could go; over 90 % that goes by itself, at most once an hour. */
+  /** Over 80 % it finds out what could go; over 90 % that goes by itself, where it may. */
   #keep(disk: number, now: number): void {
     if (this.#busy !== null) return;
-    if (disk >= AUTO_AT && now - this.#autoAt >= HOUR) {
+    const auto = this.#env.auto ?? AUTO_CLEAN;
+    if (auto && disk >= AUTO_AT && now - this.#autoAt >= HOUR) {
       this.#autoAt = now;
       this.#quietly(this.#clean(AUTO_IDS, true));
     } else if (disk >= LINES.disk.warn[0] && now - this.#measuredAt >= MEASURE_EACH) {

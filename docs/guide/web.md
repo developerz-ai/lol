@@ -62,7 +62,7 @@ Open the page and add it to the home screen. In Settings, under **This device**,
 | When | It |
 |---|---|
 | a disk is over 80 % full | tells you, and shows what can go and how much that is |
-| a disk is over 90 % full | deletes what is made again by itself, at most once an hour: the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Never a file of a repository, a volume or an image with a name |
+| a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
 | memory or load stays high | tells you |
 | memory runs out | ends the task that took it, not the server |
 | the server restarts | starts unfinished tasks again, at most three times each |

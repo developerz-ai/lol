@@ -38,7 +38,7 @@ const alertWords = (t: DeckTranslator, alert: Alert, vitals: Vitals | undefined)
   }
 };
 
-/** Everything that is made again by itself goes; answers how many bytes that was. */
+/** All that was found goes, old logs and crash dumps too, as somebody pressed it; answers how many bytes that was. */
 const freeSpace = async (deck: Deck, box: DeckId): Promise<number> => {
   const found = await deck.call(box, 'box.reclaim', { box });
   if (found.length === 0) return 0;

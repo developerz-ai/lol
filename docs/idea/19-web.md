@@ -54,7 +54,7 @@ Whoever brings a server mostly does not watch it. The relay does:
 | Sees | Does |
 |---|---|
 | disk over 80 % | warns, with what can be freed and how much |
-| disk over 90 % | frees what is made again by itself: package caches, dangling images, build cache unused for a week, old journals and crash dumps. Never a file of a repo, a volume, a tagged image |
+| disk over 90 % | offers to free package caches, dangling images, build cache unused for a week, old browsers, journals and crash dumps; nothing goes by itself yet (`AUTO_CLEAN`). Never a file of a repo, a volume, a tagged image |
 | memory | each session runs in a cgroup of its own with a ceiling below the machine's, so a runaway test dies and not the server |
 | load | tells it; the queue already keeps a third task away |
 

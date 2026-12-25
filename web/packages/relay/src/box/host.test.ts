@@ -378,3 +378,27 @@ test('a server with more sessions than there can be is let go', async () => {
   await it.until(() => it.host.box().why?.code === 'too_loud');
   expect(it.host.sessions().length).toBeLessThanOrEqual(250);
 });
+
+test('what a member may follow and read at once is counted, and given back', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  const { id } = await it.host.start({ dir: '~', kind: 'lol', line: '/goal x' });
+  await it.until(() => it.session(id)?.state === 'working');
+  const follow = () => it.host.follow(id, undefined, { events: () => undefined });
+  const open = await Promise.all(Array.from({ length: 20 }, follow));
+  await expect(follow()).rejects.toThrow('Too many sessions are open');
+  open[0]?.close();
+  open[0]?.close();
+  const next = await follow();
+  await expect(follow()).rejects.toThrow('Too many sessions are open');
+  for (const each of [...open, next]) each.close();
+
+  // Three reads at a time and sixty that wait; the one after those hears a no.
+  const pages = Array.from({ length: 64 }, () => it.host.earlier(id, 100));
+  const told = await Promise.allSettled(pages);
+  expect(told.filter((each) => each.status === 'rejected')).toHaveLength(1);
+});

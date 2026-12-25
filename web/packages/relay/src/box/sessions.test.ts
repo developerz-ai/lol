@@ -143,10 +143,15 @@ test('a resume waits until the lol of before is really gone', async () => {
   const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
   await box.until(id, 'working');
   const dir = `${box.sshd.home}/.lol/web/${id.split('.')[1]}`;
-  // One that outlives its window for a moment, as lol does while it tidies up.
+  // One that outlives its window for a moment, as lol does while it tidies up. It writes its number
+  // itself, as lol does: written for it, it could stand there before the process is what it is to be.
+  await box.sshd.write(
+    'outlives',
+    `sed -i 's/"pid":[0-9]*/"pid":'"$$/" ${dir}/state.json; echo $$ >~/old; exec sleep 1.5\n`,
+  );
   await box.sshd.shell(`
-    LOL_LINK=${dir} setsid sleep 1.5 >/dev/null 2>&1 & echo $! >~/old
-    sed -i 's/"pid":[0-9]*/"pid":'"$(cat ~/old)/" ${dir}/state.json
+    LOL_LINK=${dir} setsid bash ~/outlives >/dev/null 2>&1 &
+    until [ -s ~/old ]; do sleep 0.01; done
     kill -9 $(cat ${dir}/pid)`);
   await box.until(id, (s) => s.goal === 'gone on');
   expect(await box.sshd.shell('kill -0 $(cat ~/old) 2>&1 || echo gone')).toContain('gone');

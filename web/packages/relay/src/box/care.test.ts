@@ -22,7 +22,7 @@ const at = (disk: number, mem = 10, load = 0): Omit<Vitals, 'at'> => ({
 });
 
 /** A keeper whose box answers `out` to everything. */
-const keeper = (out = '', notes = makeNotes()) => {
+const keeper = (out = '', notes = makeNotes(), auto?: boolean) => {
   const state = { now: 0, runs: [] as string[], changes: 0, cleaned: 0, out, code: 0 };
   const keep = new Keeper({
     line: {
@@ -40,6 +40,7 @@ const keeper = (out = '', notes = makeNotes()) => {
       state.cleaned += 1;
     },
     now: () => state.now,
+    ...(auto === undefined ? {} : { auto }),
   });
   const settle = async (): Promise<void> => {
     for (let i = 0; i < 20; i += 1) await Promise.resolve();
@@ -88,8 +89,24 @@ test('memory counts when it stays, load per core, and a kill for six hours', () 
   expect(it.state.changes).toBe(changes);
 });
 
-test('over 80 % it says what could go, over 90 % that goes, once an hour', async () => {
-  const it = keeper(`packages ${2 * GB}\njournal ${GB}\nsomething 5\nbuilds ${3 * GB}\n`);
+test('on a full disk nothing goes by itself, it is offered', async () => {
+  const it = keeper(`packages ${2 * GB}\nbuilds ${3 * GB}\n`);
+  for (let i = 0; i < 3; i += 1) {
+    it.keep.hear(at(99));
+    await it.settle();
+    it.state.now += 2 * 60 * 60_000;
+  }
+  expect(it.state.runs).toEqual(['measure']);
+  expect(it.keep.care().lastClean).toBeUndefined();
+  expect(it.keep.care().reclaim?.map(({ id }) => id)).toEqual(['builds', 'packages']);
+  expect(kinds(it)).toEqual(['disk bad 99']);
+  it.state.out = '5\n';
+  expect(await it.keep.clean(['builds'])).toEqual({ freed: 5 });
+});
+
+test('where it may: over 80 % it says what could go, over 90 % that goes, once an hour', async () => {
+  const out = `packages ${2 * GB}\njournal ${GB}\nsomething 5\nbuilds ${3 * GB}\n`;
+  const it = keeper(out, makeNotes(), true);
   it.keep.hear(at(85));
   await it.settle();
   it.keep.hear(at(85));
@@ -118,7 +135,7 @@ test('over 80 % it says what could go, over 90 % that goes, once an hour', async
 });
 
 test('only what is on the list can be freed, and a failure is told', async () => {
-  const it = keeper();
+  const it = keeper('', makeNotes(), true);
   await expect(it.keep.clean(['workspace', '../..'])).rejects.toThrow('nothing of this kind');
   expect(it.state.runs).toEqual([]);
   it.state.code = 1;
