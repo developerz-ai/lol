@@ -374,7 +374,9 @@ private:
         } else if (what < 18) {
             note("main: Esc");
             hive_->cancel_all();
-        } else {
+        } else if (open_ == 0) {
+            // Between its calls, as main does. Read under one that waits for news (its third word
+            // to a silent agent), the news would be gone, and that call out for all of kNewsWait.
             read_mail();
         }
     }
