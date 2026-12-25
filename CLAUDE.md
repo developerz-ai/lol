@@ -39,6 +39,10 @@ Execute, no preamble. Read before speculating. Disagree when wrong. Terse. Final
 | `.claude/` | AI tooling for working on lol: `commands/` (/feature, /planx), `agents/` (one specialist per area + cpp-reviewer, memory-hunter), `skills/` (verify-change, new-module, fakes-and-fixtures, add-tool, memory-debugging, perf-budgets, evals-and-ab, release), `settings.json` (allowlist) |
 | `.dz/` | developerz.ai maintainer + reviewer config (`maintainer/reviewer.md` is the review-time distillation of this file) |
 
+## Finding code: ulsp
+
+Ask the `ulsp` MCP server before a grep and read loop: `explore` for where something is and how it works, `relations` for who calls it. Before you change a symbol run `impact`, and fix the cause its callers share. Grep stays right for strings, comments and config.
+
 ## Commands
 ```bash
 bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
