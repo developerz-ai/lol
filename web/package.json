@@ -45,7 +45,8 @@
   "overrides": {
     "@solidjs/babel-plugin": {
       "parse5": "^8.1.1"
-    }
+    },
+    "@types/node": "26.6.12"
   },
   "engines": {
     "bun": ">=1.5.0"
