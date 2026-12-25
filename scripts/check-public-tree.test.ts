@@ -10,6 +10,7 @@ const cli = join(import.meta.dir, 'check-public-tree.ts');
 describe('check-public-tree', () => {
   test('a planted finding in a tracked file fails with its path and rule', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lol-public-tree-'));
+    const home = mkdtempSync(join(tmpdir(), 'lol-public-tree-home-')); // bun writes its caches there
     try {
       // The CLI scans the repository it lives in, so the throwaway repo gets its own copy.
       mkdirSync(join(dir, 'scripts', 'lib'), { recursive: true });
@@ -26,7 +27,7 @@ describe('check-public-tree', () => {
       );
       symlinkSync('/ho' + 'me/someone/x', join(dir, 'link'));
       const env = {
-        HOME: dir,
+        HOME: home,
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_AUTHOR_NAME: 'Test',
         GIT_AUTHOR_EMAIL: 'test@example.com',
@@ -51,7 +52,7 @@ describe('check-public-tree', () => {
         env,
       });
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain('scanned 7 tracked files and 1 symlink targets');
+      expect(result.stderr).toContain('scanned 7 files and 1 symlink targets');
       expect(result.stderr).toContain("link: someone's home directory\n");
       expect(result.stderr).toContain('notes.md: email address\n');
       expect(result.stderr).toContain('run.jsonl: private word\n');
@@ -61,8 +62,20 @@ describe('check-public-tree', () => {
       expect(result.stderr).not.toContain(login);
       // Behind `| tail -1` the exit code is gone: the last line alone has to say it.
       expect(result.stderr.trim().split('\n').at(-1)).toContain('RED, DO NOT PUSH: ');
+
+      // A new file is public with the next `git add`: it is scanned before; an ignored one is not.
+      writeFileSync(join(dir, 'new.md'), `mail joe${'@'}corp.io\n`);
+      writeFileSync(join(dir, 'ignored.md'), `mail jim${'@'}corp.io\n`);
+      writeFileSync(join(dir, '.git', 'info', 'exclude'), 'ignored.md\n');
+      const again = await run(['bun', join(dir, 'scripts', 'check-public-tree.ts')], {
+        cwd: dir,
+        env,
+      });
+      expect(again.stderr).toContain('new.md: email address\n');
+      expect(again.stderr).not.toContain('ignored.md');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
     }
   }, 30_000);
 

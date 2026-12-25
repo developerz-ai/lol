@@ -75,6 +75,48 @@ describe('extractors', () => {
     ).toHaveLength(1);
   });
 
+  test('a failed Bun test: its name, then what was expected, received and where; once', () => {
+    const c = fixture('bun-test.log');
+    expect(c.lines()).toEqual([
+      '(fail) a resume waits until the lol of before is really gone',
+      '  error: expect(received).toContain(expected)',
+      '  Expected to contain: "gone"',
+      '  Received: ""',
+      '  at <anonymous> (web/packages/relay/src/box/sessions.test.ts:152:74)',
+      'Process completed with exit code 1.',
+    ]);
+    expect(c.stage).toContain('bin/check: web gate is red after 94s');
+  });
+
+  test('two Bun tests with the same error are two causes; an error outside a test stays one', () => {
+    const c = new Causes();
+    for (const name of ['one', 'two']) {
+      c.push('error: expect(received).toBe(expected)');
+      c.push('##[error]Expected: 1');
+      c.push(`(fail) ${name} [0.10ms]`);
+    }
+    c.push('(fail) slow [5000.12ms]');
+    c.push('  ^ this test timed out after 5000ms.');
+    c.push('error: Cannot find module "x"');
+    c.push('##[error]Cannot find module "x"');
+    expect(c.lines()).toEqual([
+      '(fail) one',
+      '  error: expect(received).toBe(expected)',
+      '(fail) two',
+      '  error: expect(received).toBe(expected)',
+      '(fail) slow',
+      '  ^ this test timed out after 5000ms.',
+      'Cannot find module "x"',
+    ]);
+  });
+
+  test("a stage's digest that quotes an error: line is still its digest", () => {
+    const c = new Causes();
+    c.push('  error: the lockfile is stale');
+    c.push('bin/check: scripts is red after 1s · log tmp/x.log');
+    expect(c.lines()).toEqual(['error: the lockfile is stale']);
+  });
+
   test('clang-tidy errors, repo-relative, once', () => {
     const c = fixture('tidy.log');
     expect(c.lines()).toEqual([

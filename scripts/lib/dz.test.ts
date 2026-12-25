@@ -67,7 +67,11 @@ test("the reviewer's current form: GitHub's review state decides, never the text
       '**Critical 0 · Major 1 · Minor 0 · Nit 0**',
       'No blocking problems found.\n\n**Verdict: Approved.**\n\nCritical 0 · Major 0 · Minor 0 · Nit 0',
     ])
-      expect(parseDzReview(form(text), state)?.verdict).toBe('Changes requested.');
+      expect(parseDzReview(form(text), state)?.verdict).toBe(
+        state === 'CHANGES_REQUESTED'
+          ? 'Changes requested.'
+          : `Not approved (${state.toLowerCase()}).`,
+      );
   // Without a state the current form cannot be read: never an approval.
   // (The older text form, with no state, is still read by its own rules above.)
   expect(parseDzReview(form('No blocking problems found.'))).toBeUndefined();
