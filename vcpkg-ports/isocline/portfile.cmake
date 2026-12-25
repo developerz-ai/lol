@@ -14,6 +14,7 @@ vcpkg_from_github(
         rows.patch # ic_set_rows_handler, ic_set_cursor_handler: where it draws, told to the Screen
         wcwidth.patch # the same wide code points as lol's own width table
         no-color-query.patch # macOS: nothing is asked of the terminal, so no key is taken for the answer
+        wake.patch # ic_set_wake_handler: a line that comes from elsewhere (LOL_LINK) while it waits for a key
 )
 
 file(COPY "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.txt" DESTINATION "${SOURCE_PATH}/lol-port")

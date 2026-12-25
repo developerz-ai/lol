@@ -93,38 +93,6 @@ int finish(Exit exit, bool delivered, std::string_view what) {
     return exit == Exit::done ? code(Exit::stopped) : code(exit);
 }
 
-// `done` as its fragments: `net merged (#12) · config green`.
-std::vector<std::string> fragments(std::string_view text) {
-    constexpr std::string_view kSeparator = " · ";
-    std::vector<std::string> out;
-    while (!text.empty()) {
-        const auto at = std::min(text.find(kSeparator), text.size());
-        if (at > 0) {
-            out.emplace_back(text.substr(0, at));
-        }
-        text.remove_prefix(std::min(at + kSeparator.size(), text.size()));
-    }
-    return out;
-}
-
-std::int64_t seconds_of(std::chrono::minutes m) {
-    return std::chrono::duration_cast<std::chrono::seconds>(m).count();
-}
-
-JsonEvents::Pulse event_of(const Pulser::Written& written) {
-    const auto& [pulse, state] = written;
-    JsonEvents::Pulse e;
-    e.done = fragments(pulse.done);
-    e.now = fragments(pulse.now);
-    e.next = fragments(pulse.next);
-    e.eta_s = pulse.eta.transform(seconds_of);
-    e.eta_range_s = pulse.range.transform(seconds_of);
-    for (const auto& pr : state.prs) {
-        ++(pr.state == "merged" ? e.prs_merged : e.prs_open);
-    }
-    return e;
-}
-
 // What a run without a terminal UI still tells: the status every 30 s and the 10-minute pulse, as
 // --json events or on stderr (the status only when someone watches it there). From its
 // construction to its end, on a thread of its own.
@@ -176,17 +144,7 @@ private:
     void status() {
         const auto v = view();
         if (json_ != nullptr) {
-            const auto count = [](std::chrono::seconds d) { return std::int64_t{d.count()}; };
-            json_->status({.tokens = static_cast<std::int64_t>(v.tokens),
-                           .tokens_subs = static_cast<std::int64_t>(v.tokens_subs),
-                           .cost_usd = v.cost.usd,
-                           .cost_estimated = v.cost.estimated,
-                           .eta_s = v.eta.transform(count),
-                           .eta_range_s = v.eta_range.transform(count),
-                           .prs_merged = v.prs_merged,
-                           .prs_opened = v.prs_opened,
-                           .done_items = v.done,
-                           .total_items = v.total});
+            json_->status(status_of(v));
         } else if (watched_) {
             say({ui::status_line(v, width(), ui::Style{})});
         }
@@ -201,7 +159,7 @@ private:
             board_.set_eta(*eta, written->pulse.range);
         }
         if (json_ != nullptr) {
-            json_->pulse(event_of(*written));
+            json_->pulse(pulse_of(written->pulse, written->state));
             return;
         }
         const auto v = view();

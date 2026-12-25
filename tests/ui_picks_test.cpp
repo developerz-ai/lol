@@ -5,7 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <optional>
+#include <vector>
 
 using namespace lol::ui;
 using namespace std::chrono_literals;
@@ -28,6 +30,22 @@ TEST_CASE("ui picks: keys that change nothing say so and touch nothing", "[ui]")
     CHECK_FALSE(form.key(PicksKey::up));
     CHECK_FALSE(form.picks()[0].touched);
     CHECK_FALSE(form.accepted());
+}
+
+TEST_CASE("ui picks: options by index fit all of them, or change nothing", "[ui]") {
+    auto form = two();
+    form.answer("my own");
+    using Options = std::vector<std::size_t>;
+    for (const auto& wrong : {Options{}, Options{1}, Options{1, 1, 1}, Options{1, 3}}) {
+        CHECK_FALSE(form.choose(wrong));
+    }
+    CHECK_FALSE(form.accepted());
+    CHECK(form.picks()[0].answer() == "my own");
+    CHECK(form.choose(Options{1, 2}));
+    CHECK(form.accepted());
+    CHECK(form.picks()[0].answer() == "yes");
+    CHECK(form.picks()[1].answer() == "plain");
+    CHECK(form.picks()[1].touched);
 }
 
 TEST_CASE("ui picks: arrows choose, Enter accepts everything", "[ui]") {

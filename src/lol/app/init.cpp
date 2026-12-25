@@ -1,5 +1,6 @@
 #include "lol/app/init.hpp"
 
+#include "lol/config/host_order.hpp"
 #include "lol/net/url.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/ui/format.hpp"
@@ -166,6 +167,9 @@ std::expected<Checked, NoList> check(const InitIo& io,
         return std::unexpected(std::move(models.error()));
     }
     io.say(std::format("  ✓ {}: {} models ({})", called, models->size(), listing(*models)));
+    if (!config::at_openrouter(provider.url)) {
+        provider.sort.clear(); // it moved away: there are no hosts to sort at the new url
+    }
     return Checked{.provider = std::move(provider), .models = std::move(*models)};
 }
 
@@ -786,6 +790,7 @@ std::expected<Saved, Error> save_changes(const std::filesystem::path& config_fil
         }
         auto added = unkeyed(std::move(name), p.url);
         added.key = p.key;
+        added.sort = p.sort;
         providers.push_back(std::move(added));
     }
     if (auto saved = config::save(config_file, out.config); !saved) {

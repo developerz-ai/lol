@@ -386,6 +386,9 @@ TEST_CASE("staff: a role's words: commas mix, then falls back, both in one phras
     CHECK(both.fallbacks == std::vector<std::string>{"sonnet"});
     CHECK(model_refs("ds 4, hy4 flash then sonnet") ==
           std::vector<std::string>{"ds 4", "hy4 flash", "sonnet"});
+    // Which host is no model of its own.
+    CHECK(model_refs("ds 4, cheapest, hy4 flash, Fastest then sonnet, fastest") ==
+          std::vector<std::string>{"ds 4, cheapest", "hy4 flash, Fastest", "sonnet, fastest"});
 }
 
 TEST_CASE("staff: any role takes a list; its agents rotate across the mix, each falls back",
@@ -566,6 +569,14 @@ TEST_CASE("staff: a version main made up is the family, as the user said it", "[
     CHECK(t.means("glm-4.6-plus") == "or/z-ai/glm-5.4");               // a kind nobody serves
     CHECK(t.means("glm-4.5-air") == "or/z-ai/glm-5.4");       // one that ended a generation ago
     CHECK(t.means("kimi-k2.5") == "or/moonshotai/kimi-k2.5"); // nobody named that family
+}
+
+TEST_CASE("staff: which host the user wants is no part of a model's name", "[agent][staff]") {
+    // "fastest" is said last, and the family the user named is still glm.
+    Talk t({"workers on glm, the fastest there is"});
+    CHECK(t.means("glm 4.6, fastest") == "or/z-ai/glm-5.4:nitro");
+    CHECK(t.means("glm, fastest") == "or/z-ai/glm-5.4:nitro");
+    CHECK(t.means("glm") == "or/z-ai/glm-5.4");
 }
 
 TEST_CASE("staff: a version the user said stays, wherever they said it", "[agent][staff]") {

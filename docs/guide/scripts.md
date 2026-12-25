@@ -106,5 +106,23 @@ lol -p --json "…" </dev/null | jq -e 'select(.t=="done") | .measured | (.verif
 ```
 For the total cost, take `measured.cost_usd` of `done`, which counts a run from before a resume too, or add up the `usage` lines: there is one per model call, with who it was for (an agent, `judge`, `pulse` for progress notes, `lol` for summaries and replies that were cut off). After a `restart`, drop the agent's text since its previous `usage`: that reply was cut off and is asked for again. All event types: [contracts § 6](../idea/15-contracts.md#6---json-events-one-json-object-per-line-stdout).
 
+## Beside a terminal
+`lol -p` takes one task. To watch and steer a lol that runs in a terminal, in tmux on a server say, start it with `LOL_LINK` and a directory:
+```bash
+tmux new-session -d -s shop 'LOL_LINK=$HOME/.lol/link/shop lol'
+```
+The terminal works as ever. In the directory are:
+
+- `state.json`: where it is now, one small file: `jq -r '.state, .goal, .eta_s' ~/.lol/link/shop/state.json`
+- `events.jsonl`: everything it does, one JSON object per line: `tail -f` it, over ssh too
+- `in`: what you write there is entered, as if typed:
+```bash
+cd ~/.lol/link/shop
+jq -nc --arg text '/goal average of an empty list crashes' '{t:"line",$text}' > in
+echo '{"t":"answer","picks":[0]}' > in    # when state is "asking": the first option of the one question
+echo '{"t":"esc"}' > in                   # stops the run; the next line goes on with it
+```
+Any line works: a message, `/clear`, `!git status`, `/exit`. What somebody has begun to type at the terminal stays there. Once lol has left, nobody reads `in`, and a write to it waits: look at the last line of `events.jsonl` first, or use `timeout`. One lol per directory at a time. All fields: [contracts § 14](../idea/15-contracts.md#14-the-link-lol_linkdir).
+
 ## Whole scripts
 [Ready-made scripts](recipes.md): a run every night, a pull request per issue, a cost report. On GitHub Actions, one step: [lol in CI](ci.md).

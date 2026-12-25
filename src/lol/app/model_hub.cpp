@@ -4,6 +4,7 @@
 #include "lol/app/observers.hpp"
 #include "lol/app/within.hpp"
 #include "lol/config/env_profile.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/provider/endpoint.hpp"
 #include "lol/provider/probe.hpp"
 #include "lol/provider/quirks.hpp"
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <exception>
 #include <format>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <random>
@@ -275,6 +277,14 @@ ModelHub::checked_fallbacks(const std::vector<config::Provider>& providers,
     return out;
 }
 
+std::span<const std::string> ModelHub::HubConfig::then(std::string_view ref) const {
+    auto it = fallbacks.find(ref);
+    if (it == fallbacks.end()) {
+        it = fallbacks.find(config::listed_id(ref));
+    }
+    return it == fallbacks.end() ? std::span<const std::string>{} : std::span{it->second};
+}
+
 std::shared_ptr<const ModelHub::HubConfig> ModelHub::snapshot() const {
     const std::scoped_lock lock(mutex_);
     return config_;
@@ -373,9 +383,7 @@ std::expected<void, provider::Error> ModelHub::set_fallbacks(std::string_view re
 std::vector<std::string> ModelHub::chain(std::string_view ref) const {
     std::vector<std::string> out{std::string{ref}};
     const auto snap = snapshot();
-    if (const auto it = snap->fallbacks.find(ref); it != snap->fallbacks.end()) {
-        out.insert(out.end(), it->second.begin(), it->second.end());
-    }
+    std::ranges::copy(snap->then(ref), std::back_inserter(out));
     return out;
 }
 
@@ -490,6 +498,9 @@ ModelHub::connect(const HubConfig& snap, const config::Provider& entry, std::str
                           .bearer = config::sends_bearer(entry.key),
                           .quirks = provider::quirks_for_host(provider::host_of(entry.url)),
                           .openrouter_routing = {}};
+    if (const auto sort = config::sort_at(entry.url, entry.sort); !sort.empty()) {
+        ep.openrouter_routing["sort"] = sort;
+    }
     auto caps = co_await provider::probe(deps_.transport, deps_.cache, ep);
     if (!caps) {
         co_return std::unexpected(std::move(caps.error()));
@@ -734,9 +745,7 @@ ModelHub::router(const ModelRef& ref, std::optional<provider::Error>& missed) {
         {
             const std::scoped_lock lock(mutex_);
             snap = config_;
-            if (const auto it = snap->fallbacks.find(ref.str()); it != snap->fallbacks.end()) {
-                names.insert(names.end(), it->second.begin(), it->second.end());
-            }
+            std::ranges::copy(snap->then(ref.str()), std::back_inserter(names));
             if (missed) {
                 names.erase(names.begin()); // asked for just now, in vain
             }

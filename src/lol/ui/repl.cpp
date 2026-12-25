@@ -266,6 +266,10 @@ ic_key_action_t key_hook(long key, const char* input, void* arg) {
     return IC_KEY_DEFAULT;
 }
 
+ic_key_action_t wake_hook(void* arg) {
+    return static_cast<Repl*>(arg)->on_wake() ? IC_KEY_STOP : IC_KEY_HANDLED;
+}
+
 const char* paste_hook(const char* text, long len, const char* input, void* arg) {
     return static_cast<Repl*>(arg)->on_paste({text, static_cast<std::size_t>(len)}, input).c_str();
 }
@@ -305,6 +309,9 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_set_paste_handler(&paste_hook, repl.get());
     ic_set_rows_handler(&rows_hook, repl.get());
     ic_set_cursor_handler(&cursor_hook, repl.get());
+    if (repl->options_.wake >= 0) {
+        ic_set_wake_handler(repl->options_.wake, &wake_hook, repl.get());
+    }
     if (const auto& typed = repl->options_.typed;
         !typed.empty() && !ic_add_typed(typed.data(), static_cast<long>(typed.size()))) {
         repl->note("what you typed before the prompt was there is too long: type it again");
@@ -313,6 +320,7 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
 }
 
 Repl::~Repl() {
+    ic_set_wake_handler(-1, nullptr, nullptr);
     ic_set_cursor_handler(nullptr, nullptr);
     ic_set_rows_handler(nullptr, nullptr);
     ic_set_paste_handler(nullptr, nullptr);
@@ -332,7 +340,7 @@ std::vector<Completion> Repl::completions_for(std::string_view before_cursor) co
 }
 
 std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
-    if (input != typed_) { // it is called for every redraw
+    if (input != typed_ && !sent_) { // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
         list_ = typing_ ? fitting(input) : CommandList{};
@@ -365,6 +373,11 @@ void Repl::on_cursor(std::size_t row) {
     screen_.cursor_at(row);
 }
 
+bool Repl::on_wake() {
+    sent_ = handler_.sent();
+    return sent_.has_value();
+}
+
 const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {
     typing_ = false;
     pasted_ = clean_paste(bytes);
@@ -383,6 +396,33 @@ void Repl::remember(std::string_view line) {
         text = pastes_.keep(std::move(text));
     }
     ic_history_add(text.c_str());
+}
+
+std::string Repl::as_pasted(std::string_view line) {
+    auto text = clean_paste(line);
+    if (shows_whole(text)) {
+        return text;
+    }
+    // Behind a mark it would be a command no more: its name, the `!` or the agent stays in front.
+    const auto input = [&] {
+        const std::scoped_lock lock{mutex_};
+        return classify(text, source_.agents, source_.commands);
+    }();
+    std::string head;
+    switch (input.kind) {
+    case Input::Kind::prompt:
+        return pastes_.keep(std::move(text));
+    case Input::Kind::command:
+        head = "/" + input.name + " ";
+        break;
+    case Input::Kind::shell:
+        head = "!";
+        break;
+    case Input::Kind::mention:
+        head = "@" + input.name + " ";
+        break;
+    }
+    return head + pastes_.keep(input.text);
 }
 
 void Repl::note(std::string_view text) {
@@ -501,7 +541,8 @@ std::expected<void, Error> Repl::run() {
     const bool editing = can_edit(std::getenv("TERM")); // NOLINT(concurrency-mt-unsafe)
     while (true) {
         // A new prompt starts empty, and no redraw says so before a key: the last line is gone.
-        if (!typed_.empty()) {
+        // Not so after a line that was sent: the draft stands there again.
+        if (!std::exchange(sent_, std::nullopt) && !typed_.empty()) {
             typed_.clear();
             handler_.typing("");
         }
@@ -516,14 +557,18 @@ std::expected<void, Error> Repl::run() {
         mode.reset();
         // Without its editor isocline has no text for an empty line either.
         const bool entered = std::exchange(entered_, false);
-        const bool closed = !entered && raw == nullptr &&
+        const bool closed = !entered && !sent_ && raw == nullptr &&
                             (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
-        const std::string line = entered ? replacement_ : raw == nullptr ? "" : raw;
+        const std::string line = entered ? replacement_
+                                 : sent_ ? as_pasted(*sent_)
+                                         : (raw == nullptr ? "" : raw);
         ic_free(raw);
-        if (entered) {
-            ic_history_add(line.c_str()); // the editor did not see it whole
+        if ((entered || sent_) && !trim(line).empty()) {
+            ic_history_add(line.c_str()); // the editor did not see it whole, or at all
         }
-        list_ = {};
+        if (!sent_) {
+            list_ = {};
+        }
         if (auto r = screen_.end_input(); !r) {
             return r;
         }
@@ -549,6 +594,7 @@ std::expected<void, Error> Repl::run() {
         input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
                                                       : pastes_.expand_marked(input.text);
         input.typed = trim(line);
+        input.sent = sent_.has_value();
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};
         }

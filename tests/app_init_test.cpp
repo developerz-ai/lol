@@ -559,6 +559,43 @@ TEST_CASE("app: init replace with two Enters keeps the key; '-' makes it keyless
     }
 }
 
+TEST_CASE("app: init keeps which host a provider prefers, while it has hosts", "[app][init]") {
+    TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    REQUIRE(
+        lol::config::save(file,
+                          lol::config::Config{.providers = {{.name = "or",
+                                                             .profile = {},
+                                                             .url = "https://openrouter.ai/api/v1",
+                                                             .key = "good-key",
+                                                             .sort = "throughput"}},
+                                              .search = std::nullopt,
+                                              .fallbacks = {}})
+            .has_value());
+    const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
+    const auto after = [&](std::deque<std::string> answers) {
+        User user{.answers = std::move(answers), .prompts = {}, .said = {}, .secrets = 0};
+        REQUIRE(run_init(file, user.io(), fake_catalog(), ok).has_value());
+        const auto saved = lol::config::load(file);
+        REQUIRE(saved.has_value());
+        return saved->providers;
+    };
+    SECTION("moved to another server it goes: the config would not load with it") {
+        const auto saved = after({"r or", "https://b.example/v1", "good-key", "", ""});
+        CHECK(saved.at(0).url == "https://b.example/v1");
+        CHECK(saved.at(0).sort.empty());
+    }
+    SECTION("a new key leaves it") {
+        CHECK(after({"r or", "", "good-key", "", ""}).at(0).sort == "throughput");
+    }
+    SECTION("another provider leaves it") {
+        const auto saved = after({"a", "6", "", "-", "", ""});
+        REQUIRE(saved.size() == 2);
+        CHECK(saved.at(0).sort == "throughput");
+        CHECK(saved.at(1).sort.empty());
+    }
+}
+
 TEST_CASE("app: init refuses a name it could not save when it is typed, not at the end",
           "[app][init]") {
     TempDir dir;

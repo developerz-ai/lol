@@ -219,6 +219,54 @@ TEST_CASE("refs: a full ref must agree with its from words", "[config][refs]") {
           "mar/claude-opus-5-5");
 }
 
+TEST_CASE("refs: a word for the host is for OpenRouter's models only", "[config][refs]") {
+    const auto providers = catalog();
+    const auto why = [&](std::string_view name, std::string_view profile = "") {
+        const auto found = resolve(name, providers, profile);
+        REQUIRE_FALSE(found.has_value());
+        return found.error();
+    };
+    // Never moved to OpenRouter for the word alone: what serves it may be paid for already.
+    CHECK(why("opus, fastest").code == Code::invalid);
+    CHECK_THAT(
+        why("opus, fastest").message,
+        ContainsSubstring("\"fastest\" says which of OpenRouter's hosts answers, and this is "
+                          "mar/claude-opus-5-5"));
+    CHECK_THAT(why("personal.zai/glm-5.4:nitro").message, ContainsSubstring("\":nitro\""));
+    CHECK_THAT(why("cheapest").message, ContainsSubstring("not which model"));
+    CHECK(why("cheapest").fix == "name the model too: glm, cheapest");
+    CHECK(why("llama 9, fastest").code == Code::no_match);
+    CHECK(why("openrouter/openai/gpt-9:nitro").code == Code::no_match);
+
+    CHECK(ref("gpt 6, fastest") == "openrouter/openai/gpt-6:nitro");
+    CHECK(ref("cheapest gpt 6") == "openrouter/openai/gpt-6:floor");
+    CHECK(ref("kimi k3 from openrouter, fastest") == "openrouter/moonshotai/kimi-k3:nitro");
+    CHECK(ref("kimi k3, fastest from openrouter") == "openrouter/moonshotai/kimi-k3:nitro");
+    CHECK(ref("openrouter/openai/gpt-6 fastest") == "openrouter/openai/gpt-6:nitro");
+    CHECK(ref("openrouter/openai/gpt-6:floor") == "openrouter/openai/gpt-6:floor");
+    CHECK(ref("gpt-6:nitro") == "openrouter/openai/gpt-6:nitro");
+    // A router's OpenRouter account takes the ending too, and the router passes it on.
+    CHECK(ref("mar/openrouter/moonshotai/kimi-k3, fastest") ==
+          "mar/openrouter/moonshotai/kimi-k3:nitro");
+    const std::vector<CatalogProvider> router{
+        {.name = "r",
+         .profile = "",
+         .url = "https://router.example.com",
+         .models = {{.id = "z-ai/glm-5.4", .sold_as = {"openrouter", "OpenRouter"}},
+                    {.id = "deepseek/deepseek-v4:floor", .sold_as = {"openrouter"}},
+                    {.id = "deepseek/deepseek-v4", .sold_as = {"openrouter"}}}}};
+    CHECK(resolve("glm, cheapest", router, "").value().ref() == "r/z-ai/glm-5.4:floor");
+    // One the router lists with its ending is that one.
+    CHECK(resolve("r/deepseek/deepseek-v4:floor", router, "").value().ref() ==
+          "r/deepseek/deepseek-v4:floor");
+
+    // The model in use is the same one on whatever host, and its plain name asks for no host.
+    CHECK(resolve("kimi", providers, "", "openrouter/moonshotai/kimi-k2:nitro").value().ref() ==
+          "openrouter/moonshotai/kimi-k2");
+    CHECK(lol::config::near("gpt 9, fastest", providers, "").at(0).ref() ==
+          "openrouter/openai/gpt-6");
+}
+
 TEST_CASE("refs: the resolution is one line", "[config][refs]") {
     const lol::config::Resolution resolution{.provider = "mar", .model = "claude-opus-5-5"};
     CHECK(lol::config::describe(" opus ", resolution) == "opus → mar/claude-opus-5-5");

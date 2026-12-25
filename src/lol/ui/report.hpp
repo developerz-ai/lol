@@ -21,6 +21,9 @@ struct PrOutcome {
     std::string state{}; // merged · open · closed
     std::string repo{};  // `owner/name` when it is not this one
     std::string url{};   // where it is, when known
+    std::string title{}; // when lol opened it
+
+    bool operator==(const PrOutcome&) const = default;
 };
 
 // NOLINTEND(readability-redundant-member-init)

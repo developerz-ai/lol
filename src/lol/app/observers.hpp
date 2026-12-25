@@ -54,6 +54,8 @@ public:
     void on_ask(std::string_view agent, std::string_view model) override;
     void on_restart(std::string_view agent) override;
     void on_notice(std::string_view text) override;
+    // For all but `one`, which may be null.
+    void notice_except(const agent::Observer* one, std::string_view text);
 
 private:
     [[nodiscard]] std::string clean(std::string_view text) const;

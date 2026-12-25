@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,12 +37,23 @@ public:
 
     // False when no picks are on the screen: the key or the line is for someone else.
     bool key(ui::PicksKey key);
-    bool answer(const std::string& line);
+    // `elsewhere`: the line was not typed on the prompt, so what stands there says nothing of it.
+    bool answer(const std::string& line, bool elsewhere = false);
+    // One option of each, by index; false when none wait, or these do not fit them.
+    [[nodiscard]] bool choose(std::span<const std::size_t> options);
     // What stands on the prompt now.
     void typing(std::string_view input);
 
     // How many picks wait; 0 = none are on the screen.
     [[nodiscard]] std::size_t waiting() const;
+
+    // The questions on the screen, their texts safe to show, and until when they wait.
+    struct Open {
+        std::vector<agent::Question> questions;
+        std::optional<std::chrono::system_clock::time_point> until; // unset: for the user
+    };
+
+    [[nodiscard]] std::optional<Open> open() const;
     [[nodiscard]] std::vector<std::string> render(std::size_t width, const ui::Style& style) const;
 
 private:
@@ -55,8 +67,9 @@ private:
     bool waits_ = false; // for the user, however long
     // The answers are taken as they are then; unset when it waits.
     std::optional<std::chrono::steady_clock::time_point> until_;
-    bool typing_ = false; // text stands on the prompt
-    bool begun_ = false;  // it stood there before the picks came: that line is no answer
+    std::chrono::system_clock::time_point until_by_clock_; // the same, for who shows a time
+    bool typing_ = false;                                  // text stands on the prompt
+    bool begun_ = false; // it stood there before the picks came: that line is no answer
 };
 
 } // namespace lol::app

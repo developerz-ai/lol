@@ -1115,6 +1115,47 @@ TEST_CASE("OpenRouter's Anthropic-view ids find their price", "[provider][catalo
     CHECK(catalog.find("openrouter", "anthropic/openai/gpt-test").has_value());
 }
 
+TEST_CASE("catalog: a model asked for on another host is the listed one", "[provider][catalog]") {
+    constexpr std::string_view kList = R"json({"data":[
+      {"id":"z-ai/glm-5.4","context_length":200000,"pricing":{"prompt":"0.000001","completion":"0.000004"}},
+      {"id":"z-ai/glm-5.4:free","context_length":65536,"pricing":{"prompt":"0","completion":"0"}}]})json";
+    FakeTransport t;
+    MemoryKv kv;
+    FakeClock clock;
+    Catalog catalog(t, kv, clock);
+    const auto openrouter = ep("openrouter", "https://openrouter.ai/api/v1");
+    t.push(ok(kList));
+    t.push(ok("{}"));
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+    // `:turbo` is nobody's ending, and a provider may have a model of that name.
+    CHECK_FALSE(catalog.find("openrouter", "z-ai/glm-5.4:turbo").has_value());
+    t.push(ok(kList));
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+
+    // openrouter.ai/docs, Model Variants: never an entry of their own in the list.
+    for (const auto* ending : {":nitro", ":floor", ":exacto", ":online", ":nitro:exacto"}) {
+        CAPTURE(ending);
+        const auto asked = std::string{"z-ai/glm-5.4"} + ending;
+        const auto found = must(catalog.find("openrouter", asked));
+        CHECK(found.id == "z-ai/glm-5.4");
+        CHECK(found.context == 200000);
+        CHECK(must(catalog.run_price("openrouter", asked)).cap == Pricing{.in = 1, .out = 4});
+    }
+    // Not the paid one, whose window is wider and whose price is no zero.
+    CHECK(must(catalog.find("openrouter", "z-ai/glm-5.4:free:nitro")).context == 65536);
+
+    const auto before = t.requests.size();
+    REQUIRE(run(catalog.models(openrouter)).has_value());
+    CHECK(t.requests.size() == before); // nothing was missed: no list is asked for again
+
+    // The window one host's refusal taught is the model's.
+    catalog.learn_context(openrouter, "z-ai/glm-5.4:nitro", 131072);
+    CHECK(must(catalog.find("openrouter", "z-ai/glm-5.4")).context == 131072);
+    Catalog later(t, kv, clock);
+    REQUIRE(run(later.models(openrouter)).has_value());
+    CHECK(must(later.find("openrouter", "z-ai/glm-5.4:nitro")).context == 131072);
+}
+
 TEST_CASE("alias lookups: exact seller key first, ambiguity is no match", "[provider][catalog]") {
     constexpr std::string_view kDev = R"json({"openrouter":{"id":"openrouter","models":{
       "anthropic/openai/gpt-test":{"id":"anthropic/openai/gpt-test","cost":{"input":2,"output":3}},
@@ -1351,6 +1392,10 @@ TEST_CASE("catalog: what a router passes on to OpenRouter is listed, at OpenRout
     CHECK_FALSE(models[0].pricing); // a plan's, and nobody's price list is asked for it
     CHECK(must(models[1].pricing) == Pricing{.in = 1.4, .out = 4.4});
     CHECK_FALSE(models[2].pricing); // another seller's price is no price
+
+    std::vector<ModelInfo> ending{{.id = "z-ai/glm-5.4:floor", .source = "openrouter"}};
+    enrich(ending, dev, ""); // an operator may list one that OpenRouter does not
+    CHECK(must(ending[0].pricing) == Pricing{.in = 1.4, .out = 4.4});
 }
 
 TEST_CASE("catalog: the levels a model thinks at, as each list says them", "[provider][catalog]") {

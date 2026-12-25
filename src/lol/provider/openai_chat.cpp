@@ -77,7 +77,7 @@ public:
         add_reasoning(body);
         const auto session = detail::session_of(endpoint_, request_);
         detail::add_cache_words(body, endpoint_, request_, session);
-        detail::add_routing(body, endpoint_);
+        detail::add_routing(body, endpoint_, request_.model);
         detail::add_data_policy(body, endpoint_, request_);
         return detail::json_post(api_url(endpoint_.base_url, "/chat/completions"),
                                  body,

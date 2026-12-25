@@ -189,7 +189,7 @@ TEST_CASE("app: the done event has what lol measured of the run, and what nobody
         .verified = {"TOKEN=sk-secret make test"},
         .failed = {"make lint (exit 2)"},
         .prs = {{.number = 7, .state = "merged", .url = "https://github.com/o/r/pull/7"},
-                {.number = 3, .state = "open", .repo = "team/lib"}},
+                {.number = 3, .state = "open", .repo = "team/lib", .title = "Pin the parser"}},
         .unknown = {"make e2e (result hidden: make e2e || true)"}};
     s.events.done(0, "ok", {}, &report);
     CHECK_FALSE(s.lines.back().contains("sk-secret"));
@@ -199,7 +199,7 @@ TEST_CASE("app: the done event has what lol measured of the run, and what nobody
         "verified": ["TOKEN=«redacted» make test"], "failed": ["make lint (exit 2)"],
         "unknown": ["make e2e (result hidden: make e2e || true)"],
         "prs": [{"number": 7, "state": "merged", "url": "https://github.com/o/r/pull/7"},
-                {"number": 3, "state": "open", "repo": "team/lib"}]})j"));
+                {"number": 3, "state": "open", "title": "Pin the parser", "repo": "team/lib"}]})j"));
     report.cost = {.usd = 0.5, .estimated = true};
     s.events.done(0, "ok", {}, &report);
     CHECK(s.last().at("measured").at("cost_usd").as_double() == 0.5);
