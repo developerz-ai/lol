@@ -1,6 +1,7 @@
 // One member while the relay runs: a host per box, the pages connected, and what flows between.
 import type { Box, Me, Push, Sample, Session, Snapshot, SshKey } from '@web/protocol';
 import type { BoxEnv, BoxHost, BoxSpec, KeyPair, Ssh } from './box/port';
+import { Budget } from './budget';
 import { History } from './history';
 import { type Notifier, needsYou, noticeOf } from './notify';
 import type { Page } from './page';
@@ -23,6 +24,9 @@ export interface MemberParts {
 /** Enough for a team's whole fleet, and a bound on what one member can make the relay hold. */
 const MOST_BOXES = 100;
 const DEFAULT_LIMIT = 2;
+/** What their pages may send: the largest paste twice, then far more than anybody types. */
+const SENT_AT_ONCE = 2 * 1024 * 1024;
+const SENT_A_SECOND = 256 * 1024;
 /** A box that hangs does not hold up a new key, or a goodbye. */
 const DISTRUST_WITHIN = 5_000;
 
@@ -34,6 +38,8 @@ const shownKey = ({ publicKey, fingerprint, source }: SshKey): SshKey => ({
 
 export class Member {
   readonly pages: Pages;
+  /** Bytes from all their pages. Reading one costs the relay's only thread many times its length. */
+  readonly sent: Budget;
   readonly providers: ProviderDesk;
   private readonly hosts = new Map<string, BoxHost>();
   private readonly watched = new Set<string>();
@@ -47,6 +53,7 @@ export class Member {
     private readonly parts: MemberParts,
   ) {
     this.pages = new Pages(parts.log);
+    this.sent = new Budget(SENT_AT_ONCE, SENT_A_SECOND, parts.providers.now);
     this.providers = new ProviderDesk({
       ...parts.providers,
       store,

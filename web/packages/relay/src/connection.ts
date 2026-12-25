@@ -75,7 +75,10 @@ export class Connection {
     try {
       if (this.ended) return;
       if (this.page === null) await this.first(data);
-      else if (typeof data === 'string') await this.request(data);
+      else if (this.member?.sent.take(data.length) === false) {
+        this.parts.log(`${this.member.me.login} sent too much at once: the page was closed`);
+        this.close(CLOSE_NOISE, 'too much at once');
+      } else if (typeof data === 'string') await this.request(data);
       else {
         const frame = readTermFrame(data);
         // A key typed while the terminal ended: there is nobody left to read it.

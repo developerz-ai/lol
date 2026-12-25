@@ -164,6 +164,24 @@ test('an answer for a page that is gone is not written out', async () => {
   expect(written).toBe(0);
 });
 
+test('what a member sends at once is bounded over all pages, and the small still goes', async () => {
+  await using world = await makeWorld();
+  const [page, other, stranger] = [await world.page(1), await world.page(1), await world.page(2)];
+  const paste = (from: TestPage, kilobytes: number) => from.type(9, 'x'.repeat(kilobytes * 1024));
+  paste(page, 1000);
+  paste(other, 1000);
+  await page.ask('box.watch', { boxes: [] });
+  await other.ask('box.watch', { boxes: [] });
+  paste(page, 200);
+  expect(await closing(page)).toBe(4400);
+  await other.ask('box.watch', { boxes: [] });
+  paste(stranger, 1000);
+  await stranger.ask('box.watch', { boxes: [] });
+  world.clock.now += 1_000;
+  paste(other, 200);
+  await other.ask('box.watch', { boxes: [] });
+});
+
 test('a fault at a key press ends one socket, not the relay', async () => {
   await using world = await makeWorld();
   const [page, other] = [await world.page(1), await world.page(2)];

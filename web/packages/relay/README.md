@@ -73,9 +73,11 @@ What one can take from the others is bounded:
 | a socket without a sign-in | one frame of 32 KB, 10 to 25 s; anything but a good `hello` closes it |
 | an address | 32 such sockets; after five that sent what no page does it gets 429, for 2 s, then up to a minute |
 | a member | 20 connected pages and, over all of them, 32 MB nobody has read yet and 32 open terminals: over that the page that lags most is let go, and comes back by itself; when none lags, one more terminal is refused |
+| a member | 2 MB sent at once from all pages, then 256 KB a second; over that the page that sent it is closed |
+| a member | 20 followed sessions, 6 reads on their servers at a time, 16 MB of what sessions say about themselves (`src/box/bounds.ts`) |
 | a member | 100 servers, 50 providers, 2 model lists read at once (4 MB each), 10,000 models, 20 push messages on their way |
 
-Measured in the image at 512 MB (2026-12-25): 20 pages that read nothing and a server that fills 32 terminals take it to 377 MB at most, and `/healthz` answers in 4 ms, at worst in 0.6 s. Idle it takes 14 MB.
+Measured in the image at 512 MB (2026-12-25), each with one member who means harm and 20 pages or 32 terminals of a server that does: 365 MB at most, and `/healthz` answers in 4 ms, at worst in 0.8 s. Idle it takes 13 MB.
 
 ## What it stores
 
