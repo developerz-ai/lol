@@ -230,15 +230,18 @@ TEST_CASE("model choices: a provider that gave no list is in it, with why", "[ap
         .without_list = {"local"}};
     CHECK(app::model_choices(listing, facts.of()).at(0).name == "OpenRouter");
     const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
-    REQUIRE(sources.size() == 2); // nobody asked how OpenRouter stands
-    CHECK(sources[0].name == "work.router");
-    CHECK(sources[0].profile == "work");
-    CHECK(sources[0].cut_off);
-    CHECK(sources[0].state == "key $K is not set");
-    CHECK(sources[0].fix == "lol connect https://r.example work");
-    CHECK_FALSE(sources[1].cut_off); // it answers, and serves what is named
-    CHECK(sources[1].profile == "default");
-    CHECK(sources[1].state == "has no list of its models");
+    REQUIRE(sources.size() == 3);
+    CHECK(sources[0].name == "OpenRouter");
+    CHECK(sources[0].state == "cheapest host first"); // nobody asked what is left on its account
+    CHECK_FALSE(sources[0].cut_off);
+    CHECK(sources[1].name == "work.router");
+    CHECK(sources[1].profile == "work");
+    CHECK(sources[1].cut_off);
+    CHECK(sources[1].state == "key $K is not set");
+    CHECK(sources[1].fix == "lol connect https://r.example work");
+    CHECK_FALSE(sources[2].cut_off); // it answers, and serves what is named
+    CHECK(sources[2].profile == "default");
+    CHECK(sources[2].state == "has no list of its models");
 }
 
 TEST_CASE("model choices: a vendor's own key is billed by the token, a coding plan is not",
@@ -318,7 +321,35 @@ TEST_CASE("model choices: OpenRouter's free models are a block apart", "[app]") 
     const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
     REQUIRE(sources.size() == 1);
     CHECK(sources[0].billing == "metered");
-    CHECK(sources[0].state == "$41.70 of $50 left");
+    CHECK(sources[0].state == "$41.70 of $50 left · cheapest host first");
+}
+
+TEST_CASE("model choices: which host OpenRouter is asked for is said, also without a credit",
+          "[app]") {
+    const Facts facts;
+    app::ModelListing listing{.providers = {{.name = "openrouter",
+                                             .profile = "",
+                                             .url = "https://openrouter.ai/api/v1",
+                                             .models = {{.id = "z-ai/glm-5.4"}}}},
+                              .failed = {},
+                              .without_list = {}};
+    const auto states = [&](std::string sort) {
+        listing.providers[0].sort = std::move(sort);
+        std::vector<std::string> out;
+        for (const auto& s : app::model_sources(listing, facts.of(), provider::SystemTime{})) {
+            out.push_back(s.state);
+        }
+        return out;
+    };
+    CHECK(states("balanced").empty()); // lol asks for nothing, so it says nothing
+    CHECK(states("") == std::vector<std::string>{"cheapest host first"});
+    CHECK(states("throughput") == std::vector<std::string>{"fastest host first"});
+    CHECK(states("latency") == std::vector<std::string>{"lowest-latency host first"});
+    // The model in use is marked, on whatever host it runs.
+    CHECK(app::model_choices(listing, facts.of("openrouter/z-ai/glm-5.4:nitro")).at(0).current);
+
+    listing.providers[0].url = "https://router.example.com";
+    CHECK(states("").empty()); // a router's order is its own
 }
 
 TEST_CASE("model choices: a router's :free model is free though its account is metered", "[app]") {

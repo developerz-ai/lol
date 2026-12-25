@@ -53,16 +53,31 @@ V operator+(V rows, const V& under) {
 }
 
 // `print N` prints N lines, `count …` how many bytes it was sent, `ask` has questions wait on the
-// screen until Enter, `clear` goes on in another session; anything else prints none.
+// screen until Enter, `clear` goes on in another session; anything else prints none. The lines of
+// `elsewhere` are sent(), but for `esc`, which is done with there.
 class Obeys final : public ReplHandler {
 public:
-    explicit Obeys(Screen& screen) : screen_(screen) {}
+    explicit Obeys(Screen& screen, int elsewhere = -1) : screen_(screen), elsewhere_(elsewhere) {}
+
+    [[nodiscard]] std::optional<std::string> sent() override {
+        std::string line;
+        for (char c = 0; ::read(elsewhere_, &c, 1) == 1 && c != '\n';) {
+            line += c == '|' ? '\n' : c;
+        }
+        if (line == "esc") {
+            interrupt();
+        }
+        return line == "esc" ? std::nullopt : std::optional{line};
+    }
 
     void submit(Input input) override {
         constexpr std::string_view kPrint = "print ";
         V lines;
         asks_ = input.text == "ask";
         leaves_ = input.text == "clear";
+        if (input.sent) {
+            lines.emplace_back("[sent]");
+        }
         if (input.text.starts_with("count")) {
             lines.push_back(std::format("{} bytes", input.text.size()));
         } else if (input.text.starts_with(kPrint)) {
@@ -109,6 +124,7 @@ public:
 
 private:
     Screen& screen_;
+    int elsewhere_;
     bool asks_ = false;
     bool leaves_ = false;
     std::atomic<bool> woken_{false};
@@ -120,7 +136,7 @@ struct Stop {
 };
 
 // lol's own loop around the prompt, without a session.
-int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}) {
+int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}, int elsewhere = -1) {
     sigset_t wakes{};
     sigemptyset(&wakes);
     sigaddset(&wakes, SIGCONT);
@@ -138,7 +154,7 @@ int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}) {
     if (!screen.open(asks_first ? std::nullopt : std::optional<std::size_t>{1})) {
         return 11;
     }
-    Obeys handler{screen};
+    Obeys handler{screen, elsewhere};
     Pastes pastes;
     const std::jthread ticker{[&](const std::stop_token& stop) {
         while (!stop.stop_requested()) {
@@ -163,7 +179,8 @@ int repl_child(const CompletionSource& offers, bool asks_first, Stop how = {}) {
         }
     }};
     do {
-        auto repl = Repl::create(screen, handler, pastes, {.color = false});
+        auto repl =
+            Repl::create(screen, handler, pastes, {.color = false, .typed = {}, .wake = elsewhere});
         if (!repl) {
             return 12;
         }
@@ -799,4 +816,130 @@ TEST_CASE("ui repl: `bg` leaves the terminal to the shell until `fg`", "[ui][pty
     window.type("fg\r");
     const V all = stopped + V{"$ clear", "$ bg", "", "[1]+  Stopped   lol", "$ fg", "lol"};
     CHECK(window.shows(all + V{rule(40), "❯", rule(40), "status"}));
+}
+
+namespace {
+
+// A prompt that takes lines from a pipe, too.
+struct Linked {
+    std::array<int, 2> pipe{-1, -1};
+    bool piped = ::pipe(pipe.data()) == 0;
+    Window window;
+
+    explicit Linked(const CompletionSource& offers = {}, const char* term = nullptr)
+        : window(16, 60, [this, offers, term] {
+            ::close(pipe[1]);
+            if (term != nullptr) {
+                ::setenv("TERM", term, 1); // NOLINT(concurrency-mt-unsafe): one thread
+            }
+            return repl_child(offers, false, {}, pipe[0]);
+        }) {}
+
+    ~Linked() {
+        ::close(pipe[0]);
+        ::close(pipe[1]);
+    }
+
+    Linked(const Linked&) = delete;
+    Linked& operator=(const Linked&) = delete;
+    Linked(Linked&&) = delete;
+    Linked& operator=(Linked&&) = delete;
+
+    void send(std::string_view line) const {
+        const auto bytes = std::string{line} + "\n";
+        CHECK(::write(pipe[1], bytes.data(), bytes.size()) == std::ssize(bytes));
+    }
+};
+
+V under_rule(const V& input) {
+    return V{rule(60)} + input + V{rule(60), "status"};
+}
+
+} // namespace
+
+TEST_CASE("ui repl: a line sent from elsewhere leaves the draft and its cursor", "[ui][pty]") {
+    Linked linked;
+    auto& window = linked.window;
+    REQUIRE(window.shows(under_rule({"❯"})));
+    window.type("ab cd\x1b[D\x1b[D");
+    REQUIRE(window.shows(under_rule({"❯ ab cd"})));
+    linked.send("print 1");
+    const V sent{"", "❯ print 1", "[sent]", "line 1"};
+    REQUIRE(window.shows(sent + under_rule({"❯ ab cd"})));
+    linked.send("esc"); // nothing to submit: the editor never stopped
+    const auto stopped = sent + V{"[interrupt]"};
+    REQUIRE(window.shows(stopped + under_rule({"❯ ab cd"})));
+    window.type("X");
+    REQUIRE(window.shows(stopped + under_rule({"❯ ab Xcd"})));
+    window.type("\r");
+    const auto both = stopped + V{"", "❯ ab Xcd"};
+    REQUIRE(window.shows(both + under_rule({"❯"})));
+    window.type("\x1b[A\x1b[A"); // it is in the history, as if typed
+    CHECK(window.shows(both + under_rule({"❯ print 1"})));
+}
+
+TEST_CASE("ui repl: a line sent while a menu is open, or a search, closes only that", "[ui][pty]") {
+    Linked linked{{.commands = {{.name = "feature"}, {.name = "fix"}}, .agents = {"one", "oat"}}};
+    auto& window = linked.window;
+    REQUIRE(window.shows(under_rule({"❯"})));
+    window.type("see @o\t");
+    REQUIRE(window.shows(under_rule({"❯ see @o", " 1 @one", " 2 @oat"})));
+    linked.send("first");
+    const V first{"", "❯ first", "[sent]"};
+    REQUIRE(window.shows(first + under_rule({"❯ see @o"})));
+    window.type(" \x12"
+                "fir");
+    REQUIRE(window.shows(first + under_rule({"history search❯ fir", "1. first", ""})));
+    linked.send("second");
+    const auto both = first + V{"", "❯ second", "[sent]"};
+    REQUIRE(window.shows(both + under_rule({"❯ see @o"})));
+    window.type("\x15/f"); // Ctrl-U, and a command: its list is no menu, and stays
+    const V list{rule(60), "❯ /f", rule(60), " ▸ /feature", "   /fix"};
+    REQUIRE(window.shows(both + list));
+    linked.send("third");
+    CHECK(window.shows(both + V{"", "❯ third", "[sent]"} + list));
+}
+
+TEST_CASE("ui repl: what is sent may end the prompt, and the next one has the draft", "[ui][pty]") {
+    Linked linked;
+    auto& window = linked.window;
+    window.type("draft");
+    REQUIRE(window.shows(under_rule({"❯ draft"})));
+    linked.send("clear");
+    const V cleared{"", "❯ clear", "[sent]"};
+    REQUIRE(window.shows(cleared + under_rule({"❯ draft"})));
+    window.type("!");
+    REQUIRE(window.shows(cleared + under_rule({"❯ draft!"})));
+    linked.send("on"); // or the next prompt is one to leave, too
+    linked.send("/exit");
+    CHECK(window.child().wait_exit() == 0);
+}
+
+TEST_CASE("ui repl: a long line that is sent shows as its mark and is read whole", "[ui][pty]") {
+    Linked linked{{.commands = {{.name = "goal"}}}};
+    auto& window = linked.window;
+    linked.send("count|b|c|d"); // four lines
+    const V counted{"", "❯ [pasted\u00a0#1:\u00a04\u00a0lines]", "[sent]", "11 bytes"};
+    REQUIRE(window.shows(counted + under_rule({"❯"})));
+    linked.send("/goal count|b|c|d"); // a command stays one
+    CHECK(window.shows(counted +
+                       V{"", "❯ /goal [pasted\u00a0#2:\u00a04\u00a0lines]", "[sent]", "11 bytes"} +
+                       under_rule({"❯"})));
+    linked.send(""); // nothing, as Enter on an empty prompt
+    linked.send("print 1");
+    CHECK(window.child().wait_for("line 1"));
+}
+
+TEST_CASE("ui repl: without the line editor a line can be sent, too", "[ui][pty]") {
+    Linked linked{{}, "dumb"};
+    auto& child = linked.window.child();
+    REQUIRE(child.wait_for("❯"));
+    linked.send("esc");
+    REQUIRE(child.wait_for("[interrupt]"));
+    linked.send("print 1");
+    REQUIRE(child.wait_for("line 1"));
+    linked.window.type("print 2\n");
+    REQUIRE(child.wait_for("line 2"));
+    linked.send("/exit");
+    CHECK(child.wait_exit() == 0);
 }

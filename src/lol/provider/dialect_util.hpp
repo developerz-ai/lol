@@ -2,6 +2,7 @@
 
 // Helpers shared by the three dialect .cpp files. Internal to src/lol/provider.
 
+#include "lol/config/host_order.hpp"
 #include "lol/provider/dialect.hpp"
 #include "lol/provider/json_util.hpp"
 #include "lol/provider/session_key.hpp"
@@ -208,16 +209,22 @@ inline void add_cache_words(boost::json::object& body,
 
 // OpenRouter's `provider` object, in any format: the routing passed through, and
 // require_parameters so it routes only to upstreams that honour tools and every parameter sent
-// (contracts § 2).
-inline void add_routing(boost::json::object& body, const Endpoint& endpoint) {
+// (contracts § 2). A model asked for as `…:nitro` says its own order: no `sort` beside it.
+inline void
+add_routing(boost::json::object& body, const Endpoint& endpoint, std::string_view model) {
     if (!endpoint.quirks.require_parameters && endpoint.openrouter_routing.empty()) {
         return;
     }
     boost::json::object routing = endpoint.openrouter_routing;
+    if (config::has_own_order(model)) {
+        routing.erase("sort");
+    }
     if (endpoint.quirks.require_parameters) {
         routing["require_parameters"] = true;
     }
-    body["provider"] = std::move(routing);
+    if (!routing.empty()) {
+        body["provider"] = std::move(routing);
+    }
 }
 
 // Request::deny_data_collection, for the one gateway that takes it, in any format.

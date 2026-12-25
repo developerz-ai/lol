@@ -96,7 +96,8 @@ describe('the guide', () => {
       const sources =
         read('install.sh') +
         read('src/lol/update/self_update.hpp') +
-        read('src/lol/app/auto_staff.hpp');
+        read('src/lol/app/auto_staff.hpp') +
+        read('src/lol/app/link.hpp');
       expect(found.flags.filter((f) => !flags.has(f))).toEqual([]);
       expect(found.subcommands.filter((s) => !subcommands.has(s))).toEqual([]);
       expect(found.slash.filter((s) => !slash.has(s) && !own.includes(s))).toEqual([]);

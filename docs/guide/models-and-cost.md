@@ -26,6 +26,8 @@ Part of a name is enough. `/model` alone opens a list of whose accounts you can 
    API
      OpenRouter   work       $185 of $200 left, resets 1 Jan
 ```
+An OpenRouter key of your own also says which host is asked for: `cheapest host first` ([how to change it](providers.md#openrouter)).
+
 Enter opens the models of one, Esc comes back. What serves nothing now stays in the list, dim, and says why. A router that lol cannot reach, or whose key is missing, stands at the end under `not connected`; Enter there shows the fix. Behind each model stands what it holds and costs:
 ```
  /model · work · ChatGPT  ❯                           intel: Epoch AI, CC BY 4.0
@@ -97,7 +99,7 @@ A model can have fallbacks, tried in order when it fails ([decision 016](../deci
 ```
 /model glm 5.1, then openrouter/z-ai/glm-5.1
 ```
-The comma is optional and each part is any name `/model` takes; a command file's `model:` line takes the same words. To keep fallbacks, add a table to `~/.lol/config.toml`, with full names:
+The comma is optional and each part is any name `/model` takes, `glm fastest` too; a command file's `model:` line takes the same words. To keep fallbacks, add a table to `~/.lol/config.toml`, with full names:
 ```toml
 [fallback]
 "zai/glm-5.1" = ["openrouter/z-ai/glm-5.1"]
@@ -120,7 +122,7 @@ Each agent row names the model that agent runs on. `/usage` shows the session an
 ```
 The last line is what is left on the account, for the two that say it: a [router's pool](providers.md#pool-your-subscriptions-and-keys), and the credit limit of an OpenRouter key (`openrouter · $41.70 of $50 left`). lol reads it again every 5 minutes while it works.
 
-A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. On a flat-rate plan, go by the tokens.
+A cost is what the provider says it charged, when it says so (OpenRouter does); else it is calculated from its price list, or from [models.dev](https://models.dev) when it has none. Your invoice decides. A model without a price leaves the cost empty; it is never shown as $0. `~$1.23` means that a part is lol's own estimate: a reply that was cut off, that you stopped, that came without token usage, or that used a cache whose price is not listed. OpenRouter lists one price for a model and its hosts ask others, so such a part can be off, most of all with `fastest`. On a flat-rate plan, go by the tokens.
 
 ## Set a limit
 There is none unless you set one. A big task can cost a lot.

@@ -59,6 +59,21 @@ void PicksForm::answer(std::string text) {
     row_ = std::min(row_ + 1, picks_.size() - 1);
 }
 
+bool PicksForm::choose(std::span<const std::size_t> options) {
+    if (!std::ranges::equal(options, picks_, [](std::size_t option, const Pick& pick) {
+            return option < pick.options.size();
+        })) {
+        return false;
+    }
+    for (std::size_t i = 0; i < picks_.size(); ++i) {
+        picks_[i].chosen = options[i];
+        picks_[i].own.clear();
+        picks_[i].touched = true;
+    }
+    accepted_ = true;
+    return true;
+}
+
 std::vector<std::string> PicksForm::render(std::size_t width,
                                            std::optional<std::chrono::seconds> left,
                                            const Style& style) const {

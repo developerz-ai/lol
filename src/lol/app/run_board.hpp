@@ -86,6 +86,10 @@ public:
     void set_eta(std::chrono::seconds eta, std::optional<std::chrono::seconds> range = {});
     // The done report: what this run used, changed, checked and left open.
     [[nodiscard]] ui::Report report(std::string outcome, const Ledger::Totals& spent) const;
+    // Its pull requests, those in other repos too, as its report has them.
+    [[nodiscard]] std::vector<ui::PrOutcome> pull_requests() const;
+    // The checklist as main last sent it.
+    [[nodiscard]] std::vector<tools::TodoItem> todo() const;
     // The last tool calls, newest last (Ctrl-O).
     [[nodiscard]] std::vector<ui::ToolLine> recent() const;
     // Out of fuel until then; unset when the time has passed or nothing is parked.
@@ -155,7 +159,8 @@ private:
         Ledger::Totals before{};
         std::vector<Agent> agents; // main first
         std::vector<tools::TodoItem> todo;
-        TimePoint todo_at{}; // when main last sent it, and what it called since
+        std::map<int, std::string> pr_titles; // of those opened with pr_write
+        TimePoint todo_at{};                  // when main last sent it, and what it called since
         int calls_since = 0;
         bool todo_news = false; // made, or a PR of it finished, since it was last printed
         std::vector<std::pair<std::string, std::chrono::seconds>> finished; // items, with time
@@ -188,6 +193,7 @@ private:
     // so while it waits for its workers, or for one long command.
     [[nodiscard]] bool todo_is_old_locked() const;
     [[nodiscard]] std::vector<ui::PrState> prs() const;
+    [[nodiscard]] std::vector<ui::PrOutcome> pull_requests_locked() const;
     void forget_calls_locked(std::string_view agent);
 
     std::shared_ptr<const RunFacts> facts_;

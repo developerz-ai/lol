@@ -2,6 +2,7 @@
 
 #include "lol/app/error.hpp"
 #include "lol/app/help.hpp"
+#include "lol/app/link.hpp"
 #include "lol/app/model_choices.hpp"
 #include "lol/app/picks_screen.hpp"
 #include "lol/app/pulser.hpp"
@@ -56,6 +57,7 @@ public:
         OpenSession open;
         std::function<void(ui::CompletionSource)> completions;
         std::filesystem::path launched_in; // where the user stands; `lol -w` works elsewhere
+        Link* link = nullptr;              // LOL_LINK; already among the session's observers
     };
 
     explicit ReplDesk(Deps deps);
@@ -79,6 +81,9 @@ public:
     [[nodiscard]] bool pick(ui::PicksKey key) override { return picks_.key(key); }
 
     void typing(std::string_view input) override { picks_.typing(input); }
+
+    // What came through LOL_LINK: an Esc and an answer are done with here.
+    [[nodiscard]] std::optional<std::string> sent() override;
 
     // A /resume or /clear goes on elsewhere, or /exit quits.
     [[nodiscard]] bool leaving() const override { return next_ != nullptr || quit_; }
@@ -152,6 +157,9 @@ private:
     void run(const Job& job);
     void compact();
     void say_end(const Job& job, const Outcome& outcome);
+    // LOL_LINK: where the REPL is now, and that a run or a plain line is over.
+    void tell_link_locked();
+    void tell_link_end(const Job& job, const Outcome& outcome);
     void say_paused(const std::string& goal);
     void finish_run();
     void start_locked(Job job);
@@ -220,6 +228,9 @@ private:
 
     void say(std::string_view line) { out_.say(clean(line)); }
 
+    // Somebody at LOL_LINK waits for this thread: a picker gives way.
+    [[nodiscard]] bool wanted_elsewhere() const { return link_ != nullptr && link_->waiting(); }
+
     void set_picking(bool on);
 
     Session& session_;
@@ -231,6 +242,7 @@ private:
     OpenSession open_;
     std::function<void(ui::CompletionSource)> completions_;
     std::filesystem::path launched_in_;
+    Link* link_;
     std::unique_ptr<Next> next_;
     bool quit_ = false; // /exit: the REPL thread's own, like next_
 
@@ -266,6 +278,8 @@ private:
     std::optional<std::pair<std::string, std::chrono::steady_clock::time_point>> shell_command_;
     RunState state_ = RunState::idle;
     std::string state_reason_;
+    std::string goal_; // the line the last run was started with, and when that was
+    std::optional<std::chrono::system_clock::time_point> goal_at_;
     RunState rung_ = RunState::idle;  // the state the bell last rang for
     std::vector<std::string> agents_; // as last offered at the prompt
     std::vector<FileCommand> files_;  // the same
@@ -279,11 +293,13 @@ private:
     std::jthread worker_; // last: stops and joins before the rest goes
 };
 
-// Which of `sessions` to resume, newest first, as picked in the frame rows; its index.
+// Which of `sessions` to resume, newest first, as picked in the frame rows; its index. None once
+// `leaves` says that somebody wants the thread.
 [[nodiscard]] std::expected<std::size_t, Error>
 pick_session(ui::Screen& screen,
              const ui::Style& style,
              std::span<const store::Session> sessions,
-             std::string typed = {});
+             std::string typed = {},
+             std::function<bool()> leaves = {});
 
 } // namespace lol::app

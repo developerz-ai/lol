@@ -19,7 +19,7 @@ key = "$OPENROUTER_API_KEY"
 url = "https://api.z.ai/api/coding/paas/v4"
 key = "…"
 ```
-That is the whole format: `url` + `key` per provider. A provider with no `key` line is keyless (a local server, a free gateway that refuses any credential): lol sends it no auth header. A key from the env only is named `env.<provider>` (`env.openrouter`); `openrouter/<id>` reaches it in `-m` and `/model` when no provider of that name is configured and no provider lists that exact id; `[fallback]` takes full refs only (`env.openrouter/<id>`). Optional profile = the part before the dot. `lol init` writes through a symlinked `config.toml` (into the directory realpath(3) gives for the link's target; one that does not resolve, a missing or dangling directory, refuses the save) and keeps the previous file as `config.toml.bak`. Written 0600; keys scrubbed from every log, `lol.db`, display and `--json`.
+That is the whole format: `url` + `key` per provider, and at `openrouter.ai` a `sort` if you want one (§ OpenRouter's hosts). A provider with no `key` line is keyless (a local server, a free gateway that refuses any credential): lol sends it no auth header. A key from the env only is named `env.<provider>` (`env.openrouter`); `openrouter/<id>` reaches it in `-m` and `/model` when no provider of that name is configured and no provider lists that exact id; `[fallback]` takes full refs only (`env.openrouter/<id>`). Optional profile = the part before the dot. `lol init` writes through a symlinked `config.toml` (into the directory realpath(3) gives for the link's target; one that does not resolve, a missing or dangling directory, refuses the save) and keeps the previous file as `config.toml.bak`. Written 0600; keys scrubbed from every log, `lol.db`, display and `--json`.
 
 What that covers: a configured key in what models, tools and messages produce. A key the user put in a directory name, or typed as a model ref, is not treated as a secret on this machine: it is already in plain form on their disk or in their shell history, and lol needs the real path and the real ref to resume a session, so `lol.db`, the terminal title and the status line may show it. The system prompt names the directory, its files and the branch and goes to every provider in use, so it is scrubbed. Tool output goes to the model as it is: a command that prints a key, or a path that holds one, shows it to the model's provider.
 
@@ -35,6 +35,20 @@ What that covers: a configured key in what models, tools and messages produce. A
 Forms go out, JSON comes back, and no redirect is followed. An answer counts up to 64 KiB, and must be whole within 30 s: a larger one is a web page, so there is no sign-in; a slower one is a lost connection.
 
 Optional, only if wanted: `[search] url = "…"` (a SearXNG) or `[search] brave = "$BRAVE_KEY"` ([15 § 3a](15-contracts.md)), and `[fallback]`: full refs mapped to the refs that stand in when one fails (§ Mixing, [decision 016](../decisions/016-provider-failover-words.md)). `search` and `fallback` cannot name a provider. Nothing else is configurable: no aliases, teams, model tables, guards, queue sizes or UI options.
+
+### OpenRouter's hosts
+An open-weight model has many hosts there, at prices and speeds far apart. lol asks for the cheapest ([decision 031](../decisions/031-openrouter-sort.md)); `sort` in the provider's table asks for another:
+
+| `sort` | OpenRouter prefers |
+|---|---|
+| `"price"`, or no line | the cheapest host |
+| `"throughput"` | the fastest |
+| `"latency"` | the one whose first word comes soonest |
+| `"balanced"` | nothing is sent: OpenRouter weighs price, speed and reliability itself |
+
+Another word is a config error that names these. So is `sort` in the table of any other server: only OpenRouter has hosts to choose from. `lol init` and `lol connect` keep the line. The heading of OpenRouter's models in `/model` says it: `$41.70 of $50 left · cheapest host first`.
+
+For one model, in words: `glm, cheapest` or `glm fastest`, wherever a model is named (§ Naming a model). It becomes OpenRouter's ending of the id, `:floor` or `:nitro`. An id with such an ending goes out as it is, without a `sort`, and has the price, window and fallbacks of the model without it, which is the one the list has. `:free` is a model of its own.
 
 ## Everything else, automatic
 | Thing | How lol knows |
@@ -75,6 +89,7 @@ Anywhere a model is named (`/model …`, `lol -m …`, plain words) lol matches 
 - `model:` in a command or role file is nobody's word about accounts: where only another profile has the model, main's runs it and one line says so, unless the file names the profile (`opus from work`).
 - Nothing fits ("hy4 flash or something like that") → the answer names up to five near ones of the place that was named, nearest first, and main takes one. A provider that gave no list says why, with its `fix:`.
 - "kimi k3 from the router's openrouter" → `moonshotai/kimi-k3` on `mar`.
+- `glm from openrouter, fastest` → `openrouter/z-ai/glm-5.4:nitro`; `cheapest` → `:floor`. With `then`, each name has its own: `glm fastest, then kimi`. Only for a model that OpenRouter serves, itself or as an account of a router: said of another one it is an error that names the model, never a move to OpenRouter. In a role's list the comma before the word starts no new model.
 - The exact name wins over a longer one, also when the vendor is spelled another way: `zai/glm-4.6` → `z-ai/glm-4.6`, never `z-ai/glm-4.6v`. Numbers count in their order: `opus 5.5` is never `claude-opus-5.6`; a date stands for itself (`deepseek v4 0731` → `deepseek-v4-flash-0731`).
 - A full ref is exact: `mar/claude-opus-5-5`, `personal.zai/glm-5.4`. The two-part `provider/model` is canonical; `profile/provider/model` is accepted as an alias (`personal/zai/glm-5.4` = `personal.zai/glm-5.4`, `default/` the unnamed profile).
 Ties → the default profile, then the newest version. The resolution is shown in one line (`opus → mar/claude-opus-5-5`).

@@ -44,6 +44,8 @@ struct Input {
     // The whole line as it stood on the prompt, long pastes as their marks: to show it, and for
     // ReplHandler::recall(). classify() leaves it empty.
     std::string typed{};
+    // It came from ReplHandler::sent(): what stands on the prompt has nothing to do with it.
+    bool sent = false;
 
     friend bool operator==(const Input&, const Input&) = default;
 };
@@ -121,6 +123,11 @@ public:
     // What stands on the prompt changed.
     virtual void typing(std::string_view /*input*/) {}
 
+    // ReplOptions::wake is readable. The next line entered somewhere else than on this prompt,
+    // which is submitted as if it was pasted here and entered; nullopt when there is none (any
+    // more), and then `wake` is readable no longer.
+    [[nodiscard]] virtual std::optional<std::string> sent() { return std::nullopt; }
+
     // True once the app is done with this REPL (it goes on in another session): run() returns.
     [[nodiscard]] virtual bool leaving() const { return false; }
 };
@@ -138,6 +145,7 @@ struct ReplOptions {
     bool color = true;
     std::chrono::milliseconds quit_window{2000}; // Ctrl-C twice this close quits
     std::string typed{}; // read from the terminal before the prompt was there: taken first
+    int wake = -1;       // readable while ReplHandler::sent() has something; -1: it never has
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -167,6 +175,7 @@ public:
     // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message, else ↑
     // in the first row walks to the older lines entered and ↓ in the last one back; Ctrl-O, Ctrl-T,
     // Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are its list's.
+    // A line that is sent() goes through between two keys: the prompt keeps its text and cursor.
     [[nodiscard]] std::expected<void, Error> run();
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does
@@ -191,6 +200,8 @@ public:
     void on_drawn(std::size_t rows, Cell cursor);
     // The terminal's answer to where the cursor is.
     void on_cursor(std::size_t row);
+    // ReplOptions::wake is readable: true when a line came, for which the editor has to stop.
+    [[nodiscard]] bool on_wake();
     // What a paste (its raw bytes) puts on the prompt that now holds `input`: the text or its mark.
     [[nodiscard]] const std::string& on_paste(std::string_view bytes, std::string_view input);
 
@@ -198,6 +209,8 @@ private:
     Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 
     void note(std::string_view text);
+    // What pasting `line` puts on the prompt: a long one stands behind its mark.
+    [[nodiscard]] std::string as_pasted(std::string_view line);
     [[nodiscard]] CommandList fitting(std::string_view input) const;
     [[nodiscard]] std::optional<KeyAction> on_list_key(long key, std::string_view input);
 
@@ -214,6 +227,7 @@ private:
     CommandList list_;                  // under the prompt
     bool typing_ = false;               // by hand: not from the history, the queue or a paste
     bool entered_ = false;              // replacement_ is the line entered
+    std::optional<std::string> sent_;   // the line the editor stopped for; the draft stays its own
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

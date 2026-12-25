@@ -18,6 +18,8 @@ struct Provider {
     std::string profile; // the part before the dot; "" = the unnamed profile
     std::string url;
     std::string key; // the key spec: a literal, "$ENV_VAR" or "!command"; resolve with KeyResolver
+    // At openrouter.ai: which of a model's hosts it is asked to prefer, as sort_at() reads it.
+    std::string sort{};
 
     friend bool operator==(const Provider&, const Provider&) = default;
 };
@@ -49,7 +51,8 @@ struct Config {
 inline constexpr std::string_view kEnvProfile = "env";
 
 // Parses config text. `source` names the file in errors: `<source>:4:1: unknown key "dialect" —
-// only url and key are read`. Anything but providers, [fallback] and [search] is an error.
+// only url and key are read`. Anything but providers, [fallback] and [search] is an error, and so
+// is a `sort` where there are no hosts to choose from.
 [[nodiscard]] std::expected<Config, Error> parse(std::string_view text, std::string_view source);
 
 // Loads a config file. A missing file is an empty config (no file at all is a valid setup).

@@ -1,5 +1,7 @@
 #include "lol/agent/user_words.hpp"
 
+#include "lol/config/host_order.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -104,16 +106,17 @@ Version version_at(std::span<const Part> parts, std::size_t at) {
 // Words of a model's name that say its kind; in the user's text they are ordinary words.
 bool names_a_kind(std::string_view word) {
     constexpr std::array kKinds{
-        std::string_view{"air"},   std::string_view{"chat"},   std::string_view{"code"},
-        std::string_view{"coder"}, std::string_view{"fast"},   std::string_view{"flash"},
-        std::string_view{"free"},  std::string_view{"high"},   std::string_view{"instruct"},
-        std::string_view{"large"}, std::string_view{"latest"}, std::string_view{"lite"},
-        std::string_view{"max"},   std::string_view{"medium"}, std::string_view{"mini"},
-        std::string_view{"nano"},  std::string_view{"plus"},   std::string_view{"preview"},
-        std::string_view{"pro"},   std::string_view{"small"},  std::string_view{"thinking"},
-        std::string_view{"turbo"}, std::string_view{"ultra"},  std::string_view{"vision"}};
+        std::string_view{"air"},    std::string_view{"chat"},     std::string_view{"code"},
+        std::string_view{"coder"},  std::string_view{"fast"},     std::string_view{"flash"},
+        std::string_view{"floor"},  std::string_view{"free"},     std::string_view{"nitro"},
+        std::string_view{"high"},   std::string_view{"instruct"}, std::string_view{"large"},
+        std::string_view{"latest"}, std::string_view{"lite"},     std::string_view{"max"},
+        std::string_view{"medium"}, std::string_view{"mini"},     std::string_view{"nano"},
+        std::string_view{"plus"},   std::string_view{"preview"},  std::string_view{"pro"},
+        std::string_view{"small"},  std::string_view{"thinking"}, std::string_view{"turbo"},
+        std::string_view{"ultra"},  std::string_view{"vision"}};
     return word.size() < 2 || std::ranges::any_of(word, digit) || // "70b"
-           std::ranges::contains(kKinds, word);
+           std::ranges::contains(kKinds, word) || config::is_host_word(word);
 }
 
 // How the user's words name `vendor` ("z-ai", "moonshotai", "env.openrouter"), in letters alone:

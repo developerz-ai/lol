@@ -216,7 +216,8 @@ public:
     void learn_context(const Endpoint& endpoint, std::string_view model, std::int64_t context);
 
     // From the last models() result of that provider: the exact id, else the one entry with the
-    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous. A model
+    // same priced_id() (a dialect prefix on either side); nothing when that is ambiguous. An id
+    // that ends in OpenRouter's `:floor` or `:nitro` is its base entry (config::listed_id). A model
     // that is absent or has no price is remembered for the next models() of that provider, so
     // find, models, find sees the truth.
     [[nodiscard]] std::optional<ModelInfo> find(std::string_view provider,

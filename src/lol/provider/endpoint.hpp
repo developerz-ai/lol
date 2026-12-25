@@ -32,7 +32,7 @@ struct Endpoint {
     // (ANTHROPIC_AUTH_TOKEN, as Claude Code sends it to a gateway).
     bool bearer = false;
     Quirks quirks{};
-    boost::json::object openrouter_routing{}; // order / sort / only / ignore, passed through
+    boost::json::object openrouter_routing{}; // OpenRouter's `provider`: `sort` from the config
     // The thinking form a 400 asked for (Anthropic format), for the model this copy is sent to:
     // it wins over the list and the name.
     std::optional<ThinkingForm> thinking{};

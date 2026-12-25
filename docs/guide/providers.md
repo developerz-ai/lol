@@ -64,6 +64,15 @@ export OPENROUTER_API_KEY=…
 ```
 That is all: it becomes the provider `env.openrouter`, and `openrouter/<id>` names its models in `/model` and `-m`. Or `lol init`, preset 1. lol asks OpenRouter to route only to hosts that accept tools and every parameter sent, and marks Claude models for caching. Free models work too; when their daily limit is reached, the run waits for the next day. `/usage` shows what is left of the key's credit limit, if you gave it one: ` account  openrouter · $41.70 of $50 left`.
 
+An open model has many hosts at OpenRouter, some ten times as expensive as others. lol asks for the cheapest. For another choice, say so in `~/.lol/config.toml`:
+```toml
+[openrouter]
+url = "https://openrouter.ai/api/v1"
+key = "$OPENROUTER_API_KEY"
+sort = "throughput"      # the fastest; or "latency", "balanced" (OpenRouter's own mix), "price"
+```
+Or for one model, in words: `/model glm from openrouter, fastest`, and `cheapest` for the other way. lol then shows the model as OpenRouter writes it, `z-ai/glm-5.4:nitro` (`:floor` for the cheapest). A fast host can cost several times as much: the same small job on DeepSeek V4.1 Flash cost three times as much on the fastest (2026-12-25).
+
 ## z.ai
 ```bash
 export ZAI_API_KEY=…

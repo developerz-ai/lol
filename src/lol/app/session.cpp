@@ -771,8 +771,10 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
             });
     });
     fanout_.add(*facts_); // first: who hears after it may ask it
-    if (ui != nullptr) {
-        fanout_.add(*ui);
+    for (auto* const hears : {ui, launch_.link}) {
+        if (hears != nullptr) {
+            fanout_.add(*hears);
+        }
     }
     roots_ = agent::imports::find_roots(cwd_, home_dir());
     // Stamp, then read: an edit while discovery reads is seen at the next look.

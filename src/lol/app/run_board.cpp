@@ -1,6 +1,7 @@
 #include "lol/app/run_board.hpp"
 
 #include "lol/agent/judge.hpp"
+#include "lol/app/pr_acts.hpp"
 #include "lol/tools/todo_list.hpp"
 #include "lol/ui/format.hpp"
 
@@ -470,14 +471,7 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
     r.timings = facts_->timings();
     std::ranges::move(checks.unknown, std::back_inserter(r.unknown));
     std::ranges::move(facts_->unknown_prs(), std::back_inserter(r.unknown));
-    for (const auto& pr : facts_->ledger().entries()) {
-        if (!pr.state.empty()) { // one that was only reviewed is not the run's
-            r.prs.push_back({.number = pr.number, .state = pr.state, .repo = {}, .url = pr.url});
-        }
-    }
-    for (const auto& pr : facts_->other_prs()) {
-        r.prs.push_back({.number = pr.number, .state = pr.state, .repo = pr.repo, .url = pr.url});
-    }
+    r.prs = pull_requests_locked();
     if (!run_.met) {
         r.deferred = run_.gaps;
     }
@@ -515,6 +509,34 @@ ui::Report RunBoard::report(std::string outcome, const Ledger::Totals& spent) co
         }
     }
     return r;
+}
+
+std::vector<ui::PrOutcome> RunBoard::pull_requests_locked() const {
+    std::vector<ui::PrOutcome> out;
+    for (const auto& pr : facts_->ledger().entries()) {
+        if (!pr.state.empty()) { // one that was only reviewed is not the run's
+            const auto title = run_.pr_titles.find(pr.number);
+            out.push_back({.number = pr.number,
+                           .state = pr.state,
+                           .repo = {},
+                           .url = pr.url,
+                           .title = title == run_.pr_titles.end() ? std::string{} : title->second});
+        }
+    }
+    for (const auto& pr : facts_->other_prs()) {
+        out.push_back({.number = pr.number, .state = pr.state, .repo = pr.repo, .url = pr.url});
+    }
+    return out;
+}
+
+std::vector<ui::PrOutcome> RunBoard::pull_requests() const {
+    const std::scoped_lock lock(mutex_);
+    return pull_requests_locked();
+}
+
+std::vector<tools::TodoItem> RunBoard::todo() const {
+    const std::scoped_lock lock(mutex_);
+    return run_.todo;
 }
 
 std::vector<ui::ToolLine> RunBoard::recent() const {
@@ -630,6 +652,14 @@ void RunBoard::on_tool_result(std::string_view agent, const provider::ToolResult
     if (auto edit = edit_fact(call, result); edit && !facts_->is_scratch(edit->path)) {
         run_.spec = run_.spec || (edit->path.contains("docs/idea/") && !facts_->plan().built &&
                                   run_.command != "feature");
+    }
+    if (call.name == "pr_write") {
+        for (const auto& act : pr_acts(call, result)) {
+            if (const auto* title = call.args.if_contains("title");
+                act.did == PrAct::Did::opened && title != nullptr && title->is_string()) {
+                run_.pr_titles[act.number] = title->get_string();
+            }
+        }
     }
     if (agent != kMain || result.is_error) {
         return;

@@ -182,6 +182,15 @@ TEST_CASE("auto staff: without the score index, prices stand for strength", "[ap
     }
 }
 
+TEST_CASE("auto staff: main on its fastest host is staffed as on any", "[app][staff]") {
+    World w;
+    const auto plain = w.pick("work/z-ai/glm-5.4");
+    const auto fastest = w.pick("work/z-ai/glm-5.4:nitro");
+    CHECK(fastest.main.value_or(agent::Pick{}).ref == "work/z-ai/glm-5.4:nitro");
+    CHECK(fastest.plan == plain.plan);
+    CHECK(fastest.worker == plain.worker);
+}
+
 TEST_CASE("auto staff: a coding plan is not left for an API key beside it", "[app][staff]") {
     // Neither list says how it is paid; the urls do.
     const std::string plan = "https://api.z.ai/api/coding/paas/v4";

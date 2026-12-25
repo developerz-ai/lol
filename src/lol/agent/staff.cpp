@@ -1,6 +1,7 @@
 #include "lol/agent/staff.hpp"
 
 #include "lol/agent/context.hpp"
+#include "lol/config/host_order.hpp"
 
 #include <boost/json.hpp>
 
@@ -92,10 +93,16 @@ void split(std::string_view text, std::string_view sep, Each&& each) {
     }
 }
 
-// The names in a mix: "a, b and c".
+// The names in a mix: "a, b and c". "glm, fastest" is one: glm, and which of its hosts.
 void names_in(std::string_view text, std::vector<std::string>& out) {
     split(text, ",", [&](std::string_view part) {
-        split(part, " and ", [&](std::string_view name) { out.emplace_back(name); });
+        split(part, " and ", [&](std::string_view name) {
+            if (config::is_host_word(name) && !out.empty()) {
+                out.back() += std::format(", {}", name);
+            } else {
+                out.emplace_back(name);
+            }
+        });
     });
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/config/error.hpp"
+#include "lol/config/host_order.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -26,6 +27,7 @@ struct CatalogProvider {
     std::string profile; // "" = the unnamed profile
     std::string url;     // its host narrows "from <words>"
     std::vector<CatalogModel> models;
+    std::string sort{}; // Provider::sort
 };
 
 struct Resolution {
@@ -57,10 +59,17 @@ struct Resolution {
 // words name its account. Ties → `in_use`, a full ref ("my claude" is the one that was picked),
 // then `default_profile`, then the newest (created, then version numbers in the id), then the
 // shorter id, then catalog order. Pure: no I/O.
+// "glm, fastest" and "glm-5.4:nitro" are the model that the rest of the name means, with
+// OpenRouter's ending for that (host_order.hpp). A model that OpenRouter does not serve is then an
+// error: the word alone must not move a request from a plan that is paid for to one billed by the
+// token.
 [[nodiscard]] std::expected<Resolution, Error> resolve(std::string_view name,
                                                        std::span<const CatalogProvider> catalog,
                                                        std::string_view default_profile,
                                                        std::string_view in_use = {});
+
+// Of `ref`, a model that OpenRouter does not serve, somebody said which host is to answer.
+[[nodiscard]] Error only_openrouter(const HostWish& wish, std::string_view ref);
 
 // For a name that matches nothing: the models that share a word with it, the nearest first, of the
 // profile or provider its words name, else of `default_profile`.

@@ -246,6 +246,36 @@ TEST_CASE("OpenRouter gets require_parameters in every format, other hosts never
     }
 }
 
+TEST_CASE("OpenRouter is told which host to prefer, unless the model's id says it",
+          "[provider][anthropic][chat][responses]") {
+    auto request = conversation();
+    for (const auto dialect :
+         {Dialect::anthropic, Dialect::openai_chat, Dialect::openai_responses}) {
+        CAPTURE(to_string(dialect));
+        Endpoint endpoint{.name = "p",
+                          .base_url = "https://openrouter.ai/api/v1",
+                          .key = "k",
+                          .dialect = dialect,
+                          .quirks = quirks_for_host("openrouter.ai"),
+                          .openrouter_routing = {{"sort", "price"}}};
+        const auto sent = [&](std::string model) {
+            request.model = std::move(model);
+            const auto body = body_of(encode(endpoint, request));
+            CHECK(body.as_object().at("model").as_string() == request.model); // as it was named
+            const auto* provider = body.as_object().if_contains("provider");
+            return provider == nullptr ? std::string{} : boost::json::serialize(*provider);
+        };
+        CHECK(sent("z-ai/glm-5.4") == R"({"sort":"price","require_parameters":true})");
+        CHECK(sent("z-ai/glm-5.4:free") == R"({"sort":"price","require_parameters":true})");
+        CHECK(sent("z-ai/glm-5.4:online") == R"({"sort":"price","require_parameters":true})");
+        for (const auto* ending : {":nitro", ":floor", ":exacto", ":free:nitro"}) {
+            CHECK(sent(std::string{"z-ai/glm-5.4"} + ending) == R"({"require_parameters":true})");
+        }
+        endpoint.quirks.require_parameters = false;
+        CHECK(sent("z-ai/glm-5.4:nitro").empty()); // no empty object
+    }
+}
+
 TEST_CASE("anthropic encoder: a token goes as Bearer, an API key as x-api-key",
           "[provider][anthropic]") {
     auto endpoint = anthropic_endpoint();

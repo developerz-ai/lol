@@ -199,9 +199,15 @@ void Fanout::on_restart(std::string_view agent) {
 }
 
 void Fanout::on_notice(std::string_view text) {
+    notice_except(nullptr, text);
+}
+
+void Fanout::notice_except(const agent::Observer* one, std::string_view text) {
     const auto shown = clean(text);
     for (auto* s : sinks_) {
-        s->on_notice(shown);
+        if (s != one) {
+            s->on_notice(shown);
+        }
     }
 }
 

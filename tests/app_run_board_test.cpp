@@ -419,6 +419,24 @@ TEST_CASE("app board: a command in the background may be what a finished turn wa
     CHECK(now_of(r) == "0s finishing");
 }
 
+TEST_CASE("app board: a PR that lol opened has its title, one it did not open has none", "[app]") {
+    Rig r;
+    r.board.begin("g", "", {});
+    r.tool("main", "pr_write", R"({"action":"create","title":"No body"})", "gh failed", true);
+    CHECK(r.board.pull_requests().empty());
+    r.tool("worker:a",
+           "pr_write",
+           R"({"action":"create","title":"Fix cart","body":"b"})",
+           "created PR #7 https://github.com/acme/shop/pull/7");
+    r.merged(9);
+    const auto prs = r.board.pull_requests();
+    REQUIRE(prs.size() == 2);
+    CHECK(prs[0].title == "Fix cart");
+    CHECK(prs[0].url == "https://github.com/acme/shop/pull/7");
+    CHECK(prs[1].title.empty());
+    CHECK(r.board.report("done", {}).prs == prs);
+}
+
 TEST_CASE("app board: a command goes on while the provider is away; who asks it waits", "[app]") {
     Rig r;
     r.board.begin("g", "", {});

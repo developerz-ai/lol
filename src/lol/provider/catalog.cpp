@@ -1,5 +1,6 @@
 #include "lol/provider/catalog.hpp"
 
+#include "lol/config/host_order.hpp"
 #include "lol/net/digest.hpp"
 #include "lol/provider/fuel.hpp"
 #include "lol/provider/json_util.hpp"
@@ -364,7 +365,7 @@ struct Lookup {
     bool listed = false;
 };
 
-Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+Lookup lookup_as_written(const std::vector<ModelInfo>& models, std::string_view model) {
     if (const auto m = std::ranges::find(models, model, &ModelInfo::id); m != models.end()) {
         return {.match = &*m, .listed = true};
     }
@@ -378,6 +379,15 @@ Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
         }
     }
     return {.match = match, .listed = match != nullptr};
+}
+
+// The same for the model of a request, which may say on which host: "z-ai/glm-5.4:nitro".
+Lookup lookup(const std::vector<ModelInfo>& models, std::string_view model) {
+    const auto found = lookup_as_written(models, model);
+    if (found.listed || !model.contains(':')) {
+        return found;
+    }
+    return lookup_as_written(models, config::listed_id(model));
 }
 
 // Whether models.dev could still price `model`: listed without a price, by a seller it knows.
@@ -657,8 +667,9 @@ void enrich(std::vector<ModelInfo>& models, const ModelsDev& dev, std::string_vi
         if (!sold_by.empty()) {
             // The exact id first, then its dialect alias; a price may come from the alias when
             // the exact entry has none.
-            const auto exact = dev.find(std::string{sold_by} + "/" + m.id);
-            const auto alias = dev.find(std::string{sold_by} + "/" + std::string{priced_id(m.id)});
+            const auto id = config::listed_id(m.id); // a gateway may list one as "…:floor"
+            const auto exact = dev.find(std::string{sold_by} + "/" + id);
+            const auto alias = dev.find(std::string{sold_by} + "/" + std::string{priced_id(id)});
             if (exact != dev.end()) {
                 own = &exact->second;
             } else if (alias != dev.end()) {
@@ -1290,6 +1301,9 @@ void Catalog::learn_context(const Endpoint& endpoint,
                             std::int64_t context) {
     // One lock across read, merge and write: two models learned at once must not drop either.
     const std::scoped_lock lock(mutex_);
+    const auto known = known_.find(endpoint.name);
+    const auto* listed = known == known_.end() ? nullptr : lookup(known->second.value, model).match;
+    const std::string id{listed != nullptr ? std::string_view{listed->id} : model};
     const auto key = context_key(endpoint);
     boost::json::object learned{};
     if (const auto raw = cache_.get(key)) {
@@ -1299,11 +1313,11 @@ void Catalog::learn_context(const Endpoint& endpoint,
             learned = std::move(*o);
         }
     }
-    learned[model] = context;
+    learned[id] = context;
     cache_.put(key, boost::json::serialize(learned));
-    if (const auto it = known_.find(endpoint.name); it != known_.end()) {
-        for (auto& m : it->second.value) {
-            if (m.id == model) {
+    if (known != known_.end()) {
+        for (auto& m : known->second.value) {
+            if (m.id == id) {
                 m.context = context;
             }
         }

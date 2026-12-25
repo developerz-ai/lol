@@ -78,7 +78,7 @@ std::expected<void, Error> Session::choose_models() {
             std::format("lol use {} (or set its key again)",
                         profile.empty() ? "default" : profile)));
     }
-    if (here(wanted)) {
+    if (here(wanted) && !wanted.contains(' ')) { // "openrouter/a then b", "…, fastest": words
         main_model_ = wanted;
     } else {
         // Fuzzy `-m opus`, or no default yet: match against what the providers list.

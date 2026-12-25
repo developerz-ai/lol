@@ -198,6 +198,7 @@ struct Rig {
     agent::test::RecordingObserver seen;
     std::string base{kBase};
     std::string key = "not-a-key";
+    std::string sort;
     std::string printed = "token-1"; // by a `!command` key
     int renewed = 0;
     std::chrono::milliseconds list_wait = std::chrono::minutes{1}; // a wait by accident shows
@@ -208,7 +209,8 @@ struct Rig {
 
     app::ModelHub hub(bool priced_only) {
         return app::ModelHub{
-            {config::Provider{.name = "openrouter", .profile = "", .url = base, .key = key}},
+            {config::Provider{
+                .name = "openrouter", .profile = "", .url = base, .key = key, .sort = sort}},
             keys,
             app::HubDeps{.transport = net,
                          .cache = kv,
@@ -808,6 +810,73 @@ TEST_CASE("hub: --max-cost runs a priced model and refuses one without a price",
     for (auto i = before; i < r.net.requests.size(); ++i) {
         CHECK(r.net.requests[i].method == net::Method::get); // refused before anything was paid
     }
+}
+
+TEST_CASE("hub: OpenRouter is asked for the cheapest host, or the one the config says",
+          "[app][provider]") {
+    // `provider` of the last request that went out.
+    const auto routing = [](const Rig& r) {
+        const auto body = boost::json::parse(r.net.requests.back().body).as_object();
+        const auto* provider = body.if_contains("provider");
+        return provider == nullptr ? std::string{} : boost::json::serialize(*provider);
+    };
+    constexpr auto kModel = "openrouter/z-ai/glm-5.3";
+    const auto asked = [&](std::string sort, std::string base, std::string model) {
+        Rig r;
+        r.sort = std::move(sort);
+        r.base = std::move(base);
+        auto hub = r.hub(false);
+        const auto reply = ask(hub, std::move(model));
+        REQUIRE(reply.has_value());
+        return routing(r);
+    };
+    const std::string base{kBase};
+    CHECK(asked("", "https://router.example.com/v1", kModel).empty()); // its own order stands
+    CHECK(asked("balanced", base, kModel) == R"({"require_parameters":true})");
+    CHECK(asked("", base, kModel) == R"({"sort":"price","require_parameters":true})");
+    CHECK(asked("latency", base, kModel) == R"({"sort":"latency","require_parameters":true})");
+    CHECK(asked("", "https://eu.openrouter.ai/api/v1", kModel) ==
+          R"({"sort":"price","require_parameters":true})");
+    CHECK(asked("latency", base, std::string{kModel} + ":nitro") ==
+          R"({"require_parameters":true})"); // the id says it
+}
+
+TEST_CASE("hub: a changed sort reaches the next request", "[app][provider]") {
+    Rig r;
+    auto hub = r.hub(false);
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.requests.back().body.contains(R"("sort":"price")"));
+    hub.reconfigure({config::Provider{.name = "openrouter",
+                                      .profile = "",
+                                      .url = r.base,
+                                      .key = r.key,
+                                      .sort = "throughput"}},
+                    {});
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.requests.back().body.contains(R"("sort":"throughput")"));
+}
+
+TEST_CASE("hub: a model on its fastest host keeps its price, window, level and fallbacks",
+          "[app][provider][failover]") {
+    Rig r;
+    auto hub = r.hub(true); // --max-cost: without a price it would be refused
+    constexpr auto kFastest = "openrouter/z-ai/glm-5.3:nitro";
+    REQUIRE(ask(hub, kFastest).has_value());
+    CHECK(r.net.requests.back().body.contains(R"("model":"z-ai/glm-5.3:nitro")"));
+    CHECK(hub.known_limits(kFastest).window == 1'048'576);
+    CHECK(hub.thinks({.provider = "openrouter", .model = "z-ai/glm-5.3:nitro"}) == true);
+    REQUIRE(r.usage.records.size() == 1);
+    CHECK(r.usage.records[0].model == "z-ai/glm-5.3:nitro");
+    CHECK(r.usage.records[0].cost_usd.has_value());
+
+    // What stands in for the model does so on any host, until the ending has a list of its own.
+    REQUIRE(hub.set_fallbacks("openrouter/z-ai/glm-5.3", {"openrouter/anthropic/claude-test"})
+                .has_value());
+    CHECK(hub.chain(kFastest) ==
+          std::vector<std::string>{kFastest, "openrouter/anthropic/claude-test"});
+    REQUIRE(hub.set_fallbacks(kFastest, {"openrouter/z-ai/glm-5.3:free"}).has_value());
+    CHECK(hub.chain(kFastest).back() == "openrouter/z-ai/glm-5.3:free");
+    CHECK(hub.chain("openrouter/z-ai/glm-5.3").back() == "openrouter/anthropic/claude-test");
 }
 
 TEST_CASE("hub: an exact ref has a cost without --max-cost", "[app][provider]") {
@@ -2272,5 +2341,59 @@ TEST_CASE("failover: the words resolve to a chain that changes nothing until it 
     CHECK(hub.chain("dead/z-ai/glm-5.3").size() == 2);
 
     CHECK_FALSE(models.match_chain("nothing-like-it, then claude test", listing).has_value());
+    blocking.join();
+}
+
+TEST_CASE("models: which host is said in words, beside `then`, `from` and a full ref",
+          "[app][provider][failover]") {
+    FailoverRig r;
+    auto hub = r.hub({});
+    app::LiveScrubber scrubber;
+    boost::asio::io_context io;
+    boost::asio::thread_pool blocking{1};
+    app::Models models{app::ModelsDeps{.hub = hub,
+                                       .catalog = r.catalog,
+                                       .scrubber = scrubber,
+                                       .io = io,
+                                       .blocking = blocking,
+                                       .main_model = [] { return std::string{}; }}};
+    const app::ModelListing listing{
+        .providers = {{.name = "openrouter",
+                       .profile = "",
+                       .url = std::string{kBase},
+                       .models = {{.id = "z-ai/glm-5.3", .created = 0},
+                                  {.id = "anthropic/claude-test", .created = 0}}},
+                      {.name = "zai",
+                       .profile = "",
+                       .url = "https://api.z.ai/v4",
+                       .models = {{.id = "glm-5.9", .created = 0}}}},
+        .failed = {},
+        .without_list = {"dead"}};
+    const auto refs = [&](std::string_view text) {
+        return models.match_chain(text, listing).value_or(std::vector<std::string>{"none"});
+    };
+    // Neither is guessed away: the word is OpenRouter's, and what it was said of is not.
+    const auto other = models.match("glm 5.9, fastest", listing);
+    REQUIRE_FALSE(other.has_value());
+    CHECK(other.error().message ==
+          "\"fastest\" says which of OpenRouter's hosts answers, and this is zai/glm-5.9");
+    CHECK(other.error().fix.contains("from openrouter"));
+    CHECK_FALSE(models.match("dead/glm fastest", listing).has_value()); // it has no list to check
+
+    CHECK(refs("glm 5.3, fastest, then claude test, cheapest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro",
+                                   "openrouter/anthropic/claude-test:floor"});
+    CHECK(refs("glm from openrouter, cheapest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:floor"});
+    CHECK(refs("openrouter/z-ai/glm-5.3 fastest") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro"});
+    CHECK(refs("openrouter/z-ai/glm-5.3:nitro") ==
+          std::vector<std::string>{"openrouter/z-ai/glm-5.3:nitro"});
+
+    // What an agent names: a full ref needs no list.
+    const auto& agents = models.resolver();
+    CHECK(agents.resolve("openrouter/z-ai/glm-5.3, fastest") == "openrouter/z-ai/glm-5.3:nitro");
+    CHECK(agents.resolve("openrouter/z-ai/glm-5.3:floor") == "openrouter/z-ai/glm-5.3:floor");
+    CHECK_FALSE(agents.resolve("dead/z-ai/glm-5.3, fastest").has_value());
     blocking.join();
 }
