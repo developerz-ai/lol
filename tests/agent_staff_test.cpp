@@ -836,6 +836,21 @@ TEST_CASE("staff: a plan's strong seat is the planner's, unless the user named t
     CHECK(a.board.strong() == std::vector<std::string>{"r/other"});
 }
 
+TEST_CASE("staff: a file of the project's is no model, whatever it is called", "[agent][staff]") {
+    // Failure first: each of these was the user's word for the dearest Claude there is.
+    for (const auto* said : {"do it as CLAUDE.md says",
+                             "see (.claude/skills) and ~/.claude/agents",
+                             "it is in `.claude`, and in claude.local.md"}) {
+        UserWords words;
+        words.heard(said);
+        INFO(said);
+        CHECK_FALSE(words.named("anthropic/claude-opus-5.6"));
+    }
+    UserWords words;
+    words.heard("as CLAUDE.md says, with us.anthropic.claude-opus-5-6-v1");
+    CHECK(words.named("bedrock/claude-opus-5.6"));
+}
+
 TEST_CASE("staff: whether the user named a model: its family or its vendor, not its router",
           "[agent][staff]") {
     UserWords words;

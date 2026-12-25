@@ -322,6 +322,55 @@ TEST_CASE("staffed model: main is not asked again for what it has just refused i
     CHECK(switched.empty());
 }
 
+TEST_CASE("staffed model: once main has refused too, the next pick answers for itself",
+          "[app][staff]") {
+    Rig rig;
+    const auto refuses = [&rig](std::string model) {
+        auto refusal = fake_error(403, R"({"error":{"code":"content_filter","message":"no"}})");
+        refusal.provider = "r";
+        refusal.model = std::move(model);
+        rig.hub.push(FakeProvider::Reply(std::unexpected(refusal)));
+    };
+    refuses("cheap");
+    refuses("main");
+    const bool last_too = GENERATE(false, true);
+    if (last_too) {
+        refuses("smart");
+    }
+    std::vector<std::string> switched;
+    const auto ask = [&rig, &switched] {
+        provider::Request request;
+        request.agent = "worker:a";
+        request.messages = {provider::Message{.parts = {provider::Text{"go"}}}}; // else a 400
+        return run_co(
+            [](app::StaffedModel& m, provider::Request& req, std::vector<std::string>& to)
+                -> asio::awaitable<std::expected<provider::Message, provider::Error>> {
+                provider::NullSink sink;
+                co_return co_await stream_through(
+                    m,
+                    req,
+                    sink,
+                    {"r/cheap", "r/smart", "r/main"},
+                    nullptr,
+                    [&to](auto, auto next, const auto&) { to.emplace_back(next); });
+            },
+            rig.model,
+            request,
+            switched);
+    };
+    // Failure first: main in the second one's place too, billed for the same refusal again, and the
+    // user read of a failover to a model that nobody asked.
+    CHECK(ask().has_value() == !last_too);
+    CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/smart"});
+    CHECK(switched == Refs{"r/smart"});
+    if (!last_too) {
+        CHECK(ask().has_value()); // what two have refused is in its next request, too
+        CHECK(rig.asked() == Refs{"r/cheap", "r/main", "r/smart", "r/smart"});
+        rig.model.begin_run();
+        CHECK(rig.model.acting("r/cheap", "worker:a") == "r/cheap");
+    }
+}
+
 TEST_CASE("failover: the next model starts anew after one that refused in mid-reply",
           "[app][staff]") {
     struct Restarts final : provider::EventSink {

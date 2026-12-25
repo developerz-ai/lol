@@ -30,10 +30,12 @@ namespace lol::agent {
                                         std::string_view report);
 
 // The files whose change nobody asked for, that are no stricter than before and that the report
-// does not explain: `answer` says so, leaves them out, or names words that neither the goal nor
-// `sources` holds, that only ask for green tests ("fix them") or that stand in a sentence with a no
-// in it ("leave the tests alone"). An explanation counts when `report` holds it, and only where the
-// goal asks for more than green tests and forbids none to be touched.
+// does not explain. `answer` says so or leaves them out, or the words it gives
+// - stand neither in the goal nor in `sources`,
+// - only ask for green tests ("the rates tests are red, fix them"), or
+// - are in a sentence with a no in it. "Leave the tests alone" rules out every word.
+// An explanation counts when `report` holds it, it names the file and a wish of the goal's, and no
+// sentence with a no in it is about tests.
 [[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
                                                const std::vector<std::string>& files,
                                                std::string_view goal,

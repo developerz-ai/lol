@@ -185,7 +185,7 @@ public:
 
     [[nodiscard]] std::uint64_t prefix() const { return prefix_; }
 
-    // When its last request behind that prefix went out; unset: none did.
+    // When the last reply behind that prefix began; unset: none did.
     [[nodiscard]] std::optional<std::chrono::system_clock::time_point> sent_at() const {
         return sent_at_;
     }
@@ -307,7 +307,6 @@ private:
     // or another prefix.
     [[nodiscard]] bool cache_cold() const;
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
-    [[nodiscard]] std::chrono::system_clock::time_point wall_now() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
     boost::asio::awaitable<void> hand_over();
     boost::asio::awaitable<void> hand_over_bound();
@@ -413,8 +412,9 @@ private:
     std::shared_ptr<boost::asio::cancellation_signal> cancel_signal_ =
         std::make_shared<boost::asio::cancellation_signal>();
     std::uint64_t prefix_ = 0; // fnv1a of the system prompt and tools last sent
-    // The last request behind this prefix, for whether its cache is still warm; unset = none yet.
-    // Wall time: a lol that was stopped, and a laptop that was asleep, count.
+    // When the last reply behind this prefix began, for whether its cache is still warm; unset =
+    // none did. Not when the call was made: an outage is waited out inside it. Wall time: a lol
+    // that was stopped, and a laptop that was asleep, count.
     std::optional<std::chrono::system_clock::time_point> sent_at_{};
     std::string sent_model_{};
     std::string cut_text_;         // their text, for the reply that continues them

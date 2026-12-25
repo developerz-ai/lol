@@ -39,13 +39,22 @@ namespace asio = boost::asio;
 
 namespace {
 
+std::chrono::system_clock::time_point wall_now(const Services& services) {
+    return services.wall_now ? services.wall_now() : std::chrono::system_clock::now();
+}
+
 // Streams text deltas to the observer as they arrive; everything else is assembled by the
 // provider into the returned message.
 class ForwardSink final : public provider::EventSink {
 public:
-    ForwardSink(Observer& observer, std::string_view agent) : observer_(observer), agent_(agent) {}
+    ForwardSink(const Services& services, std::string_view agent)
+        : services_(services), observer_(services.observer), agent_(agent) {}
 
     void on_event(const provider::StreamEvent& event) override {
+        if (!std::holds_alternative<provider::ProviderError>(event) &&
+            !std::exchange(answering_, true)) {
+            began_ = wall_now(services_);
+        }
         if (const auto* t = std::get_if<provider::TextDelta>(&event)) {
             shown_ += t->text;
             observer_.on_text(agent_, t->text);
@@ -54,15 +63,25 @@ public:
 
     void on_restart() override {
         shown_.clear(); // void
+        answering_ = false;
         observer_.on_restart(agent_);
     }
 
     [[nodiscard]] std::string& shown() { return shown_; }
 
+    // When the last reply began: the vendor had read the request by then, however long the call
+    // waited for it. Unset: none did.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> began() const {
+        return began_;
+    }
+
 private:
+    const Services& services_;
     Observer& observer_;
     std::string_view agent_;
     std::string shown_; // of the reply under way
+    bool answering_ = false;
+    std::optional<std::chrono::system_clock::time_point> began_;
 };
 
 void canonical(const boost::json::value& v,
@@ -538,10 +557,6 @@ std::int64_t Agent::window() const {
     return limits_.window > 0 ? limits_.window : spec_.window;
 }
 
-std::chrono::system_clock::time_point Agent::wall_now() const {
-    return services_.wall_now ? services_.wall_now() : std::chrono::system_clock::now();
-}
-
 std::chrono::steady_clock::time_point Agent::now() const {
     return services_.now ? services_.now() : std::chrono::steady_clock::now();
 }
@@ -550,7 +565,7 @@ bool Agent::cache_cold() const {
     if (!sent_at_ || sent_model_ != model()) {
         return true;
     }
-    const auto age = wall_now() - *sent_at_;
+    const auto age = wall_now(services_) - *sent_at_;
     return age < age.zero() || age > cache_life(history_); // before: a clock that was set back
 }
 
@@ -1526,9 +1541,8 @@ struct Agent::Asked {
 
 asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     Asked out;
-    ForwardSink sink(services_.observer, spec_.name);
+    ForwardSink sink(services_, spec_.name);
     const auto sig = signal();
-    sent_at_ = wall_now();
     unsent_.clear();
     // This call tries the agent's model, then the rest of its list, in order: the next one
     // stands in for this call only (docs/idea/04 § Dynamic).
@@ -1559,7 +1573,9 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     if (out.model.empty()) {
         out.model = req.model;
     }
-    if (!cancelled_) {
+    // A call that nobody answered has cached nothing: what the one before it did still stands.
+    if (auto began = sink.began(); began || (out.reply && *out.reply)) {
+        sent_at_ = began ? *began : wall_now(services_);
         sent_model_ = out.model;
     }
     co_return out;

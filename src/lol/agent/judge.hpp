@@ -26,15 +26,6 @@
 // contracts § 4). The judge sees only evidence this run produced: a claim is not evidence.
 namespace lol::agent {
 
-// A wrong figure or file name in the report beside work that is done and proven: lol puts it right
-// in place, and nobody is sent back for it (claims.hpp).
-struct Correction {
-    std::string wrong{}; // words of the report
-    std::string right{};
-    std::uint64_t call = 0; // the `#n` whose output shows it; 0: a row of lol's own
-    bool operator==(const Correction&) const = default;
-};
-
 // What a verdict asked for and nobody owes: the done-when item it was about (empty: none) and the
 // judge's words for what is open.
 struct LeftOpen {
@@ -76,8 +67,7 @@ struct Verdict {
     };
 
     std::vector<Asked> asked{};
-    std::vector<LeftOpen> dropped{};       // what without_wishes() took out
-    std::vector<Correction> corrections{}; // of the report, checked by checked_corrections()
+    std::vector<LeftOpen> dropped{}; // what without_wishes() took out
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.

@@ -554,6 +554,32 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
     }
 }
 
+TEST_CASE("verdict: a check that failed last stays open, however often it is named",
+          "[agent][judge]") {
+    // Failure first: a report said `exit 0, 2 tests OK` of a check that had failed. Named by the
+    // judge a second time, in words that are none of the user's, it was let go, and the run done.
+    auto evidence = known(false,
+                          {"round 1: the report: it says exit 0, and #2 of ./check.sh exits 1",
+                           "round 1: the report: it names the port 80, and it is 81"});
+    const auto run = [](std::string command, int exit, std::uint64_t seq) {
+        return CommandRecord{
+            .agent = "main", .command = std::move(command), .exit_code = exit, .seq = seq};
+    };
+    evidence.commands = {run("./check.sh", 1, 2), run("ls port", 1, 3)};
+    evidence.checks = {{.command = "./check.sh"}};
+    const auto lets_go = [&](const std::string& gap) {
+        return held("add a() to api.py", {"a"}, {item(1, "add a() to api.py", 1)}, {gap}, evidence)
+            .met;
+    };
+    CHECK_FALSE(lets_go("the report: it says exit 0, and #2 exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `./check.sh` exits 1"));
+    // Not every call that failed is a check, and not every number is that call.
+    CHECK(lets_go("the report: it names the port 80, and #3 says it is 81"));
+    CHECK(lets_go("the report: it names the port 80, and #21 says it is 81"));
+    evidence.commands.push_back(run("./check.sh", 0, 4)); // green since
+    CHECK(lets_go("the report: it says exit 0, and #2 of ./check.sh exits 1"));
+}
+
 TEST_CASE("verdict: nobody is sent for a browser this machine does not have", "[agent][judge]") {
     // Seen: committed and reported at 12 minutes, then 60 commands to get one, asked for by the
     // agent's own item, and nothing the user wants came of them.

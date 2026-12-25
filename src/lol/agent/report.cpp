@@ -1,6 +1,5 @@
 #include "lol/agent/report.hpp"
 
-#include "lol/agent/claims.hpp"
 #include "lol/agent/history.hpp"
 #include "lol/agent/judge.hpp"
 
@@ -247,12 +246,6 @@ void Report::add(std::string said) {
     // Under what it is about, and over the older ones.
     const auto older = text_.find(kBefore, standing_.size());
     text_.insert(older == text_.npos ? text_.size() : older, std::format("{}{}", kSince, said));
-}
-
-void Report::correct(std::span<const Correction> corrections) {
-    for (auto* text : {&text_, &standing_, &last_}) {
-        *text = corrected(std::move(*text), corrections);
-    }
 }
 
 Report report_before_stop(const provider::Messages& history, std::string_view goal) {

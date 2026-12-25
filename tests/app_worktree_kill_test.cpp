@@ -225,6 +225,40 @@ TEST_CASE("app: killed at a worktree's submodules, the next open has them whole,
     CHECK(fs::is_empty(p.tree / "sub"));
 }
 
+TEST_CASE("app: a submodule that is there is never touched for one that is missing below it",
+          "[app][worktree]") {
+    // A worktree of an older lol: no mark, `sub` is there with a commit of a worker's in it that is
+    // on no branch, and `sub/deep` never came.
+    WithSubmodules p;
+    REQUIRE(p.open().has_value());
+    REQUIRE(fs::remove(p.root / ".git/worktrees/x/lol-submodules-done"));
+    const auto sub = p.tree / "sub";
+    p.git.git(sub, {"submodule", "deinit", "-q", "-f", "deep"});
+    p.git.git(sub, {"checkout", "-q", "--detach"});
+    write_file(sub / "1.txt", "the worker's\n");
+    p.git.git(sub, {"commit", "-q", "-am", "work"});
+    const auto work = p.git.git(sub, {"rev-parse", "HEAD"});
+
+    SECTION("it comes") {
+    }
+    SECTION("it does not, and the fix leaves the other alone too") {
+        p.config(WithSubmodules::killed_in("inner"));
+        const auto failed = p.open();
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error().fix == std::format("git -C {} submodule update --init --recursive -- "
+                                                "deep",
+                                                sub.string()));
+        p.config({});
+    }
+    // Failure first: `sub` itself was updated, back to the commit its superproject has.
+    const auto next = p.open();
+    INFO((next ? std::string{} : next.error().message));
+    REQUIRE(next.has_value());
+    CHECK(p.git.git(sub, {"rev-parse", "HEAD"}) == work);
+    CHECK(slurp(sub / "1.txt") == "the worker's\n");
+    CHECK(slurp(sub / "deep/2.txt") == "one of three\n");
+}
+
 TEST_CASE("app: a half made submodule with something of somebody's in it is refused, and stays",
           "[app][worktree]") {
     WithSubmodules p;

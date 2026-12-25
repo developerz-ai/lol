@@ -5,14 +5,23 @@
 #include <string_view>
 #include <utility>
 
+namespace lol::prompt {
+class Library;
+} // namespace lol::prompt
+
 namespace lol::agent {
+
+// What the user typed in a message of a stored conversation: without the page of a command
+// (without_prompts), and of what lol hung on it only the lines they typed meanwhile.
+[[nodiscard]] std::string typed_in(std::string_view message, const prompt::Library& library);
 
 // What the user said in a conversation, asked about the models main names. A model knows the
 // versions of its training, not today's: told "use glm", it writes "zai/glm-4.6". A version the
 // user never said is such a guess (docs/idea/04 § Dynamic). Not thread-safe.
 class UserWords {
 public:
-    // One message or line of the user's, as main reads it.
+    // One line of the user's, as typed: no page of a command, no file it attaches. What it calls
+    // `CLAUDE.md` or `.claude/` is a file, and names no model.
     void heard(std::string_view text);
 
     // The project's instructions, in place of the ones before. A version may be said in them; what

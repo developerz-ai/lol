@@ -91,10 +91,11 @@ struct Swept {
     std::string why{}; // of the first of them
 };
 
-// Deletes entries older than `cutoff` under `root`, then empty dirs below it, except `exempt`
-// files. Never follows a directory symlink nor enters a mount, so nothing outside `root` is
-// reachable. A file that cannot go (a container's, written as root) stops nothing. A stop request
-// ends the walk before anything is deleted.
+// Deletes entries older than `cutoff` under `root`, except `exempt` files, then the empty dirs that
+// are as old or that this emptied: a fresh one is a running lol's, which writes into it next. Never
+// follows a directory symlink nor enters a mount, so nothing outside `root` is reachable. A file
+// that cannot go (a container's, written as root) stops nothing. A stop request ends the walk
+// before anything is deleted.
 Result<void> sweep_old(const fs::path& root,
                        TimePoint cutoff,
                        const std::set<std::string, std::less<>>& exempt,
@@ -106,8 +107,15 @@ Result<void> sweep_old(const fs::path& root,
     }
     const config::Fd top{::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     const auto mount = top ? config::mount_id(top.get()) : config::MountId{};
+
+    struct Dir {
+        fs::path path;
+        bool old = false;
+    };
+
     std::vector<fs::path> files;
-    std::vector<fs::path> dirs;
+    std::vector<Dir> dirs;
+    std::set<fs::path> emptied; // something in it went
     // An unreadable directory below (EACCES) is skipped: one of them must not stop the cleaning of
     // everything else for good.
     for (fs::recursive_directory_iterator
@@ -128,7 +136,8 @@ Result<void> sweep_old(const fs::path& root,
                 it.disable_recursion_pending(); // mounted here from elsewhere: not lol's scratch
                 continue;
             }
-            dirs.push_back(it->path());
+            const auto at = modified(it->path());
+            dirs.push_back({.path = it->path(), .old = at && *at < cutoff});
         } else if (const auto at = modified(it->path());
                    at && *at < cutoff && !exempt.contains(it->path().string())) {
             files.push_back(it->path());
@@ -141,17 +150,19 @@ Result<void> sweep_old(const fs::path& root,
         fs::remove(file, ec); // gone since the walk is as good
         if (!ec) {
             ++swept.removed;
+            emptied.insert(file.parent_path());
         } else if (swept.left++ == 0) {
             swept.why = std::format("cannot remove {}: {}", file.string(), ec.message());
         }
     }
     // Deepest first, so a dir emptied by its children's removal goes too.
-    std::ranges::sort(dirs, std::ranges::greater{}, [](const fs::path& p) {
-        return std::ranges::distance(p.begin(), p.end());
+    std::ranges::sort(dirs, std::ranges::greater{}, [](const Dir& d) {
+        return std::ranges::distance(d.path.begin(), d.path.end());
     });
-    for (const fs::path& dir : dirs) {
-        if (fs::is_empty(dir, ec) && !ec) {
-            fs::remove(dir, ec);
+    for (const Dir& dir : dirs) {
+        if ((dir.old || emptied.contains(dir.path)) && fs::is_empty(dir.path, ec) && !ec &&
+            fs::remove(dir.path, ec)) {
+            emptied.insert(dir.path.parent_path());
         }
         ec.clear();
     }

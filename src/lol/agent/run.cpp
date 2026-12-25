@@ -589,11 +589,6 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         auto verdict = std::move(**judged);
         keep_open(open, verdict, pins.done_when);
-        report.correct(verdict.corrections);
-        for (const auto& [wrong, right, call] : verdict.corrections) {
-            observer.on_notice(
-                std::format("lol: the report said \"{}\"; corrected: \"{}\"", wrong, right));
-        }
         if (verdict.gaps.empty() && !agent.awaits(Agent::Since::session)) {
             verdict.met = true; // it would wait, and nothing runs that could still bring anything
         }

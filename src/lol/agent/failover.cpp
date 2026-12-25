@@ -1,5 +1,6 @@
 #include "lol/agent/failover.hpp"
 
+#include <algorithm>
 #include <format>
 #include <utility>
 
@@ -22,6 +23,7 @@ stream_through(Model& model,
     if (models.empty()) {
         models.push_back(request.model);
     }
+    std::vector<std::string> failed; // who answered so, maybe in another's place: not asked again
     for (std::size_t i = 0;;) {
         request.model = models[i];
         if (answered != nullptr) {
@@ -32,9 +34,9 @@ stream_through(Model& model,
             co_return reply;
         }
         const auto& why = reply.error();
-        const auto failed = std::format("{}/{}", why.provider, why.model);
+        failed.push_back(std::format("{}/{}", why.provider, why.model));
         const auto last = std::exchange(i, i + 1);
-        while (i < models.size() && models[i] == failed) {
+        while (i < models.size() && std::ranges::contains(failed, models[i])) {
             ++i;
         }
         if (i == models.size()) {

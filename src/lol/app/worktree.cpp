@@ -25,7 +25,6 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
-#include <iterator>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -573,6 +572,10 @@ std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
     return out;
 }
 
+std::string update_submodules(const fs::path& tree) {
+    return std::format("git -C {} submodule update --init --recursive", shell_word(tree.string()));
+}
+
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
 // submodule update` would pass over it, every file of its commit staged as deleted.
 std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
@@ -621,19 +624,21 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
     return {};
 }
 
-// The submodules of `tree` that are not there whole, nor all below them; one that git was killed in
+// Adds to `line` the shell commands that get the submodules missing in `tree` and below, each run
+// in the checkout it is missing from. One that is there is never named, whatever it lacks: an
+// update would take the commit away that somebody has checked out in it. One that git was killed in
 // is taken away on the way.
-std::expected<std::vector<std::string>, Error> missing_submodules(const fs::path& tree,
-                                                                  const RunCommand& run) {
+std::expected<void, Error>
+missing_submodules(const fs::path& tree, const RunCommand& run, std::string& line) {
     const auto submodules = submodules_of(tree, run);
     if (!submodules) {
         return std::unexpected(submodules.error());
     }
-    std::vector<std::string> missing;
+    std::string missing;
     for (const auto& sub : *submodules) {
         const auto at = tree / sub.path;
         if (!fs::exists(at / ".git")) {
-            missing.push_back(sub.path);
+            missing += ' ' + shell_word(sub.path);
             continue;
         }
         const auto found = rev_parse_path(run, at, "--git-dir");
@@ -646,42 +651,37 @@ std::expected<std::vector<std::string>, Error> missing_submodules(const fs::path
         }
         if (!fs::exists(*git_dir / "index")) { // git writes it last
             if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, run); !ok) {
-                return std::unexpected(ok.error());
+                return ok;
             }
-            missing.push_back(sub.path);
+            missing += ' ' + shell_word(sub.path);
             continue;
         }
-        const auto below = missing_submodules(at, run);
-        if (!below) {
-            return below;
-        }
-        if (!below->empty()) {
-            missing.push_back(sub.path);
+        if (auto ok = missing_submodules(at, run, line); !ok) {
+            return ok;
         }
     }
-    return missing;
+    if (!missing.empty()) {
+        line += line.empty() ? "" : " && ";
+        line += update_submodules(tree) + " --" + missing;
+    }
+    return {};
 }
 
 // `git worktree add` leaves a submodule's directory empty: reads, greps and builds there would
 // miss its code with no hint. This checks them out like a clone would, in the setup's time budget;
 // empty = nothing to do. A worktree lol has just made gets them all, one whose submodules never all
-// came (lol was killed at it, the network was down) those it lacks. Once they were all there
-// (kSubmodulesDone) lol never touches them again: what a revision the user switched to needs is
-// theirs.
-std::expected<std::vector<std::string>, Error> submodules_due(const Worktree& wt,
-                                                              const RunCommand& run) {
-    std::vector<std::string> argv{
-        "git", "-C", wt.path.string(), "submodule", "update", "--init", "--recursive"};
+// came (lol was killed at it, the network was down, an older lol made it) those it lacks. Once they
+// were all there (kSubmodulesDone) lol never touches them again: what a revision the user switched
+// to needs is theirs.
+std::expected<std::string, Error> submodules_due(const Worktree& wt, const RunCommand& run) {
     if (wt.created) {
-        return argv;
+        return update_submodules(wt.path);
     }
-    auto missing = missing_submodules(wt.path, run);
-    if (!missing || missing->empty()) {
-        return missing;
+    std::string line;
+    if (auto ok = missing_submodules(wt.path, run, line); !ok) {
+        return std::unexpected(ok.error());
     }
-    argv.emplace_back("--");
-    std::ranges::move(*missing, std::back_inserter(argv));
-    return argv;
+    return line;
 }
 
 // What a command that failed said last.
@@ -692,15 +692,14 @@ std::string last_words(std::string_view out, std::string_view err) {
 }
 
 // The update failed: the open fails, and the worktree stays as it is (nothing is removed: another
-// open may already be at work in it). The next open tries again.
-Error submodules_failed(const fs::path& tree, std::string_view why) {
+// open may already be at work in it). The next open tries again. `line`: what was run.
+Error submodules_failed(const fs::path& tree, const std::string& line, std::string_view why) {
     return Error{.exit = Exit::stopped,
                  .message = std::format("the submodules of {} could not be checked out: {} (to do "
                                         "without one: git config submodule.<name>.update none)",
                                         tree.string(),
                                         why),
-                 .fix = std::format("git -C {} submodule update --init --recursive",
-                                    shell_word(tree.string()))};
+                 .fix = line};
 }
 
 std::expected<Prepared, Error>
@@ -861,7 +860,11 @@ std::expected<Step, Error> next_step(const Prepared& p, const RunCommand& run) {
         if (!due) {
             return std::unexpected(due.error());
         }
-        return Step{.argv = std::move(*due), .mark = kSubmodulesDone, .line = "done"};
+        Step step{.mark = kSubmodulesDone, .line = "done"};
+        if (!due->empty()) {
+            step.argv = {"sh", "-c", std::move(*due)};
+        }
+        return step;
     }
     if (p.setup && !fs::exists(p.git_dir / kSetupDone)) {
         return Step{.argv = {p.setup->shell, "-c", p.setup->line},
@@ -877,8 +880,9 @@ std::expected<void, Error> end_step(const Prepared& p, const Step& step, std::st
     if (failed.empty()) {
         return append_lines(p.git_dir / step.mark, {}, {step.line});
     }
-    return std::unexpected(step.heavy && p.setup ? setup_failed(p.wt.path, *p.setup, failed)
-                                                 : submodules_failed(p.wt.path, tail(failed, 300)));
+    return std::unexpected(step.heavy && p.setup
+                               ? setup_failed(p.wt.path, *p.setup, failed)
+                               : submodules_failed(p.wt.path, step.argv.back(), tail(failed, 300)));
 }
 
 } // namespace
@@ -1081,7 +1085,7 @@ GitWorktrees::open(std::string name) {
         std::string why;
         if (!step->argv.empty()) {
             tools::SpawnSpec spec;
-            spec.argv = std::exchange(step->argv, {});
+            spec.argv = step->argv;
             spec.cwd = p->wt.path;
             spec.env = tools::child_environment(
                 {.strip = secrets_ != nullptr ? secrets_->names() : std::vector<std::string>{}});

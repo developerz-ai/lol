@@ -1,5 +1,6 @@
 #include "lol/agent/user_words.hpp"
 
+#include "lol/agent/commands.hpp"
 #include "lol/config/host_order.hpp"
 
 #include <algorithm>
@@ -13,7 +14,7 @@ namespace lol::agent {
 
 namespace {
 
-// The user's own words come first in a message, before the files it attaches; the oldest go first.
+// Of one line, a paste in it included; of all, the oldest go first.
 constexpr std::size_t kMessageKept = std::size_t{32} * 1024;
 constexpr std::size_t kWordsKept = std::size_t{256} * 1024;
 
@@ -30,6 +31,23 @@ std::string lower(std::string_view s) {
     std::ranges::transform(out, out.begin(), [](char c) {
         return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
     });
+    return out;
+}
+
+// `CLAUDE.md`, `CLAUDE.local.md` and `.claude/` with that word blanked.
+std::string without_file_names(std::string_view text) {
+    constexpr std::string_view kWord = "claude";
+    std::string out{text};
+    const auto low = lower(text);
+    for (auto at = low.find(kWord); at != low.npos; at = low.find(kWord, at + kWord.size())) {
+        const auto after = std::string_view{low}.substr(at + kWord.size());
+        // Not `us.anthropic.claude-opus`: there a word stands before the dot.
+        const bool hidden = at > 0 && low[at - 1] == '.' &&
+                            (at == 1 || (!letter(low[at - 2]) && !digit(low[at - 2])));
+        if (hidden || after.starts_with(".md") || after.starts_with(".local.md")) {
+            out.replace(at, kWord.size(), kWord.size(), ' ');
+        }
+    }
     return out;
 }
 
@@ -194,8 +212,29 @@ bool says(std::span<const Part> said,
 
 } // namespace
 
+std::string typed_in(std::string_view message, const prompt::Library& library) {
+    constexpr std::string_view kOpen = "<lol-reminder>";
+    constexpr std::string_view kClose = "</lol-reminder>";
+    constexpr std::string_view kTyped = "\u2709 from user: "; // render_mail()
+    std::string out;
+    for (;;) {
+        const auto at = message.find(kOpen);
+        out += message.substr(0, at);
+        if (at == message.npos) {
+            return without_prompts(std::move(out), library);
+        }
+        message.remove_prefix(at + kOpen.size());
+        const auto block = message.substr(0, message.find(kClose));
+        if (block.starts_with(kTyped)) {
+            out += block.substr(kTyped.size());
+            out += '\n';
+        }
+        message.remove_prefix(std::min(message.size(), block.size() + kClose.size()));
+    }
+}
+
 void UserWords::heard(std::string_view text) {
-    text_ += text.substr(0, kMessageKept);
+    text_ += without_file_names(text.substr(0, kMessageKept));
     text_ += '\n';
     if (text_.size() > kWordsKept) {
         text_.erase(0, text_.size() - kWordsKept);

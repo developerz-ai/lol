@@ -542,36 +542,6 @@ TEST_CASE("run: what a later round proves is not left open under the report", "[
     CHECK(result.report == kReport);
 }
 
-TEST_CASE("run: a wrong figure is put right in the report, and nobody is sent back for it",
-          "[agent][run][judge]") {
-    // Seen: a round of main over "12 new API + 8 new tests", which were 14 and 9; the user read a
-    // word on the correction, under a report that still said 12 and 8.
-    const auto delivered = [](std::string_view right) {
-        Rig rig;
-        rig.shell.on("git diff --numstat -z --no-renames --no-relative abc123",
-                     0,
-                     std::string("30\t2\ta.cpp\0", 11));
-        rig.commands.record({.agent = "main", .command = "npm test", .output = "14 passed"});
-        rig.model.respond([](const auto&) {
-            return FakeProvider::Reply(say("Changed: a.cpp\nVerified: npm test, 12 passed"));
-        });
-        rig.judge_model.push(say(std::format(
-            R"({{"items": [], "gaps": [], "corrections": [{{"wrong": "npm test, 12 passed",
-                "right": "npm test, {} passed", "call": 1}}], "verdict": "met"}})",
-            right)));
-        rig.judge_model.push(say(verdict(true)));
-        auto result = drive_rig(rig, "go");
-        CHECK(result.status == RunResult::Status::met);
-        return std::pair(result.report, rig.model.requests().size());
-    };
-    CHECK(delivered("14") ==
-          std::pair(std::string("Changed: a.cpp\nVerified: npm test, 14 passed\nDeferred: not "
-                                "stated"),
-                    std::size_t{1}));
-    // Failure first: a figure that no output shows is sent back, as any false claim.
-    CHECK(delivered("15").second == 2);
-}
-
 TEST_CASE("run: a judge that waits for nothing sends nobody back with an empty list",
           "[agent][run]") {
     Rig rig;

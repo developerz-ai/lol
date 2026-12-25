@@ -1,7 +1,6 @@
 #include "lol/agent/judge.hpp"
 
 #include "lol/agent/change_shown.hpp"
-#include "lol/agent/claims.hpp"
 #include "lol/agent/commands.hpp"
 #include "lol/agent/context.hpp"
 #include "lol/agent/failover.hpp"
@@ -512,29 +511,6 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
             v.proved.push_back(std::move(proof));
         }
     }
-    if (const auto* fixes = obj.if_contains("corrections"); fixes != nullptr && fixes->is_array()) {
-        const auto words = [](const boost::json::object& o, std::string_view key) {
-            const auto* field = o.if_contains(key);
-            return field == nullptr || !field->is_string()
-                       ? std::string{}
-                       : std::string(trim_chars(field->get_string(), " \t\r\n\""));
-        };
-        for (const auto& f : fixes->get_array()) {
-            const auto* o = f.if_object();
-            if (o == nullptr) {
-                continue;
-            }
-            const auto* call = o->if_contains("call");
-            Correction one{.wrong = words(*o, "wrong"), .right = words(*o, "right")};
-            if (call != nullptr && call->is_number()) {
-                one.call =
-                    call->try_to_number<std::uint64_t>() ? call->to_number<std::uint64_t>() : 0;
-            }
-            if (!one.wrong.empty() && one.wrong != one.right) {
-                v.corrections.push_back(std::move(one));
-            }
-        }
-    }
     if (!v.met && v.gaps.empty()) {
         v.gaps.emplace_back(kNoGapNamed);
     }
@@ -655,6 +631,25 @@ bool names_data(std::string_view gap, std::string_view data) {
     });
 }
 
+// A check whose newest run failed, by the `#n` of that run or by its command. `gap` folded.
+bool names_red_check(std::string_view gap, const Evidence& evidence) {
+    return std::ranges::any_of(evidence.checks, [&](const CheckFact& check) {
+        const auto line = shown_call("bash", check.command);
+        const auto last =
+            std::ranges::find_last_if(evidence.commands, [&](const CommandRecord& call) {
+                return call.tool.starts_with("bash") && call.command == line;
+            });
+        if (last.empty() || last.front().exit_code == 0) {
+            return false;
+        }
+        const auto number = std::format("#{}", last.front().seq);
+        return gap.contains(folded(line)) ||
+               std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
+                   return trim_chars(std::string_view(part), "()[]\"'`,:;.") == number;
+               });
+    });
+}
+
 } // namespace
 
 Verdict without_wishes(Verdict verdict,
@@ -682,8 +677,9 @@ Verdict without_wishes(Verdict verdict,
 
     // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
     // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
-    // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
-    // judge itself calls a wish, and a look for which there is no browser.
+    // for it, or it names a check that is red; a judge that never copies those does not tell.
+    // Below, two kinds go at once: what the judge itself calls a wish, and a look for which there
+    // is no browser.
     // Read once, not for each gap: a run of days has sent hundreds back.
     struct Sent {
         std::size_t item = 0;
@@ -701,9 +697,10 @@ Verdict without_wishes(Verdict verdict,
             return false;
         }
         const auto words = words_of(gap);
-        return std::ranges::any_of(before, [&](const Sent& sent) {
+        const bool again = std::ranges::any_of(before, [&](const Sent& sent) {
             return opening.item != 0 ? sent.item == opening.item : said_in(words, sent.words) >= 60;
         });
+        return again && !names_red_check(gap, evidence);
     };
     std::set<std::size_t> let_go;
     const auto drop = [&](const Opening& opening, std::string_view what) {
@@ -1910,8 +1907,7 @@ Judge::judge(std::string_view goal,
     }
     co_return parse_verdict(*reply)
         .transform([&](Verdict verdict) {
-            return without_wishes(
-                checked_corrections(std::move(verdict), evidence), goal, done_when, evidence);
+            return without_wishes(std::move(verdict), goal, done_when, evidence);
         })
         .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
 }

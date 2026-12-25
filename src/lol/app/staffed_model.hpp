@@ -2,10 +2,12 @@
 
 #include "lol/agent/ports.hpp"
 #include "lol/agent/staff.hpp"
+#include "lol/provider/error.hpp"
 #include "lol/provider/message.hpp"
 #include "lol/provider/router.hpp"
 
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -55,9 +57,12 @@ private:
     [[nodiscard]] bool dearer(std::string_view ref) const;
     void say_who_plans(std::string_view ref);
     void say_stands_in(const std::string& ref, const provider::Error& why);
-    // What `ref` refused stays in `agent`'s conversation: main goes on with it.
-    void
-    leave_to_main(const std::string& ref, const std::string& agent, const provider::Error& why);
+    // What `ref` refused stays in `agent`'s conversation: it is not sent there again in this run.
+    // True the first time.
+    bool note_refusal(const std::string& ref, const std::string& agent, const provider::Error& why);
+    // Why neither the pick `ref` nor main, in its place, is asked for `agent`: both refused before.
+    [[nodiscard]] std::optional<provider::Error> refused_by_both(const std::string& ref,
+                                                                 const std::string& agent) const;
 
     Deps deps_;
     const StaffLimits limits_;
@@ -67,7 +72,9 @@ private:
     bool told_ = false;             // the notice that a limit is reached
     bool planning_ = false;         // the one that says who plans
     std::set<std::string> refused_; // whose account was refused in this run, each told once
-    std::set<std::string, std::less<>> on_main_; // agents whose content a pick refused
+    // By agent: the models that refused what is in its conversation, and how.
+    std::map<std::string, std::map<std::string, provider::Error, std::less<>>, std::less<>>
+        refusals_;
 };
 
 } // namespace lol::app

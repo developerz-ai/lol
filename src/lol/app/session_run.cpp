@@ -310,7 +310,7 @@ void Session::queue(std::string text, std::string_view typed) {
         const std::scoped_lock lock(agent_mutex_);
         asked_to_remove_.typed(typed);
     }
-    staff_board_->heard(text);
+    staff_board_->heard(typed);
     inbox_->post(agent::Mail{.from = "user", .text = std::move(text), .note = typed.empty()});
 }
 
@@ -627,7 +627,7 @@ Outcome Session::run_input(const std::string& line,
         if (!said) { // blocked: going on by itself would leave out what the user said
             return Outcome{.exit = Exit::stopped, .report = said.error(), .blocked = said.error()};
         }
-        staff_board_->heard(*said);
+        staff_board_->heard(line);
         auto prompt =
             resumed_ ? after_resume(*open, *said, lost_rules(*open)) : after_stop(*open, *said);
         // The judge reads the goal, not the conversation: what the user adds belongs to it.
@@ -651,7 +651,7 @@ Outcome Session::run_input(const std::string& line,
         return Outcome{
             .exit = Exit::stopped, .report = prepared.error(), .blocked = prepared.error()};
     }
-    staff_board_->heard(prepared->prompt);
+    staff_board_->heard(line); // not the page of the command: its CLAUDE.md is no word on a model
     main_tools_.toolbox->state("main")
         .todo.clear(); // the last goal's: compactions would carry it on
     return run({.prompt = std::move(prepared->prompt),

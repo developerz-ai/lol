@@ -1636,8 +1636,10 @@ TEST_CASE(
         return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<int> {
             (void)co_await task(h, {{"prompt", "x"}, {"files_owned", {"src/**"}}});
             for (int i = 0; i < 2; ++i) {
-                r.commands.record(
-                    CommandRecord{.agent = "main", .command = "make test", .exit_code = 1});
+                r.commands.record(CommandRecord{.agent = "main",
+                                                .command = "make test",
+                                                .exit_code = 1,
+                                                .output = "src/a.cpp:3: error: no"});
                 (void)co_await task(h, {{"id", "worker:src"}, {"prompt", "still red"}});
             }
             co_return 0;
@@ -1647,6 +1649,55 @@ TEST_CASE(
     REQUIRE(asked.size() == 3);
     CHECK(asked[1].model == "cheap-m");
     CHECK(asked[2].model == "smart-m");
+}
+
+TEST_CASE("hive: a worker answers for its own files, not for what another broke",
+          "[agent][hive][staff]") {
+    Rig rig;
+    rig.staff.main_is("main-m");
+    rig.staff.offer({.main = Pick{.ref = "main-m", .family = "main", .score = {}, .price = 1},
+                     .plan = "smart-m",
+                     .worker = "cheap-m",
+                     .explore = "cheap-m",
+                     .compact = "cheap-m",
+                     .judges = {},
+                     .choices = {}});
+    rig.staff.run_on(rig.staff.base());
+    std::string found;
+    std::vector<std::string> ran; // worker:a's model, slice by slice
+    rig.provider.respond([&](const auto& req) -> FakeProvider::Reply {
+        if (first_text(req).starts_with("review")) {
+            return say("Status:     done\nFindings:   " + found + "\nNot done:   none");
+        }
+        ran.push_back(req.model);
+        return say("Status:     done");
+    });
+    (void)with_hive(rig, [&](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r, std::string& finding) -> asio::awaitable<int> {
+            (void)co_await task(h, {{"prompt", "slice 1"}, {"files_owned", {"a/**"}}});
+            const auto red = [](Rig& on, std::string output) {
+                on.commands.record(CommandRecord{.agent = "main",
+                                                 .command = "make test",
+                                                 .exit_code = 2,
+                                                 .output = std::move(output)});
+            };
+            // Failure first: two of these, and the best cheap worker went to the dearest model.
+            for (const auto* other : {"b/x.py:3: it leaks", "None", "none", "None of note"}) {
+                finding = other;
+                (void)co_await task(h, {{"role", "review"}, {"prompt", "review b"}});
+                red(r, "b/x.py:3: error: no");
+                (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "new work"}});
+            }
+            finding = "a/x.py:7: it leaks";
+            (void)co_await task(h, {{"role", "review"}, {"prompt", "review a"}});
+            (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "it leaks"}});
+            red(r, "FAILED (" + (r.dir.path() / "a/x.py").string() + ":7): no");
+            (void)co_await task(h, {{"id", "worker:a"}, {"prompt", "still red"}});
+            co_return 0;
+        }(std::move(hive), rig, found);
+    });
+    CHECK(ran == std::vector<std::string>{
+                     "cheap-m", "cheap-m", "cheap-m", "cheap-m", "cheap-m", "cheap-m", "smart-m"});
 }
 
 // ---- one big ask -------------------------------------------------------------------------------
@@ -2190,6 +2241,53 @@ TEST_CASE("hive: a PR whose head the forge moved is still the one of the worker 
     CHECK(said.let_go);
     INFO(said.second);
     CHECK_FALSE(said.second.contains("PR #12")); // told once: what came after is not in it
+}
+
+TEST_CASE("hive: a worker has no part in what a namesake landed before it", "[agent][hive]") {
+    // As after a resume: the ledger is the run's, the workers are new.
+    Rig rig;
+    rig.shell.heads[rig.dir.path() / ".claude/worktrees/one"] = std::string(40, 'c');
+    const auto of_the_old_one = [&rig](int number, std::string state) {
+        rig.ledger.upsert(PrEntry{.number = number,
+                                  .base = "main",
+                                  .head_sha = "ffffffffffff",
+                                  .state = std::move(state),
+                                  .by = "worker:one"});
+    };
+    of_the_old_one(12, "merged");
+    of_the_old_one(9, "open");
+    rig.provider.respond([](const auto& req) -> FakeProvider::Reply {
+        return last_text(req) == "land 9"
+                   ? FakeProvider::Reply(
+                         calls({call("p", "pr_write", {{"number", 9}, {"moved", true}})}))
+                   : FakeProvider::Reply(say("Status: done\nChanged: auth"));
+    });
+
+    struct Said {
+        std::string first;
+        std::string second;
+        bool let_go = false;
+    };
+
+    const auto said = with_hive(rig, [&rig](std::shared_ptr<Hive> hive) {
+        return [](std::shared_ptr<Hive> h, Rig& r) -> asio::awaitable<Said> {
+            Said out;
+            auto got = co_await task(h, {{"prompt", "look"}, {"worktree", "one"}});
+            out.first = got.result.content;
+            out.let_go = r.worktrees.holds.at("one").expired();
+            got = co_await task(h, {{"id", "worker:one"}, {"prompt", "land 9"}}, "t2");
+            out.second = got.result.content;
+            co_return out;
+        }(std::move(hive), rig);
+    });
+    // Failure first: its first report was "PR #12 merged", and its worktree was let go at work.
+    INFO(said.first);
+    CHECK_FALSE(said.first.contains("PR #12"));
+    CHECK(said.first.contains("PR #9 open")); // its branch's, for main to know
+    CHECK_FALSE(said.let_go);
+    INFO(said.second);
+    CHECK(said.second.contains("PR #9 merged")); // whatever landed before it has a higher number
+    CHECK_FALSE(said.second.contains("PR #12"));
 }
 
 TEST_CASE("hive: a report in the shape workers are shown is one line per PR, too",

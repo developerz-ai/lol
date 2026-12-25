@@ -170,7 +170,7 @@ void Session::open_staff() {
         });
     for (const auto& message : history_) { // resumed: what the user said before
         if (message.role == provider::Role::user) {
-            staff_board_->heard(provider::text_of(message));
+            staff_board_->heard(agent::typed_in(provider::text_of(message), library_));
         }
     }
     // Picks saved by a run with auto staff on are not taken up while it is off.

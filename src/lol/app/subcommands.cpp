@@ -9,6 +9,7 @@
 #include "lol/app/profiles.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/run.hpp"
+#include "lol/app/within.hpp"
 #include "lol/config/env.hpp"
 #include "lol/config/env_profile.hpp"
 #include "lol/config/host_order.hpp"
@@ -33,7 +34,6 @@
 #include <unistd.h>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
-#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -246,15 +246,15 @@ public:
 private:
     static asio::awaitable<std::expected<void, provider::Error>> bounded_refresh(ModelHub& hub,
                                                                                  std::string name) {
-        try {
-            co_return co_await asio::co_spawn(
-                co_await asio::this_coro::executor,
-                hub.refresh(name),
-                asio::cancel_after(std::chrono::seconds{5}, asio::use_awaitable));
-        } catch (const std::exception& e) {
-            co_return std::unexpected(
-                provider::Error{.kind = provider::ErrorKind::cancelled, .message = e.what()});
+        constexpr std::chrono::seconds kLimit{5};
+        auto refreshed = co_await within(kLimit, hub.refresh(name));
+        if (refreshed) {
+            co_return std::move(*refreshed);
         }
+        co_return std::unexpected(
+            provider::Error{.kind = provider::ErrorKind::transport,
+                            .message = std::format("no model list within {}", kLimit),
+                            .provider = std::move(name)});
     }
 
     // Whether the account behind `name`'s key refuses it. Any other trouble proves nothing.

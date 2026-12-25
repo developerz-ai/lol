@@ -24,16 +24,6 @@ namespace lol::agent {
                                                        std::string_view agent,
                                                        std::span<const CommandRecord> records);
 
-// The verdict with the corrections of the report that lol can vouch for: the run changed something,
-// the words stand in the report, only a figure or a file name in them differs, and the new one
-// stands in what the named call printed, which ended well, or in lol's own list of the change. Any
-// other is a gap, as is one that takes back a proof (`exit 0` that was 1, fewer tests that pass): a
-// claim that is false is no slip of the pen. One that only adds files of the change goes.
-[[nodiscard]] Verdict checked_corrections(Verdict verdict, const Evidence& evidence);
-
-// `text` with each correction in its place.
-[[nodiscard]] std::string corrected(std::string text, std::span<const Correction> corrections);
-
 // A background agent's report as its mail carries it (Hive::run_background), taken apart for a
 // screen. Views into `text`.
 struct ReportMail {

@@ -332,6 +332,24 @@ std::string file_slug(std::string_view name) {
     return out;
 }
 
+// What a review found (prompts/subagent.md); empty = nothing.
+std::string_view findings_in(std::string_view report) {
+    constexpr std::string_view kLabel = "Findings:";
+    const auto at = report.find(kLabel);
+    if (at == report.npos) {
+        return {};
+    }
+    report.remove_prefix(at + kLabel.size());
+    for (const std::string_view next :
+         {"\nChanged:", "\nRan:", "\nAssumed:", "\nNot done:", "\nCollisions:"}) {
+        report = report.substr(0, report.find(next));
+    }
+    report = trim_chars(report, " \t\r\n-*`");
+    const bool none = std::ranges::equal(
+        report.substr(0, 4), std::string_view{"none"}, {}, [](char c) { return c | 0x20; });
+    return none ? std::string_view{} : report;
+}
+
 } // namespace
 
 std::size_t max_worktrees(int heavy_slots) {
@@ -369,9 +387,9 @@ struct Hive::Member {
     bool ended = false;                               // its last run came to its own end,
     bool passed = false;                              // and its report was no failure of its own
     std::uint64_t reported = 0;                       // the command log's newest entry by then
-    int landed = 0;                                   // the last PR its reports called merged
-    int unanswered = 0;                               // main's messages since it last said anything
-    std::chrono::steady_clock::time_point started{};  // its run
+    std::set<int> landed; // merged PRs that are no news: before its time, or told in a report
+    int unanswered = 0;   // main's messages since it last said anything
+    std::chrono::steady_clock::time_point started{}; // its run
 
     // Since when it is at the step it is at: it looks at its mail between two.
     [[nodiscard]] std::chrono::steady_clock::time_point step_since() const {
@@ -1422,6 +1440,12 @@ Hive::spawn(const boost::json::object& args) {
     auto member = std::make_shared<Member>();
     member->role = role;
     member->files = claimed;
+    for (const auto& e :
+         deps_.ledger != nullptr ? deps_.ledger->entries() : std::vector<PrEntry>{}) {
+        if (e.state == "merged") {
+            member->landed.insert(e.number); // a namesake's, before a resume
+        }
+    }
     member->cwd = cwd;
     member->worktree = worktree;
     member->hold = std::move(hold);
@@ -1568,25 +1592,31 @@ asio::awaitable<std::string> Hive::pr_report(std::shared_ptr<Member> member, std
     }
     const auto sha = co_await head_of(member->cwd);
     auto own = deps_.ledger->entries();
-    const auto elsewhere = [&](const PrEntry& e) { return !same_commit(sha, e.head_sha); };
-    const bool at_head = !std::ranges::all_of(own, elsewhere);
-    if (at_head) {
-        std::erase_if(own, elsewhere);
-    } else {
-        // The forge moves a head itself (its update button, `pr_write merge`), and the worktree has
-        // no such commit: then the last PR it opened, once.
-        std::erase_if(own, [&](const PrEntry& e) {
-            return e.by != member->name || e.number <= member->landed;
-        });
-        own.erase(own.begin(), own.end() - (own.empty() ? 0 : 1));
+    const auto here = [&](const PrEntry& e) { return same_commit(sha, e.head_sha); };
+    const auto told = [&](const PrEntry& e) {
+        return e.state == "merged" && member->landed.contains(e.number);
+    };
+    const bool at_head = std::ranges::any_of(own, here);
+    // The forge moves a head itself (its update button, `pr_write merge`), and the worktree has no
+    // such commit: then the last PR it opened.
+    std::erase_if(own, [&](const PrEntry& e) {
+        return at_head ? !here(e) : e.by != member->name || told(e);
+    });
+    if (!at_head && own.size() > 1) {
+        own.erase(own.begin(), own.end() - 1);
     }
     std::string prs;
     for (const auto& e : own) {
-        prs += std::format("{}PR {}", prs.empty() ? "" : "\n", ledger_line(e));
         if (e.state == "merged") {
             const std::scoped_lock lock(mu_);
-            member->landed = e.number;
             member->hold.reset();
+        }
+        if (told(e)) {
+            continue; // the work of this round is not in it
+        }
+        prs += std::format("{}PR {}", prs.empty() ? "" : "\n", ledger_line(e));
+        if (e.state == "merged") {
+            member->landed.insert(e.number);
         }
     }
     if (prs.empty()) {
@@ -1864,6 +1894,22 @@ Hive::run_member(std::shared_ptr<Member> member, std::unique_ptr<Turn> turn, std
     co_return Report{std::move(report), ended};
 }
 
+bool Hive::names_file_of(const Member& member, std::string_view text) const {
+    const auto root = deps_.ownership.root().generic_string() + "/";
+    while (!text.empty()) {
+        const auto end = std::min(text.find_first_of(" \t\r\n"), text.size());
+        auto word = trim_chars(text.substr(0, end), "`'\"()[]{}<>,;*");
+        text.remove_prefix(std::min(text.size(), end + 1));
+        word.remove_prefix(word.starts_with(root) ? root.size() : word.starts_with("./") ? 2 : 0);
+        word = trim_chars(word.substr(0, word.find(':')), "/"); // `src/a.cpp:3`
+        if (word.find_first_of("./") != std::string_view::npos &&
+            deps_.ownership.covers(member.files, word)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Hive::failed_last(const Member& member) const {
     if (deps_.commands == nullptr) {
         return true; // not known counts
@@ -1874,11 +1920,15 @@ bool Hive::failed_last(const Member& member) const {
     if (!member.passed) {
         return true;
     }
-    // A test or a build of main's came out red since, or a reviewer found something.
+    // A test or a build of main's came out red since, or a reviewer found something, in a file of
+    // its own: not what another worker broke. In a worktree of its own files are named from there.
+    const bool apart = !member.worktree.empty();
     if (std::ranges::any_of(
             deps_.commands->last(CommandLog::kRecordsKept), [&](const CommandRecord& r) {
                 return r.seq > member.reported && r.agent == "main" && r.tool == "bash" &&
-                       r.exit_code != 0 && tools::is_heavy(r.command, {});
+                       r.exit_code != 0 && tools::is_heavy(r.command, {}) &&
+                       (names_file_of(member, r.output) ||
+                        (apart && names_file_of(member, r.command)));
             })) {
         return true;
     }
@@ -1888,9 +1938,9 @@ bool Hive::failed_last(const Member& member) const {
         if (m.role != "review" || m.busy || m.finished < member.finished) {
             return false;
         }
-        const auto at = m.summary.find("Findings:");
-        return at != std::string::npos &&
-               !trim_chars(std::string_view{m.summary}.substr(at + 9), " ").starts_with("none");
+        const auto found = findings_in(m.summary);
+        return !found.empty() &&
+               (names_file_of(member, found) || (apart && names_file_of(member, m.brief)));
     });
 }
 

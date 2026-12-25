@@ -319,6 +319,8 @@ private:
         bool ok = false;
     };
 
+    // Does `text`, of a review or of a command, name a file of the member's set or worktree?
+    [[nodiscard]] bool names_file_of(const Member& member, std::string_view text) const;
     // Did the last round of an idle member fail, as far as lol can tell? New work for one that did
     // its last slice is no failure, and no reason for a dearer model.
     [[nodiscard]] bool failed_last(const Member& member) const;
