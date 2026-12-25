@@ -81,11 +81,12 @@ void greet(Window& w, Session& session, std::string_view what) {
     w.out.show_all({scrubber.scrub(
         std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what))});
     if (session.once("welcome")) {
-        w.out.say("type what you want; /goal <what> works until it is done; / lists the commands");
+        w.out.show_all(
+            {"type what you want; /goal <what> works until it is done; / lists the commands"});
     }
     const auto& where = session.repo_root().empty() ? session.cwd() : session.repo_root();
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {
-        w.out.say("no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)");
+        w.out.show_all({"no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)"});
     }
     if (session.stopped_unexpectedly()) {
         w.out.say("lol stopped unexpectedly last time: /bug makes a report");
@@ -93,6 +94,11 @@ void greet(Window& w, Session& session, std::string_view what) {
     for (const auto& warning : session.warnings()) {
         w.out.say(scrubber.scrub(warning));
     }
+}
+
+// The keys that stay out of the link are those `session` knows.
+void scrub_link(Link& link, const Session& session) {
+    link.scrub_with([&session](std::string_view text) { return session.scrubber().scrub(text); });
 }
 
 // The user works in `session` from now on.
@@ -171,7 +177,11 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                 desk.wait_tick(stop);
             }
         });
-        if (auto ran = (*repl)->run(); !ran) {
+        auto ran = (*repl)->run();
+        if (w.link != nullptr && (!ran || hung_up(STDIN_FILENO))) {
+            w.link->cut(); // before the run is stopped: the link says that it was at work
+        }
+        if (!ran) {
             return std::unexpected(std::move(ran.error()));
         }
     }
@@ -304,21 +314,17 @@ int run_repl(const cli::Run& run,
                   .terminal = terminal,
                   .link = link.get(),
                   .typed = std::move(typed)};
-    const auto enter = [&link](Session& entered) {
-        if (link) {
-            link->scrub_with(
-                [&entered](std::string_view text) { return entered.scrubber().scrub(text); });
-            tell_link(*link, entered);
-        }
-    };
-    enter(**session);
+    if (link) {
+        scrub_link(*link, **session);
+        tell_link(*link, **session);
+    }
     board = watch(**session);
     greet(window, **session, "");
     // Off the REPL thread: the banner line arrives when the (cached, 24 h) check answers. Its
     // stop token cancels the request in flight, so exit never waits on the network.
     std::jthread update_check([&out](const std::stop_token& stop) {
         if (const auto newer = newer_release(stop)) {
-            out.say(update::banner_line(*newer));
+            out.show_all({update::banner_line(*newer)});
         }
     });
 
@@ -337,9 +343,14 @@ int run_repl(const cli::Run& run,
         }
         (*session)->finish_background();
         window.flags = std::move((*next)->flags);
-        enter(*(*next)->session); // first: it scrubs what the old one's end still tells
+        if (link) {
+            scrub_link(*link, *(*next)->session); // what the old one's end still tells, too
+        }
         *session =
             std::move((*next)->session); // the old one ends here, with its commands and agents
+        if (link) {
+            tell_link(*link, **session); // so nothing of the old one stands behind this
+        }
         board = watch(**session);
         greet(window, **session, " · session " + std::to_string((*session)->id()));
     }
@@ -349,8 +360,12 @@ int run_repl(const cli::Run& run,
     if (auto closed = screen.close(); !closed) {
         log::warn("screen close: {}", closed.error().message);
     }
-    if (link && failure.empty() && !hung_up(STDIN_FILENO)) {
-        link->bye(); // while the session can still scrub
+    if (link) { // while the session can still scrub: nothing is told once it is gone
+        if (failure.empty() && !hung_up(STDIN_FILENO)) {
+            link->bye();
+        } else {
+            link->cut();
+        }
     }
     session->reset();
     log::close();

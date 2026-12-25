@@ -15,7 +15,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -65,9 +67,9 @@ constexpr Link::Pace kAtOnce{.text = 1ms, .state = 1ms, .status = 1ms, .beat = 1
 struct Rig {
     test::TempDir home;
     std::filesystem::path dir = home / "link";
-    std::unique_ptr<Link> link;
     std::vector<std::string> secrets{std::string{kKey}};
     config::Scrubber scrubber{secrets};
+    std::unique_ptr<Link> link; // after them: its thread scrubs to the end
 
     explicit Rig(Link::Pace pace = kStill) {
         auto opened = Link::open(dir, home.path(), pace);
@@ -209,6 +211,36 @@ TEST_CASE("app link: a directory has one lol at a time, and one after the other"
     const auto all = content(rig.dir / "events.jsonl");
     CHECK(all.contains("\"del\n{\"t\":\"hello\""));
     CHECK(all.starts_with("{\"t\":\"hello\""));
+}
+
+TEST_CASE("app link: one whose user did not leave stops where it was", "[app]") {
+    Rig rig{kAtOnce};
+    rig.session();
+    rig.link->now(working(), 0s);
+    REQUIRE(within(10s, [&rig] { return std::filesystem::exists(rig.dir / "state.json"); }));
+    std::atomic<bool> gone = false;
+    std::atomic<int> late = 0;
+    rig.link->scrub_with([&](std::string_view text) {
+        late += gone ? 1 : 0; // the session that knows the keys is no more
+        return std::string{text};
+    });
+    rig.link->on_text("main", "half a sen");
+    rig.link->cut();
+    gone = true;
+    const auto events = content(rig.dir / "events.jsonl");
+    CHECK(events.contains("half a sen"));
+    CHECK_FALSE(events.contains("\"bye\""));
+    auto stopped = working();
+    stopped.state = RunState::idle; // what the end of its session makes of the run
+    stopped.works = false;
+    rig.link->now(stopped, 0s);
+    rig.link->on_text("main", "tence");
+    rig.link->ended(RunState::stopped, "", nullptr);
+    rig.link->bye();
+    std::this_thread::sleep_for(50ms); // many times what may wait
+    CHECK(content(rig.dir / "events.jsonl") == events);
+    CHECK(rig.state().at("state").as_string() == "working");
+    CHECK(late == 0);
 }
 
 TEST_CASE("app link: its files are its user's alone, and the variable goes to nobody", "[app]") {
@@ -581,11 +613,38 @@ TEST_CASE("app link: a line over 1 MiB is refused, the next one is taken", "[app
     const Rig rig;
     const std::string start = R"({"t":"line","text":")";
     const std::string most((1024UZ * 1024) - start.size() - 2, 'x');
-    rig.writes(start + most + "\"}\n" + start + most + "x\"}\n" + start + "after\"}\n");
+    rig.writes(start + most + "\"}\n"); // alone: a writer of more waits until it is taken
     const auto taken = rig.next();
+    rig.writes(start + most + "x\"}\n" + start + "after\"}\n");
     CHECK(std::get<Link::Line>(taken).text == most);
     CHECK(rig.refused() == "a line of `in` is over 1024 KiB: skipped");
     CHECK(std::get<Link::Line>(rig.next()).text == "after");
+}
+
+TEST_CASE("app link: a writer waits while nobody takes what it wrote", "[app]") {
+    const Rig rig;
+    const os::Fd in{::open((rig.dir / "in").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)};
+    REQUIRE(in);
+    const std::string padding(1000, 'x');
+    std::size_t written = 0;
+    // Until it is full and stays so: the link's own thread had its time to read on.
+    for (int full = 0; full < 20 && written < 5000;) {
+        const auto line = std::format(R"({{"t":"line","text":"{} {}"}})", written, padding) + "\n";
+        if (::write(in.get(), line.data(), line.size()) ==
+            std::ssize(line)) { // whole or not at all
+            ++written;
+            full = 0;
+        } else {
+            ++full;
+            std::this_thread::sleep_for(5ms);
+        }
+    }
+    CHECK(written < 1000); // what a pipe holds, a few times: not all that somebody may send
+    for (std::size_t i = 0; i < written; ++i) {
+        INFO(i);
+        REQUIRE(std::get<Link::Line>(rig.next()).text.starts_with(std::format("{} x", i)));
+    }
+    CHECK_FALSE(rig.link->take().has_value());
 }
 
 TEST_CASE("app link: writers come and go, and a line may come in pieces", "[app]") {

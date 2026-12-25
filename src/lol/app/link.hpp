@@ -68,8 +68,12 @@ public:
     // A run or a plain line is over; now() first.
     void ended(RunState state, std::string_view report, const ui::Report* measured);
     // lol leaves because its user did, or could not begin: its last word, after which nothing is
-    // told. One that a signal or its terminal's end takes away says none, and may be started again.
+    // told.
     void bye();
+    // The user did not leave, lol was taken away and may be started again: no `bye`, and both files
+    // stay as they are, whatever the end of the session makes of its run. One of the two, before
+    // the session whose keys scrub_with() has is gone.
+    void cut();
 
     // One line of `in`.
     struct Line {

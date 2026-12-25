@@ -277,7 +277,7 @@ What differs from § 6, as this file is kept and read over slow lines:
 - A string in a `tool` event's `args` over 2 KiB is cut there, on a character, and ends in `… (N bytes)`, N being its whole length. So is a `say` over 16 KiB.
 - `status` comes every 5 s while a run works and something in it changed, not every 30 s.
 - `ask` has `until` and no `continue`; `done` has `state` and no `exit`.
-- `notice` is every line lol itself says on the screen that no other event tells: a command's answer, the output of a `!cmd`, mail between agents. Lines said together are one `notice`, with their newlines and without colours.
+- `notice` is every line lol itself says on the screen that no other event tells: a command's answer, the output of a `!cmd`, mail between agents. Lines said together are one `notice`, with their newlines and without colours. A hint for the person at the terminal (a newer lol, `/init` in a repo without instructions, `lol -w` beside another lol) stays there; a warning or an error is always told.
 - `todo` and `prs` say what holds when they are written: two changes within a tenth of a second can be one event.
 - A pull request has its `title` when lol opened it with `pr_write`.
 
@@ -295,7 +295,7 @@ Times are Unix seconds, `ask.until` milliseconds; `until` moves on while somebod
 {"t":"esc"}                                     // Esc on an empty prompt
 {"t":"answer","picks":[0,1]}                    // one option per question, by index; ignored, with a `notice`, when no questions wait or the count is wrong
 ```
-lol keeps both ends open, so a writer that leaves is no end of input. After lol has left, `in` stays and nobody reads it: open it `O_NONBLOCK`, or with a timeout. A line that is not one of these is a `notice` and is skipped. What came while lol was starting is read once the prompt is there. A `line` shows on the terminal as if pasted there and entered, a long one as its mark ([10](10-ui.md) § Implementation), and its `say` has the text; `/exit` has none, `bye` says it. A list or a slider that `/model`, `/resume` or `/effort` opened on the terminal closes, as with Ctrl-C, when the next line comes: name the choice in the line (`/model opus`).
+lol keeps both ends open, so a writer that leaves is no end of input. While lines wait for the prompt lol reads no further: the FIFO fills, and a writer waits (`EAGAIN` with `O_NONBLOCK`; send the rest later). Two writers at once are kept apart by the system only up to `PIPE_BUF` (4 KiB on Linux, 512 bytes on macOS), so longer lines need one writer at a time. After lol has left, `in` stays and nobody reads it: open it `O_NONBLOCK`, or with a timeout. A line that is not one of these is a `notice` and is skipped. What came while lol was starting is read once the prompt is there. A `line` shows on the terminal as if pasted there and entered, a long one as its mark ([10](10-ui.md) § Implementation), and its `say` has the text; `/exit` has none, `bye` says it. A list or a slider that `/model`, `/resume` or `/effort` opened on the terminal closes, as with Ctrl-C, when the next line comes: name the choice in the line (`/model opus`).
 
 ## Limits
 Shapes are v1; changing one is a doc change in the same PR as the code.

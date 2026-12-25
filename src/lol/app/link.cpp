@@ -145,8 +145,9 @@ std::expected<Link::Files, Error> Link::open_files(const std::filesystem::path& 
     }
     struct stat now{};
     if (::fstat(files.events.get(), &now) == 0 && S_ISREG(now.st_mode)) {
-        // Two of them would write over each other's state.
-        if (::flock(files.events.get(), LOCK_EX | LOCK_NB) != 0) {
+        // Two of them would write over each other's state. A file system without locks says so with
+        // another error, and is good enough for one.
+        if (::flock(files.events.get(), LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
             return std::unexpected(cannot_write(dir, "another lol writes there"));
         }
         (void)::fchmod(files.events.get(), kPrivate); // from an earlier lol it is that already
@@ -307,6 +308,10 @@ void Link::bye() {
         events_.bye();
         closed_ = true;
     });
+}
+
+void Link::cut() {
+    after_all([this] { closed_ = true; });
 }
 
 void Link::on_spent(const provider::UsageRecord& record) {
@@ -507,8 +512,10 @@ void Link::work(const std::stop_token& stop) {
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(due - Clock::now());
             wait = static_cast<int>(std::max<std::int64_t>(left.count(), 0));
         }
+        // What the prompt has not taken is not added to: the FIFO fills, and its writer waits. A
+        // descriptor below 0 is none to poll(); take() ends the sleep.
         std::array<pollfd, 2> fds{
-            {{.fd = files_.in.get(), .events = POLLIN, .revents = 0},
+            {{.fd = waiting() ? -1 : files_.in.get(), .events = POLLIN, .revents = 0},
              {.fd = files_.nudge.read.get(), .events = POLLIN, .revents = 0}}};
         if (::poll(fds.data(), fds.size(), wait) <= 0) {
             continue; // the time is up, or a signal
@@ -572,6 +579,7 @@ std::optional<Link::Input> Link::take() {
     inbox_.pop_front();
     if (inbox_.empty()) {
         unmark(files_.waits.read.get());
+        mark(files_.nudge.write.get()); // the thread may read on
     }
     return input;
 }

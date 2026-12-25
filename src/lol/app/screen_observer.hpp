@@ -51,7 +51,8 @@ public:
 
     // Printed together, with nothing of another thread between them.
     void say_all(const std::vector<std::string>& lines);
-    // The same for what a LOL_LINK is told in an event of its own.
+    // The same for what a LOL_LINK is told in an event of its own, or not at all: a hint for the
+    // person at the terminal.
     void show_all(const std::vector<std::string>& lines);
 
     // `heard` gets what lol says here and no event tells: a text without colours, of one line or of

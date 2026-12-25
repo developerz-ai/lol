@@ -289,6 +289,55 @@ TEST_CASE("e2e: through the link: Esc stops, a picker gives way, nonsense is tol
     CHECK(linked.kinds().back() != "bye");
 }
 
+TEST_CASE("e2e: a hint for whoever is at the terminal stays there", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t0", "bash", gate.bash()}}});
+    Linked linked{model};
+    auto& repl = linked.repl;
+    const Gate here{repl.root(), "step"};
+    const auto other = repl.world().start(repl.root(), {"-p", "first"}, false);
+    REQUIRE(other.has_value());
+    REQUIRE(within(60s, [&here] { return std::filesystem::exists(here.reached()); }));
+    repl.start();
+    REQUIRE(repl.shows("type what you want"));
+    linked.enter("go");
+    REQUIRE(repl.shows("another lol works in this checkout"));
+    linked.send({{"t", "esc"}});
+    REQUIRE(repl.reads_until(60s, [&] { return !linked.said("done", "state").empty(); }));
+    linked.send({{"t", "nonsense"}}); // what went wrong is told as ever
+    REQUIRE(repl.reads_until(60s, [&] { return !linked.said("notice", "text").empty(); }));
+    const auto notices = linked.said("notice", "text");
+    CHECK(notices.size() == 1);
+    CHECK(notices.front().starts_with("LOL_LINK: "));
+    CHECK(repl.quit());
+}
+
+TEST_CASE("e2e: what the old session's agents still tell stands before the new one", "[e2e]") {
+    ScriptedModel model{kModel};
+    const Gate gate{"", "step"};
+    model.main({{Call{"t1", "task", R"({"prompt":"LOOK-AROUND","why":"w","background":true})"}}});
+    model.refuses_once(1, "no such thing"); // main's run is over, its agent works on
+    model.agent("LOOK-AROUND", {{Call{"w0", "bash", gate.bash()}}, {Say{"done"}}});
+    Linked linked{model};
+    auto& repl = linked.repl;
+    const Gate here{repl.root(), "step"};
+    repl.start();
+    linked.enter("look around");
+    REQUIRE(repl.reaches(here));
+    REQUIRE(repl.reads_until(60s, [&] { return !linked.said("done", "state").empty(); }));
+    linked.enter("/clear"); // ends the agent, which is still at work
+    REQUIRE(repl.shows("· session "));
+    REQUIRE(linked.comes_to("idle"));
+    linked.enter("/exit");
+    REQUIRE(repl.left());
+    const auto kinds = linked.kinds();
+    CHECK(std::ranges::count(kinds, "agent") == 2); // its start and its end
+    REQUIRE(kinds.size() >= 3);
+    CHECK(std::vector<std::string>(kinds.end() - 3, kinds.end()) ==
+          std::vector<std::string>{"session", "state", "bye"});
+}
+
 TEST_CASE("e2e: a terminal that dies under a run leaves no bye", "[e2e]") {
     ScriptedModel model{kModel};
     const Gate gate{"", "step"};

@@ -179,7 +179,9 @@ void Session::tell_of_others() {
                         "(no `git add -A`, no `git commit -a`), and never switch the branch, stash "
                         "or restore here.",
                         other.id));
-        fanout_.on_notice(
+        // A hint for the person there: a program behind LOL_LINK has no use for it.
+        fanout_.notice_except(
+            launch_.link,
             std::format("another lol works in this checkout (session {}: \"{}\"): `lol -w <name>` "
                         "keeps two runs apart",
                         other.id,
