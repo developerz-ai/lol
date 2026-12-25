@@ -412,13 +412,14 @@ TEST_CASE("refs: planning with my claude, work with the other router's openroute
 
     // "Or something like that": what is there instead, the nearest first, and only there.
     std::erase_if(providers[1].models, [](const auto& m) { return m.id == "tencent/hy4-flash"; });
-    CHECK(ref("hy4 flash from work") == "none: no model matches \"hy4 flash from work\"");
-    const auto close = near("hy4 flash from work openrouter", providers, "home");
+    CHECK(ref("hy4 flash from work") == "work.router/tencent/hy4.1-flash"); // a hy4 flash too
+    CHECK(ref("hy5 flash from work") == "none: no model matches \"hy5 flash from work\"");
+    const auto close = near("hy5 flash from work openrouter", providers, "home");
     REQUIRE(close.size() == 3);
     CHECK(close[0].ref() == "work.router/tencent/hy4.1-flash");
     CHECK(close[1].ref() == "work.router/tencent/hy4");
     CHECK(close[2].ref() == "work.router/deepseek/deepseek-v4.1-flash");
-    CHECK(near("work openrouter hy4 flash", providers, "home", 1) == std::vector{close[0]});
+    CHECK(near("work openrouter hy5 flash", providers, "home", 1) == std::vector{close[0]});
     CHECK(near("kimi from work", providers, "home").empty()); // like none there
 }
 

@@ -181,7 +181,7 @@ bool quotes(std::string_view body, std::string_view word) {
 
 bool refused_level(std::string_view body, const boost::json::value& request) {
     const auto level = reasoning_from(sent_effort(request));
-    return level > Reasoning::high && quotes(body, name_of(*level));
+    return level && *level > Reasoning::high && quotes(body, name_of(*level));
 }
 
 // A bridge assistant turn between tool results and the next user turn: Mistral ("Unexpected role

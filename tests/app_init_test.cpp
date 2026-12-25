@@ -780,7 +780,7 @@ TEST_CASE("app: connect to the unnamed profile, twice", "[app][init]") {
     }
     // Another one beside it: `lol use default` would change nothing.
     r.router.keys = {"good-key"};
-    REQUIRE(r.connect("other.example.com", "", "router/claude-opus-5-5").has_value());
+    REQUIRE(r.connect("router.example.com:8443", "", "router/claude-opus-5-5").has_value());
     CHECK(r.user.heard("start on it: /model"));
 }
 

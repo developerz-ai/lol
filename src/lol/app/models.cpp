@@ -111,13 +111,23 @@ void CatalogResolver::use(ModelListing listing, std::string profile, std::string
 }
 
 std::expected<std::string, std::string> CatalogResolver::resolve(std::string_view ref) const {
+    const std::scoped_lock lock(mutex_);
+    return look_up(ref, {});
+}
+
+std::expected<std::string, std::string> CatalogResolver::resolve_said(std::string_view ref) const {
+    const std::scoped_lock lock(mutex_);
+    return look_up(ref, main_);
+}
+
+std::expected<std::string, std::string> CatalogResolver::look_up(std::string_view ref,
+                                                                 std::string_view in_use) const {
     const auto split = split_ref(ref);
     if (split &&
         std::ranges::contains(*hub_.providers(), split->provider, &config::Provider::name)) {
         return std::string{ref};
     }
-    const std::scoped_lock lock(mutex_);
-    auto found = config::resolve(ref, listing_.providers, profile_, main_);
+    auto found = config::resolve(ref, listing_.providers, profile_, in_use);
     if (!found) {
         auto why = std::move(found.error().message);
         const auto said = words_of(ref);

@@ -128,10 +128,16 @@ std::string_view host_of(std::string_view url) {
     return url;
 }
 
+// As people type it, and `lol use` shows it.
+std::string_view profile_of(const CatalogProvider& provider) {
+    return provider.profile.empty() ? "default" : std::string_view{provider.profile};
+}
+
 // What a "from" word can name about a provider: its name segments, host labels and registrable
 // domain ("api.z.ai" → "zai").
 std::vector<std::string> provider_terms(const CatalogProvider& provider) {
-    std::vector<std::string> terms{compact(provider.name), compact(host_of(provider.url))};
+    std::vector<std::string> terms{
+        compact(profile_of(provider)), compact(provider.name), compact(host_of(provider.url))};
     for (auto&& part : std::views::split(std::string_view{provider.name}, '.')) {
         terms.push_back(compact(std::string_view{part.begin(), part.end()}));
     }
@@ -187,11 +193,6 @@ without_seller(std::string_view name, const CatalogProvider& provider, const Cat
         left += seller ? std::string{} : word;
     }
     return named && left.size() > 1 ? left : std::string{};
-}
-
-// As people type it, and `lol use` shows it.
-std::string_view profile_of(const CatalogProvider& provider) {
-    return provider.profile.empty() ? "default" : std::string_view{provider.profile};
 }
 
 // `word` is the provider's profile, or its whole name: whoever says it means no other account.
@@ -579,13 +580,16 @@ std::vector<Resolution> near(std::string_view name,
         for (const auto& m : p.models) {
             const auto have = tokens(m.id);
             std::size_t shared = 0;
+            // Of the first word, the family: "hy4 flash" is a hy first, then a flash.
+            std::size_t weight = 4;
             for (const auto& word : wanted) {
                 if (names_seller(word, p, m)) {
                     continue; // all of an account's models share that
                 }
                 const auto root = stem(word);
-                shared += std::ranges::contains(have, word) ? 2U : 0U;
-                shared += root.size() > 1 && std::ranges::contains(have, root, stem) ? 1U : 0U;
+                shared += std::ranges::contains(have, word) ? 2 * weight : 0;
+                shared += root.size() > 1 && std::ranges::contains(have, root, stem) ? weight : 0;
+                weight = 1;
             }
             if (shared > 0) {
                 found.push_back({.model = {.provider = p.name, .model = m.id},

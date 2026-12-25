@@ -508,7 +508,7 @@ std::expected<StaffBoard::Named, std::string> StaffBoard::named(std::string_view
                          .guessed = true};
         }
     }
-    auto found = resolver_.resolve(name);
+    auto found = resolver_.resolve_said(name);
     if (found) {
         return Named{.ref = *found, .how = std::format("{} → {}", name, *found)};
     }

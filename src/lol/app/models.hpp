@@ -54,8 +54,8 @@ public:
     // `hub` names the configured providers; it outlives the resolver.
     explicit CatalogResolver(const ModelHub& hub) : hub_(hub) {}
 
-    // What names other than full refs are matched against; ties go to `main`, the model in use,
-    // then to `profile`, its own.
+    // What names other than full refs are matched against; ties go to `profile`, that of `main`,
+    // the model in use.
     void use(ModelListing listing, std::string profile, std::string main);
 
     // How find() reads them. Set once, before any agent asks.
@@ -64,6 +64,8 @@ public:
     // Against the catalogs read so far.
     [[nodiscard]] std::expected<std::string, std::string>
     resolve(std::string_view ref) const override;
+    [[nodiscard]] std::expected<std::string, std::string>
+    resolve_said(std::string_view ref) const override;
     // The same, with the catalogs read first when none so far has the name.
     [[nodiscard]] boost::asio::awaitable<std::expected<std::string, std::string>>
     find(std::string ref) const override;
@@ -71,6 +73,10 @@ public:
     [[nodiscard]] std::vector<std::string> near(std::string_view ref) const override;
 
 private:
+    // `in_use`: what a tie goes to; empty: none.
+    [[nodiscard]] std::expected<std::string, std::string> look_up(std::string_view ref,
+                                                                  std::string_view in_use) const;
+
     const ModelHub& hub_;
     Refresh refresh_;
     mutable std::mutex mutex_; // agents resolve from their own strands

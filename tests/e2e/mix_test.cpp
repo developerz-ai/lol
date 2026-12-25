@@ -106,7 +106,7 @@ TEST_CASE("e2e: planning with my claude, work with the other router's openrouter
     home.main(
         {{Call{"s0", "set_models", R"({"role":"plan","model":"claude"})"},
           Call{
-              "s1", "set_models", R"({"role":"worker","model":"hy4 flash from work openrouter"})"}},
+              "s1", "set_models", R"({"role":"worker","model":"hy5 flash from work openrouter"})"}},
          {Call{
              "s2", "set_models", R"({"role":"worker","model":"work.router/tencent/hy4.1-flash"})"}},
          {Call{"t0", "task", R"({"role":"plan","prompt":"PLAN-IT","why":"the plan"})"}},
@@ -150,7 +150,7 @@ TEST_CASE("e2e: planning with my claude, work with the other router's openrouter
     repl.start({"-m", "work.router/gpt-6.3-astra"});
     repl.type("/model home claude opus e2e");
     REQUIRE(repl.shows("home.router/claude-opus-e2e · saved as the default"));
-    repl.type("/goal bro let's do the planning with my claude, then work with work openrouter hy4 "
+    repl.type("/goal bro let's do the planning with my claude, then work with work openrouter hy5 "
               "flash or smth like that");
     REQUIRE(repl.done());
     INFO(home.misses_text() << work.misses_text());
