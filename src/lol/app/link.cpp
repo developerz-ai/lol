@@ -6,9 +6,10 @@
 #include "lol/os/process.hpp"
 
 #include <fcntl.h>
-#include <poll.h>
 #include <sys/file.h>
+#include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <boost/json/object.hpp>
@@ -71,6 +72,35 @@ void unmark(int fd) {
     std::array<char, 64> buf{};
     while (::read(fd, buf.data(), buf.size()) > 0) {
     }
+}
+
+struct Ready {
+    bool in = false;
+    bool nudge = false;
+};
+
+// Waits until one of the two can be read, a signal comes or `left` is over; `in` below 0 is left
+// out. Not with poll(): on macOS that hears of a FIFO when a write to it is over, and one of more
+// than a FIFO holds never is while nobody reads.
+Ready wait_for(int in, int nudge, std::optional<std::chrono::microseconds> left) {
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(nudge, &readable);
+    if (in >= 0) {
+        FD_SET(in, &readable);
+    }
+    timeval time{};
+    if (left) {
+        const auto seconds = std::chrono::floor<std::chrono::seconds>(*left);
+        time.tv_sec = seconds.count();
+        time.tv_usec = static_cast<int>((*left - seconds).count()); // an int on macOS
+    }
+    if (::select(std::max(in, nudge) + 1, &readable, nullptr, nullptr, left ? &time : nullptr) <=
+        0) {
+        return {};
+    }
+    return {.in = in >= 0 && FD_ISSET(in, &readable) != 0,
+            .nudge = FD_ISSET(nudge, &readable) != 0};
 }
 
 std::optional<Link::Input> input_of(std::string_view line) {
@@ -187,6 +217,9 @@ std::expected<Link::Files, Error> Link::open_files(const std::filesystem::path& 
         }
         pipe->read = os::Fd{fds[0]};
         pipe->write = os::Fd{fds[1]};
+    }
+    if (std::max(files.in.get(), files.nudge.read.get()) >= FD_SETSIZE) { // select() has no more
+        return std::unexpected(cannot_write(dir, "too many files are open"));
     }
     return files;
 }
@@ -400,10 +433,15 @@ Link::Clock::time_point Link::due_locked() const {
     if (now_.works && now_.numbers != status_) {
         due = std::min(due, told_status_ + pace_.status);
     }
-    if (told_ && (dirty_ || now_.works)) {
-        due = std::min(due, wrote_state_ + (dirty_ ? pace_.state : pace_.beat));
+    return std::min(due, state_due_locked());
+}
+
+Link::Clock::time_point Link::state_due_locked() const {
+    if (!told_ || (!dirty_ && !now_.works)) {
+        return Clock::time_point::max();
     }
-    return due;
+    // The first at once. The clock's zero is no "long ago": the machine may have started just now.
+    return wrote_state_ ? *wrote_state_ + (dirty_ ? pace_.state : pace_.beat) : Clock::time_point{};
 }
 
 void Link::write_due_locked(Clock::time_point now) {
@@ -423,8 +461,7 @@ void Link::write_due_locked(Clock::time_point now) {
         told_status_ = now;
         json_.status(status_);
     }
-    if (told_ && (dirty_ || now_.works) &&
-        wrote_state_ + (dirty_ ? pace_.state : pace_.beat) <= now) {
+    if (state_due_locked() <= now) {
         write_state_locked();
     }
 }
@@ -452,8 +489,7 @@ void Link::flush_all_locked() {
 
 void Link::failed_locked(std::string_view what, int error) {
     if (!std::exchange(failed_, true)) {
-        log::warn("{}: {}: {}: the run goes on, what cannot be written there is lost",
-                  kVariable,
+        log::warn("LOL_LINK: {}: {}: the run goes on, what cannot be written there is lost",
                   what,
                   words_of(error));
     }
@@ -507,23 +543,19 @@ void Link::work(const std::stop_token& stop) {
             write_due_locked(Clock::now());
             due = sleeps_until_ = due_locked();
         }
-        int wait = -1;
+        std::optional<std::chrono::microseconds> left;
         if (due != Clock::time_point::max()) {
-            const auto left = std::chrono::ceil<std::chrono::milliseconds>(due - Clock::now());
-            wait = static_cast<int>(std::max<std::int64_t>(left.count(), 0));
+            left = std::max(std::chrono::ceil<std::chrono::microseconds>(due - Clock::now()),
+                            std::chrono::microseconds{0});
         }
-        // What the prompt has not taken is not added to: the FIFO fills, and its writer waits. A
-        // descriptor below 0 is none to poll(); take() ends the sleep.
-        std::array<pollfd, 2> fds{
-            {{.fd = waiting() ? -1 : files_.in.get(), .events = POLLIN, .revents = 0},
-             {.fd = files_.nudge.read.get(), .events = POLLIN, .revents = 0}}};
-        if (::poll(fds.data(), fds.size(), wait) <= 0) {
-            continue; // the time is up, or a signal
-        }
-        if (fds[1].revents != 0) {
+        // What the prompt has not taken is not added to: the FIFO fills, and its writer waits.
+        // take() ends the sleep.
+        const auto ready =
+            wait_for(waiting() ? -1 : files_.in.get(), files_.nudge.read.get(), left);
+        if (ready.nudge) {
             unmark(files_.nudge.read.get());
         }
-        if (fds[0].revents != 0) {
+        if (ready.in) {
             read_in();
         }
     }

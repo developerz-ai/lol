@@ -159,6 +159,7 @@ private:
 
     // When something has to be written next; max() when nothing has.
     [[nodiscard]] Clock::time_point due_locked() const;
+    [[nodiscard]] Clock::time_point state_due_locked() const; // of it, state.json
     void write_due_locked(Clock::time_point now);
     // Wakes the thread when it sleeps past what is due.
     void nudge_locked();
@@ -187,10 +188,10 @@ private:
     LinkNow now_;
     std::chrono::seconds elapsed_{};
     std::chrono::system_clock::time_point changed_at_;
-    bool told_ = false;             // now_ is what the desk said of this session
-    bool dirty_ = false;            // state.json does not say now_
-    Clock::time_point wrote_state_; // long ago: never
-    JsonEvents::Status status_;     // as last told
+    bool told_ = false;                            // now_ is what the desk said of this session
+    bool dirty_ = false;                           // state.json does not say now_
+    std::optional<Clock::time_point> wrote_state_; // tried to
+    JsonEvents::Status status_;                    // as last told
     Clock::time_point told_status_;
     Clock::time_point sleeps_until_ = Clock::time_point::max();
     bool failed_ = false; // a write did, and the log has it

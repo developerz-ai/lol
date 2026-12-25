@@ -71,7 +71,7 @@ std::string typed_before(int terminal) {
 // The terminal went away under lol: the user did not leave.
 bool hung_up(int terminal) {
     pollfd in{.fd = terminal, .events = POLLIN, .revents = 0};
-    return ::poll(&in, 1, 0) > 0 && (in.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+    return ::poll(&in, 1, 0) > 0 && (in.revents & (POLLHUP | POLLERR)) != 0;
 }
 
 // What stands above the first prompt of a session: which one this is, the very first time what to

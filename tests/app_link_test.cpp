@@ -564,7 +564,9 @@ TEST_CASE("app link: a reader finds state.json whole at any moment", "[app][conc
 }
 
 TEST_CASE("app link: state.json waits its turn, and a run that is quiet is seen to live", "[app]") {
-    const Rig slow{{.text = 1h, .state = 1h, .status = 1h, .beat = 1h}};
+    // Longer than any machine is up: the first one does not wait for it.
+    constexpr std::chrono::years kLong{10};
+    const Rig slow{{.text = 1h, .state = kLong, .status = 1h, .beat = kLong}};
     slow.session();
     slow.link->now(working(), 0s);
     REQUIRE(within(10s, [&] { return std::filesystem::exists(slow.dir / "state.json"); }));
@@ -572,7 +574,7 @@ TEST_CASE("app link: state.json waits its turn, and a run that is quiet is seen 
     now.state = RunState::parked;
     slow.link->now(now, 1s);
     std::this_thread::sleep_for(50ms);
-    CHECK(text_of(slow.state(), "state") == "working"); // the second one inside the hour
+    CHECK(text_of(slow.state(), "state") == "working"); // the second one in time
 
     const Rig quiet{{.text = 1h, .state = 1h, .status = 1h, .beat = 5ms}};
     quiet.session();
@@ -625,13 +627,12 @@ TEST_CASE("app link: a writer waits while nobody takes what it wrote", "[app]") 
     const Rig rig;
     const os::Fd in{::open((rig.dir / "in").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)};
     REQUIRE(in);
-    const std::string padding(1000, 'x');
+    const std::string padding(400, 'x'); // a line below any PIPE_BUF: written whole or not at all
     std::size_t written = 0;
     // Until it is full and stays so: the link's own thread had its time to read on.
     for (int full = 0; full < 20 && written < 5000;) {
         const auto line = std::format(R"({{"t":"line","text":"{} {}"}})", written, padding) + "\n";
-        if (::write(in.get(), line.data(), line.size()) ==
-            std::ssize(line)) { // whole or not at all
+        if (::write(in.get(), line.data(), line.size()) == std::ssize(line)) {
             ++written;
             full = 0;
         } else {
