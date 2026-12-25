@@ -222,7 +222,9 @@ export class Causes {
     if (said === undefined || said.lines.includes(text)) return;
     const frame = !said.framed && BUN_FRAME.test(text) && !text.includes('node_modules/');
     if (frame) said.framed = true;
-    if ((frame || BUN_DETAIL.test(line)) && said.lines.length < GROUP_CAP) said.lines.push(text);
+    // Two places are kept: the test's name goes first, and a long diff must not push out the frame.
+    if (frame || (BUN_DETAIL.test(line) && said.lines.length < GROUP_CAP - 2))
+      said.lines.push(text);
   }
 
   private bunTest(head: string): Group | undefined {

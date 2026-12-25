@@ -35,8 +35,9 @@ posted again, so a re-run after a failure never duplicates one; after a request 
 threads are read back, so a reply GitHub applied anyway counts as posted. GitHub's secondary rate
 limit is waited out with backoff (1, 2, 4, 8 min). One line per thread, then a total.
 
-Exit codes: 0 every reply on its thread and every requested resolve done · 1 any not, or a
-            coverage gap (nothing posted) · 64 usage · 75 gh or bun is missing`;
+Exit codes: 0 every reply on its thread and every requested resolve done, but for the ones left
+            out as resolved since · 1 any not, or a coverage gap (nothing posted) · 64 usage
+            · 75 gh or bun is missing`;
 
 /** The file's entries, checked; numeric thread ids stay strings for the lookup. */
 export function parseReplies(

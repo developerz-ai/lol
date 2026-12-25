@@ -110,6 +110,17 @@ describe('extractors', () => {
     ]);
   });
 
+  test('a long diff of a Bun test leaves room for the line it failed at', () => {
+    const c = new Causes();
+    c.push('error: expect(received).toEqual(expected)');
+    for (let i = 0; i < 30; i += 1) c.push(`+   "line ${i}",`);
+    c.push('      at <anonymous> (/home/runner/work/lol/lol/scripts/a.test.ts:7:3)');
+    c.push('(fail) long [1.00ms]');
+    const lines = c.lines();
+    expect(lines[0]).toBe('(fail) long');
+    expect(lines.at(-1)).toBe('  at <anonymous> (scripts/a.test.ts:7:3)');
+  });
+
   test("a stage's digest that quotes an error: line is still its digest", () => {
     const c = new Causes();
     c.push('  error: the lockfile is stale');
