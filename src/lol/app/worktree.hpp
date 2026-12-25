@@ -176,10 +176,6 @@ public:
     restack(std::filesystem::path tree, std::string base, MergedPr merged) override;
 
 private:
-    // Runs a submodule checkout or the project's setup in `tree`, as a child of the io thread.
-    boost::asio::awaitable<std::expected<tools::CommandOutput, std::string>>
-    make_ready(std::vector<std::string> argv, std::filesystem::path tree);
-
     std::filesystem::path repo_root_;
     RunCommand run_;
     boost::asio::any_io_executor blocking_;

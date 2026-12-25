@@ -43,8 +43,11 @@ no CLAUDE.md or AGENTS.md here: /init writes one (lol works without it)
   ✓ edit calc.py +3 −1
   ✓ bash git push -u origin average-of-nothing
   ✓ PR #7 opened
+
 Waiting for CI on #7.
+
   ✓ PR #7 merged
+
 The average of no prices is 0, and it is on main.
 
 Root cause: average() divided by len([]), which is 0.
@@ -59,12 +62,12 @@ Next:      nothing
 verified  make test
 changed   test_calc.py, calc.py (+7 −2, 2 files)
 PRs       #7 merged https://github.com/me/shop/pull/7
-done · 1 PR merged · 45s · $0.13 · 112k tok
+done · 1 PR merged · safe to close · 45s · $0.13 · 112k tok
 ```
 - The `✗` is not a problem: lol wrote the failing test first, then the fix.
 - The text in the middle is the agent's own report. Read `Assumed:` and `Deferred:`: where it guessed, and what it left out.
 - `judge: met` means that a separate check compared the result with your goal. If it finds something missing, lol goes on by itself.
-- The last lines, from `verified` to `done`, are measured by lol, not written by the model.
+- The last lines, from `verified` to `done`, are measured by lol, not written by the model. `safe to close` means that nothing of the run is still at work in the background.
 
 Not quite what you want?
 - **To merge it yourself**, say so: `/goal average of an empty list crashes, open the PR but don't merge` ([a shorter lead](reviews-and-ci.md#keep-it-on-a-shorter-lead)).

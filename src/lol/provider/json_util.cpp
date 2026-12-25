@@ -15,26 +15,31 @@ namespace {
 
 static_assert(std::endian::native == std::endian::little); // plain_run counts from the low byte
 
-// How many bytes at the start of `s` JSON takes as they are: up to a control character, `"` or
-// `\`. Eight at a time.
-std::size_t plain_run(std::string_view s) {
+// Of eight bytes, the high bit of each that JSON escapes: a control character, `"` or `\`. One
+// above such a byte may be marked wrongly: only the lowest is to be read.
+std::uint64_t escaped_in(std::uint64_t eight) {
     constexpr std::uint64_t kOnes = 0x0101010101010101U;
-    constexpr std::uint64_t kHighs = kOnes << 7U;
-    // The high bit of each byte of `v` below `n`. One above such a byte may be marked wrongly, and
-    // only the lowest is read.
     const auto below = [](std::uint64_t v, std::uint64_t n) {
-        return (v - (kOnes * n)) & ~v & kHighs;
+        return (v - (kOnes * n)) & ~v & (kOnes << 7U);
     };
-    for (std::size_t at = 0; at < s.size(); at += sizeof(std::uint64_t)) {
-        std::uint64_t eight = kOnes * ' '; // past the end: plain
-        std::memcpy(&eight, s.data() + at, std::min(sizeof eight, s.size() - at));
-        if (const auto escaped = below(eight, ' ') | below(eight ^ (kOnes * '"'), 1) |
-                                 below(eight ^ (kOnes * '\\'), 1);
-            escaped != 0) {
+    return below(eight, ' ') | below(eight ^ (kOnes * '"'), 1) | below(eight ^ (kOnes * '\\'), 1);
+}
+
+// How many bytes at the start of `s` JSON takes as they are.
+std::size_t plain_run(std::string_view s) {
+    std::size_t at = 0;
+    std::uint64_t eight = 0;
+    for (; s.size() - at >= sizeof eight; at += sizeof eight) {
+        std::memcpy(&eight, s.data() + at, sizeof eight); // of a fixed size it is one load
+        if (const auto escaped = escaped_in(eight); escaped != 0) {
             return at + (static_cast<std::size_t>(std::countr_zero(escaped)) / 8);
         }
     }
-    return s.size();
+    while (at < s.size() && static_cast<unsigned char>(s[at]) >= ' ' && s[at] != '"' &&
+           s[at] != '\\') {
+        ++at;
+    }
+    return at;
 }
 
 void write_escape(std::string& out, char c) {

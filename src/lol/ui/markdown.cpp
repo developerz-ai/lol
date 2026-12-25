@@ -1,5 +1,6 @@
 #include "lol/ui/markdown.hpp"
 
+#include "lol/simd/utf8.hpp"
 #include "lol/ui/highlight.hpp"
 #include "lol/ui/text.hpp"
 
@@ -1269,9 +1270,8 @@ std::vector<std::string> MarkdownStream::preview() const {
         lines.push_back(colours.line(text::sanitize(open.substr(0, kMost))));
         return lines;
     }
-    if (open.size() > kMost) { // its last words
-        open.remove_prefix(open.size() - kMost);
-        open.remove_prefix(std::min(open.find_first_of(" \n"), open.size()));
+    if (open.size() > kMost) { // what shows of it is its end
+        open.remove_prefix(simd::utf8_floor(open, open.size() - kMost));
     }
     return render_blocks(as_if_ended(open), width_, style_, emitted_, list_).lines;
 }

@@ -379,15 +379,52 @@ TEST_CASE("ui markdown: a fence that is not one, not at the margin or never clos
 }
 
 TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole text", "[ui]") {
-    const std::vector<std::string_view> lines{
-        "",        "",           "```",     "```sh",     "~~~~",        "a `b  c` **d**",
-        "<pre>",   "</pre>",     "<!-- e",  "-->",       "<script>",    "<details>",
-        "<div>",   "  <b>f</b>", "<?php",   "<![CDATA[", "<https://x>", "- item",
-        "  more",  "    four",   "> quote", "# Title",   "two  ",       "---",
-        "- item",  "- next",     "-",       "- - -",     "* star",      "  - nested",
-        "1. one",  "1. two",     "7. sev",  "1) paren",  "   deep",     "10. ten",
-        "- ```",   "1. ~~~",     "  ```",   "   - in",   " - one off",  "- [ ] to do",
-        "\t- tab", "-\ttab",     "| a |",   "|---|",     "- ",          "-     code"};
+    const std::vector<std::string_view> lines{"",
+                                              "",
+                                              "```",
+                                              "```sh",
+                                              "~~~~",
+                                              "a `b  c` **d**",
+                                              "<pre>",
+                                              "</pre>",
+                                              "<!-- e",
+                                              "-->",
+                                              "<script>",
+                                              "<details>",
+                                              "<div>",
+                                              "  <b>f</b>",
+                                              "<?php",
+                                              "<![CDATA[",
+                                              "<https://x>",
+                                              "- item",
+                                              "  more",
+                                              "    four",
+                                              "> quote",
+                                              "# Title",
+                                              "two  ",
+                                              "---",
+                                              "- item",
+                                              "- next",
+                                              "-",
+                                              "- - -",
+                                              "* star",
+                                              "  - nested",
+                                              "1. one",
+                                              "1. two",
+                                              "7. sev",
+                                              "1) paren",
+                                              "   deep",
+                                              "10. ten",
+                                              "- ```\n  x\n  ```",
+                                              "1. ~~~\n   x\n   ~~~",
+                                              "   - in",
+                                              " - one off",
+                                              "- [ ] to do",
+                                              "\t- tab",
+                                              "-\ttab",
+                                              "| a |",
+                                              "- ",
+                                              "-     code"};
     std::mt19937 rng(20261222);
     for (int round = 0; round < 4'000; ++round) {
         std::string doc;
@@ -398,6 +435,15 @@ TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole tex
         REQUIRE(stream_all(doc, 1 + rng() % 7, 60, Style{.color = true}) ==
                 render_markdown(doc, 60, Style{.color = true}));
     }
+}
+
+TEST_CASE("ui markdown: a fence at the margin ends the item or the table above it", "[ui]") {
+    // As CommonMark has it. (md4c, given the whole text, reads the second fence as a paragraph.)
+    CHECK(stream_all("- one\n- ```\n```sh\nmake\n```\nafter\n", 3, 80, Style{}) ==
+          V{"• one", "", "make", "", "after"});
+    // As GitHub has it: a table ends where another block begins. (To md4c the fence is a row.)
+    CHECK(stream_all("|a|\n|---|\n|b|\n```sh\nmake\n```\n", 3, 80, Style{}) ==
+          V{"a", "─", "b", "", "make"});
 }
 
 TEST_CASE("ui markdown: a long code block is never held or rendered again", "[ui]") {
@@ -536,5 +582,6 @@ TEST_CASE("ui markdown: what is open shows as it will stand", "[ui]") {
     CHECK(stream.preview().empty());
     (void)stream.feed(std::string(100'000, 'x')); // no text to read: its end, as it is
     REQUIRE(stream.preview().size() == 1);
+    CHECK(stream.preview().front().starts_with("xxx"));
     CHECK(stream.preview().front().size() <= 8192);
 }

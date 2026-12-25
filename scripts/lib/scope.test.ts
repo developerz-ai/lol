@@ -54,9 +54,9 @@ describe('tidyScope', () => {
     expect(
       tidyScope({ scope: 'changed', changed: ['vcpkg-configuration.json'], deleted: [], sources }),
     ).toEqual(all);
-    expect(
-      tidyScope({ scope: 'changed', changed: ['cmake/pch.cmake'], deleted: [], sources }),
-    ).toEqual(all);
+    // A triplet decides what the packages' own headers define.
+    for (const f of ['cmake/pch.cmake', 'ci/triplets/x64-linux.cmake'])
+      expect(tidyScope({ scope: 'changed', changed: [f], deleted: [], sources })).toEqual(all);
   });
 
   test('no base, or main: every file', () => {
@@ -134,6 +134,9 @@ describe('testScope', () => {
     });
     expect(testScope(['CMakeLists.txt'], sources).kind).toBe('all');
     expect(testScope(['prompts/system.md'], sources).kind).toBe('all');
+    // In ci/, but no script: every build links the packages it describes.
+    expect(testScope(['ci/triplets/x64-linux.cmake'], sources).kind).toBe('all');
+    expect(testScope(['ci/fuzz.sh'], sources).kind).toBe('none');
   });
 
   test('prose and tooling only: no ctest at all', () => {

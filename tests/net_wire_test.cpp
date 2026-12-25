@@ -477,7 +477,9 @@ TEST_CASE("wire: a connection idle for long serves a request that may be sent tw
     };
     CHECK(ask(Method::post, false) == 1);
     CHECK(ask(Method::post, false) == 2);
-    if (!lol::os::last_heard(client_fd(server.port()))) {
+    const int kept = client_fd(server.port());
+    REQUIRE(kept >= 0);
+    if (!lol::os::last_heard(kept)) {
         SKIP("this kernel does not say when a peer was last heard: no old connection is trusted");
     }
     CHECK(ask(Method::post, true) == 2); // a model call

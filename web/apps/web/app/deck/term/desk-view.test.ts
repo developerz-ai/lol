@@ -231,9 +231,15 @@ describeStage(
       phone.hold('R');
       await it.settle();
       expect(it.asked('session.start')).toEqual([]);
+      const seen: (string | null)[] = [];
+      for (const tab of it.page().all('[role="tab"]')) {
+        Object.assign(tab, { scrollIntoView: () => seen.push(tab.textContent) });
+      }
       await choose('Shell');
       expect(panes()).toEqual([SHELL]);
       expect(it.page().find('[role="separator"]')).toBeNull();
+      // Of many tabs the one in front may lie beyond the edge.
+      expect(seen).toEqual(['Shell']);
     });
   },
   {

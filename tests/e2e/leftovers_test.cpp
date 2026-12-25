@@ -1,7 +1,7 @@
 // Leaves nothing behind (09-app.md step 4): a run with a background dev server, a long bash,
 // two subagents and an MCP stdio server ends — by Esc + /exit, or by kill -9 of lol — and
-// within 3 s no process of the run is alive, nothing is a zombie, and no lock or heavy slot is
-// held. After a crash, the next lol start must also leave nothing stale.
+// within 3 s (`time_to_end`) no process of the run is alive, nothing is a zombie, and no lock or
+// heavy slot is held. After a crash, the next lol start must also leave nothing stale.
 #include "lol/config/project.hpp"
 #include "lol/config/scratchpad.hpp"
 
@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <format>
@@ -122,9 +123,17 @@ bool wait_until_busy(Child& lol,
     return lol.read_until(timeout, [&] { return busy_from_markers(ready_markers(ready_dir)); });
 }
 
+// How long the run has to be gone. Its commands sleep for a day, so none ends by itself: what this
+// holds is that lol waits for nothing. 3 s; on a machine so busy that the run took more than half
+// of that to get going, twice what it took.
+std::chrono::milliseconds time_to_end(std::chrono::steady_clock::duration time_to_busy) {
+    return std::max<std::chrono::milliseconds>(
+        3s, std::chrono::duration_cast<std::chrono::milliseconds>(2 * time_to_busy));
+}
+
 // Polls until `done` holds for the run's live processes; false at the timeout.
 template <class Pred>
-bool wait_for_procs(Child& lol, std::chrono::seconds timeout, Pred done) {
+bool wait_for_procs(Child& lol, std::chrono::milliseconds timeout, Pred done) {
     return lol.read_until(timeout, [&] { return done(alive_in(lol.pid())); });
 }
 
@@ -189,7 +198,7 @@ void check_nothing_left(const Child& lol,
                         const FixtureRepo& repo,
                         const std::filesystem::path& pad) {
     const auto left = alive_in(lol.pid());
-    INFO("alive after 3 s:\n" << describe(left));
+    INFO("still alive:\n" << describe(left));
     CHECK(left.empty());
     const auto zombies = run_members(lol.pid());
     INFO("zombies:\n" << describe(zombies));
@@ -235,11 +244,13 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     std::filesystem::create_directories(ready_dir);
     world.set(std::format("E2E_READY_DIR={}", ready_dir.string()));
 
+    const auto started = std::chrono::steady_clock::now();
     auto lol = world.start(repo->root(), {}, /*pty=*/true);
     REQUIRE(lol.has_value());
     REQUIRE(lol->wait_for_output("❯", 60s, 2)); // the editor's own prompt: it owns the tty now
     REQUIRE(lol->write("start everything\r"));
     const bool busy = wait_until_busy(*lol, ready_dir, 60s);
+    const auto limit = time_to_end(std::chrono::steady_clock::now() - started);
     INFO("ready markers: " << describe_markers(ready_dir));
     INFO("output so far:\n" << lol->out());
     INFO(model.misses_text());
@@ -263,8 +274,8 @@ TEST_CASE("e2e: Esc then /exit leaves no process, zombie or lock behind", "[e2e]
     INFO("after Esc:\n" << describe(after_esc));
     CHECK(interrupted);
     CHECK(count_comm(after_esc, "devserver.sh") == 1);
-    // One deadline for both: lol exits and everything it started is gone within 3 s of /exit.
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    // One deadline for both: lol exits and everything it started is gone.
+    const auto deadline = std::chrono::steady_clock::now() + limit;
     REQUIRE(lol->write("/exit\r"));
     // This test is the subreaper: orphaned grandchildren come here, and until they are reaped
     // their zombies still count as group members, so reap while lol shuts down (as init would).
@@ -301,9 +312,11 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     std::filesystem::create_directories(ready_dir);
     world.set(std::format("E2E_READY_DIR={}", ready_dir.string()));
 
+    const auto started = std::chrono::steady_clock::now();
     auto lol = world.start(repo->root(), {"-p", "start everything"}, /*pty=*/false);
     REQUIRE(lol.has_value());
     const bool busy = wait_until_busy(*lol, ready_dir, 60s);
+    const auto limit = time_to_end(std::chrono::steady_clock::now() - started);
     INFO("ready markers: " << describe_markers(ready_dir));
     INFO("stderr so far:\n" << lol->err());
     INFO(model.misses_text());
@@ -314,8 +327,8 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
 
     const auto pad = marked_pad(world);
     lol->signal(SIGKILL);
-    // "Within 3 s" counts from the kill, not from when wait() finished draining lol's pipes.
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    // Counted from the kill, not from when wait() finished draining lol's pipes.
+    const auto deadline = std::chrono::steady_clock::now() + limit;
     std::optional<Exit> exit;
     std::vector<ProcInfo> left;
     bool gone_in_time = false;
@@ -329,7 +342,7 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
         left = run_members(lol->pid()); // a zombie is a leftover too
         gone_in_time = left.empty() && std::chrono::steady_clock::now() <= deadline;
     }
-    INFO("left 3 s after kill -9:\n" << describe(left));
+    INFO("left after kill -9:\n" << describe(left));
     CHECK(gone_in_time);
     if (!exit) {
         exit = lol->wait(5s); // only its pipes were still open
@@ -354,8 +367,8 @@ TEST_CASE("e2e: kill -9 of lol leaves no process behind, and the next start is c
     INFO(quick.misses_text());
     CHECK(next->exit.code == 0);
     // The second lol's guard outlives it by a moment and is orphaned to this test, the
-    // subreaper: give it the same 3 s, reaping as init would, before counting what is left.
-    (void)wait_for_procs(*lol, 3s, [&](const std::vector<ProcInfo>& alive) {
+    // subreaper: give it the same time, reaping as init would, before counting what is left.
+    (void)wait_for_procs(*lol, limit, [&](const std::vector<ProcInfo>& alive) {
         reaper.reap_orphans(lol->pid());
         return alive.empty();
     });

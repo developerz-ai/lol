@@ -67,6 +67,55 @@ describe('the first moment', () => {
     expect([...host.kept]).toEqual([]);
   });
 
+  test('a first visit has the token with the list, and keeps none of it', async () => {
+    const world = aHub();
+    let asked = 0;
+    const access = { token: 'with the list', expiresAt: Number.MAX_SAFE_INTEGER, notify: 'n' };
+    const { host, welcome } = open({
+      ...world,
+      hub: {
+        ...world.hub,
+        start: async () => ({ me: ADA, relays: [{ ...HOME, access }] }),
+        access: async (relay) => {
+          asked += 1;
+          return world.hub.access(relay);
+        },
+      },
+    });
+    await settle();
+    await welcome({ boxes: [aBox('b1')] });
+    expect(host.socket.last('hello')).toMatchObject({ token: 'with the list' });
+    expect(asked).toBe(0);
+    host.show(false);
+    expect(host.read('lol.deck')).toContain('b1');
+    expect([...host.kept.values()].join()).not.toContain('with the list');
+  });
+
+  test('back at a hub that was away: asked when somebody looks, not at the end of a pause', async () => {
+    const world = aHub();
+    let asked = 0;
+    const { host } = open({
+      ...world,
+      hub: {
+        ...world.hub,
+        start: async () => {
+          asked += 1;
+          throw new RangeError('no network');
+        },
+      },
+    });
+    await settle();
+    expect(asked).toBe(1);
+    host.wake();
+    await settle();
+    expect(asked).toBe(2);
+    // One at a time, and the pause begins anew.
+    await host.pass(14_000);
+    expect(asked).toBe(2);
+    await host.pass(1000);
+    expect(asked).toBe(3);
+  });
+
   test('a hub that is away is asked again; what was kept is there meanwhile', async () => {
     const first = open();
     await settle();

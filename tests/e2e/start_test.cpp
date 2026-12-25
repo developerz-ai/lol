@@ -115,7 +115,7 @@ TEST_CASE("e2e: a line entered just before /exit is there for lol -c", "[e2e]") 
     CHECK(repl.quit());
 }
 
-TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]") {
+TEST_CASE("e2e: a start waits for gh's login until gh has said yes here once", "[e2e]") {
     const auto model = answers(1);
     auto provider = FakeProvider::start(model.responder());
     REQUIRE(provider.has_value());
@@ -133,7 +133,7 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
         auto lol = world.start(repo->root(), {"-p", "hello"}, false);
         REQUIRE(lol.has_value());
         REQUIRE(lol->read_until(60s, [&] { return posts(**provider).size() > before; }));
-        gh.release(); // held, it had no say in the first request; lol waits for its end at the exit
+        gh.release(); // held, it had no say in the first request
         const auto exit = lol->wait(60s);
         INFO(lol->out() << lol->err());
         CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
@@ -148,12 +148,13 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     CHECK(ask()); // gh hangs meanwhile
     CHECK(gh.held());
 
-    // Logged out: that start finds out beside its first request, and the next one offers none,
-    // without waiting either.
+    // Logged out: that start finds out beside its first request, and the next one offers none.
     std::filesystem::remove(ok);
-    (void)ask();
-    gh.hold();
+    CHECK(ask());
     CHECK_FALSE(ask());
+    // A no is asked again and waited for: the user may have logged in since.
+    std::ofstream(ok) << "";
+    CHECK(ask());
 }
 
 TEST_CASE("e2e: a provider key in GITHUB_TOKEN is still gh's login; another one gh never sees",

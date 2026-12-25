@@ -233,10 +233,13 @@ private:
     [[nodiscard]] bool parted(Voice voice, std::string_view first) const;
     // The rows the preview may take: the text above it stays in sight.
     [[nodiscard]] std::size_t preview_most() const;
-    // For a terminal that is not live: lines under what is there, and the prompt again.
+    // For a terminal that is not live: lines under what is there.
     [[nodiscard]] std::expected<void, Error> append(std::span<const std::string> lines);
     // The same with the frame's first `rows`, when they say something new: a count alone does not.
     [[nodiscard]] std::expected<bool, Error> append_frame(std::size_t rows);
+    // The prompt, once nothing was printed for a moment: not after each paragraph.
+    [[nodiscard]] std::expected<void, Error>
+    append_prompt(std::chrono::steady_clock::time_point now);
 
     mutable std::mutex mutex_;
     Sink& sink_;
@@ -255,6 +258,7 @@ private:
     Voice last_ = Voice::plain;      // of the last print
     bool blank_last_ = true;         // it ended in a blank row, or nothing is printed yet
     std::string appended_;           // what append_frame() said last
+    bool prompted_ = false;          // the last row is the prompt's (append_prompt)
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area

@@ -106,6 +106,22 @@ unitTest('the deck is told who one is, and the relays in their order', async () 
   });
 });
 
+unitTest(
+  'each relay of the list comes with its own token, so nobody asks a second time',
+  async () => {
+    const ada = await person('ada');
+    for (const name of ['a', 'b']) await relayAdd.as(ada, { address: `${name}.example.com` });
+    const { relays } = await deckStart.as(ada, {});
+    const keys = await hubKeys();
+    for (const { address, access } of relays) {
+      const nowMs = access.expiresAt - 30 * 60 * 1000;
+      const claims = await verifyJwt(keys, access.token, { iss: hubOrigin, aud: address, nowMs });
+      expect(claims).toMatchObject({ aud: address, sub: `gh:${last}` });
+    }
+    expect(new Set(relays.map(({ access }) => access.token)).size).toBe(2);
+  },
+);
+
 unitTest('a token is for one relay and one hour, and opens nothing at the hub', async () => {
   const ada = await person('ada');
   const { relay, access } = await relayAdd.as(ada, { address: 'https://relay.example.com' });

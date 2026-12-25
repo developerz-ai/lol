@@ -47,8 +47,8 @@ Ask the `ulsp` MCP server before a grep and read loop: `explore` for where somet
 ```bash
 bin/setup                                  # toolchain + bun check, vcpkg bootstrap, bun install (exit 75 + the fix line when a precondition is missing)
 bin/doctor [--prune]                       # after a reboot or a weird failure: toolchain, caches, stale build dirs and worktrees
-bin/dev -v                                 # debug build + run with args
-bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only
+bin/dev -v                                 # builds lol alone (debug) and runs it where you are, with these args
+bin/test [--changed] [ctest args]          # inner loop: debug build (shared ccache, mold), fast tests (-LE slow|e2e|fuzz); --changed = touched modules only (a changed test file: its own cases)
 bin/check <paths>                          # scoped gate: those files + their modules' tests; exit 79 = passed, CI grades the rest
 bin/check                                  # THE gate (queues itself through heavy): public tree, format, scripts, ASan+UBSan+LSan -Werror, tidy, TSan, bench
 bin/check-public-tree [--self-test]        # no private names, secrets or third-party source in the tree (a stage of bin/check)

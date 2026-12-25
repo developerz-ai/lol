@@ -53,7 +53,7 @@ others() {
   echo @others
 }
 
-declare -A was=() fronts=()
+declare -A was=() fronts=() ran=()
 # No process is started for a session that did not change: this runs every few seconds.
 sessions() {
   local m d id meta state queued live code tries bye said last key kind here=' ' shells=()
@@ -88,19 +88,23 @@ sessions() {
   done
   for id in "${!was[@]}"; do
     [[ $here == *" $id "* ]] && continue
-    unset "was[$id]" "fronts[$id]"
+    unset "was[$id]" "fronts[$id]" "ran[$id]"
     printf '{"t":"gone","id":"%s"}\n' "$id"
   done
   ((${#shells[@]} == 0)) || tell_fronts "${shells[@]}"
 }
 
-# One process for all shells together, and none where there is no shell: a folder can only be read
-# off a link, and going there instead would hang with a network drive that is gone.
+# One process for all shells together, and none while they do nothing: a folder can only be read off
+# a link, and going there instead would hang with a network drive that is gone.
 tell_fronts() {
-  local id at front runs json links=()
+  local id at front runs json now links=()
   local -A who=() names=()
   for id in "$@"; do
     front_of "$id" || continue
+    # How long it has run, in nanoseconds: the same number is the same folder.
+    now= && read -r now 2>/dev/null <"/proc/$front/schedstat"
+    [[ $now && ${ran[$id]-} == "$front $now" ]] && continue
+    ran[$id]="$front $now"
     who[$front]=$id names[$id]=null links+=("$front/cwd")
     [[ -z $runs ]] || { to_json "$runs" && names[$id]="\"$json\""; }
   done

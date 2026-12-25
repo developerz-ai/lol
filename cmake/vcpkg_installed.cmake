@@ -1,5 +1,11 @@
+# How vcpkg builds the dependencies, and where to. Included before project(), where the vcpkg
+# toolchain reads both.
+#
+# lol's own triplets, in every build: dev and CI test the SQLite and the OpenSSL that ship, and each
+# package is built once, not a second time at -O0.
+set(VCPKG_OVERLAY_TRIPLETS ${CMAKE_CURRENT_LIST_DIR}/../ci/triplets CACHE STRING "lol's own vcpkg triplets")
+
 # One vcpkg_installed tree per dependency set, shared by every checkout and worktree on the box.
-# Included before project(), where the vcpkg toolchain reads VCPKG_INSTALLED_DIR.
 #
 # A new worktree would otherwise unpack every package from the binary cache into its own
 # build/vcpkg_installed (about 40 s and 1 GB each). The tree is keyed by everything that decides

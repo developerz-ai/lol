@@ -592,11 +592,22 @@ std::expected<void, Error> Screen::print(std::span<const std::string> lines, Voi
 }
 
 std::expected<void, Error> Screen::append(std::span<const std::string> lines) {
-    std::string out = input_active_ ? "\n" : ""; // the prompt's row stays as it is
+    std::string out = std::exchange(prompted_, false) ? "\n" : ""; // its row stays as it is
+    last_paint_.reset();
     for (const auto& line : lines) {
         out += line + "\n";
     }
-    return emit(out + (input_active_ ? options_.prompt_marker : ""));
+    return emit(out);
+}
+
+std::expected<void, Error> Screen::append_prompt(std::chrono::steady_clock::time_point now) {
+    constexpr std::chrono::milliseconds kQuiet{500};
+    last_paint_ = last_paint_.value_or(now); // the first look since something was printed
+    if (!input_active_ || prompted_ || now - *last_paint_ < kQuiet) {
+        return {};
+    }
+    prompted_ = true;
+    return emit(options_.prompt_marker);
 }
 
 std::expected<bool, Error> Screen::append_frame(std::size_t rows) {
@@ -684,7 +695,8 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
         return false;
     }
     if (!options_.live) {
-        return append_frame(held_);
+        auto drawn = append_frame(held_);
+        return drawn ? append_prompt(now).transform([&] { return *drawn; }) : drawn;
     }
     // A frame is worth nothing to a terminal that still has older ones to take.
     if (const auto ready = sink_.caught_up(); !ready || !*ready) {
@@ -725,8 +737,8 @@ std::expected<void, Error> Screen::bell() {
 std::expected<void, Error> Screen::begin_input() {
     const std::scoped_lock lock{mutex_};
     if (!options_.live) {
-        input_active_ = open_;
-        return open_ ? emit(options_.prompt_marker) : std::expected<void, Error>{};
+        input_active_ = true;
+        return {};
     }
     if (auto r = sink_.catch_up(); !r) {
         return r;
@@ -780,7 +792,7 @@ std::expected<void, Error> Screen::give_rows(std::size_t rows) {
 std::expected<void, Error> Screen::end_input() {
     const std::scoped_lock lock{mutex_};
     if (!options_.live) {
-        input_active_ = false;
+        input_active_ = prompted_ = false; // Enter ended its row
         return {};
     }
     resized();

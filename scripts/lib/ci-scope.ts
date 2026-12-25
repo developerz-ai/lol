@@ -4,7 +4,7 @@
 
 import { posix } from 'node:path';
 import { isTooling } from './includes';
-import { isLinted, tidyScope } from './scope';
+import { isLinted, TRIPLETS, tidyScope } from './scope';
 import { breaksWeb, WEB_GATE_FILES } from './web';
 import type { Leg, WebLeg } from './workflow';
 
@@ -24,9 +24,6 @@ const TESTS = /^tests\/|^docs\/(guide\/recipes|idea\/15-contracts|tool-inventory
 /** The release bench's numbers and scripts: the bench leg grades them, no test binary opens one
  * (ci-scope.test.ts reads what they open: the kernel bench's budgets and its self-test). */
 const BENCH = /^bench\/(?!kernels(\.json|_selftest)$)(?!.*\.[ch]pp$)/;
-
-/** Not a script, for all that it is in ci/: how vcpkg builds the packages every test links. */
-const TRIPLETS = /^ci\/triplets\//;
 
 /**
  * The scripts the build legs themselves run (bin/check and what it starts, bin/setup, bin/tidy,

@@ -3,9 +3,12 @@
 
 import { includers, isTooling, moduleOf } from './includes';
 
+/** Not a script, for all that it is in ci/: how vcpkg builds the packages every build links. */
+export const TRIPLETS = /^ci\/triplets\//;
+
 /** A change here reaches every translation unit's checks or flags: tidy everything. */
 const GLOBAL_TIDY_INPUTS =
-  /(^|\/)\.clang-tidy$|^(CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake\/|vcpkg-ports\/)/;
+  /(^|\/)\.clang-tidy$|^(CMakeLists\.txt|CMakePresets\.json|vcpkg\.json|vcpkg-configuration\.json|cmake\/|vcpkg-ports\/|ci\/triplets\/)/;
 
 /** Prose, repo metadata, and web/, whose tests are its own: no C++ test can see it. */
 const INERT = /^(docs\/|web\/|\.claude\/|\.dz\/|\.github\/)|^[^/]*\.md$/;
@@ -112,7 +115,9 @@ export function testScope(
   // A deleted file still names its module (its tests must still pass); it includes nothing.
   const touched = [...changed, ...deleted];
   const unowned = touched.find(
-    (f) => moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f) && !f.startsWith(E2E),
+    (f) =>
+      TRIPLETS.test(f) ||
+      (moduleOf(f) === undefined && !INERT.test(f) && !isTooling(f) && !f.startsWith(E2E)),
   );
   if (unowned !== undefined) return { kind: 'all', because: `${unowned} belongs to no module` };
   const reached = [...touched, ...includers(changed, sources)];

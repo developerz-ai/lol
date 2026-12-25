@@ -307,14 +307,26 @@ TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none 
         screen.set_frame({" status 1s"});
         screen.set_preview(V{"an open line"});
         test::FakeClock clock;
-        CHECK(screen.tick(clock.now) == false);
+        // The prompt comes once nothing was printed for a moment, not after each paragraph.
+        const auto quiet = [&] {
+            CHECK(screen.tick(clock.now) == false);
+            clock.advance(300ms);
+            CHECK(screen.tick(clock.now) == false);
+            CHECK_FALSE(sink.bytes().ends_with("❯ "));
+            clock.advance(300ms);
+            CHECK(screen.tick(clock.now) == false);
+            CHECK(screen.tick(clock.now) == false);
+        };
         REQUIRE(screen.begin_input());
+        quiet();
+        CHECK(sink.bytes() == "banner\n❯ ");
         REQUIRE(screen.end_input());
         REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // the terminal's echo has it already
-        REQUIRE(screen.print(V{"the answer"}, Voice::prose));
         REQUIRE(screen.begin_input());
+        REQUIRE(screen.print(V{"the answer"}, Voice::prose));
         REQUIRE(screen.print(V{"more of it"}, Voice::more));
-        CHECK(sink.bytes() == "banner\n❯ \nthe answer\n❯ \nmore of it\n❯ ");
+        quiet();
+        CHECK(sink.bytes() == "banner\n❯ \nthe answer\nmore of it\n❯ ");
         // A question shows once, not at each second it still waits.
         const auto before = sink.bytes().size();
         for (const int left : {60, 59, 58}) {

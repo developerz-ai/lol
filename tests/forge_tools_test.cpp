@@ -1,5 +1,6 @@
 #include "lol/config/scrub.hpp"
 #include "lol/tools/builtin.hpp"
+#include "lol/tools/executor.hpp"
 #include "lol/tools/forge/ci_logs.hpp"
 #include "lol/tools/forge/common.hpp"
 #include "lol/tools/forge/gh.hpp"
@@ -1549,6 +1550,40 @@ TEST_CASE("pr logs digests every failed job of the PR and saves the full log", "
     CHECK(has(r.content, "full log: " + saved.string()));
     CHECK(std::filesystem::file_size(saved) > 1000);
     CHECK(f.gh.count("actions/jobs/101/logs") == 0); // only failed jobs
+    // Asked again: the log of a job that is over never changes, and GitHub counts each download.
+    CHECK(f.h.call(forge::pr_tool(), {{"action", "logs"}, {"pr", 12}}).content == r.content);
+    CHECK(f.gh.count("actions/jobs/102/logs") == 1);
+}
+
+TEST_CASE("pr logs of several failed jobs shows the errors of each", "[tools][forge]") {
+    // Four long digests were cut to the two ends of them all: the second and the third job's
+    // errors were gone.
+    ForgeHarness f;
+    boost::json::array jobs;
+    for (int j = 0; j < 4; ++j) {
+        jobs.push_back(boost::json::object{
+            {"id", 700 + j}, {"name", std::format("shard {}", j)}, {"conclusion", "failure"}});
+        std::string log;
+        for (int i = 0; i < 2000; ++i) {
+            log +=
+                std::format("step {:04} of a job that prints much on every one of its lines\n", i);
+            log += i % 9 == 0 ? std::format("warning: error {} may be nothing at all\n", i) : "";
+        }
+        log += std::format("src/s{}.cpp:4:1: error: shard {} is broken\n", j, j);
+        log += std::string(200'000, 'm') + "\n"; // a minified script
+        for (int i = 0; i < 200; ++i) {
+            log += std::format("cleaning up {}\n", i);
+        }
+        f.gh.on({std::format("actions/jobs/{}/logs", 700 + j)},
+                {.exit_code = 0, .out = std::move(log), .err = {}});
+    }
+    f.gh.on_json({"actions/runs/4242/jobs"},
+                 boost::json::serialize(boost::json::object{{"total_count", 4}, {"jobs", jobs}}));
+    const auto r = f.h.call(forge::pr_tool(), {{"action", "logs"}, {"run", 4242}});
+    CHECK(r.content.size() < lol::tools::kResultCapBytes);
+    for (int j = 0; j < 4; ++j) {
+        CHECK(has(r.content, std::format("src/s{}.cpp:4:1: error: shard {} is broken", j, j)));
+    }
 }
 
 TEST_CASE("pr logs reads a coloured log, with gh of today and an older one", "[tools][forge]") {

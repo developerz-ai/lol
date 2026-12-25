@@ -30,7 +30,10 @@ async function accessFor(ctx: Ctx, relay: Relay): Promise<Access> {
   return await accessTo({ keys, origin: hubOrigin, holder, relay, now: ctx.now() });
 }
 
-/** The first thing the deck asks. Also what keeps the session's cookie from running out. */
+/**
+ * The first thing the deck asks. Also what keeps the session's cookie from running out. Each relay
+ * comes with its token: a first visit would ask for it next, one more trip before it sees anything.
+ */
 export const deckStart = action({
   input: t.object({}),
   output: t.object({
@@ -40,7 +43,9 @@ export const deckStart = action({
       name: t.string,
       avatar: t.nullable(t.string),
     }),
-    relays: t.array(RelayView),
+    relays: t.array(
+      t.object({ id: t.uuid, name: t.string, address: t.string, access: AccessView }),
+    ),
   }),
   policy,
   rateLimit: SELDOM,
@@ -49,9 +54,16 @@ export const deckStart = action({
     const me = await theAccount(ctx);
     const { githubId, login, name, avatar } = me;
     renewCookies(uidOf(githubId));
+    const [relays, keys] = await Promise.all([relaysOf(me.personId), hubKeys()]);
+    const mine = { keys, origin: hubOrigin, holder: me, now: ctx.now() };
     return {
       me: { uid: uidOf(githubId), login, name, avatar },
-      relays: (await relaysOf(me.personId)).map(viewOf),
+      relays: await Promise.all(
+        relays.map(async (relay) => ({
+          ...viewOf(relay),
+          access: await accessTo({ ...mine, relay }),
+        })),
+      ),
     };
   },
 });

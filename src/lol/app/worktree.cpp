@@ -684,10 +684,10 @@ std::expected<std::vector<std::string>, Error> submodules_due(const Worktree& wt
     return argv;
 }
 
-// What a command that failed said last, or why it did not run.
-template <typename Ran>
-std::string last_words(const std::expected<Ran, std::string>& r, std::size_t max = 2000) {
-    return r ? std::string{trim(tail(r->err.empty() ? r->out : r->err, max))} : r.error();
+// What a command that failed said last.
+std::string last_words(std::string_view out, std::string_view err) {
+    const auto said = trim(tail(err.empty() ? out : err));
+    return said.empty() ? "it said nothing" : std::string{said};
 }
 
 // The update failed: the open fails, and the worktree stays as it is (nothing is removed: another
@@ -845,6 +845,41 @@ Error setup_failed(const fs::path& tree, const SetupCommand& setup, std::string_
             "cd {} && {} -c {}", shell_word(tree.string()), setup.shell, shell_word(setup.line))};
 }
 
+// One thing to run before a worktree is ready to work in.
+struct Step {
+    std::vector<std::string> argv{}; // empty: nothing to run, only to mark
+    std::string_view mark{};         // the file in its git dir that says it is done, for good
+    std::string line{};              // and what stands in it
+    bool heavy = false;              // the project's setup, an install or a build
+};
+
+// What is still to be done, maybe by whoever this start waited for; without a mark = nothing.
+std::expected<Step, Error> next_step(const Prepared& p, const RunCommand& run) {
+    if (p.submodules && !fs::exists(p.git_dir / kSubmodulesDone)) {
+        auto due = submodules_due(p.wt, run);
+        if (!due) {
+            return std::unexpected(due.error());
+        }
+        return Step{.argv = std::move(*due), .mark = kSubmodulesDone, .line = "done"};
+    }
+    if (p.setup && !fs::exists(p.git_dir / kSetupDone)) {
+        return Step{.argv = {p.setup->shell, "-c", p.setup->line},
+                    .mark = kSetupDone,
+                    .line = p.setup->line,
+                    .heavy = true};
+    }
+    return Step{};
+}
+
+// `failed`: why it did, empty = it did not, and is marked.
+std::expected<void, Error> end_step(const Prepared& p, const Step& step, std::string_view failed) {
+    if (failed.empty()) {
+        return append_lines(p.git_dir / step.mark, {}, {step.line});
+    }
+    return std::unexpected(step.heavy && p.setup ? setup_failed(p.wt.path, *p.setup, failed)
+                                                 : submodules_failed(p.wt.path, tail(failed, 300)));
+}
+
 } // namespace
 
 std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
@@ -855,32 +890,26 @@ std::expected<Worktree, Error> ensure_worktree(const fs::path& repo_root,
     if (!prepared) {
         return std::unexpected(std::move(prepared.error()));
     }
-    const auto& tree = prepared->wt.path;
-    const auto& git_dir = prepared->git_dir;
     if (prepared->shared) { // another name never waits: each has a git dir of its own
-        prepared->making = lock_dir(git_dir);
+        prepared->making = lock_dir(prepared->git_dir);
     }
-    if (prepared->submodules && !fs::exists(git_dir / kSubmodulesDone)) {
-        const auto due = submodules_due(prepared->wt, run);
-        if (!due) {
-            return std::unexpected(due.error());
+    for (;;) {
+        const auto step = next_step(*prepared, run);
+        if (!step) {
+            return std::unexpected(step.error());
         }
-        if (!due->empty()) {
-            if (const auto r = setup_run(*due, tree); !r || r->exit != 0) {
-                return std::unexpected(submodules_failed(tree, last_words(r, 300)));
+        if (step->mark.empty()) {
+            break;
+        }
+        std::string why;
+        if (!step->argv.empty()) {
+            if (const auto r = setup_run(step->argv, prepared->wt.path); !r) {
+                why = r.error();
+            } else if (r->exit != 0) {
+                why = last_words(r->out, r->err);
             }
         }
-        if (auto ok = append_lines(git_dir / kSubmodulesDone, {}, {"done"}); !ok) {
-            return std::unexpected(ok.error());
-        }
-    }
-    // Set up once: maybe while this start waited.
-    if (const auto& setup = prepared->setup; setup && !fs::exists(git_dir / kSetupDone)) {
-        const std::array<std::string, 3> argv{setup->shell, "-c", setup->line};
-        if (const auto r = setup_run(argv, tree); !r || r->exit != 0) {
-            return std::unexpected(setup_failed(tree, *setup, last_words(r)));
-        }
-        if (auto ok = append_lines(git_dir / kSetupDone, {}, {setup->line}); !ok) {
+        if (auto ok = end_step(*prepared, *step, why); !ok) {
             return std::unexpected(ok.error());
         }
     }
@@ -984,29 +1013,29 @@ open_locked(const fs::path& root, const std::string& name, const RunCommand& run
                     (root / ".claude" / "worktrees" / name).string()));
 }
 
-template <typename F>
-auto on_pool(const boost::asio::any_io_executor& pool, F f)
-    -> boost::asio::awaitable<std::invoke_result_t<F&>> {
+// One co_spawn for every kind of job: with one of its own, each is some 10 KiB of code.
+boost::asio::awaitable<void> run_on(const boost::asio::any_io_executor& pool,
+                                    std::function<void()> job) {
     namespace asio = boost::asio;
-    co_return co_await asio::co_spawn(
+    co_await asio::co_spawn(
         asio::make_strand(pool),
-        [](F job) -> asio::awaitable<std::invoke_result_t<F&>> { co_return job(); }(std::move(f)),
+        [](std::function<void()> f) -> asio::awaitable<void> {
+            f();
+            co_return;
+        }(std::move(job)),
         asio::use_awaitable);
 }
 
-} // namespace
-
-boost::asio::awaitable<std::expected<tools::CommandOutput, std::string>>
-GitWorktrees::make_ready(std::vector<std::string> argv, fs::path tree) {
-    tools::SpawnSpec spec;
-    spec.argv = std::move(argv);
-    spec.cwd = std::move(tree);
-    spec.env = tools::child_environment(
-        {.strip = secrets_ != nullptr ? secrets_->names() : std::vector<std::string>{}});
-    spec.separate_stderr = true;
-    spec.hooks = hooks_;
-    co_return co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+template <typename F>
+auto on_pool(const boost::asio::any_io_executor& pool, F f)
+    -> boost::asio::awaitable<std::invoke_result_t<F&>> {
+    // Shared with the job: it may outlive the one that waits for it.
+    const auto out = std::make_shared<std::optional<std::invoke_result_t<F&>>>();
+    co_await run_on(pool, [out, job = std::move(f)] { out->emplace(job()); });
+    co_return std::move(**out);
 }
+
+} // namespace
 
 boost::asio::awaitable<std::expected<agent::Worktrees::Lease, std::string>>
 GitWorktrees::open(std::string name) {
@@ -1016,57 +1045,59 @@ GitWorktrees::open(std::string name) {
     if (!opened) {
         co_return std::unexpected(std::move(opened.error()));
     }
-    auto& p = opened->prepared;
-    if (p.shared) {
+    const auto p = std::make_shared<Prepared>(std::move(opened->prepared));
+    if (p->shared) {
         // A `lol -w` or another worker of the same name makes it ready: polled, so no thread waits.
         // Before a heavy slot, as there: with one slot, each would else have what the other waits
         // for.
-        p.making = tools::UniqueFd(::open(p.git_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        p->making = tools::UniqueFd(::open(p->git_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         asio::steady_timer pause(co_await asio::this_coro::executor);
-        while (p.making.get() >= 0 && ::flock(p.making.get(), LOCK_EX | LOCK_NB) != 0 &&
+        while (p->making.get() >= 0 && ::flock(p->making.get(), LOCK_EX | LOCK_NB) != 0 &&
                (errno == EWOULDBLOCK || errno == EINTR)) {
             pause.expires_after(std::chrono::milliseconds{200});
             co_await pause.async_wait(asio::use_awaitable);
         }
     }
-    if (p.submodules && !fs::exists(p.git_dir / kSubmodulesDone)) {
-        auto due = co_await on_pool(blocking_,
-                                    [wt = p.wt, run = run_] { return submodules_due(wt, run); });
-        if (!due) {
-            co_return std::unexpected(flat(due.error()));
+    for (;;) {
+        auto step = co_await on_pool(blocking_, [p, run = run_] { return next_step(*p, run); });
+        if (!step) {
+            co_return std::unexpected(flat(step.error()));
         }
-        if (!due->empty()) {
-            const auto r = co_await make_ready(std::move(*due), p.wt.path);
-            if (!r || r->exit_code != 0) {
-                co_return std::unexpected(flat(submodules_failed(p.wt.path, last_words(r, 300))));
-            }
+        if (step->mark.empty()) {
+            break;
         }
-        if (auto ok = append_lines(p.git_dir / kSubmodulesDone, {}, {"done"}); !ok) {
-            co_return std::unexpected(flat(ok.error()));
-        }
-    }
-    if (p.setup && !fs::exists(p.git_dir / kSetupDone)) { // else set up while this one waited
-        const SetupCommand setup = *p.setup;
-        // The project's setup (an install, a build) is heavy work: it waits for a heavy slot like a
-        // build does, and runs as a child of the io thread, not on a blocked pool thread.
+        // A build waits for a heavy slot like any other, and is a child of the io thread: no thread
+        // of the pool waits for it.
         std::unique_ptr<tools::HeavyLease> slot;
-        if (heavy_ != nullptr) {
+        if (step->heavy && heavy_ != nullptr) {
             auto got = co_await heavy_->acquire(std::format("worktree setup {}", name));
             if (!got) {
                 co_return std::unexpected(std::move(got.error()));
             }
             slot = std::move(*got);
         }
-        std::vector<std::string> argv{setup.shell, "-c", setup.line};
-        const auto r = co_await make_ready(std::move(argv), p.wt.path);
-        if (!r || r->exit_code != 0) {
-            co_return std::unexpected(flat(setup_failed(p.wt.path, setup, last_words(r))));
+        std::string why;
+        if (!step->argv.empty()) {
+            tools::SpawnSpec spec;
+            spec.argv = std::exchange(step->argv, {});
+            spec.cwd = p->wt.path;
+            spec.env = tools::child_environment(
+                {.strip = secrets_ != nullptr ? secrets_->names() : std::vector<std::string>{}});
+            spec.separate_stderr = true;
+            spec.hooks = hooks_;
+            const auto r =
+                co_await tools::run_command(std::move(spec), kSetupOutput, kSetupTimeout);
+            if (!r) {
+                why = r.error();
+            } else if (r->exit_code != 0) {
+                why = last_words(r->out, r->err);
+            }
         }
-        if (auto ok = append_lines(p.git_dir / kSetupDone, {}, {setup.line}); !ok) {
+        if (auto ok = end_step(*p, *step, why); !ok) {
             co_return std::unexpected(flat(ok.error()));
         }
     }
-    co_return agent::Worktrees::Lease{.path = std::move(p.wt.path),
+    co_return agent::Worktrees::Lease{.path = std::move(p->wt.path),
                                       .hold = std::move(opened->live)};
 }
 

@@ -13,6 +13,7 @@
     "boost-url",
     "openssl",
     { "name": "sqlitecpp", "default-features": false, "features": ["sqlite"] },
+    { "name": "sqlite3", "default-features": false, "features": ["json1", "omit-load-extension"] },
     "tomlplusplus",
     "md4c",
     "highway",

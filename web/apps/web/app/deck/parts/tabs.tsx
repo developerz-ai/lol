@@ -3,7 +3,7 @@
 // would end the terminals that run in them. Here the panels are whoever's they were.
 
 import type { JSX } from '@solidjs/web';
-import { For } from 'solid-js';
+import { createEffect, For } from 'solid-js';
 import { tabStep } from './tab-step';
 import styles from './tabs.module.scss';
 
@@ -22,6 +22,13 @@ export interface TabsProps<V extends string> {
 
 export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
   let list: HTMLDivElement | undefined;
+  // A new one is the last, and on a phone that is beyond the edge.
+  createEffect(
+    () => props.items.findIndex((item) => item.value === props.value),
+    (at) => {
+      list?.children[at]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    },
+  );
   const step = (event: KeyboardEvent): void => {
     const at = props.items.findIndex((item) => item.value === props.value);
     const next = tabStep(event.key, at, props.items.length);

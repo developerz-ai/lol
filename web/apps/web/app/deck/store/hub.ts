@@ -5,7 +5,11 @@ import type { Access } from './connection';
 import type { HubRelay } from './types';
 
 export interface Hub {
-  start(): Promise<{ readonly me: Me; readonly relays: readonly HubRelay[] }>;
+  start(): Promise<{
+    readonly me: Me;
+    /** `access`: good for a connection that begins now. */
+    readonly relays: readonly (HubRelay & { readonly access?: Access })[];
+  }>;
   access(relay: string): Promise<Access>;
   /** One that is there already is given back. */
   add(input: {

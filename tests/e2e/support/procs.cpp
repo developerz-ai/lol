@@ -123,16 +123,6 @@ std::vector<ProcInfo> list_processes() {
 }
 #endif
 
-std::vector<ProcInfo> session_members(pid_t sid, pid_t except) {
-    std::vector<ProcInfo> out;
-    for (auto& p : list_processes()) {
-        if (p.sid == sid && p.pid != except) {
-            out.push_back(std::move(p));
-        }
-    }
-    return out;
-}
-
 std::vector<ProcInfo> descendants_of(pid_t root) {
     const auto all = list_processes();
     std::unordered_multimap<pid_t, const ProcInfo*> children;

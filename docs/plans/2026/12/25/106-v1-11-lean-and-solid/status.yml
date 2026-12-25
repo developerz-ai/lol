@@ -4,14 +4,20 @@ status: in_progress
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats"
 owner: developerz-ai
-percent: 5
-current_focus: "round 1: the twenty rows, side by side"
+percent: 60
+current_focus: "round 1 stopped in the middle by a usage limit on 2026-12-25 at 20:25; the tree is a snapshot on draft PR 177, not a finished state"
 slices:
-  - { file: overview.md, status: in_progress, percent: 5 }
-prs: []
-evidence: []
-works: []
-tried_failed: []
+  - { file: overview.md, status: in_progress, percent: 60 }
+prs:
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: draft }
+evidence:
+  - "issue 166: the macOS test waited while nobody read lol's terminal; the old helper is red at the same line with a 5 kB terminal, the new one green; not run on a Mac yet"
+  - "snapshot 2: 474 of 477 end-to-end tests pass (clang-19-e2e, run 51830386900); musl x86_64 17.14 MiB, over the budget of 17 (release run 51830386886)"
+  - "sqlite3 and openssl at -Os: 1.76 MiB less in small static programs; not measured in lol"
+works:
+  - "the draft PR as compile farm: every compiler's errors in 10 minutes"
+tried_failed:
+  - "20 seats before the shared build was green once: a pass of under 3 minutes took over an hour"
 deviations: []
-next_step: "round 1"
+next_step: "1. CI on the newest snapshot. Known red from snapshot 3: src/lol/app/worktree_prune.cpp:168 value_or with a braced list (GCC 14, Clang 19; stops every leg); bench/kernels.cpp:285 still calls the old OutputCapture constructor; scripts/test.test.ts expects `--target lol_tests --`; tidy: agent_hive_test 1515, 1543, 1585, 1631, 2169, app_reaper_test 37, agent_staff_test 775, forge/ci_logs.cpp 425, tools_process_test 364, edit_match.cpp 659; web: deck.test.ts, relay soak.test.ts, early-keys.module.scss 14; e2e: feature_test 46, wiring_test 990, evals_judge_dry_run. 2. ui/repl.cpp and two tests of the up arrow across sessions call ic_history_add_older; four guide pages already describe it: see it work or take them out. 3. The seats finish and report: done are front, site, ci, dx, ship; open are perf, history, ui, judge, report, loop, hive, provider, net, guards (15 failures of its probe being read), files, exec, e2e, deck, relay. 4. Measure the musl binary with the new packages: 16.0 MiB or less. 5. Independent reviews: CI and release security (begun, nothing found yet), spec, memory and races. 6. bin/pr-merge 177, an rc first as release.yml changed, then v1.11.0, the web images, close 166 after a green nightly."
 last_updated: 2026-12-25

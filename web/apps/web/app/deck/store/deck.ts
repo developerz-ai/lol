@@ -141,7 +141,11 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       me.write(kept.me);
       setAll(kept.relays.map((relay) => make(relay, kept)));
     }
+    /** Calls off the next try of a hub that did not answer; `undefined` while none waits. */
+    let hubLater: (() => void) | undefined;
     const begin = async (): Promise<void> => {
+      hubLater?.();
+      hubLater = undefined;
       try {
         const start = await hub.start();
         if (stopped) return;
@@ -163,8 +167,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
               (relay) => relay.id === each.id && relay.address === each.address,
             );
             if (known === undefined) {
-              const made = make(each, mine);
-              made.connection.start();
+              const made = make({ id: each.id, name: each.name, address: each.address }, mine);
+              made.connection.start(each.access === undefined ? {} : { access: each.access });
               return made;
             }
             known.rename(each.name);
@@ -178,7 +182,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         if (stopped || problemOf(error).code === 'signed_out') return;
         // Without the hub there is no new token, but a relay may still be there.
         ready.write(true);
-        host.later(() => void begin(), HUB_AGAIN_MS);
+        hubLater = host.later(() => void begin(), HUB_AGAIN_MS);
       }
     };
     for (const relay of all) relay.connection.start();
@@ -186,6 +190,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
 
     const undo = [
       host.onWake(() => {
+        if (hubLater !== undefined) void begin();
         for (const relay of all) relay.connection.wake();
       }),
       host.onVisible(() => {
@@ -213,6 +218,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       if (stopped) return;
       keepNow();
       stopped = true;
+      hubLater?.();
       for (const each of undo) each();
       for (const relay of all) relay.connection.stop();
       dispose();

@@ -16,6 +16,11 @@
   }
 }
 
+// Only its row: nine of them fit on a phone.
+.shut {
+  padding-block: t.space(1);
+}
+
 .box {
   @include t.column(t.space(2));
 

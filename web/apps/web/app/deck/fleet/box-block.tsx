@@ -46,7 +46,7 @@ export function BoxBlock(props: { readonly id: DeckId }): JSX.Element {
   return (
     <Show when={box()}>
       {(one) => (
-        <li class={styles.block}>
+        <li class={[styles.block, { [styles.shut ?? '']: isShut() }] as string[]}>
           <div class={styles.box}>
             <div class={styles.head}>
               <Show when={!roomy() && sessions().length > 0}>

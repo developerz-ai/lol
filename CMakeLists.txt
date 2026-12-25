@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
-include(cmake/macos.cmake) # before project(): the deployment target and the triplet
-include(cmake/vcpkg_installed.cmake) # before project(): the vcpkg toolchain reads it there
+include(cmake/macos.cmake) # before project(): the deployment target
+include(cmake/vcpkg_installed.cmake) # before project(): the triplets and the packages' tree
 
 # The version is the last release tag's, so a dev build says what it was built after
 # (`<tag>-dev`); a release passes its own with -DLOL_VERSION_STRING. 0.0.0 without tags (a shallow
