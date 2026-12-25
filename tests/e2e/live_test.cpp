@@ -46,7 +46,7 @@ TEST_CASE("e2e: the live view of a run", "[e2e]") {
                 "ETA ~45 min (±15)");
     Repl repl{model};
     const Gate gate{repl.root(), "agent"};
-    repl.start({"LIVE-GOAL build it"});
+    repl.start({"/goal LIVE-GOAL build it"});
     REQUIRE(repl.reaches(gate));
 
     // The flight map and the status line: the stage with the todo's progress, the totals.
@@ -141,7 +141,7 @@ TEST_CASE("e2e: the queue shows under the prompt and ↑ takes the last line bac
     REQUIRE(repl.shows("❯ LINE-TWO")); // the queue's row says LINE-TWO as well
     repl.esc();                        // drop it
     here.open();
-    REQUIRE(repl.shows("judge: met"));
+    REQUIRE(repl.done());
     CHECK(repl.asked_with("LINE-ONE") > 0);
     CHECK(repl.asked_with("LINE-TWO") == 0);
     CHECK(repl.quit());

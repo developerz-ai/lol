@@ -129,6 +129,29 @@ TEST_CASE("app board: stages follow from files and PRs", "[app]") {
     CHECK(r.stages() == "plan* ");
 }
 
+TEST_CASE("app board: a plain line promises nothing: no map, no ETA, no cost to come", "[app]") {
+    Rig r;
+    CHECK(r.board.view({}, std::nullopt).plain); // a frame before the first run begins
+    r.board.begin("rename it", "", {}, {}, /*plain=*/true);
+    r.todo(R"([{"text":"a","status":"in_progress"},{"text":"b"},{"text":"c"},{"text":"d"}])");
+    r.now += 10min;
+    r.edit("src/a.cpp");
+    r.todo(R"([{"text":"a","status":"done"},{"text":"b"},{"text":"c"},{"text":"d"}])");
+    const auto v = r.board.view({.tokens = 12, .cost_usd = 2.0}, std::nullopt);
+    CHECK(v.plain);
+    CHECK(v.stages.empty());
+    CHECK_FALSE(v.eta.has_value());
+    CHECK_FALSE(v.cost.projected_usd.has_value());
+    CHECK((v.done == 1 && v.total == 4)); // what it did is told all the same
+    CHECK(r.board.report("done", {}).changed ==
+          std::vector<std::string>{"src/a.cpp (+2 −1, 1 file)"});
+    r.board.stop();
+    r.board.begin("build it", "goal", {});
+    CHECK_FALSE(r.board.view({}, std::nullopt).plain);
+    r.board.stop(); // and one before the next run, which may be a plain line
+    CHECK(r.board.view({}, std::nullopt).plain);
+}
+
 TEST_CASE("app board: a run that goes on has its PRs before its first tool result", "[app]") {
     Rig r;
     r.facts->begin({}, {{.number = 4, .state = "open"}, {.number = 5, .state = "merged"}});

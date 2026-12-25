@@ -73,7 +73,7 @@ void greet(Window& w, Session& session, std::string_view what) {
     w.out.say(scrubber.scrub(
         std::format("lol · {} · {}{}", session.model(), session.cwd().string(), what)));
     if (session.once("welcome")) {
-        w.out.say("say what you want done, in your own words; /help lists the commands");
+        w.out.say("type what you want; /goal <what> works until it is done; / lists the commands");
     }
     const auto& where = session.repo_root().empty() ? session.cwd() : session.repo_root();
     if (!session.has_instructions() && session.once("init-hint:" + where.string())) {

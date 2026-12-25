@@ -594,12 +594,16 @@ namespace {
 
 constexpr std::string_view kUserLinesHead =
     "The user added while it ran (the newest last; these win over the goal where they differ):\n";
+constexpr std::string_view kThenTypedHead =
+    "The user typed after it, while you worked on it (the newest last; these win where they "
+    "differ):\n";
 
-std::string user_lines_block(const std::vector<std::string>& lines) {
+std::string user_lines_block(const std::vector<std::string>& lines,
+                             std::string_view head = kUserLinesHead) {
     if (lines.empty()) {
         return {};
     }
-    std::string out(kUserLinesHead);
+    std::string out(head);
     for (const auto& line : lines) {
         out += "- ";
         for (const char c : line) { // a pasted block stays one item
@@ -643,7 +647,13 @@ std::string lasting_in(std::string_view text) {
 
 std::string Pins::render() const {
     std::string out;
-    out += user_lines_block(user_lines);
+    if (!rules.empty()) {
+        out += std::format("{}\n\n", rules);
+    }
+    if (!message.empty()) {
+        out += std::format("The user's last message, word for word:\n{}\n", message);
+    }
+    out += user_lines_block(user_lines, message.empty() ? kUserLinesHead : kThenTypedHead);
     if (!goal.empty()) {
         out += std::format("Goal (still in force after compaction):\n{}\n", goal);
     }

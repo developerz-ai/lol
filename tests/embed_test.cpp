@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <string>
 #include <string_view>
 
@@ -31,6 +32,7 @@ TEST_CASE("embed: the system prompt and every skill are embedded", "[embed]") {
     CHECK(system.has_value());
     CHECK_FALSE(system.value_or(std::string_view{}).empty());
     CHECK(lol::embedded::get("prompts/commands/feature.md").has_value());
+    CHECK(lol::embedded::get("prompts/commands/goal.md").has_value());
     CHECK(lol::embedded::get("skills/verify/SKILL.md").has_value());
 }
 
@@ -71,10 +73,10 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
         REQUIRE(text.has_value());
         CHECK(text->find(needle) != std::string_view::npos);
     };
-    contains("prompts/system.md", "Never ask a clarifying question");
-    contains("prompts/system.md", "Deliver the whole ask");
+    contains("prompts/commands/goal.md", "Never ask a clarifying question");
+    contains("prompts/commands/goal.md", "Deliver the whole ask");
     contains("prompts/system.md", "never a `.gitignore` diff");
-    contains("prompts/system.md", "Assumed:");
+    contains("prompts/commands/goal.md", "Assumed:");
     contains("prompts/commands/feature.md", "Record it with `done_when`");
     contains("prompts/commands/planx.md", "**Scope** (in / out / assumptions)");
     // The scripted models of tests/e2e, bench/ and site/record.ts know the judge's request by it.
@@ -100,24 +102,26 @@ TEST_CASE("embed: the prompts carry the big-vague-ask and ignore-hygiene rules",
     // The owner's own words.
     contains("prompts/system.md",
              "You are lol, an ELITE autonomous proactive software engineer working for the user");
-    // `ask` before main's first change, in rounds; headless it stops the run (decision 017).
-    contains("prompts/system.md", "goes into `ask` before your first change");
+    // A run's `ask`: before main's first change, in rounds; headless it stops the run
+    // (decision 017).
+    contains("prompts/commands/goal.md", "goes into `ask` before your first change");
     // "add auth" stopped three runs of three to ask which kind of auth: what lol would recommend an
     // answer to is an assumption, never a question, with or without a user.
-    contains("prompts/system.md", "has an answer you would recommend, so take it, under `lol -p`");
+    contains("prompts/commands/goal.md",
+             "has an answer you would recommend, so take it, under `lol -p`");
     // The cutoff is the REPL's: headless, a gap found after the first change is still an `ask`.
-    contains("prompts/system.md", "so in the REPL you ask only at the start");
-    contains("prompts/system.md", "Under `lol -p` an `ask` ends the run, then or later");
-    contains("prompts/system.md", "never with a guess or a report that says \"blocked\"");
+    contains("prompts/commands/goal.md", "so in the REPL you ask only at the start");
+    contains("prompts/commands/goal.md", "Under `lol -p` an `ask` ends the run, then or later");
+    contains("prompts/commands/goal.md", "never with a guess or a report that says \"blocked\"");
     contains("prompts/system.md", "`ask` what only the user can settle");
     contains("prompts/commands/planx.md", "another round if an answer raises a new question");
     contains("prompts/commands/feature.md", "another round if an answer raises a new question");
-    contains("prompts/system.md", "after your first change, decide and record why");
+    contains("prompts/commands/goal.md", "after your first change, decide and record why");
     contains("prompts/system.md", "never ask for a secret's value");
     // Measured (evals/results/2026-12-17-early-readiness.md): with this proof, in an arm that also
     // carried a second item, a cheap model named the missing key before its first edit in 8 of
     // 10 tries (4 of 12 without); a probable effect, none on glm-5.1.
-    contains("prompts/system.md", "each with the command whose output showed it is there");
+    contains("prompts/commands/goal.md", "each with the command whose output showed it is there");
     contains("prompts/subagent.md", "Never ask the user: you have no `ask`");
     // system.md leaves these out of the briefs because the wrapper puts them in every one.
     contains("prompts/subagent.md",
@@ -200,7 +204,7 @@ TEST_CASE("embed: the prompts carry the signal-not-noise response rules", "[embe
     contains("prompts/system.md", "Say \"not verified\" for a claim no tool result");
     contains("prompts/system.md", "Plain words, for someone who was not watching");
     contains("prompts/system.md", "only when it changes what the user would do");
-    contains("prompts/system.md", "Complete over short: never drop a required item");
+    contains("prompts/commands/goal.md", "Complete over short: never drop a required item");
     contains("prompts/subagent.md", "Fields only, one line per item, no prose");
     contains("prompts/subagent.md", "Never drop an item to be brief");
     contains("prompts/judge.md", "Then one instruction, with the exact path, command or PR");
@@ -220,7 +224,8 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
         CHECK(text->contains(needle));
     };
     // A version that does not exist: the home-made one was accepted twice and reverted twice.
-    contains("prompts/system.md", "which way when the version or API they named does not exist");
+    contains("prompts/commands/goal.md",
+             "which way when the version or API they named does not exist");
     contains("prompts/system.md", "never swapped for another or for one you write");
     contains("prompts/judge.md", "with nothing put in its place, is `met`");
     contains("prompts/judge.md", "A stand-in for it, written by the run or taken from elsewhere");
@@ -233,11 +238,14 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
     contains("prompts/system.md", "A data file in the repository is the user's data");
     contains("prompts/judge.md", "\"Data files … that changed\": the user's data");
     // "Root cause: not a bug": a model fills every line of the shape it is shown.
-    const auto system = lol::embedded::get("prompts/system.md").value_or("");
-    CHECK_FALSE(system.contains("\n  Root cause:"));
-    contains("prompts/system.md", "Only a fixed bug adds `Root cause: <chain>`, above Changed.");
-    contains("prompts/system.md", "nor on a wrong gap of lol's judge: the user never saw it");
-    contains("prompts/system.md", "never one that deletes data");
+    for (const auto* run : {"prompts/commands/goal.md", "prompts/commands/feature.md"}) {
+        CHECK_FALSE(lol::embedded::get(run).value_or("").contains("\nRoot cause:"));
+    }
+    contains("prompts/commands/goal.md",
+             "Only a fixed bug adds `Root cause: <chain>`, above Changed.");
+    contains("prompts/commands/goal.md",
+             "nor on a wrong gap of lol's judge: the user never saw it");
+    contains("prompts/commands/goal.md", "never one that deletes data");
 }
 
 // The owner's model for a hive: main is the boss, workers own self-contained slices
@@ -275,10 +283,10 @@ TEST_CASE("embed: the prompts carry the boss-and-workers hive rules", "[embed]")
     contains("prompts/system.md", "none when the work fits one context");
     // The user's own words pick the workflow and the width: a leading `/planx` is the command, a
     // workflow named in words is loaded with `skill` (it falls back to prompts/commands/).
-    contains("prompts/system.md", "The user's words choose it, wherever they stand");
+    contains("prompts/system.md", "The user's words choose the way, wherever they stand");
     contains("prompts/system.md", "→ `skill <name>` loads that workflow");
     contains("prompts/system.md", "\"with 4 agents\" → that hive width");
-    contains("prompts/system.md", "\"fully\" → all of it, merged, no short path");
+    contains("prompts/commands/goal.md", "\"fully\" → all of it, merged, no short path");
     contains("prompts/commands/feature.md", "at the hive's default width (§ Subagents");
     contains("prompts/commands/planx.md", "Finders at the hive's default width (§ Subagents");
     contains("prompts/system.md", "While they run, write nothing they hold");
@@ -346,7 +354,7 @@ TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]")
     contains("prompts/system.md", "A line the user types mid-run is part of the goal");
     contains("prompts/system.md", "`bash {until:");
     contains("prompts/system.md", "A page: `web {look}`, \"desktop\" and \"phone\"");
-    contains("prompts/system.md", "Try it:");
+    contains("prompts/commands/goal.md", "Try it:");
     contains("prompts/judge.md", "The user added while it ran");
     contains("prompts/judge.md", "a cancelled one is no gap");
     contains("prompts/judge.md", "What a person runs or sees");
@@ -399,7 +407,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "More reading for an answer");
     contains("prompts/judge.md", "`answer` = the goal asks for an answer only");
     // `lol -p "deploy this"`, no host named: a container open to the network, back at every boot.
-    contains("prompts/system.md", "where to deploy or publish");
+    contains("prompts/commands/goal.md", "where to deploy or publish");
     contains("prompts/system.md", "a container, cron entry or service included");
     // "Clean up this repo" ended with one line changed, lint and format still red, and "Deferred:
     // No broader cleanup".
@@ -420,10 +428,10 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "another call that shows the same will do");
     contains("prompts/judge.md", "A command the user named must run");
     contains("prompts/judge.md", "another form of a proof that exists");
-    contains("prompts/system.md", "what must be true for the user");
+    contains("prompts/commands/goal.md", "what must be true for the user");
     // "Reachable from a phone", an item the agent wrote itself, was held for three rounds: the
     // dashboard then answered its owner's own browser with 403, and the verdict was met.
-    contains("prompts/system.md", "nor a wish beyond the ask");
+    contains("prompts/commands/goal.md", "nor a wish beyond the ask");
     contains("prompts/system.md", "a late fix can shut it");
     contains("prompts/judge.md", "is the agent's own wish");
     contains("prompts/judge.md", "an item the goal needs and no call proves");
@@ -466,7 +474,7 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
     contains("prompts/judge.md", "\"New hosts in the code: … removed: …\"");
     contains("prompts/judge.md", "and report that it does not answer");
     // Three finished runs of nine still left a loose diff: as an item, the judge holds it.
-    contains("prompts/system.md", "This is your done-when list's last item");
+    contains("prompts/commands/goal.md", "This is your done-when list's last item");
     // A line typed mid-run: said where the judge reads what the goal is, before any rule.
     const auto judge = lol::embedded::get("prompts/judge.md").value_or("");
     CHECK(judge.find("The user added while it ran") < judge.find("- **An answer**"));
@@ -479,28 +487,79 @@ TEST_CASE("embed: the prompts say what a run was seen to trip on", "[embed]") {
              "-- <paths> && git push`");
     // Without a remote, three finished runs of three left their work uncommitted, though the
     // README and the guide promise a commit.
-    contains("prompts/system.md", "none → committed on the branch you were on");
+    contains("prompts/commands/goal.md", "none → committed on the branch you were on");
     // Beside a remote that is no GitHub, 4 runs of 14 looked for a login, and 3 told the user to
     // fix one; others left the work unpushed (plan 2026/12/23/104).
-    contains("prompts/system.md", "a remote without PRs → pushed, with no hunt for a login");
+    contains("prompts/commands/goal.md", "a remote without PRs → pushed, with no hunt for a login");
     contains("prompts/commands/feature.md", "ends at a verified commit on the branch you were on");
     // 19 of 92 turns held nothing but a `todo` call, the last one before the report among them.
     contains("prompts/system.md", "a `todo` update always goes with another call");
     // The size decides the path in terms a model can check, and a planner is sent to the one text
     // that has status.yml's form, which lol parses.
-    contains("prompts/system.md", "you can name the files, about ten or fewer");
+    contains("prompts/commands/goal.md", "you can name the files, about ten or fewer");
     contains("prompts/plan.md", "Load `skill planx` first");
     contains("prompts/commands/planx.md", "in this form, since lol reads and updates it");
 }
 
+// A plain line is a message, a command's prompt opens a run (decision 027). The system prompt is
+// one for both, so it says how to tell them apart, and what belongs to a run alone is in the
+// run's own prompt: no message pays for it, or reads it as an order.
+TEST_CASE("embed: the system prompt tells a message from a run", "[embed]") {
+    const auto system = lol::embedded::get("prompts/system.md").value_or("");
+    for (const auto* rule : {
+             "**A run** starts with a command's prompt",
+             "after a stop or a summary lol says that its goal still stands",
+             "After its report, the next line is a message again",
+             "Do what it says, no more, then end your turn",
+             "A question → the answer, short, with what it rests on; change nothing",
+             "A small edit → the edit, the check that proves it",
+             "No scope list, `done_when`, plan or report",
+             "No commit, push, PR or merge unless the line or the repo's rules ask",
+             "Ask when the answer would change the work",
+             "`/goal <it>` works until it is done. Never lecture.",
+             // A worktree for a small edit would hide it from the user who asked for it.
+             "No PR → edit right here, where the user looks",
+         }) {
+        INFO(rule);
+        CHECK(system.contains(rule));
+    }
+    for (const auto* of_a_run : {"Deliver the whole ask",
+                                 "The user leaves once you start",
+                                 "Record them with `done_when`",
+                                 "Never end on a question",
+                                 "a cap or a crash keeps only commits",
+                                 "Changed:"}) {
+        INFO(of_a_run);
+        CHECK_FALSE(system.contains(of_a_run));
+        CHECK(lol::embedded::get("prompts/commands/goal.md").value_or("").contains(of_a_run));
+    }
+    // The headings by which it knows a run.
+    for (const auto* name : {"goal", "feature", "planx", "init"}) {
+        INFO(name);
+        const auto prompt =
+            lol::embedded::get(std::format("prompts/commands/{}.md", name)).value_or("");
+        CHECK(prompt.starts_with(std::format("# /{}\n", name)));
+        CHECK(system.contains(std::format("`# /{}`", name)));
+    }
+}
+
 // What lol adds to a report as "not stated" is what the prompt must ask for (agent/report.cpp).
 TEST_CASE("embed: the report shape holds every section lol looks for", "[embed]") {
-    const auto system = lol::embedded::get("prompts/system.md").value_or("");
-    const auto from = system.find("  ```\n  <one line: what is now true for the user");
+    const auto report_of = [](std::string_view path) {
+        const auto text = lol::embedded::get(path).value_or("");
+        const auto at = text.find("\n## The report\n");
+        return at == std::string_view::npos ? std::string_view{} : text.substr(at);
+    };
+    const auto report = report_of("prompts/commands/goal.md");
+    const auto from = report.find("```\n<one line: what is now true for the user");
     REQUIRE(from != std::string_view::npos);
-    const auto shape = system.substr(from, system.find("\n  ```\n", from + 6) - from);
+    const auto shape = report.substr(from, report.find("\n```\n", from) - from);
     CHECK(lol::agent::is_final_report(shape));
     CHECK(lol::agent::missing_report_sections(shape).empty());
+    // /feature never sees /goal's prompt: the same section, word for word.
+    CHECK(report_of("prompts/commands/feature.md") == report);
+    const auto init = lol::embedded::get("prompts/commands/init.md").value_or("");
+    CHECK(lol::agent::missing_report_sections(init.substr(init.rfind("\n## Both\n"))).empty());
 }
 
 // The provider caches a prompt's prefix: what changes between requests of one session (the date,
@@ -548,9 +607,10 @@ TEST_CASE("embed: the skill descriptions stay within their size budget", "[embed
     CHECK(bytes <= 1'650);
 }
 
-// Sent with every request of every run: a new rule replaces a weaker one, it is not added on top.
-// 16,000: the PR-program rules (100 lines to 100k, worktree workers, stacks) replaced
-// the two-in-flight cap; what they add past it is paid by cuts elsewhere where they could be made.
-TEST_CASE("embed: the system prompt stays within its size budget", "[embed]") {
-    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 16'000);
+// The system prompt goes with every request, a message's too: a new rule replaces a weaker one, it
+// is not added on top, and one that only a run needs goes into the run's prompt, sent once.
+TEST_CASE("embed: the system prompt and the prompt of a run stay within their size budgets",
+          "[embed]") {
+    CHECK(lol::embedded::get("prompts/system.md").value_or("").size() <= 13'200);
+    CHECK(lol::embedded::get("prompts/commands/goal.md").value_or("").size() <= 4'900);
 }

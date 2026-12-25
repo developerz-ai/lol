@@ -43,7 +43,10 @@ namespace {
 
 constexpr auto kModel = "claude-soak-1";
 constexpr int kSpeed = 2000;
-constexpr int kWindow = 50'000; // tokens: compacts every few steps
+// Tokens: compacts every few steps. At 50k what a summary leaves, pins and all, is just past the
+// share of the threshold (kAfterCompactPercent) over which tool output goes too: few summaries
+// follow then.
+constexpr int kWindow = 56'000;
 constexpr std::string_view kGoal = "SOAK-GOAL: run every step once";
 constexpr std::string_view kDoneWhen = "every step is in log.txt";
 constexpr std::string_view kTodo = "TODO-ITEM that a summary forgets";
@@ -648,7 +651,7 @@ TEST_CASE("e2e: one ask, three typed lines, two compactions, four workers, an ou
     program.root(repl.root());
     repl.world().set(std::format("LOL_TEST_CLOCK_SPEED={}", kSpeed)); // the outage's backoff
     repl.start({"-m", kModel});
-    repl.type(kAsk);
+    repl.type(std::format("/goal {}", kAsk));
     REQUIRE(repl.reaches(program.typing()));
     repl.type(kAdd);
     repl.type(kBan);

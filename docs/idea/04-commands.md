@@ -2,8 +2,17 @@
 
 Prompts live in `prompts/commands/*.md`, embedded in the binary. lol's own commands are **never overridden**: `/feature`, `/planx`, `/goal` and `/init` are always the built-in. A repo's own `.claude/commands/feature.md` or `planx.md` (any command file named like one of lol's commands, housekeeping included) is reached as `/lfeature`, `/lplanx`, `l` for local, and gets lol's doctrine footer (`/lfeature` and `/lgoal` are judged). `/init` does not write them: the repo's gate goes in `CLAUDE.md`, which the built-in reads.
 
-## A plain goal: no command needed
-Type the goal, no slash. lol sizes it and runs the whole thing in one go:
+## A plain line: a message
+Text without a command is what it is in any coding agent: lol answers it, or does what it says, and stops when the model ends its turn ([decision 027](../decisions/027-plain-line-is-a-message.md)).
+- No judge, no done-when list, no plan, no agents for what one context holds. It commits, pushes or opens a PR when the line or the repo's own rules ask for it.
+- How the work is done is the same as in a run: it reads before it writes, finds the cause, runs the check that proves the change, and keeps its hands off your data and your uncommitted work.
+- It may ask at any time, in words or with a screen of picks. A question at the end of a reply is answered by your next line.
+- Esc stops it; what you type next is the next message. It is never taken up by itself, at `lol -c` neither.
+- While a run (`/goal`, `/feature`) works or is paused, a plain line belongs to that run.
+- `lol "<text>"` opens the prompt with such a line. **`lol -p "<text>"` is a goal**, as nobody is there to say "go on".
+
+## `/goal <text>` — one line to done
+lol sizes it and runs the whole thing in one go:
 | Size | What lol does |
 |---|---|
 | small (one PR, about ten files or fewer that it can name) | does it directly, the `/feature` way, no plan dir, no agents |
@@ -14,7 +23,7 @@ Type the goal, no slash. lol sizes it and runs the whole thing in one go:
 | a question ("why is X slow?") | answers it with evidence; changes nothing unless the words ask for a change |
 **The lazy path is the designed path.** Real asks are one terse, big, vague line ("add auth", "make the tests fast", "clean up this repo"). lol never asks what it means, only, before its first change, what nobody but the dev can settle (as many rounds as the answers raise; without a user at the keyboard it stops with exit 4 instead, [decision 017](../decisions/017-ask-at-the-start.md)), and then says they can leave it: it explores first (CLAUDE.md, README, docs, tests, CI, open issues, TODOs, `git log`), writes the inferred scope, the assumptions and done-when for the **whole** ask, picks the reasonable default for every gap, decomposes into path-disjoint slices (a hive when there are several), and reports the assumptions in the final report (`Assumed:`). One merged slice of a big ask is not done.
 
-This is `/goal`, built in: the judge keeps it going until done ([03](03-agent-loop.md)). `/goal <text>` is accepted as an alias for muscle memory and behaves exactly like the plain text. The commands are overrides: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
+The judge keeps it going until done ([03](03-agent-loop.md)). The other commands choose the path themselves: `/planx` = only the plan (to review or hand off), `/feature` = skip planning, `/init` and `/resume` as below.
 
 ## `/planx <goal>` — plan only
 Writes a plan another agent (or a later `/feature`) executes with no other context. No source edits.
@@ -38,7 +47,7 @@ docs/plans/<YYYY>/<MM>/<DD>/<1NN>-<slug>/     1NN: highest committed that day + 
 - Skip for a one-file fix: say so and do nothing.
 
 ## `/feature <goal>` — idea to merged, never stops early
-`/feature` = Claude Code's `/feature` + `/goal`. There is no separate `/goal`.
+A `/goal` that starts at the build: no sizing, no plan of its own.
 
 1. **Explore, then restate**: read the repo first, then restate the goal in one line, write scope + assumptions, and a **done-when** list for the whole ask that the judge will check (verifiable: a command, a test, a URL, a merged PR). Never a question about scope.
 2. **Work the plan**: a plan dir (from `/planx`) already carries the preflight, the decisions and the slices; `/feature` executes it and resumes from `status.yml` `next_step`. A bare idea → a few-line inline plan, then go. A 1-minute re-check that the plan's preflight still holds; anything broken since → fixed by the agent.
@@ -91,7 +100,7 @@ Sessions are kept per repo, latest 4 ([07](07-storage.md)). `/resume` (or `lol -
 Planned: progress, PRs and the plan's name per row.
 Pick by number (`/resume 1`, `lol -r 1`), arrows + Enter, or `lol -c` for the newest. `lol --resume=id:83` takes exactly that session, which a script or a printed command needs: the other two mean another one as soon as something else runs here.
 - Restores the full history (compacted as stored, pictures left out), the model and the todo list (every item's status, PR, reason and needs). An open PR is re-read with `pr {}`; background commands ended with the lol that ran them.
-- **An unfinished `/feature` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. The same holds for a plain goal. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
+- **An unfinished `/feature` or `/goal` continues by itself**: goal, done-when list and the judge's last gaps are re-injected; the run re-checks the workspace (`git status`, `pr {}`, `status.yml`) before acting, since the world may have moved (distrust the paperwork); then the loop runs until done. No "continue" needed. A plain line that was cut off is not taken up: the conversation is there, and lol waits for you. Two cases wait for a line instead: a run you paused with Esc, and one that a cap (`--max-cost`, `--max-turns`) stopped. A plain line then goes on with the same goal, and is added to it (the judge reads the goal, not the conversation); `/goal`, another command or a skill replaces it.
 - **The last report of a run is about all of it**, however often it stopped: the files changed, tokens, cost, checks, time at work (not the hours it lay stopped) and PRs of every lol that worked on it.
   - *The same run*: it goes on by itself, or a plain line is added to it. *A new one*: whatever is asked once it is done, and `/goal`, a command or a skill at any time. A new run counts from zero, in the same session too. A run on background news beside an open one counts for that one.
   - *Tokens and cost* are the sum of the session's `usage` rows since the run began, so a `kill -9` loses no reply that was billed. *Files* and *checks* are what the agents' calls reported, kept with the run ([07](07-storage.md)), and not what git sees changed since its start: in a dirty tree, or after a pull, that would name the work of others. A check from before a stop shows as `not known whether it still holds`, until it is run again.

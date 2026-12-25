@@ -200,8 +200,9 @@ PostOffice::send(std::string_view from, std::string_view to, std::string_view te
 std::string render_mail(const Mail& mail) {
     auto out = std::format("<lol-reminder>✉ from {}: {}</lol-reminder>", mail.from, mail.text);
     if (mail.from == "user" && !mail.note) {
-        out += "\n<lol-reminder>The user typed that line while you worked: it is part of the goal "
-               "now, goes on your todo list and gets a one-line answer.</lol-reminder>";
+        out += "\n<lol-reminder>The user typed that line while you worked: it is part of what they "
+               "ask for now, goes on your todo list if you keep one, and gets a one-line "
+               "answer.</lol-reminder>";
     }
     return out;
 }

@@ -50,7 +50,9 @@ TEST_CASE("e2e: the todo list by PR shows when it is made, whole on /status, and
 
     repl.mark();
     repl.type("/status");
-    REQUIRE(repl.shows("✗ csv: not asked")); // every item, the finished PRs' too
+    // Its last line: an update read only in part counts as after a mark set in the middle of it.
+    REQUIRE(repl.shows(" idle · "));
+    CHECK(repl.since().contains("✗ csv: not asked")); // every item, the finished PRs' too
     CHECK(repl.since().contains("  ✓ schema"));
 
     repl.mark();

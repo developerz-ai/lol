@@ -5,8 +5,8 @@ Small on purpose. If it needs a manual, it's wrong.
 ## Binary
 ```
 lol                         REPL in this dir (resumes nothing; new session)
-lol "fix the flaky test"    REPL, first prompt sent
-lol -p "…"                  headless: run to done, print the final report, exit 0/1
+lol "why is it slow?"       REPL, first line sent: a message, or a command (`"/goal …"`)
+lol -p "…"                  headless: a goal, run to done (as /goal), print the final report, exit 0/1
 lol -c                      continue the last session in this dir
 lol -r [n]                   resume a session kept here (the week's, then the latest 4; a number after -r is always an index); no number: the only one opens directly, several open the picker (with -p, several exit 2 and list them); same as /resume
 lol --resume=id:<n>          resume exactly session <n>, whatever ran since: how a stopped run names itself
@@ -33,12 +33,14 @@ One word alone that is a typo from a subcommand, or what other CLIs call one (`h
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
 
 ## In the REPL
+A line without a command is a message: lol answers it, or does what it says, and the turn is over ([04](04-commands.md) § A plain line).
 | Command | Does |
 |---|---|
+| `/goal <text>` | sizes it, asks only at the start, and works until the judge confirms ([04](04-commands.md)) |
 | `/planx <goal>` | plan only → `docs/plans/YYYY/MM/DD/1NN-slug/` ([04](04-commands.md)) |
-| `/feature <goal>` | build to done, loops until the judge confirms ([04](04-commands.md)) |
+| `/feature <goal>` | the same, straight to the build and the merged PR ([04](04-commands.md)) |
 | `/init [idea]` | set up a repo for agents: new or existing ([04](04-commands.md)) |
-| `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/feature` continues its loop ([04](04-commands.md)) |
+| `/resume [n]` | back into a session kept here (the week's, then the latest 4); an unfinished `/goal` or `/feature` goes on by itself ([04](04-commands.md)) |
 | `/model [ref]` | pick whose accounts (of every profile), then the model; typing searches every model (or name one: `/model opus`); becomes the persistent default for main; the other roles are staffed around it unless `LOL_AUTO_STAFF=0` ([04](04-commands.md)) |
 | `/effort [level]` | how much main and the workers think, also in the run in flight: `off`, `low`, `medium`, `high`, or `auto` for lol's own pick; alone a slider; until lol exits ([04](04-commands.md)) |
 | `/<name>` | any command found in the repo's `.claude/commands`, `.opencode/command`, skills |
@@ -53,7 +55,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | Enter while the agent runs | **queues** the message; delivered at the next tool boundary ([06](06-worktrees-and-queues.md)) |
 | ↑ / ↓ | on an empty prompt ↑ takes back a message that still waits; else ↑ in the first row walks to the older lines you entered, ↓ in the last one back to your draft. Inside a text of several rows they move the cursor ([10](10-ui.md) § Implementation) |
 | Ctrl-R | search the lines you entered |
-| Esc | interrupt the current step and **pause** the run: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
+| Esc | stop the current step. A plain line ends there, and your next one is the next message. A run (`/goal`, `/feature`, …) is **paused**: goal, done-when list and the judge's gaps stay. Nothing goes to a model until you type. The next plain line continues the run: the agent sees "interrupted by user" and your line, and replans. A line already queued is taken at once. A command that starts a run (`/goal`, `/feature`, `/planx`, `/init`, `/<name>`) replaces the paused one. With no run working, Esc stops the subagents a failed one left behind and pauses that run, and it ends a `/compact` |
 | Ctrl-C | with text typed: clears it. On an empty prompt: interrupts a working run like Esc, and a second press within 2 s quits (the session is saved continuously) |
 | Ctrl-D | on an empty prompt: quit |
 | `@path` | attach a file (relative to the repo root); the path ends at a space, and Tab offers no name with one; anything that is no file there stays a plain word |
@@ -61,7 +63,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it |
 
 ## Output
-Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). Final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.
+Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). A plain line ends with its answer. A run's final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.
 
 ## Install and first run
 ```

@@ -2066,9 +2066,9 @@ class Terminal:
 
 def on_a_terminal(lol: str, case: Case, slot: str, provider: Provider, work: Path,
                   env: dict) -> tuple[dict | None, dict]:
-    """The same in the REPL, where the user types a line while the run works: headless() has no
-    one to type it. The verdict is the one lol prints: a reply it refuses (cut off, no JSON) is
-    none. Only its gaps are the reply's own words, for the report."""
+    """The same in the REPL, as a /goal, where the user types a line while the run works:
+    headless() has no one to type it. The verdict is the one lol prints: a reply it refuses
+    (cut off, no JSON) is none. Only its gaps are the reply's own words, for the report."""
     assert case.added is not None
     step, line = case.added
     terminal = Terminal()
@@ -2080,8 +2080,8 @@ def on_a_terminal(lol: str, case: Case, slot: str, provider: Provider, work: Pat
     provider.on_step[slot] = reach
     try:
         proc = subprocess.Popen(
-            [lol, "-m", "env.openai/scripted", "--max-turns", "12", case.ask], cwd=work,
-            env=env | {"TERM": "xterm-256color"}, stdin=terminal.tty, stdout=terminal.tty,
+            [lol, "-m", "env.openai/scripted", "--max-turns", "12", f"/goal {case.ask}"],
+            cwd=work, env=env | {"TERM": "xterm-256color"}, stdin=terminal.tty, stdout=terminal.tty,
             stderr=terminal.tty, start_new_session=True)
         try:
             deadline = time.monotonic() + CASE_TIMEOUT

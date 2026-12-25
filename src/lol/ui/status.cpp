@@ -160,7 +160,9 @@ std::string status_row(const RunView& run,
     std::vector<Field> fields;
     add(fields, models_text(run), 6);
     add(fields, show::duration(run.elapsed), 4);
-    add(fields, "ETA " + show::eta(run.eta, run.eta_range), 1, Fact::eta);
+    if (!run.plain) {
+        add(fields, "ETA " + show::eta(run.eta, run.eta_range), 1, Fact::eta);
+    }
     add(fields, prs_text(run), 2, Fact::prs);
     if (run.total > 0) {
         add(fields, std::format("{}/{} done", run.done, run.total), 3);

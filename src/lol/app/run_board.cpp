@@ -51,7 +51,8 @@ RunBoard::RunBoard(std::shared_ptr<const RunFacts> facts, Price price, Window wi
 void RunBoard::begin(std::string goal,
                      std::string_view command,
                      const Ledger::Totals& spent,
-                     Earlier earlier) {
+                     Earlier earlier,
+                     bool plain) {
     const std::scoped_lock lock(mutex_);
     // A background agent still at work goes on into this run, which counts what it uses from here.
     std::vector<Agent> live;
@@ -66,6 +67,7 @@ void RunBoard::begin(std::string goal,
     run_ = Run{};
     run_.goal = std::move(goal);
     run_.command = command;
+    run_.plain = plain;
     run_.before = spent;
     run_.earlier = std::move(earlier);
     before_pause_ = {};
@@ -235,9 +237,12 @@ std::uint64_t RunBoard::subs_tokens_locked() const {
 }
 
 // Every stage follows from something that happened: a file written, a PR opened or merged. A run
-// that changed nothing (a question) has no map.
+// that changed nothing (a question) has no map, nor has a plain line: nobody said that it ships.
 std::vector<ui::Stage> RunBoard::stages_locked() const {
     using S = ui::StageState;
+    if (run_.plain) {
+        return {};
+    }
     const bool planx = run_.command == "planx";
     const auto plan = facts_->plan();
     // /feature is given its plan: what it writes there is not planning.
@@ -300,7 +305,9 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     const auto [done, total] = progress_locked();
     v.done = done;
     v.total = total;
-    if (const auto eta = run_.eta.left(total - done, v.elapsed)) {
+    // A frame drawn before begin() promises nothing either: what starts may be a plain line.
+    v.plain = run_.plain || !since_;
+    if (const auto eta = run_.eta.left(total - done, v.elapsed); eta && !run_.plain) {
         v.eta = eta->left;
         v.eta_range = eta->range;
     }
@@ -311,7 +318,7 @@ ui::RunView RunBoard::view(const Ledger::Totals& spent, std::optional<std::int64
     v.tokens_subs = subs_tokens_locked();
     v.cost.usd = spent.cost_usd;
     v.cost.estimated = spent.estimated;
-    if (spent.cost_usd && total > 0) {
+    if (spent.cost_usd && total > 0 && !run_.plain) {
         // This run's own money: what the session spent before it is not part of its pace.
         const auto before = run_.before.cost_usd.value_or(0.0);
         run_.projection.update(*spent.cost_usd - before, static_cast<double>(done) / total);

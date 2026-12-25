@@ -101,7 +101,7 @@ TEST_CASE("e2e: a run that outlives a kill -9 reports what was billed and change
                                      {Say{report("BUILT")}}});
     Repl repl{model};
     const Gate here{repl.root(), "held"};
-    repl.start({"make two files"});
+    repl.start({"/goal make two files"});
     REQUIRE(repl.reaches(here));
     repl.kill();
     std::filesystem::remove(here.reached());
@@ -176,7 +176,7 @@ TEST_CASE("e2e: news between two halves of a run costs its report neither of the
     model.agent("AGENT-A", {{Call{"a0", "bash", gate.bash()}}, {Say{"A-REPORT"}}});
     Repl repl{model};
     const Gate here{repl.root(), "agent"};
-    repl.start({"make two files"});
+    repl.start({"/goal make two files"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(here));
     repl.mark();
@@ -210,7 +210,7 @@ TEST_CASE("e2e: what a line typed into a run on news did is in the open run's re
     Repl repl{model};
     const Gate agent_here{repl.root(), "agent"};
     const Gate news_here{repl.root(), "news"};
-    repl.start({"make two files"});
+    repl.start({"/goal make two files"});
     REQUIRE(repl.shows("no such thing"));
     REQUIRE(repl.reaches(agent_here));
     repl.mark();

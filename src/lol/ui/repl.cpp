@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lol::ui {
@@ -26,8 +27,12 @@ namespace {
 std::atomic<bool> g_repl_live{false}; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 constexpr long kCtrlC = 3;
+constexpr long kTab = 9;
 constexpr long kEnter = 13;
+constexpr long kCtrlN = 14;
 constexpr long kCtrlO = 15;
+constexpr long kCtrlP = 16;
+constexpr long kCtrlR = 18;
 constexpr long kCtrlS = 19;
 constexpr long kCtrlT = 20;
 constexpr long kEsc = 27;
@@ -124,11 +129,14 @@ void add_paths(std::vector<Completion>& out,
 
 } // namespace
 
-Input classify(std::string_view line, std::span<const std::string> agents) {
+Input classify(std::string_view line,
+               std::span<const std::string> agents,
+               std::span<const Command> commands) {
     const auto body = trim(line);
     if (body.starts_with('/')) {
         const auto [word, rest] = split_word(body.substr(1));
-        if (!word.empty() && std::ranges::all_of(word, command_char)) {
+        if ((!word.empty() && std::ranges::all_of(word, command_char)) ||
+            std::ranges::contains(commands, word, &Command::name)) {
             return {
                 .kind = Input::Kind::command, .name = std::string{word}, .text = std::string{rest}};
         }
@@ -164,31 +172,6 @@ bool can_edit(const char* term) noexcept {
 
 std::vector<Completion> complete(std::string_view before_cursor, const CompletionSource& source) {
     std::vector<Completion> out;
-    const auto lead = trim_left(before_cursor);
-    if (lead.starts_with('/') && lead.find_first_of(" \t") == std::string_view::npos) {
-        const auto prefix = lead.substr(1);
-        auto commands = source.commands;
-        std::ranges::sort(commands);
-        for (const auto& c : commands) {
-            if (c.starts_with(prefix) && out.size() < kMaxCompletions) {
-                out.push_back({"/" + c + " ", "/" + c, lead.size()});
-            }
-        }
-        return out;
-    }
-    if (lead.starts_with('/')) {
-        const auto end = lead.find_first_of(" \t"); // there is one, see above
-        const auto typed = trim_left(lead.substr(end));
-        if (const auto known = source.arguments.find(lead.substr(1, end - 1));
-            known != source.arguments.end()) {
-            for (const auto& word : known->second) {
-                if (word.starts_with(typed)) {
-                    out.push_back({word, word, typed.size()});
-                }
-            }
-            return out;
-        }
-    }
     const auto space = before_cursor.find_last_of(" \t\n");
     const auto token =
         space == std::string_view::npos ? before_cursor : before_cursor.substr(space + 1);
@@ -276,6 +259,7 @@ ic_key_action_t key_hook(long key, const char* input, void* arg) {
     case Repl::KeyAction::replace:
         ic_set_input(repl->replacement().c_str());
         return IC_KEY_HANDLED;
+    case Repl::KeyAction::enter:
     case Repl::KeyAction::quit:
         return IC_KEY_STOP;
     }
@@ -351,6 +335,7 @@ std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
     if (input != typed_) { // it is called for every redraw
         typed_ = input;
         handler_.typing(input);
+        list_ = typing_ ? fitting(input) : CommandList{};
     }
     const auto room = screen_.editor_draws(input, rows);
     if (!room) {
@@ -360,8 +345,17 @@ std::size_t Repl::on_draw(std::string_view input, std::size_t rows) {
     return room.value_or(rows);
 }
 
+CommandList Repl::fitting(std::string_view input) const {
+    const std::scoped_lock lock{mutex_};
+    return {input, source_.commands};
+}
+
 void Repl::on_drawn(std::size_t rows, Cell cursor) {
-    if (auto r = screen_.editor_drew(rows, cursor); !r) {
+    auto r = screen_.editor_drew(rows, cursor);
+    if (r) {
+        r = screen_.set_list(list_);
+    }
+    if (!r) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
     }
@@ -372,6 +366,7 @@ void Repl::on_cursor(std::size_t row) {
 }
 
 const std::string& Repl::on_paste(std::string_view bytes, std::string_view input) {
+    typing_ = false;
     pasted_ = clean_paste(bytes);
     if (!shows_whole(pasted_) || !screen_.fits_input(std::string{input} + pasted_)) {
         pasted_ = pastes_.keep(std::move(pasted_));
@@ -398,11 +393,53 @@ void Repl::note(std::string_view text) {
     }
 }
 
+// What a key does with the list under the prompt; nullopt: it is not for the list.
+std::optional<Repl::KeyAction> Repl::on_list_key(long key, std::string_view input) {
+    if (list_.empty()) {
+        if (key == kTab) { // for a line that came whole it opens now
+            list_ = fitting(input);
+        }
+        return list_.empty() ? std::nullopt : std::optional{KeyAction::handled};
+    }
+    if (!screen_.shows_list()) {
+        return std::nullopt; // nobody sees what they would take
+    }
+    switch (key) {
+    case kUp:
+        list_.up();
+        return KeyAction::handled;
+    case kDown:
+        list_.down();
+        return KeyAction::handled;
+    case kTab:
+        replacement_ = list_.completed();
+        return KeyAction::replace;
+    case kEnter:
+        if (list_.line() == input) {
+            return std::nullopt; // typed in full
+        }
+        replacement_ = list_.needs_more() ? list_.completed() : list_.line();
+        return list_.needs_more() ? KeyAction::replace : KeyAction::enter;
+    default:
+        return std::nullopt;
+    }
+}
+
 Repl::KeyAction
 Repl::on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now) {
     const bool empty = trim(input).empty() && input.find('\n') == std::string_view::npos;
     if (const auto picks = picks_key(key); picks && input.empty() && handler_.pick(*picks)) {
         return KeyAction::handled;
+    }
+    if (const auto done = on_list_key(key, input)) {
+        typing_ = true;
+        entered_ = *done == KeyAction::enter;
+        return *done;
+    }
+    // What these put on the prompt comes whole, from the history or the queue.
+    typing_ = key != kUp && key != kDown && key != kCtrlP && key != kCtrlN && key != kCtrlR;
+    if (!typing_) {
+        list_ = {};
     }
     switch (key) {
     case kEsc:
@@ -478,10 +515,15 @@ std::expected<void, Error> Repl::run() {
         char* raw = ic_readline("");
         mode.reset();
         // Without its editor isocline has no text for an empty line either.
-        const bool closed =
-            raw == nullptr && (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
-        const std::string line = raw == nullptr ? "" : raw;
+        const bool entered = std::exchange(entered_, false);
+        const bool closed = !entered && raw == nullptr &&
+                            (editing || std::feof(stdin) != 0 || std::ferror(stdin) != 0);
+        const std::string line = entered ? replacement_ : raw == nullptr ? "" : raw;
         ic_free(raw);
+        if (entered) {
+            ic_history_add(line.c_str()); // the editor did not see it whole
+        }
+        list_ = {};
         if (auto r = screen_.end_input(); !r) {
             return r;
         }
@@ -498,13 +540,11 @@ std::expected<void, Error> Repl::run() {
             continue; // Ctrl-C cleared the text
         }
         quit_armed_.reset();
-        std::vector<std::string> agents;
-        {
-            const std::scoped_lock lock{mutex_};
-            agents = source_.agents;
-        }
         // A paste shown as its mark is never a command, whatever it starts with.
-        auto input = classify(line, agents);
+        auto input = [&] {
+            const std::scoped_lock lock{mutex_};
+            return classify(line, source_.agents, source_.commands);
+        }();
         // A shell runs the text itself; a model is told which of it was pasted.
         input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
                                                       : pastes_.expand_marked(input.text);

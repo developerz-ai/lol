@@ -14,6 +14,14 @@ provider::Message user_message(std::string text) {
     return m;
 }
 
+void add_user_text(provider::Messages& history, std::string text) {
+    if (!history.empty() && history.back().role == provider::Role::user) {
+        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
+    } else {
+        history.push_back(user_message(std::move(text)));
+    }
+}
+
 std::vector<const provider::ToolCall*> tool_calls_of(const provider::Message& message) {
     std::vector<const provider::ToolCall*> out;
     for (const auto& part : message.parts) {

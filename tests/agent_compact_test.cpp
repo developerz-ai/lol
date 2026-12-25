@@ -690,6 +690,20 @@ TEST_CASE("pins: forty compactions keep goal, done-when, gaps and todo list word
     }
 }
 
+TEST_CASE("pins: a judged run gets its rules back before its goal", "[agent][compact]") {
+    const Pins pins{.goal = "THE-GOAL", .rules = "# /goal\n\nTHE-RULES"};
+    CHECK(pins.render() ==
+          "# /goal\n\nTHE-RULES\n\nGoal (still in force after compaction):\nTHE-GOAL\n");
+}
+
+TEST_CASE("pins: a conversation keeps the line at work, which is no goal", "[agent][compact]") {
+    const Pins pins{.user_lines = {"in German"}, .message = "THE-LINE"};
+    CHECK_FALSE(pins.empty());
+    CHECK(pins.render() ==
+          "The user's last message, word for word:\nTHE-LINE\nThe user typed after it, while you "
+          "worked on it (the newest last; these win where they differ):\n- in German\n");
+}
+
 TEST_CASE("pins: a todo list without a goal is kept as well", "[agent][compact]") {
     CHECK(Pins{}.empty());
     const Pins pins{.todo = {{.text = "only this"}}};

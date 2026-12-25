@@ -197,7 +197,7 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
         outcome.ends_run = true;
         co_return outcome;
     }
-    if (work_begun_()) {
+    if (mode_ == AskMode::screen && work_begun_()) {
         const std::scoped_lock lock(mutex_);
         // A compaction may have dropped the earlier answers: they come again.
         co_return reply(call,
@@ -209,15 +209,18 @@ boost::asio::awaitable<CallOutcome> Asking::answer(provider::ToolCall call) {
                         true,
                         false);
     }
-    auto decided = co_await asker_->ask(std::move(*questions));
+    auto decided = co_await asker_->ask(std::move(*questions), mode_ == AskMode::any_time);
     for (auto& d : decided) {
         d.question = scrub_(d.question);
         d.answer = scrub_(d.answer);
     }
     asker_->decided(decided);
     tell(decided);
-    auto text = told(decided) + "Another round only if an answer raises a new question, before "
-                                "your first change; after it, decide yourself.";
+    auto text = told(decided);
+    if (mode_ == AskMode::screen) {
+        text += "Another round only if an answer raises a new question, before your first change; "
+                "after it, decide yourself.";
+    }
     const std::scoped_lock lock(mutex_);
     decisions_.insert(decisions_.end(), decided.begin(), decided.end());
     co_return reply(call, std::move(text), false, false);
@@ -227,11 +230,11 @@ LocalTool Asking::tool() {
     LocalTool tool;
     tool.def.name = "ask";
     tool.def.description =
-        "Ask the user for what you cannot do without them (a key, an account, where to deploy), "
-        "cannot undo (money, data) or cannot recommend an answer to (pure taste); never scope, "
-        "design or approval. In the REPL only before your first change, and a "
-        "screen takes the first options after 60 s; with nobody there (-p), at any time, and the "
-        "run stops for the answers.";
+        "Ask the user. In a message: at any time, when the answer would change the work. In a run: "
+        "only before your first change (the first options are taken after 60 s), and only what you "
+        "cannot do without them (a key, an account, where to deploy), cannot undo (money, data) or "
+        "cannot recommend (pure taste); never scope, design or approval. With nobody there (-p) "
+        "the run stops for the answers.";
     tool.def.schema = ask_schema();
     tool.run = [this](const provider::ToolCall& call, const CallContext& /*ctx*/) {
         return answer(call);

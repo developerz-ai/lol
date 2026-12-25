@@ -33,7 +33,11 @@ expand(const imports::CommandDef& d, std::string_view args, Shell& sh, const fs:
         root);
 }
 
+constexpr std::string_view kGoalMd =
+    "# /goal\n\nA run.\n\n## Request\n{{args}}\n\nUsually one line.\n\n## Until it is done\n- "
+    "Ship.\n\n## The report\nEnd with it:\nChanged:\n";
 constexpr std::array kEntries{
+    lol::embedded::Entry{"prompts/commands/goal.md", kGoalMd},
     lol::embedded::Entry{"prompts/commands/feature.md", "FEATURE {{args}}"},
     lol::embedded::Entry{"prompts/commands/planx.md", "PLAN {{args}} in {{scratch_dir}}"},
     lol::embedded::Entry{"prompts/commands/init.md", "INIT {{args}} {{scratch_dir}}"},
@@ -59,10 +63,10 @@ prep(const Invocation& inv, const imports::CommandCatalog& cat, Shell& sh, const
 
 } // namespace
 
-TEST_CASE("parse: plain goal, lol commands, housekeeping, repo, unknown", "[agent][commands]") {
+TEST_CASE("parse: a plain line, lol commands, housekeeping, repo, unknown", "[agent][commands]") {
     imports::CommandCatalog cat;
     cat.commands.push_back(md("fix-ci", "fix"));
-    CHECK(parse_input("  add a dashboard  ", cat).kind == K::goal);
+    CHECK(parse_input("  add a dashboard  ", cat).kind == K::plain);
     CHECK(parse_input("add a dashboard", cat).args == "add a dashboard");
     auto goal = parse_input("/goal ship it", cat);
     CHECK(goal.kind == K::goal);
@@ -82,11 +86,12 @@ TEST_CASE("parse: plain goal, lol commands, housekeeping, repo, unknown", "[agen
     CHECK(unknown.name == "nope");
 }
 
-TEST_CASE("prepare: empty goal and non-prompts are errors", "[agent][commands]") {
+TEST_CASE("prepare: an empty goal or line and non-prompts are errors", "[agent][commands]") {
     imports::CommandCatalog cat;
     FakeShell sh;
     TempDir d;
     CHECK_FALSE(prep(parse_input("/goal", cat), cat, sh, d.path()));
+    CHECK_FALSE(prep(parse_input("  ", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/compact", cat), cat, sh, d.path()));
     CHECK_FALSE(prep(parse_input("/model x", cat), cat, sh, d.path()));
 }
@@ -130,7 +135,7 @@ TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]"
     CHECK(attach_files("what is @src/a.txt's use", d.path())->contains("ALPHA"));
     imports::CommandCatalog cat;
     FakeShell sh;
-    const auto goal = prep(parse_input("explain @src/a.txt", cat), cat, sh, d.path());
+    const auto goal = prep(parse_input("/goal explain @src/a.txt", cat), cat, sh, d.path());
     REQUIRE(goal);
     CHECK(goal->prompt.contains("ALPHA"));
     CHECK(goal->goal == "explain @src/a.txt"); // the judge reads the goal, not the file
@@ -139,7 +144,23 @@ TEST_CASE("attach_files: @path brings the file along, once", "[agent][commands]"
     CHECK(feature->prompt.contains("ALPHA"));
 }
 
-TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[agent][commands]") {
+TEST_CASE("prepare: a plain line goes as it was typed, with its files, and nobody judges it",
+          "[agent][commands]") {
+    const imports::CommandCatalog cat;
+    FakeShell sh;
+    TempDir d;
+    const auto line = prep(parse_input("why is it slow?", cat), cat, sh, d.path());
+    REQUIRE(line);
+    CHECK(line->prompt == "why is it slow?");
+    CHECK_FALSE(line->judged);
+    d.write("a.txt", "ALPHA");
+    const auto with_file = prep(parse_input("explain @a.txt", cat), cat, sh, d.path());
+    REQUIRE(with_file);
+    CHECK(with_file->prompt == "explain @a.txt\n\n<file path=\"a.txt\">\nALPHA\n</file>");
+    CHECK_FALSE(with_file->judged);
+}
+
+TEST_CASE("prepare: built-in commands render, /feature and /goal are judged", "[agent][commands]") {
     imports::CommandCatalog cat;
     FakeShell sh;
     TempDir d;
@@ -152,10 +173,46 @@ TEST_CASE("prepare: built-in commands render, /feature and goals are judged", "[
     REQUIRE(p);
     CHECK(p->prompt == "PLAN caching in tmp/lol");
     CHECK_FALSE(p->judged);
-    auto g = prep(parse_input("why is it slow?", cat), cat, sh, d.path());
+    auto g = prep(parse_input("/goal why is it slow?", cat), cat, sh, d.path());
     REQUIRE(g);
     CHECK(g->judged);
-    CHECK(g->prompt == "why is it slow?");
+    CHECK(g->prompt.starts_with("# /goal\n\nA run.\n\n## Request\nwhy is it slow?\n"));
+    CHECK(g->goal == "why is it slow?"); // the judge holds it to the words, not to the prompt
+}
+
+TEST_CASE("prepare: lol's own runs and a repo's version of one are held, any other is a message",
+          "[agent][commands]") {
+    imports::CommandCatalog cat;
+    for (const char* name : {"serve", "lgoal", "lfeature", "lplanx", "linit", "land"}) {
+        cat.commands.push_back(md(name, "Do it."));
+    }
+    FakeShell sh;
+    const TempDir d;
+    for (const std::string_view run :
+         {"/goal x", "/feature x", "/planx x", "/lgoal", "/lfeature", "/lplanx", "/linit"}) {
+        INFO(run);
+        const auto p = prep(parse_input(run, cat), cat, sh, d.path());
+        CHECK((p && p->run));
+    }
+    for (const std::string_view message : {"why?", "/serve", "/land"}) {
+        INFO(message);
+        const auto p = prep(parse_input(message, cat), cat, sh, d.path());
+        CHECK((p && !p->run));
+    }
+}
+
+TEST_CASE("run_rules: goal.md without its request, the same each time", "[agent][commands]") {
+    CHECK(run_rules(lol::prompt::Library(kEntries)) ==
+          "# /goal\n\nA run.\n\n## Until it is done\n- Ship.\n\n## The report\nEnd with "
+          "it:\nChanged:");
+    const auto real = run_rules(lol::prompt::Library::builtin());
+    CHECK(real.starts_with("# /goal\n"));
+    CHECK(real.contains("## Before the first change\n"));
+    CHECK(real.contains("## Until it is done\n"));
+    CHECK(real.contains("Next:"));
+    CHECK_FALSE(real.contains("{{")); // it is never rendered
+    CHECK_FALSE(real.contains("## Request"));
+    CHECK(real == run_rules(lol::prompt::Library::builtin()));
 }
 
 TEST_CASE("prepare: a repo feature.md is /lfeature, gets the footer, and /feature stays lol's",
@@ -172,8 +229,10 @@ TEST_CASE("prepare: a repo feature.md is /lfeature, gets the footer, and /featur
     auto f = prep(parse_input("/lfeature add retries", cat), cat, sh, d.path());
     REQUIRE(f);
     CHECK(f->prompt.starts_with(
-        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: questions go through "
-        "`ask`, before your first change"));
+        "Repo feature: add retries. Gate: bun run verify.\n\n---\nlol: this is a run: "));
+    CHECK(f->prompt.contains("Questions go through `ask`, before your first change"));
+    // The shape of the report is goal.md's own: the system prompt has none.
+    CHECK(f->prompt.contains("\n\n## The report\nEnd with it:\nChanged:\n\nRecord the done-when"));
     // Recorded after a look at the repo, not before it: a list made blind is a wrong list.
     CHECK(f->prompt.find("once you have looked at the repo, before the first change") !=
           std::string::npos);
@@ -361,13 +420,13 @@ TEST_CASE("expand: an @ref to a file an earlier span creates is included", "[age
     CHECK(out == " See <file path=\"report.txt\">\nok\n</file> and @absent.txt");
 }
 
-TEST_CASE("parse: a goal that starts with a path is a goal, not an unknown command",
+TEST_CASE("parse: a line that starts with a path is a line, not an unknown command",
           "[agent][commands]") {
     imports::CommandCatalog cat;
     const auto inv = parse_input("/home/me/app/src/main.cpp crashes on start; fix it", cat);
-    CHECK(inv.kind == Invocation::Kind::goal);
+    CHECK(inv.kind == Invocation::Kind::plain);
     CHECK(inv.args == "/home/me/app/src/main.cpp crashes on start; fix it");
-    CHECK(parse_input("/main.cpp crashes", cat).kind == Invocation::Kind::goal);
+    CHECK(parse_input("/main.cpp crashes", cat).kind == Invocation::Kind::plain);
     CHECK(parse_input("/nosuch thing", cat).kind == Invocation::Kind::unknown);
 }
 
@@ -392,5 +451,5 @@ TEST_CASE("parse: a known command or skill with a dot in its name is that, not a
     CHECK(inv.name == "release.v2");
     CHECK(inv.args == "now");
     CHECK(parse_input("/lint.fast", cat, &skills).kind == Invocation::Kind::skill);
-    CHECK(parse_input("/main.cpp crashes", cat, &skills).kind == Invocation::Kind::goal);
+    CHECK(parse_input("/main.cpp crashes", cat, &skills).kind == Invocation::Kind::plain);
 }

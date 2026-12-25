@@ -24,3 +24,6 @@ Make this directory a repo where agents thrive. Detect the case, then do it full
 5. A single-command gate: name the existing one, or add `bin/check` wrapping the repo's real lint + typecheck + test.
 6. Change no behaviour. Hygiene fixes you notice go in the report's Next (or a separate PR), not the init.
 7. Ship: branch `chore/agent-setup`, commit, PR + merge on green when the repo uses PRs; else commit. Report which existing doc claims were false.
+
+## Both
+Nobody is there once you start: a question goes into `ask` before your first change; everything else you decide, and say under Assumed. End with a report, a line each, since it is all they read: what is now true, `Changed:`, `Verified:` (command → result), `Assumed:`, `Deferred:`, `Next:` ("none" where there is nothing).

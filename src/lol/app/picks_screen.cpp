@@ -28,11 +28,12 @@ std::chrono::seconds patience() {
 // it by throwing.
 class PicksScreen::Shown {
 public:
-    Shown(PicksScreen& screen, std::vector<ui::Pick> picks) : screen_(screen) {
+    Shown(PicksScreen& screen, std::vector<ui::Pick> picks, bool waits) : screen_(screen) {
         {
             const std::scoped_lock lock(screen_.mutex_);
             screen_.form_.emplace(std::move(picks));
             screen_.begun_ = screen_.typing_;
+            screen_.waits_ = waits;
             screen_.wait_again_locked();
         }
         screen_.deps_.changed();
@@ -55,7 +56,8 @@ public:
     [[nodiscard]] std::optional<std::vector<ui::Pick>> settled() const {
         const std::scoped_lock lock(screen_.mutex_);
         const auto& form = screen_.form_;
-        if (!form || (!form->accepted() && std::chrono::steady_clock::now() < screen_.until_)) {
+        const auto& until = screen_.until_;
+        if (!form || (!form->accepted() && (!until || std::chrono::steady_clock::now() < *until))) {
             return std::nullopt;
         }
         return form->picks();
@@ -66,18 +68,18 @@ private:
 };
 
 void PicksScreen::wait_again_locked() {
-    until_ = std::chrono::steady_clock::now() + patience();
+    until_ = waits_ ? std::nullopt : std::optional{std::chrono::steady_clock::now() + patience()};
 }
 
 boost::asio::awaitable<std::vector<agent::Decision>>
-PicksScreen::ask(std::vector<agent::Question> questions) {
+PicksScreen::ask(std::vector<agent::Question> questions, bool waits) {
     std::vector<ui::Pick> picks;
     for (const auto& q : questions) {
         picks.push_back(
             {.question = deps_.clean(q.text), .options = {}, .why = deps_.clean(q.why)});
         std::ranges::transform(q.options, std::back_inserter(picks.back().options), deps_.clean);
     }
-    const Shown shown(*this, std::move(picks));
+    const Shown shown(*this, std::move(picks), waits);
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
     for (;;) {
         if (const auto settled = shown.settled()) {
@@ -141,8 +143,9 @@ std::vector<std::string> PicksScreen::render(std::size_t width, const ui::Style&
     if (!form_) {
         return {};
     }
-    const auto left =
-        std::chrono::ceil<std::chrono::seconds>(until_ - std::chrono::steady_clock::now());
+    const auto left = until_.transform([](auto until) {
+        return std::chrono::ceil<std::chrono::seconds>(until - std::chrono::steady_clock::now());
+    });
     return form_->render(width, left, style);
 }
 

@@ -11,8 +11,9 @@
 #include <string_view>
 #include <vector>
 
-// `ask` (contracts § 3, 10-ui § Up-front picks, decision 017): main's one way to ask the user, in
-// as many rounds as it takes before its first change. With nobody at the keyboard it ends the run.
+// `ask` (contracts § 3, 10-ui § Up-front picks, decisions 017 and 027): main's one way to ask the
+// user, in as many rounds as it takes: in a run before its first change, in a plain line at any
+// time. With nobody at the keyboard it ends the run.
 namespace lol::agent {
 
 struct Question {
@@ -48,25 +49,28 @@ public:
     Asker& operator=(Asker&&) = delete;
     virtual ~Asker() = default;
 
-    // One decision per question, in order. Ends by itself when nobody answers.
-    virtual boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions) = 0;
+    // One decision per question, in order. `waits`: for as long as the user takes; else it ends by
+    // itself with the first options when nobody answers.
+    virtual boost::asio::awaitable<std::vector<Decision>> ask(std::vector<Question> questions,
+                                                              bool waits) = 0;
     // What the run goes by, answered or not, for its report.
     virtual void decided(const std::vector<Decision>& decisions) = 0;
 };
 
 // Who answers `ask` in this run.
 enum class AskMode : std::uint8_t {
-    screen, // the user is at the keyboard: asked on the screen, until main's first change
-    stop,   // nobody is (-p, --json, a woken run): the questions end the run, whenever they come
+    screen,   // a run with the user at the keyboard: on the screen, until main's first change
+    any_time, // a message: on the screen, whatever main did before, until the user answers
+    stop,     // nobody is there (-p, --json, a woken run): the questions end the run, always
 };
 
 // The state of `ask` in one run. Any thread.
 class Asking {
 public:
-    // `asker`: where `screen` asks; unused by `stop`. `earlier`: the picks this run had before it
-    // stopped. `work_begun`: main's first change came, so the start phase is over. `scrub` takes
-    // keys out of questions and answers. `heard` gets each answer that is the user's own, the
-    // earlier ones too.
+    // `asker`: the screen; unused by `stop`. `earlier`: the picks this run had before it stopped.
+    // `work_begun`: main's first change came, so a run's start phase is over. `scrub` takes keys
+    // out of questions and answers. `heard` gets each answer that is the user's own, the earlier
+    // ones too.
     Asking(Asker* asker,
            AskMode mode,
            std::vector<Decision> earlier,

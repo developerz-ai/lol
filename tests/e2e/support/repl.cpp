@@ -139,7 +139,15 @@ void Repl::look() {
 }
 
 void Repl::mark() {
-    look();
+    // Not in the middle of an update of the screen: the rest of it would count as new.
+    (void)reads_until(1s, [&] {
+        look();
+        const std::string_view out = child().out();
+        const auto begun = out.rfind("\x1b[?2026h");
+        const auto ended = out.rfind("\x1b[?2026l");
+        return begun == std::string_view::npos ||
+               (ended != std::string_view::npos && ended > begun);
+    });
     mark_ = child().out().size();
     seen_mark_ = terminal_->seen().size();
 }

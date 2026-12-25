@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { writeDemos } from "./demo-svg";
 import { bare, cut, type Recording, type Sample, type Screen } from "./run";
 
-const ASK = "add discount codes to the checkout";
+const ASK = "/goal add discount codes to the checkout";
 const ROOT = join(import.meta.dir, "..");
 
 type Call = [name: string, input: object, red?: "red"]; // red: this one fails, as the script wants
@@ -237,7 +237,8 @@ async function record(lol: string, cols: number): Promise<Screen> {
       }
     };
     await until(/─\n[^\n]*❯/, 10);
-    for (const key of ASK) {
+    // The list under `/` shows once: a frame of it per letter is a third of the page.
+    for (const key of ASK.match(/^\/|(?<=^\/)\w+ |./gu) ?? []) {
       tmux("send-keys", "-l", key);
       await Bun.sleep(45);
       look();

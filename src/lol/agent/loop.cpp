@@ -229,15 +229,6 @@ std::string in_one(const std::vector<std::string>& lines) {
     return text;
 }
 
-// A user's turn. After an Esc mid-stream the last message is an unanswered one: extended.
-void add_user_text(provider::Messages& history, std::string text) {
-    if (!history.empty() && history.back().role == provider::Role::user) {
-        history.edit(history.size() - 1).parts.emplace_back(provider::Text{"\n\n" + text});
-    } else {
-        history.push_back(user_message(std::move(text)));
-    }
-}
-
 // Text on the message a request ends with: the next tool result, or the user turn.
 void tell(provider::Messages& history, const std::string& text) {
     if (history.empty() || history.back().role == provider::Role::assistant) {
@@ -1738,10 +1729,10 @@ asio::awaitable<TurnEnd> Agent::take_turns(Report& report) {
                                                std::accumulate(spec_.cut_waits.begin(),
                                                                spec_.cut_waits.end(),
                                                                std::chrono::milliseconds{})));
-                why.message +=
-                    spec_.role == "main"
-                        ? ": `lol -c` goes on from here, after `/model` with another model"
-                        : "";
+                if (spec_.role == "main") {
+                    why.message +=
+                        std::format(": {}, after `/model` with another model", spec_.go_on);
+                }
             }
             co_return TurnEnd{TurnEnd::Status::failed, std::move(why.message), why.cause};
         }

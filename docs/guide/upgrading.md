@@ -16,6 +16,14 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.7 to 1.8
+Your config, your sessions and your repos' `.claude/` are kept.
+
+- **A plain line is a message now**, as in Claude Code or Codex: lol answers it or does it, and stops. No judge reads it, nothing is committed or opened as a pull request unless you say so, and it may ask you something at any time.
+- **`/goal <what>` is what a plain line was**: it works until a judge finds it done, through to the merge, and goes on by itself after a crash. `/feature` is as before. If you relied on plain words for that, put `/goal` before them, also in `lol "/goal …"`.
+- **`lol -p`, `--json` and the GitHub action are unchanged**: exit 0 still means done and verified.
+- **`/` shows the commands** as you type, with what each one does.
+
 ## From 1.6 to 1.7
 Your config, your sessions and your repos' `.claude/` are kept.
 

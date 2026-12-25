@@ -124,6 +124,12 @@ TEST_CASE("ui status: nothing known yet shows ? and no money", "[ui]") {
     CHECK(flight_map(run, 100, Style{}).empty()); // no stages, no flight map
 }
 
+TEST_CASE("ui status: a plain line has no ETA, not even an unknown one", "[ui]") {
+    const RunView line{.goal = "what is here?", .plain = true, .tokens = 12'000};
+    CHECK_FALSE(status_line(line, 200, Style{}).contains("ETA"));
+    CHECK(status_line(RunView{.goal = "a run"}, 200, Style{}).contains("ETA ?"));
+}
+
 TEST_CASE("ui status: golden rows at 200/100/60/30 columns, plain and coloured", "[ui]") {
     const auto run = sample_run();
     test::check_golden("status_plain", all_widths(run, Style{}));

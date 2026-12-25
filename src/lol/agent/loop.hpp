@@ -64,6 +64,8 @@ struct AgentSpec {
     // The session's id: with the name, the prompt-cache key (`<session>:<name>`), so two sessions,
     // or two agents of one, never share a cache entry.
     std::string session{};
+    // What the user can do when a failed main has to end its turn: nothing goes on with a message.
+    std::string_view go_on = "`lol -c` goes on from here";
     // What its spawner chose (`task {thinking}`); unset = the default by tier and role (02).
     std::optional<provider::Reasoning> thinking{};
     // With its background agents at work, a step that only asks git how the tree stands, the third

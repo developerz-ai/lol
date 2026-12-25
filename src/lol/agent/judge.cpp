@@ -9,6 +9,7 @@
 #include "lol/agent/loop.hpp"
 #include "lol/agent/user_work.hpp"
 #include "lol/guards/guards.hpp"
+#include "lol/prompt/library.hpp"
 #include "lol/prompt/render.hpp"
 
 #include <boost/json.hpp>
@@ -1945,12 +1946,16 @@ std::string not_proven(const std::vector<std::string>& gaps) {
 std::string said_before(const provider::Messages& history) {
     constexpr std::size_t kAll = 6000;
     constexpr std::size_t kEach = 1500;
+    const auto prompts = prompt::Library::builtin();
     std::vector<std::string> newest;
     std::size_t size = 0;
     for (const auto& message : history | std::views::reverse) {
-        const auto all = provider::text_of(message);
-        const auto text = trim(all);
         const bool user = message.role == provider::Role::user;
+        auto all = provider::text_of(message);
+        if (user) { // a command's prompt alone is longer than what is shown of a message
+            all = without_prompts(std::move(all), prompts);
+        }
+        const auto text = trim(all);
         if (text.empty() || (!user && message.role != provider::Role::assistant)) {
             continue;
         }

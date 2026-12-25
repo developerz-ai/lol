@@ -108,14 +108,17 @@ struct Launch {
     std::optional<termios> terminal{};
 };
 
-// The outcome of one judged or plain run, mapped to lol's exit codes (contracts § 13).
+// How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).
 struct Outcome {
     Exit exit = Exit::done;
     std::string report;
     // Of a run that was cut short: what stands below what lol measured of it. A reader wants to
     // know first how far it came, then whether the work is safe.
     std::string below{};
-    bool paused = false; // Esc ended the step: the next plain line goes on with the same run
+    bool paused = false; // Esc stopped a run: the next plain line goes on with it
+    // Esc stopped a plain line: that is over, and the next one is the next message (decision 027).
+    bool interrupted = false;
+    bool not_proven = false; // over for good, and the judge never called it met
     // Only a person can fix it (payment, a refused key, a file it cannot read), and what it is.
     std::string blocked{};
     std::vector<agent::Question> asked{}; // Exit::input: what the run stopped to ask
@@ -141,15 +144,17 @@ public:
     Session& operator=(Session&&) = delete;
     ~Session();
 
-    // One line of input (a goal, `/feature …`, `/planx …`): prepares it and drives the agent
+    // One line of input (a message, `/goal …`, `/planx …`): prepares it and drives the agent
     // to the end (judged runs to a verdict). Blocks the calling thread, never an io thread.
-    // A plain line while a run is unfinished() goes on with that run, its goal unchanged;
-    // `/goal`, any other command and a skill replace it.
+    // A plain line while a run is unfinished() goes on with that run, its goal unchanged; `/goal`,
+    // any other command and a skill replace it. Else it is a message, over however it ends; in a
+    // headless run a goal, as nobody is there to say "go on" (decision 027).
     [[nodiscard]] Outcome run_line(const std::string& line);
     // The same for what is no command, whatever it starts with: a pasted log can start with a path.
     [[nodiscard]] Outcome run_text(const std::string& text);
 
-    // The run in progress, or the one that Esc, an error, a cap or a crash left. Any thread.
+    // The run in progress, or the one that Esc, an error, a cap or a crash left; never a plain
+    // line. Any thread.
     [[nodiscard]] std::optional<Unfinished> unfinished() const;
 
     // Where the runs may ask the user (the REPL); nullptr = nowhere, so an `ask` ends the run
@@ -418,18 +423,26 @@ private:
     struct Work {
         std::string prompt;
         Unfinished run;
-        bool wake = false; // run_wake(): never takes the place of an unfinished run
+        bool wake = false;  // run_wake(): never takes the place of an unfinished run
+        bool plain = false; // a plain line: no run, so nothing of it is left to go on with
     };
 
     [[nodiscard]] Outcome run(Work work);
     // What every run checks before anything is prepared; an Outcome = do not start.
     [[nodiscard]] std::optional<Outcome> refuse_run();
     [[nodiscard]] Outcome run_input(const std::string& line,
-                                    const agent::Invocation& invocation,
+                                    agent::Invocation invocation,
                                     const agent::imports::CommandCatalog& commands);
     // The ref a command file's `model:` names, else the main model and a notice.
     [[nodiscard]] std::string command_model(const std::string& named);
     void set_unfinished(std::optional<Unfinished> run);
+    // The plain line at work, for lol.db; empty once it is over.
+    void set_message(std::string line);
+    // The plain line is over; when something cut it off, the conversation says so.
+    void end_message(std::optional<CutOff> by);
+    // How a judged run is done, when the conversation holds it no more: an older lol had it in the
+    // system prompt, and its summaries have none. Else empty.
+    [[nodiscard]] std::string lost_rules(const Unfinished& run) const;
     // Marks where the bill of a run that starts now begins.
     void begin_bill(SoFar& run);
     [[nodiscard]] Earlier earlier_of(const SoFar& run);
@@ -665,7 +678,10 @@ private:
     // judge's evidence counts from. Complete before the run changes anything; `run` is untouched
     // when it throws.
     boost::asio::awaitable<agent::EvidenceCollector::Start>
-    record_start(Unfinished& run, std::shared_ptr<PendingGate> gate, GateBefore& before);
+    record_start(Unfinished& run,
+                 std::shared_ptr<const guards::UserWork> last,
+                 std::shared_ptr<PendingGate> gate,
+                 GateBefore& before);
 
     // A headless run gives up on a hung git soon; a person at the REPL can press Esc.
     [[nodiscard]] ProcessShell& run_shell() {
@@ -676,6 +692,8 @@ private:
     [[nodiscard]] bool others_may_write() const;
     // What bash must not lose; null when the user asked for a removal.
     [[nodiscard]] std::shared_ptr<const guards::UserWork> user_work() const;
+    // The last record itself; null before the first.
+    [[nodiscard]] std::shared_ptr<const guards::UserWork> recorded_work() const;
     // With the tools, as of now.
     void share_user_work(guards::UserWork work);
 
@@ -737,8 +755,9 @@ private:
     std::function<void()> stop_compacting_; // set while compact_now() waits
     agent::Agent* agent_ = nullptr;
     std::optional<Unfinished> unfinished_; // guarded by agent_mutex_
-    // Of the current request, kept between two: background agents still work then. Guarded by
-    // agent_mutex_.
+    std::string message_;                  // set_message()'s; guarded by agent_mutex_
+    // Of the current request, kept between two, where background agents still work, and stored: the
+    // next plain line goes on with it. Guarded by agent_mutex_.
     std::shared_ptr<const guards::UserWork> user_work_;
     guards::RemovalAsked asked_to_remove_; // guarded by agent_mutex_; bash then refuses nothing
     // A queued line and what it asks for come and go together. Taken before agent_mutex_.

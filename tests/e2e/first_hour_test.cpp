@@ -176,7 +176,8 @@ TEST_CASE("e2e: a key without credit: what to do, and the command goes on with t
 }
 
 TEST_CASE("e2e: the first start says what to type, later ones do not", "[e2e]") {
-    constexpr std::string_view kWelcome = "/help lists the commands";
+    constexpr std::string_view kWelcome =
+        "type what you want; /goal <what> works until it is done; / lists the commands";
     Repl repl{answers()};
     repl.start();
     CHECK(repl.shows(kWelcome));

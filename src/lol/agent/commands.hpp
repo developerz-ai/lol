@@ -14,8 +14,8 @@
 #include <string_view>
 #include <vector>
 
-// What a typed line means (docs/idea/04): a plain goal, one of lol's commands, a repo command,
-// or housekeeping, which the REPL answers itself: no prompt, and never sent to a model.
+// What a typed line means (docs/idea/04): a message, one of lol's commands, a repo command, or
+// housekeeping, which the REPL answers itself: no prompt, and never sent to a model.
 namespace lol::agent {
 
 // The commands that start a run.
@@ -40,9 +40,10 @@ inline constexpr std::array<std::string_view, 11> kHousekeeping{"autocompact",
 attach_files(std::string_view text, const std::filesystem::path& root);
 
 struct Invocation {
-    enum class Kind { goal, feature, planx, init, housekeeping, repo, skill, unknown };
+    // `plain`: a line without a command, a message in the conversation (decision 027).
+    enum class Kind { plain, goal, feature, planx, init, housekeeping, repo, skill, unknown };
 
-    Kind kind = Kind::goal;
+    Kind kind = Kind::plain;
     std::string name; // without the slash
     std::string args;
 };
@@ -58,13 +59,25 @@ struct Invocation {
 // A prompt-bearing invocation, ready to run.
 struct Prepared {
     std::string prompt;
-    std::string goal; // what the judge holds the run to
+    std::string goal; // what the judge holds the run to; of a plain line, the line
+    // One of lol's own runs, or a repo's version of one: held until its report. Else a message,
+    // whose turn ends when the model ends it (decision 027).
+    bool run = false;
     bool judged = false;
     std::string model; // a repo command's `model:`; empty = staff default
 };
 
-// goal / feature / planx / init / repo / skill. A repo `feature`, `planx` or `init` overrides the
-// built-in and gets lol's footer.
+// How a judged run is done, out of prompts/commands/goal.md without its `## Request`. The run's
+// prompt says it once, and a summary takes that away: it is pinned beside the goal (Pins::rules),
+// and told to a run taken up again that lost it. The same bytes every time.
+[[nodiscard]] std::string run_rules(const prompt::Library& library);
+
+// What the user said in a message of the conversation, without what lol put around it: of the
+// prompt of `/goal x` it leaves `/goal x`, of run_rules() nothing.
+[[nodiscard]] std::string without_prompts(std::string message, const prompt::Library& library);
+
+// Every kind but housekeeping and unknown. A plain line goes as it was typed, with its files. A
+// repo's own `lgoal`, `lfeature`, `lplanx` and `linit` get lol's footer.
 [[nodiscard]] boost::asio::awaitable<std::expected<Prepared, std::string>>
 prepare(const Invocation& inv,
         const prompt::Library& library,

@@ -4,6 +4,7 @@
 #include "lol/ui/pastes.hpp"
 #include "lol/ui/picks.hpp"
 #include "lol/ui/screen.hpp"
+#include "lol/ui/suggest.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -11,7 +12,6 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,10 +20,11 @@
 #include <string_view>
 #include <vector>
 
-// The prompt: isocline line editing with Tab completion for `/commands`, `@path` and `@<agent>`
-// (01-cli § Keys, 10-ui § Layout). Its history, up to 200 lines, lives as long as the process, over
-// all its sessions: isocline's own file is never written, as a prompt can hold a key. The input is
-// always live: what is typed while the agent works is handed over at once and the app queues it.
+// The prompt: isocline line editing with a list of the `/commands` that fit what is typed, and Tab
+// completion for `@path` and `@<agent>` (01-cli § Keys, 10-ui § Layout). Its history, up to 200
+// lines, lives as long as the process, over all its sessions: isocline's own file is never written,
+// as a prompt can hold a key. The input is always live: what is typed while the agent works is
+// handed over at once and the app queues it.
 namespace lol::ui {
 
 // One submitted line, classified.
@@ -50,16 +51,18 @@ struct Input {
 // NOLINTEND(readability-redundant-member-init)
 
 // `agents`: the live subagents' names, so `@worker:src/net use the pool` is mail and
-// `@src/x.cpp explain` is a prompt with an attachment.
-[[nodiscard]] Input classify(std::string_view line, std::span<const std::string> agents);
+// `@src/x.cpp explain` is a prompt with an attachment. `commands`: those there are, so
+// `/release.v2` is one and `/notes.txt is empty` a prompt. A plain name is a command also when
+// nobody has it: a slip is answered, not sent to a model.
+[[nodiscard]] Input classify(std::string_view line,
+                             std::span<const std::string> agents,
+                             std::span<const Command> commands = {});
 
 // NOLINTBEGIN(readability-redundant-member-init)
 struct CompletionSource {
-    std::vector<std::string> commands{}; // without the slash: built-in and imported
-    std::vector<std::string> agents{};   // live subagents
-    std::filesystem::path root{};        // `@path` is relative to this
-    // The words a command takes, by its name: `/effort ` + Tab.
-    std::map<std::string, std::vector<std::string>, std::less<>> arguments{};
+    std::vector<Command> commands{};   // built-in and imported, as their list has them
+    std::vector<std::string> agents{}; // live subagents
+    std::filesystem::path root{};      // `@path` is relative to this
 };
 
 // NOLINTEND(readability-redundant-member-init)
@@ -77,8 +80,8 @@ struct Completion {
 
 inline constexpr std::size_t kMaxCompletions = 50;
 
-// Completions for the word before the cursor. A word at the start that begins with `/` completes
-// commands; `@` agents, then files and directories under `root`.
+// Completions for the word before the cursor, when it begins with `@`: agents, then files and
+// directories under `root`.
 [[nodiscard]] std::vector<Completion> complete(std::string_view before_cursor,
                                                const CompletionSource& source);
 
@@ -152,7 +155,7 @@ public:
     Repl& operator=(Repl&&) = delete;
     ~Repl();
 
-    // Replaces what Tab completes (commands imported, agents started, catalog refreshed).
+    // Replaces what is offered (commands imported, agents started): from the next key on.
     void set_completions(CompletionSource source);
 
     // Puts a line that was not entered here (`lol "<prompt>"`) into the history, as the newest.
@@ -163,7 +166,7 @@ public:
     // running turn (on text it clears it); Ctrl-C clears text, else interrupts and arms quit; Enter
     // on an empty prompt does nothing; ↑ on an empty prompt recalls the last queued message, else ↑
     // in the first row walks to the older lines entered and ↓ in the last one back; Ctrl-O, Ctrl-T,
-    // Ctrl-S go to the handler.
+    // Ctrl-S go to the handler. While a command is typed, ↑, ↓, Tab and Enter are its list's.
     [[nodiscard]] std::expected<void, Error> run();
 
     // The key decision, separate from isocline so it is testable: what `key` (an ASCII code) does
@@ -172,12 +175,13 @@ public:
         pass,    // the editor handles it
         handled, // consumed
         replace, // consumed; the prompt now holds replacement()
+        enter,   // consumed; replacement() is the line entered
         quit,    // end run()
     };
     [[nodiscard]] KeyAction
     on_key(long key, std::string_view input, std::chrono::steady_clock::time_point now);
 
-    // The text a KeyAction::replace puts on the prompt.
+    // The text of a KeyAction::replace or enter.
     [[nodiscard]] const std::string& replacement() const noexcept { return replacement_; }
 
     // Editor callbacks (public for isocline's C hooks): what Tab offers, and the input as shown.
@@ -194,6 +198,8 @@ private:
     Repl(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions options);
 
     void note(std::string_view text);
+    [[nodiscard]] CommandList fitting(std::string_view input) const;
+    [[nodiscard]] std::optional<KeyAction> on_list_key(long key, std::string_view input);
 
     Screen& screen_;
     ReplHandler& handler_;
@@ -205,6 +211,9 @@ private:
     std::string replacement_;
     std::string pasted_;                // what on_paste() returned last
     std::string typed_;                 // the input as the handler last heard of it
+    CommandList list_;                  // under the prompt
+    bool typing_ = false;               // by hand: not from the history, the queue or a paste
+    bool entered_ = false;              // replacement_ is the line entered
     std::optional<Error> screen_error_; // a failed screen write inside an isocline callback
 };
 

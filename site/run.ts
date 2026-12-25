@@ -30,6 +30,10 @@ function split(rows: string[], ask: string): { said: string[]; live: string[] } 
 const still = (row: string) => bare(row).replace(/[\d.]+/g, "0").replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/gu, "⠋");
 const TICK = 3000; // ms: where only that moved it is a frame this often, or most of the page is clocks
 
+// ms: at work one frame at most this often where only the live rows changed. A busy machine is seen
+// between two rows of one change, and the page would grow with every such look.
+const BLINK = 250;
+
 export function cut(all: Sample[], ask: string, cols: number): Screen {
   let kept: Sample | undefined;
   const samples = all.filter((s) => {
@@ -55,9 +59,22 @@ export function cut(all: Sample[], ask: string, cols: number): Screen {
     let shown = 0;
     while (shown < said.length && said[shown] === lines[shown]) shown++;
     const now = [shown, ...said.slice(shown), ...live]; // a line still being written is live
-    if (now.join() !== frames.at(-1)?.slice(1).join()) frames.push([at, ...now] as Frame);
+    const before = frames.at(-1);
+    if (now.join() === before?.slice(1).join()) continue;
+    const blink = before && said.length > 0 && before[1] === shown && at - before[0] < BLINK;
+    if (blink) frames[frames.length - 1] = [before[0], ...now] as Frame;
+    else frames.push([at, ...now] as Frame);
   }
-  return { cols, rows: [...table.keys()], lines, frames };
+  const every = [...table.keys()];
+  const used = [...new Set([...lines, ...frames.flatMap((f) => f.slice(2))])];
+  const at = new Map(used.map((old, i) => [old, i]));
+  const moved = (ids: number[]) => ids.map((i) => at.get(i) as number);
+  return {
+    cols,
+    rows: used.map((i) => every[i] as string),
+    lines: moved(lines),
+    frames: frames.map(([when, shown, ...live]) => [when, shown, ...moved(live)] as Frame),
+  };
 }
 
 const COLOURS = ["", "red", "green", "yellow", "blue", "magenta", "cyan"];

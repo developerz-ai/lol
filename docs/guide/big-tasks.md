@@ -1,11 +1,19 @@
 # Big tasks
 
+## A line, or a goal
+| You type | lol |
+|---|---|
+| `why is the checkout slow?`, `rename total to sum` | answers, or does it, and stops. It commits or opens a pull request only when you say so |
+| `/goal make the checkout fast` | works until that is true: it plans, tests, ships, and a judge checks before it ends. You can leave |
+
+A big thing can be a plain line too: you then say yourself when to go on. The rest of this page is about goals.
+
 ## How to ask
 Say what you want to be true, in one line. lol reads the code, the docs, the tests and the open issues to work out the rest.
 ```
-add discount codes to the checkout
-make the test suite run in under a minute
-move the API from Express to Fastify
+/goal add discount codes to the checkout
+/goal make the test suite run in under a minute
+/goal move the API from Express to Fastify
 ```
 Write down only what it can't find out:
 
@@ -15,7 +23,7 @@ Write down only what it can't find out:
 
 `@path/to/file` attaches a file.
 
-| Your line is | lol |
+| Your goal is | lol |
 |---|---|
 | a question | answers it and changes nothing |
 | one pull request | does it, tests it, ships it. More than about ten files: with workers side by side |
@@ -58,7 +66,7 @@ You can leave it alone. If you don't want to:
 | `↑` on an empty prompt | take that line back, if it has not been read yet |
 | `↑` and `↓` | get back what you typed before, to edit and send again. In a text of several lines they move the cursor first; `↓` past the newest is your draft again |
 | Ctrl-R | search what you typed before: type a part of it, Enter takes it |
-| Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0" |
+| Esc | pause. Nothing goes to a model until your next line, which goes on with the same task: "return None instead of 0". After a plain line, Esc just stops it |
 | Ctrl-C twice, or `/exit` | leave. `lol -c` goes on later |
 | `/goal <new task>` | drop a paused task and start another |
 | `/effort high` | have it think more from here on, or less: [how much it thinks](models-and-cost.md#how-much-it-thinks) |

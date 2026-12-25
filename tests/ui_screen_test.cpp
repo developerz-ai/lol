@@ -976,10 +976,13 @@ TEST_CASE("ui screen: a menu under the input has its rows, and they go with it",
     REQUIRE(screen.print(V{"text"})); // moves it along
     CHECK(sink.vt().screen() ==
           V{"text", rule(20), "❯ /", "/a", "/b", "/c", rule(20), "status", "", ""});
+    screen.set_frame({"status", "agent"}); // nor does a row more in the frame touch it
+    REQUIRE(screen.paint_now());
+    CHECK(sink.vt().screen() ==
+          V{"text", rule(20), "❯ /", "/a", "/b", "/c", rule(20), "status", "agent", ""});
     // What lays the live area out anew cannot draw the menu: the answer has the editor do it.
     CHECK(sink.vt().take_asked().empty());
-    screen.set_frame({"status", "agent"});
-    REQUIRE(screen.paint_now());
+    REQUIRE(screen.relayout());
     CHECK(sink.vt().screen()[7] == "status");
     CHECK(sink.vt().take_asked().size() == 1);
     // Closed: the editor cleared its rows first.
@@ -988,6 +991,159 @@ TEST_CASE("ui screen: a menu under the input has its rows, and they go with it",
           V{"text", rule(20), "❯ /", rule(20), "status", "agent", "", "", "", ""});
     CHECK(sink.vt().cursor_row() == 2);
     CHECK(sink.vt().cursor_col() == 3);
+}
+
+namespace {
+
+CommandList list_of(int commands, std::string_view typed = "/") {
+    std::vector<Command> all;
+    for (int i = 0; i < commands; ++i) {
+        all.push_back({.name = std::format("c{:02}", i), .does = "does it"});
+    }
+    return {typed, all};
+}
+
+} // namespace
+
+TEST_CASE("ui screen: the list of commands stands in the frame's place, and gives it back",
+          "[ui]") {
+    test::VtSink sink{10, 40};
+    Screen screen{sink, opts(10, 40)};
+    REQUIRE(screen.open(10)); // at the bottom: what comes needs rows
+    screen.set_frame({"question", "status", "agent"}, 1);
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.print(V{"one", "two"}));
+    sink.vt().feed("❯ /");
+    edited(screen, "/", {.row = 0, .col = 3});
+    const V shut{"", "", "one", "two", rule(40), "❯ /", rule(40), "question", "status", "agent"};
+    REQUIRE(sink.vt().screen() == shut);
+    const auto at = [&] { return std::pair{sink.vt().cursor_row(), sink.vt().cursor_col()}; };
+    REQUIRE(at() == std::pair{5UZ, 3UZ});
+    REQUIRE(screen.set_list(list_of(4)));
+    const V open{"one",
+                 "two",
+                 rule(40),
+                 "❯ /",
+                 rule(40),
+                 "question",
+                 " ▸ /c00               does it",
+                 "   /c01               does it",
+                 "   /c02               does it",
+                 "   /c03               does it"};
+    CHECK(sink.vt().screen() == open);
+    CHECK(at() == std::pair{3UZ, 3UZ});
+
+    // What changes behind it writes nothing, a step of the mark only its own columns.
+    auto before = sink.bytes().size();
+    screen.set_frame({"question", "status 2", "agent", "agent 2"}, 1);
+    REQUIRE(screen.paint_now());
+    CHECK(sink.bytes().size() == before);
+    auto list = list_of(4);
+    list.down();
+    REQUIRE(screen.set_list(list));
+    CHECK(sink.vt().row(7).starts_with(" ▸ /c01"));
+    CHECK_FALSE(sink.bytes().substr(before).contains("c0"));
+    // Text above it leaves it where it is, and it is not drawn again.
+    before = sink.bytes().size();
+    REQUIRE(screen.print(V{"three"}));
+    CHECK_FALSE(sink.bytes().substr(before).contains("c0"));
+    CHECK(sink.vt().row(1) == "three");
+    CHECK(sink.vt().row(7).starts_with(" ▸ /c01"));
+
+    // Fewer rows, then none: the input stays where it is, and nothing of it is written again.
+    before = sink.bytes().size();
+    REQUIRE(screen.set_list(list_of(4, "/c02")));
+    CHECK(sink.vt().screen()[6] == " ▸ /c02               does it");
+    CHECK(sink.vt().screen()[7].empty());
+    REQUIRE(screen.set_list({}));
+    CHECK(sink.vt().screen() == V{"two",
+                                  "three",
+                                  rule(40),
+                                  "❯ /",
+                                  rule(40),
+                                  "question",
+                                  "status 2",
+                                  "agent",
+                                  "agent 2",
+                                  ""});
+    CHECK(at() == std::pair{3UZ, 3UZ});
+    CHECK_FALSE(sink.bytes().substr(before).contains("❯"));
+    CHECK(sink.vt().transcript().front() == "");
+    CHECK(std::ranges::count(sink.vt().transcript(), "one") == 1);
+}
+
+TEST_CASE("ui screen: the list of commands follows the window, and goes with the input", "[ui]") {
+    test::VtSink sink{16, 60};
+    Screen screen{sink, opts(16, 60)};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status"});
+    REQUIRE(screen.begin_input());
+    sink.vt().feed("❯ /");
+    edited(screen, "/", {.row = 0, .col = 3});
+    REQUIRE(screen.set_list(list_of(20)));
+    CHECK(sink.vt().screen()[10] == "   /c07               does it");
+    CHECK(sink.vt().screen()[11] == "   ↓ 12 more");
+    sink.vt().resize(8, 24); // low and narrow
+    REQUIRE(screen.tick(std::chrono::steady_clock::now()));
+    answer(screen, sink.vt());
+    CHECK(sink.vt().screen() ==
+          V{rule(24), "❯ /", rule(24), " ▸ /c00", "   /c01", "   /c02", "   ↓ 17 more", ""});
+    REQUIRE(screen.end_input());
+    CHECK(sink.vt().screen() == V{rule(24), "status", "", "", "", "", "", ""});
+}
+
+TEST_CASE("ui screen: rows that come and go under the prompt end as if drawn whole", "[ui]") {
+    std::mt19937 rng(20261225);
+    test::VtSink sink{12, 20};
+    Screen screen{sink, opts(12, 20)};
+    REQUIRE(screen.open(3));
+    bool input = false;
+    int printed = 0;
+    V all;
+    for (int i = 0; i < 400; ++i) {
+        V frame;
+        for (auto n = rng() % 6; n > 0; --n) {
+            frame.push_back(std::format("f{}", rng() % 4));
+        }
+        V preview;
+        for (auto n = rng() % 3; n > 0; --n) {
+            preview.push_back(std::format("p{}", rng() % 4));
+        }
+        screen.set_frame(frame);
+        screen.set_preview(preview);
+        V lines;
+        for (auto n = rng() % 3; n > 0; --n) {
+            lines.push_back(std::format("line {}", ++printed));
+        }
+        all.insert(all.end(), lines.begin(), lines.end());
+        if (rng() % 10 == 0) {
+            input = !input;
+            REQUIRE((input ? screen.begin_input() : screen.end_input()));
+            sink.vt().feed(input ? "❯ " : "");
+            if (input) {
+                edited(screen, "", {.row = 0, .col = 2});
+            }
+        }
+        REQUIRE(screen.print(lines));
+        REQUIRE(screen.paint_now());
+        V want = all;
+        want.insert(want.end(), preview.begin(), preview.end());
+        if (input) {
+            want.push_back(rule(20));
+            want.emplace_back("❯");
+        }
+        const auto prompt = want.size();
+        want.push_back(rule(20));
+        want.insert(want.end(), frame.begin(), frame.end());
+        const auto got = sink.vt().transcript();
+        INFO("step " << i << "\n" << test::joined(got));
+        // From the third row on, where it began; of the lines the last few do.
+        REQUIRE(got.size() == want.size() + 2);
+        const auto tail = static_cast<std::ptrdiff_t>(std::min(want.size(), 20UZ));
+        REQUIRE(V(got.end() - tail, got.end()) == V(want.end() - tail, want.end()));
+        const auto history = sink.vt().history().size();
+        REQUIRE(sink.vt().cursor_row() + history == (input ? prompt - 1 : want.size() - 1) + 2);
+    }
 }
 
 TEST_CASE("ui screen: the app thread and the line editor's thread write through one lock",

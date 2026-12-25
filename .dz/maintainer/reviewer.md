@@ -15,7 +15,7 @@ The gate is `bin/check`; CI runs exactly it, on GCC 14 and Clang 19. A change th
 
 **Spec drift (`CLAUDE.md` § Rules)**
 - Behaviour that differs from `docs/idea/` without the doc changed in the same PR. The doc wins.
-- A new command, flag or concept without a decision record in `docs/decisions/`. Six commands (`/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`).
+- A new command, flag or concept without a decision record in `docs/decisions/`. Seven commands (`/goal`, `/planx`, `/feature`, `/init`, `/resume`, `/model`, `/effort`).
 - Docs, README or prompts describing unbuilt behaviour as existing.
 - A breaking change to what the v1 promise covers (`docs/decisions/014-v1-stability.md`: flags and exit codes, `--json` events, config keys, `lol.db` upgrades, the `.claude/` paths lol reads) without a major version.
 

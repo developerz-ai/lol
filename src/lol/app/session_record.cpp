@@ -155,14 +155,16 @@ void Session::tell_of_others() {
             told_of_.contains(other.id)) {
             continue;
         }
-        const auto run = work_state_from(other.run_json).run;
-        if (!run) {
+        const auto work = work_state_from(other.run_json);
+        if (!work.run && work.message.empty()) {
             continue; // open, and nothing asked of it
         }
         told_of_.insert(other.id);
         // For the user alone: what the other works on may be nothing for this one's provider.
-        const auto title =
-            agent::first_line(other.title.empty() ? run->goal : other.title, kOtherGoalShown);
+        const auto title = agent::first_line(!other.title.empty() ? other.title
+                                             : work.run           ? work.run->goal
+                                                                  : work.message,
+                                             kOtherGoalShown);
         main_tools_.toolbox->reminders("main")->push(
             later ? std::format(
                         "Another lol is at work in this checkout (session {}). What changes here "
@@ -321,6 +323,9 @@ std::expected<void, Error> Session::open_record() {
         resumed_picks_ = picks_from_json(picks);
     }
     auto work = work_state_from(still->run_json);
+    if (work.user_work) {
+        share_user_work(std::move(*work.user_work));
+    }
     unfinished_ = std::move(work.run);
     if (unfinished_ && still->status == "active") { // no lol wrote its end, and none has its lock
         unfinished_->so_far.killed = true;
@@ -372,6 +377,9 @@ std::expected<void, Error> Session::open_record() {
     if (!history_.empty()) {
         saved_last_ = history_.back();
         saved_last_id_ = stored->back().id;
+    }
+    if (!work.message.empty()) { // no lol wrote its end
+        agent::add_user_text(history_, cut_off_note(CutOff::closed));
     }
     return launch_.run.model.empty() ? resume_model(still->model) : std::expected<void, Error>{};
 }
@@ -512,9 +520,22 @@ void Session::set_unfinished(std::optional<Unfinished> run) {
     unfinished_ = std::move(run);
 }
 
+void Session::set_message(std::string line) {
+    const std::scoped_lock lock(agent_mutex_);
+    message_ = std::move(line);
+}
+
 WorkState Session::work_state() {
     WorkState state{.run = unfinished(), .todo = main_tools_.toolbox->state("main").todo};
+    {
+        const std::scoped_lock lock(agent_mutex_);
+        state.message = message_;
+        if (!state.run && user_work_) {
+            state.user_work = *user_work_;
+        }
+    }
     const auto scrub = [this](std::string& text) { text = scrubber_->scrub(text); };
+    scrub(state.message);
     if (state.run) {
         scrub(state.run->goal);
         for (auto& d : state.run->decided) {

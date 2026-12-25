@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lol/app/error.hpp"
+#include "lol/app/help.hpp"
 #include "lol/app/model_choices.hpp"
 #include "lol/app/picks_screen.hpp"
 #include "lol/app/pulser.hpp"
@@ -14,6 +15,7 @@
 #include "lol/ui/repl.hpp"
 #include "lol/ui/screen.hpp"
 #include "lol/ui/style.hpp"
+#include "lol/ui/suggest.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -95,16 +97,16 @@ public:
     // nullptr after /exit, and unless leaving(); take it once the REPL returned.
     [[nodiscard]] std::unique_ptr<Next> take_next() { return std::move(next_); }
 
-    // The live rows, the title, the 10-minute pulse and what Tab offers: called by the ticker.
+    // The live rows, the title, the 10-minute pulse and what the prompt offers: called by the
+    // ticker.
     void tick();
     // Blocks the ticker until the next tick is due: 10 Hz while something moves, slow otherwise.
     void wait_tick(const std::stop_token& stop);
 
 private:
-    // lol's own; asks nobody, reads nothing.
-    [[nodiscard]] static std::vector<std::string> own_commands();
-    // Every command there is, sorted: what Tab offers.
-    [[nodiscard]] std::vector<std::string> commands() const;
+    // Tells the prompt what it can offer: lol's commands with the words they know, those of files_,
+    // and agents_.
+    void offer_locked();
 
     // A line that waits. `sent`: main's mailbox has it, for its next tool boundary.
     struct Queued {
@@ -175,6 +177,9 @@ private:
     void switch_to(std::optional<std::int64_t> id, std::string model);
     void effort(const std::string& typed);
     void autocompact(const std::string& typed);
+    // What they take, and what each word comes to here.
+    [[nodiscard]] std::vector<ui::Command::Word> effort_words() const;
+    [[nodiscard]] std::string compacts(std::string_view policy) const;
     // One of a few words, picked with the arrows in the frame rows; nullopt: left as it is.
     [[nodiscard]] std::optional<std::size_t> choose(std::string title,
                                                     ui::Choice::Ends ends,
@@ -193,7 +198,10 @@ private:
     void pulse_written(std::expected<Pulser::Written, std::string> written);
     void show_title_locked(const TitleState& state);
     [[nodiscard]] TitleState title_locked(const ui::RunView& view) const;
-    [[nodiscard]] std::vector<std::string> frame_locked(const ui::RunView& view) const;
+    // The rows under the prompt. `running`: `view` is of the run at work; `held`: how many of the
+    // first rows are a question's.
+    [[nodiscard]] std::vector<std::string>
+    frame_locked(const ui::RunView& view, bool running, std::size_t& held) const;
     [[nodiscard]] std::filesystem::path attach_root() const;
 
     [[nodiscard]] std::size_t width() const { return screen_.size().cols; }
@@ -245,7 +253,8 @@ private:
     std::deque<Queued> read_;        // taken by that run; an Esc can make it put some back
     std::vector<std::string> notes_; // `!cmd` output that came while the session was claimed
     bool running_ = false;
-    bool pulses_ = false;     // a run works, and the board is its own: a pulse may start
+    bool on_board_ = false;   // a run works, and the board is its own
+    bool pulses_ = false;     // and a pulse of it may start
     bool compacting_ = false; // what runs is a /compact
     bool claimed_ = false;
     bool leaving_ = false;              // no run starts here any more
@@ -256,11 +265,10 @@ private:
     std::optional<std::pair<std::string, std::chrono::steady_clock::time_point>> shell_command_;
     RunState state_ = RunState::idle;
     std::string state_reason_;
-    RunState rung_ = RunState::idle;                       // the state the bell last rang for
-    std::vector<std::string> agents_;                      // as last given to Tab
-    std::vector<std::string> commands_;                    // the same
-    std::chrono::steady_clock::time_point names_looked_{}; // worker thread: commands_' last look
-    bool completions_given_ = false;
+    RunState rung_ = RunState::idle;  // the state the bell last rang for
+    std::vector<std::string> agents_; // as last offered at the prompt
+    std::vector<FileCommand> files_;  // the same
+    std::optional<std::chrono::steady_clock::time_point> files_looked_; // the ticker's
     ui::PulseSchedule schedule_;
 
     bool board_unfinished_ = false; // worker thread: board_ holds the run that can go on

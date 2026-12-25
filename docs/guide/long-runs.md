@@ -1,6 +1,6 @@
 # When you walk away
 
-Start a big task, leave, come back tomorrow. The run ends when a judge finds the task done, or with a reason you can read. In between it gets through this by itself:
+Start a big task with `/goal`, leave, come back tomorrow. The run ends when a judge finds the task done, or with a reason you can read. In between it gets through this by itself:
 
 | What happens | What lol does | You do |
 |---|---|---|

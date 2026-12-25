@@ -1,6 +1,6 @@
 # 003 — Five commands
 
-Amended by [025](025-effort.md), which adds `/effort` as the sixth.
+Amended by [025](025-effort.md), which adds `/effort` as the sixth, and by [027](027-plain-line-is-a-message.md): `/goal` is a command again, and a plain line is a message.
 
 **Context.** In 6 months of daily use the commands that mattered were `/feature` (194), `/goal` (159), `/planx` (72), `/resume` (65), `/model` (52). `/goal` existed only because `/feature` stopped before done.
 
