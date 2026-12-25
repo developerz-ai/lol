@@ -75,6 +75,37 @@ TEST_CASE("config: every rule fails with a positioned message", "[config]") {
     CHECK_THAT(error_of("[search]\nengine = \"x\"\n"), ContainsSubstring("unknown key \"engine\""));
 }
 
+TEST_CASE("config: sort says which of OpenRouter's hosts is asked first", "[config]") {
+    const auto at = [](std::string_view url, std::string_view line) {
+        return "[or]\nurl = \"" + std::string{url} + "\"\nkey = \"k\"\n" + std::string{line} + "\n";
+    };
+    constexpr std::string_view kOpenRouter = "https://openrouter.ai/api/v1";
+    CHECK_THAT(error_of(at(kOpenRouter, R"(sort = "fastest")")),
+               Equals("config.toml:4:8: unknown sort \"fastest\" in [or]"));
+    const auto unknown = parse(at(kOpenRouter, R"(sort = "fastest")"), "config.toml");
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK_THAT(unknown.error().fix, ContainsSubstring(R"("throughput" (the fastest))"));
+    CHECK_THAT(error_of(at(kOpenRouter, "sort = 1")),
+               ContainsSubstring("config.toml:4:8: sort must be a string"));
+    CHECK_THAT(error_of(at(kOpenRouter, R"(sort = "")")), ContainsSubstring("unknown sort \"\""));
+    // Useless at any other server, so it is refused as an unknown key is.
+    const auto useless = parse(at("https://api.z.ai/v4", R"(sort = "price")"), "config.toml");
+    REQUIRE_FALSE(useless.has_value());
+    CHECK_THAT(useless.error().message,
+               Equals("config.toml:4:8: sort in [or] does nothing: only openrouter.ai has hosts to "
+                      "choose from"));
+    CHECK(useless.error().fix == "delete the line");
+    CHECK_THAT(error_of(at(kOpenRouter, R"(order = "x")")),
+               ContainsSubstring("only url, key and sort are read"));
+
+    for (const std::string sort : {"price", "throughput", "latency", "balanced"}) {
+        const auto parsed = parse(at(kOpenRouter, "sort = \"" + sort + "\""), "config.toml");
+        REQUIRE(parsed.has_value());
+        CHECK(parsed->providers.at(0).sort == sort);
+    }
+    CHECK(parse(at(kOpenRouter, ""), "config.toml").value().providers.at(0).sort.empty());
+}
+
 TEST_CASE("config: an error never echoes a literal key or a url", "[config]") {
     const auto message = error_of("[mar]\nurl = \"https://x\"\nkey = \"sk-secret\"\nextra = 1\n");
     CHECK_THAT(message, !ContainsSubstring("sk-secret"));
@@ -184,6 +215,11 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
     config.providers = {
         {.name = "mar", .profile = "", .url = "https://router.example.com", .key = "mar_live_x"},
         {.name = "personal.zai", .profile = "personal", .url = "https://api.z.ai/v4", .key = "$Z"},
+        {.name = "or",
+         .profile = "",
+         .url = "https://openrouter.ai/api/v1",
+         .key = "$O",
+         .sort = "latency"},
     };
     config.search = lol::config::Search{.url = {}, .brave = "$BRAVE_KEY"};
     config.fallbacks = {{.ref = "mar/claude-opus-5-5", .then = {"mar/claude-sonnet-5"}}};
@@ -198,7 +234,8 @@ TEST_CASE("config: save writes 0600 in a 0700 dir and round-trips", "[config]") 
 
     const auto loaded = lol::config::load(*path);
     REQUIRE(loaded.has_value());
-    REQUIRE(loaded->providers.size() == 2);
+    REQUIRE(loaded->providers.size() == 3);
+    CHECK(loaded->providers[2].sort == "latency");
     CHECK(loaded->providers[0].name == "mar");
     CHECK(loaded->providers[0].key == "mar_live_x");
     CHECK(loaded->providers[1].name == "personal.zai");

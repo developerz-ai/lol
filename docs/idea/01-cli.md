@@ -66,6 +66,8 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 ## Output
 Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). A plain line ends with its answer. A run's final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.
 
+A program can have a second window on a lol in a terminal: started with `LOL_LINK=<dir>`, it tells there what it does and takes lines from there, as if typed ([decision 030](../decisions/030-link.md), [15 § 14](15-contracts.md)).
+
 ## Install and first run
 ```
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh     # → ~/.local/bin/lol, then runs `lol init` if on a TTY

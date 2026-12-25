@@ -247,9 +247,25 @@ void ScreenObserver::end_run(std::string_view report) {
     print(lines);
 }
 
-void ScreenObserver::say_all(const std::vector<std::string>& lines) {
+void ScreenObserver::show_all(const std::vector<std::string>& lines) {
     const std::scoped_lock lock(mutex_);
     print(lines);
+}
+
+void ScreenObserver::say_all(const std::vector<std::string>& lines) {
+    std::string text;
+    for (const auto& line : lines) {
+        text += (text.empty() ? "" : "\n") + line;
+    }
+    const std::scoped_lock lock(mutex_);
+    print(lines);
+    told(text);
+}
+
+void ScreenObserver::told(std::string_view text) const {
+    if (heard_ && !text.empty()) {
+        heard_(ui::text::strip_ansi(text));
+    }
 }
 
 void ScreenObserver::flush_text() {
@@ -266,6 +282,7 @@ void ScreenObserver::say_line(std::string_view line) {
 void ScreenObserver::say_row(const std::string& head, std::string_view rest) {
     const auto cols = screen_.size().cols;
     const auto used = ui::text::width(head);
+    told(head + std::string{rest}); // whole: nobody there has this window's width
     print({used < cols ? head + ui::text::truncate(rest, cols - used)
                        : ui::text::truncate(ui::text::strip_ansi(head) + std::string{rest}, cols)});
 }

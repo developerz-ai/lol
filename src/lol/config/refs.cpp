@@ -1,6 +1,7 @@
 #include "lol/config/refs.hpp"
 
 #include "lol/config/config.hpp"
+#include "lol/config/host_order.hpp"
 
 #include <algorithm>
 #include <array>
@@ -114,18 +115,6 @@ std::vector<std::string> narrowing_words(std::string_view from) {
         }
     }
     return out;
-}
-
-// The host of a URL: "https://api.z.ai/v4" → "api.z.ai".
-std::string_view host_of(std::string_view url) {
-    if (const auto scheme = url.find("://"); scheme != std::string_view::npos) {
-        url.remove_prefix(scheme + 3);
-    }
-    url = url.substr(0, url.find_first_of("/:?#"));
-    if (const auto at = url.rfind('@'); at != std::string_view::npos) {
-        url.remove_prefix(at + 1);
-    }
-    return url;
 }
 
 // As people type it, and `lol use` shows it.
@@ -400,12 +389,22 @@ pick(std::vector<Candidate> candidates, std::string_view default_profile, std::s
     return Resolution{.provider = best.provider->name, .model = best.model->id};
 }
 
-} // namespace
+// OpenRouter serves it, itself or as an account of a gateway, which passes the ending of an id on.
+bool of_openrouter(const Resolution& found, std::span<const CatalogProvider> catalog) {
+    const auto provider = std::ranges::find(catalog, found.provider, &CatalogProvider::name);
+    if (provider == catalog.end()) {
+        return false;
+    }
+    const auto model = std::ranges::find(provider->models, found.model, &CatalogModel::id);
+    return at_openrouter(provider->url) ||
+           (model != provider->models.end() && names_account("openrouter", *model));
+}
 
-std::expected<Resolution, Error> resolve(std::string_view name,
-                                         std::span<const CatalogProvider> catalog,
-                                         std::string_view default_profile,
-                                         std::string_view in_use) {
+// A name without a word or an ending for OpenRouter's hosts, against what the providers list.
+std::expected<Resolution, Error> resolve_listed(std::string_view name,
+                                                std::span<const CatalogProvider> catalog,
+                                                std::string_view default_profile,
+                                                std::string_view in_use) {
     // Plain locals, not structured bindings: the lambda below captures them.
     const auto split = split_from(trim(name));
     const std::string_view model_part = split.first;
@@ -489,7 +488,7 @@ std::expected<Resolution, Error> resolve(std::string_view name,
                 return iequals(profile_of(p), provider_name);
             });
             if (!there.empty()) {
-                return resolve(
+                return resolve_listed(
                     name.substr(name.find('/') + 1), there, there.front().profile, in_use);
             }
         }
@@ -537,6 +536,47 @@ std::expected<Resolution, Error> resolve(std::string_view name,
     return std::unexpected(no_match(name));
 }
 
+} // namespace
+
+Error only_openrouter(const HostWish& wish, std::string_view ref) {
+    return Error{.code = Code::invalid,
+                 .message = std::format("\"{}\" says which of OpenRouter's hosts answers, and this "
+                                        "is {}",
+                                        wish.word.empty() ? wish.ending : wish.word,
+                                        ref),
+                 .fix = "leave it out, or name OpenRouter's: <model> from openrouter"};
+}
+
+std::expected<Resolution, Error> resolve(std::string_view name,
+                                         std::span<const CatalogProvider> catalog,
+                                         std::string_view default_profile,
+                                         std::string_view in_use) {
+    const auto now = listed_id(in_use); // on whatever host: it is the same model
+    const auto wish = host_wish(name);
+    if (wish.word.empty()) {
+        auto found = resolve_listed(name, catalog, default_profile, now);
+        if (found || wish.ending.empty()) { // a gateway may list an id with its ending
+            return found;
+        }
+    }
+    if (wish.name.empty()) {
+        return std::unexpected(
+            Error{.code = Code::invalid,
+                  .message = std::format("\"{}\" says which host answers, not which model", name),
+                  .fix = std::format("name the model too: glm{}",
+                                     wish.word.empty() ? wish.ending : ", " + wish.word)});
+    }
+    auto found = resolve_listed(wish.name, catalog, default_profile, now);
+    if (!found) {
+        return found;
+    }
+    if (!of_openrouter(*found, catalog)) {
+        return std::unexpected(only_openrouter(wish, found->ref()));
+    }
+    found->model += wish.ending;
+    return found;
+}
+
 bool may_run_on(const Resolution& found,
                 std::string_view name,
                 std::span<const CatalogProvider> catalog,
@@ -557,7 +597,8 @@ std::vector<Resolution> near(std::string_view name,
                              std::span<const CatalogProvider> catalog,
                              std::string_view default_profile,
                              std::size_t most) {
-    const auto [model_part, from_part] = split_from(trim(name));
+    const auto wish = host_wish(name);
+    const auto [model_part, from_part] = split_from(wish.name);
     auto said = narrowing_words(from_part);
     const auto wanted = tokens(model_part);
     said.insert(said.end(), wanted.begin(), wanted.end());

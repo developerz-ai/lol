@@ -1,6 +1,7 @@
 #include "lol/config/config.hpp"
 
 #include "lol/config/fd.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/config/private_dir.hpp"
 
 #include <fcntl.h>
@@ -95,13 +96,17 @@ std::expected<Provider, Error> parse_provider(std::string_view source,
                                               std::string name,
                                               std::string profile) {
     for (auto&& [key, node] : table) {
-        if (key.str() != "url" && key.str() != "key") {
-            return std::unexpected(invalid(
-                source,
-                key.source(),
-                std::format(
-                    "unknown key \"{}\" in [{}] — only url and key are read", key.str(), name),
-                "delete the line; lol detects everything else"));
+        if (key.str() != "url" && key.str() != "key" && key.str() != "sort") {
+            return std::unexpected(
+                invalid(source,
+                        key.source(),
+                        std::format("unknown key \"{}\" in [{}] — only {} are read",
+                                    key.str(),
+                                    name,
+                                    at_openrouter(table["url"].value_or(std::string_view{}))
+                                        ? "url, key and sort"
+                                        : "url and key"),
+                        "delete the line; lol detects everything else"));
         }
     }
     auto url = string_field(source, table, table.source(), name, "url");
@@ -126,10 +131,34 @@ std::expected<Provider, Error> parse_provider(std::string_view source,
             return std::unexpected(invalid(source, table.get("key")->source(), *problem));
         }
     }
+    StringField sort{std::string{}};
+    if (const auto* node = table.get("sort")) {
+        sort = string_field(source, table, table.source(), name, "sort");
+        if (!sort) {
+            return std::unexpected(std::move(sort.error()));
+        }
+        if (!at_openrouter(*url)) {
+            return std::unexpected(invalid(
+                source,
+                node->source(),
+                std::format(
+                    "sort in [{}] does nothing: only openrouter.ai has hosts to choose from", name),
+                "delete the line"));
+        }
+        if (!is_sort(*sort)) {
+            return std::unexpected(
+                invalid(source,
+                        node->source(),
+                        std::format("unknown sort \"{}\" in [{}]", *sort, name),
+                        R"(write "price" (the cheapest host, as without the line), "throughput" )"
+                        R"((the fastest), "latency" (the first word soonest) or "balanced")"));
+        }
+    }
     return Provider{.name = std::move(name),
                     .profile = std::move(profile),
                     .url = std::move(*url),
-                    .key = std::move(*key)};
+                    .key = std::move(*key),
+                    .sort = std::move(*sort)};
 }
 
 std::expected<Search, Error> parse_search(std::string_view source, const toml::table& table) {
@@ -467,6 +496,9 @@ std::string serialize(const Config& config) {
         out += std::format("\n[{}]\nurl = {}\n", provider.name, quoted(provider.url));
         if (!provider.key.empty()) { // keyless: no key line
             out += std::format("key = {}\n", quoted(provider.key));
+        }
+        if (!provider.sort.empty()) {
+            out += std::format("sort = {}\n", quoted(provider.sort));
         }
     }
     if (!config.fallbacks.empty()) {

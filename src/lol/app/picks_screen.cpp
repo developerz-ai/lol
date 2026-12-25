@@ -69,6 +69,7 @@ private:
 
 void PicksScreen::wait_again_locked() {
     until_ = waits_ ? std::nullopt : std::optional{std::chrono::steady_clock::now() + patience()};
+    until_by_clock_ = std::chrono::system_clock::now() + patience();
 }
 
 boost::asio::awaitable<std::vector<agent::Decision>>
@@ -111,14 +112,25 @@ bool PicksScreen::key(ui::PicksKey key) {
     return true;
 }
 
-bool PicksScreen::answer(const std::string& line) {
+bool PicksScreen::answer(const std::string& line, bool elsewhere) {
     {
         const std::scoped_lock lock(mutex_);
-        if (!form_ || std::exchange(begun_, false)) {
+        if (!form_ || (!elsewhere && std::exchange(begun_, false))) {
             return false;
         }
         form_->answer(line);
         wait_again_locked();
+    }
+    deps_.changed();
+    return true;
+}
+
+bool PicksScreen::choose(std::span<const std::size_t> options) {
+    {
+        const std::scoped_lock lock(mutex_);
+        if (!form_ || !form_->choose(options)) {
+            return false;
+        }
     }
     deps_.changed();
     return true;
@@ -136,6 +148,21 @@ void PicksScreen::typing(std::string_view input) {
 std::size_t PicksScreen::waiting() const {
     const std::scoped_lock lock(mutex_);
     return form_ ? form_->picks().size() : 0;
+}
+
+std::optional<PicksScreen::Open> PicksScreen::open() const {
+    const std::scoped_lock lock(mutex_);
+    if (!form_) {
+        return std::nullopt;
+    }
+    Open out;
+    for (const auto& pick : form_->picks()) {
+        out.questions.push_back({.text = pick.question, .options = pick.options, .why = pick.why});
+    }
+    if (until_) {
+        out.until = until_by_clock_;
+    }
+    return out;
 }
 
 std::vector<std::string> PicksScreen::render(std::size_t width, const ui::Style& style) const {

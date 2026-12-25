@@ -200,6 +200,10 @@ private:
         std::vector<config::Provider> providers;
         std::map<std::string, std::vector<std::string>, std::less<>> fallbacks; // ref → then
         std::uint64_t generation = 0; // reconfigure() calls
+
+        // What stands in for `ref`; for "…/glm-5.4:nitro", which has no list of its own, what
+        // stands in for the model.
+        [[nodiscard]] std::span<const std::string> then(std::string_view ref) const;
     };
 
     // The [fallback] rows that fit `providers`; one that does not is left out, and said so.

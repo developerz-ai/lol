@@ -106,6 +106,8 @@ struct Launch {
     // The terminal's mode before lol changed it (the REPL): the process guard puts it back after a
     // kill -9. nullopt: the guard reads fd 0 itself.
     std::optional<termios> terminal{};
+    // Hears the session too, from its first event on, beside the `ui` of Session::open.
+    agent::Observer* link = nullptr;
 };
 
 // How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).

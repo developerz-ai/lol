@@ -1,0 +1,245 @@
+isocline: the application can have the editor's thread while the editor waits for a key.
+Applies after no-color-query.patch.
+
+Why: a lol started with LOL_LINK takes lines from a FIFO as if they were typed (docs/idea/15 § 14).
+What such a line does belongs to the thread that waits for a key here, and upstream's way to end
+that wait, `ic_async_stop`, pushes a Ctrl-C into the terminal (TIOCSTI), which Linux refuses since
+6.2 and which clears what stands on the prompt.
+
+What: `ic_set_wake_handler(fd, fn, arg)`: while `fd` is readable and no key waits, `fn` runs on the
+editor's thread. It lets the editor go on, or stops it: then readline returns NULL, and the next one
+begins with the same input and cursor. Also: a history search goes on after a resize instead of
+taking it for a character, and ends when the terminal is gone instead of asking it for ever. With no
+handler set, the rest is as before.
+
+diff --git a/include/isocline.h b/include/isocline.h
+index 937f31f..f497e52 100644
+--- a/include/isocline.h
++++ b/include/isocline.h
+@@ -338,6 +338,16 @@ typedef void (ic_cursor_handler_fun_t)(long row, long col, void* arg);
+ /// Set the cursor handler (NULL removes it).
+ void ic_set_cursor_handler(ic_cursor_handler_fun_t* handler, void* arg);
+ 
++/// A wake handler lets the application act on the editor's thread while the editor waits for a key.
++/// It returns IC_KEY_HANDLED (the editor redraws and goes on) or IC_KEY_STOP: readline returns NULL
++/// at once, and the next readline begins with the input and the cursor as they were.
++typedef ic_key_action_t (ic_wake_handler_fun_t)(void* arg);
++
++/// Call the wake handler whenever `fd` is readable and no key waits: until the application has read
++/// what made it so, that is again and again. An open menu closes, a history search ends. There is
++/// one per process; NULL removes it. Not on Windows.
++void ic_set_wake_handler(int fd, ic_wake_handler_fun_t* handler, void* arg);
++
+ /// From a key handler that returns IC_KEY_HANDLED: replace the input being edited with `text`
+ /// (the cursor goes to its end), e.g. to take back a message the application had queued.
+ void ic_set_input(const char* text);
+diff --git a/src/editline.c b/src/editline.c
+index 1982e54..50290bd 100644
+--- a/src/editline.c
++++ b/src/editline.c
+@@ -885,6 +885,16 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+   // always a history entry for the current input
+   history_push(env->history, "");
+ 
++  // what stood here when a wake handler stopped the editor
++  if (env->kept_input != NULL) {
++    sbuf_replace(eb.input, env->kept_input);
++    eb.pos = env->kept_pos;
++    eb.modified = true;
++    mem_free(env->mem, env->kept_input);
++    env->kept_input = NULL;
++    edit_refresh(env, &eb);
++  }
++
+   // process keys
+   code_t c;          // current key code
+   while(true) {    
+@@ -936,6 +946,21 @@ static char* edit_line( ic_env_t* env, const char* prompt_text )
+       continue;
+     }
+ 
++    // the application wants the thread
++    if (c == KEY_EVENT_WAKE) {
++      if (env->wake_handler == NULL || env->wake_handler(env->wake_handler_arg) != IC_KEY_STOP) {
++        edit_refresh(env, &eb);       // the handler may have written to the terminal
++        continue;
++      }
++      if (sbuf_len(eb.input) > 0) {
++        env->kept_input = sbuf_strdup(eb.input);
++        env->kept_pos = eb.pos;
++      }
++      sbuf_clear(eb.input);           // it is not what was entered: it leaves the rows, too
++      eb.pos = 0;
++      c = KEY_EVENT_STOP;             // returns NULL below
++    }
++
+     // the embedding application sees the key first
+     if (env->key_handler != NULL && c != KEY_NONE) {
+       const ic_key_action_t action = env->key_handler((long)c, sbuf_string(eb.input), env->key_handler_arg);
+diff --git a/src/editline_history.c b/src/editline_history.c
+index ba22fc5..dd23b5c 100644
+--- a/src/editline_history.c
++++ b/src/editline_history.c
+@@ -161,10 +161,12 @@ again:
+     edit_resize(env, eb);
+   }
+   sbuf_clear(eb->extra);
++  if (c == KEY_NONE) goto again;  // no key: a resize, or an event that comes next
+ 
+   // Process commands
+-  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C || c == KEY_EVENT_PASTE) {
+-    if (c != KEY_EVENT_PASTE) c = 0;  // a paste ends the search and goes into the input
++  const bool event = (c == KEY_EVENT_PASTE || c == KEY_EVENT_WAKE || c == KEY_EVENT_STOP);
++  if (c == KEY_ESC || c == KEY_BELL /* ^G */ || c == KEY_CTRL_C || event) {
++    if (!event) c = 0;  // an event ends the search, and is the editor's
+     eb->disable_undo = false;
+     editor_undo_restore(eb, false);
+   } 
+diff --git a/src/env.h b/src/env.h
+index 96a07bf..de5aa7f 100644
+--- a/src/env.h
++++ b/src/env.h
+@@ -37,6 +37,10 @@ struct ic_env_s {
+   void*           key_handler_arg;  // user state for the key handler.
+   ic_rows_handler_fun_t* rows_handler; // told of the rows the editor draws in
+   void*           rows_handler_arg; // user state for the rows handler.
++  ic_wake_handler_fun_t* wake_handler; // called while the editor waits, when the wake fd is readable
++  void*           wake_handler_arg; // user state for the wake handler.
++  char*           kept_input;       // the input a wake handler stopped the editor on; NULL otherwise
++  ssize_t         kept_pos;         // and the cursor in it
+   char*           key_input;        // set by ic_set_input from a key handler; NULL otherwise
+   ic_paste_handler_fun_t* paste_handler; // paste callback, says what a paste inserts
+   void*           paste_handler_arg; // user state for the paste handler.
+diff --git a/src/isocline.c b/src/isocline.c
+index deb3225..4c3897d 100644
+--- a/src/isocline.c
++++ b/src/isocline.c
+@@ -74,6 +74,15 @@ ic_public char* ic_readline(const char* prompt_text)
+       term_write(env->term, env->prompt_marker);
+       term_end_raw(env->term, false);
+     }
++    // the application may want the thread before there is a line
++    while (env->wake_handler != NULL && tty_wait_input(env->tty) != 1) {
++      if (env->wake_handler(env->wake_handler_arg) == IC_KEY_STOP) {
++        term_start_raw(env->term);
++        term_writeln(env->term, "");   // end the row of the prompt, as Enter does
++        term_end_raw(env->term, false);
++        return NULL;
++      }
++    }
+     // read directly from stdin
+     return ic_getline(env->mem);
+   }
+@@ -347,6 +356,13 @@ ic_public void ic_set_cursor_handler(ic_cursor_handler_fun_t* handler, void* arg
+   tty_set_cursor_handler(env->tty, handler, arg);
+ }
+ 
++ic_public void ic_set_wake_handler(int fd, ic_wake_handler_fun_t* handler, void* arg) {
++  ic_env_t* env = ic_get_env(); if (env==NULL || env->tty==NULL) return;
++  env->wake_handler = handler;
++  env->wake_handler_arg = arg;
++  tty_set_wake_fd(env->tty, (handler == NULL ? -1 : fd));
++}
++
+ ic_public void ic_set_input(const char* text) {
+   ic_env_t* env = ic_get_env(); if (env==NULL || text==NULL) return;
+   mem_free(env->mem, env->key_input);
+@@ -536,6 +552,7 @@ static void ic_env_free(ic_env_t* env) {
+   mem_free(env->mem, env->match_braces);
+   mem_free(env->mem, env->auto_braces);
+   mem_free(env->mem, env->key_input);
++  mem_free(env->mem, env->kept_input);
+   env->prompt_marker = NULL;
+ 
+   // and deallocate ourselves
+diff --git a/src/tty.c b/src/tty.c
+index 6f20731..a2600b2 100644
+--- a/src/tty.c
++++ b/src/tty.c
+@@ -63,6 +63,7 @@ struct tty_s {
+   ssize_t   paste_size;
+   void    (*cursor_handler)(long row, long col, void* arg);
+   void*     cursor_handler_arg;
++  int       wake_fd;                // ends the wait for a key while it is readable; -1: none
+   long      esc_initial_timeout;    // initial ms wait to see if ESC starts an escape sequence
+   long      esc_timeout;            // follow up delay for characters in an escape sequence
+   #if defined(_WIN32)
+@@ -416,6 +417,7 @@ ic_private tty_t* tty_new(alloc_t* mem, int fd_in)
+   tty_t* tty = mem_zalloc_tp(mem, tty_t);
+   tty->mem = mem;
+   tty->fd_in = (fd_in < 0 ? STDIN_FILENO : fd_in);
++  tty->wake_fd = -1;
+   #if defined(__APPLE__)
+   tty->esc_initial_timeout = 200;  // apple use ESC+<key> for alt-<key>
+   #else
+@@ -545,6 +547,10 @@ ic_private void tty_cursor_answer(const tty_t* tty, long row, long col) {
+   if (tty->cursor_handler != NULL) tty->cursor_handler(row, col, tty->cursor_handler_arg);
+ }
+ 
++ic_private void tty_set_wake_fd(tty_t* tty, int fd) {
++  tty->wake_fd = fd;
++}
++
+ ic_private const char* tty_paste(const tty_t* tty, ssize_t* len) {
+   *len = tty->paste_len;
+   return tty->paste;
+@@ -584,9 +590,24 @@ static bool tty_fill(tty_t* tty, long timeout_ms) {
+   }
+ }
+ 
++// Waits for a key or the wake descriptor: 1 a key, 0 the descriptor, -1 a signal came (a resize).
++ic_private int tty_wait_input(const tty_t* tty) {
++  if (tty->wake_fd < 0 || tty->wake_fd >= FD_SETSIZE) return 1;  // the read waits
++  fd_set readset;
++  FD_ZERO(&readset);
++  FD_SET(tty->fd_in, &readset);
++  FD_SET(tty->wake_fd, &readset);
++  const int maxfd = (tty->fd_in > tty->wake_fd ? tty->fd_in : tty->wake_fd);
++  if (select(maxfd + 1, &readset, NULL, NULL, NULL) < 0) return (errno == EINTR ? -1 : 1);
++  return (FD_ISSET(tty->fd_in, &readset) ? 1 : 0);  // keys first
++}
++
+ static bool tty_readc_blocking(tty_t* tty, uint8_t* c) {
+   if (tty_cpop(tty,c)) return true;
+   *c = 0;
++  const int waited = tty_wait_input(tty);
++  if (waited == 0) tty_code_pushback(tty, KEY_EVENT_WAKE);
++  if (waited <= 0) return false;
+   ssize_t nread = read(tty->fd_in, (char*)c, 1);
+   if (nread < 0 && errno == EINTR) {
+     // can happen on SIGWINCH signal for terminal resize
+@@ -845,6 +866,11 @@ static void tty_done_raw(tty_t* tty) {
+ 
+ static void tty_waitc_console(tty_t* tty, long timeout_ms);
+ 
++ic_private int tty_wait_input(const tty_t* tty) {
++  ic_unused(tty);
++  return 1;
++}
++
+ static bool tty_fill(tty_t* tty, long timeout_ms) {
+   ic_unused(tty); ic_unused(timeout_ms);
+   return false;   // a paste comes as key events here
+diff --git a/src/tty.h b/src/tty.h
+index 887001f..312a40e 100644
+--- a/src/tty.h
++++ b/src/tty.h
+@@ -50,6 +50,10 @@ ic_private bool        tty_add_typed(tty_t* tty, const char* bytes, ssize_t len)
+ ic_private void   tty_set_cursor_handler(tty_t* tty, void (*handler)(long row, long col, void* arg), void* arg);
+ ic_private void   tty_cursor_answer(const tty_t* tty, long row, long col);
+ 
++// a descriptor that ends the wait for a key with KEY_EVENT_WAKE while it is readable; -1 is none
++ic_private void   tty_set_wake_fd(tty_t* tty, int fd);
++ic_private int    tty_wait_input(const tty_t* tty);
++
+ // shared between tty.c and tty_esc.c: low level character push
+ ic_private void   tty_cpush_char(tty_t* tty, uint8_t c);
+ ic_private bool   tty_cpop(tty_t* tty, uint8_t* c);
+@@ -154,6 +158,7 @@ static inline code_t key_unicode( unicode_t u ) {
+ #define KEY_EVENT_AUTOTAB (KEY_EVENT_BASE+2)
+ #define KEY_EVENT_STOP    (KEY_EVENT_BASE+3)
+ #define KEY_EVENT_PASTE   (KEY_EVENT_BASE+4)   // a whole bracketed paste, see `tty_paste`
++#define KEY_EVENT_WAKE    (KEY_EVENT_BASE+5)   // the application wants the thread, see `tty_set_wake_fd`
+ 
+ // Convenience
+ #define KEY_CTRL_UP       (WITH_CTRL(KEY_UP))

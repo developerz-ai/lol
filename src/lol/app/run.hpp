@@ -13,8 +13,10 @@ namespace lol::app {
 // the exit code of contracts § 13: 0 done, 1 stopped, 2 setup, 3 budget.
 [[nodiscard]] int run_headless(const cli::Run& run, const std::filesystem::path& cwd);
 
-// `lol` with no -p: the REPL.
-[[nodiscard]] int run_repl(const cli::Run& run, const std::filesystem::path& cwd);
+// `lol` with no -p: the REPL. `link`: where its second window is (LOL_LINK, app/link.hpp); empty
+// without one.
+[[nodiscard]] int
+run_repl(const cli::Run& run, const std::filesystem::path& cwd, const std::filesystem::path& link);
 
 // `lol models [profile]`: every configured provider's models, one `provider/model` per line.
 [[nodiscard]] int run_models(const cli::Models& models);

@@ -10,6 +10,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace lol;
 
@@ -216,6 +217,23 @@ TEST_CASE("app screen: mail is one row, and says when there is more of it", "[ap
     s.out.on_mail("worker:a", "main", "It stands still.\n");
     CHECK(s.shows("✉ worker:a → main: It stands still."));
     CHECK_FALSE(s.shows("still. …")); // that was all
+}
+
+TEST_CASE("app screen: what lol says is told elsewhere, whole and without colours", "[app]") {
+    Scrollback s;
+    std::vector<std::string> told;
+    s.out.tell([&told](std::string_view text) { told.emplace_back(text); });
+    s.out.say("");
+    s.out.show_all({"an event tells this"});
+    s.out.on_text("main", "and this\n");
+    s.out.on_notice("and that");
+    CHECK(told.empty());
+    s.out.say("\x1b[1mone\x1b[0m");
+    s.out.say_all({"two", "", "rows"});
+    const std::string more(100, 'x'); // wider than the window
+    s.out.on_mail("main", "worker:a", more);
+    CHECK(told == std::vector<std::string>{"one", "two\n\nrows", "✉ main → worker:a: " + more});
+    CHECK(s.shows("an event tells this"));
 }
 
 TEST_CASE("app screen: a mail whose names fill the row is still one row", "[app]") {

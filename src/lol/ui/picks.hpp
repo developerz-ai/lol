@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,9 @@ public:
     bool key(PicksKey key);
     // The user's own words for the marked pick; the next one is marked then.
     void answer(std::string text);
+    // One option of each pick, by index, and every pick is accepted. False, and nothing changed:
+    // these are not as many as there are picks, or one is no option of its pick.
+    [[nodiscard]] bool choose(std::span<const std::size_t> options);
 
     // Every pick is as the user wants it.
     [[nodiscard]] bool accepted() const noexcept { return accepted_; }

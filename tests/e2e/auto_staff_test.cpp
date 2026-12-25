@@ -294,3 +294,22 @@ TEST_CASE("e2e: auto staff: the planner stops at its limit; what has no price is
     CHECK(rig.asked("CODE-IT") == Models{"glm-e2e"});
     CHECK(result.err.contains("goes on with env.anthropic/glm-e2e"));
 }
+
+TEST_CASE("e2e: -m takes a full ref with words behind it", "[e2e][staff]") {
+    // Failure first: the whole line was the model's id, and the provider had no such model.
+    Rig rig;
+    rig.on = false;
+    rig.start();
+    const auto other = rig.run({"-m", "env.anthropic/glm-e2e, fastest", "-p", std::string{kGoal}});
+    INFO(show(other));
+    CHECK(other.exit.code == 2);
+    CHECK(other.err.contains("\"fastest\" says which of OpenRouter's hosts answers, and this is "
+                             "env.anthropic/glm-e2e"));
+    CHECK(rig.asked(kGoal).empty());
+
+    const auto chain = rig.run(
+        {"-m", "env.anthropic/glm-e2e, then env.anthropic/claude-e2e", "-p", std::string{kGoal}});
+    INFO(show(chain));
+    REQUIRE(chain.exit.code == 0);
+    CHECK(rig.asked(kGoal) == Models{"glm-e2e"});
+}

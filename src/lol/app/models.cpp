@@ -3,6 +3,7 @@
 #include "lol/app/log.hpp"
 #include "lol/app/provider_fix.hpp"
 #include "lol/app/within.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/net/proxy.hpp"
 #include "lol/tools/near.hpp"
 #include "lol/ui/sources.hpp"
@@ -122,10 +123,18 @@ std::expected<std::string, std::string> CatalogResolver::resolve_said(std::strin
 
 std::expected<std::string, std::string> CatalogResolver::look_up(std::string_view ref,
                                                                  std::string_view in_use) const {
+    const auto wish = config::host_wish(ref);
     const auto split = split_ref(ref);
-    if (split &&
-        std::ranges::contains(*hub_.providers(), split->provider, &config::Provider::name)) {
-        return std::string{ref};
+    const auto providers = hub_.providers();
+    const auto own = split ? std::ranges::find(*providers, split->provider, &config::Provider::name)
+                           : providers->end();
+    if (own != providers->end()) {
+        if (wish.word.empty()) {
+            return std::string{ref};
+        }
+        if (config::at_openrouter(own->url)) {
+            return wish.name + wish.ending;
+        }
     }
     auto found = config::resolve(ref, listing_.providers, profile_, in_use);
     if (!found) {
@@ -216,7 +225,7 @@ ModelListing Models::list_once(std::string_view only) {
             continue;
         }
         config::CatalogProvider cp{
-            .name = p.name, .profile = p.profile, .url = p.url, .models = {}};
+            .name = p.name, .profile = p.profile, .url = p.url, .models = {}, .sort = p.sort};
         const auto paid = provider::billing_at(p.url);
         for (const auto& m : *models) {
             cp.models.push_back({.id = m.id,
@@ -237,7 +246,8 @@ ModelListing Models::list(std::string_view only, std::span<const std::string> wa
         std::ranges::copy(split_chain(text), std::back_inserter(names));
     }
     const auto unmatched = [&](std::string_view name) {
-        return !config::resolve(name, listing.providers, "");
+        const auto found = config::resolve(name, listing.providers, "");
+        return !found && found.error().code == config::Code::no_match;
     };
     const auto missing = std::ranges::find_if(names, unmatched);
     if (missing == names.end() || listing.providers.empty()) {
@@ -316,7 +326,9 @@ std::vector<std::string> Models::fuzzy_names(const boost::json::object& args) co
         return {};
     }
     auto names = agent::model_refs(model->get_string());
-    std::erase_if(names, [&](const auto& name) { return !provider_of(name).empty(); });
+    std::erase_if(names, [&](const auto& name) {
+        return !provider_of(name).empty() && config::host_wish(name).word.empty();
+    });
     return names;
 }
 
@@ -392,11 +404,19 @@ std::expected<std::string, Error> Models::match(std::string_view text,
     const auto provider = provider_of(text);
     const auto listed =
         std::ranges::find_if(listing.providers, [&](const auto& p) { return p.name == provider; });
+    // Nothing to check it against.
+    const auto as_typed = [&]() -> std::expected<std::string, Error> {
+        if (const auto wish = config::host_wish(text); !wish.word.empty()) {
+            const auto no_hosts = config::only_openrouter(wish, wish.name);
+            return std::unexpected(config_error(no_hosts.message, no_hosts.fix));
+        }
+        return std::string{text};
+    };
     if (!provider.empty() && listed == listing.providers.end()) {
         // An endpoint without a model list still serves models: the ref is taken as typed. One
         // that failed to answer says nothing about it, and a typo must not become the default.
         if (std::ranges::contains(listing.without_list, provider)) {
-            return std::string{text};
+            return as_typed();
         }
         return std::unexpected(
             Error{.exit = Exit::stopped,
@@ -404,13 +424,16 @@ std::expected<std::string, Error> Models::match(std::string_view text,
                   .fix = "try again, or: lol -m <ref> for one run"});
     }
     if (listed != listing.providers.end() && listed->models.empty()) {
-        return std::string{text};
+        return as_typed();
     }
     auto found = config::resolve(text, listing.providers, profile_in_use());
     if (!found) {
         auto message = found.error().message;
         auto fix = found.error().fix;
-        if (found.error().code == config::Code::no_match && !listing.failed.empty()) {
+        if (found.error().code != config::Code::no_match) {
+            return std::unexpected(config_error(std::move(message), std::move(fix)));
+        }
+        if (!listing.failed.empty()) {
             // It may be on the one that did not answer.
             message += std::format(" in the lists that loaded; {}", listing.failed.front().line);
             fix = "try again, or name it in full: lol -m <provider>/<model>";

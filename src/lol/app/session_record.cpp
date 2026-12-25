@@ -4,6 +4,7 @@
 #include "lol/app/plan_status.hpp"
 #include "lol/app/session.hpp"
 #include "lol/app/stored_history.hpp"
+#include "lol/config/host_order.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
 #include "lol/store/usage.hpp"
@@ -209,8 +210,10 @@ bool Session::listed_no_more(const std::string& model) {
     const auto it =
         std::ranges::find(listing.providers, ref->provider, &config::CatalogProvider::name);
     return it != listing.providers.end() && !it->models.empty() &&
-           std::ranges::none_of(it->models,
-                                [&](const config::CatalogModel& m) { return m.id == ref->model; });
+           std::ranges::none_of(
+               it->models, [&, id = config::listed_id(ref->model)](const config::CatalogModel& m) {
+                   return m.id == ref->model || m.id == id;
+               });
 }
 
 std::optional<fs::path> Session::inside_repo(const fs::path& dir) const {

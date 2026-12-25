@@ -318,7 +318,35 @@ TEST_CASE("model choices: OpenRouter's free models are a block apart", "[app]") 
     const auto sources = app::model_sources(listing, facts.of(), provider::SystemTime{});
     REQUIRE(sources.size() == 1);
     CHECK(sources[0].billing == "metered");
-    CHECK(sources[0].state == "$41.70 of $50 left");
+    CHECK(sources[0].state == "$41.70 of $50 left · cheapest host first");
+}
+
+TEST_CASE("model choices: which host OpenRouter is asked for is said, also without a credit",
+          "[app]") {
+    const Facts facts;
+    app::ModelListing listing{.providers = {{.name = "openrouter",
+                                             .profile = "",
+                                             .url = "https://openrouter.ai/api/v1",
+                                             .models = {{.id = "z-ai/glm-5.4"}}}},
+                              .failed = {},
+                              .without_list = {}};
+    const auto states = [&](std::string sort) {
+        listing.providers[0].sort = std::move(sort);
+        std::vector<std::string> out;
+        for (const auto& s : app::model_sources(listing, facts.of(), provider::SystemTime{})) {
+            out.push_back(s.state);
+        }
+        return out;
+    };
+    CHECK(states("balanced").empty()); // lol asks for nothing, so it says nothing
+    CHECK(states("") == std::vector<std::string>{"cheapest host first"});
+    CHECK(states("throughput") == std::vector<std::string>{"fastest host first"});
+    CHECK(states("latency") == std::vector<std::string>{"lowest-latency host first"});
+    // The model in use is marked, on whatever host it runs.
+    CHECK(app::model_choices(listing, facts.of("openrouter/z-ai/glm-5.4:nitro")).at(0).current);
+
+    listing.providers[0].url = "https://router.example.com";
+    CHECK(states("").empty()); // a router's order is its own
 }
 
 TEST_CASE("model choices: a router's :free model is free though its account is metered", "[app]") {

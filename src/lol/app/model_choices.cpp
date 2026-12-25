@@ -1,6 +1,7 @@
 #include "lol/app/model_choices.hpp"
 
 #include "lol/agent/context.hpp"
+#include "lol/config/host_order.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,15 @@ bool costs_nothing(const provider::ModelInfo& info) {
 bool named_free(std::string_view id) {
     return std::ranges::any_of(std::array{":free", "/free", "-free"},
                                [id](std::string_view end) { return id.ends_with(end); });
+}
+
+// Which of a model's hosts OpenRouter is asked to prefer; empty: none.
+std::string_view host_first(const config::CatalogProvider& p) {
+    const auto sort = config::sort_at(p.url, p.sort);
+    return sort == "price"        ? "cheapest host first"
+           : sort == "throughput" ? "fastest host first"
+           : sort == "latency"    ? "lowest-latency host first"
+                                  : "";
 }
 
 std::string profile_of(const config::CatalogProvider& p) {
@@ -70,6 +80,7 @@ private:
 std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                                            const ModelListFacts& facts) {
     std::vector<ui::ModelChoice> out;
+    const auto current = config::listed_id(facts.current); // whatever its hosts
     for (const auto& p : listing.providers) {
         const auto paid = provider::billing_at(p.url);
         const SourceNames names{listing, facts, p};
@@ -91,7 +102,7 @@ std::vector<ui::ModelChoice> model_choices(const ModelListing& listing,
                 .price_in = info.pricing ? std::optional{info.pricing->in} : std::nullopt,
                 .price_out = info.pricing ? std::optional{info.pricing->out} : std::nullopt,
                 .intel = score ? std::optional{score->value} : std::nullopt,
-                .current = facts.current == p.name + "/" + m.id};
+                .current = current == p.name + "/" + m.id};
             if (choice.billing.empty()) {
                 choice.billing = paid == "metered" && costs_nothing(info) ? "free" : paid;
             }
@@ -111,17 +122,20 @@ model_sources(const ModelListing& listing, const ModelListFacts& facts, provider
     std::vector<ui::Source> out;
     for (const auto& p : listing.providers) {
         const auto account = facts.account(p.name);
-        if (!account) {
-            continue;
-        }
-        if (account->sources.empty()) {
+        if (!account || account->sources.empty()) {
             // The key's credit is what a paid model spends: it says nothing of the free ones.
-            out.push_back({.profile = profile_of(p),
-                           .provider = p.name,
-                           .id = own_name(p.name),
-                           .name = shown_name(p.name),
-                           .billing = std::string{provider::billing_at(p.url)},
-                           .state = facts.scrub(account->label)});
+            auto state = account ? facts.scrub(account->label) : std::string{};
+            if (const auto first = host_first(p); !first.empty()) {
+                state += (state.empty() ? "" : " · ") + std::string{first};
+            }
+            if (account || !state.empty()) {
+                out.push_back({.profile = profile_of(p),
+                               .provider = p.name,
+                               .id = own_name(p.name),
+                               .name = shown_name(p.name),
+                               .billing = std::string{provider::billing_at(p.url)},
+                               .state = std::move(state)});
+            }
             continue;
         }
         const SourceNames names{listing, facts, p};
