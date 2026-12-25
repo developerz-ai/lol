@@ -2,8 +2,9 @@
 // `docker exec` or `kubectl exec`. Each gives its exit code: 0 done, 1 could not, 2 not understood.
 import { existsSync, readFileSync } from 'node:fs';
 import { type Config, databaseOf, type Env, readConfig } from './config';
+import type { Said } from './console';
 import type { Fetch } from './providers/models';
-import { backup, type Listed, Store } from './store/store';
+import { backup, type Listed, NOT_YET, Store } from './store/store';
 
 export interface CommandParts {
   readonly env: Env;
@@ -13,6 +14,9 @@ export interface CommandParts {
   /** Where the running relay leaves its join link, and why it has none yet. */
   readonly joinFile: string;
   readonly whyFile: string;
+  /** The socket file on which the running relay hears `relay setup`. */
+  readonly console: string;
+  readonly stdin: () => Promise<string>;
 }
 
 export const HELP = `relay                    run
@@ -20,6 +24,10 @@ relay join               print the link that lets somebody join
 relay members            who is in
 relay remove <login>     take somebody out, with their keys and servers; also by the gh:… of
                          \`relay members\`
+relay setup <gh:id>      set a member up, or bring them up to date, from JSON on stdin; also by
+                         login. {"key": "…", "model": "…",
+                         "providers": [{"kind": "openrouter", "name": "…", "url": "…", "key": "…"}],
+                         "boxes": [{"host": "…", "user": "…", "port": 22, "name": "…"}]}
 relay backup <file>      a whole copy of the data, while it runs
 relay health             0 when it answers`;
 
@@ -42,7 +50,11 @@ const join = ({ joinFile, whyFile, out, err }: CommandParts): number => {
 };
 
 const row = ({ login, uid, boxes, joinedAt }: Listed): string =>
-  `${login}\t${uid}\t${boxes} servers\tsince ${new Date(joinedAt).toISOString().slice(0, 10)}`;
+  `${login}\t${uid}\t${boxes} servers\t${
+    joinedAt === NOT_YET
+      ? 'has not joined yet'
+      : `since ${new Date(joinedAt).toISOString().slice(0, 10)}`
+  }`;
 
 const members = ({ env, out }: CommandParts): number => {
   for (const one of withStore(readConfig(env), (store) => store.listed())) out(row(one));
@@ -74,6 +86,34 @@ const remove = ({ env, out, err }: CommandParts, who: string): number => {
   return 1;
 };
 
+/** The running relay does it, so that its pages and servers have it at once. */
+const setup = async (parts: CommandParts, who: string): Promise<number> => {
+  const init = { method: 'POST', body: await parts.stdin(), unix: parts.console };
+  let code = 0;
+  try {
+    const response = await parts.fetch(`http://relay/?who=${encodeURIComponent(who)}`, init);
+    if (!response.ok) {
+      parts.err(response.status === 413 ? 'the document is too large' : 'the relay failed at this');
+      return 1;
+    }
+    let rest = '';
+    const decoder = new TextDecoder();
+    for await (const bytes of response.body ?? []) {
+      const lines = (rest + decoder.decode(bytes, { stream: true })).split('\n');
+      rest = lines.pop() ?? '';
+      for (const text of lines) {
+        const { line, bad } = JSON.parse(text) as Said;
+        if (bad) code = 1;
+        parts.out(line);
+      }
+    }
+  } catch {
+    parts.err('the relay does not answer: it is starting, stopping, or not running here');
+    return 1;
+  }
+  return code;
+};
+
 const health = async ({ env, fetch: get }: CommandParts): Promise<number> => {
   try {
     const signal = AbortSignal.timeout(3_000);
@@ -90,7 +130,7 @@ export const runCommand = async (
   parts: CommandParts,
 ): Promise<number | null> => {
   const [command, value, ...more] = args;
-  const wants = command === 'remove' || command === 'backup';
+  const wants = command === 'remove' || command === 'backup' || command === 'setup';
   if (command !== undefined && more.length === 0 && (value !== undefined) === wants) {
     switch (command) {
       case 'join':
@@ -99,6 +139,8 @@ export const runCommand = async (
         return members(parts);
       case 'remove':
         return remove(parts, value ?? '');
+      case 'setup':
+        return setup(parts, value ?? '');
       case 'backup':
         backup(databaseOf(readConfig(parts.env)), value ?? '');
         return 0;

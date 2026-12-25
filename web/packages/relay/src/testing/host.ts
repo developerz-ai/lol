@@ -242,6 +242,7 @@ export interface FakeSsh extends Ssh {
 
 export const fakeSsh = (): FakeSsh => {
   const hosts: FakeHost[] = [];
+  const brought = new Map<string, KeyPair>();
   let keys = 0;
   const key = (source: KeyPair['source'], privateKey: string): KeyPair => {
     keys += 1;
@@ -267,7 +268,9 @@ export const fakeSsh = (): FakeSsh => {
     makeKey: async () => key('made', `private ${keys + 1}`),
     readKey: async (privateKey) => {
       if (privateKey === 'broken') throw refuse('invalid', 'This is not a private key.');
-      return key('brought', privateKey);
+      const pair = brought.get(privateKey) ?? key('brought', privateKey);
+      brought.set(privateKey, pair);
+      return pair;
     },
   };
 };

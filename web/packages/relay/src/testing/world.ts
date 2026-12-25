@@ -125,6 +125,8 @@ export interface WorldOptions {
   readonly fetch?: Fetch;
   readonly store?: Store;
   readonly proxies?: number;
+  /** The socket file for `relay setup`. */
+  readonly console?: string;
 }
 
 export const makeWorld = async (options: WorldOptions = {}): Promise<World> => {
@@ -152,6 +154,7 @@ export const makeWorld = async (options: WorldOptions = {}): Promise<World> => {
     hostname: '127.0.0.1',
     port: 0,
     proxies: options.proxies ?? 1,
+    ...(options.console === undefined ? {} : { console: options.console }),
     fetch: options.fetch ?? (async () => Response.json({ data: [{ id: 'm1' }] })),
     now,
     sleep: async () => {},

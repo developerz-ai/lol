@@ -14,6 +14,7 @@ import { hubVerifier } from './src/token';
 
 const JOIN = join(tmpdir(), 'lol-relay-join');
 const WHY = join(tmpdir(), 'lol-relay-why');
+const CONSOLE = join(tmpdir(), 'lol-relay-console', 'socket');
 const STOP_WITHIN = 5_000;
 
 /** A fault's own words only: what was asked may hold a key. */
@@ -42,6 +43,7 @@ const start = async (config: Config): Promise<void> => {
       hostname: tls ? '127.0.0.1' : '0.0.0.0',
       port: config.port,
       proxies: config.proxies,
+      console: CONSOLE,
       log,
     });
   const running = run({
@@ -76,6 +78,8 @@ if (import.meta.main) {
       err: (line) => console.error(line),
       joinFile: JOIN,
       whyFile: WHY,
+      console: CONSOLE,
+      stdin: () => Bun.stdin.text(),
     });
     if (code !== null) process.exit(code);
     await start(readConfig(process.env));

@@ -4,6 +4,7 @@ import { UPLOAD_PART_BYTES } from '@web/protocol';
 import type { Ssh } from './box/port';
 import { Brake } from './brake';
 import { CLOSE_LEFT, Connection, type ConnectionParts } from './connection';
+import { openConsole } from './console';
 import { Member, type MemberParts } from './member';
 import type { Notifier } from './notify';
 import { FULL } from './page';
@@ -29,6 +30,8 @@ export interface RelayOptions {
   readonly port: number;
   /** How many proxies in front add to `X-Forwarded-For`. */
   readonly proxies: number;
+  /** The socket file `relay setup` talks to; without it nobody is set up from the console. */
+  readonly console?: string;
   readonly fetch?: Fetch;
   readonly now?: () => Millis;
   readonly sleep?: (millis: number, signal: AbortSignal) => Promise<void>;
@@ -77,6 +80,7 @@ export const startRelay = (options: RelayOptions): Relay => {
   const uploads = new Uploads(now);
   const members = new Map<string, Member>();
   const connections = new Set<Connection>();
+  const ended = new AbortController();
   let stopping = false;
 
   const memberParts: MemberParts = {
@@ -101,10 +105,14 @@ export const startRelay = (options: RelayOptions): Relay => {
     return member;
   };
   for (const me of store.members()) load(me);
+  /** Set up from the console and not here yet: no member until they gave the password. */
+  const invited = new Set(store.invited());
+  const memberOf = (uid: string) => (invited.has(uid) ? undefined : members.get(uid));
 
   /** For good: the rows are deleted already. */
   const end = async (member: Member, reason: string): Promise<void> => {
     members.delete(member.me.uid);
+    invited.delete(member.me.uid);
     await member.leave(CLOSE_LEFT, reason);
   };
 
@@ -116,11 +124,17 @@ export const startRelay = (options: RelayOptions): Relay => {
     now,
     log,
     info: options.info,
-    member: (uid) => members.get(uid),
+    member: memberOf,
     async join({ me }) {
       const key = await options.ssh.makeKey();
       const already = members.get(me.uid); // from another page, while the key was made
-      if (already !== undefined) return already;
+      if (already !== undefined) {
+        if (invited.delete(me.uid)) {
+          store.arrived(me.uid, now());
+          log(`${me.login} joined`);
+        }
+        return already;
+      }
       if (stopping) throw refuse('offline', 'The relay is restarting.');
       store.join(me, key, now());
       log(`${me.login} joined`);
@@ -178,7 +192,7 @@ export const startRelay = (options: RelayOptions): Relay => {
     try {
       const token = /^Bearer (\S+)$/.exec(request.headers.get('authorization') ?? '')?.[1];
       const { me } = await options.verifier.verify(token ?? '');
-      const member = members.get(me.uid);
+      const member = memberOf(me.uid);
       if (member === undefined) throw refuse('not_member', 'You have not joined this relay yet.');
       const read = (name: string) => url.searchParams.get(name) ?? '';
       const session = read('session');
@@ -271,6 +285,26 @@ export const startRelay = (options: RelayOptions): Relay => {
     },
   });
 
+  const setups =
+    options.console === undefined
+      ? null
+      : openConsole(options.console, {
+          ssh: options.ssh,
+          listed: () => store.listed(),
+          member: (uid) => members.get(uid),
+          async invite(uid) {
+            const key = await options.ssh.makeKey();
+            const already = members.get(uid);
+            if (already !== undefined) return already;
+            const me = { uid, login: uid, name: uid, avatar: null };
+            store.invite(me, key);
+            invited.add(uid);
+            return load(me);
+          },
+          sleep: (millis) => (options.sleep ?? sleepUntil)(millis, ended.signal),
+          log,
+        });
+
   const sweep = (): void => {
     for (const connection of connections) connection.sweep();
     uploads.sweep();
@@ -294,6 +328,8 @@ export const startRelay = (options: RelayOptions): Relay => {
     look,
     async stop() {
       stopping = true;
+      ended.abort();
+      setups?.stop();
       for (const timer of timers) clearInterval(timer);
       for (const connection of [...connections]) connection.close(1001, 'the relay restarts');
       await Promise.all([...members.values()].map((member) => member.close(1001, 'restart')));

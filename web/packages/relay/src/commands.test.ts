@@ -31,6 +31,8 @@ const make = (name: string) => {
       err: (line) => err.push(line),
       joinFile: join(data, 'join'),
       whyFile: join(data, 'why'),
+      console: join(data, 'console'),
+      stdin: async () => '',
     });
     return { code, out: out.join('\n'), err: err.join('\n') };
   };
@@ -46,6 +48,7 @@ test('what is not understood says what there is, and does nothing', async () => 
     ['fly'],
     ['remove'],
     ['backup'],
+    ['setup'],
     ['members', 'ann'],
     ['remove', 'ann', 'bob'],
     [''],

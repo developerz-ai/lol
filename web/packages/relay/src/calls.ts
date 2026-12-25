@@ -45,7 +45,7 @@ const termOf = (page: Page, term: number) => {
   return open;
 };
 
-const useKey = async (member: Member, pair: KeyPair): Promise<Output<'key.set'>> => {
+export const useKey = async (member: Member, pair: KeyPair): Promise<Output<'key.set'>> => {
   await member.changeKey(pair);
   const { privateKey: _, ...shown } = pair;
   return shown;

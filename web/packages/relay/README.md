@@ -17,6 +17,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 | update | run the same line again. Data, password and settings stay |
 | set something | put it before `sh`: `curl … \| RELAY_HOST=relay.example.com sh`. It is kept for the next time; an empty value (`RELAY_NAME= sh`) clears it |
 | see the join link again | `docker exec lol-relay relay join` |
+| set somebody up from the console | `docker exec -i lol-relay relay setup <github login> < me.json`: see below |
 | change the password | `curl … \| RELAY_PASSWORD=<new> sh`. Members who are in stay in |
 | see who is in | `docker exec lol-relay relay members` |
 | take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the key the relay made for them goes from the servers it can reach. Change the password too |
@@ -41,6 +42,28 @@ It looks whether the ports are free, puts Docker there when there is none, start
 | `PORT` | `8080` | the port of the relay itself; with `RELAY_TLS=auto` it is only open inside the container |
 
 `RELAY_PASSWORD_FILE` and `RELAY_SECRET_FILE` name a file with the value instead.
+
+## Set somebody up from the console
+
+`docker exec -i lol-relay relay setup <who> < me.json` (`kubectl exec -i deploy/lol-relay -- relay setup <who> < me.json`) gives a member an SSH key, providers, a model and servers, through the same checks as the page. Every part can be left out:
+
+```json
+{
+  "key": "<a private SSH key, the whole file as one string>",
+  "providers": [
+    { "kind": "openrouter", "key": "<key>" },
+    { "kind": "router", "name": "work", "url": "https://router.example.com", "key": "<key>" }
+  ],
+  "model": "work/<model>",
+  "boxes": [{ "host": "203.0.113.7", "user": "root", "port": 22, "name": "eu-3" }]
+}
+```
+
+- `<who>` is a login that `relay members` shows, or `gh:<number>`, the `id` at `https://api.github.com/users/<login>`. With the number it also works for somebody who has not joined yet: all is there when they join, for which they still need the password. Look twice at the number: whoever has that account gets what is in the document.
+- Run it again with more, or with changes. A provider with the same name, or a server with the same address, user and port, is brought up to date; what is not in the document stays.
+- It prints a line for each thing and waits up to 60 s for the servers. It ends with 1 when something was refused; the rest is done all the same.
+- The key counts as the member's own: the relay never takes it off a server.
+- It needs the running relay, and talks to it through a socket file that only the container's own user can open. No port leads there. Keep the document out of the arguments and out of a history: it holds keys.
 
 ## Its name and certificate
 
@@ -88,6 +111,7 @@ Measured in the image at 512 MB (2026-12-25), each with one member who means har
 | | |
 |---|---|
 | `main.ts` | the program: wiring and signals |
+| `src/commands.ts`, `src/console.ts` | `relay join`, `members`, …; `relay setup`, on both ends of its socket file |
 | `src/run.ts`, `src/front/` | start order; Caddy, names and certificates |
 | `src/server.ts`, `src/connection.ts`, `src/calls.ts` | the port, one socket, what each request does |
 | `src/member.ts`, `src/pages.ts`, `src/page.ts` | what is live for a member; the bound over all their pages; what goes to one page, and what waits while it is slow |

@@ -47,6 +47,15 @@ export class Member {
   /** Without its private half; still known when an operator deleted the rows. */
   private key: SshKey;
 
+  get shownKey(): SshKey {
+    return this.key;
+  }
+
+  /** `null` when it was taken off the list. */
+  boxOf(id: string): Box | null {
+    return this.hosts.get(id)?.box() ?? null;
+  }
+
   constructor(
     public me: Me,
     readonly store: MemberStore,
@@ -292,7 +301,7 @@ export class Member {
     );
     this.store.setKey(key);
     this.key = shownKey(key);
-    await this.distrust(took, old, { leaving: false });
+    if (old.publicKey !== key.publicKey) await this.distrust(took, old, { leaving: false });
     // One that did not take the old key may take this one; by itself it does not ask again.
     this.each((host) => {
       if (host.box().state === 'refused') host.open();

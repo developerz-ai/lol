@@ -7,6 +7,8 @@ import { MemberStore } from './member-store';
 import { migrate } from './schema';
 
 const PROBE = 'seal';
+/** The time somebody joined who has not. */
+export const NOT_YET = 0;
 
 export interface Listed {
   readonly login: string;
@@ -79,6 +81,21 @@ export class Store {
          FROM members ORDER BY joined_at, uid`,
       )
       .all();
+  }
+
+  /** Set up by whoever runs the relay, and not here yet: they join with the password as all do. */
+  invite(me: Me, key: KeyPair): void {
+    this.join(me, key, NOT_YET);
+  }
+
+  invited(): readonly string[] {
+    return this.listed()
+      .filter(({ joinedAt }) => joinedAt === NOT_YET)
+      .map(({ uid }) => uid);
+  }
+
+  arrived(uid: string, now: Millis): void {
+    this.db.query('UPDATE members SET joined_at = ? WHERE uid = ?').run(now, uid);
   }
 
   has(uid: string): boolean {
