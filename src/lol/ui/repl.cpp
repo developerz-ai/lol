@@ -397,10 +397,10 @@ std::vector<Pastes::Piece> Repl::remember(std::string_view line) {
 void Repl::add_earlier() {
     static std::once_flag once;
     std::call_once(once, [this] {
-        for (auto& pieces : handler_.earlier()) {
+        for (const auto& pieces : handler_.earlier()) {
             std::string line;
-            for (auto& piece : pieces) {
-                line += piece.pasted ? pastes_.keep(std::move(piece.text)) : piece.text;
+            for (const auto& piece : pieces) {
+                line += piece.pasted ? pastes_.keep(piece.text) : piece.text;
             }
             ic_history_add_older(line.c_str());
         }

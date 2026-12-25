@@ -194,7 +194,7 @@ private:
         const auto message = std::string_view(head_).substr(head_.find('\n') + 1);
         if (const auto bad = guards::scan_public_text(message, known_)) {
             refusal_ = std::format(
-                "not pushed: the message of a commit it sends ({0}) is public text; {1} Write it "
+                "not pushed: the message of a commit it sends ({0}) is public text; {1}. Write it "
                 "anew: `git commit --amend -m '…'` when it is the last one, else `git reset --soft "
                 "{0}~1` on its branch (the files stay as they are) and commit again.",
                 commit(),

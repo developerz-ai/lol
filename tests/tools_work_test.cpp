@@ -138,16 +138,19 @@ TEST_CASE("silence: a client that waits for a server's answer is at work", "[too
     };
 
     const auto row = GENERATE(
-#if !defined(__APPLE__) // a script goes by its interpreter's name there, and is no client
         Row{.program = "docker", .parent = "", .lives = true},
         Row{.program = "ssh", .parent = "make", .lives = true},
-#endif
         // Its other end is a `sleep`, which never says hello: no network, no file of the user's.
         Row{.program = "ssh", .parent = "", .lives = true, .real = true},
         // It moves data, or is stuck.
         Row{.program = "ssh", .parent = "git", .lives = false},
         Row{.program = "sshfoo", .parent = "", .lives = false});
     CAPTURE(row.program, row.parent, row.real);
+#if defined(__APPLE__)
+    if (row.lives && !row.real) {
+        SKIP("a script goes by its interpreter's name here, and is no client");
+    }
+#endif
     if (row.real && find_program("ssh").empty()) {
         SKIP("no ssh on this machine");
     }

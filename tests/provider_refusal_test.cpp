@@ -5,12 +5,17 @@
 
 #include "support/provider_fakes.hpp"
 
+#include <boost/asio/awaitable.hpp>
 #include <boost/json/parse.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
+#include <expected>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace lol::provider;
@@ -74,6 +79,29 @@ struct World {
     }
 };
 
+// Does something else once, while the next request is under way.
+class Meanwhile final : public Transport {
+public:
+    Meanwhile(Transport& real, std::function<void()> hook) : real_(real), hook_(std::move(hook)) {}
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    request(lol::net::Request request) override {
+        return real_.request(std::move(request));
+    }
+
+    boost::asio::awaitable<std::expected<lol::net::Response, lol::net::Error>>
+    stream(lol::net::Request request, lol::net::OnChunk on_chunk) override {
+        if (auto hook = std::exchange(hook_, nullptr)) {
+            hook();
+        }
+        return real_.stream(std::move(request), std::move(on_chunk));
+    }
+
+private:
+    Transport& real_;
+    std::function<void()> hook_;
+};
+
 } // namespace
 
 TEST_CASE("refusal: every vendor's words for refused content are one kind of error",
@@ -90,10 +118,10 @@ TEST_CASE("refusal: every vendor's words for refused content are one kind of err
         Case{Dialect::openai_chat, "openrouter/403-moderation.http", "flagged for \"violence\""},
         Case{Dialect::openai_chat, "openrouter/403-guardrail.http", "prompt injection patterns"},
         Case{Dialect::openai_chat, "openrouter/403-upstream.http", "sensitive content in input"},
-        Case{Dialect::openai_chat, "openrouter/content_filter.sse", "This request was declined."},
+        Case{Dialect::openai_chat, "openrouter/content_filter.sse", "This request was declined"},
         Case{Dialect::openai_responses, "openrouter/responses_refusal.sse", "declined to respond"},
         Case{Dialect::anthropic, "openrouter/messages_refusal.sse", "Your input was flagged"},
-        Case{Dialect::anthropic, "anthropic/refusal.sse", "it could enable cyber harm."},
+        Case{Dialect::anthropic, "anthropic/refusal.sse", "it could enable cyber harm"},
         Case{Dialect::anthropic, "anthropic/refusal_at_once.sse", "it gave no reason"},
         Case{Dialect::anthropic, "anthropic/400-content.http", "content filtering policy"},
         Case{Dialect::openai_responses, "openai/invalid_prompt.sse", "violating our usage policy"},
@@ -121,6 +149,7 @@ TEST_CASE("refusal: every vendor's words for refused content are one kind of err
     CHECK(line.starts_with("mar/m: refused the content — "));
     CHECK(line.contains(c.said));
     CHECK_FALSE(line.contains("base_resp")); // the words, not the JSON around them
+    CHECK_FALSE(line.ends_with('.'));        // what follows brings its own
 }
 
 TEST_CASE("refusal: a key, a window or a request that is wrong is none", "[provider][refusal]") {
@@ -209,6 +238,55 @@ TEST_CASE("refusal: a conversation that still holds what a model refused stays w
     w.transport.push_fixture("anthropic/text.sse");
     REQUIRE(run(router.stream(request, sink)).has_value());
     CHECK(w.asked().back() == "claude-test");
+}
+
+TEST_CASE("refusal: a one-shot call that waits out an outage is not sent to the refuser again",
+          "[provider][refusal][router]") {
+    // Failure first: a judge's 10 KB went to the model that had refused them at every wake.
+    World w;
+    auto router = w.router({{&w.first, "claude-test"}, {&w.second, "glm-test"}});
+    NullSink sink;
+    auto request = ask("judge this page");
+    request.agent = "judge";
+    request.cache = false;
+    w.transport.push_fixture("anthropic/refusal_at_once.sse");
+    w.transport.push(response(503, "busy", {{"retry-after", "120"}}));
+    REQUIRE_FALSE(run(router.stream(request, sink)).has_value());
+    // The first call of another agent, which has the router forget who has been silent for long.
+    w.transport.push_fixture("anthropic/text.sse");
+    REQUIRE(run(router.stream(ask(), sink)).has_value());
+    w.transport.push_fixture("openrouter/text.sse");
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    CHECK(w.asked() ==
+          std::vector<std::string>{"claude-test", "glm-test", "claude-test", "glm-test"});
+}
+
+TEST_CASE("refusal: it is remembered while another agent's first call ends",
+          "[provider][refusal][router]") {
+    // Failure first: noted without a time, it looked an hour old and was forgotten, and the
+    // refuser was asked, and billed, again.
+    World w;
+    NullSink sink;
+    std::function<void()> worker;
+    Meanwhile transport{w.transport, [&] { worker(); }};
+    Provider second{endpoint("second"), {.transport = transport}};
+    auto router = w.router({{&w.first, "claude-test"}, {&second, "glm-test"}});
+    worker = [&] {
+        auto other = ask("another page");
+        other.agent = "worker";
+        CHECK(run(router.stream(other, sink)).has_value());
+    };
+    auto request = ask("read this page");
+    w.transport.push_fixture("anthropic/refusal_at_once.sse");
+    w.transport.push_fixture("anthropic/text.sse"); // the worker's
+    w.transport.push_fixture("openrouter/text.sse");
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    request.messages.push_back(Message{.role = Role::assistant, .parts = {Text{"done"}}});
+    request.messages.push_back(Message{.parts = {Text{"and now?"}}});
+    w.transport.push_fixture("openrouter/text.sse");
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    CHECK(w.asked() ==
+          std::vector<std::string>{"claude-test", "claude-test", "glm-test", "glm-test"});
 }
 
 TEST_CASE("refusal: with nobody else to ask, the model that refused is asked once a call",

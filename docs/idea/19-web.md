@@ -37,7 +37,7 @@ Added with an address (`root@203.0.113.7`, several lines at once). The relay sig
 | github | `gh` signed in: from another box of the same member, or by a code the page shows |
 | workspace | `~/workspace` |
 
-A lost connection comes back by itself, after longer and longer pauses. A box that is there and says nothing for 90 seconds (out of memory, a disk that hangs) counts as offline too, with that as the reason. While a page shows a box, one shell waits on it for the next request, so that this has one way to go and not three; it goes with the page.
+A lost connection comes back by itself, after longer and longer pauses. A box that is there and says nothing for 90 seconds (out of memory, a disk that hangs) counts as offline too, with that as the reason. What the relay itself runs there (the look at the box, the events of an open session) is begun again each time the server kills it, for as long as the connection is up. While a page shows a box, one shell waits on it for the next request, so that this has one way to go and not three; it goes with the page.
 
 ## Work
 A **session** is a lol or a plain shell in its own tmux window on a socket of its own (`tmux -L lol`), so it outlives the browser, the relay and the network. Two tasks run on a box at a time by default (`limit`): a server is out of CPU and memory long before a model is out of tokens. The next one waits in the box's queue and starts by itself.

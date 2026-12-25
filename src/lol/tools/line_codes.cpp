@@ -15,29 +15,71 @@ using guards::Link;
 using guards::Parsed;
 using guards::Words;
 
-// After one of these the shell does not go on to the next command of the line, or runs some that
-// are not on it. `set -x` would print the walk itself.
-bool leaves_the_line(const Words& words) {
-    static constexpr std::array<std::string_view, 7> kLeave{
-        "eval", "exec", "exit", "logout", "return", "shopt", "trap"};
-    const auto at = guards::command_index(words);
-    if (at >= words.size()) {
-        return false;
+// `set` with nothing but options the walk works under: `set -x` would print it, `set -a` export its
+// variables, `set -o posix` read it another way.
+bool plain_set(const Words& words, std::size_t at) {
+    static constexpr std::array<std::string_view, 6> kNames{
+        "errexit", "errtrace", "noclobber", "noglob", "nounset", "pipefail"};
+    for (++at; at < words.size(); ++at) {
+        const std::string_view option = words[at];
+        if (std::ranges::contains(kNames, option)) {
+            continue;
+        }
+        if (option.size() < 2 || std::string_view("-+").find(option[0]) == option.npos ||
+            option.find_first_not_of("CEefou", 1) != option.npos) {
+            return false;
+        }
     }
-    const auto rest =
-        std::ranges::subrange(words.begin() + static_cast<std::ptrdiff_t>(at) + 1, words.end());
-    return std::ranges::contains(kLeave, std::string_view(words[at])) ||
-           (words[at] == "set" && std::ranges::any_of(rest, [](const std::string& option) {
-                return option == "functrace" || option == "xtrace" || option == "verbose" ||
-                       (option.size() > 1 && option.find_first_of("-+") == 0 &&
-                        option.find_first_of("Tvx") != option.npos);
-            }));
+    return true;
 }
 
+// Commands after which the shell does not go on to the next one of the line, runs some that are not
+// on it, or writes somewhere else: what they do is not seen from here.
+bool leaves_the_line(const Words& words) {
+    static constexpr std::array<std::string_view, 13> kLeave{"!",
+                                                             ".",
+                                                             "[[",
+                                                             "coproc",
+                                                             "enable",
+                                                             "eval",
+                                                             "exec",
+                                                             "exit",
+                                                             "logout",
+                                                             "return",
+                                                             "shopt",
+                                                             "source",
+                                                             "trap"};
+    // Up to the command itself: `command exit`, and `exec > file` that names none.
+    const auto at = guards::command_index(words);
+    const auto head = words | std::views::take(at + 1);
+    return std::ranges::any_of(
+               head, [](std::string_view word) { return std::ranges::contains(kLeave, word); }) ||
+           (at < words.size() && words[at] == "set" && !plain_set(words, at));
+}
+
+// `npx`, `A=` for an assignment; empty for what no part of its text names (`> file`, `$CMD`).
+std::string name_of(const Words& words) {
+    if (words.empty()) {
+        return {};
+    }
+    const auto at = guards::command_index(words);
+    const std::string_view word = at < words.size() ? words[at] : words.back();
+    const auto set = at < words.size() ? word.npos : word.find('='); // of an assignment alone
+    const auto name = set == word.npos ? guards::basename(word) : word.substr(0, set + 1);
+    const auto plain = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"._+-=[@"}.contains(c);
+    };
+    return std::ranges::all_of(name, plain) ? std::string(name) : std::string();
+}
+
+// Only commands joined by `;`, `&&`, `||`, `|` or a new line, each with a name.
 bool straight(const Parsed& line) {
     return !line.nested && !line.open && !std::ranges::contains(line.links, Link::background) &&
+           std::ranges::all_of(line.brackets, &std::string::empty) &&
            std::ranges::none_of(line.commands, [](const Words& words) {
-               return guards::opens_block(words) || leaves_the_line(words);
+               return guards::opens_block(words) || leaves_the_line(words) ||
+                      name_of(words).empty();
            });
 }
 
@@ -59,22 +101,6 @@ bool hides_a_check(const Parsed& line, const std::function<bool(const Words&)>& 
     });
 }
 
-// `npx`, `A=` for an assignment; what the row could not hold is `command`, and so is `> file`.
-std::string name_of(const Words& words) {
-    if (words.empty()) {
-        return "command";
-    }
-    const auto at = guards::command_index(words);
-    const std::string_view word = at < words.size() ? words[at] : words.back();
-    const auto name =
-        at < words.size() ? guards::basename(word) : word.substr(0, word.find('=') + 1);
-    const auto plain = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-               std::string_view{"._+-=[@"}.contains(c);
-    };
-    return !name.empty() && std::ranges::all_of(name, plain) ? std::string(name) : "command";
-}
-
 std::string_view between(Link link) {
     switch (link) {
     case Link::and_then:
@@ -91,27 +117,48 @@ std::string_view between(Link link) {
 // Bash runs a DEBUG trap before every simple command, each one of a pipe too, and has the codes of
 // what ended last. So the walk counts along: __lol_w the names, __lol_j what stands behind each;
 // [__lol_b, __lol_e) is the pipe at work, __lol_n how many of its commands begin yet, __lol_g what
-// stood behind the one before. A pipe of another length than expected is a line read wrong, and
-// then nothing is said.
+// stood behind the one before.
+// The line was read here, not by bash, and may have been read wrong. So the walk holds each command
+// that bash begins (BASH_COMMAND) against the name it expects, and each pipe against its length:
+// one mismatch, and nothing is said (__lol_x). Only the last event may differ (__lol_m), that of
+// the EXIT trap itself, which still has the name of the command the line ended with.
+// `$_` is the line's own (__lol_u): the trap would leave its last word there.
 constexpr std::string_view kWalk =
-    R"(__lol_c=(); __lol_b=0; __lol_e=0; __lol_n=0; __lol_g="; "; __lol_x=; )"
-    R"(__lol_step() { local r="$1" i; shift; )"
-    R"(if [ "$__lol_n" -gt 0 ]; then __lol_n=$((__lol_n-1)); return 0; fi; )"
+    R"(__lol_u="$_"; __lol_v=; __lol_c=(); __lol_b=0; __lol_e=0; __lol_n=0; __lol_g="; "; )"
+    R"(__lol_x=; __lol_m=; )"
+    R"(__lol_is() { case "$BASH_COMMAND" in *"$1"*) return 0;; esac; __lol_m=1; return 1; }; )"
+    R"(__lol_step() { local __lol_r="$1" __lol_i; [ -z "$__lol_v" ] || __lol_u="$2"; __lol_v=1; shift 2; )"
+    R"([ -z "$__lol_m" ] || __lol_x=1; [ -z "$__lol_x" ] || return 0; )"
+    R"(if [ "$__lol_n" -gt 0 ]; then )"
+    R"(__lol_is "${__lol_w[$((__lol_e-__lol_n))]}" || __lol_x=1; __lol_n=$((__lol_n-1)); return 0; fi; )"
     R"(if [ "$__lol_e" -gt "$__lol_b" ]; then )"
-    R"(if [ "$#" -ne $((__lol_e-__lol_b)) ]; then __lol_x=1; __lol_n=1000000000; return 0; fi; )"
+    R"(if [ "$#" -ne $((__lol_e-__lol_b)) ]; then __lol_x=1; return 0; fi; )"
     R"(while [ "$__lol_b" -lt "$__lol_e" ]; do )"
     R"(__lol_c[$__lol_b]="$1"; shift; __lol_b=$((__lol_b+1)); done; fi; )"
-    R"(while [ "$__lol_e" -lt "${#__lol_w[@]}" ]; do i="$__lol_e"; )"
-    R"(while [ "${__lol_j[$i]}" = " | " ]; do i=$((i+1)); done; )"
-    R"(case "$__lol_g$r" in " && 0"|" || "[1-9]*|"; "*) )"
-    R"(__lol_n=$((i-__lol_e)); __lol_e=$((i+1)); __lol_g="${__lol_j[$i]}"; return 0;; esac; )"
-    R"(__lol_e=$((i+1)); __lol_b="$__lol_e"; __lol_g="${__lol_j[$i]}"; done; }; )"
-    R"(__lol_say() { trap - DEBUG; [ -z "$__lol_x" ] || return 0; local i o=; )"
-    R"(for i in "${!__lol_w[@]}"; do o="$o${__lol_w[$i]} ${__lol_c[$i]--}${__lol_j[$i]}"; done; )"
-    R"(echo "[exit codes: $o]"; }; )";
-constexpr std::string_view kWatch = R"(trap '__lol_step "$?" "${PIPESTATUS[@]}"' DEBUG)";
+    R"(while [ "$__lol_e" -lt "${#__lol_w[@]}" ]; do __lol_i="$__lol_e"; )"
+    R"(while [ "${__lol_j[$__lol_i]}" = " | " ]; do __lol_i=$((__lol_i+1)); done; )"
+    R"(case "$__lol_g$__lol_r" in " && 0"|" || "[1-9]*|"; "*) )"
+    R"(__lol_is "${__lol_w[$__lol_e]}" || return 0; __lol_n=$((__lol_i-__lol_e)); )"
+    R"(__lol_e=$((__lol_i+1)); __lol_g="${__lol_j[$__lol_i]}"; return 0;; esac; )"
+    R"(__lol_e=$((__lol_i+1)); __lol_b="$__lol_e"; __lol_g="${__lol_j[$__lol_i]}"; done; )"
+    R"(__lol_is '__lol' || return 0; }; )"
+    R"(__lol_say() { trap - DEBUG; local __lol_i __lol_o=; )"
+    R"([ -z "${__lol+x}" ] || [ "$__lol_e" -eq "${#__lol_w[@]}" ] || __lol_x=1; )"
+    R"([ -z "$__lol_x" ] || return 0; )"
+    R"(for __lol_i in "${!__lol_w[@]}"; do )"
+    R"(__lol_o="$__lol_o${__lol_w[$__lol_i]} ${__lol_c[$__lol_i]--}${__lol_j[$__lol_i]}"; done; )"
+    R"(echo "[exit codes: $__lol_o]"; }; )";
+constexpr std::string_view kWatch =
+    R"(trap '__lol_step "$?" "$_" "${PIPESTATUS[@]}"; : "$__lol_u"' DEBUG)";
 
 } // namespace
+
+bool moves_its_output(std::string_view line) {
+    return std::ranges::any_of(guards::simple_commands(line), [](const Words& words) {
+        return std::ranges::contains(words | std::views::take(guards::command_index(words)),
+                                     "exec");
+    });
+}
 
 std::string note_codes(std::string_view line, const std::function<bool(const Words&)>& is_check) {
     const auto parsed = guards::parse_commands(line);
@@ -132,7 +179,7 @@ std::string note_codes(std::string_view line, const std::function<bool(const Wor
             ? std::format(R"(if [ "${{BASH_VERSINFO[0]}}" -lt 4 ]; then __lol_x=1; else {}; fi)",
                           kWatch)
             : std::string(kWatch);
-    return std::format("__lol_w=({}); __lol_j=({}); {}{}", names, joints, kWalk, watch);
+    return std::format("{}__lol_w=({}); __lol_j=({}); {}", kWalk, names, joints, watch);
 }
 
 } // namespace lol::tools

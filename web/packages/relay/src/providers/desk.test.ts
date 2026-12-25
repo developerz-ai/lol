@@ -77,7 +77,11 @@ const make = () => {
   return { desk, mine, world, release };
 };
 
+/** For what must not happen. What must is waited for, however long a busy machine takes. */
 const settle = () => Bun.sleep(5);
+const until = async (check: () => boolean): Promise<void> => {
+  while (!check()) await Bun.sleep(1);
+};
 
 test('what does not work is not stored', async () => {
   const { desk, mine, world } = make();
@@ -217,14 +221,14 @@ test('a sign-in ends in a provider, named after its host', async () => {
   expect(started).toEqual({ url: `${ORIGIN}/a`, code: 'C', expiresAt: 1_060_000 });
   expect(mine.providers()).toEqual([]);
   release();
-  await settle();
+  await until(() => world.pushes.length > 0);
   expect(mine.providers()[0]).toMatchObject({ name: 'router', url: ORIGIN, key: 'mar_live_12345' });
   expect(world.pushes).toMatchObject([{ t: 'provider', provider: { name: 'router' } }]);
 
   // Again: the same provider gets the new key, whatever path it is stored with.
   world.token = { access_token: 'mar_live_67890' };
   await desk.connect({ url: ORIGIN });
-  await settle();
+  await until(() => mine.providers()[0]?.key !== 'mar_live_12345');
   expect(mine.providers().map(({ key }) => key)).toEqual(['mar_live_67890']);
 });
 
@@ -233,7 +237,7 @@ test('a sign-in that fails is told under the address as it was typed', async () 
   world.token = { error: 'access_denied' };
   await desk.connect({ url: 'router.example.com/', name: 'work.router' });
   release();
-  await settle();
+  await until(() => world.pushes.length > 0);
   expect(world.pushes).toMatchObject([
     { t: 'provider.failed', url: 'router.example.com/', why: { code: 'sign_in_denied' } },
   ]);

@@ -275,12 +275,12 @@ struct Prewarm::State {
         , strand(asio::make_strand(io)) {}
 
     net::HttpsClient& client;
-    const std::string url;
+    std::string url; // of the last warm, or the one under way
     const std::function<std::chrono::nanoseconds()> since_boot;
     asio::strand<asio::io_context::executor_type> strand;
-    asio::cancellation_signal cancel;  // touched on the strand only, as the next two
-    bool over = false;                 // cancel() was called
-    std::chrono::nanoseconds tried{0}; // when it last had to connect
+    asio::cancellation_signal cancel; // touched on the strand only, as the next two and url
+    bool over = false;                // cancel() was called
+    std::optional<std::chrono::nanoseconds> tried; // when it last had to connect to url
     std::atomic<bool> ended{false};
     std::mutex mutex;
     std::string outcome; // under mutex
@@ -325,15 +325,21 @@ Prewarm::~Prewarm() {
     cancel();
 }
 
-void Prewarm::again() {
+void Prewarm::again(std::string url) {
     static constexpr std::chrono::seconds kApart{10};
-    asio::post(state_->strand, [state = state_] {
-        if (state->over || !state->ended || state->since_boot() - state->tried < kApart) {
+    asio::post(state_->strand, [state = state_, url = std::move(url)]() mutable {
+        if (state->over || !state->ended) {
             return;
         }
         {
             const std::scoped_lock lock(state->mutex);
-            if (!state->outcome.empty()) {
+            if (url != state->url) { // what came of the other one says nothing of this one
+                state->url = std::move(url);
+                state->tried.reset();
+                state->outcome.clear();
+            }
+            if (!state->outcome.empty() ||
+                (state->tried && state->since_boot() - *state->tried < kApart)) {
                 return;
             }
         }

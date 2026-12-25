@@ -21,6 +21,16 @@ const PER_LINE = 200;
 const readAll = (lines: readonly string[]): LinkEvent[] =>
   lines.flatMap((line) => readEvent(line) ?? []);
 
+/** What follow.sh ends with when there is no such session. */
+const NOT_THERE = 3;
+
+/** Why it ended before it said anything. */
+const whyEnded = (code: number | null): Error => {
+  if (code === null) return refuse('offline', 'The connection to the server was lost.');
+  if (code === NOT_THERE) return refuse('not_found', 'This session is not there any more.');
+  return refuse('box_failed', 'The server ended what reads this session.', 'Try it again.');
+};
+
 export interface FollowOptions {
   /** The box does not send any more, and `connect` goes on from where it was. */
   readonly lost?: () => void;
@@ -109,11 +119,7 @@ export class Following implements Follow {
         end: (code) => {
           this.#pipe = null;
           if (head === null && !this.#closed) this.#options.lost?.();
-          started.reject(
-            code === null
-              ? refuse('offline', 'The connection to the server was lost.')
-              : refuse('not_found', 'This session is not there any more.'),
-          );
+          started.reject(whyEnded(code));
         },
       },
     );

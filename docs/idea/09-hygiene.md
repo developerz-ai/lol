@@ -51,7 +51,7 @@ Not seen: what a `Makefile`, a `package.json` script or a script that another sc
 
 ## Cleanup duties (the agent does these, unprompted)
 - Scratch, logs, clones, downloads → `./tmp/lol/` (if the repo has `tmp/`), never the root, never `/tmp` of a shared box. One-off scripts and temp files → the session's scratchpad ([07](07-storage.md) § Where), deleted when lol exits.
-- What a run left in lol's scratch directory is lol's to tell: from 100 MB on, a line under the report names it, its size and the command that frees it (`Left on disk by this run: 4.3 GB, in …`). That command holds only what the run itself made, down to the last file, by the dates the file system gave them; a directory with anything older in it is named without one, on macOS an unpacked archive too, as a file is as old there as its packer says. Why: a try that fetched a database server left 4.3 GB that nobody knew of. The daily maintenance deletes it when it is a week old.
+- What is new in lol's scratch directory is lol's to tell: from 100 MB on, a line under the report names it and its size (`New on disk since this run began: 4.3 GB, in …`). Why: a try that fetched a database server left 4.3 GB that nobody knew of. It gives no command to delete it: something of another program's, or somebody's only copy, may be in there. The daily maintenance deletes a file there when it is a week old.
 - Delete what the run created and no longer needs: debug prints, temp files, one-off scripts, merged worktrees, merged local branches it made.
 - Keep the root lean: tool caches go under `tmp/` (`tmp/.bundle`, `tmp/.cache`), not dotdirs at root.
 - Leave docs true: a doc the change falsified is fixed in the same PR.

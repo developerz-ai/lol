@@ -184,11 +184,13 @@ bool Router::still_refuses(const Target& target, const Request& request) const {
 }
 
 void Router::note_refusal(const Target& target, const Request& request) {
-    if (!request.cache || request.messages.empty()) {
-        return; // a one-shot call: no conversation goes on from it
+    if (request.messages.empty()) {
+        return;
     }
     const std::scoped_lock lock(gaps_->mutex);
-    auto& refusals = gaps_->by_agent[agent_key(request)].refusals;
+    auto& known = gaps_->by_agent[agent_key(request)];
+    known.started = deps_.clock.now(); // else call_ended() of another agent forgets it at once
+    auto& refusals = known.refusals;
     std::erase_if(refusals, [&](const Refusal& r) {
         return r.newest.expired() ||
                (r.provider == target.provider->name() && r.model == target.model);

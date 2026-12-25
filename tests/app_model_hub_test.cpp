@@ -16,6 +16,7 @@
 #include "support/provider_fakes.hpp"
 #include "support/temp_dir.hpp"
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/io_context.hpp>
@@ -75,6 +76,18 @@ constexpr std::string_view kAnthropicView = R"json({"data":[
 
 constexpr std::string_view kBase = "https://openrouter.ai/api/v1";
 
+// Nothing comes for `silence`. True when the call was cancelled meanwhile: net::HttpsClient says
+// that with a value, kCancelled, and throws nothing.
+boost::asio::awaitable<bool> cancelled_in(std::chrono::milliseconds silence) {
+    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor, silence);
+    const auto [ec] = co_await timer.async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+    co_return static_cast<bool>(ec);
+}
+
+net::Error cancelled_call() {
+    return net::make_error(net::Code::cancelled, "request cancelled");
+}
+
 // Answers by path and headers, as the router does, instead of by a script.
 class OpenRouter final : public provider::Transport {
 public:
@@ -107,21 +120,20 @@ public:
         }
         if (url.contains("/providers")) {
             if (pool_hangs || (!pool_hangs_at.empty() && url.starts_with(pool_hangs_at))) {
-                boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::minutes{1});
-                co_await forever.async_wait(boost::asio::use_awaitable);
+                if (co_await cancelled_in(std::chrono::minutes{1})) {
+                    co_return std::unexpected(cancelled_call());
+                }
             }
             co_return said_now(pool_status, pool);
         }
         if (url.contains("/models")) {
             if (hangs || (!hangs_at.empty() && url.starts_with(hangs_at))) {
-                boost::asio::steady_timer forever(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::minutes{1});
-                co_await forever.async_wait(boost::asio::use_awaitable);
+                if (co_await cancelled_in(std::chrono::minutes{1})) {
+                    co_return std::unexpected(cancelled_call());
+                }
             }
-            if (slow.count() > 0) {
-                boost::asio::steady_timer late(co_await boost::asio::this_coro::executor, slow);
-                co_await late.async_wait(boost::asio::use_awaitable);
+            if (slow.count() > 0 && co_await cancelled_in(slow)) {
+                co_return std::unexpected(cancelled_call());
             }
             std::string list{anthropic ? kAnthropicView : kList};
             const std::string_view id = R"("id":"z-ai/glm-5.3",)";
@@ -358,7 +370,7 @@ TEST_CASE("hub: a screen that gave up on a slow account leaves it to the refresh
     };
     const auto [known, refreshed] =
         run(gives_up(hub, r.net.pool_hangs) && hub.refresh("openrouter"));
-    CHECK_FALSE(known.has_value());
+    CHECK_FALSE(known.value_or(false)); // the call was cancelled: it knows nothing yet
     CHECK(must(r.gauge.reading("openrouter")).label == "pool 1/1 ready");
     CHECK(run(hub.account("openrouter")));
 }
@@ -995,6 +1007,24 @@ TEST_CASE("hub: a list that failed at the start is looked at again, and no call 
     CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 1048576);
 }
 
+TEST_CASE("hub: an Esc while a list is read leaves the list to the next call", "[app][provider]") {
+    // Failure first: the call it ended counted as an answer without a list, so the run went on
+    // without a price and a window.
+    Rig r;
+    std::vector<std::string> told;
+    r.on_stale = [&](const std::string& p) { told.push_back(p); };
+    r.kv.put(provider::probe_cache_key("openrouter", kBase),
+             R"({"anthropic":true,"openai_chat":true,"openai_responses":false})");
+    r.net.hangs = true;
+    auto hub = r.hub(false);
+    const auto cut = run(
+        app::within(std::chrono::milliseconds{20}, hub.limits("openrouter/z-ai/glm-5.3"))); // Esc
+    CHECK_FALSE(cut.has_value());
+    CHECK(told.empty()); // nobody was kept waiting too long
+    r.net.hangs = false;
+    CHECK(run(hub.limits("openrouter/z-ai/glm-5.3")).window == 1048576);
+}
+
 TEST_CASE("hub: a list that never comes does not fail the turn", "[app][provider]") {
     // Proves: a turn asks for the list, gives it up after the hub's list wait, and goes on with
     // the cost unknown.
@@ -1061,6 +1091,25 @@ TEST_CASE("hub: a server that says when it is back is not asked before, nor left
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
     CHECK(slept(r) == waited);
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE(
+    "hub: a host that says when to come back has answered, so it is waited for from the start",
+    "[app][provider]") {
+    // Failure first: the first call of a run ended after one request with "no reply yet from".
+    // A minute is no matter for the quick tries; 30 seconds are, so all five are used up first.
+    const auto [status, told, times] = GENERATE(
+        table<unsigned, const char*, int>({{503U, "60", 1}, {503U, "30", 5}, {529U, "30", 5}}));
+    CAPTURE(status, told);
+    Rig r;
+    auto hub = r.hub(false);
+    for (int i = 0; i < times; ++i) {
+        r.net.script.emplace_back(response(status, "busy", {{"retry-after", told}}));
+    }
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(r.net.script.empty());
+    CHECK(r.seen.events() ==
+          std::vector<std::string>{std::format("wait openrouter {}", status), "over openrouter 1"});
 }
 
 TEST_CASE("hub: an Esc during an outage ends the call as cancelled, and the wait with it",
@@ -1532,9 +1581,9 @@ public:
                 hook();
             }
             if (hangs) {
-                boost::asio::steady_timer silence(co_await boost::asio::this_coro::executor,
-                                                  std::chrono::seconds{5});
-                co_await silence.async_wait(boost::asio::use_awaitable);
+                if (co_await cancelled_in(std::chrono::seconds{5})) {
+                    co_return std::unexpected(cancelled_call());
+                }
                 waited_out = true;
             }
             co_return std::unexpected(net_error(net::Code::connect, "connection refused"));

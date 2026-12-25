@@ -23,7 +23,7 @@ lol tries again a few times over 15 seconds. Then, on a 5xx, a 408, a 429 withou
 ```
 It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and never gives up. Esc ends the wait.
 
-- **Only a provider that has worked is waited for**: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries with the host in the error, so a typo in a URL doesn't look like an outage. A 429 is waited out even then: the host did answer.
+- **Only a provider that has worked is waited for**: one that answered in this lol; one whose model list lol knows, once another provider has answered; or that of an unfinished run you go on with, unless you pick another with `-m`. For any other, the run ends after the quick tries with the host in the error, so a typo in a URL doesn't look like an outage. A 429, or an answer that says when to come back (`retry-after`), is waited out even then: the host did answer.
 - **A model with a [fallback](models-and-cost.md#a-model-that-stands-in-when-one-goes-down)** switches to it instead of waiting.
 - **Behind a router**, a refusal the router marks as final (every account needs a login) ends the run at once with the router's own message: no wait can cure it ([Providers](providers.md#pool-your-subscriptions-and-keys)).
 - **What waiting can't cure ends the run**: a refused key, a bad request, an unknown model, no credit. If the provider says when the credit is back, it is a usage limit (below).

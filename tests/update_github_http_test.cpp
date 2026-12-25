@@ -14,6 +14,7 @@
 namespace {
 
 using lol::test::net::AwaitClose;
+using lol::test::net::Close;
 using lol::test::net::FakeServer;
 using lol::test::net::http_response;
 using lol::test::net::Received;
@@ -143,13 +144,20 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
     SECTION("a download that was cut off is no download") {
         const FakeServer cdn(
             [](const Received&) {
-                return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhalf of it"}};
+                return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhalf of it"},
+                              Close{}};
             },
             &f.ca);
-        GithubHttp http(f.options, std::nullopt, "https://api.invalid");
+        // The close ends it, not the wait for the bytes that never come.
+        const auto idle = std::chrono::seconds{10};
+        GithubHttp http(f.options, std::nullopt, "https://api.invalid", idle);
+        const auto start = std::chrono::steady_clock::now();
         const auto r = http.get(cdn.url("/file.gz"), kLimit);
+        const auto took = std::chrono::steady_clock::now() - start;
         REQUIRE(!r.has_value());
         CHECK(r.error().code == Code::network);
+        CHECK(r.error().message.contains("closed by peer"));
+        CHECK(took < idle / 2);
     }
     SECTION("nothing listening") {
         std::string url;

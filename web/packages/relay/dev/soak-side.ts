@@ -147,7 +147,8 @@ const serve = async (
   return { box, port: front?.sshd.port ?? own.port, close };
 };
 
-class Page {
+/** Not `Page`: the soak counts those of the relay, by name. */
+class Visitor {
   private asked = 0;
   private readonly answers = new Map<number, (out: unknown) => void>();
   private readonly drawn = new Map<number, number>();
@@ -190,17 +191,18 @@ class Page {
 }
 
 const connected = new Set<WebSocket>();
-const visit = async (relay: number, who: string): Promise<void> => {
+const visit = async (relay: number, who: string, over: () => boolean): Promise<void> => {
   const socket = new WebSocket(`ws://127.0.0.1:${relay}/ws`);
   const open = await new Promise((resolve) => {
     socket.addEventListener('open', () => resolve(true));
     socket.addEventListener('close', () => resolve(false));
   });
   if (!open) return;
+  if (over()) return socket.close(); // it was on its way when the others were closed
   connected.add(socket);
   socket.addEventListener('close', () => connected.delete(socket));
   counts.pages += 1;
-  const page = new Page(socket);
+  const page = new Visitor(socket);
   const world = await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
   const online = world?.boxes.filter(({ state }) => state === 'online') ?? [];
   await page.ask('box.watch', { boxes: online.map(({ id }) => id) });
@@ -244,7 +246,7 @@ export const startSide = async (relay: number, many: number): Promise<Side> => {
   for (const [i, who] of people.entries()) {
     const socket = new WebSocket(`ws://127.0.0.1:${relay}/ws`);
     await new Promise((resolve) => socket.addEventListener('open', resolve));
-    const page = new Page(socket);
+    const page = new Visitor(socket);
     await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
     for (const [n, { port }] of boxes.entries()) {
       if (n % people.length === i)
@@ -256,7 +258,7 @@ export const startSide = async (relay: number, many: number): Promise<Side> => {
   const visits = people.flatMap((who) =>
     [1, 2, 3].map(async () => {
       while (!resting) {
-        await visit(relay, who);
+        await visit(relay, who, () => resting);
         await Bun.sleep(20);
       }
     }),

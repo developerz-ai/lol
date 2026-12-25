@@ -220,9 +220,7 @@
     "pick": "New terminal on which server?",
     "placeholder": "Task, server or folder",
     "server": "server",
-    "shell": "new terminal",
-    "short": "Switch",
-    "task": "new task"
+    "short": "Switch"
   },
   "tab": "{name} · lol",
   "tabWaiting": "({waiting}) {name} · lol",

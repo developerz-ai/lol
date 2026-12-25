@@ -23,7 +23,7 @@ Your config, your sessions and your repos' `.claude/` are kept.
 
 - **1.10 cannot open `lol.db` any more** once 1.11 has: it stops with `… has schema v7, this lol knows up to v6`. Update every copy of lol that shares your `~/.lol`. A 1.10 that is open at that moment can go on.
 - **`↑` has what you typed in earlier sessions**, not only in this one ([Sessions](sessions.md#go-on)). It begins with the lines you type from 1.11 on: an older lol did not keep them apart.
-- **The last line of a run says whether you can close lol**: `safe to close`, or a row `running` with the commands in the background that would end with it. The report also names pages that no agent opened in a browser after it changed them, and what a run left in its scratch directory from 100 MB on.
+- **The last line of a run says whether you can close lol**: `safe to close`, or a row `running` with the commands in the background that would end with it. The report also names pages that no agent opened in a browser after it changed them, and what is new in lol's scratch directory since the run began, from 100 MB on; lol deletes files there after a week.
 - **The screen is calmer.** A reply looks from its first word as it will stand, one blank row parts what lol does from what it says, and in a narrow window every agent's row still says what it does.
 - **A terminal that nobody reads does not stop a run**, such as one behind an SSH connection that hangs: what was written meanwhile comes when it is read again.
 - **Less is done twice.** A wrong figure or file name in a report is put right by lol, with a notice, where it used to cost another round; and a changed test costs none when your words or the report say why it had to change.

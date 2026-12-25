@@ -174,11 +174,13 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
         const bool sure = here.size() == 1 && here.front() && !blocks.in_function();
         const auto dir = sure ? *here.front() : std::filesystem::path();
         const auto text = [&](std::size_t k, std::string_view word) {
+            if (!sure && names_place(word)) {
+                return unknown;
+            }
             const bool plain = !expands[k] && !word.contains("$$");
             auto out = plain ? Filled{.values = {std::string(word)}} : filled(word, dir);
             // A `$(…)` without quotes is no part of its word any more.
-            out.cut =
-                out.cut || (parsed.cut[at] && k + 1 == w.size()) || (!sure && names_place(word));
+            out.cut = out.cut || (parsed.cut[at] && k + 1 == w.size());
             return out;
         };
         const auto i = command_index(w);
@@ -230,7 +232,7 @@ bool Variables::learn_once(const Parsed& parsed, const std::filesystem::path& cw
                     to = std::filesystem::weakly_canonical(cd_path(called, dir, *path), ec);
                 }
             }
-            here.assign(1, std::move(to));
+            here.assign(1, to);
         }
     }
     return grew;

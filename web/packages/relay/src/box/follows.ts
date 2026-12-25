@@ -1,5 +1,5 @@
 // The sessions of a box that pages look at: each goes on by itself after a lost connection.
-import { refuse } from '../problem';
+import { problemIn, refuse } from '../problem';
 import type { Share } from './bounds';
 import { Following } from './events';
 import type { EventSink, Follow } from './port';
@@ -21,7 +21,7 @@ export class Follows {
       throw refuse('busy', 'Too many sessions are open in your pages. Close one first.');
     }
     const follow: Following = new Following(this.line, id, from, sink, {
-      lost: () => void setTimeout(() => this.#go(follow), this.againMs),
+      lost: () => this.#again(follow),
       budget: this.share.events,
       left: () => {
         giveBack();
@@ -38,9 +38,16 @@ export class Follows {
     return follow;
   }
 
+  #again(follow: Following): void {
+    setTimeout(() => this.#go(follow), this.againMs);
+  }
+
   #go(follow: Following): void {
-    // Offline again: the next connection goes on with it.
-    void follow.connect().catch(() => undefined);
+    follow.connect().catch((error: unknown) => {
+      // Offline again: the next connection goes on with it. On this one nobody else would, and its
+      // page would wait for ever: a server short of memory kills more than once.
+      if (this.line.up && problemIn(error)?.code !== 'not_found') this.#again(follow);
+    });
   }
 
   /** The box is back. */

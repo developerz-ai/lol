@@ -137,6 +137,33 @@ test('what stays on a server starts again when it was killed there', async () =>
   expect(got.filter((event) => event.t === 'hello')).toHaveLength(1);
 });
 
+test('events go on when what sends them is killed again before it has said a word', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  // The first thing it asks for there kills it, for as long as `deadly` has lines.
+  await sshd.shell(`cat >bin/stat <<'END' && chmod +x bin/stat
+#!/bin/sh
+if [ "$1" = -c ] && [ -s "$HOME/deadly" ]; then
+  sed -i 1d "$HOME/deadly"
+  kill -9 $PPID
+fi
+exec /usr/bin/stat "$@"
+END`);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  const { id } = await it.host.start({ dir: '~', kind: 'lol' });
+  const got: LinkEvent[] = [];
+  await it.host.follow(id, undefined, { events: (_from, _to, events) => void got.push(...events) });
+  await sshd.write('deadly', '1\n2\n');
+  await sshd.shell(`pkill -9 -f '[t]ail -c .*${sshd.home}'; true`);
+  while ((await sshd.read('deadly')) !== '') await Bun.sleep(5);
+  await it.host.say(id, 'still there?');
+  while (!got.some((event) => event.t === 'say')) await Bun.sleep(5);
+  expect(got.filter((event) => event.t === 'hello')).toHaveLength(1);
+});
+
 test('all a page can ask of a server and its sessions gets there', async () => {
   await using sshd = await startSshd();
   await furnish(sshd);

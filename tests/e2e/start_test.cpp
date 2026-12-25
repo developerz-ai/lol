@@ -6,6 +6,7 @@
 
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
 #include "support/held_git.hpp"
 #include "support/lol.hpp"
 #include "support/repl.hpp"
@@ -63,8 +64,8 @@ std::vector<std::string> posts(const FakeProvider& provider) {
 TEST_CASE("e2e: a git that hangs holds the first request, not the prompt", "[e2e]") {
     Repl repl{answers(2)};
     const HeldGit git{repl.world(), kStatus};
-    repl.start(); // the prompt, while git hangs
-    CHECK(git.held());
+    repl.start();                                   // the prompt, while git hangs
+    CHECK(within(60s, [&] { return git.held(); })); // it may start after the prompt
     repl.type("THE-GOAL");
     CHECK_FALSE(repl.sends("THE-GOAL", 1s)); // it holds the checkout's state, or says why not
     git.release();
@@ -128,11 +129,12 @@ TEST_CASE("e2e: a start waits for gh's login until gh has said yes here once", "
     const HeldProgram gh{
         world, "gh", "auth token", std::format("[ -e '{}' ]; exit $?", ok.string())};
 
-    const auto ask = [&] {
+    const auto ask = [&](bool gh_hangs = false) {
         const auto before = posts(**provider).size();
         auto lol = world.start(repo->root(), {"-p", "hello"}, false);
         REQUIRE(lol.has_value());
-        REQUIRE(lol->read_until(60s, [&] { return posts(**provider).size() > before; }));
+        REQUIRE(lol->read_until(
+            60s, [&] { return posts(**provider).size() > before && (!gh_hangs || gh.held()); }));
         gh.release(); // held, it had no say in the first request
         const auto exit = lol->wait(60s);
         INFO(lol->out() << lol->err());
@@ -145,8 +147,7 @@ TEST_CASE("e2e: a start waits for gh's login until gh has said yes here once", "
     CHECK(posts(**provider).front().contains(kNobodyThere));
 
     gh.hold();
-    CHECK(ask()); // gh hangs meanwhile
-    CHECK(gh.held());
+    CHECK(ask(/*gh_hangs=*/true));
 
     // Logged out: that start finds out beside its first request, and the next one offers none.
     std::filesystem::remove(ok);

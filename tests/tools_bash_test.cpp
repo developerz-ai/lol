@@ -250,7 +250,8 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     // Stopped by `set -e`, the rest never ran.
     CHECK(h.call(bash_tool(), cmd("set -e; ./check.sh 0; ./check.sh; true"))
               .content.ends_with("[exit codes: set 0; check.sh 0; check.sh 3; true -]"));
-    // Nothing hidden, no check, or a line whose commands nobody can count before it runs.
+    // Nothing hidden, no check, or a line whose commands nobody can count before it runs. Read as
+    // two commands, a `[[ a && b ]]` moved every code by one: `check.sh 0` for a check that failed.
     for (const auto* const quiet : {"cd . && ./check.sh 0",
                                     "true; ./check.sh 0",
                                     "false; true",
@@ -259,10 +260,54 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
                                     "f() { ./check.sh; }; f; true",
                                     "eval './check.sh; true'; true",
                                     "./check.sh & wait",
+                                    "[[ -n \"$HOME\" && -d . ]]; ./check.sh; ls -d .",
+                                    "./check.sh; [[ -z \"$HOME\" || -d . ]]; true",
+                                    "(( 1 && 1 )); ./check.sh; true",
+                                    "case a in a|b) ./check.sh;; esac; true",
+                                    "if ./check.sh; then true; fi; true",
+                                    "{ ./check.sh; true; }; true",
+                                    "./check.sh > >(cat); true",
+                                    "! ./check.sh; true",
+                                    "command eval './check.sh; true'; true",
+                                    "exec > run.log; ./check.sh; true",
+                                    "exec > run.log; true; ./check.sh | cat",
+                                    "set -a; ./check.sh; true",
+                                    "echo ': x' > env.sh; . ./env.sh; ./check.sh; true",
+                                    "C=./check.sh; $C; ./check.sh; true",
                                     "echo $(./check.sh; true); true"}) {
         CAPTURE(quiet);
         CHECK(said(quiet) == "nothing");
     }
+    CHECK(slurp(h.dir, "run.log") == "one\n"); // the row was a line of the user's file
+}
+
+TEST_CASE("bash: a line runs as written beside the row of its codes", "[tools][bash]") {
+    // `mkdir -p build && cd $_` went to a directory named 0, and a `readonly i` printed an error at
+    // every command behind it.
+    lol::test::ToolHarness h;
+    h.services.bash.gate_commands = {"./check.sh"};
+    std::filesystem::permissions(put(h.dir, "check.sh", "#!/bin/sh\nexit 3\n"),
+                                 std::filesystem::perms::owner_all);
+    const auto [line, printed] = GENERATE(table<std::string, std::string>({
+        {"mkdir -p a/b && cd $_ && pwd | tail -c 5 && cd ../..; ./check.sh; true",
+         "/a/b\n[exit codes: mkdir 0 && cd 0 && pwd 0 | tail 0 && cd 0; check.sh 3; true 0]"},
+        {"echo one two; echo \"$_\"; ./check.sh; true",
+         "one two\ntwo\n[exit codes: echo 0; echo 0; check.sh 3; true 0]"},
+        {"readonly i=1 r=2 o=3; ./check.sh; echo $i$r$o",
+         "123\n[exit codes: readonly 0; check.sh 3; echo 0]"},
+        {"./check.sh; env | grep -c __lol; true",
+         "0\n[exit codes: check.sh 3; env 0 | grep 1; true 0]"},
+    }));
+    CAPTURE(line);
+    const auto r = h.call(bash_tool(), cmd(line));
+    CHECK(r.content.substr(r.content.find('\n') + 1) == printed);
+    // What the first command finds in `$_` is what it finds without a row.
+    const auto first = [&h](std::string_view then) {
+        const auto said = h.call(bash_tool(), cmd(std::format("echo \"<$_>\"; {}", then)));
+        return said.content.substr(said.content.find('<'),
+                                   said.content.find('>') - said.content.find('<'));
+    };
+    CHECK(first("./check.sh; true") == first("true; true"));
 }
 
 TEST_CASE("bash: no pkill -f or pgrep -f finds the line it stands in", "[tools][bash]") {

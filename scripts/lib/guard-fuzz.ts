@@ -133,6 +133,7 @@ const BEFORE = [
   'cd nowhere && { ls; };',
   'test -f gone && cd src && (ls; ls);',
   '! cd nowhere &&',
+  'cd src/nowhere/..;',
 ];
 const WRAPPERS = 'nice|timeout 9|timeout -k 1 9|env A=1|nice -n 3|A=1 B=2|command|!|nohup'.split(
   '|',

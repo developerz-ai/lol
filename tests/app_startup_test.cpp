@@ -26,6 +26,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/use_future.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -455,7 +456,7 @@ TEST_CASE("app: a pre-warm that failed is not tried again while the user types",
         REQUIRE(eventually([&] { return warm.ended(); }));
         CHECK_FALSE(warm.outcome().empty());
         seconds = 60;
-        warm.again();
+        warm.again("https://api.test/");
     }
     thread.drain();
     CHECK(dns.calls("api.test") == 1);
@@ -493,16 +494,48 @@ TEST_CASE("app: the first request finds its connection open however long the use
         CHECK(handshakes_inside_a_request() == 1);
     }
     SECTION("a key opens another") {
-        warm.again();
+        warm.again(server.url());
         REQUIRE(warmed(2));
         for (int key = 0; key < 100; ++key) {
-            warm.again();
+            warm.again(server.url());
         }
         seconds = 25;
-        warm.again(); // it is there
+        warm.again(server.url()); // it is there
         CHECK(handshakes_inside_a_request() == 0);
         CHECK(server.connections() == 2);
     }
+}
+
+TEST_CASE("app: the pre-warm goes with the model to another provider", "[app][net][concurrency]") {
+    const auto ok = [](const lol::test::net::Received&) {
+        return lol::test::net::Script{
+            lol::test::net::Send{lol::test::net::http_response(200, "ok", {})}};
+    };
+    const lol::test::net::FakeServer first(ok);
+    const lol::test::net::FakeServer second(ok);
+    const lol::test::net::FakeResolver dns({{"down.test", "no address"}});
+    std::atomic<int> seconds{100};
+    const auto since_boot = [&] { return std::chrono::seconds{seconds.load()}; };
+    lol::net::HttpsClient client({.resolver = dns.resolver(), .since_boot = since_boot});
+    IoThread thread;
+    const bool failed = GENERATE(false, true); // the provider the user leaves, perhaps for that
+    lol::app::Prewarm warm(
+        client, thread.io, failed ? "http://down.test/" : first.url(), since_boot);
+    REQUIRE(eventually([&] { return warm.ended() && (failed || first.connections() == 1); }));
+    CHECK(warm.outcome().empty() == !failed);
+
+    warm.again(second.url()); // `/model`, and the next key at once: no 10 s after the other's
+    REQUIRE(eventually([&] { return second.connections() == 1 && warm.ended(); }));
+    const auto connects = client.stats().connects;
+    auto answer = boost::asio::co_spawn(
+        thread.io, client.request({.url = second.url()}), boost::asio::use_future);
+    REQUIRE(answer.get().has_value());
+    CHECK(client.stats().connects == connects);
+
+    seconds = 200; // no connection of before is of use, and the user types on
+    warm.again(second.url());
+    REQUIRE(eventually([&] { return second.connections() == 2 && warm.ended(); }));
+    CHECK(first.connections() == (failed ? 0U : 1U)); // the start's alone
 }
 
 TEST_CASE("app: ending the run cancels a pre-warm still in flight", "[app][net][concurrency]") {

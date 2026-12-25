@@ -1690,6 +1690,7 @@ namespace {
 // Five reads of one file, 50 KB each, on a 100k window: past half the threshold, below it.
 struct RereadRig {
     FakeProvider model;
+    Model* asked = &model;
     FakeTools tools;
     RecordingObserver obs;
     TempDir dir;
@@ -1716,7 +1717,7 @@ struct RereadRig {
                 spec.models = {"main"};
                 spec.window = 100'000;
                 spec.max_tokens = 2'000;
-                Services services{r.model, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
+                Services services{*r.asked, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
                 services.wall_now = [&r] { return r.clock += r.step; };
                 Agent agent(ex2, spec, services);
                 (void)co_await agent.run("read a.cpp, five times");
@@ -1729,9 +1730,67 @@ struct RereadRig {
             return all_text(rec.messages).contains("[superseded:");
         });
     }
+
+    // Whether each request starts with the whole of the one before it.
+    [[nodiscard]] bool kept_prefix() const {
+        const auto reqs = model.requests();
+        return std::ranges::adjacent_find(reqs, [](const Recorded& a, const Recorded& b) {
+                   return a.messages.size() > b.messages.size() ||
+                          !std::equal(a.messages.begin(), a.messages.end(), b.messages.begin());
+               }) == reqs.end();
+    }
+};
+
+// Ten minutes go by inside each call: before the reply begins (an outage is waited out there),
+// between a reply that was cut off and the one that is whole, or while the reply comes.
+struct TenMinutes final : Model {
+    enum class Where : std::uint8_t { before, after_a_cut, in_the_reply };
+
+    RereadRig& rig;
+    Where where;
+
+    TenMinutes(RereadRig& r, Where w) : rig(r), where(w) {}
+
+    asio::awaitable<std::expected<Message, lol::provider::Error>>
+    stream(const lol::provider::Request& req, lol::provider::EventSink& sink) override {
+        const lol::provider::UsageEvent begins;
+        if (where == Where::after_a_cut) {
+            sink.on_event(begins);
+            sink.on_restart();
+        }
+        if (where != Where::in_the_reply) {
+            rig.clock += std::chrono::minutes{10};
+        }
+        sink.on_event(begins);
+        if (where == Where::in_the_reply) {
+            rig.clock += std::chrono::minutes{10};
+        }
+        co_return co_await rig.model.stream(req, sink);
+    }
+
+    asio::awaitable<ModelLimits> limits(std::string model) override {
+        co_return co_await rig.model.limits(std::move(model));
+    }
 };
 
 } // namespace
+
+TEST_CASE("elision: an outage waited out inside a call leaves the cache as warm as its answer",
+          "[agent][compact]") {
+    // Failure first: the age of the cache was counted from before the call, so after ten minutes of
+    // outage the history that the vendor had just cached was taken for cold and written anew.
+    using Where = TenMinutes::Where;
+    const auto where = GENERATE(Where::before, Where::after_a_cut, Where::in_the_reply);
+    CAPTURE(static_cast<int>(where));
+    RereadRig rig;
+    TenMinutes model(rig, where);
+    rig.asked = &model;
+    rig.run();
+    CHECK(rig.model.requests().size() == 6);
+    // A reply that itself took ten minutes: what it read is as old as its beginning, and gone.
+    CHECK(rig.elided() == (where == Where::in_the_reply));
+    CHECK(rig.kept_prefix() == (where != Where::in_the_reply));
+}
 
 TEST_CASE("elision: a warm cache is not rewritten below the threshold", "[agent][compact]") {
     // Each rewrite invalidates the cached prefix: at 0.1x for a cached token, saving 10k tokens

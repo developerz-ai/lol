@@ -396,6 +396,8 @@ std::string wrap(std::string_view command,
     // line reads its codes and exits with the command's own. A here-document without its end, or a
     // last backslash, would take that line for its own.
     constexpr std::string_view kLast = "\n__lol=(\"$?\" \"${PIPESTATUS[@]}\"); exit \"$__lol\"";
+    // Not after an `exec > run.log`: the row would be a line of the user's own file.
+    pipe_codes = pipe_codes && !moves_its_output(command);
     const bool last = pipe_codes && !guards::ends_in_heredoc(command) && !command.ends_with('\\');
     const auto is_check = [gate_commands](const Words& words) {
         return runs_a_check(words, gate_commands);

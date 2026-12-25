@@ -154,9 +154,8 @@ private:
     }
 
     [[nodiscard]] Variables::Filled filled(std::string_view word) const {
-        auto out = variables_.filled(word, dir_);
-        out.cut = out.cut || (guess_ && names_place(word));
-        return out;
+        return guess_ && names_place(word) ? Variables::Filled{.values = {""}, .cut = true}
+                                           : variables_.filled(word, dir_);
     }
 
     // `word` with each variable in it replaced by what it holds. nullopt: only the shell knows.
@@ -196,8 +195,10 @@ private:
             }
             for (const auto& each : *to) {
                 auto dir = cd_path(w, from.dir, each);
-                std::error_code ec;
-                if (!both && dir != kNewPlace && !std::filesystem::is_directory(dir, ec)) {
+                // `cd gone/..` fails, though `dir` is there.
+                const bool there = std::filesystem::is_directory(dir, ignored_) &&
+                                   std::filesystem::is_directory(from.dir / each, ignored_);
+                if (!both && dir != kNewPlace && !there) {
                     failed.push_back(from);
                 }
                 next.push_back({.dir = std::move(dir), .guess = from.guess});

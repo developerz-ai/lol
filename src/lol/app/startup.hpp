@@ -123,10 +123,11 @@ public:
     Prewarm(Prewarm&&) = delete;
     Prewarm& operator=(Prewarm&&) = delete;
 
-    // The user types: most model APIs closed the connection of the start 15 s after it. Warms once
-    // more, unless one is pooled, a warm is under way or opened one in the last 10 s, or the last
-    // one failed (no network: the request will say so). Cheap enough for every key. Any thread.
-    void again();
+    // The user types, and `url` is where the next request goes: /model may have changed it. Most
+    // model APIs closed the connection of the start 15 s after it. Warms once more, unless one is
+    // pooled, a warm is under way or, to the same url, opened one in the last 10 s or failed (no
+    // network: the request will say so). Cheap enough for every key. Any thread.
+    void again(std::string url);
 
     // Cancels a warm still in flight (the run ended); the destructor does it too. Any thread.
     void cancel();

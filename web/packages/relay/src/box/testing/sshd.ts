@@ -73,6 +73,16 @@ const sameKey = (accept: readonly string[], blob: Buffer): boolean => {
   return accept.some((line) => line.split(' ')[1] === wanted);
 };
 
+/** Done to the input of a program that may have ended: it wants none then, and that is no error. */
+const tried = (act: () => number | Promise<number>): Promise<unknown> | null => {
+  try {
+    const done = act();
+    return done instanceof Promise ? done.catch(() => undefined) : null;
+  } catch {
+    return null;
+  }
+};
+
 export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
   const home = await mkdtemp(join(tmpdir(), 'lol-box-'));
   await mkdir(join(home, 'bin'));
@@ -121,23 +131,18 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     let gone = false;
     channel.on('data', (bytes: Buffer) => {
       if (gone) return;
-      let flushed: number | Promise<number>;
-      try {
-        child.stdin.write(bytes);
-        flushed = child.stdin.flush();
-      } catch {
-        return; // the program has ended and wants no input: as a real one, that is no error
-      }
+      const written = tried(() => child.stdin.write(bytes));
+      const flushed = tried(() => child.stdin.flush());
       // As a real one: while the program does not read, no more is taken in.
-      if (!(flushed instanceof Promise)) return;
+      if (written === null && flushed === null) return;
       channel.pause();
-      void flushed.catch(() => undefined).then(() => channel.resume());
+      void Promise.all([written, flushed]).then(() => channel.resume());
     });
-    channel.on('end', () => void child.stdin.end());
+    channel.on('end', () => void tried(() => child.stdin.end()));
     channel.on('close', () => {
       gone = true;
       // As sshd does it: its pipes close, and what still writes gets a SIGPIPE.
-      void child.stdin.end();
+      void tried(() => child.stdin.end());
     });
     const pump = async (from: ReadableStream<Uint8Array>, to: NodeJS.WritableStream) => {
       for await (const bytes of from) {

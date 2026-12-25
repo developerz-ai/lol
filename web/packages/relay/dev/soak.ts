@@ -69,8 +69,14 @@ export interface SoakOptions {
   readonly log: (line: string) => void;
 }
 
-/** A last request can wait for a server that stands still, for half a minute. */
-const PAGES = 9;
+/**
+ * A page stays for as long as something it asked for is under way. One that asked a server that went
+ * silent waits until SSH gives that connection up: 40 s, and up to 20 s to make it before.
+ * Twice that, for a machine that is busy.
+ */
+const REST_WITHIN = 120_000;
+/** To count is to stop everything for a while, those timers too: not more often than this. */
+const COUNT_EVERY = 3_000;
 
 /** What is left once the pages are gone. */
 export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
@@ -90,15 +96,23 @@ export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
       tell(`${Math.min(at + 5, seconds)} s`);
     }
     side.rest();
-    await Bun.sleep(2_000); // sockets are let go a second after their goodbye
-    tell('at rest');
-    const left = census();
-    return [
-      { what: 'Page', count: left.Page ?? 0, most: 0 },
-      { what: 'Connection', count: left.Connection ?? 0, most: PAGES },
-      { what: 'Following', count: left.Following ?? 0, most: 0 },
-      ...(apart ? [{ what: 'Client', count: left.Client ?? 0, most: 2 * boxes }] : []),
-    ];
+    // What was on its way ends by itself, the last of it when a server that stands still is given up.
+    const until = performance.now() + REST_WITHIN;
+    for (;;) {
+      const now = census();
+      const left = [
+        { what: 'Page', count: now.Page ?? 0, most: 0 },
+        { what: 'Connection', count: now.Connection ?? 0, most: 0 },
+        { what: 'Following', count: now.Following ?? 0, most: 0 },
+        // The line to each server, and one more where it had no room.
+        ...(apart ? [{ what: 'Client', count: now.Client ?? 0, most: 2 * boxes }] : []),
+      ];
+      if (left.every(({ count, most }) => count <= most) || performance.now() > until) {
+        tell('at rest');
+        return left;
+      }
+      await Bun.sleep(COUNT_EVERY);
+    }
   } finally {
     await relay.stop();
     await side.stop();

@@ -218,6 +218,12 @@ asio::awaitable<void> Job::supervise() {
     asio::co_spawn(strand_, read_loop(), asio::detached);
     asio::co_spawn(strand_, watch_silence(), asio::detached);
     (void)co_await child_->wait();
+    // What ends together with it, a helper of git's or the last of a pipe, gets a moment to.
+    asio::steady_timer moment(strand_);
+    for (int i = 0; i < 20 && !child_->gone(); ++i) {
+        moment.expires_after(milliseconds(5));
+        co_await moment.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
     // The leader is gone; anything still in its session is a leftover (`cmd &`, `timeout 60 cmd
     // &`). It dies with it: a run leaves nothing behind. Servers belong in background:true.
     if (!child_->gone()) {

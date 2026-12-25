@@ -594,6 +594,9 @@ std::string describe(const Error& error) {
     if (!error.body.empty()) {
         out += std::format(" — {}", body_line(error));
     }
+    if (refused && out.ends_with('.')) { // what to do is said behind it
+        out.pop_back();
+    }
     return out;
 }
 

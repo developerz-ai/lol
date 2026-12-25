@@ -871,12 +871,13 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             sink.on_restart();
             gap = kCutGaps.at(cuts++);
         } else if (provider::is_retryable(error) && request.wait_out_outages) {
-            // A limit is the host answering: the URL and the network work, so it is waited out. A
-            // 429 (free tiers send it all the time), or a 403 or 402, which is_retryable() takes
-            // only for a plan's window that is used up and for money other requests still hold. So
-            // is the outage of a fallback that has carried the run since its first ref was found
-            // dead.
-            if (!known_to_work(*ref) &&
+            // A limit is the host answering, and so is when to come back: the URL and the network
+            // work, so it is waited out. A 429 (free tiers send it all the time), or a 403 or 402,
+            // which is_retryable() takes only for a plan's window that is used up and for money
+            // other requests still hold. So is the outage of a fallback that has carried the run
+            // since its first ref was found dead.
+            const auto told = provider::retry_after(error.headers, deps_.clock.now());
+            if (!told && !known_to_work(*ref) &&
                 !known_to_work({.provider = error.provider, .model = error.model}) &&
                 error.status != 429 && error.status != 403 && error.status != 402) {
                 const auto configured = find(ref->provider);
@@ -899,7 +900,7 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
             // A server may say when to come back, and a gateway that walked all its accounts when
             // one is free again.
-            if (const auto told = provider::retry_after(error.headers, deps_.clock.now())) {
+            if (told) {
                 gap = std::max(gap, std::min(*told, kLongestGap));
             }
             if (const auto verdict = provider::gateway_verdict(error);

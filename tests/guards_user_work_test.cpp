@@ -200,8 +200,8 @@ TEST_CASE("guards: a variable is read when the line or the environment says what
                                 "S=/opt; S=$PWD; H=$S/src; rm -rf $H",
                                 "for i in 1 2; do H=$S/src; rm -rf $H; S=$PWD; done",
                                 "D=src; for i in 1 2; do D=$D/..; done; rm -rf $D",
-                                "A=/a; B=/b; C=/c; for i in 1 2 3; do rm -rf $A; A=$B; B=$C; "
-                                "C=src; done",
+                                ("A=/a; B=/b; C=/c; for i in 1 2 3; do rm -rf $A; A=$B; B=$C; "
+                                 "C=src; done"),
                                 "S=/s; go() { H=$S/src; }; S=$PWD; go; rm -rf $H",
                                 "f=calc; f+=.py; rm $f",
                                 "f=/a/; unset f; rm ${f}calc.py",
@@ -220,6 +220,10 @@ TEST_CASE("guards: a variable is read when the line or the environment says what
                                 "cd fresh && (ls &); rm -rf ./*",
                                 "test -f gone && cd src && (ls; ls); rm calc.py",
                                 "! cd fresh && rm -rf ./*",
+                                "cd src/gone/..; rm calc.py",
+                                "cd -P src/gone/.. && ls; rm calc.py",
+                                "cd /tmp; cd \"$x\"; rm -rf \"$PWD/src\"",
+                                "cd fresh; h=/a; test -f gone || h=$PWD/calc.py; rm $h",
                                 "for d in build src; do (cd $d && rm -f *); done",
                                 "while read -r LOL_TEST_DIR; do rm \"$LOL_TEST_DIR\"; done < l"}) {
         CAPTURE(refused);
