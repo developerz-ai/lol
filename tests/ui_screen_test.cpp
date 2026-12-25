@@ -231,7 +231,7 @@ TEST_CASE("ui screen: a block that is done stands where its preview stood", "[ui
                      "",
                      "A title",
                      "",
-                     "- and a row that is ",
+                     "- and a row that is",
                      "longer",
                      rule(20),
                      "status",
@@ -287,29 +287,11 @@ TEST_CASE("ui screen: groups have a blank row between them, and none has two", "
     say("", Voice::asked);
     say("❯ /effort high", Voice::asked);
     say("effort: high", Voice::event);
-    CHECK(sink.vt().transcript() == V{"banner",
-                                      "hint",
-                                      "",
-                                      "❯ go",
-                                      "plan",
-                                      "",
-                                      "text",
-                                      "more of it",
-                                      "",
-                                      "✓ a",
-                                      "✓ b",
-                                      "",
-                                      "goes on",
-                                      "",
-                                      "another message",
-                                      "",
-                                      "report",
-                                      "",
-                                      "list",
-                                      "",
-                                      "❯ /effort high",
-                                      "effort: high",
-                                      rule(20)});
+    CHECK(sink.vt().transcript() ==
+          V{"banner",          "hint",  "",       "❯ go", "plan", "",        "text",
+            "more of it",      "",      "✓ a",    "✓ b",  "",     "goes on", "",
+            "another message", "",      "report", "",     "list", "",        "❯ /effort high",
+            "effort: high",    rule(20)});
 }
 
 TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none of them", "[ui]") {
@@ -327,11 +309,14 @@ TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none 
         test::FakeClock clock;
         CHECK(screen.tick(clock.now) == false);
         REQUIRE(screen.begin_input());
+        sink.vt().feed("go\r\n"); // the terminal's own echo
         REQUIRE(screen.end_input());
-        REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // the terminal echoed it
-        REQUIRE(screen.begin_input());
+        REQUIRE(screen.print(V{"", "❯ go"}, Voice::asked)); // so this is there
         REQUIRE(screen.print(V{"the answer"}, Voice::prose));
-        CHECK(sink.bytes() == "banner\n❯ \nthe answer\n❯ ");
+        REQUIRE(screen.begin_input());
+        REQUIRE(screen.print(V{"more of it"}, Voice::more));
+        CHECK(sink.vt().transcript() ==
+              V{"banner", "❯ go", "", "the answer", "❯", "more of it", "❯"});
         // A question shows once, not at each second it still waits.
         const auto before = sink.bytes().size();
         for (const int left : {60, 59, 58}) {
@@ -773,6 +758,31 @@ TEST_CASE("ui screen: a narrower window makes room for all rows of the input", "
           V{"1", "2", "3", "4", rule(20), "❯ abcdefghijklmnopqr", "stuvwxyz", rule(20), "status"});
     CHECK(sink.vt().row(sink.vt().cursor_row()) == "stuvwxyz");
     CHECK(sink.vt().cursor_col() == 8);
+}
+
+TEST_CASE("ui screen: a terminal that cuts its rows loses no text above the prompt", "[ui]") {
+    test::VtSink sink{12, 40};
+    sink.vt().cuts_rows();
+    auto o = opts(12, 40);
+    o.wraps_anew = false;
+    Screen screen{sink, o};
+    REQUIRE(screen.open(1));
+    screen.set_frame({"status that is about thirty wide", "an agent, and what it does now"});
+    REQUIRE(screen.print(V{"1", "2", "3", "4"}));
+    REQUIRE(screen.begin_input());
+    sink.vt().feed("❯ hi");
+    edited(screen, "hi", {.row = 0, .col = 4});
+    for (const std::size_t cols : {15UZ, 30UZ, 12UZ, 40UZ}) {
+        INFO(cols);
+        sink.vt().resize(12, cols);
+        REQUIRE(screen.relayout());
+        answer(screen, sink.vt());
+        const auto all = sink.vt().transcript();
+        REQUIRE(all.size() == 9);
+        CHECK(V{all.begin(), all.begin() + 4} == V{"1", "2", "3", "4"});
+        CHECK(V{all.begin() + 4, all.begin() + 7} == V{rule(cols), "❯ hi", rule(cols)});
+        CHECK(sink.vt().row(sink.vt().cursor_row()) == "❯ hi");
+    }
 }
 
 TEST_CASE("ui screen: after a resize the line editor's next key finds its rows", "[ui]") {

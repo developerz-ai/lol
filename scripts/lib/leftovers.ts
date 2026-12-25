@@ -1,8 +1,9 @@
 // What builds, tests and runs leave behind and nothing else cleans: bin/doctor lists it, and its
 // --prune removes what only our own programs can have made.
 
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { cacheValue } from './cmake';
 import type { Runner } from './exec';
 import { oldRuns } from './log';
 import {
@@ -27,13 +28,6 @@ export function subdirs(dir: string): string[] {
   return readdirSync(dir).filter(
     (name) => statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory() === true,
   );
-}
-
-/** What a build dir's CMake cache has under `key`; undefined without either. */
-export function cacheValue(dir: string, key: string): string | undefined {
-  const path = join(dir, 'CMakeCache.txt');
-  if (!existsSync(path)) return undefined;
-  return new RegExp(`^${key}:[A-Z]*=(.*)$`, 'm').exec(readFileSync(path, 'utf8'))?.[1];
 }
 
 /** Those of `paths` nobody wrote anything in for `days`; one that cannot be read is not. */
@@ -131,14 +125,16 @@ export async function scratchDir(
   if (prune)
     for (const base of bases)
       if (readdirSync(base).join() === 'last' && !existsSync(join(base, 'last'))) removeTree(base);
-  if (!existsSync(dir)) return;
-  const there = readdirSync(dir).map((name) => join(dir, name));
-  const idle = await measured(run, ages(await untouched(run, there, IDLE_DAYS)));
+  const there = existsSync(dir) ? readdirSync(dir).map((name) => join(dir, name)) : [];
+  const all = await measured(run, ages(there));
+  ok(r, `tmp/lol: ${total(all)}`);
+  const unused = new Set(await untouched(run, there, IDLE_DAYS));
+  const idle = all.filter((l) => unused.has(l.path));
   const since = `untouched for ${IDLE_DAYS} days`;
   const big = (l: Leftover): boolean => l.kib >= BIG_KIB;
   for (const { kib, path } of idle.filter(big))
     fix(r, `${relative(root, path)} (${mib(kib)}), ${since}: rm -rf ${shq(relative(root, path))}`);
   const small = idle.filter((l) => !big(l));
   if (small.length > 0)
-    note(r, `${small.length} more in tmp/lol (${total(small)}), ${since}: yours to delete`);
+    note(r, `${small.length} small ones in tmp/lol (${total(small)}), ${since}: yours to delete`);
 }

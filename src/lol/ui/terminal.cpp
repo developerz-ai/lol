@@ -233,6 +233,8 @@ FdSink::FdSink(int fd) noexcept : fd_(fd) {
 }
 
 FdSink::~FdSink() {
+    // As long as it takes some of it. What a dead terminal does not take has nobody to tell.
+    [[maybe_unused]] const auto rest = put_behind(kPatienceMs);
     if (own_ >= 0) {
         ::close(own_);
     }

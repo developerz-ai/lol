@@ -174,11 +174,14 @@ export function Terminal(props: TerminalProps): JSX.Element {
     },
   );
   createEffect(
+    // What is over is not drawn anew: its last picture stays without the graphics card.
+    () => ({ paper: screen(), on: props.shown && state().at !== 'ended' }),
+    ({ paper, on }) => paper?.show(on),
+  );
+  createEffect(
     () => ({ paper: screen(), shown: props.shown }),
     ({ paper, shown }) => {
-      if (paper === null) return;
-      paper.show(shown);
-      if (!shown) return;
+      if (paper === null || !shown) return;
       paper.fit(font);
       attached?.claim();
     },

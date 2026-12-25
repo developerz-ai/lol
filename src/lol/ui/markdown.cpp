@@ -87,26 +87,12 @@ std::string decode_entity(std::string_view e) {
     if (e.size() > 3 && e[1] == '#') {
         const bool hex = e[2] == 'x' || e[2] == 'X';
         const auto digits = e.substr(hex ? 3 : 2, e.size() - (hex ? 4 : 3));
-        unsigned cp = 0;
+        std::uint32_t cp = 0;
         const auto [ptr, ec] =
             std::from_chars(digits.data(), digits.data() + digits.size(), cp, hex ? 16 : 10);
         if (ec == std::errc{} && ptr == digits.data() + digits.size() && cp > 0 && cp < 0x110000) {
             std::string out;
-            if (cp < 0x80) {
-                out += static_cast<char>(cp);
-            } else if (cp < 0x800) {
-                out += static_cast<char>(0xC0U | (cp >> 6U));
-                out += static_cast<char>(0x80U | (cp & 0x3FU));
-            } else if (cp < 0x10000) {
-                out += static_cast<char>(0xE0U | (cp >> 12U));
-                out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
-                out += static_cast<char>(0x80U | (cp & 0x3FU));
-            } else {
-                out += static_cast<char>(0xF0U | (cp >> 18U));
-                out += static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU));
-                out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
-                out += static_cast<char>(0x80U | (cp & 0x3FU));
-            }
+            text::append(out, cp);
             return out;
         }
     }
@@ -336,16 +322,20 @@ std::string_view attr(const MD_ATTRIBUTE& a) {
 
 class Renderer {
 public:
-    // `goes_on`: the text begins with the next item of a list, which has this number.
-    Renderer(std::size_t width, const Style& style, std::optional<unsigned> goes_on)
-        : width_(width), style_(style), number_(goes_on) {}
+    // `list`: the text begins with the next item of the one that stopped there.
+    Renderer(std::size_t width, const Style& style, const std::optional<ListEnd>& list)
+        : width_(width), style_(style), above_(list), goes_on_(list) {
+        if (list) {
+            number_ = list->number;
+            blank_pending_ = list->blank;
+        }
+    }
 
     std::vector<std::string> take() { return std::move(out_); }
 
-    // The number of the item after the last one of the last list, and whether a blank row has to
-    // come before it.
-    [[nodiscard]] std::pair<unsigned, bool> after_list() const {
-        return {next_number_, blank_pending_};
+    // Where its last list stops.
+    [[nodiscard]] ListEnd list_end() const {
+        return {.number = next_number_, .blank = blank_pending_};
     }
 
     int enter_block(MD_BLOCKTYPE type, void* detail) {
@@ -679,8 +669,8 @@ private:
 
     // Top-level blocks are separated by one blank line; one without a line has none.
     void begin_block() {
-        if (containers_.empty() && lists_.empty()) {
-            blank_pending_ = !out_.empty();
+        if (containers_.empty() && lists_.empty() && !std::exchange(goes_on_, false)) {
+            blank_pending_ = above_ || !out_.empty();
         }
     }
 
@@ -913,6 +903,8 @@ private:
     std::string info_; // the open code block's info string
     Leaf leaf_ = Leaf::none;
     bool blank_pending_ = false;
+    bool above_;   // something stands over the text: a list
+    bool goes_on_; // the text's first block is the rest of it
     std::optional<unsigned> number_;
     unsigned next_number_ = 1;
 };
@@ -997,9 +989,9 @@ bool rule(std::string_view line) noexcept {
 // What opens a list item: `-`, `*`, `+` or `1.` / `1)`, then a blank or nothing. Up to three spaces
 // may come before it (four make an indented code block).
 struct ListMark {
-    char kind = 0;        // the bullet, or what follows the number: items of one list share it
-    std::size_t text = 0; // the columns before the item's text: what is indented so far is in it
-    std::size_t size = 0; // the bytes before it
+    char kind = 0;           // the bullet, or what follows the number: items of one list share it
+    std::size_t text = 0;    // the columns before the item's text: what is indented so far is in it
+    std::size_t size = 0;    // the bytes before it
     bool interrupts = false; // may stand right under a paragraph
 };
 
@@ -1049,12 +1041,14 @@ bool continues_list(std::string_view line) noexcept {
 std::string as_if_ended(std::string_view text) {
     const auto start = text.rfind('\n') + 1; // 0 without one
     auto line = text.substr(start);
-    if (line.find_first_not_of(" \t\r-=*+#>|:`~_.)0123456789") == std::string_view::npos) {
+    const std::string_view marks = line.starts_with('|') ? " \r|:-" : " \t\r-=*+#>:`~_.)0123456789";
+    if (line.find_first_not_of(marks) == std::string_view::npos) {
         line = {};
     }
     if (text.starts_with('|') && std::ranges::count(text, '\n') < 2) {
         return {};
     }
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0; };
     std::vector<std::string_view> open; // the marks not closed yet
     for (std::size_t i = 0; i < line.size();) {
         const char c = line[i];
@@ -1086,9 +1080,10 @@ std::string as_if_ended(std::string_view text) {
         }
         if (closes) {
             open.pop_back();
-        } else if (std::isalnum(static_cast<unsigned char>(next)) != 0 || next == '`' ||
-                   next == '[' || next == '*' || static_cast<unsigned char>(next) >= 0x80) {
-            open.push_back(mark);
+        } else if ((i == 0 || !word(line[i - 1])) &&
+                   (word(next) || next == '`' || next == '[' || next == '*' ||
+                    static_cast<unsigned char>(next) >= 0x80)) {
+            open.push_back(mark); // not in `2*3`, `*.cpp` or `3 * 4`
         }
         i = after;
     }
@@ -1108,17 +1103,17 @@ std::string as_if_ended(std::string_view text) {
     return out;
 }
 
-// render_markdown(), of a text that may go on with the list before it.
 struct Blocks {
     std::vector<std::string> lines;
-    std::pair<unsigned, bool> after_list;
+    ListEnd list_end;
 };
 
+// render_markdown(), of a text that may go on with the list before it.
 Blocks render_blocks(std::string_view markdown,
                      std::size_t width,
                      const Style& style,
-                     std::optional<unsigned> goes_on) {
-    Renderer r{width, style, goes_on};
+                     const std::optional<ListEnd>& list) {
+    Renderer r{width, style, list};
     MD_PARSER parser{};
     parser.abi_version = 0;
     // A terminal shows no HTML: a tag is text, and what is under it is markdown as anywhere else.
@@ -1140,10 +1135,9 @@ Blocks render_blocks(std::string_view markdown,
         for (const auto line : text::lines(clean)) {
             raw.emplace_back(line);
         }
-        return {.lines = std::move(raw), .after_list = {1, false}};
+        return {.lines = std::move(raw), .list_end = {}};
     }
-    auto lines = r.take();
-    return {.lines = std::move(lines), .after_list = r.after_list()};
+    return {.lines = r.take(), .list_end = r.list_end()};
 }
 
 } // namespace
@@ -1255,20 +1249,19 @@ MarkdownStream::MarkdownStream(std::size_t width, Style style) noexcept
     : width_(width), style_(style) {
 }
 
-std::pair<std::vector<std::string>, MarkdownStream::ListEnd>
+std::pair<std::vector<std::string>, ListEnd>
 MarkdownStream::rendered(std::string_view markdown) const {
-    auto [lines, after] = render_blocks(
-        markdown, width_, style_, list_ ? std::optional{list_->number} : std::nullopt);
-    if (!lines.empty() && (list_ ? list_->blank : emitted_)) {
+    auto [lines, end] = render_blocks(markdown, width_, style_, list_);
+    if (!lines.empty() && !list_ && emitted_) {
         lines.insert(lines.begin(), std::string{});
     }
-    return {std::move(lines), {.number = after.first, .blank = after.second}};
+    return {std::move(lines), end};
 }
 
 std::vector<std::string> MarkdownStream::render(std::string_view markdown, bool list_goes_on) {
-    auto [lines, after] = rendered(markdown);
+    auto [lines, end] = rendered(markdown);
     emitted_ = emitted_ || !lines.empty();
-    list_ = list_goes_on ? std::optional{after} : std::nullopt;
+    list_ = list_goes_on ? std::optional{end} : std::nullopt;
     return lines;
 }
 
@@ -1302,9 +1295,8 @@ std::vector<std::string> MarkdownStream::feed(std::string_view delta) {
     }
     scanner_.scan(buffer_);
     if (const auto n = scanner_.done(); n > 0) {
-        std::ranges::move(
-            render(std::string_view{buffer_}.substr(0, n), scanner_.between_items()),
-            std::back_inserter(out));
+        std::ranges::move(render(std::string_view{buffer_}.substr(0, n), scanner_.between_items()),
+                          std::back_inserter(out));
         buffer_.erase(0, n);
         scanner_.drop(n);
     }

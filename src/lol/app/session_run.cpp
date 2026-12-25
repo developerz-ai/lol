@@ -388,12 +388,13 @@ void Session::note_sent(const agent::Agent& main, const std::string& model, std:
         return; // no request of its own went out: what the last run sent holds
     }
     const auto& tail = main.system_tail();
+    const auto at = main.sent_at(); // not now: the run may have waited since
     sent_ = Sent{.model = model,
                  .stable = stable,
                  .tail = tail,
                  .told = tail == sent_.tail ? sent_.told : std::string{},
                  .prefix = main.prefix(),
-                 .at = agent::wall_clock_ns()};
+                 .at = at ? std::chrono::nanoseconds{at->time_since_epoch()}.count() : 0};
 }
 
 asio::awaitable<std::expected<void, std::string>>
@@ -1010,7 +1011,14 @@ Outcome Session::run(Work work) {
         asio::post(recording, [esc] { esc->emit(asio::cancellation_type::terminal); });
     });
     working = &agent;
-    if (auto ok = agent.restore(history_, sent_.model == model ? sent_.prefix : 0); !ok) {
+    const bool same_model = sent_.model == model;
+    const std::chrono::system_clock::time_point sent_at{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::nanoseconds{sent_.at})};
+    if (auto ok = agent.restore(history_,
+                                same_model ? sent_.prefix : 0,
+                                same_model ? std::optional{sent_at} : std::nullopt);
+        !ok) {
         listen_for_news(); // the agent had taken it over
         return Outcome{.exit = Exit::stopped, .report = ok.error()};
     }
@@ -1442,7 +1450,7 @@ Outcome Session::run(Work work) {
                                        before.loosened,
                                        cut_short ? kLoosenedWhenCut : kLoosenedShown));
             !rows.empty()) {
-            below += "\n\nGate loosened by this run:\n" + rows;
+            below += "\n\nGate loosened by this run:\n" + by_file(rows);
         }
         if (!below.empty()) {
             if (cut_short) {

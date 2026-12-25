@@ -10,9 +10,10 @@
 // nobody told the user of.
 namespace lol::app {
 
-// `Left on disk: 4.3 GB of what this run fetched or built, in ~/.cache/lol/1f2e: mysql (3.9 GB) …`
-// and the command that frees it. `began`: when the run did. Empty: less than `least` bytes, or no
-// such directory. Looks at the names and sizes below `scratch` only, for two seconds at the most.
+// `Left on disk by this run: 4.3 GB, in ~/.cache/lol/1f2e: mysql (3.9 GB), …` and the command that
+// frees it, which names only what was made since `began`, the run's start, down to its last file:
+// nothing the user had before, and nothing outside `scratch`. Empty: less than `least` bytes, or no
+// such directory. Looks at names, sizes and dates for two seconds at the most.
 [[nodiscard]] std::string scratch_left(const std::filesystem::path& scratch,
                                        std::chrono::system_clock::time_point began,
                                        std::uint64_t least = 100'000'000);

@@ -32,8 +32,8 @@ Endpoint endpoint(std::string name, Dialect dialect = Dialect::openai_chat) {
 Request ask(std::string_view text = "hi") {
     return Request{.model = "m",
                    .messages = {Message{.parts = {Text{std::string{text}}}}},
-                   .session_secret = "s",
-                   .agent = "main"};
+                   .agent = "main",
+                   .session_secret = "s"};
 }
 
 struct Listener final : RouterListener {
@@ -93,7 +93,7 @@ TEST_CASE("refusal: every vendor's words for refused content are one kind of err
         Case{Dialect::openai_chat, "openrouter/content_filter.sse", "This request was declined."},
         Case{Dialect::openai_responses, "openrouter/responses_refusal.sse", "declined to respond"},
         Case{Dialect::anthropic, "openrouter/messages_refusal.sse", "Your input was flagged"},
-        Case{Dialect::anthropic, "anthropic/refusal.sse", "it could enable cyber harm. (cyber)"},
+        Case{Dialect::anthropic, "anthropic/refusal.sse", "it could enable cyber harm."},
         Case{Dialect::anthropic, "anthropic/refusal_at_once.sse", "it gave no reason"},
         Case{Dialect::anthropic, "anthropic/400-content.http", "content filtering policy"},
         Case{Dialect::openai_responses, "openai/invalid_prompt.sse", "violating our usage policy"},
@@ -120,6 +120,7 @@ TEST_CASE("refusal: every vendor's words for refused content are one kind of err
     CAPTURE(line);
     CHECK(line.starts_with("mar/m: refused the content — "));
     CHECK(line.contains(c.said));
+    CHECK_FALSE(line.contains("base_resp")); // the words, not the JSON around them
 }
 
 TEST_CASE("refusal: a key, a window or a request that is wrong is none", "[provider][refusal]") {

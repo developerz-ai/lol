@@ -153,7 +153,7 @@ describeStage(
     });
 
     test('a file dropped anywhere goes along, a dropped text does not', async () => {
-      const view = it.page().find('main div[role="tabpanel"] > div');
+      const view = it.page().find('main [data-pane="agent"] > div');
       const data = { types: ['Files'], files: [new File(['x'], 'plan.md')] };
       let stopped = 0;
       const preventDefault = () => stopped++;
@@ -191,7 +191,17 @@ describeStage(
 describeStage(
   'task-long',
   (it) => {
-    test('on a wide screen the rail stands beside it, with what is done as one line', async () => {
+    test('with room for it the rail stands beside it, with what is done as one line', async () => {
+      const place = '[data-pane="agent"] > div';
+      await it.until(() => it.page().find(place) !== null);
+      const width = async (pixels: number): Promise<void> => {
+        it.page().resize(it.page().find(place) as never, { width: pixels });
+        await it.settle();
+      };
+      // A window as wide, and a terminal beside it: by the room there is, not by the window.
+      await width(600);
+      expect(it.page().find('main aside')).toBeNull();
+      await width(1000);
       await it.until(() => it.text('main aside').includes('42 done'));
       const rail = (): string => it.text('main aside');
       expect(rail()).toContain('42 of 60');
@@ -240,5 +250,4 @@ describeStage(
       expect(it.text('main aside')).not.toContain('w7');
     });
   },
-  { media: ['(min-width: 80rem)'] },
 );

@@ -46,7 +46,7 @@ Arrows change a pick, a typed line is your own answer, Enter accepts. The first 
 ## While it works
 ```
  build ━━━░░░░░░ ── ship ○   ETA 1m–4m · 56.4k tok · ~$0.06 → ~<$1
- add discount codes and tax per countr… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
+⠦ /goal add discount codes and tax pe… · claude-opus-5-5 + glm-5.4 · 1m · 1/3 done · subs 26.5k tok
  ◐ main             work/claude-opus-5-5[1m]   waiting for 2 agents · 20s    1m  29.9k · 41 t/s
  ● worker:discou…   work/glm-5.4[200k]         write test_discount.py        20s  13.3k ·  6 t/s
  ● worker:tax.py    work/glm-5.4[200k]         write test_tax.py             20s  13.2k ·  5 t/s

@@ -40,6 +40,27 @@ TEST_CASE("ui report: the done report", "[ui]") {
     test::check_golden("report", out);
 }
 
+TEST_CASE("ui report: it says when lol can be closed, and what that would end", "[ui]") {
+    Report r{.elapsed = 41min, .prs = {{.number = 12, .state = "merged"}}};
+    const auto head = [&r] { return report_head(r, 100, Style{}); };
+    CHECK(head() == "done · 1 PR merged · 41m · 0 tok"); // headless: lol is gone by then
+    r.running.emplace();
+    CHECK(head() == "done · 1 PR merged · safe to close · 41m · 0 tok");
+    r.plain = true; // nobody left the window over a question
+    CHECK_FALSE(head().contains("safe"));
+    r.plain = false;
+    r.outcome = "stopped";
+    CHECK_FALSE(head().contains("safe"));
+    r.outcome = "done";
+    r.running = V{"npm run dev"};
+    CHECK(render_report(r, 100, Style{}) == V{"PRs       #12 merged",
+                                              "running   npm run dev (ends when you close lol)",
+                                              "done · 1 PR merged · 41m · 0 tok"});
+    r.running = V{"npm run dev", "make watch"};
+    CHECK(render_report(r, 100, Style{}).at(1) ==
+          "running   npm run dev · make watch (they end when you close lol)");
+}
+
 TEST_CASE("ui report: a narrow head keeps what a reader wants first", "[ui]") {
     Report r;
     r.elapsed = 41min;

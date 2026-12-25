@@ -115,7 +115,8 @@ describe('scoped', () => {
     expect(steps.slice(0, 2)).toEqual(['bin/check-public-tree', 'bun scripts/deps.ts']);
   });
 
-  test('a second GCC reads the touched files after the build and before clang-tidy', async () => {
+  test('a second GCC reads the touched files after the build; then the tests, and clang-tidy, the slowest, last', async () => {
+    const net = [{ name: 'net: x', properties: [{ name: 'LABELS', value: ['net'] }] }];
     const file = join(sandbox, 'src/lol/net/x.cpp');
     for (const dir of ['src/lol/net', 'build/debug'])
       mkdirSync(join(sandbox, dir), { recursive: true });
@@ -129,22 +130,22 @@ describe('scoped', () => {
       const answer: Handler = (argv) => {
         if (argv.includes('-dumpversion')) return { stdout: argv[0]?.split('-')[1] ?? '' };
         if (argv[0] === 'git') return { stdout: 'src/lol/net/x.cpp\0' };
-        return argv[0] === 'ctest' ? { code: 1 } : {}; // the steps in question are over by then
+        return argv.includes('--show-only=json-v1')
+          ? { stdout: JSON.stringify({ tests: net }) }
+          : {};
       };
       const { c, calls } = ctx(answer, { CXX: `g++-${built}` }, sandbox);
-      await scoped(c, [file]).catch(() => undefined);
-      return names(calls.map((a) => (a[0] === 'timeout' ? a.slice(4) : a))).filter((n) =>
-        /^(cmake --build|bun|bin\/tidy)/.test(n),
+      expect(await scoped(c, [file])).toBe(EXIT.scoped);
+      const ran = calls.filter((a) => !a.includes('--show-only=json-v1'));
+      return names(ran.map((a) => (a[0] === 'timeout' ? a.slice(4) : a))).filter((n) =>
+        /^(cmake --build|bun|ctest|bin\/tidy)/.test(n),
       );
     };
     const before = ['bun scripts/deps.ts', 'cmake --build'];
-    expect(await stepsFor(16)).toEqual([
-      ...before,
-      'bun scripts/gcc-syntax.ts',
-      'bin/tidy --preset',
-    ]);
+    const after = ['ctest --preset', 'bin/tidy --preset'];
+    expect(await stepsFor(16)).toEqual([...before, 'bun scripts/gcc-syntax.ts', ...after]);
     // Built with CI's own GCC: it has read them already.
-    expect(await stepsFor(14)).toEqual([...before, 'bin/tidy --preset']);
+    expect(await stepsFor(14)).toEqual([...before, ...after]);
   });
 
   test('tooling, a workflow too, runs the scripts stage: the tests, the rule, the workflow linters', async () => {

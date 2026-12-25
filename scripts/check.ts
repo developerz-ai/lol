@@ -112,9 +112,9 @@ tmp/lol/check@<name>/: for a run that nobody should wait for (a soak, other flag
 The scoped gate, for the files you touched: the public-tree scan, clang-format on those files, the
 scripts stage when bin/, scripts/, ci/ or a workflow changed, and for C++: the debug build; the touched files read
 by a second GCC, the one here nearest to CI's 14 (syntax and its warnings, seconds; the summary says
-so when there is none: scripts/gcc-syntax.ts); clang-tidy on the touched .cpp files and those
-including a touched header; and the tests of every module those files belong to (ctest label
-<module> = the Catch2 tag; a module with no tagged test is red). A prompts/ or skills/ change
+so when there is none: scripts/gcc-syntax.ts); the tests of every module those files, and those
+including a touched header, belong to (ctest label <module> = the Catch2 tag; a module with no tagged
+test is red); and last, being the slowest, clang-tidy on all of those. A prompts/ or skills/ change
 builds and runs every fast test (they are compiled in); a tests/e2e/*_test.cpp builds lol_e2e_tests
 and runs that file's cases. A path under web/: x verify's static steps over web/, then the unit
 tests the path reaches (x impact); no container, no browser. A path neither in the tree nor deleted
@@ -524,7 +524,6 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
       );
     const lint = reached.filter((f) => built.has(f));
     linted = lint.length;
-    if (lint.length > 0) await runTidy(c, buildName('debug'), lint);
     // Test every module a linted translation unit belongs to, not only the touched files' own.
     for (const m of lint.flatMap((f) => moduleOf(f) ?? []))
       if (!modules.includes(m)) modules.push(m);
@@ -547,6 +546,8 @@ export async function scoped(c: Ctx, paths: readonly string[]): Promise<number> 
     const e2eSelect = await e2eSelection(c.run, c.root, 'debug', e2e, SCRIPT);
     if (e2eSelect !== undefined)
       await ctestStep(c.steps, c.run, c.root, 'debug', 'e2e tests', ctest(e2eSelect), heavyHere);
+    // Last: the tests say in seconds what is broken, a header's includers take minutes to lint.
+    if (lint.length > 0) await runTidy(c, buildName('debug'), lint);
   }
   const web = rel.filter(isWeb);
   if (web.length > 0 && !cxxGate) await holds.build(); // the run's slot, taken above for C++

@@ -279,8 +279,8 @@ GIT_ID = {
 
 def isolated_env(home: Path, **more: str) -> dict[str, str]:
     """An allowlist: no key, and no git config of this machine (hooks, signing, helpers).
-    TMPDIR is the home too: a case's lol is SIGKILLed with its guard, and the scratchpad it
-    leaves goes with the home, not into this machine's /tmp."""
+    TMPDIR is the home too, for what a command leaves there. lol's own scratchpad lies elsewhere
+    (docs/idea/07-storage.md): its guard removes that (kill_session)."""
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home),
             "TMPDIR": str(home), "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", **GIT_ID, **more}
@@ -2088,13 +2088,21 @@ def session_members(sid: int) -> list[int]:
     return pids
 
 
+GUARD = 2.0  # seconds lol's guard has to end lol's commands and remove its scratchpad
+
+
 def kill_session(sid: int, within: float = 5.0) -> None:
-    """SIGKILL every process of session `sid` until none is left, or raise after `within` s."""
-    gone_by = time.monotonic() + within
+    """SIGKILLs lol, the leader of session `sid`, and waits until nothing of the session is left:
+    lol's guard cleans up after it. What is still there after GUARD s is killed too; raises when
+    something outlives that for `within` s in all."""
+    started = time.monotonic()
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(sid, signal.SIGKILL)
     while members := session_members(sid):
-        if time.monotonic() > gone_by:
+        waited = time.monotonic() - started
+        if waited > within:
             raise RuntimeError(f"session {sid} still has {members} after SIGKILL")
-        for pid in members:
+        for pid in members if waited > GUARD else ():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
         time.sleep(0.01)

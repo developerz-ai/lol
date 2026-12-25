@@ -39,6 +39,7 @@ export const stageStates = defineIslandStates({
     ...at('settings-account', 'who one is here', { at: '#/settings/account' }),
     ...at('add-box', 'one more server', { at: '#/', sheet: 'add-box' }),
     ...at('terminal', 'the terminal of a task', { at: '#/session/home/1/term' }),
+    ...at('shells', 'the terminals of a server', { at: '#/session/home/9' }),
     ...at('task-gone', 'a link to a task that was closed', { at: '#/session/home/99' }),
   ],
 });

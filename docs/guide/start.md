@@ -9,16 +9,16 @@ curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh
 ```
 It checks the release's signature, puts one file in `~/.local/bin/lol`, and starts `lol init`, which is the next step. If it had to add that directory to your `PATH`, new shells have it; for the one you are in, it prints the line to run.
 
-A bare container lacks some tools, and a script has no terminal: [see below](#in-a-container-or-a-script).
+A bare container lacks some tools, and a script has no terminal: both have [their own steps](#in-a-container-or-a-script).
 
 ## Give it a key
 | You have | Do |
 |---|---|
 | a key of Anthropic, OpenAI, OpenRouter or z.ai | set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ZAI_API_KEY` in your shell. That is all |
-| a Claude or ChatGPT plan, or several plans and keys | put them behind a router of your own, then `lol connect router.example.com` and approve in the browser ([how](providers.md#pool-your-subscriptions-and-keys)) |
+| a Claude or ChatGPT plan, or several plans and keys | put them behind [a router of your own](providers.md#pool-your-subscriptions-and-keys), then `lol connect router.example.com` and approve in the browser |
 | another provider, or a model on your own machine | `lol init`: any URL that speaks the OpenAI or the Anthropic API works ([recipes](providers.md)) |
 
-lol starts on a strong model of that provider and names it in its first line. `/model` changes it ([which model](models-and-cost.md#which-model)).
+With none of these set up, `lol` in a terminal asks for a provider first, then starts. It begins on a strong model of that provider and names it in its first line. `/model` changes it ([which model](models-and-cost.md#which-model)).
 
 ## Log in to GitHub
 lol opens and merges pull requests through [`gh`](https://cli.github.com), GitHub's own command line tool. Once per machine:
@@ -67,7 +67,7 @@ done · 1 PR merged · 45s · $0.13 · 112k tok
 - The last lines, from `verified` to `done`, are measured by lol, not written by the model.
 
 Not quite what you want?
-- **To merge it yourself**, say so: `/goal average of an empty list crashes, open the PR but don't merge` ([more ways](reviews-and-ci.md#keep-it-on-a-shorter-lead)).
+- **To merge it yourself**, say so: `/goal average of an empty list crashes, open the PR but don't merge` ([a shorter lead](reviews-and-ci.md#keep-it-on-a-shorter-lead)).
 - **To talk first**, leave `/goal` out: lol answers a plain line, or does it, and stops ([a line, or a goal](big-tasks.md#a-line-or-a-goal)).
 - **It stopped with an error**: run its `fix:` line, or look it up under [when something goes wrong](trouble.md).
 
@@ -86,10 +86,17 @@ In your shell, `lol -h` lists every command and flag, and a mistyped one gets th
 ## All of `lol init`
 ```
 $ lol init
-  provider  1 openrouter 2 z.ai 3 anthropic 4 openai 5 deepseek 6 ollama (local) 7 other (any URL: a router signs you in, else a key)
+  whose key do you have?
+    1 openrouter
+    2 z.ai
+    3 anthropic
+    4 openai
+    5 deepseek
+    6 ollama (local)
+    7 other (any URL: a router signs you in, else a key)
   > 7
-  name      > work
   url       > http://127.0.0.1:18093
+  name [local] > work
   key (hidden) ['-' none] > 
   ✓ work: 2 models (claude-opus-5-5, glm-5.4)
   add another provider? [y/N] > n

@@ -206,15 +206,16 @@ TEST_CASE("ui text: the code points terminals draw in two cells count two", "[ui
 
 TEST_CASE("ui text: a picture of several code points is one character of two columns", "[ui]") {
     // As tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal draw them.
-    for (const std::string_view one : {"⚠️", "❤️", "✔️", "1️⃣", "👩‍💻", "🏳️‍🌈", "👍🏽", "🇩🇪", "✅"}) {
+    for (const std::string_view one :
+         {"⚠️", "❤️", "✔️", "1️⃣", "👩‍💻", "🏳️‍🌈", "👍🏽", "🇩🇪", "✅"}) {
         INFO(one);
         CHECK(text::width(one) == 2);
         CHECK(text::width("ab " + std::string{one} + "x") == 6);
     }
-    CHECK(text::width("⚠") == 1);          // the sign, not its picture
-    CHECK(text::width("a\uFE0F") == 1);    // there is no picture of a letter
-    CHECK(text::width("क\u200Dक") == 2);   // joined letters are still two
-    CHECK(text::width("👩\u200D") == 2);   // a chunk of a stream ends here
+    CHECK(text::width("⚠") == 1);        // the sign, not its picture
+    CHECK(text::width("a\uFE0F") == 1);  // there is no picture of a letter
+    CHECK(text::width("क\u200Dक") == 2); // joined letters are still two
+    CHECK(text::width("👩\u200D") == 2); // a chunk of a stream ends here
     // None is cut in two.
     using V = std::vector<std::string>;
     CHECK(text::split_cols("ab⚠️", 3) == V{"ab", "⚠️"});

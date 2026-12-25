@@ -10,6 +10,7 @@ describe('parseArgs', () => {
       onlyFlags(args, ['prune']);
     } catch (error) {
       expect((error as ScriptExit).code).toBe(64);
+      expect((error as ScriptExit).message).toBe('unknown option --prnue: there is --prune -h');
     }
   });
 

@@ -120,6 +120,15 @@ export const sample = (now: number = NOW): Scene => {
         beside: 'home/1',
         state: 'idle',
         model: null,
+        runs: null,
+      }),
+      session('home', '9', 'box-2', now, {
+        name: '~',
+        dir: '/home/me',
+        kind: 'shell',
+        state: 'idle',
+        model: null,
+        runs: 'htop',
       }),
       session('home', '7', 'box-3-with-a-name-that-is-much-too-long', now, {
         name: 'acme/infra',

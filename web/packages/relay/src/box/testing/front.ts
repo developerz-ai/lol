@@ -1,18 +1,19 @@
 // Something between the relay and a test server that behaves as a network, or a server in trouble,
 // does: it can stand still, and it never hangs up by itself.
 import { connect, createServer, type Socket } from 'node:net';
-import type { Sshd } from './sshd';
 
-export interface TestFront extends AsyncDisposable {
+export interface TestFront<T> extends AsyncDisposable {
   /** The server, as it is reached through here. */
-  readonly sshd: Sshd;
+  readonly sshd: T;
   /** Resolves when the other end has let go of all its sockets, and not only said goodbye. */
   released(): Promise<void>;
   /** From now on nothing goes through, and nobody is told. */
   stand(): void;
 }
 
-export const frontOf = async (sshd: Sshd): Promise<TestFront> => {
+export const frontOf = async <T extends { readonly port: number }>(
+  sshd: T,
+): Promise<TestFront<T>> => {
   const open = new Set<Socket>();
   const others = new Set<Socket>();
   let stands = false;

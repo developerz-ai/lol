@@ -2,10 +2,8 @@
 import { type Call, type Input, type Output, readTermFrame, termFrame } from '@web/protocol';
 import type { Connection, ServerChannel } from 'ssh2';
 import { Server, utils } from 'ssh2';
+import { frontOf } from '../src/box/testing/front';
 
-export interface Ports {
-  readonly ports: readonly number[];
-}
 export interface Counts {
   readonly pages: number;
   readonly signIns: number;
@@ -15,6 +13,7 @@ export interface Counts {
   readonly refused: Readonly<Record<string, number>>;
 }
 
+/** Of this process: it has one side. */
 const counts = { pages: 0, signIns: 0, cuts: 0, views: 0, terminals: 0 };
 const refused: Record<string, number> = {};
 const pick = <T>(all: readonly T[]): T => all[Math.floor(Math.random() * all.length)] as T;
@@ -47,7 +46,8 @@ class Box {
       this.probe = channel;
       const all = [...this.sessions.keys()].map((id) => this.session(id)).join('');
       say(channel, `${mark}{"t":"home","home":"/home/me"}\n${all}{"t":"ready"}\n`);
-      const vitals = '{"t":"vitals","cpu":5,"load":[1,1,1],"mem":[1,2],"swap":[0,1],"disk":[1,2],"net":[1,1],"up":99,"top":[]}\n';
+      const vitals =
+        '{"t":"vitals","cpu":5,"load":[1,1,1],"mem":[1,2],"swap":[0,1],"disk":[1,2],"net":[1,1],"up":99,"top":[]}\n';
       const beat = setInterval(() => channel.write(vitals), 200);
       channel.on('close', () => clearInterval(beat));
     } else if (script.includes('need_tmux')) {
@@ -67,7 +67,11 @@ class Box {
     } else if (script.includes('-C attach-session')) {
       this.terminal(channel, mark);
     } else if (script.includes('/etc/os-release')) {
-      say(channel, `${mark}${['h', 'L', 'x', '2', '1', '1', '1', 'no', 'no', '9.9.9', 'me', ''].join('\0')}`, 0);
+      say(
+        channel,
+        `${mark}${['h', 'L', 'x', '2', '1', '1', '1', 'no', 'no', '9.9.9', 'me', ''].join('\0')}`,
+        0,
+      );
     } else say(channel, mark, 0);
   }
 
@@ -85,7 +89,9 @@ class Box {
       rest = lines.pop() ?? '';
       for (const line of lines) {
         for (const command of line.split(' ; ')) {
-          const state = command.startsWith('display-message') ? '%0 0 0 2 1 0 23 24 1 0 0 0 0 1 0 0 0 0\n' : '';
+          const state = command.startsWith('display-message')
+            ? '%0 0 0 2 1 0 23 24 1 0 0 0 0 1 0 0 0 0\n'
+            : '';
           channel.write(block(state));
           if (command.startsWith('send-keys')) channel.write(`%output %0 ${'y'.repeat(4000)}\n`);
         }
@@ -95,7 +101,10 @@ class Box {
 }
 
 const key = utils.generateKeyPairSync('ed25519').private;
-const serve = async (): Promise<{ readonly box: Box; readonly port: number }> => {
+const serve = async (
+  _: unknown,
+  nth: number,
+): Promise<{ readonly box: Box; readonly port: number; close(): Promise<void> }> => {
   const box = new Box();
   const server = new Server({ hostKeys: [key] }, (client: Connection) => {
     client.on('authentication', (ctx) => ctx.accept());
@@ -123,13 +132,19 @@ const serve = async (): Promise<{ readonly box: Box; readonly port: number }> =>
   });
   const inner = (server as unknown as { _srv: import('node:net').Server })._srv;
   inner.on('connection', (socket) => {
-    // One in three never hangs up by itself, as a server whose programs stand still.
-    if (Math.random() < 0.33) socket.allowHalfOpen = true;
     box.open.add(socket);
     socket.on('close', () => box.open.delete(socket));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  return { box, port: (server.address() as { port: number }).port };
+  const own = { port: (server.address() as { port: number }).port };
+  // One in three never hangs up by itself, as a server whose programs stand still.
+  const front = nth % 3 === 0 ? await frontOf(own) : null;
+  const close = async (): Promise<void> => {
+    await front?.[Symbol.asyncDispose]();
+    for (const socket of box.open) socket.destroy();
+    await new Promise<void>((resolve) => inner.close(() => resolve()));
+  };
+  return { box, port: front?.sshd.port ?? own.port, close };
 };
 
 class Page {
@@ -174,7 +189,7 @@ class Page {
   }
 }
 
-let resting = false;
+const connected = new Set<WebSocket>();
 const visit = async (relay: number, who: string): Promise<void> => {
   const socket = new WebSocket(`ws://127.0.0.1:${relay}/ws`);
   const open = await new Promise((resolve) => {
@@ -182,6 +197,8 @@ const visit = async (relay: number, who: string): Promise<void> => {
     socket.addEventListener('close', () => resolve(false));
   });
   if (!open) return;
+  connected.add(socket);
+  socket.addEventListener('close', () => connected.delete(socket));
   counts.pages += 1;
   const page = new Page(socket);
   const world = await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
@@ -189,6 +206,7 @@ const visit = async (relay: number, who: string): Promise<void> => {
   await page.ask('box.watch', { boxes: online.map(({ id }) => id) });
   for (let i = 0; i < 4 && online.length > 0; i += 1) {
     const box = pick(online).id;
+    if (Math.random() < 0.05) await page.ask('box.reconnect', { box });
     const made = await page.ask('session.start', { box, dir: '/w', kind: 'lol', line: 'x' });
     const session = made?.id;
     if (session === undefined) continue;
@@ -207,45 +225,70 @@ const visit = async (relay: number, who: string): Promise<void> => {
     else void page.ask('session.close', { session });
   }
   // In the middle of what it had open, as a phone goes.
-  if (Math.random() < 0.5) socket.terminate();
+  // Bun's own, which the DOM's type does not know.
+  if (Math.random() < 0.5) (socket as unknown as { terminate(): void }).terminate();
   else socket.close();
+};
+
+export interface Side {
+  readonly counts: Counts;
+  /** The pages go, and nobody cuts a connection any more. */
+  rest(): void;
+  stop(): Promise<void>;
+}
+
+/** Three people with these servers between them, each with three pages that come and go. */
+export const startSide = async (relay: number, many: number): Promise<Side> => {
+  const boxes = await Promise.all(Array.from({ length: many }, serve));
+  const people = ['gh:1', 'gh:2', 'gh:3'];
+  for (const [i, who] of people.entries()) {
+    const socket = new WebSocket(`ws://127.0.0.1:${relay}/ws`);
+    await new Promise((resolve) => socket.addEventListener('open', resolve));
+    const page = new Page(socket);
+    await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
+    for (const [n, { port }] of boxes.entries()) {
+      if (n % people.length === i)
+        await page.ask('box.add', { host: `box-${n}`, port, user: 'me' });
+    }
+    socket.close();
+  }
+  let resting = false;
+  const visits = people.flatMap((who) =>
+    [1, 2, 3].map(async () => {
+      while (!resting) {
+        await visit(relay, who);
+        await Bun.sleep(20);
+      }
+    }),
+  );
+  // why: a program of its own, no page is behind it
+  const cuts = setInterval(() => {
+    // One in three is never cut: what stays until the next loss shows there.
+    const nth = Math.floor(Math.random() * boxes.length);
+    if (nth % 3 === 1) return;
+    counts.cuts += 1;
+    for (const socket of boxes[nth]?.box.open ?? []) socket.destroy();
+  }, 300);
+  const rest = (): void => {
+    resting = true;
+    clearInterval(cuts);
+    // Some wait for a server that stands still.
+    for (const socket of connected) socket.close();
+  };
+  return {
+    counts: { ...counts, refused },
+    rest,
+    stop: async () => {
+      rest();
+      await Promise.all(visits);
+      await Promise.all(boxes.map(({ close }) => close()));
+    },
+  };
 };
 
 if (import.meta.main) {
   const [relay = 0, many = 1] = process.argv.slice(2).map(Number);
-  const boxes = await Promise.all(Array.from({ length: many }, serve));
-  const people = ['gh:1', 'gh:2', 'gh:3'];
-  const socket = new WebSocket(`ws://127.0.0.1:${relay}/ws`);
-  await new Promise((resolve) => socket.addEventListener('open', resolve));
-  for (const [i, who] of people.entries()) {
-    const ws = i === 0 ? socket : new WebSocket(`ws://127.0.0.1:${relay}/ws`);
-    if (i > 0) await new Promise((resolve) => ws.addEventListener('open', resolve));
-    const page = new Page(ws);
-    await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
-    for (const [n, { port }] of boxes.entries()) {
-      if (n % people.length === i) await page.ask('box.add', { host: `box-${n}`, port, user: 'me' });
-    }
-    ws.close();
-  }
-  process.send?.({ ports: boxes.map(({ port }) => port) } satisfies Ports);
-  process.on('message', () => {
-    resting = true;
-  });
-  // why: a script of its own, no page is behind it
-  setInterval(() => {
-    if (resting) return;
-    counts.cuts += 1;
-    for (const socket of pick(boxes).box.open) socket.destroy();
-  }, 300);
-  setInterval(() => process.send?.({ ...counts, refused } satisfies Counts), 1_000);
-  await Promise.all(
-    people.flatMap((who) =>
-      [1, 2, 3].map(async () => {
-        while (!resting) {
-          await visit(relay, who);
-          await Bun.sleep(20);
-        }
-      }),
-    ),
-  );
+  const side = await startSide(relay, many);
+  process.on('message', () => side.rest());
+  process.send?.('ready');
 }

@@ -11,6 +11,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
 #include <format>
 #include <string>
 #include <string_view>
@@ -231,6 +232,18 @@ TEST_CASE("a 40-step tool loop repeats its prefix to the byte and marks where it
     }
 }
 
+TEST_CASE("cache_life: how long the vendor keeps what a reply says it cached",
+          "[provider][cache]") {
+    using std::chrono::minutes;
+    constexpr std::string_view kClaude = "anthropic/claude-opus-5.5";
+    CHECK(cache_life(kClaude, {.cache_read = 900, .cache_write = 100}) == minutes{5});
+    CHECK(cache_life(kClaude, {.cache_write = 100, .cache_write_hour = 100}) == minutes{60});
+    CHECK(cache_life(kClaude, {.cache_write = 100, .cache_write_hour = 60}) == minutes{5});
+    CHECK(cache_life("openai/gpt-6.2", {.cache_read = 900}) == minutes{30});
+    CHECK(cache_life("deepseek-v5", {.cache_read = 900}) == minutes{60}); // it does not say
+    CHECK(cache_life("deepseek-v5", {.in = 900}) == minutes{5});          // nothing cached
+}
+
 TEST_CASE("one-shot requests carry no cache mark in any dialect", "[provider][cache]") {
     for (const auto dialect : {Dialect::anthropic, Dialect::openai_chat}) {
         const Vendor v{"mar", "https://router.example.com", dialect, "claude-t-5-5", true};
@@ -405,17 +418,13 @@ TEST_CASE("the prompt that agents of one role share is marked for a model that p
         }
         return n;
     };
-    constexpr std::string_view kOpenAi = "https://api.openai.com/v1";
-    constexpr std::string_view kOpenRouter = "https://openrouter.ai/api/v1";
+    constexpr const char* kOpenAi = "https://api.openai.com/v1";
+    constexpr const char* kOpenRouter = "https://openrouter.ai/api/v1";
     const auto v = GENERATE_COPY(
-        Vendor{"openai", kOpenAi.data(), Dialect::openai_responses, "gpt-6-luna", false},
-        Vendor{"openai", kOpenAi.data(), Dialect::openai_chat, "gpt-6-luna", false},
-        Vendor{"openrouter", kOpenRouter.data(), Dialect::openai_chat, "openai/gpt-6-luna", false},
-        Vendor{"openrouter",
-               kOpenRouter.data(),
-               Dialect::openai_responses,
-               "openai/gpt-6-luna",
-               false});
+        Vendor{"openai", kOpenAi, Dialect::openai_responses, "gpt-6-luna", false},
+        Vendor{"openai", kOpenAi, Dialect::openai_chat, "gpt-6-luna", false},
+        Vendor{"openrouter", kOpenRouter, Dialect::openai_chat, "openai/gpt-6-luna", false},
+        Vendor{"openrouter", kOpenRouter, Dialect::openai_responses, "openai/gpt-6-luna", false});
     CAPTURE(v.base, static_cast<int>(v.dialect));
     const auto body = boost::json::parse(wire(v, true));
     const bool chat = v.dialect == Dialect::openai_chat;

@@ -380,14 +380,14 @@ TEST_CASE("ui markdown: a fence that is not one, not at the margin or never clos
 
 TEST_CASE("ui markdown: whatever stands above a fence, a stream is the whole text", "[ui]") {
     const std::vector<std::string_view> lines{
-        "",       "",           "```",     "```sh",     "~~~~",        "a `b  c` **d**",
-        "<pre>",  "</pre>",     "<!-- e",  "-->",       "<script>",    "<details>",
-        "<div>",  "  <b>f</b>", "<?php",   "<![CDATA[", "<https://x>", "- item",
-        "  more", "    four",   "> quote", "# Title",   "two  ",       "---",
-        "- item", "- next",     "-",       "- - -",     "* star",      "  - nested",
-        "1. one", "1. two",     "7. sev",  "1) paren",  "   deep",     "10. ten",
-        "- ```",  "1. ~~~",     "  ```",   "   - in",   " - one off",  "- [ ] to do",
-        "\t- tab", "-\ttab",    "| a |",   "|---|",     "- ",          "-     code"};
+        "",        "",           "```",     "```sh",     "~~~~",        "a `b  c` **d**",
+        "<pre>",   "</pre>",     "<!-- e",  "-->",       "<script>",    "<details>",
+        "<div>",   "  <b>f</b>", "<?php",   "<![CDATA[", "<https://x>", "- item",
+        "  more",  "    four",   "> quote", "# Title",   "two  ",       "---",
+        "- item",  "- next",     "-",       "- - -",     "* star",      "  - nested",
+        "1. one",  "1. two",     "7. sev",  "1) paren",  "   deep",     "10. ten",
+        "- ```",   "1. ~~~",     "  ```",   "   - in",   " - one off",  "- [ ] to do",
+        "\t- tab", "-\ttab",     "| a |",   "|---|",     "- ",          "-     code"};
     std::mt19937 rng(20261222);
     for (int round = 0; round < 40'000; ++round) {
         std::string doc;
@@ -419,13 +419,13 @@ TEST_CASE("ui markdown: complete_prefix finds where finished blocks end", "[ui]"
     CHECK(complete_prefix("para\nstill para\n") == 0);
     CHECK(complete_prefix("para\n\n") == 6); // a blank line ends a paragraph at once
     CHECK(complete_prefix("para\n\nnext\n") == 6);
-    CHECK(complete_prefix("- a\n\n") == 0);        // a list waits for the next line
-    CHECK(complete_prefix("- a\n- b\n") == 4);     // which ends the item over it
-    CHECK(complete_prefix("- a\n\n- b\n") == 5);   // in a loose list too
-    CHECK(complete_prefix("1. a\n\n1. b\n") == 6); // and in a `1.` `1.` list
-    CHECK(complete_prefix("- a\n  - b\n  - c\n") == 0);  // nested ones are part of theirs
-    CHECK(complete_prefix("10. a\n   - b\n") == 0);       // another list, for md4c to find
-    CHECK(complete_prefix("- a\n```\n- b\n") == 4);        // code, not an item
+    CHECK(complete_prefix("- a\n\n") == 0);             // a list waits for the next line
+    CHECK(complete_prefix("- a\n- b\n") == 4);          // which ends the item over it
+    CHECK(complete_prefix("- a\n\n- b\n") == 5);        // in a loose list too
+    CHECK(complete_prefix("1. a\n\n1. b\n") == 6);      // and in a `1.` `1.` list
+    CHECK(complete_prefix("- a\n  - b\n  - c\n") == 0); // nested ones are part of theirs
+    CHECK(complete_prefix("10. a\n   - b\n") == 0);     // another list, for md4c to find
+    CHECK(complete_prefix("- a\n```\n- b\n") == 4);     // code, not an item
     CHECK(complete_prefix("- ```\n  a\n  ```\n- b\n") == 16);
     CHECK(complete_prefix("- a\n- - -\n") == 0); // a rule
     CHECK(complete_prefix("- a\n\n  more of a\n\nafter\n") == 18);
@@ -479,7 +479,7 @@ TEST_CASE("ui markdown: an item of a list is out when the next one starts", "[ui
     MarkdownStream stream{80, Style{}};
     CHECK(stream.feed("Steps:\n1. one\n").empty());
     CHECK(stream.feed("   - deeper\n1. two").empty());
-    CHECK(stream.feed("\n") == V{"Steps:", "1. one", "   • deeper"});
+    CHECK(stream.feed("\n") == V{"Steps:", "", "1. one", "   • deeper"});
     CHECK(stream.preview() == V{"2. two"});
     CHECK(stream.feed("1. three\n") == V{"2. two"});
     CHECK(stream.feed("\nAfter it.\n\n") == V{"3. three", "", "After it."});
@@ -507,7 +507,6 @@ TEST_CASE("ui markdown: what is open shows as it will stand", "[ui]") {
     const auto whole = [](std::string_view text) {
         return test::joined(render_markdown(text, 80, Style{.color = true}));
     };
-    CHECK(shown("Some **bold").contains("\x1b[1mbold\x1b[0m"));
     for (const auto& [text, as] : std::vector<std::pair<std::string_view, std::string_view>>{
              {"a **b", "a **b**"},
              {"a **b ", "a **b**"},
@@ -517,7 +516,7 @@ TEST_CASE("ui markdown: what is open shows as it will stand", "[ui]") {
              {"a `b *c", "a `b *c`"},
              {"a ``b`", "a ``b``"},
              {"a [b](http://x.y/z", "a [b](http://x.y/z)"},
-             {"3 * 4 and *.cpp", "3 * 4 and *.cpp"},
+             {"3 * 4, 2*3 and *.cpp", "3 * 4, 2*3 and *.cpp"},
              {"\\*a", "\\*a"},
              {"Text\n-", "Text"}, // no heading
              {"## ", ""},

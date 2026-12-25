@@ -486,7 +486,7 @@ Said said_by(const boost::json::value& v, int status) {
     if (o == nullptr) {
         return {};
     }
-    for (const auto* wrapper : {"error", "response"}) {
+    for (const auto* wrapper : {"error", "response", "base_resp"}) { // the last: MiniMax
         if (const auto* inner = o->if_contains(wrapper); inner != nullptr && inner->is_object()) {
             if (auto said = said_by(*inner, status); !said.message.empty()) {
                 return said;
@@ -494,7 +494,7 @@ Said said_by(const boost::json::value& v, int status) {
         }
     }
     Said said{};
-    for (const auto* key : {"message", "error", "detail"}) {
+    for (const auto* key : {"message", "error", "detail", "status_msg"}) {
         if (said.message = json::string_at(*o, key); !said.message.empty()) {
             break;
         }

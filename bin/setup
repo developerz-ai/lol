@@ -2,7 +2,7 @@
 # One-time setup: check the toolchain, bootstrap vcpkg at the baseline vcpkg.json pins, and install
 # the bin/ scripts' pinned dev tools (bun install) and linters (scripts/pinned-tools.ts), and web/'s
 # packages (its app and database are made by `cd web && bun run setup`).
-# vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}; export VCPKG_ROOT to that path in your shell.
+# vcpkg lives in ${VCPKG_ROOT:-$HOME/.cache/lol-vcpkg}, where the bin/ scripts look; to run cmake by hand, export it.
 #
 # Exit codes: 0 ready (a missing clang-tidy of CI's major, or a linter that could not be fetched, is
 #             a note: bin/check refuses without it) · 75 a tool is missing or too old (the message
@@ -108,6 +108,6 @@ if [[ -z ${GITHUB_ACTIONS:-} ]]; then
   fi
 fi
 if [[ $shell_vcpkg_root != "$vcpkg_root" ]]; then
-  echo "bin/setup: add to your shell profile: export VCPKG_ROOT=$vcpkg_root" >&2
+  echo "bin/setup: note: the bin/ scripts find vcpkg by themselves; to run cmake by hand: export VCPKG_ROOT=$vcpkg_root" >&2
 fi
-echo "bin/setup: ok (compiler $CXX), next: bin/check"
+echo "bin/setup: ok (compiler $CXX), next: bin/dev -v (builds lol and runs it), then bin/test --changed as you work"

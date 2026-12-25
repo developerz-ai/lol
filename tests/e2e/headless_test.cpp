@@ -1,12 +1,13 @@
 // `lol -p` end to end: the real binary, a fixture repo, a recorded provider on 127.0.0.1.
+#include "lol/os/fd.hpp"
 #include "lol/store/db.hpp"
 #include "lol/store/kv.hpp"
 #include "lol/store/sessions.hpp"
-#include "lol/tools/fs.hpp"
 
 #include "../support/platform.hpp"
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
 #include "support/held_git.hpp"
 #include "support/lol.hpp"
 #include "support/procs.hpp"
@@ -440,8 +441,9 @@ TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --
         report, // the worker still runs: it holds the run, and its news gets one more turn
         report,
     });
-    model.agent("SLOW-WORKER",
-                {{Call{"w0", "bash", R"({"command":"sleep 1"})"}}, {Say{"Status: done"}}});
+    const TempDir gates{"gate"};
+    const Gate gate{gates.path(), "worker"};
+    model.agent("SLOW-WORKER", {{Call{"w0", "bash", gate.bash()}}, {Say{"Status: done"}}});
     model.judge({ScriptedModel::met()});
     auto r = rig(std::move(model));
     std::filesystem::create_directories(r.world.home() / ".lol");
@@ -449,15 +451,21 @@ TEST_CASE("e2e: the search key is redacted like a provider's, and `done` ends --
     std::ofstream(config) << "[search]\nbrave = \"" << key << "\"\n";
     std::filesystem::permissions(
         config, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    const auto result = r.world.run(r.repo.root(), {"-p", "--json", "MARK-PROMPT"});
-    REQUIRE(result.has_value());
-    INFO(show(*result));
+    auto lol = r.world.start(r.repo.root(), {"-p", "--json", "MARK-PROMPT"}, /*pty=*/false);
+    REQUIRE(lol.has_value());
+    REQUIRE(lol->read_until(std::chrono::seconds{60}, [&] {
+        return std::filesystem::exists(gate.reached()) && r.model.main_served() >= 3;
+    }));
+    gate.open(); // main has said its report by now
+    const auto exit = lol->wait(std::chrono::seconds{60});
+    const auto& out = lol->out();
+    INFO(out << lol->err());
     INFO(r.model.misses_text());
-    CHECK(result->exit.code == 0);
-    CHECK(result->out.contains("MARK-ARG «redacted»"));
-    CHECK_FALSE(result->out.contains(key));
-    CHECK(result->out.contains(R"("role":"worker")"));
-    const auto last = result->out.substr(result->out.rfind('\n', result->out.size() - 2) + 1);
+    REQUIRE(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+    CHECK(out.contains("MARK-ARG «redacted»"));
+    CHECK_FALSE(out.contains(key));
+    CHECK(out.contains(R"("role":"worker")"));
+    const auto last = out.substr(out.rfind('\n', out.size() - 2) + 1);
     CHECK(last.contains(R"("t":"done")"));
     std::ifstream in(r.world.home() / ".lol" / "lol.db", std::ios::binary);
     const std::string stored{std::istreambuf_iterator<char>(in), {}};
@@ -1138,39 +1146,58 @@ TEST_CASE("e2e: SIGTERM while lol looks where the work is, after the run was don
 }
 
 TEST_CASE("e2e: one SIGTERM ends lol when nobody reads what it prints", "[e2e]") {
-    const auto* flags = GENERATE("", "--json", "--json 2>&1");
-    INFO(flags);
-    ScriptedModel model{kModel};
-    model.main({{Say{std::string(200'000, 'x') + "\nChanged: nothing.\nVerified: nothing to run.\n"
-                                                 "Deferred: nothing.\nNext: nothing."}}});
-    model.judge({ScriptedModel::met()});
-    auto r = rig(std::move(model));
-    // An ordinary pipe, as a shell's `|` makes it: macOS says that a named one has room when a
-    // whole write has not (00-thesis.md § Limits).
-    std::array<int, 2> pipe{-1, -1};
-    REQUIRE(::pipe(pipe.data()) == 0);
-    const lol::tools::UniqueFd reader{pipe[0]};
-    lol::tools::UniqueFd writer{pipe[1]}; // the child's
-    REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
-    auto child =
-        Child::spawn({.argv = {"/bin/sh",
-                               "-c",
-                               std::format("exec \"$0\" -p hi </dev/null >\"$1\" {}", flags),
-                               lol_binary().string(),
-                               std::format("/dev/fd/{}", writer.get())},
-                      .cwd = r.repo.root(),
-                      .env = r.world.env(),
-                      .stdin_data = {}});
-    REQUIRE(child.has_value());
-    writer = {};
-    REQUIRE(child->read_until(std::chrono::seconds{60}, [&] { // lol waits for the reader
-        return lol::test::full(reader.get());
-    }));
-    child->signal(SIGTERM);
-    const auto exit = child->wait(std::chrono::seconds{30});
-    REQUIRE(exit.has_value());
-    INFO(child->err());
-    CHECK(exit.value_or(Exit{}).code == 1);
+    struct Unread {
+        std::string flags;
+        Rig world;
+        lol::os::Fd reader;
+        Child child;
+    };
+
+    // Side by side: each waits 2 s for its reader once it was told to stop.
+    std::vector<Unread> started;
+    for (const auto* flags : {"", "--json", "--json 2>&1"}) {
+        INFO(flags);
+        ScriptedModel model{kModel};
+        model.main(
+            {{Say{std::string(200'000, 'x') + "\nChanged: nothing.\nVerified: nothing to run.\n"
+                                              "Deferred: nothing.\nNext: nothing."}}});
+        model.judge({ScriptedModel::met()});
+        auto r = rig(std::move(model));
+        // An ordinary pipe, as a shell's `|` makes it: macOS says that a named one has room when a
+        // whole write has not (00-thesis.md § Limits).
+        std::array<int, 2> pipe{-1, -1};
+        REQUIRE(::pipe(pipe.data()) == 0);
+        lol::os::Fd reader{pipe[0]};
+        const lol::os::Fd writer{pipe[1]}; // the child's
+        REQUIRE(::fcntl(reader.get(), F_SETFD, FD_CLOEXEC) == 0);
+        auto child =
+            Child::spawn({.argv = {"/bin/sh",
+                                   "-c",
+                                   std::format("exec \"$0\" -p hi </dev/null >\"$1\" {}", flags),
+                                   lol_binary().string(),
+                                   std::format("/dev/fd/{}", writer.get())},
+                          .cwd = r.repo.root(),
+                          .env = r.world.env(),
+                          .stdin_data = {}});
+        REQUIRE(child.has_value());
+        started.push_back(Unread{.flags = flags,
+                                 .world = std::move(r),
+                                 .reader = std::move(reader),
+                                 .child = std::move(*child)});
+    }
+    for (auto& unread : started) {
+        INFO(unread.flags);
+        REQUIRE(unread.child.read_until(std::chrono::seconds{60}, [&] { // lol waits for the reader
+            return lol::test::full(unread.reader.get());
+        }));
+        unread.child.signal(SIGTERM);
+    }
+    for (auto& unread : started) {
+        INFO(unread.flags);
+        const auto exit = unread.child.wait(std::chrono::seconds{30});
+        INFO(unread.child.err());
+        CHECK(exit.value_or(Exit{}).code == 1); // Exit{} is -1: fails when missing
+    }
 }
 
 TEST_CASE("e2e: a run whose end lol.db did not take is not exit 0", "[e2e]") {
@@ -1328,38 +1355,34 @@ TEST_CASE("e2e: lol -p on a terminal prints the report without its escape sequen
 }
 
 TEST_CASE("e2e: the `!command` keys of several providers are run side by side at start", "[e2e]") {
-    constexpr auto kDone =
-        "ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.";
     ScriptedModel model{kModel};
-    model.main({{Say{kDone}}, {Say{kDone}}});
+    model.main({{Say{"ok\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\n"
+                     "Next: nothing."}}});
     model.judge({ScriptedModel::met()});
-    auto r = rig(std::move(model));
-    // A fresh HOME each: what one run caches in lol.db must not speed up the other.
-    const auto with_keys = [&](std::string_view command) {
-        const LolWorld world{r.provider->base_url()};
-        std::string toml;
-        // Three commands, not one: the same command runs once for all who ask.
-        for (const auto* name : {"slow-a", "slow-b", "slow-c"}) {
-            toml += std::format("[{}]\nurl = \"{}\"\nkey = \"!{}; echo {}\"\n\n",
-                                name,
-                                r.provider->base_url(),
-                                command,
-                                name);
-        }
-        std::filesystem::create_directories(world.home() / ".lol");
-        std::ofstream(world.home() / ".lol" / "config.toml") << toml;
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto ran = world.run(r.repo.root(), {"-p", "say ok"});
-        REQUIRE(ran.has_value());
-        INFO(show(*ran));
-        CHECK(ran->exit.code == 0);
-        return std::chrono::steady_clock::now() - t0;
-    };
-    const auto quick = with_keys("true");
-    const auto slow = with_keys("sleep 2");
-    INFO("quick " << std::chrono::duration_cast<std::chrono::milliseconds>(quick).count()
-                  << " ms, slow "
-                  << std::chrono::duration_cast<std::chrono::milliseconds>(slow).count() << " ms");
-    // Side by side: 2 s more; one after another: 6 s more. The middle leaves room for a busy box.
-    CHECK(slow - quick < std::chrono::seconds{4});
+    const auto r = rig(std::move(model));
+    const auto met = r.world.home() / "met";
+    std::filesystem::create_directories(met);
+    std::filesystem::create_directories(r.world.home() / ".lol");
+    std::ofstream config(r.world.home() / ".lol" / "config.toml");
+    // Each command waits until all three run: one after another, the first gives up alone.
+    // Three commands, not one: the same command runs once for all who ask.
+    for (const auto* name : {"slow-a", "slow-b", "slow-c"}) {
+        config << std::format("[{0}]\nurl = \"{1}\"\n"
+                              "key = \"!cd '{2}' && touch {0} && for i in $(seq 400); do "
+                              "[ -e slow-a ] && [ -e slow-b ] && [ -e slow-c ] && echo {0} && "
+                              "exit; sleep 0.05; done; touch alone\"\n\n",
+                              name,
+                              r.provider->base_url(),
+                              met.string());
+    }
+    config.close();
+    const auto ran = r.world.run(r.repo.root(), {"-p", "say ok"});
+    REQUIRE(ran.has_value());
+    INFO(show(*ran));
+    CHECK(ran->exit.code == 0);
+    for (const auto* name : {"slow-a", "slow-b", "slow-c"}) {
+        INFO(name);
+        CHECK(std::filesystem::exists(met / name));
+    }
+    CHECK_FALSE(std::filesystem::exists(met / "alone"));
 }

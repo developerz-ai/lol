@@ -21,9 +21,11 @@ sources=${APT_SOURCES_DIR:-/etc/apt/sources.list.d}
 mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt} # GitHub's image: Azure's first, then Ubuntu's
 archives=${APT_ARCHIVES:-/var/cache/apt/archives}
 debs=${LOL_APT_DEBS:-}
-# A runner lives for one job: no sync to disk after each file, no index of manual pages nobody reads.
+# A runner lives for one job: no sync to disk after each file, no index of manual pages nobody reads,
+# no look through every process for services to restart.
 fast=(-o Dpkg::Options::=--force-unsafe-io)
-sudo rm -f "${MAN_DB_TRIGGER:-/var/lib/man-db/auto-update}"
+sudo rm -f "${MAN_DB_TRIGGER:-/var/lib/man-db/auto-update}" \
+  "${NEEDRESTART_HOOK:-/etc/apt/apt.conf.d/99needrestart}"
 
 if [[ -n $debs ]] && compgen -G "$debs/*.deb" >/dev/null; then
   # Not dpkg: apt puts them in order, and changes nothing when one is missing. With no package lists

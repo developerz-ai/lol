@@ -2,8 +2,8 @@
 // and empty replies, refusals, errors), tools and a judge that answer anything, and lines, mail,
 // background work and an Esc that arrive at every point where the loop waits. After each step the
 // walk checks what holds whatever happened: nothing said is lost or told twice, no call runs twice,
-// a request is one a strict vendor takes, a line that points at a result points at it, and every
-// run ends.
+// a request is one a strict vendor takes and starts as the one before it did, which the vendor has
+// cached, a line that points at a result points at it, and every run ends.
 //
 // One thread and no clock, so a seed is one walk: `LOL_WALK_SEED=<n>` runs just that one, and a
 // failure prints its seed and what happened up to there.
@@ -47,6 +47,7 @@ using namespace lol::agent;
 using namespace lol::agent::test;
 using lol::provider::StopReason;
 using lol::provider::ToolCall;
+using lol::provider::ToolDef;
 using lol::provider::ToolResult;
 
 constexpr std::string_view kSummaryPrompt = "SUMMARISE THE SESSION";
@@ -62,6 +63,20 @@ std::size_t times_in(std::string_view text, std::string_view what) {
 asio::awaitable<void> give_way() {
     co_await asio::post(co_await asio::this_coro::executor, asio::use_awaitable);
 }
+
+class CountingObserver final : public Observer {
+public:
+    void on_compact(std::string_view /*agent*/,
+                    std::int64_t /*before*/,
+                    std::int64_t /*after*/) override {
+        ++compactions_;
+    }
+
+    [[nodiscard]] int compactions() const { return compactions_; }
+
+private:
+    int compactions_ = 0;
+};
 
 class Walk {
 public:
@@ -393,6 +408,12 @@ private:
             return std::unexpected(fake_error(
                 400, R"({"error": {"message": "prompt is too long: 9 tokens > 8 maximum"}})"));
         }
+        if (one_in(2)) {
+            note("reply: the content is refused");
+            refused_ = true;
+            return std::unexpected(
+                fake_error(403, R"({"error": {"type": "refusal", "message": "declined"}})"));
+        }
         note("reply: 503");
         return std::unexpected(fake_error(503, "overloaded"));
     }
@@ -503,6 +524,9 @@ private:
         if (const auto refusal = strict_refusal(req)) {
             must(false, "a vendor refuses the request: " + refusal->body);
         }
+        if (!summary) {
+            check_start(req);
+        }
         const auto text = all_text(req.messages);
         if (summary) {
             // What it reads the summary stands for, and where it writes none, lol says that the
@@ -532,6 +556,37 @@ private:
             must(text.contains("rule-" + dir),
                  "it works in " + dir + " and does not know the rules there");
         }
+    }
+
+    // It starts with all of the request before it, or the vendor reads what it has cached as new. A
+    // request that was never answered may be sent again with more on its last message; one whose
+    // content was refused, without that message's output. Only a compaction, or a cache that is
+    // gone by now, lets lol write the rest anew.
+    void check_start(const lol::provider::Request& req) {
+        const auto compactions = observer_.compactions();
+        const bool cached = compactions == compactions_ && req.model == last_.model &&
+                            clock_ - last_at_ <= cache_life(last_.messages);
+        compactions_ = compactions;
+        last_at_ = clock_;
+        const auto last = std::exchange(last_, req);
+        const bool refused = std::exchange(refused_, false);
+        if (!cached || last.messages.empty()) {
+            return;
+        }
+        must(req.system == last.system && req.system_tail == last.system_tail &&
+                 std::ranges::equal(req.tools, last.tools, {}, &ToolDef::name, &ToolDef::name),
+             "another prompt or other tools stand before the same conversation");
+        const auto end = last.messages.size() - 1;
+        if (req.messages.size() <= end) {
+            must(false, "messages of the last request are gone");
+            return;
+        }
+        for (std::size_t i = 0; i < end; ++i) {
+            must(req.messages[i] == last.messages[i],
+                 std::format("message {} of {} is not as it was sent", i, end + 1));
+        }
+        must(refused || all_text({req.messages[end]}).starts_with(all_text({last.messages[end]})),
+             "the last message of the request before is not as it was sent");
     }
 
     // Each `[unchanged: the same N bytes as this call brought K steps above]` says the truth.
@@ -686,14 +741,19 @@ private:
     std::set<std::string> touched_;              // directories, since the last request
     std::map<std::string, int> files_;           // path → version
     std::map<std::string, std::string> brought_; // call → what the tool gave back
-    std::set<std::string> ran_;                  // calls
-    std::vector<std::string> lines_;             // the user's
-    std::vector<std::string> mails_;             // another agent's
-    std::vector<std::string> news_;              // reminders
-    std::set<std::string> sent_;                 // of all three: in a request
-    int beside_ = 0;                             // background work not over yet
-    bool stopped_ = false;                       // an Esc since the last clear_cancel()
-    bool quiet_ = false;                         // nothing more comes from outside
+    CountingObserver observer_;
+    lol::provider::Request last_;                     // of the agent's own
+    std::chrono::steady_clock::time_point last_at_{}; // when it went out
+    int compactions_ = 0;                             // by then
+    bool refused_ = false;                            // the last reply: no such content
+    std::set<std::string> ran_;                       // calls
+    std::vector<std::string> lines_;                  // the user's
+    std::vector<std::string> mails_;                  // another agent's
+    std::vector<std::string> news_;                   // reminders
+    std::set<std::string> sent_;                      // of all three: in a request
+    int beside_ = 0;                                  // background work not over yet
+    bool stopped_ = false;                            // an Esc since the last clear_cancel()
+    bool quiet_ = false;                              // nothing more comes from outside
     bool over_ = false;
     std::vector<std::string> trail_;
     std::vector<std::string> wrong_;
@@ -705,7 +765,6 @@ asio::awaitable<void> Walk::go() {
     for (int i = 0; i < 4; ++i) {
         dir.write(std::format("d{}/AGENTS.md", i), std::format("rule-d{}", i));
     }
-    RecordingObserver observer;
     CommandLog commands;
     FakeShell shell;
     shell.on("git", 0, "");
@@ -738,7 +797,7 @@ asio::awaitable<void> Walk::go() {
     }
     Services services{model_,
                       tools_,
-                      observer,
+                      observer_,
                       dir.path(),
                       dir.path() / "tmp/lol",
                       inbox_,
@@ -746,6 +805,11 @@ asio::awaitable<void> Walk::go() {
                       &compactor,
                       [&goal] { return goal.pins(); }};
     services.now = judging.now;
+    services.wall_now = [this] {
+        return std::chrono::system_clock::time_point{
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                clock_.time_since_epoch())};
+    };
     services.hand_over = one_in(2) ? &hand_over_ : nullptr;
     Agent agent(co_await asio::this_coro::executor, spec, services);
     agent_ = &agent;
@@ -758,7 +822,7 @@ asio::awaitable<void> Walk::go() {
         const auto ask = std::format("ask-{}.", runs);
         note("run: " + ask);
         reported_.clear();
-        after_run(co_await drive(agent, goal, ask, judged ? &judging : nullptr, observer));
+        after_run(co_await drive(agent, goal, ask, judged ? &judging : nullptr, observer_));
     }
     // Nothing more comes: the last run reads all there is, answers it and ends.
     quiet_ = true;
@@ -770,7 +834,7 @@ asio::awaitable<void> Walk::go() {
     reported_.clear();
     note("the last run");
     const auto end =
-        co_await drive(agent, goal, "the last ask", judged ? &judging : nullptr, observer);
+        co_await drive(agent, goal, "the last ask", judged ? &judging : nullptr, observer_);
     after_run(end);
     must(end.status == (judged ? RunResult::Status::met : RunResult::Status::done),
          "the last run did not end: " + end.report);

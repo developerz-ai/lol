@@ -25,6 +25,7 @@ struct Preset {
     std::string_view label;
     std::string_view url;      // empty: asked ("other")
     std::string_view key_hint; // the env var people usually have, offered as `$VAR`
+    std::string_view keys_at;  // the page where one gets a key
 };
 
 [[nodiscard]] std::span<const Preset> presets();
@@ -39,6 +40,7 @@ struct InitIo {
     // Set when nobody is at a terminal: how it ends when the input does, with a question open that
     // Enter alone would not answer. Else that is a Ctrl-D.
     std::optional<Error> unattended{};
+    std::string_view next = "run `lol` in any repo"; // the last line's end: what comes now
 };
 
 // The live check: the provider's model ids (resolving its key spec), or why not.

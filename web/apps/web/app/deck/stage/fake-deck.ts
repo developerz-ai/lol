@@ -176,7 +176,8 @@ export const fakeDeck = (scene: Scene): Stage => {
     watch: () => () => undefined,
     sessionIds: (at) =>
       sessions()
-        .filter((each) => at === undefined || each.box === at)
+        .filter((each) => each.beside === null && (at === undefined || each.box === at))
+        .toSorted((a, b) => Number(a.kind === 'shell') - Number(b.kind === 'shell'))
         .map((each) => each.id),
     session: (id) => sessions().find((each) => each.id === id),
     beside: (id) =>

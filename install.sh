@@ -379,9 +379,9 @@ esac
 
 # `curl | sh` keeps stdin on the pipe, so ask the terminal directly.
 if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-    "$staged" init </dev/tty || say "lol init did not finish; run it any time: $(word "$target/lol") init"
+    "$staged" init </dev/tty || say "no provider yet: lol asks again when you start it"
 else
-    say "next: export a key (ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or ZAI_API_KEY) or run: $(word "$target/lol") init; then, in a repo: lol"
+    say "next: run lol in a project; it asks for a provider, or takes ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY or ZAI_API_KEY from the environment"
 fi
 }
 

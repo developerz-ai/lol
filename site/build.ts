@@ -265,12 +265,12 @@ async function fetchReleases(): Promise<Release[]> {
 const searchForm = (root: string, more = "") =>
   `<form class="search" role="search" data-root="${root}"${more}><input type="search" placeholder="Search the docs" aria-label="Search the docs" aria-keyshortcuts="/" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd><p role="status"></p><ol></ol></form>`;
 
-// A text with a list beside it: open on a wide screen, at the page that is being read; on a narrow
-// one a line that stays at the top.
+// A text with a list beside it: open on a wide screen, scrolled to the page that is being read and
+// the two before it when that is far down; on a narrow one a line that stays at the top.
 const withList = (root: string, list: { name: string; label: string; items: string }, text: string) => `<div class="docs">
 <div class="side">
 ${searchForm(root)}
-<details class="toc"><summary>${esc(list.name)}</summary><nav aria-label="${esc(list.label)}"><ol>${list.items}</ol></nav></details><script>if(matchMedia("(min-width:60rem)").matches){let t=document.currentScript.previousElementSibling,at;t.open=true;at=t.querySelector("[aria-current]")?.offsetTop;if(at>innerHeight/2)t.parentNode.scrollTop=at-innerHeight/4}</script>
+<details class="toc"><summary>${esc(list.name)}</summary><nav aria-label="${esc(list.label)}"><ol>${list.items}</ol></nav></details><script>if(matchMedia("(min-width:60rem)").matches){let t=document.currentScript.previousElementSibling,at;t.open=true;at=t.querySelector("[aria-current]")?.parentNode;if(at?.offsetTop>innerHeight/2)t.parentNode.scrollTop=(at.previousElementSibling?.previousElementSibling??at).offsetTop-t.previousElementSibling.offsetHeight}</script>
 </div>
 <article class="prose">${text}</article>
 </div>

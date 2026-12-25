@@ -208,6 +208,31 @@ bool drop_refused_images(provider::Messages& history, const provider::Error& err
     return false;
 }
 
+// The history as it was, put back unless the change is kept: an Esc throws through a summary, and
+// what the vendor has cached is the history without the cuts made for it.
+class PutBack {
+public:
+    explicit PutBack(provider::Messages& history) : history_(history), was_(history) {}
+
+    PutBack(const PutBack&) = delete;
+    PutBack& operator=(const PutBack&) = delete;
+    PutBack(PutBack&&) = delete;
+    PutBack& operator=(PutBack&&) = delete;
+
+    ~PutBack() {
+        if (!kept_) {
+            std::swap(history_, was_);
+        }
+    }
+
+    void keep() { kept_ = true; }
+
+private:
+    provider::Messages& history_;
+    provider::Messages was_;
+    bool kept_ = false;
+};
+
 // The end of a background command that a SIGTERM or a Ctrl-C stopped (tools/tasks.cpp), so not by
 // lol, which says so: the agent did it, a server after its last test.
 bool tells_of_a_stop(std::string_view reminder) {
@@ -513,12 +538,20 @@ std::int64_t Agent::window() const {
     return limits_.window > 0 ? limits_.window : spec_.window;
 }
 
+std::chrono::system_clock::time_point Agent::wall_now() const {
+    return services_.wall_now ? services_.wall_now() : std::chrono::system_clock::now();
+}
+
 std::chrono::steady_clock::time_point Agent::now() const {
     return services_.now ? services_.now() : std::chrono::steady_clock::now();
 }
 
 bool Agent::cache_cold() const {
-    return !sent_at_ || now() - *sent_at_ > cache_life(history_) || sent_model_ != model();
+    if (!sent_at_ || sent_model_ != model()) {
+        return true;
+    }
+    const auto age = wall_now() - *sent_at_;
+    return age < age.zero() || age > cache_life(history_); // before: a clock that was set back
 }
 
 provider::Request Agent::request_shape() const {
@@ -610,13 +643,15 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
         fits(std::min<std::int64_t>(reply, provider::Request{}.max_tokens)) && !cache_cold()) {
         as_sent = history_;
     }
-    std::pmr::monotonic_buffer_resource arena(&pool_);
-    if (why == Why::due && before * 100 >= point * kEarlyElidePercent && cache_cold()) {
-        // Early and in batches (a twentieth of the window at least), and only when the cached
-        // prefix is cold anyway: a rewrite of a warm one costs more than it saves for a long time.
-        if (elide_superseded_reads(history_, std::max<std::int64_t>(window / 20, 1), arena) > 0) {
-            before = context_tokens();
-        }
+    const auto elide_stale = [this](std::int64_t least) {
+        std::pmr::monotonic_buffer_resource arena(&pool_);
+        return elide_superseded_reads(history_, least, arena) > 0;
+    };
+    // Early and in batches (a twentieth of the window at least), and only when the cached prefix is
+    // cold anyway: a rewrite of a warm one costs more than it saves for a long time.
+    if (why == Why::due && before * 100 >= point * kEarlyElidePercent && cache_cold() &&
+        elide_stale(std::max<std::int64_t>(window / 20, 1))) {
+        before = context_tokens();
     }
     const auto growth = before - settled_;
     const bool grown =
@@ -632,7 +667,8 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
     }
     density_ = has_reading(history_) ? token_density(history_, prefix_tokens_) : density_;
     // The history is written anew from here on, so all that can go goes.
-    elide_superseded_reads(history_, 1, arena);
+    PutBack change(history_);
+    elide_stale(1);
     elide_old_tool_output(history_, elide_hard_ ? 1 : kElideAfterTurns);
     auto after = context_tokens();
     bool summarised = false;
@@ -683,6 +719,7 @@ asio::awaitable<std::expected<void, Failure>> Agent::maybe_compact(Why why) {
             elide_old_tool_output(history_, 1);
         }
     }
+    change.keep();
     rewritten(before, summarised);
     co_return std::expected<void, Failure>{};
 }
@@ -1386,7 +1423,7 @@ std::vector<bool> Agent::apply_output_budget(std::span<const provider::ToolCall>
 std::expected<void, std::string>
 Agent::restore(provider::Messages history,
                std::uint64_t prefix,
-               std::optional<std::chrono::steady_clock::duration> sent_ago) {
+               std::optional<std::chrono::system_clock::time_point> sent_at) {
     if (started_) {
         return std::unexpected(std::format(
             "agent {}: restore after the agent ran; resume seeds a fresh agent only", spec_.name));
@@ -1394,10 +1431,8 @@ Agent::restore(provider::Messages history,
     history_ = std::move(history);
     prefix_ = prefix;
     pictures_ = true; // for all this knows
-    if (sent_ago) {
-        sent_at_ = now() - *sent_ago;
-        sent_model_ = model();
-    }
+    sent_at_ = sent_at;
+    sent_model_ = model();
     return {};
 }
 
@@ -1493,7 +1528,7 @@ asio::awaitable<Agent::Asked> Agent::ask_model(provider::Request& req) {
     Asked out;
     ForwardSink sink(services_.observer, spec_.name);
     const auto sig = signal();
-    sent_at_ = now();
+    sent_at_ = wall_now();
     unsent_.clear();
     // This call tries the agent's model, then the rest of its list, in order: the next one
     // stands in for this call only (docs/idea/04 § Dynamic).

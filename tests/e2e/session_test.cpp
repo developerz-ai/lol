@@ -7,8 +7,8 @@
 #include "lol/tools/services.hpp"
 
 #include "support/fake_provider.hpp"
-#include "support/fifo_gate.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
 #include "support/live_session.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
@@ -50,8 +50,6 @@ using namespace boost::asio::experimental::awaitable_operators;
 namespace asio = boost::asio;
 
 namespace {
-
-using lol::test::release_fifo;
 
 Say report(std::string_view first) {
     return Say{std::string{first} + "\nChanged: nothing.\nVerified: nothing to run.\nDeferred: "

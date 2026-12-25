@@ -253,15 +253,21 @@ TEST_CASE("os: a group and a session are who is in them, zombies too, and nobody
     const Forked other([] { ::pause(); }); // in this process's group and session
     std::array<int, 2> ready{-1, -1};
     REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
-    os::Fd told{ready[0]};
-    os::Fd tell{ready[1]};
+    const os::Fd told{ready[0]};
+    const os::Fd tell{ready[1]};
+    std::array<int, 2> held{-1, -1};
+    REQUIRE(os::pipe2(held.data(), O_CLOEXEC) == 0);
+    const os::Fd hold{held[0]};
+    const os::Fd let_go{held[1]}; // the end of the test, however it comes, ends the member
     const Forked leader([&] {
         ::setsid();
         if (::fork() == 0) { // the session's, in a group of its own
             ::setpgid(0, 0);
+            ::close(held[1]);
             const pid_t self = ::getpid();
             (void)!::write(tell.get(), &self, sizeof self);
-            ::pause();
+            char none = 0;
+            (void)!::read(hold.get(), &none, 1);
             ::_exit(0);
         }
         ::_exit(0); // a zombie from here on
@@ -282,7 +288,6 @@ TEST_CASE("os: a group and a session are who is in them, zombies too, and nobody
     CHECK(session.at(member).pgrp == member);
     CHECK_FALSE(session.at(member).zombie);
     CHECK(session.contains(leader.pid()));
-    ::kill(member, SIGKILL);
 
     CHECK(os::group_of(::getpgrp()).contains(other.pid()));
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));

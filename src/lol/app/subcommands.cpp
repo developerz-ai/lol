@@ -421,7 +421,7 @@ int run_use(const cli::Use& use) {
     return 0;
 }
 
-int run_init_command(const cli::Init& init) {
+int run_init_command(const cli::Init& init, bool goes_on) {
     close_home();
     auto path = config::default_path(config::process_env());
     if (!path) {
@@ -444,6 +444,9 @@ int run_init_command(const cli::Init& init) {
         k.warm();
     }
     auto io = terminal_io();
+    if (goes_on) {
+        io.next = "starting lol";
+    }
     if (::isatty(STDIN_FILENO) == 0) { // nobody to ask: a second `lol init` would end the same way
         io.unattended =
             init.url.empty()
@@ -488,6 +491,19 @@ int run_init_command(const cli::Init& init) {
         return code(done.error().exit);
     }
     return 0;
+}
+
+std::optional<int> set_up_first() {
+    const auto env = config::process_env();
+    const auto path = config::default_path(env);
+    std::error_code unknown; // then the session says what is wrong with it
+    if (!path || std::filesystem::exists(*path, unknown) || unknown ||
+        !config::all_providers({}, env).empty()) {
+        return std::nullopt;
+    }
+    std::println(stderr, "lol needs a model provider. This is asked once:");
+    const int status = run_init_command({}, true);
+    return status == 0 ? std::nullopt : std::optional{status};
 }
 
 int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd) {

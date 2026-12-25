@@ -93,7 +93,7 @@ TEST_CASE("app: init cancelled by Ctrl-D saves nothing", "[app]") {
 TEST_CASE("app: init retries a bad key, then saves 0600 with the default model", "[app]") {
     TempDir dir;
     const auto file = dir.path() / ".lol" / "config.toml";
-    User user{.answers = {"7", "mar", "https://router.example.com", "bad-key", "good-key", "n", ""},
+    User user{.answers = {"7", "https://router.example.com", "mar", "bad-key", "good-key", "n", ""},
               .prompts = {},
               .said = {},
               .secrets = 0};
@@ -143,8 +143,8 @@ TEST_CASE("app: init asks for the url again when the url is what failed, not the
 
     SECTION("the key that was typed stays with its server") {
         User user{.answers = {"other",
-                              "mar",
                               "https://m.example",
+                              "mar",
                               "good-key",
                               "https://m.example/api",
                               "",
@@ -163,7 +163,7 @@ TEST_CASE("app: init asks for the url again when the url is what failed, not the
         CHECK(sent.back() == "https://m.example/api good-key");
     }
     SECTION("another server gets no key by an Enter, the preset's neither") {
-        User user{.answers = {"openrouter", "", "", "https://other.example/api", ""},
+        User user{.answers = {"openrouter", "", "https://other.example/api", ""},
                   .prompts = {},
                   .said = {},
                   .secrets = 0};
@@ -178,7 +178,7 @@ TEST_CASE("app: init takes a provider by its name, as far as it is typed", "[app
         const TempDir dir;
         const auto file = dir.path() / "config.toml";
         User user{
-            .answers = {std::move(line), "", "", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+            .answers = {std::move(line), "", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
         const auto done =
             run_init(file,
                      user.io(),
@@ -194,10 +194,48 @@ TEST_CASE("app: init takes a provider by its name, as far as it is typed", "[app
     CHECK(picked("8").empty());
 }
 
+TEST_CASE("app: init asks for no name it knows, so a key is never typed as one", "[app][init]") {
+    const TempDir dir;
+    const auto file = dir.path() / "config.toml";
+    const auto ok = [](std::string_view) -> std::expected<void, std::string> { return {}; };
+    User first{.answers = {"3", "good-key", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+    REQUIRE(run_init(file, first.io(), fake_catalog(), ok).has_value());
+    CHECK(first.prompts.at(1) == "  key (hidden) [$ANTHROPIC_API_KEY] > ");
+    CHECK(first.heard("a key is made at https://platform.claude.com/"));
+    CHECK(first.heard("    3 anthropic")); // a row each
+
+    // A second account there, and a server of one's own: a name each, and Enter takes one that
+    // fits.
+    User more{.answers = {"a",
+                          "3",
+                          "",
+                          "good-key",
+                          "a",
+                          "7",
+                          "https://api.near.example/v1",
+                          "",
+                          "good-key",
+                          "",
+                          ""},
+              .prompts = {},
+              .said = {},
+              .secrets = 0};
+    REQUIRE(run_init(file, more.io(), fake_catalog(), ok).has_value());
+    CHECK(more.heard("there is one called anthropic"));
+    CHECK(std::ranges::contains(more.prompts, "  name [anthropic-2] > "));
+    CHECK(std::ranges::contains(more.prompts, "  name [near] > "));
+    const auto cfg = lol::config::load(file).value();
+    std::vector<std::string> names;
+    for (const auto& p : cfg.providers) {
+        names.push_back(p.name);
+    }
+    CHECK(names == std::vector<std::string>{"anthropic", "anthropic-2", "near"});
+}
+
 TEST_CASE("app: init takes no key as keyless when the live check passes", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";
-    User user{.answers = {"7", "local", "http://localhost:8080/v1", "", "n", ""},
+    User user{.answers = {"7", "http://localhost:8080/v1", "", "", "n", ""},
               .prompts = {},
               .said = {},
               .secrets = 0};
@@ -219,7 +257,7 @@ TEST_CASE("app: init takes no key as keyless when the live check passes", "[app]
 TEST_CASE("app: init saves a remote gateway that takes no key as keyless", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";
-    User user{.answers = {"7", "free", "https://gateway.example.com/v1", "", "n", ""},
+    User user{.answers = {"7", "https://gateway.example.com/v1", "free", "", "n", ""},
               .prompts = {},
               .said = {},
               .secrets = 0};
@@ -247,7 +285,7 @@ TEST_CASE("app: init saves a remote gateway that takes no key as keyless", "[app
 TEST_CASE("app: init presets fill the url and an empty key means the usual env var", "[app]") {
     TempDir dir;
     const auto file = dir.path() / "config.toml";
-    User user{.answers = {"1", "", "", "", "glm-5.4"}, .prompts = {}, .said = {}, .secrets = 0};
+    User user{.answers = {"1", "", "", "glm-5.4"}, .prompts = {}, .said = {}, .secrets = 0};
     std::string saved_default;
     REQUIRE(run_init(file,
                      user.io(),
@@ -286,7 +324,7 @@ TEST_CASE("app: init with a key in the shell asks for no provider: two Enters", 
     CHECK_FALSE(std::filesystem::exists(file)); // the shell has it all
 
     // One more, beside it: only that one is written.
-    User more{.answers = {"y", "7", "mar", "https://m.example", "good-key", "", ""},
+    User more{.answers = {"y", "7", "https://m.example", "mar", "good-key", "", ""},
               .prompts = {},
               .said = {},
               .secrets = 0};
@@ -304,7 +342,7 @@ TEST_CASE("app: init with a key in the shell that does not work says so and asks
                                                   .profile = "env",
                                                   .url = "https://api.openai.com/v1",
                                                   .key = "bad-key"}};
-    User user{.answers = {"7", "mar", "https://m.example", "good-key", "", ""},
+    User user{.answers = {"7", "https://m.example", "mar", "good-key", "", ""},
               .prompts = {},
               .said = {},
               .secrets = 0};
@@ -361,8 +399,8 @@ TEST_CASE("app: a provider added or replaced, then deleted, is never saved as th
     // no default is asked for or saved.
     User user{.answers = {"a",
                           "7",
-                          "mar",
                           "https://m.example",
+                          "mar",
                           "good-key",
                           "r b",
                           "",
@@ -436,13 +474,13 @@ TEST_CASE("app: an exact provider/model default wins over a router listing that 
     const auto file = dir.path() / "config.toml";
     // `router` is checked first and lists "acme/model"; provider `acme` lists "model".
     User user{.answers = {"7",
-                          "router",
                           "https://r.example",
+                          "router",
                           "good-key",
                           "y",
                           "7",
-                          "acme",
                           "https://a.example",
+                          "acme",
                           "good-key",
                           "n",
                           "acme/model"},
@@ -612,12 +650,12 @@ TEST_CASE("app: init refuses a name it could not save when it is typed, not at t
     // make `mar` a profile: each is said at once, and the next name is asked.
     User user{.answers = {"a",
                           "7",
+                          "https://m2.example",
                           "search",
                           "fallback",
                           "Mar",
                           "mar.x",
                           "m2",
-                          "https://m2.example",
                           "good-key",
                           "",
                           ""},
@@ -1100,7 +1138,7 @@ TEST_CASE("app: model ids are shown clean and saved as they are", "[app][init]")
     }
     SECTION("the menu") {
         const TempDir dir;
-        User user{.answers = {"1", "", "k", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
+        User user{.answers = {"1", "k", "", ""}, .prompts = {}, .said = {}, .secrets = 0};
         std::string saved_default;
         REQUIRE(run_init(dir.path() / "config.toml",
                          user.io(),
@@ -1143,7 +1181,7 @@ TEST_CASE("app: what another lol saved while init's menu was open is kept", "[ap
 
     SECTION("a first run: the name is taken by now, and the default model follows it") {
         meanwhile = {theirs};
-        REQUIRE(menu({"7", "mar", "router.example.com", "", ""}).has_value());
+        REQUIRE(menu({"7", "router.example.com", "mar", "", ""}).has_value());
         CHECK(r.saved() ==
               std::vector{theirs, provider("mar-2", std::string{kRouter}, "good-key")});
         CHECK(r.saved_default == "mar-2/claude-opus-5-5");
@@ -1152,8 +1190,8 @@ TEST_CASE("app: what another lol saved while init's menu was open is kept", "[ap
         r.configured({a, b, c});
         const auto c_now = provider("c", "https://c.example/v2", "k-c-new");
         meanwhile = {a, b, c_now, theirs}; // they changed c and added mar
-        REQUIRE(menu({"d a", "r b", "router.example.com", "a", "2", "", "good-key", "", ""})
-                    .has_value());
+        REQUIRE(
+            menu({"d a", "r b", "router.example.com", "a", "2", "good-key", "", ""}).has_value());
         CHECK(r.saved() ==
               std::vector{provider("b", std::string{kRouter}, "good-key"),
                           c_now,
@@ -1210,7 +1248,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
 
     SECTION("a router: no key is typed") {
         router.keys = {"good-key"};
-        auto one = user({"7", "mar", "router.example.com", "", ""});
+        auto one = user({"7", "router.example.com", "mar", "", ""});
         REQUIRE(init(one).has_value());
         CHECK(one.secrets == 0);
         CHECK(one.heard("other (any URL: a router signs you in, else a key)"));
@@ -1219,7 +1257,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
     }
     SECTION("denied, or nobody there: the url is asked again, and Enter tries it once more") {
         router.keys = {std::unexpected(denied()), "good-key"};
-        auto one = user({"7", "mar", "https://down.example", "router.example.com", "", "", ""});
+        auto one = user({"7", "https://down.example", "mar", "router.example.com", "", "", ""});
         REQUIRE(init(one).has_value());
         CHECK(one.heard("✗ mar: connect failed"));
         CHECK(one.heard("check the network and the url"));
@@ -1227,7 +1265,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
         CHECK(router.sign_ins == 2);
     }
     SECTION("Ctrl-C ends all of it") {
-        auto one = user({"7", "mar", "router.example.com", "", ""});
+        auto one = user({"7", "router.example.com", "mar", "", ""});
         const auto done = init(one);
         REQUIRE_FALSE(done.has_value());
         CHECK(done.error().message == "sign-in cancelled; nothing saved");
@@ -1245,7 +1283,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
             }
             return fake_catalog()(p);
         };
-        auto one = user({"7", "mar", "page.example", "good-key", "router.example.com", "", ""});
+        auto one = user({"7", "page.example", "mar", "good-key", "router.example.com", "", ""});
         REQUIRE(run_init(
                     file,
                     one.io(),
@@ -1285,7 +1323,7 @@ TEST_CASE("app: a url typed in init's menu signs in where it can", "[app][init]"
         CHECK(one.prompts.at(3) == "  key (hidden) ['-' none] > ");
     }
     SECTION("a preset is not looked at") {
-        auto one = user({"1", "", "good-key", "", ""});
+        auto one = user({"1", "good-key", "", ""});
         REQUIRE(init(one).has_value());
         CHECK(router.asked.empty());
     }

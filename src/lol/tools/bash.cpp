@@ -959,14 +959,14 @@ Tool bash_tool() {
     return Tool{
         .name = "bash",
         .description =
-            "Run a shell command in the session cwd: builds, tests, git, any program. Not for "
-            "files (read, grep, glob, edit, write), GitHub (pr, pr_write) or the web (web). cd "
-            "persists in the repo; stdin is /dev/null. No time limit: killed only when silent and "
-            "idle for silence_ms, moved to the background after 10 min. background: for servers "
-            "and watchers; returns a task id, and a reminder comes when it ends: never poll with "
-            "sleep. until: a regex; the call returns at the first output line that matches, the "
-            "command keeps running (a server's ready line). Long output keeps its tail and the "
-            "log's path.",
+            "Run a shell command: builds, tests, git, any program. Not for files (read, grep, "
+            "glob, edit, write), GitHub (pr, pr_write) or the web (web). cd persists in the repo; "
+            "stdin is /dev/null. No time limit: killed only when silent and idle for silence_ms, "
+            "moved to the background after 10 min. background: for servers and watchers; returns a "
+            "task id, a reminder comes when it ends: never poll with sleep. until: a regex; "
+            "returns at the first output line that matches, the command keeps running (a server's "
+            "ready line). Long output: its start, error lines and end, whole in a log; no `| "
+            "tail`.",
         .schema = schema(R"json({
             "type": "object",
             "properties": {

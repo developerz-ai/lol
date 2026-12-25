@@ -27,13 +27,6 @@ constexpr std::string_view kJudge = "You are the judge";
 constexpr std::string_view kRun = "# /goal\\n\\nA run:";
 constexpr std::string_view kStillGoal = "Goal (still in force";
 
-// Nothing goes to a model for a while.
-bool stays_quiet(Repl& repl) {
-    const auto asked = repl.asked().size();
-    (void)repl.reads_until(1500ms, [] { return false; });
-    return repl.asked().size() == asked;
-}
-
 } // namespace
 
 TEST_CASE("e2e: a plain line is answered without a judge, and ends in one line", "[e2e]") {
@@ -157,7 +150,7 @@ TEST_CASE("e2e: a plain line that is cut off is over; the next is the next messa
         requests = 2;
         repl.start({"-c"});
     }
-    CHECK(stays_quiet(repl)); // nothing goes on by itself
+    CHECK(repl.stays_quiet(repl.asked().size())); // nothing goes on by itself
     for (const std::string_view of_a_run : {"paused", "going on with", "continues it"}) {
         INFO(of_a_run);
         CHECK_FALSE(repl.since().contains(of_a_run));
@@ -412,12 +405,13 @@ TEST_CASE("e2e: what a plain line asks waits for the user, however long", "[e2e]
     repl.start();
     repl.type("make it");
     REQUIRE(repl.shows("Which one?"));
-    CHECK_FALSE(repl.reads_until(3s, [&] { return repl.asked().size() > 1; }));
+    // Longer than the picks of a run would wait; so is the next one.
+    CHECK_FALSE(repl.reads_until(1500ms, [&] { return repl.asked().size() > 1; }));
     CHECK_FALSE(repl.out().contains("defaults in"));
     CHECK_FALSE(repl.out().contains("accepting in"));
     CHECK_FALSE(repl.out().contains("Esc pauses")); // it stops a plain line
     repl.press("\x1b[C");                           // →
-    CHECK_FALSE(repl.reads_until(3s, [&] { return repl.asked().size() > 1; }));
+    CHECK_FALSE(repl.reads_until(1500ms, [&] { return repl.asked().size() > 1; }));
     CHECK_FALSE(repl.out().contains("accepting in"));
     repl.press("\r");
     REQUIRE(repl.done());

@@ -69,6 +69,12 @@ private:
 // Bytes at the front of `markdown` that form complete blocks (see BlockScanner).
 [[nodiscard]] std::size_t complete_prefix(std::string_view markdown) noexcept;
 
+// Where a text stopped in the middle of a list.
+struct ListEnd {
+    unsigned number = 1; // of the next item
+    bool blank = false;  // a blank row comes before that
+};
+
 class MarkdownStream {
 public:
     MarkdownStream(std::size_t width, Style style) noexcept;
@@ -88,12 +94,6 @@ public:
     void set_width(std::size_t width) noexcept { width_ = width; }
 
 private:
-    // Where the text before stopped, inside a list.
-    struct ListEnd {
-        unsigned number = 1; // of the next item
-        bool blank = false;  // a blank row comes before it
-    };
-
     // The lines of `markdown`, which comes next.
     [[nodiscard]] std::pair<std::vector<std::string>, ListEnd>
     rendered(std::string_view markdown) const;

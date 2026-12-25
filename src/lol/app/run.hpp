@@ -36,7 +36,11 @@ run_repl(const cli::Run& run, const std::filesystem::path& cwd, const std::files
 // it cannot be read.
 [[nodiscard]] int run_bug(const cli::Bug& bug, const std::filesystem::path& cwd);
 
-// `lol init [url]`.
-[[nodiscard]] int run_init_command(const cli::Init& init);
+// `lol init [url]`. `goes_on`: lol started it by itself, and starts once it is done.
+[[nodiscard]] int run_init_command(const cli::Init& init, bool goes_on = false);
+
+// Before the first REPL there ever was: with no config.toml and no key in the environment, `lol
+// init`, here and now. What lol exits with when that was called off; nullopt: go on.
+[[nodiscard]] std::optional<int> set_up_first();
 
 } // namespace lol::app

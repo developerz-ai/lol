@@ -14,7 +14,7 @@ import { type Dial, networkOf } from './reach';
 import { sleepUntil } from './sleep';
 import type { Store } from './store/store';
 import type { Identity, Verifier } from './token';
-import { readPart, Uploads } from './uploads';
+import { Uploads } from './uploads';
 
 export interface RelayOptions {
   readonly store: Store;
@@ -203,7 +203,7 @@ export const startRelay = (options: RelayOptions): Relay => {
       }
       if (name === '' || name.length > 255) throw refuse('invalid', 'The file needs a name.');
       const host = member.hostOf(session);
-      const bytes = await readPart(request);
+      const bytes = await uploads.read(me.uid, request);
       const part = { member: me.uid, session, size, at, id: url.searchParams.get('id'), bytes };
       const taken = await uploads.take(part, (body) => host.upload(session, name, body, size));
       return Response.json(taken, { headers });

@@ -2,11 +2,10 @@
 // judge that demands it be reverted and a model that obeys lose nothing.
 #include "support/fake_provider.hpp"
 #include "support/fixture_repo.hpp"
+#include "support/gate.hpp"
 #include "support/lol.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -345,18 +344,10 @@ TEST_CASE("e2e: what a run committed before lol was closed is its work, too", "[
                       {ScriptedModel::met()});
     auto lol = r.world.start(r.repo.root(), {"-p", "make made.txt"}, /*pty=*/false);
     REQUIRE(lol.has_value());
-    for (int i = 0; i < 3000 && r.text("started") == "<gone>"; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    }
-    REQUIRE(r.text("started") != "<gone>");
+    REQUIRE(lol->read_until(60s, [&] { return r.text("started") != "<gone>"; }));
     lol->signal(SIGTERM);
     REQUIRE(lol->wait(std::chrono::seconds{20}).has_value());
-    // A reader still blocked on the fifo is released; none left (lol killed its group) is ENXIO.
-    if (const int fd = ::open((r.repo.root() / "held").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        fd >= 0) {
-        CHECK(::write(fd, "go\n", 3) == 3);
-        ::close(fd);
-    }
+    (void)release_fifo(r.repo.root() / "held", 0ms); // most often none reads it: lol killed it
     const auto again = r.run({"-c", "-p", "go on"});
     INFO(show(again));
     CHECK(again.exit.code == 0);

@@ -1,6 +1,7 @@
 #include "lol/agent/judge.hpp"
 #include "lol/app/screen_observer.hpp"
 
+#include "support/cpu_clock.hpp"
 #include "support/ui_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -98,12 +99,12 @@ TEST_CASE("app screen: a 300 KB open code block streams in linear time, its tail
         block += std::format("int line_{} = {};\n", i, i);
     }
     block += "int LAST_LINE = 0;";
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = test::ThreadCpuClock::now();
     for (std::size_t at = 0; at < block.size(); at += 24) {
         s.out.on_text("main", std::string_view{block}.substr(at, 24));
     }
     // Each delta used to hand the whole open block to the preview: about a minute at -O2.
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds{10});
+    CHECK(test::ThreadCpuClock::now() - t0 < std::chrono::seconds{10});
     s.out.show_open();
     REQUIRE(s.screen.paint_now());
     CHECK(std::ranges::any_of(s.sink.vt().screen(),
@@ -123,7 +124,8 @@ TEST_CASE("app screen: a delta costs the same at the end of a reply as at its st
             const auto before = sink.bytes().size();
             std::size_t text = 0;
             for (int n = 0; text < 20'000; ++n) {
-                const auto delta = unit.substr((static_cast<std::size_t>(n) * 24) % unit.size(), 24);
+                const auto delta =
+                    unit.substr((static_cast<std::size_t>(n) * 24) % unit.size(), 24);
                 out.on_text("main", delta);
                 text += delta.size();
                 if (n % 5 == 0) {

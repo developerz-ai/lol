@@ -452,15 +452,14 @@ private:
             }
         }
         if (const auto* error = json::object_at(choice, "error")) { // OpenRouter, mid-reply
-            out.on_event(
-                ProviderError{detail::status_of_error(*error),
-                              boost::json::serialize(boost::json::object{{"error", *error}})});
+            out.on_event(ProviderError{detail::status_of_error(*error),
+                                       json::serialized(boost::json::object{{"error", *error}})});
             return;
         }
         if (const auto reason = json::string_at(choice, "finish_reason"); broke_off(reason)) {
             const auto said = std::format("the provider broke the reply off ({})", reason);
             out.on_event(ProviderError{
-                502, boost::json::serialize(boost::json::object{{"error", {{"message", said}}}})});
+                502, json::serialized(boost::json::object{{"error", {{"message", said}}}})});
         } else if (!reason.empty()) {
             // Some endpoints say "stop" after tool calls; then the calls decide. "length" or
             // "content_filter" win over calls: those calls were cut off.
@@ -474,7 +473,7 @@ private:
             if (!details_.empty()) {
                 // Whole now: sent back as it came, it is what the model behind OpenRouter goes on
                 // thinking from (GPT's encrypted reasoning, Gemini's thought signature).
-                const auto kept = boost::json::serialize(std::exchange(details_, {}));
+                const auto kept = json::serialized(std::exchange(details_, {}));
                 out.on_event(ThinkingDelta{.signature = kept});
             }
             const bool filtered = map_finish(reason) == StopReason::refusal; // else its own words
@@ -549,7 +548,7 @@ private:
             if (const auto* text = args->if_string(); text != nullptr && !text->empty()) {
                 out.on_event(ToolCallArgsDelta{id, *text});
             } else if (args->is_object()) {
-                out.on_event(ToolCallArgsDelta{id, boost::json::serialize(*args)});
+                out.on_event(ToolCallArgsDelta{id, json::serialized(*args)});
             }
         }
     }

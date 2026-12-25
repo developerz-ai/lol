@@ -29,7 +29,7 @@ jobs:
 ```
 Then, once per repository:
 ```bash
-gh secret set OPENROUTER_API_KEY       # or any other key from the Start page, named in env: above
+gh secret set OPENROUTER_API_KEY       # or another provider's key, named in env: above
 gh label create lol --description "lol opens a pull request for it"
 ```
 and in Settings → Actions → General, tick **Allow GitHub Actions to create and approve pull requests**.
@@ -95,7 +95,7 @@ The action checks your repository out by itself. When your project needs more th
 | `cost` | what the run cost in USD; empty when the price is unknown |
 | `log` | a file with [every event of the run](scripts.md#json), there until the job ends |
 
-What lol reads from the environment on your machine, it reads from `env:` here: the provider's key (any variable from [Start](start.md#give-it-a-key)) and `GH_TOKEN`. For a router or another URL, write `~/.lol/config.toml` in a step before ([Providers](providers.md)).
+What lol reads from the environment on your machine, it reads from `env:` here: the provider's key ([any of the four variables](start.md#give-it-a-key)) and `GH_TOKEN`. For a router or another URL, write `~/.lol/config.toml` in a step before ([Providers](providers.md)).
 
 ## Which token
 Without `GH_TOKEN`, lol works with the job's own token and the `permissions` you gave it. GitHub then holds back the checks of the pull requests it opens until a person approves them, so lol cannot see them pass and merges nothing.
@@ -127,7 +127,7 @@ Each of them but 0 is an error annotation on the job's page. A runner starts emp
 **lol has no sandbox and no permission prompts.** Whoever writes its task has the token and the key of the job in their hands, and an issue is written by strangers. So:
 - **Only someone with write access starts it.** The action asks GitHub about the person behind the event and starts nothing for anybody else. It does not ask where the event itself takes write access (a push, a schedule, `workflow_dispatch`), nor about an app you installed that opens a pull request from a branch of your repository, like Dependabot. A label alone would not do: the triage role can set one, and an issue form can put it on a stranger's own issue.
 - **The label approves a text.** lol gets the title and the body out of the event itself, so an edit after the label changes nothing. Each new label approves the text of that moment: look for "edited" before you put it back. This holds as long as you leave `task` out; `${{ github.event.issue.body }}` in the task of a comment's workflow is what the issue says by then.
-- **Read what you label**, links and hidden HTML comments (`<!-- -->`, in the issue's source) too. lol is told to work from that text, not to read the issue again, and to leave alone a fork's pull request that says it closes the issue. Nothing forces a model to obey.
+- **Read what you label**, links and hidden HTML comments (`<!-- -->`, in the issue's source) too. lol is told to work from that text, not to read the issue again, and to leave alone a fork's pull request that says it closes the issue. The `gh` it runs with refuses to read that issue or to merge; that stops a slip, not a model that is set on another way.
 - **Give the token only what the task needs**, and the job no other secrets.
 - **In a public repository everybody reads along**: the job's log, its page with the report, and lol's comments.
 

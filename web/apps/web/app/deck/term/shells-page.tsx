@@ -2,12 +2,11 @@
 // made anew.
 
 import type { JSX } from '@solidjs/web';
-import { createMemo } from 'solid-js';
+import { createMemo, untrack } from 'solid-js';
 import { useNav } from '../nav/nav';
 import { linkOf, type Place } from '../nav/place';
 import { LinkButton } from '../parts/button';
 import { PageHeader } from '../parts/header';
-import { terminalName } from '../parts/state';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -29,22 +28,20 @@ export function ShellsPage(props: {
   /** The last one went: none of them is a place to go back to. */
   const isOver = (place: Place): boolean => {
     if (place.at !== 'session') return false;
-    const session = deck.session(place.session);
+    const session = untrack(() => deck.session(place.session));
     return session === undefined || (session.kind === 'shell' && session.box === box);
   };
-  const title = createMemo((before: string | undefined) => {
+  /** What runs in front, and where. */
+  const where = createMemo((before: string | undefined) => {
     const shell = deck.session(props.shell);
-    return shell === undefined ? before : terminalName(shell);
+    if (shell === undefined) return before;
+    return shell.runs == null ? shell.dir : `${shell.runs} · ${shell.dir}`;
   });
   return (
     <div class={styles.page}>
       <PageHeader
-        title={title() ?? t('term.tabs.terminal')}
-        sub={
-          <span class={styles.where}>
-            {deck.box(box)?.name} <span class={styles.dir}>{deck.session(props.shell)?.dir}</span>
-          </span>
-        }
+        title={deck.box(box)?.name ?? t('term.tabs.terminal')}
+        sub={<span class={styles.where}>{where()}</span>}
         actions={
           <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>
             {t('session.head.server', { box: deck.box(box)?.name ?? '' })}

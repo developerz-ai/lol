@@ -379,6 +379,30 @@ std::expected<boost::json::value, std::string> parse_jsonc(std::string_view text
     return v;
 }
 
+// `body` without the paragraphs in `seen`, which gets the rest.
+std::string dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen) {
+    std::string out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        auto end = body.find("\n\n", pos);
+        auto para =
+            body.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
+        pos = end == std::string_view::npos ? body.size() : end + 2;
+        auto norm = normalise_ws(para);
+        if (norm.empty()) {
+            continue;
+        }
+        if (!seen.insert(fnv1a(norm)).second) {
+            continue;
+        }
+        if (!out.empty()) {
+            out += "\n\n";
+        }
+        out += trim(para);
+    }
+    return out;
+}
+
 } // namespace
 
 // ---- roots -----------------------------------------------------------------------------------
@@ -407,29 +431,6 @@ struct InstructionSet::Loaded {
     bool too_large = false;
     fs::path root{}; // the tree it was accepted under
 };
-
-std::string InstructionSet::dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen) {
-    std::string out;
-    std::size_t pos = 0;
-    while (pos < body.size()) {
-        auto end = body.find("\n\n", pos);
-        auto para =
-            body.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
-        pos = end == std::string_view::npos ? body.size() : end + 2;
-        auto norm = normalise_ws(para);
-        if (norm.empty()) {
-            continue;
-        }
-        if (!seen.insert(fnv1a(norm)).second) {
-            continue;
-        }
-        if (!out.empty()) {
-            out += "\n\n";
-        }
-        out += trim(para);
-    }
-    return out;
-}
 
 void InstructionSet::load_file(const fs::path& file,
                                std::string_view ecosystem,
@@ -986,10 +987,18 @@ std::vector<tools::Watched> skill_paths(const Roots& roots) {
     return out.take();
 }
 
+InstructionEdits::InstructionEdits(const Roots& roots, const InstructionSet& set)
+    : roots_(roots), watch_(instruction_files(roots, set)) {
+    for (const auto& one : set.always()) {
+        shown_.insert_or_assign(one.path, fnv1a(one.body));
+    }
+}
+
 std::vector<std::string> InstructionEdits::reminders() {
     std::vector<std::string> out;
     for (const auto& path : watch_.changed()) {
         const auto shown = path.string();
+        const auto had = shown_.extract(shown); // back in once it is told
         if (is_dir(path)) {
             out.push_back(std::format(
                 "the instruction files in {} changed since this run began; read them: they apply "
@@ -1020,6 +1029,12 @@ std::vector<std::string> InstructionEdits::reminders() {
         if (!text) {
             out.push_back(std::format(
                 "{} changed since this run began and was not read: {}", shown, text.error().why));
+            continue;
+        }
+        std::set<std::uint64_t> alone; // as discovery took it, but for what another file said first
+        const auto now = fnv1a(dedup_paragraphs(*text, alone));
+        shown_.insert_or_assign(shown, now);
+        if (!had.empty() && had.mapped() == now) {
             continue;
         }
         out.push_back(std::format(

@@ -23,12 +23,10 @@ import { SessionLink } from './session-link';
 import { useSide } from './side';
 import styles from './sidebar.module.scss';
 import { startHere } from './start-here';
+import { walk } from './walk';
 
 /** More of them push the servers away; the page of all servers has the rest. */
 const MOST = 5;
-
-/** The rows of the list, in the order they are seen: what the arrow keys walk. */
-const ROW = 'a[data-row]';
 
 export function Sidebar(): JSX.Element {
   const side = useSide();
@@ -81,7 +79,6 @@ function Whole(): JSX.Element {
   const side = useSide();
   const opener = useOpener();
   const here = useHere();
-  let list: HTMLElement | undefined;
   /** Where the two buttons on top start something, if that is clear. */
   const at = (): string | undefined => {
     const place = nav.place();
@@ -91,16 +88,6 @@ function Whole(): JSX.Element {
   const on = (what: string): string => {
     const name = at();
     return name === undefined ? what : t('deck.side.on', { what, name });
-  };
-  const walk = (event: KeyboardEvent): void => {
-    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-    if (step === undefined || event.altKey || list === undefined) return;
-    const rows = [...list.querySelectorAll<HTMLElement>(ROW)];
-    const from = rows.indexOf(document.activeElement as HTMLElement);
-    const next = rows[from + step];
-    if (next === undefined) return;
-    event.preventDefault();
-    next.focus();
   };
   return (
     <>
@@ -139,18 +126,11 @@ function Whole(): JSX.Element {
           {t('deck.terminal')}
         </Button>
       </div>
-      {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: the arrows walk its links */}
-      <nav
-        class={styles.list}
-        aria-label={t('deck.nav.label')}
-        ref={(el) => {
-          list = el;
-        }}
-        onKeyDown={walk}
-      >
+      <nav class={styles.list} aria-label={t('deck.nav.label')}>
         <a
           class={styles.link}
           data-row
+          onKeyDown={walk}
           href={linkOf({ at: 'fleet' })}
           aria-current={here({ at: 'fleet' })}
         >
@@ -187,7 +167,12 @@ function Waiting(): JSX.Element {
     <section class={styles.group} aria-label={t('deck.needs.title')}>
       <For each={shown()}>{(id) => <SessionLink id={id} waits />}</For>
       <Show when={more() > 0}>
-        <a class={[styles.link, styles.dim] as string[]} data-row href={linkOf({ at: 'fleet' })}>
+        <a
+          class={[styles.link, styles.dim] as string[]}
+          data-row
+          onKeyDown={walk}
+          href={linkOf({ at: 'fleet' })}
+        >
           {t('deck.needs.more', { count: more() })}
         </a>
       </Show>

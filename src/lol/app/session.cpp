@@ -844,8 +844,13 @@ std::expected<void, Error> Session::open_agent(agent::Observer* ui) {
                 return run_command(argv, cwd, kCommandTimeout, owner);
             },
             blocking_.get_executor(),
-            heavy_.get(),  // a worktree's setup waits for a heavy slot like any build
-            &secret_env_); // no provider key in its setup
+            heavy_.get(), // a worktree's setup waits for a heavy slot like any build
+            &secret_env_, // no provider key in its setup
+            // The guard and lol.db know it, as every tool's: a kill -9 leaves none of it running.
+            tools::SpawnHooks{
+                .on_spawn = [this](pid_t pgid,
+                                   std::string_view cmd) { return on_spawn(pgid, cmd); },
+                .on_exit = [this](std::uint64_t token) { on_exit(token); }});
     }
     auto helpers = make_helpers();
     if (!helpers) {
@@ -1014,6 +1019,16 @@ std::vector<std::string> Session::agents() const {
     auto names = post_->names();
     std::erase(names, "main");
     return names;
+}
+
+std::vector<std::string> Session::still_running() const {
+    auto out = agents();
+    for (auto& task : tasks_.list()) {
+        if (task.running) {
+            out.push_back(std::move(task.description));
+        }
+    }
+    return out;
 }
 
 std::expected<std::string, std::string> Session::mail(std::string_view to, std::string_view text) {

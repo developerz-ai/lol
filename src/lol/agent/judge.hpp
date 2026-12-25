@@ -26,6 +26,23 @@
 // contracts § 4). The judge sees only evidence this run produced: a claim is not evidence.
 namespace lol::agent {
 
+// A wrong figure or file name in the report beside work that is done and proven: lol puts it right
+// in place, and nobody is sent back for it (claims.hpp).
+struct Correction {
+    std::string wrong{}; // words of the report
+    std::string right{};
+    std::uint64_t call = 0; // the `#n` whose output shows it; 0: a row of lol's own
+    bool operator==(const Correction&) const = default;
+};
+
+// What a verdict asked for and nobody owes: the done-when item it was about (empty: none) and the
+// judge's words for what is open.
+struct LeftOpen {
+    std::string item{};
+    std::string what{};
+    bool operator==(const LeftOpen&) const = default;
+};
+
 struct Verdict {
     bool met = false;
     std::vector<std::string> gaps;
@@ -59,7 +76,8 @@ struct Verdict {
     };
 
     std::vector<Asked> asked{};
-    std::vector<std::string> dropped{}; // what without_wishes() took out, in the judge's words
+    std::vector<LeftOpen> dropped{};       // what without_wishes() took out
+    std::vector<Correction> corrections{}; // of the report, checked by checked_corrections()
 };
 
 // The judge's JSON, tolerant of prose or a code fence around it.
@@ -192,6 +210,9 @@ struct Evidence {
     std::string ledger{};    // this run's PRs as its own tools saw them (ledger_line)
     bool no_browser = false; // CommandLog::no_browser()
 
+    // Did the request change a file, a data file that git ignores included? Not its PRs: they are
+    // the session's, so a question after a run that opened one has some.
+    [[nodiscard]] bool changed() const;
     [[nodiscard]] std::string render() const;
     // Over everything but the final text, what was said before and what was sent back: a new fact,
     // or none.
@@ -210,8 +231,13 @@ struct Evidence {
                                      std::string_view goal,
                                      const std::vector<std::string>& done_when,
                                      const Evidence& evidence);
+// Adds what `verdict` dropped to `open`, one thing once, and takes out what it says is proved by
+// now: `done_when` is the list it was asked about.
+void keep_open(std::vector<LeftOpen>& open,
+               const Verdict& verdict,
+               const std::vector<std::string>& done_when);
 // What a `met` leaves open, for the end of the report; empty when nothing was dropped.
-[[nodiscard]] std::string not_checked(const std::vector<std::string>& dropped);
+[[nodiscard]] std::string left_open(const std::vector<LeftOpen>& open);
 
 // `git diff --raw -z --no-abbrev` vs the start commit (09 § 2): blob ids stand for the content, so
 // a 10 MB diff costs a few bytes per file. `hash` covers every record; `unhashed` lists the paths
@@ -241,8 +267,6 @@ struct HashBatch {
 };
 
 [[nodiscard]] std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths);
-[[nodiscard]] std::vector<std::string>
-hash_object_commands(std::span<const std::string_view> paths);
 
 // The size of a change from `git diff --numstat -z` (09 § 6): files, lines, the share of test
 // files, the top `top` files by churn and the rest rolled up per directory. Empty for no change.

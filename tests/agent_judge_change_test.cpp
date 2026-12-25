@@ -499,7 +499,8 @@ TEST_CASE("verdict: a fault is never dropped the first time it is named", "[agen
              {"item 3: open it"},
              late);
     CHECK(alone.gaps == std::vector<std::string>{"item 2: no call proves it"});
-    CHECK(alone.dropped == std::vector<std::string>{"open it"});
+    CHECK(alone.dropped ==
+          std::vector<LeftOpen>{{.item = "it opens on a phone", .what = "open it"}});
 }
 
 TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent][judge]") {
@@ -516,7 +517,12 @@ TEST_CASE("verdict: what was sent back once counts by the user's words", "[agent
     const auto wish =
         held(goal, items, said, {"\"every account counts its notes from 1\": bob's is 7"}, once);
     CHECK(wish.met);
-    CHECK(wish.dropped == std::vector<std::string>{"bob's is 7"}); // the list is the agent's own
+    CHECK(wish.dropped == std::vector<LeftOpen>{{.item = items[2], .what = "bob's is 7"}});
+    // A wish that a call proves is not open, whatever the gap says of it.
+    const boost::json::array proved{item(1, "accounts", 8), item(3, "", 9)};
+    const auto done = held(goal, items, proved, {"item 3: nobody tried it"}, once);
+    CHECK(done.met);
+    CHECK(done.dropped.empty());
     CHECK(
         held(goal, items, said, {"the report: it says 12 + 8 tests, there are 14 + 9"}, once).met);
 

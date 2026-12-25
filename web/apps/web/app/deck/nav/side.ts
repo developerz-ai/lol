@@ -33,22 +33,25 @@ const read = (store: () => Pick<Storage, 'getItem'>): Kept => {
 };
 
 export const createSide = (store: () => Pick<Storage, 'getItem' | 'setItem'>): Side => {
-  const [kept, setKept] = createSignal<Kept>(read(store));
-  const keep = (next: Kept): void => {
-    setKept(next);
+  // Beside the signal, which a second change in the same moment would still read as it was.
+  let now = read(store);
+  const [kept, setKept] = createSignal<Kept>(now);
+  const keep = (change: Partial<Kept>): void => {
+    now = { ...now, ...change };
+    setKept(now);
     try {
-      store().setItem(KEY, JSON.stringify(next));
+      store().setItem(KEY, JSON.stringify(now));
     } catch {
       // Full or switched off: it is as it was at the next visit.
     }
   };
   return {
     narrow: () => kept().narrow,
-    toggle: () => keep({ ...kept(), narrow: !kept().narrow }),
+    toggle: () => keep({ narrow: !now.narrow }),
     isShut: (box) => kept().shut.includes(box),
     shut: (box, on) => {
-      const others = kept().shut.filter((id) => id !== box);
-      keep({ ...kept(), shut: on ? [...others, box].slice(-MOST) : others });
+      const others = now.shut.filter((id) => id !== box);
+      keep({ shut: on ? [...others, box].slice(-MOST) : others });
     },
   };
 };

@@ -268,7 +268,8 @@ describeStage('box-offline', (it) => {
   test('says why, shows no buttons that cannot work, and tries again when asked', async () => {
     await it.settle();
     expect(it.text('main')).toContain('box-4 does not answer since 09:12.');
-    expect(it.button('Terminal')).toBeUndefined();
+    const inside = [...it.page().all('main button')].map((each) => each.textContent);
+    expect(inside).not.toContain('Terminal');
     await it.press('Try again');
     expect(it.asked('box.reconnect')).toEqual([{ box: 'home/box-4' }]);
     it.stage().setBox('home/box-4', { why: undefined });

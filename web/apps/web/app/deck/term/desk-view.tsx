@@ -18,6 +18,7 @@ import { type TabItem, Tabs } from '../parts/tabs';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import { useDeck } from '../store/context';
+import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { namer, type PaneId } from './desk';
 import styles from './desk.module.scss';
@@ -80,7 +81,11 @@ export function Desk(props: DeskProps): JSX.Element {
           : shellBy(session);
       return (await deck.call(input.box, 'session.start', input)).id;
     },
-    end: (pane) => deck.call(pane, 'session.close', { session: pane }),
+    end: (pane) =>
+      deck.call(pane, 'session.close', { session: pane }).catch((error: unknown) => {
+        // The relay was quicker, or another page: it is over, and that was all that was wanted.
+        if (problemOf(error).code !== 'not_found') throw error;
+      }),
     fail: (error) => toast.fail(error),
     store: () => localStorage,
   });
@@ -123,6 +128,12 @@ export function Desk(props: DeskProps): JSX.Element {
     const tab = desk.tabs().find((each) => panesOf(each)[0] === value);
     desk.enter(roomy() && tab !== undefined ? desk.lastIn(tab) : value);
   };
+
+  const shellOf = (pane: DeckId) => ({
+    left: () => desk.close(pane),
+    broke: () => desk.broke(pane),
+    anew: () => void desk.anew(pane),
+  });
 
   /** The shell in front that can be closed here. */
   const shell = createMemo((): DeckId | undefined => {
@@ -230,27 +241,29 @@ export function Desk(props: DeskProps): JSX.Element {
           </Show>
         </span>
       </div>
-      <Panes desk={desk} single={!roomy()} name={name}>
-        {(pane, is) => {
-          if (pane === 'agent') return props.agent?.({ enter: desk.enter });
-          if (desk.isComing(pane)) return <p class={styles.coming}>{t('term.opening')}</p>;
-          return (
-            <Terminal
-              session={sessionOf(pane)}
-              shown={is.shown()}
-              focused={is.focused()}
-              shell={
-                pane === 'term'
-                  ? undefined
-                  : {
-                      left: () => desk.close(pane),
-                      broke: () => desk.broke(pane),
-                      anew: () => void desk.anew(pane),
-                    }
-              }
-            />
-          );
-        }}
+      <Panes
+        desk={desk}
+        single={!roomy()}
+        label={items().find((item) => item.value === chosen())?.label ?? ''}
+        name={name}
+      >
+        {(pane, is) =>
+          pane === 'agent' ? (
+            untrack(() => props.agent?.({ enter: desk.enter }))
+          ) : (
+            <Show
+              when={!desk.isComing(pane)}
+              fallback={<p class={styles.coming}>{t('term.opening')}</p>}
+            >
+              <Terminal
+                session={sessionOf(pane)}
+                shown={is.shown()}
+                focused={is.focused()}
+                shell={pane === 'term' ? undefined : shellOf(pane)}
+              />
+            </Show>
+          )
+        }
       </Panes>
       <Show when={closing()}>
         {(pane) => (

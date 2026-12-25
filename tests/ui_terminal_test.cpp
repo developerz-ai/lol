@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -183,6 +184,30 @@ TEST_CASE("ui terminal: a terminal that nobody reads holds no run up, and gets a
     CHECK(sink.caught_up() == true);
     std::erase(got, '\r'); // the terminal's own
     CHECK(got == sent);
+}
+
+TEST_CASE("ui terminal: what a slow terminal has not taken yet reaches it when lol leaves",
+          "[ui]") {
+    const Pty pty;
+    std::string got;
+    std::optional<FdSink> sink{std::in_place, pty.slave};
+    while (sink->caught_up() == true) {
+        REQUIRE(sink->write(std::string(1'000, 'x')));
+    }
+    REQUIRE(sink->write("the last words\n"));
+    std::thread reader([&] {
+        std::array<char, 4096> buf{};
+        while (!got.contains("words")) {
+            const auto n = ::read(pty.master, buf.data(), buf.size());
+            if (n <= 0) {
+                return;
+            }
+            got.append(buf.data(), static_cast<std::size_t>(n));
+        }
+    });
+    sink.reset();
+    reader.join();
+    CHECK(got.contains("the last words"));
 }
 
 TEST_CASE("ui terminal: raw mode is undone by its destructor, also after a move", "[ui]") {

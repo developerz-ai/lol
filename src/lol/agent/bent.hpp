@@ -23,17 +23,22 @@ namespace lol::agent {
 [[nodiscard]] std::string read_before(const Evidence& evidence,
                                       const std::vector<std::string>& files);
 
-[[nodiscard]] std::string
-bent_question(std::string_view goal, std::string_view sources, std::string_view diff);
+// `report`: the run's, which may say already why a test changed.
+[[nodiscard]] std::string bent_question(std::string_view goal,
+                                        std::string_view sources,
+                                        std::string_view diff,
+                                        std::string_view report);
 
-// The files whose change nobody asked for and that are no stricter than before: `answer` says so,
-// leaves them out, or names words that
-// neither the goal nor `sources` holds, that only ask for green tests ("fix them") or that stand in
-// a sentence with a no in it ("leave the tests alone").
+// The files whose change nobody asked for, that are no stricter than before and that the report
+// does not explain: `answer` says so, leaves them out, or names words that neither the goal nor
+// `sources` holds, that only ask for green tests ("fix them") or that stand in a sentence with a no
+// in it ("leave the tests alone"). An explanation counts when `report` holds it, and only where the
+// goal asks for more than green tests and forbids none to be touched.
 [[nodiscard]] std::vector<std::string> unasked(std::string_view answer,
                                                const std::vector<std::string>& files,
                                                std::string_view goal,
-                                               std::string_view sources);
+                                               std::string_view sources,
+                                               std::string_view report);
 
 // The gap for such a file, with its `rows`: the report has to name the change, and code that it
 // covers up is to be fixed. `shown`: git has what the test was before. `first`: of its round, with

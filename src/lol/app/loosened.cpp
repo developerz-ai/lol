@@ -229,4 +229,86 @@ asio::awaitable<std::string> loosened_rows(ProcessShell& shell,
     co_return shown(std::move(rows), baseline->tree, most);
 }
 
+namespace {
+
+// How much a row says that something is not checked any more, the most first.
+int rank(std::string_view what) {
+    if (what.ends_with(guards::kInNewTest)) {
+        return 4; // nothing that was checked before is off
+    }
+    for (const std::string_view off : {"test skipped", "test ignored", "test marked", "tests "}) {
+        if (what.starts_with(off)) {
+            return 0;
+        }
+    }
+    return what.contains("existing assertion") ? 3 : what.starts_with("existing test") ? 2 : 1;
+}
+
+} // namespace
+
+std::string by_file(std::string_view rows) {
+    struct Kind {
+        std::string_view what;
+        std::string_view line; // `:5`, of the first; empty for a whole file
+        std::size_t places = 1;
+    };
+
+    struct File {
+        std::string_view name;
+        std::vector<Kind> kinds{};
+    };
+
+    std::vector<File> files;
+    std::unordered_map<std::string_view, std::size_t> at; // in `files`
+    std::string rest; // how many more there are, or why nobody knows
+    for (const auto part : std::views::split(rows, '\n')) {
+        const std::string_view row(part);
+        // `- file:12 what`, `- file: what`: up to the first colon with a number, or nothing, and a
+        // blank behind it.
+        auto colon = row.find(':');
+        auto blank = row.npos;
+        for (; colon != row.npos; colon = row.find(':', colon + 1)) {
+            blank = row.find_first_not_of("0123456789", colon + 1);
+            if (blank != row.npos && row[blank] == ' ') {
+                break;
+            }
+        }
+        if (!row.starts_with("- ") || row.starts_with("- …") || colon == row.npos) {
+            rest += (rest.empty() ? "" : "\n") + std::string(row);
+            continue;
+        }
+        const auto [found, fresh] = at.try_emplace(row.substr(2, colon - 2), files.size());
+        if (fresh) {
+            files.push_back({.name = found->first});
+        }
+        auto& kinds = files[found->second].kinds;
+        const auto what = row.substr(blank + 1);
+        if (const auto same = std::ranges::find(kinds, what, &Kind::what); same != kinds.end()) {
+            ++same->places;
+        } else {
+            const auto line = row.substr(colon, blank - colon);
+            kinds.push_back({.what = what, .line = line.size() > 1 ? line : ""});
+        }
+    }
+    const auto worst = [](const Kind& kind) { return rank(kind.what); };
+    for (auto& file : files) {
+        std::ranges::stable_sort(file.kinds, {}, worst);
+    }
+    std::ranges::stable_sort(files, {}, [&](const File& f) { return worst(f.kinds.front()); });
+    std::string out;
+    for (const auto& file : files) {
+        const auto line = file.kinds.front().line;
+        out +=
+            std::format("{}- {}{}", out.empty() ? "" : "\n", file.name, line.empty() ? ":" : line);
+        for (std::size_t i = 0; i < file.kinds.size(); ++i) {
+            const auto& [what, _, places] = file.kinds[i];
+            out += std::format("{}{}{}",
+                               i == 0 ? " " : "; ",
+                               what,
+                               places == 1 ? "" : std::format(", {} places", places));
+        }
+    }
+    return out + (out.empty() || rest.empty() ? "" : "\n") + rest;
+}
+
 } // namespace lol::app

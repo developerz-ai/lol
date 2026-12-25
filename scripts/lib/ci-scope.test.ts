@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import {
   ciScope,
@@ -93,7 +93,8 @@ describe('path → legs', () => {
       'ci/triplets',
     ])
       expect([...opened]).toContain(f);
-    const isDir = (p: string): boolean => !/\.\w+$/.test(p);
+    const isDir = (p: string): boolean =>
+      statSync(join(root, p), { throwIfNoEntry: false })?.isDirectory() === true;
     const unseen = [...opened].filter((p) =>
       ['prose', 'tooling', 'bench'].includes(kindOf(isDir(p) ? `${p}/x` : p)),
     );
@@ -155,6 +156,9 @@ describe('path → legs', () => {
     const tidied = (changed: string[]): string[] =>
       running(changed).filter((name) => name.startsWith('tidy'));
     expect(tidied(['scripts/tidy.ts'])).toEqual(['tidy-1@1/1']);
+    expect(scope(['scripts/tidy.ts']).why).toBe(
+      'scripts/tidy.ts is part of the gate: every leg; tidy: 0 file(s), 1 leg(s)',
+    );
     expect(tidied(['scripts/tidy.ts', 'src/lol/net/a.hpp'])).toEqual(['tidy-1@1/1']);
     const many = new Map(
       Array.from({ length: 2 * TIDY_FILES_PER_LEG }, (_, i) => [`src/lol/net/${i}.cpp`, '']),

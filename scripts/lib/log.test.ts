@@ -5,7 +5,16 @@ import { join, relative } from 'node:path';
 import { run } from './exec';
 import { ScriptExit } from './exit';
 import { fakeRunner, line } from './fake-runner';
-import { ctestResult, Digest, digestFile, parseCcacheStats, Steps, timeLimited } from './log';
+import {
+  cpuShare,
+  ctestResult,
+  Digest,
+  digestFile,
+  machineCpu,
+  parseCcacheStats,
+  Steps,
+  timeLimited,
+} from './log';
 
 const digest = (text: string): string[] => {
   const d = new Digest();
@@ -99,6 +108,18 @@ describe('parseCcacheStats', () => {
       parseCcacheStats('direct_cache_hit\t5\npreprocessed_cache_hit\t2\ncache_miss\t3\nfoo\t9\n'),
     ).toEqual({ hits: 7, misses: 3 });
   });
+});
+
+test("a CI step's share of the machine: busy time over all of it", () => {
+  const core = (user: number, idle: number) => ({
+    model: '',
+    speed: 0,
+    times: { user, nice: 0, sys: 10, idle, irq: 0 },
+  });
+  const before = machineCpu([core(100, 100), core(100, 100)]);
+  const after = machineCpu([core(190, 110), core(150, 150)]);
+  expect(cpuShare(before, after)).toBe(' at 70% cpu');
+  expect(cpuShare(after, after)).toBe(''); // over before a tick of the clock
 });
 
 describe('Steps', () => {
@@ -236,7 +257,12 @@ describe('Steps', () => {
     await ci.steps.step('build', ['cmake', '--build'], { heavy: true });
     await ci.steps.step('tests', ['ctest']);
     expect(line(ci.fake.calls[0] ?? [])).toBe('cmake --build');
-    expect(readFileSync(join(root, 'sum.md'), 'utf8')).toBe(
+    // Only in CI: on a shared box it would be everybody's.
+    const summary = await ci.steps.summary('green');
+    expect(summary).toMatch(/\(a note before the first step, build 0s( at \d+% cpu)?, tests 0s/);
+    expect(await shared.steps.summary('green')).toContain('(build 0s)');
+    const table = readFileSync(join(root, 'sum.md'), 'utf8').replace(/ at \d+% cpu/g, '');
+    expect(table).toBe(
       '### bin/t\n\n| stage | result | time |\n| --- | --- | --- |\n| build | ok | 0s |\n| tests | ok | 0s |\n',
     );
     expect(out.join('')).toContain('::group::bin/t: build');

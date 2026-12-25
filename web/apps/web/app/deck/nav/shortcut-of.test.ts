@@ -60,7 +60,10 @@ describe('with Alt and Shift', () => {
     expect(shortcutOf(press('_', held), true)).toEqual({ does: 'grow', by: -1 });
     // A Mac types another letter then, and it goes by the place of the key.
     expect(shortcutOf(press('ˇ', { ...held, code: 'KeyT' }), true)).toEqual({ does: 'terminal' });
-    expect(shortcutOf(press('±', { ...held, code: 'Equal' }), true)).toEqual({ does: 'grow', by: 1 });
+    expect(shortcutOf(press('±', { ...held, code: 'Equal' }), true)).toEqual({
+      does: 'grow',
+      by: 1,
+    });
     // Another layout has the letter elsewhere: what is printed on the key counts.
     expect(shortcutOf(press('X', { ...held, code: 'KeyB' }), true)).toEqual({ does: 'close' });
   });

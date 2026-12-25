@@ -56,7 +56,7 @@ const RETRY_MS = 2000;
 const PAUSE_MS = 5000;
 /** A shell that ends this soon after Enter or Ctrl-D was told to, whatever its code is. */
 const TOLD_MS = 3000;
-const TELLS = /[\r\n\x04]$/;
+const TELLS: readonly (string | undefined)[] = ['\r', '\n', '\x04'];
 
 export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {
   let size: Size | null = null;
@@ -136,7 +136,7 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
     type(text) {
       if (handle === null) return;
       untell();
-      told = TELLS.test(text);
+      told = TELLS.includes(text.at(-1));
       if (told) {
         untell = later(() => {
           told = false;

@@ -118,24 +118,11 @@ export async function lockBuild(
   }
 }
 
-/** The C++ (or C) compiler a build dir was configured with, or undefined. */
-export function cachedCompiler(
-  root: string,
-  preset: string,
-  lang: 'CXX' | 'C' = 'CXX',
-): string | undefined {
-  const cache = join(buildDir(root, preset), 'CMakeCache.txt');
-  if (!existsSync(cache)) return undefined;
-  return new RegExp(`^CMAKE_${lang}_COMPILER:[A-Z]*=(.+)$`, 'm').exec(
-    readFileSync(cache, 'utf8'),
-  )?.[1];
-}
-
-/** The vcpkg toolchain file a build dir was configured with, or undefined. */
-export function cachedToolchain(root: string, preset: string): string | undefined {
-  const cache = join(buildDir(root, preset), 'CMakeCache.txt');
-  if (!existsSync(cache)) return undefined;
-  return /^CMAKE_TOOLCHAIN_FILE:[A-Z]*=(.*)$/m.exec(readFileSync(cache, 'utf8'))?.[1];
+/** What a build dir's CMake cache has under `key`; undefined without either. */
+export function cacheValue(dir: string, key: string): string | undefined {
+  const path = join(dir, 'CMakeCache.txt');
+  if (!existsSync(path)) return undefined;
+  return new RegExp(`^${key}:[A-Z]*=(.*)$`, 'm').exec(readFileSync(path, 'utf8'))?.[1];
 }
 
 /** Where a build dir records the dependency set it was configured with. */
@@ -166,8 +153,10 @@ export function dependencySet(root: string): string {
  * The C++ compiler a build dir was configured with, when it was one of these scripts that did it
  * (the record is theirs): they probe a compiler first. undefined for a dir configured by hand.
  */
-export const provenCxx = (root: string, preset: string): string | undefined =>
-  existsSync(join(buildDir(root, preset), DEPS_RECORD)) ? cachedCompiler(root, preset) : undefined;
+export function provenCxx(root: string, preset: string): string | undefined {
+  const dir = buildDir(root, preset);
+  return existsSync(join(dir, DEPS_RECORD)) ? cacheValue(dir, 'CMAKE_CXX_COMPILER') : undefined;
+}
 
 /**
  * Past these a step is stuck (a stalled download), not slow. A cold configure builds every
@@ -178,13 +167,13 @@ export const BUILD_LIMIT_MS = 60 * 60_000;
 
 /**
  * Configure a preset's build dir when it has no build files (or always), and from scratch (--fresh)
- * when it was configured with another compiler than `cxx`, or when its cached toolchain file has
- * vanished: CMake would otherwise keep the old compiler silently (bin/ci gcc-14 grading with
- * whatever came first), or re-include a toolchain file from another box's deleted temp HOME and
- * fail at configure. Fleet boxes keep build/ but give each run a fresh vcpkg root. CC and CXX are
- * the pair the probe picked. Also from scratch when the dependency set changed since (or was never
- * recorded): CMake keeps the package paths it found in the old vcpkg tree, and the build then
- * compiles against stale headers (a missing `ic_set_paste_handler` after an isocline patch).
+ * when CMake would otherwise keep something that no longer holds, silently or to fail much later:
+ *   another compiler than `cxx` and `cc`, the pair the probe picked (bin/ci gcc-14 would grade with
+ *   whatever came first);
+ *   a toolchain file that vanished (a fleet box keeps build/ but gives each run a new vcpkg root), or
+ *   a shared vcpkg tree that did (bin/doctor --prune takes an unused one);
+ *   another dependency set, or none recorded: the package paths it found are the old tree's, and the
+ *   build compiles against its headers (a missing `ic_set_paste_handler` after an isocline patch).
  */
 export async function configure(
   steps: Steps,
@@ -194,24 +183,25 @@ export async function configure(
   always = false,
 ): Promise<void> {
   const { cxx, cc } = compiler;
+  const dir = buildDir(root, preset);
   // Either half of the pair differing means another toolchain: CMake would keep the cached one.
   const differs = (lang: 'CXX' | 'C', want: string): boolean => {
-    const have = cachedCompiler(root, preset, lang);
+    const have = cacheValue(dir, `CMAKE_${lang}_COMPILER`);
     // Invocation paths, not their targets: ccache symlinks g++-14 and clang++-19 to one binary
     // and picks the compiler by the name it was called with.
     return have !== undefined && have !== (Bun.which(want) ?? want);
   };
-  const toolchain = cachedToolchain(root, preset);
-  const toolchainGone = toolchain !== undefined && toolchain !== '' && !existsSync(toolchain);
-  const dir = buildDir(root, preset);
+  const gone = ['CMAKE_TOOLCHAIN_FILE', 'LOL_SHARED_VCPKG_DIR'].some((key) => {
+    const path = cacheValue(dir, key) ?? '';
+    return path !== '' && !existsSync(path);
+  });
   const deps = dependencySet(root);
   const record = join(dir, DEPS_RECORD);
   const recorded = existsSync(record) ? readFileSync(record, 'utf8').trim() : undefined;
   const built = existsSync(join(dir, 'build.ninja'));
   // A cache alone holds the stale package paths too.
   const depsChanged = (built || existsSync(join(dir, 'CMakeCache.txt'))) && recorded !== deps;
-  const fresh =
-    differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || toolchainGone || depsChanged;
+  const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || gone || depsChanged;
   if (!always && !fresh && built) return;
   await steps.step(
     `${preset} configure`,

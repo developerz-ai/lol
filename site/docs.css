@@ -52,7 +52,7 @@ main > .search { max-width: 46rem; margin-bottom: 1.25rem; }
 @media (width >= 60rem) {
   .docs { display: grid; gap: 3rem; grid-template-columns: 15.5rem minmax(0, 1fr); }
   .side { position: sticky; top: 1.5rem; align-self: start; max-height: calc(100vh - 3rem); overflow-y: auto; margin: -6px; padding: 0 6px 6px; }
-  .side .search { position: sticky; top: 0; z-index: 1; padding-block: 6px 0.75rem; background: var(--paper); }
+  .side .search { position: sticky; top: 0; z-index: 1; padding-block: 6px 1.1rem; background: var(--paper); }
   .side .search kbd { top: calc(0.7rem + 6px); }
   .toc[open] summary { display: none; }
 }

@@ -23,9 +23,10 @@ namespace lol::ui {
 // Rows × columns of the terminal on `fd`; nullopt when it is not a terminal.
 [[nodiscard]] std::optional<Size> terminal_size(int fd) noexcept;
 
-// Writes to a file descriptor, whole buffers, retrying short writes and EINTR. A terminal that takes
-// nothing (an ssh link that hangs, a stopped terminal program) holds lol up for a moment once, not
-// for as long as it lasts: what it did not take waits here, a few MB of it, and a run goes on.
+// Writes to a file descriptor, whole buffers, retrying short writes and EINTR. A terminal that
+// takes nothing (an ssh link that hangs, a stopped terminal program) holds lol up for a moment
+// once, not for as long as it lasts: what it did not take waits here, a few MB of it, and a run
+// goes on.
 class FdSink final : public Sink {
 public:
     explicit FdSink(int fd) noexcept;

@@ -7,13 +7,15 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 |---|---|
 | `lol: command not found` | the shell you installed from does not have the new `PATH` yet: open a new one, or run the `export PATH=…` line the installer printed last |
 | `cannot write …` (install.sh) | mostly a `sudo` that left `~/.local/bin` to root: run the command after `fix:`, or set `LOL_INSTALL_DIR` to a directory of yours |
+| `cannot write …: is the disk full?` (install.sh) | it needs 30 MB where it unpacks and 20 MB where it installs: make room, or run the line it prints, with `TMPDIR` in your home directory |
+| `there is no …; the versions there are, and their builds: …` (install.sh) | `LOL_VERSION` names a version that does not exist, or one without a build for your system: the address behind it lists them |
 | `another user can replace files in …; nothing was installed` (install.sh) | the installer works only where no other user can swap the file it just checked. If the directory it names is yours (0775 is what umask 002 makes; from v1.5 on that is fine below `$HOME` when the group is yours alone, as on Ubuntu), run the `chmod go-w …` in its `fix:` line and then the installer again: it names one directory at a time, the outermost first; else take another directory: `curl … \| TMPDIR=$HOME sh` |
 | `the downloaded binary does not run on this machine` (install.sh) | the installer runs it from `$TMPDIR`, the system temp dir by default; where that is mounted noexec, run it again with `TMPDIR` set to a directory of yours |
 
 ## The provider
 | lol says | Do this |
 |---|---|
-| `no provider configured` | the `fix:` line under it says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([Start](start.md#give-it-a-key)) |
+| `no provider configured` | a script and `lol models` cannot ask for one, as `lol` in a terminal does. The `fix:` line says both ways: `export OPENROUTER_API_KEY=…` (or another provider's key) in the shell, or `lol init` ([which key](start.md#give-it-a-key)) |
 | `no provider answered: … 401 the key was refused` | the key is wrong, expired or revoked. Run the `lol connect <url>` of the `fix:` line: it signs you in again, or asks for a new key. If the key came from a variable, the line names it |
 | `key $WORK_KEY is not set` | export the variable in the shell that starts lol, or let lol keep a key of its own: `lol connect <url> <profile>`, as the `fix:` line has it |
 | `no provider answered: … Connection refused` | nothing answers at that URL. The `fix:` line names what lol tried: the proxy in `HTTPS_PROXY`, a local server that is not running, or a `curl` line that shows more |
@@ -83,7 +85,7 @@ If lol crashed or does not start, run `lol bug "what went wrong"` in a shell ins
 ```bash
 lol update
 ```
-`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
+`lol -v` prints the version you have. lol looks for a new version once a day and shows a line when there is one. It never installs it by itself. Where lol was installed as root, the `fix:` line has the `sudo` command to run. `LOL_NO_UPDATE_CHECK=1` turns the check off. `lol update --pre` also takes test versions.
 
 ## Remove
 ```bash

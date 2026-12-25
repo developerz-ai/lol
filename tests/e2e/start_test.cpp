@@ -130,13 +130,14 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
 
     const auto ask = [&] {
         const auto before = posts(**provider).size();
-        const auto ran = world.run(repo->root(), {"-p", "hello"});
-        REQUIRE(ran.has_value());
-        INFO(show(*ran));
-        CHECK(ran->exit.code == 0);
-        const auto all = posts(**provider);
-        REQUIRE(all.size() > before);
-        return all[before].contains(kOffersPr);
+        auto lol = world.start(repo->root(), {"-p", "hello"}, false);
+        REQUIRE(lol.has_value());
+        REQUIRE(lol->read_until(60s, [&] { return posts(**provider).size() > before; }));
+        gh.release(); // held, it had no say in the first request; lol waits for its end at the exit
+        const auto exit = lol->wait(60s);
+        INFO(lol->out() << lol->err());
+        CHECK(exit.value_or(Exit{}).code == 0); // Exit{} is -1: fails when missing
+        return posts(**provider)[before].contains(kOffersPr);
     };
 
     gh.release();
@@ -144,14 +145,8 @@ TEST_CASE("e2e: only the first start in a checkout waits for gh's login", "[e2e]
     CHECK(posts(**provider).front().contains(kNobodyThere));
 
     gh.hold();
-    const auto before = posts(**provider).size();
-    auto lol = world.start(repo->root(), {"-p", "hello"}, false);
-    REQUIRE(lol.has_value());
-    REQUIRE(within(20s, [&] { return posts(**provider).size() > before; })); // gh hangs meanwhile
+    CHECK(ask()); // gh hangs meanwhile
     CHECK(gh.held());
-    CHECK(posts(**provider)[before].contains(kOffersPr));
-    gh.release();
-    CHECK(lol->wait(60s).has_value());
 
     // Logged out: that start finds out beside its first request, and the next one offers none,
     // without waiting either.

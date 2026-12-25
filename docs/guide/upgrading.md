@@ -23,11 +23,13 @@ Your config, your sessions and your repos' `.claude/` are kept.
 
 - **1.10 cannot open `lol.db` any more** once 1.11 has: it stops with `… has schema v7, this lol knows up to v6`. Update every copy of lol that shares your `~/.lol`. A 1.10 that is open at that moment can go on.
 - **`↑` has what you typed in earlier sessions**, not only in this one ([Sessions](sessions.md#go-on)). It begins with the lines you type from 1.11 on: an older lol did not keep them apart.
+- **`lol` without a provider asks for one, then starts.** It used to end with `no provider configured`, as `lol -p` still does. `lol init` says where each provider's key is made, and asks for a name only for a URL of your own.
+- **The GitHub action holds lol back on a labelled issue**: the `gh` it runs with refuses to merge, and to read the issue again ([who can start it](ci.md#who-can-start-it)).
 
 ## From 1.9 to 1.10
 Your config, your sessions and your repos' `.claude/` are kept.
 
-- **OpenRouter answers from its cheapest host.** Until 1.9 it was OpenRouter's own mix of price and speed. To have that back, or the fastest, add `sort = "balanced"` or `"throughput"` to the provider's table in `~/.lol/config.toml`, or say it for one model: `/model glm, fastest` ([how](providers.md#openrouter)).
+- **OpenRouter answers from its cheapest host.** Until 1.9 it was OpenRouter's own mix of price and speed. To have that back, or the fastest, add `sort = "balanced"` or `"throughput"` to the provider's table in `~/.lol/config.toml`, or [say it for one model](providers.md#openrouter): `/model glm, fastest`.
 - **Model names that end in `:floor` or `:nitro`** have their price, context and fallbacks.
 - **`LOL_LINK=<dir>`** lets another program follow and steer a lol that runs in a terminal ([Scripts](scripts.md#beside-a-terminal)).
 - **[lol on the web](web.md)**: all your servers on one page, from the phone too. New beside the CLI, which does not need it.
@@ -36,7 +38,7 @@ Your config, your sessions and your repos' `.claude/` are kept.
 Your config, your sessions and your repos' `.claude/` are kept.
 
 - **`lol connect <url> [profile]`** signs in to a router with one approval in the browser and no other question: `lol connect router.example.com work`. lol opens the browser when there is one, and says until when the key works. `lol init <url>` works as before.
-- **Two routers, or a router and any other provider, mix in one task**: "workers gpt from work". Without such words lol stays in the profile you are on ([how](providers.md#two-orgs-two-routers)).
+- **Two routers, or a router and any other provider, mix in one task**: "workers gpt from work". Without such words lol stays [in the profile you are on](providers.md#two-orgs-two-routers).
 - **`/model` is in groups**: subscriptions, API, free, over all profiles. A router that lol cannot use, for one because its key is missing in this terminal, is in the list with the fix, where it used to be left out.
 - **"My claude" is the one you picked** when you name a model in a task, not a newer one of the family; a name that is not quite right ("hy4 flash or something like that") gets the nearest model of the account you named.
 - **`/reset` and `/new`** do what `/clear` does.
@@ -133,7 +135,7 @@ Your config, your repos' `.claude/` and your sessions are kept. `lol.db` gains c
 - **Plain words pick the workflow.** "use planx", "like /feature", "plan it first" load that workflow; "with 4 agents" sets how many helpers; "workers on deepseek and gpt" names their models.
 - **What you type while it works is part of the goal**: kept through every summary, shown to the judge, and where it differs from the task it wins. Each line gets a one-line answer.
 - **Sessions are kept a week**, then the latest 4 per project ([Sessions](sessions.md)). `lol -r 7` opens the 7th; a number after `-r` is never a task.
-- **`lol init`**: Enter keeps the key a provider has; `-` means no key; the old file stays as `config.toml.bak` ([Start](start.md#give-it-a-key)).
+- **`lol init`**: Enter keeps the key a provider has; `-` means no key; the old file stays as `config.toml.bak` ([all of `lol init`](start.md#all-of-lol-init)).
 - **Routers**: every model call carries a session key, so a router keeps each agent on one account and its cache; lol shows the router's pool and ends at once on a refusal the router marks as final ([Providers](providers.md)).
 - **Current Claude models on an Anthropic key**: reasoning is asked for in the form each model takes.
 - **`lol -p`**: a closed stdout ends the run with exit 141; SIGTERM, SIGINT or SIGHUP stops it like Esc (exit 1, the report still written); provider errors go to stderr; text that is not UTF-8 is made so ([Scripts](scripts.md#exit-codes)).

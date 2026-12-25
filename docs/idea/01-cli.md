@@ -30,7 +30,7 @@ Long forms: `--print`, `--continue`, `--resume`, `--model`, `--worktree`. A subc
 
 One word alone that is a typo from a subcommand, or what other CLIs call one (`help`, `version`, `login`, `upgrade`, `resume`, `continue`), exits 2 and names the command: `lol modles` would otherwise be a paid run on the goal "modles". It is no new command: `lol -- modles`, `lol -p modles` and any second word are the prompt, as ever. `lol use` with more than one word after it is a prompt too: "use tabs in the Makefile" was one before the command came. So is `lol connect` with more than one word after it whose first is no address: "connect the form to the API".
 
-`lol -h` starts with what a first run needs: a key or `lol init`, then one example.
+`lol -h` starts with what a first run needs, then the flags by what they are for: sessions, scripts, set-up.
 Stdin is input: `git diff | lol -p "review this"`. `lol -p` reads it to its end also when there is a prompt, as nothing tells a slow producer from a pipe nobody will write to. After 3 s without input it says so on stderr, once. In a CI job that leaves stdin open, start it with `</dev/null`. Stdin or a prompt that is not UTF-8 is made so (U+FFFD), and stderr says so.
 
 ## In the REPL
@@ -64,7 +64,7 @@ Housekeeping, not features: `/exit` (also as the first prompt: `lol "/exit"` qui
 | `!cmd` | run a shell command and show its output; the model sees it (up to 16 KiB) with whatever it reads next. No model call by itself. One at a time; Esc stops it (TERM, then KILL after 2 s), and a forgotten one ends after 24 h. It is over when the command is: what it left in the background (`server &`) ends with it. It has no terminal: one that asks for a password (`sudo`) fails at once |
 
 ## Output
-Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). A plain line ends with its answer. A run's final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and what main says after it (to a judge's gap, to late news) is added below it, never put in its place.
+Streamed markdown; a tool call that failed or changed something is one line (`✓ edit src/x.cpp +12 −3`, `✗ bash make test (exit 2)`), `Ctrl-O` shows the last ten and the last one's output ([10](10-ui.md) § Scrollback). A plain line ends with its answer. A run's final report always ends with: what changed, what was verified (the commands), what was deferred and why. The report is the run's last word: stdout, `done` and the screen show the same text, and it is the text the judge accepted. What main says after it (to a judge's gap, to late news) is joined to it; only a later report that is as whole takes its place ([03](03-agent-loop.md)).
 
 A program can have a second window on a lol in a terminal: started with `LOL_LINK=<dir>`, it tells there what it does and takes lines from there, as if typed ([decision 030](../decisions/030-link.md), [15 § 14](15-contracts.md)).
 
@@ -73,13 +73,20 @@ A program can have a second window on a lol in a terminal: started with `LOL_LIN
 curl -fsSL https://developerz-ai.github.io/lol/install.sh | sh     # → ~/.local/bin/lol, then runs `lol init` if on a TTY
 lol init
 ```
-`lol init` is the one interactive moment, and you start it yourself:
+`lol init` is the one interactive moment. The first `lol` in a terminal starts it by itself when there is no provider, and goes on into the REPL:
 ```
 lol init
-  provider  1 openrouter  2 z.ai  3 anthropic  4 openai  5 deepseek  6 ollama (local)  7 other (any URL: a router signs you in, else a key)
+  whose key do you have?
+    1 openrouter
+    2 z.ai
+    3 anthropic
+    4 openai
+    5 deepseek
+    6 ollama (local)
+    7 other (any URL: a router signs you in, else a key)
   > 7
-  name      > mar
-  url       > https://router.example.com
+  url       > https://llm.example.com
+  name [llm] > mar
   key (hidden) ['-' none] > ••••••••••••      (or $ENV_VAR, or !command)
   ✓ mar: 214 models (claude-opus-5-5, glm-5.4, kimi-k3, …)
   add another provider? [y/N] > y
@@ -87,7 +94,7 @@ lol init
   default model [claude-opus-5-5] >
   ✓ saved ~/.lol/config.toml (0600) — run `lol` in any repo
 ```
-- Presets fill the URL; `other` takes any OpenAI- or Anthropic-compatible URL, and a router there signs you in as below. A provider is picked by its number or its name. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
+- Presets fill the URL and the name, and say where a key is made: the first thing typed after the pick is the key, never a name that a pasted key would become. A name is asked for a URL of one's own, after it and with a default, and where the preset's is taken. `other` takes any OpenAI- or Anthropic-compatible URL, and a router there signs you in as below. A provider is picked by its number or its name. Each key is checked live (`/v1/models`) before saving; a bad one says why and asks again. When the URL or the network is what failed, init says so and asks for the URL again, not for one key after the other; Enter keeps what was typed, the key only for the same server.
 - Re-run `lol init` any time to add, replace or remove providers (it shows what exists first).
 - Its answers can come through a pipe. When the input ends too early and there is no terminal, it says that a script needs no init, only a key, and exits 1.
 - Skippable: a key in the env (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, …) works with no init at all.
@@ -118,7 +125,7 @@ lol connect router.example.com work
 - Without a terminal it takes what Enter would take, so signing in needs none. If a key has to be typed, or a provider picked, it says so and exits 1. `nohup` works: a signal lol was started to ignore stays ignored.
 - What another lol saved while this one asked or waited is kept, by the menu too: only what this run added, replaced or deleted is changed. A new provider whose name was taken meanwhile gets a number, and init says so.
 
-No provider at all → `lol` prints `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exits 2. With one: straight into the REPL.
+No provider at all → `lol` in a terminal, with no `config.toml` yet, runs `lol init` and goes on into the REPL; called off, it exits as `lol init` does. `lol -p`, `lol models` and a `config.toml` without a provider print `no provider configured` and the fix, `export OPENROUTER_API_KEY=… (or ANTHROPIC_API_KEY, OPENAI_API_KEY, ZAI_API_KEY), or run: lol init`, and exit 2. With one: straight into the REPL.
 
 **A provider that does not answer** ends the start with exit 2, why, and one `fix:` line for the cause (`app/provider_fix.cpp`): a missing or refused key gets `lol connect <its url> <its profile>`, beside the `export` where it is a variable, a URL that is no API says what the URL must be, no connection names the proxy lol went through, the local server to start or a `curl` that shows more, and a provider that is down is not blamed on the setup. In the middle of a run, a refusal (no credit, an unknown model) is followed by the command that goes on with the same run on another model. A mistyped model name gets the listed one it is nearest to. Without `git` lol works and says once what it cannot do.
  A repo with no instruction files works as-is; the banner suggests `/init` once.

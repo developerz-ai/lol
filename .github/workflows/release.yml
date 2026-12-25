@@ -107,7 +107,8 @@ jobs:
           path: .vcpkg-cache
           key: vcpkg-musl-${{ matrix.target }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-ports/**', 'ci/build-musl.sh', 'ci/triplets/**', '.github/workflows/release.yml') }}
           restore-keys: vcpkg-musl-${{ matrix.target }}-
-      # vcpkg's whole clone at the baseline (issue #127): a warm one reaches github.com for nothing.
+      # vcpkg's clone at the baseline (issue #127): a warm one reaches github.com for nothing. With
+      # `/*`, as a directory that is named itself is packed whole, whatever is left out below it.
       - name: Cache keys
         id: keys
         run: echo "baseline=$(jq -r '."builtin-baseline"' vcpkg.json)" >> "$GITHUB_OUTPUT"
@@ -116,7 +117,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            .vcpkg-root
+            .vcpkg-root/*
             !.vcpkg-root/buildtrees
             !.vcpkg-root/packages
             !.vcpkg-root/downloads
@@ -156,7 +157,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            .vcpkg-root
+            .vcpkg-root/*
             !.vcpkg-root/buildtrees
             !.vcpkg-root/packages
             !.vcpkg-root/downloads
@@ -228,7 +229,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cache/lol-vcpkg
+            ~/.cache/lol-vcpkg/*
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
@@ -264,7 +265,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cache/lol-vcpkg
+            ~/.cache/lol-vcpkg/*
             !~/.cache/lol-vcpkg/buildtrees
             !~/.cache/lol-vcpkg/packages
             !~/.cache/lol-vcpkg/downloads
@@ -381,7 +382,7 @@ jobs:
           sign=$PWD/ci/ssh-sign.sh
           cd dist
           for target in linux-x86_64 linux-aarch64 macos-aarch64; do
-            test -s "lol-$target.gz" && test -s "lol-$target.tar.gz"
+            for kind in gz tar.gz; do test -s "lol-$target.$kind"; done
           done
           sha256sum -- *.gz install.sh > SHA256SUMS
           openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig

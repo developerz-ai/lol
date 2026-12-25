@@ -201,6 +201,9 @@ int run_repl(const cli::Run& run,
         std::println(stderr, "fix: lol -p \"<prompt>\" for scripts and pipes");
         return code(Exit::config);
     }
+    if (const auto over = link_dir.empty() ? set_up_first() : std::nullopt) {
+        return *over; // the first lol here, and its questions were called off
+    }
     std::unique_ptr<Link> link; // outlives every session, whose agents tell it things to the end
     if (!link_dir.empty()) {
         auto opened = Link::open(link_dir, cwd);
@@ -248,11 +251,14 @@ int run_repl(const cli::Run& run,
     const ui::Style style{.color = ui::color_enabled(true, no_color, term)};
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
     const auto links = ui::link_support([](const char* name) { return std::getenv(name); });
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): read once, before any thread
+    const bool wraps_anew = ui::wraps_anew([](const char* name) { return std::getenv(name); });
     ui::Screen screen(sink,
                       ui::Screen::Options{.size = size,
                                           .style = style,
                                           .prompt_marker = "❯ ",
                                           .sync = true,
+                                          .wraps_anew = wraps_anew,
                                           .asks = edits,
                                           .live = edits,
                                           .min_frame = std::chrono::milliseconds{100},

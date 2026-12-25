@@ -1,11 +1,11 @@
 // One server of the sidebar: its row with what can be started there, and what runs on it.
 
 import type { JSX } from '@solidjs/web';
+import { Icon } from '@ultimat3/ui';
 import { iconChevronRight } from '@ultimat3/ui/icons/chevron-right';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconTerminal } from '@ultimat3/ui/icons/terminal';
 import { createMemo, createUniqueId, For, Show } from 'solid-js';
-import { Icon } from '@ultimat3/ui';
 import { IconButton } from '../parts/button';
 import { isRunning, needsYou } from '../parts/state';
 import { useT } from '../parts/text';
@@ -18,6 +18,7 @@ import { SessionLink } from './session-link';
 import { useSide } from './side';
 import styles from './sidebar.module.scss';
 import { startHere } from './start-here';
+import { walk } from './walk';
 
 const ALERT_WORDS = {
   disk: 'deck.short.disk',
@@ -33,6 +34,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   const side = useSide();
   const opener = useOpener();
   const listId = createUniqueId();
+  let head: HTMLElement | undefined;
   const box = createMemo(() => deck.box(props.id));
   const name = (): string => box()?.name ?? '';
   /** Each task with the terminals beside it, then the server's own. */
@@ -65,11 +67,10 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
     event.preventDefault();
     side.shut(props.id, shut);
     // From a row that goes away the focus goes to its server.
-    if (shut) (event.currentTarget as HTMLElement).querySelector<HTMLElement>('a')?.focus();
+    if (shut) head?.focus();
   };
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: the arrows fold it from any of its links
-    <div class={styles.group} onKeyDown={fold}>
+    <div class={styles.group}>
       <div class={styles.box}>
         <Show when={rows().length > 0} fallback={<span class={styles.fold} />}>
           <button
@@ -86,6 +87,13 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
         <a
           class={styles.link}
           data-row
+          ref={(el) => {
+            head = el;
+          }}
+          onKeyDown={(event) => {
+            walk(event);
+            fold(event);
+          }}
           href={linkOf({ at: 'box', box: props.id })}
           aria-current={here()}
         >
@@ -128,7 +136,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
       </div>
       <div id={listId} hidden={isShut()}>
         <Show when={!isShut()}>
-          <For each={rows()}>{(id) => <SessionLink id={id} />}</For>
+          <For each={rows()}>{(id) => <SessionLink id={id} onKey={fold} />}</For>
         </Show>
       </div>
     </div>

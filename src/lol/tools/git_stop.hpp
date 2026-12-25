@@ -87,15 +87,15 @@ private:
     boost::asio::awaitable<std::string> read_push(const guards::GitAsk& ask,
                                                   const std::filesystem::path& cwd,
                                                   const std::vector<std::string>& env);
-    boost::asio::awaitable<std::expected<std::vector<guards::SecretHit>, std::string>>
-    scan(std::vector<std::string> argv,
-         const std::filesystem::path& cwd,
-         const std::vector<std::string>& env);
-    boost::asio::awaitable<std::expected<CommandOutput, std::string>>
-    ask_git(std::vector<std::string> argv,
+    boost::asio::awaitable<std::expected<std::vector<std::string>, std::string>>
+    unsent(const guards::GitAsk& ask,
+           const std::filesystem::path& cwd,
+           const std::vector<std::string>& env);
+    boost::asio::awaitable<std::expected<StreamEnd, std::string>>
+    run_git(std::vector<std::string> argv,
             const std::filesystem::path& cwd,
             const std::vector<std::string>& env,
-            std::size_t most);
+            std::function<bool(std::string_view)> on_out);
     [[nodiscard]] const config::Scrubber* known() const;
     void asking(bool now);
     void refuse(std::string why);

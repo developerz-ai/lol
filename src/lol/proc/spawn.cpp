@@ -82,7 +82,9 @@ void close_all_but(std::array<int, 4> keep) noexcept {
     // Its own session, so its own group and no terminal: a prompt on /dev/tty (sudo, ssh) fails at
     // once. In lol's session it would paint over the screen, then stop on SIGTTIN and stay so.
     if (::setsid() < 0) {
-        ::_exit(127); // a fork leads no group, which is all that could refuse it
+        const int why = errno;
+        (void)!::write(plan.report, &why, sizeof why);
+        ::_exit(127);
     }
     // Until the exec, lol dying takes the child with it. EOF on `go` alone would not do: children
     // forked side by side hold copies of each other's pipes.

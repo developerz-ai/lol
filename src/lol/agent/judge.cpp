@@ -1,6 +1,7 @@
 #include "lol/agent/judge.hpp"
 
 #include "lol/agent/change_shown.hpp"
+#include "lol/agent/claims.hpp"
 #include "lol/agent/commands.hpp"
 #include "lol/agent/context.hpp"
 #include "lol/agent/failover.hpp"
@@ -511,6 +512,29 @@ std::expected<Verdict, std::string> parse_verdict(std::string_view text) {
             v.proved.push_back(std::move(proof));
         }
     }
+    if (const auto* fixes = obj.if_contains("corrections"); fixes != nullptr && fixes->is_array()) {
+        const auto words = [](const boost::json::object& o, std::string_view key) {
+            const auto* field = o.if_contains(key);
+            return field == nullptr || !field->is_string()
+                       ? std::string{}
+                       : std::string(trim_chars(field->get_string(), " \t\r\n\""));
+        };
+        for (const auto& f : fixes->get_array()) {
+            const auto* o = f.if_object();
+            if (o == nullptr) {
+                continue;
+            }
+            const auto* call = o->if_contains("call");
+            Correction one{.wrong = words(*o, "wrong"), .right = words(*o, "right")};
+            if (call != nullptr && call->is_number()) {
+                one.call =
+                    call->try_to_number<std::uint64_t>() ? call->to_number<std::uint64_t>() : 0;
+            }
+            if (!one.wrong.empty() && one.wrong != one.right) {
+                v.corrections.push_back(std::move(one));
+            }
+        }
+    }
     if (!v.met && v.gaps.empty()) {
         v.gaps.emplace_back(kNoGapNamed);
     }
@@ -547,10 +571,9 @@ std::vector<std::string> words_in(std::string_view text) {
     return out;
 }
 
-// Are the words of `said` in `text`, in their order, with a few others between two at most?
-bool holds_words(std::string_view text, std::string_view said) {
+// Are the words of `said` in `all`, in their order, with a few others between two at most?
+bool holds_words(const std::vector<std::string>& all, std::string_view said) {
     constexpr std::ptrdiff_t kBetween = 3;
-    const auto all = words_in(text);
     const auto want = words_in(said);
     if (want.empty()) {
         return false;
@@ -571,9 +594,10 @@ bool holds_words(std::string_view text, std::string_view said) {
     return false;
 }
 
-// `gap` folded, as `items` are.
-Opening
-opening_of(std::string_view gap, std::string_view goal, const std::vector<std::string>& items) {
+// `gap` folded, as `items` are; `goal`: its words.
+Opening opening_of(std::string_view gap,
+                   const std::vector<std::string>& goal,
+                   const std::vector<std::string>& items) {
     constexpr std::string_view kItem = "item ";
     if (gap.starts_with(kItem)) {
         Opening out{.size = kItem.size()};
@@ -617,8 +641,9 @@ bool asks_for_a_look(std::string_view gap, std::string_view goal) {
                                        {"install chrome", "chrome"},
                                        {"puppeteer script", "puppeteer"},
                                        {"playwright script", "playwright"}};
-    return !holds_words(gap, "fix") && std::ranges::any_of(kAsks, [&](const Ask& ask) {
-        return holds_words(gap, ask.first) && !goal.contains(ask.second);
+    const auto words = words_in(gap);
+    return !holds_words(words, "fix") && std::ranges::any_of(kAsks, [&](const Ask& ask) {
+        return holds_words(words, ask.first) && !goal.contains(ask.second);
     });
 }
 
@@ -646,43 +671,63 @@ Verdict without_wishes(Verdict verdict,
     std::set<std::size_t> of_user;
     bool copies = false; // the user's words as they stand; put nearly so, they count as well
     const auto goal_says = words_of(goal);
+    const auto goal_in_order = words_in(goal);
     for (const auto& [item, words] : verdict.asked) {
-        const bool copied = holds_words(goal, words);
+        const bool copied = holds_words(goal_in_order, words);
         copies = copies || copied;
         if (copied || said_in(words_of(words), goal_says) >= 70) {
             of_user.insert(item);
         }
     }
+
     // Whatever the judge copies under `asked`, a fault may hang on the gap: it goes back once
     // (`round 2: <gap>`). Named again it is not worth another round, unless the user's words ask
     // for it; a judge that never copies those does not tell. Below, two kinds go at once: what the
     // judge itself calls a wish, and a look for which there is no browser.
+    // Read once, not for each gap: a run of days has sent hundreds back.
+    struct Sent {
+        std::size_t item = 0;
+        std::set<std::string> words{};
+    };
+
+    std::vector<Sent> before;
+    for (const std::string_view sent : evidence.sent_back) {
+        const auto text = folded(sent.substr(std::min(sent.find(": ") + 2, sent.size())));
+        before.push_back(
+            {.item = opening_of(text, goal_in_order, items).item, .words = words_of(text)});
+    }
     const auto heard = [&](const Opening& opening, std::string_view gap) {
         if (!copies || !opening.users.empty() || of_user.contains(opening.item)) {
             return false;
         }
         const auto words = words_of(gap);
-        return std::ranges::any_of(evidence.sent_back, [&](std::string_view sent) {
-            const auto before = folded(sent.substr(std::min(sent.find(": ") + 2, sent.size())));
-            return opening.item != 0 ? opening_of(before, goal, items).item == opening.item
-                                     : said_in(words, words_of(before)) >= 60;
+        return std::ranges::any_of(before, [&](const Sent& sent) {
+            return opening.item != 0 ? sent.item == opening.item : said_in(words, sent.words) >= 60;
         });
     };
     std::set<std::size_t> let_go;
-    const auto drop = [&](const Opening& opening, std::string_view open) {
+    const auto drop = [&](const Opening& opening, std::string_view what) {
         let_go.insert(opening.item);
         for (const auto& [item, words] : verdict.asked) { // the same words, by the item's number
-            if (holds_words(words, opening.users) || holds_words(opening.users, words)) {
+            if (holds_words(words_in(words), opening.users) ||
+                holds_words(words_in(opening.users), words)) {
                 let_go.insert(item);
             }
         }
-        verdict.dropped.emplace_back(open);
+        // Nobody asked for the item, and the judge names the call that proves it: nothing is open.
+        if (!std::ranges::contains(verdict.wishes, opening.item) ||
+            !std::ranges::contains(verdict.proved, opening.item, &Verdict::Proof::item)) {
+            verdict.dropped.push_back({.item = opening.item > 0 && opening.item <= done_when.size()
+                                                   ? done_when[opening.item - 1]
+                                                   : std::string{},
+                                       .what = std::string(what)});
+        }
     };
     std::vector<std::string> owed;
     const auto goal_words = folded(goal);
     for (auto& gap : verdict.gaps) {
         const auto text = folded(gap);
-        const auto opening = opening_of(text, goal, items);
+        const auto opening = opening_of(text, goal_in_order, items);
         const bool goes =
             gap != kNoGapNamed && !names_data(text, evidence.data) &&
             (std::ranges::contains(verdict.wishes, opening.item) || heard(opening, text) ||
@@ -714,11 +759,30 @@ Verdict without_wishes(Verdict verdict,
     return verdict;
 }
 
-std::string not_checked(const std::vector<std::string>& dropped) {
+void keep_open(std::vector<LeftOpen>& open,
+               const Verdict& verdict,
+               const std::vector<std::string>& done_when) {
+    for (const auto& proof : verdict.proved) {
+        const auto& item = proof.item > 0 && proof.item <= done_when.size()
+                               ? done_when[proof.item - 1]
+                               : proof.text;
+        std::erase_if(open, [&](const LeftOpen& one) { return !item.empty() && one.item == item; });
+    }
+    for (const auto& gap : verdict.dropped) {
+        const auto words = words_of(gap.what);
+        if (std::ranges::none_of(open, [&](const LeftOpen& before) { // the same, of another round
+                return said_in(words, words_of(before.what)) >= 60;
+            })) {
+            open.push_back(gap);
+        }
+    }
+}
+
+std::string left_open(const std::vector<LeftOpen>& open) {
     std::string out;
-    for (const auto& gap : dropped) {
-        out += "\nNot checked:";
-        for (const auto part : std::views::split(first_line(gap, 300), ' ')) {
+    for (const auto& gap : open) {
+        out += "\nLeft open:";
+        for (const auto part : std::views::split(first_line(gap.what, 300), ' ')) {
             const std::string_view word(part);
             const auto at = word.find('#'); // `(#31)`: a call of the run, which the user never saw
             if (at == word.npos || at + 1 >= word.size() ||
@@ -931,6 +995,10 @@ std::string tree_mark(const CheckFact& check) {
 }
 
 } // namespace
+
+bool Evidence::changed() const {
+    return !data.empty() || (!diff_stat.empty() && !diff_stat.starts_with("unavailable: "));
+}
 
 std::string Evidence::render() const {
     // What a later round repeats comes first and what it changes last (the final message), so two
@@ -1190,23 +1258,6 @@ RawDiff read_raw_diff(std::string_view raw) {
     return out;
 }
 
-namespace {
-
-// `'it'\''s'`: one word to sh, whatever it holds.
-void append_quoted(std::string& out, std::string_view word) {
-    out += '\'';
-    for (const char c : word) {
-        if (c == '\'') {
-            out += "'\\''";
-        } else {
-            out += c;
-        }
-    }
-    out += '\'';
-}
-
-} // namespace
-
 std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> paths) {
     constexpr std::string_view kHead = "printf '%s\\n'";
     constexpr std::string_view kTail = " | git hash-object --stdin-paths";
@@ -1224,9 +1275,7 @@ std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> pat
         const auto path = paths[i];
         if (path.contains('\n')) { // --stdin-paths reads lines: this one goes alone
             close(i);
-            std::string one = "git hash-object -- ";
-            append_quoted(one, path);
-            out.push_back({std::move(one), paths.subspan(i, 1)});
+            out.push_back({"git hash-object -- " + shell_quote(path), paths.subspan(i, 1)});
             continue;
         }
         if (!batch.empty() && batch.size() + path.size() + 4 + kTail.size() > kHashBatch) {
@@ -1236,18 +1285,9 @@ std::vector<HashBatch> hash_object_batches(std::span<const std::string_view> pat
             batch = kHead;
             first = i;
         }
-        batch += ' ';
-        append_quoted(batch, path);
+        batch += ' ' + shell_quote(path);
     }
     close(paths.size());
-    return out;
-}
-
-std::vector<std::string> hash_object_commands(std::span<const std::string_view> paths) {
-    std::vector<std::string> out;
-    for (auto& batch : hash_object_batches(paths)) {
-        out.push_back(std::move(batch.command));
-    }
     return out;
 }
 
@@ -1870,7 +1910,8 @@ Judge::judge(std::string_view goal,
     }
     co_return parse_verdict(*reply)
         .transform([&](Verdict verdict) {
-            return without_wishes(std::move(verdict), goal, done_when, evidence);
+            return without_wishes(
+                checked_corrections(std::move(verdict), evidence), goal, done_when, evidence);
         })
         .transform_error([](std::string why) { return Failure{.message = std::move(why)}; });
 }

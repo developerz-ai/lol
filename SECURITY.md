@@ -24,7 +24,7 @@ A job that runs lol gives whoever writes its task the job's token and keys: lol 
 - refuses `pull_request_target`, and starts nothing for a pull request from a fork: that would run a stranger's text or code with your secrets. Don't work around it with lol in a job of your own;
 - leaves the pull request it makes from an issue for a person to merge.
 
-What it cannot do: see through a text. A maintainer who labels an issue has approved what is in it, hidden HTML comments and the pages it links to included. lol is told not to read the issue on GitHub again, and a model can still do it. So give the job a token with only the rights the task needs, and no secret it does not need. In a public repository the job's log, its report and lol's comments are public.
+What it cannot do: see through a text. A maintainer who labels an issue has approved what is in it, hidden HTML comments and the pages it links to included. The `gh` that lol runs with refuses to read that issue again and to merge a pull request, which stops a slip, not a model set on another way: it has the job's token. So give the job a token with only the rights the task needs, and no secret it does not need. In a public repository the job's log, its report and lol's comments are public.
 
 In scope for a report: a way for somebody without write access to start the action, or to get words of theirs into its task without a maintainer's label.
 

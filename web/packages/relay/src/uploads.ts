@@ -30,11 +30,31 @@ export interface Part {
 /** An upload nobody goes on with ends after this. */
 export const UPLOAD_IDLE = 2 * 60_000;
 export const UPLOADS_EACH = 4;
+/** Parts read at once for one member: one of each file, and one that is sent again. */
+export const PARTS_EACH = 2 * UPLOADS_EACH;
 
 export class Uploads {
   private readonly open = new Map<string, Upload>();
+  /** Parts that are being read, by member. */
+  private readonly reading = new Map<string, number>();
 
   constructor(private readonly now: () => Millis) {}
+
+  /** The body of one part, refused past its limit whatever its length header says. */
+  async read(member: string, request: Request): Promise<Uint8Array> {
+    const before = this.reading.get(member) ?? 0;
+    if (before >= PARTS_EACH) throw refuse('too_many', 'Too many parts of files at once.');
+    this.reading.set(member, before + 1);
+    try {
+      const bytes = await request.bytes();
+      if (bytes.length <= UPLOAD_PART_BYTES) return bytes;
+      throw refuse('too_large', `A part has at most ${UPLOAD_PART_BYTES} bytes.`);
+    } finally {
+      const left = (this.reading.get(member) ?? 1) - 1;
+      if (left > 0) this.reading.set(member, left);
+      else this.reading.delete(member);
+    }
+  }
 
   /** `write` is called with the first part: it sends the stream to the box. */
   async take(part: Part, write: Write): Promise<Uploaded> {
@@ -134,12 +154,3 @@ export class Uploads {
     this.endAll((upload) => upload.member === member);
   }
 }
-
-/** The body of one part, refused past its limit whatever its length header says. */
-export const readPart = async (request: Request): Promise<Uint8Array> => {
-  const bytes = await request.bytes();
-  if (bytes.length > UPLOAD_PART_BYTES) {
-    throw refuse('too_large', `A part has at most ${UPLOAD_PART_BYTES} bytes.`);
-  }
-  return bytes;
-};

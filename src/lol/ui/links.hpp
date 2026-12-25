@@ -24,6 +24,10 @@ struct LinkSupport {
 // `env` is getenv, or a test's. Unknown terminals get none: some print what they do not know.
 [[nodiscard]] LinkSupport link_support(const std::function<const char*(const char*)>& env);
 
+// Whether the terminal wraps its rows anew when the window becomes narrower. xterm, the Linux
+// console and GNU screen cut them.
+[[nodiscard]] bool wraps_anew(const std::function<const char*(const char*)>& env);
+
 class Links {
 public:
     Links() = default; // none: linked() changes nothing

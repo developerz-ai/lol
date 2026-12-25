@@ -2854,6 +2854,7 @@ TEST_CASE("loop: output that a content filter refuses is left out, and the run g
         "read",
         [&](const auto& c, const auto&) {
             inbox->post(Mail{"user", "keep the old name too"});
+            inbox->post(Mail{"worker:1", "the parser is done"});
             return ok(c, "the exploit in full");
         },
         true);
@@ -2878,7 +2879,8 @@ TEST_CASE("loop: output that a content filter refuses is left out, and the run g
     CHECK_FALSE(said.contains("the exploit in full"));
     CHECK(said.contains("[output left out: "));
     CHECK(said.contains("declined by our content filter"));
-    CHECK(said.contains("keep the old name too")); // the user's line is no output
+    CHECK(said.contains("keep the old name too")); // no output, and nobody has read it yet
+    CHECK(said.contains("the parser is done"));
     CHECK(results_of(reqs[2].messages.back()).size() == 2);
     if (again) {
         CHECK(end.status == TurnEnd::Status::failed);

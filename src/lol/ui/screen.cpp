@@ -857,7 +857,7 @@ std::expected<void, Error> Screen::relayout() {
     const std::scoped_lock lock{mutex_};
     resized();
     return open_ && options_.live ? redraw({}, input_active_ ? Cursor::keep : Cursor::end)
-                 : std::expected<void, Error>{};
+                                  : std::expected<void, Error>{};
 }
 
 // The editor's cursor in the input's rows on screen, as the terminal wrapped them.
@@ -873,8 +873,11 @@ std::size_t Screen::cursor_down() const {
 }
 
 // cursor_down() once the window is `cols` wide: a terminal wraps the rows that are too long for it
-// and keeps the cursor on its character.
+// and keeps the cursor on its character. One that cuts them keeps it on its row.
 std::size_t Screen::cursor_down_at(std::size_t cols) const {
+    if (!options_.wraps_anew) {
+        return cursor_down();
+    }
     const auto drawn = live_rows(drawn_preview_, drawn_block_, drawn_frame_);
     const auto at = std::min(cursor_down(), drawn.size() - 1);
     std::size_t down = 0;

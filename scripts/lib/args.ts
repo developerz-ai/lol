@@ -59,7 +59,10 @@ export function flagBool(args: Args, name: string): boolean {
 export function onlyFlags(args: Args, known: readonly string[]): void {
   const allowed = new Set([...known, 'help']);
   for (const name of args.flags.keys()) {
-    if (!allowed.has(name)) throw usage(`unknown option --${name}`);
+    if (!allowed.has(name))
+      throw usage(
+        `unknown option --${name}: there is ${[...known.map((k) => `--${k}`), '-h'].join(' ')}`,
+      );
   }
 }
 

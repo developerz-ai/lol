@@ -111,10 +111,24 @@ const GIT = [
   ),
   'clean -fde "*.txt"',
 ];
-const BEFORE =
-  'cd src &&|cd out;|cd .. && cd repo &&|cd ../cur &&|cd link &&|cd nowhere;|(cd src);|cd sub/up &&|cd build &&|cd data && cd deep &&|cd src/.. &&|cd out/in &&|cd "$PWD" &&|cd ~/repo/src &&|cd ~/cur &&|cd $PWD/src &&|cd ./src/ &&|cd sub/up/src/.. &&|cd src; cd ..;|cd -P link/.. &&|cd -LP sub/link/.. &&|cd link/.. &&|cd -- src &&|cd -P src &&|cd -L -- src;|cd -P link &&|test -f gone && cd src;|test -d src && cd src &&|test -f gone && cd src && cd ..;|test -f gone && cd data && cd ../out;|pushd src >/dev/null;|pushd out >/dev/null; popd >/dev/null;|cd src &|cd; cd repo;|cd ~; cd repo/src;|true &&|false ||'.split(
+const BEFORE = [
+  ...'cd src &&|cd out;|cd .. && cd repo &&|cd ../cur &&|cd link &&|cd nowhere;|(cd src);|cd sub/up &&|cd build &&|cd data && cd deep &&|cd src/.. &&|cd out/in &&|cd "$PWD" &&|cd ~/repo/src &&|cd ~/cur &&|cd $PWD/src &&|cd ./src/ &&|cd sub/up/src/.. &&|cd src; cd ..;|cd -P link/.. &&|cd -LP sub/link/.. &&|cd link/.. &&|cd -- src &&|cd -P src &&|cd -L -- src;|cd -P link &&|test -f gone && cd src;|test -d src && cd src &&|test -f gone && cd src && cd ..;|test -f gone && cd data && cd ../out;|pushd src >/dev/null;|pushd out >/dev/null; popd >/dev/null;|cd src &|cd; cd repo;|cd ~; cd repo/src;|true &&'.split(
     '|',
-  );
+  ),
+  'false ||',
+  // A `cd` in a block may not run, and one in a subshell ends with it.
+  'if test -f gone; then cd src; fi;',
+  'if cd src; then :; fi;',
+  '{ cd src; ls; } | cat;',
+  'ls | while read -r x; do cd src; done;',
+  'for d in src out; do cd $d; cd ..; done;',
+  'test -f gone && { cd src; };',
+  'go() { cd src; }; go;',
+  'x=$(cd src && pwd);',
+  '(cd out && ls) &&',
+  'case $HOME in x) cd src;; esac;',
+  'S=$PWD; cd $S/src;',
+];
 const WRAPPERS = 'nice|timeout 9|timeout -k 1 9|env A=1|nice -n 3|A=1 B=2|command|!|nohup'.split(
   '|',
 );
@@ -168,6 +182,24 @@ export function commandOf(next: () => number): string {
       `echo ${a} | xargs rm -rf`,
       'ls | while read -r f; do rm -f "$f"; done',
       `if rm -rf ${a}; then :; fi`,
+      // One made of another, a default, a place that is asked for.
+      `S=$PWD; d=$S/${a}; rm -rf "$d"`,
+      `d=src; e=$d/new.ts; [ -f gone ] && e=${a}; rm -f $e`,
+      `d=${a}; test -f gone && d=out; rm -rf "\${d}"`,
+      `for i in 1 2; do rm -rf "$d"; d=${a}; done`,
+      `rm -rf "\${NOPE:-${a}}"`,
+      `rm -rf "\${ROOT:?}/${a}"`,
+      `rm -rf $(pwd)/${a}`,
+      `r=$(git rev-parse --show-toplevel); rm -rf "$r"/${a}`,
+      `t=$(mktemp -d -p /work); h=$t/home; [ -f gone ] || h=${a}; rm -rf "$h"`,
+      `d=${a}; t=/work/x-$(date +%s); touch $t; rm -rf $t`,
+      `gone() { rm -rf ./$1; }; gone ${a}`,
+      // A subshell of its own.
+      `(cd ${a} && rm -rf *)`,
+      `(cd ${a} && git checkout -- . && git clean -fdq); rm -f ${b}`,
+      `(cd out; rm -rf ./*); rm -f ${b}`,
+      `d=${a}; find $d -name ${quoted(pick(NAMES))} -delete`,
+      `find $(echo ${a}) -name ${quoted(pick(NAMES))} -delete`,
     ]);
   };
   const r = next();

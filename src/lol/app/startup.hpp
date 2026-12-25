@@ -124,8 +124,8 @@ public:
     Prewarm& operator=(Prewarm&&) = delete;
 
     // The user types: most model APIs closed the connection of the start 15 s after it. Warms once
-    // more, unless one is pooled, a warm is under way or began in the last 10 s, or the last one
-    // failed (no network: the request will say so). Any thread.
+    // more, unless one is pooled, a warm is under way or opened one in the last 10 s, or the last
+    // one failed (no network: the request will say so). Cheap enough for every key. Any thread.
     void again();
 
     // Cancels a warm still in flight (the run ended); the destructor does it too. Any thread.

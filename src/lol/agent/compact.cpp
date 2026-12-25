@@ -452,7 +452,11 @@ bool leave_out_last_output(provider::Messages& history, std::string_view why) {
                             why);
     for (auto& part : parts) {
         if (auto* r = std::get_if<provider::ToolResult>(&part)) {
-            r->content = stub_for(std::exchange(note, "[left out too]"), r->content);
+            const auto lasts = lasting_in(r->content, false);
+            r->content = std::exchange(note, "[left out too]");
+            if (!lasts.empty()) {
+                r->content += "\n" + lasts;
+            }
         }
     }
     return true;
@@ -654,7 +658,7 @@ std::string Pins::goal_with_user_lines() const {
     return std::format("{}\n\n{}", goal, user_lines_block(user_lines));
 }
 
-std::string lasting_in(std::string_view text) {
+std::string lasting_in(std::string_view text, bool was_read) {
     constexpr std::string_view kOpen = "<lol-reminder>";
     constexpr std::string_view kClose = "</lol-reminder>";
     constexpr std::string_view kFromUser = "\u2709 from user: ";
@@ -664,7 +668,7 @@ std::string lasting_in(std::string_view text) {
         const auto stop = end == std::string_view::npos ? text.size() : end + kClose.size();
         const auto block = text.substr(at, stop - at);
         const auto said = block.substr(kOpen.size());
-        if (said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
+        if (!was_read || said.starts_with(kFromUser) || said.starts_with(kPathRules)) {
             out += (out.empty() ? "" : "\n");
             out += block;
             at = stop;

@@ -1,6 +1,9 @@
 #pragma once
 
-#include <array>
+#include "lol/os/fd.hpp"
+
+#include "stop_pipe.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -75,14 +78,13 @@ public:
     [[nodiscard]] std::string refusals_text() const;
 
 private:
-    FakeProvider(int listen_fd, std::array<int, 2> wake, std::uint16_t port, Responder responder);
+    FakeProvider(os::Fd listener, std::uint16_t port, Responder responder);
     void accept_loop();
-    void serve(int fd);          // one connection; closes fd when done
+    void serve(os::Fd connection);
     void serve_requests(int fd); // the request loop; returns when the connection is over
 
-    int listen_fd_;
-    int wake_fd_; // readable once the destructor wrote to the other end: every loop stops
-    int wake_write_;
+    os::Fd listener_;
+    StopPipe stop_; // every loop's
     std::uint16_t port_;
     Responder responder_;
     mutable std::mutex
@@ -92,7 +94,6 @@ private:
     std::vector<int> conns_;
     std::vector<std::thread> threads_;
     std::atomic<bool> keep_{true};
-    std::atomic<bool> stopping_{false};
     std::thread acceptor_;
 };
 

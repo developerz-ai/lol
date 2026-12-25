@@ -108,8 +108,8 @@ std::int64_t elide_superseded_reads(provider::Messages& history,
                                     std::pmr::memory_resource& arena);
 
 // The provider refused the content of a request that ends with tool output: that output, all of the
-// last step's, becomes a note with its reason, `why`, and what lasts of it (lasting_in). False: the
-// request ends with something else, and nothing changed.
+// last step's, becomes a note with its reason, `why`; the mail and the reminders on it stay. False:
+// the request ends with something else, and nothing changed.
 bool leave_out_last_output(provider::Messages& history, std::string_view why);
 
 // What survives every compaction word for word: a judged run's rules, the goal, the done-when list,
@@ -148,8 +148,8 @@ struct Pins {
 
 // What of a tool result outlives it, joined by newlines; empty when nothing does. The lines the
 // user typed, as render_mail wrote them onto it, are part of the goal; the rules of a directory
-// hold as long as the work there.
-[[nodiscard]] std::string lasting_in(std::string_view text);
+// hold as long as the work there. Of a result that the model never read, every reminder on it.
+[[nodiscard]] std::string lasting_in(std::string_view text, bool was_read = true);
 // How the rules of the directory a call touched begin, in a reminder behind its result.
 inline constexpr std::string_view kPathRules = "Instructions for this path:\n";
 

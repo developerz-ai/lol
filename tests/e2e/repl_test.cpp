@@ -5,8 +5,6 @@
 #include "support/repl.hpp"
 #include "support/requests.hpp"
 #include "support/scripted_model.hpp"
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -16,7 +14,6 @@
 #include <iterator>
 #include <string>
 #include <string_view>
-#include <thread>
 
 using namespace lol::e2e;
 using namespace std::chrono_literals;
@@ -140,19 +137,8 @@ TEST_CASE("e2e: Enter while the agent works queues the message for the next tool
         lol->read_until(30s, [&] { return std::filesystem::exists(repo->root() / "started"); }));
     REQUIRE(lol->write("QUEUED-NOTE also check the readme\r"));
     REQUIRE(lol->wait_for_output("queued", 30s));
-    // Non-blocking: with no bash reading any more, the open fails instead of hanging the test.
-    int gate = -1;
-    for (int i = 0; i < 100 && gate < 0; ++i) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open(2)
-        gate = ::open((repo->root() / "release").c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        if (gate < 0) {
-            std::this_thread::sleep_for(100ms);
-        }
-    }
     INFO("the bash must still wait on its fifo:\n" << lol->out());
-    REQUIRE(gate >= 0);
-    CHECK(::write(gate, "go\n", 3) == 3);
-    ::close(gate);
+    REQUIRE(release_fifo(repo->root() / "release"));
     const bool answered = lol->wait_for_output("saw the queued note", 30s);
     INFO(lol->out());
     CHECK(answered);

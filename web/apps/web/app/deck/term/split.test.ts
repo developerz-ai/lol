@@ -68,7 +68,10 @@ test('panes tile the room: nothing is lost, nothing lies on another', () => {
     { path: '2', way: 'column', at: 0.5, room: { x: 0.5, y: 0, w: 0.5, h: 1 } },
     { path: '22', way: 'row', at: 0.5, room: { x: 0.5, y: 0.5, w: 0.5, h: 0.5 } },
   ]);
-  expect(placed('a')).toEqual({ panes: [{ pane: 'a', room: { x: 0, y: 0, w: 1, h: 1 } }], lines: [] });
+  expect(placed('a')).toEqual({
+    panes: [{ pane: 'a', room: { x: 0, y: 0, w: 1, h: 1 } }],
+    lines: [],
+  });
 });
 
 test('one that goes leaves its room to the other half, and the rest where it was', () => {

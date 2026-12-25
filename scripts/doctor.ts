@@ -5,11 +5,11 @@ import { existsSync, lstatSync, readFileSync, statfsSync, statSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { flagBool, onlyFlags, parseArgs } from './lib/args';
-import { BUILD_LOCK, DEPS_RECORD, dependencySet } from './lib/cmake';
+import { BUILD_LOCK, cacheValue, DEPS_RECORD, dependencySet } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { EXIT, main, ScriptExit, usage } from './lib/exit';
 import { Git } from './lib/git';
-import { cacheValue, scratchDir, subdirs, testDirs, vcpkgTrees } from './lib/leftovers';
+import { scratchDir, subdirs, testDirs, vcpkgTrees } from './lib/leftovers';
 import { clangTidy } from './lib/llvm';
 import { tryLock } from './lib/lock';
 import { PINNED_TOOLS, pinnedTool, type ToolName, type Which } from './lib/pinned-tools';
@@ -564,9 +564,6 @@ async function worktrees(r: Report, run: Runner, git: Git, prune: boolean): Prom
 async function disk(r: Report, run: Runner, roots: Roots, prune: boolean): Promise<void> {
   const root = roots.checkout;
   r.lines.push('disk');
-  const tmp = join(root, 'tmp');
-  if (existsSync(tmp)) ok(r, `tmp/: ${await du(run, tmp)}`);
-  else ok(r, 'tmp/: empty');
   await scratchDir(r, run, root, prune);
   await testDirs(r, run, roots.temps);
   const fs = statfsSync(root);

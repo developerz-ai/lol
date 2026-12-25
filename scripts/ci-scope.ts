@@ -40,7 +40,7 @@ export const WORKFLOW = '.github/workflows/ci.yml';
 type Env = Readonly<Record<string, string | undefined>>;
 
 /** `gh api <path>` parsed, or undefined on any failure: a shortcut not proven is not taken. */
-async function ghJson(runner: Runner, root: string, path: string): Promise<unknown> {
+export async function ghJson(runner: Runner, root: string, path: string): Promise<unknown> {
   const r = await runner(['gh', 'api', path], { cwd: root, timeoutMs: 60_000 });
   if (r.code !== 0) return undefined;
   try {
@@ -50,18 +50,27 @@ async function ghJson(runner: Runner, root: string, path: string): Promise<unkno
   }
 }
 
+/** A merge on main that takes its PR's verdict: the run, and the PR as scripts/ci-warm.ts needs it. */
+export interface TakenRun {
+  readonly url: string;
+  readonly branch: string;
+  /** The repository the PR came from: another one is a fork. */
+  readonly from: string;
+  readonly openedAt: string;
+}
+
 /**
- * CI26: on a push to main, the url of the PR run whose verdict this merge may take, else
+ * CI26: on a push to main, the PR run whose verdict this merge may take, else
  * undefined. All must hold: the push is one commit (before == HEAD^1); its PR's head H contains
  * HEAD^1 (bin/pr-merge lands only an up-to-date head); tree(HEAD) == tree(H); H is the head of
  * that PR alone (the newest run on a head two PRs share may be the other one's, on another base);
  * the newest pull_request run of ci.yml on H succeeded. Then the PR graded this exact tree.
  */
-export async function takenVerdict(
+export async function takenRun(
   runner: Runner,
   root: string,
   env: Env,
-): Promise<string | undefined> {
+): Promise<TakenRun | undefined> {
   const repo = env['GITHUB_REPOSITORY'] ?? '';
   if (env['GITHUB_EVENT_NAME'] !== 'push' || env['GITHUB_REF'] !== 'refs/heads/main' || repo === '')
     return undefined;
@@ -74,9 +83,14 @@ export async function takenVerdict(
     return undefined;
   const pulls = await ghJson(runner, root, `repos/${repo}/commits/${head}/pulls`);
   const pr = Array.isArray(pulls)
-    ? (pulls as { number?: number; merged_at?: string | null; head?: { sha?: string } }[]).find(
-        (p) => p.merged_at !== null && p.merged_at !== undefined,
-      )
+    ? (
+        pulls as {
+          number?: number;
+          merged_at?: string | null;
+          created_at?: string;
+          head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
+        }[]
+      ).find((p) => p.merged_at !== null && p.merged_at !== undefined)
     : undefined;
   const h = pr?.head?.sha ?? '';
   if (!/^[0-9a-f]{40}$/.test(h)) return undefined;
@@ -103,10 +117,22 @@ export async function takenVerdict(
     | { workflow_runs?: { status?: string; conclusion?: string; html_url?: string }[] }
     | undefined;
   const newest = runs?.workflow_runs?.[0];
-  return newest?.status === 'completed' && newest.conclusion === 'success'
-    ? newest.html_url
-    : undefined;
+  if (newest?.status !== 'completed' || newest.conclusion !== 'success') return undefined;
+  if (newest.html_url === undefined) return undefined;
+  return {
+    url: newest.html_url,
+    branch: pr?.head?.ref ?? '',
+    from: pr?.head?.repo?.full_name ?? '',
+    openedAt: pr?.created_at ?? '',
+  };
 }
+
+/** takenRun's url. */
+export const takenVerdict = async (
+  runner: Runner,
+  root: string,
+  env: Env,
+): Promise<string | undefined> => (await takenRun(runner, root, env))?.url;
 
 /** How many green runs of the PR are asked about: an older one holds an older main. */
 const EARLIER_RUNS = 5;

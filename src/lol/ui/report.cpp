@@ -87,6 +87,9 @@ std::string report_head(const Report& r, std::size_t width, const Style& style) 
         head += merged > 0 ? std::format(" · {} open", open)
                            : std::format(" · {} PR{} open", open, open == 1 ? "" : "s");
     }
+    if (!r.plain && r.outcome == "done" && r.running && r.running->empty()) {
+        head += " · safe to close";
+    }
     head += " · " + show::duration(r.elapsed);
     if (r.cost.usd) {
         head += " · " + show::money(*r.cost.usd, r.cost.estimated);
@@ -110,6 +113,12 @@ std::vector<std::string> render_report(const Report& r, std::size_t width, const
     section(out, "changed", r.changed, width, style);
     section(out, "PRs", pr_items(r.prs), width, style);
     section(out, "failed", r.failed, width, style);
+    if (r.running && !r.running->empty()) {
+        auto running = *r.running;
+        running.back() +=
+            running.size() == 1 ? " (ends when you close lol)" : " (they end when you close lol)";
+        section(out, "running", running, width, style);
+    }
     out.push_back(report_head(r, width, style));
     return out;
 }

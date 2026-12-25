@@ -93,7 +93,8 @@ public:
         Style style{};
         std::string prompt_marker = "❯ "; // what the line editor draws before the input
         bool sync = true;                 // wrap updates in ESC[?2026h … ESC[?2026l
-        bool asks = true; // the line editor hands on what the terminal answers (cursor_at)
+        bool wraps_anew = true; // a narrower window wraps its rows, else it cuts them (links.hpp)
+        bool asks = true;       // the line editor hands on what the terminal answers (cursor_at)
         // false: a terminal that knows no escape codes (`TERM=dumb`). It gets lines, one under the
         // other: what is printed, a question and a picker, and none of what changes in place.
         bool live = true;

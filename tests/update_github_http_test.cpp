@@ -140,6 +140,17 @@ TEST_CASE("github http: API and download failures are update errors", "[update]"
         CHECK(r.error().message.contains("over 1024 bytes"));
         CHECK(took < idle / 2);
     }
+    SECTION("a download that was cut off is no download") {
+        const FakeServer cdn(
+            [](const Received&) {
+                return Script{Send{"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhalf of it"}};
+            },
+            &f.ca);
+        GithubHttp http(f.options, std::nullopt, "https://api.invalid");
+        const auto r = http.get(cdn.url("/file.gz"), kLimit);
+        REQUIRE(!r.has_value());
+        CHECK(r.error().code == Code::network);
+    }
     SECTION("nothing listening") {
         std::string url;
         {

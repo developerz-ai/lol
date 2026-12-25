@@ -217,8 +217,9 @@ struct Cluster {
 };
 
 // What of `s` a terminal draws as one character from `s[i]` on, no escape: a code point with its
-// marks. A selector makes a picture of a sign, and pictures that are joined are one (`👩‍💻`), as in
-// tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal; see `uncertain`.
+// marks. A selector makes a picture of a sign, and pictures that are joined are one
+// (`👩‍💻`), as in tmux, kitty, Ghostty, WezTerm, iTerm2 and Windows Terminal; see
+// `uncertain`.
 Cluster cluster(std::string_view s, std::size_t i) noexcept {
     const auto [base, len] = decode(s, i);
     Cluster out{.len = len, .cols = static_cast<std::size_t>(codepoint_width(base))};
@@ -257,6 +258,24 @@ std::pair<std::size_t, std::size_t> prefix_fitting(std::string_view s, std::size
 }
 
 } // namespace
+
+void append(std::string& out, char32_t cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0U | (cp >> 6U));
+        out += static_cast<char>(0x80U | (cp & 0x3FU));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0U | (cp >> 12U));
+        out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
+        out += static_cast<char>(0x80U | (cp & 0x3FU));
+    } else {
+        out += static_cast<char>(0xF0U | (cp >> 18U));
+        out += static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU));
+        out += static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
+        out += static_cast<char>(0x80U | (cp & 0x3FU));
+    }
+}
 
 int codepoint_width(char32_t cp) noexcept {
     if (cp == 0 || in(kZeroWidth, cp)) {
@@ -491,6 +510,9 @@ std::vector<std::string> split_cols(std::string_view s, std::size_t cols) {
 
 std::vector<std::string> styled_rows(std::string_view line, std::size_t cols) {
     auto rows = split_cols(line, cols);
+    if (rows.size() == 1) {
+        return rows;
+    }
     std::string on; // what the rows so far left on
     for (auto& row : rows) {
         auto open = on;

@@ -29,8 +29,9 @@ export class Page {
   readonly terms = new Map<number, OpenTerm>();
   watching: ReadonlySet<string> = new Set();
   private readonly latest = new Map<string, Push>();
-  /** Counts the opens and leaves of a session: an open that is overtaken by a leave is let go. */
+  /** The last open of each session: one that a later open or a leave has overtaken is let go. */
   private readonly turns = new Map<string, number>();
+  private opens = 0;
   /** Asked for and not yet open: many may be asked for at once. */
   private readonly starting = new Set<number>();
   private held = false;
@@ -155,11 +156,15 @@ export class Page {
 
   /** Before the box is asked to follow: what `follow` is told. The one open until now ends. */
   turn(session: string): number {
-    this.follows.get(session)?.close();
-    this.follows.delete(session);
-    const turn = (this.turns.get(session) ?? 0) + 1;
-    this.turns.set(session, turn);
-    return turn;
+    this.unfollow(session);
+    this.opens += 1;
+    this.turns.set(session, this.opens);
+    return this.opens;
+  }
+
+  /** The box refused that open. */
+  giveUp(session: string, turn: number): void {
+    if (this.turns.get(session) === turn) this.turns.delete(session);
   }
 
   follow(session: string, turn: number, follow: Follow): void {
@@ -172,7 +177,9 @@ export class Page {
   }
 
   unfollow(session: string): void {
-    this.turn(session);
+    this.follows.get(session)?.close();
+    this.follows.delete(session);
+    this.turns.delete(session);
   }
 
   /** The number of a terminal that starts: `attach` or `detach` follows. */

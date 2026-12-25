@@ -224,6 +224,7 @@ TEST_CASE("bash: a check with more commands behind it says how it ended, too", "
     CHECK(said("false && ./check.sh | cat || true; ./check.sh 0; ls | cat | cat; true") ==
           "[exit codes: false 1 && check.sh - | cat - || true 0; check.sh 0; ls 0 | cat 0 | cat 0; "
           "true 0]");
+    CHECK(said("[ a = b ] && ./check.sh; true") == "[exit codes: [ 1 && check.sh -; true 0]");
     CHECK(said("set -o pipefail; IFS=0; ./check.sh | cat || true; true") ==
           "[exit codes: set 0; IFS= 0; check.sh 3 | cat 0 || true 0; true 0]");
     // The next command still reads the codes of the pipe itself.

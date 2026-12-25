@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { MAX_UPLOAD_BYTES, UPLOAD_PART_BYTES } from '@web/protocol';
 import { refuse } from './problem';
 import { caught } from './testing/caught';
-import { type Part, readPart, UPLOAD_IDLE, UPLOADS_EACH, Uploads } from './uploads';
+import { PARTS_EACH, type Part, UPLOAD_IDLE, UPLOADS_EACH, Uploads } from './uploads';
 
 const text = (value: string) => new TextEncoder().encode(value);
 
@@ -112,6 +112,32 @@ test('a member sends a few files at once and no more', async () => {
 test('a part is measured by what came, not by what was said', async () => {
   const post = (size: number) =>
     new Request('https://a.example.com', { method: 'POST', body: new Uint8Array(size) });
-  expect((await readPart(post(UPLOAD_PART_BYTES))).length).toBe(UPLOAD_PART_BYTES);
-  expect((await caught(() => readPart(post(UPLOAD_PART_BYTES + 1)))).code).toBe('too_large');
+  const { uploads } = make();
+  const read = (size: number) => uploads.read('gh:1', post(size));
+  expect((await read(UPLOAD_PART_BYTES)).length).toBe(UPLOAD_PART_BYTES);
+  for (let n = 0; n < 2 * PARTS_EACH; n += 1) {
+    expect((await caught(() => read(UPLOAD_PART_BYTES + 1))).code).toBe('too_large');
+  }
+});
+
+test('parts a member sends at once are read a few at a time, as each is a megabyte here', async () => {
+  const { uploads } = make();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const slow = () =>
+    new Request('https://a.example.com', {
+      method: 'POST',
+      body: new ReadableStream<Uint8Array>({
+        async pull(to) {
+          await promise;
+          to.enqueue(text('ab'));
+          to.close();
+        },
+      }),
+    });
+  const reads = Array.from({ length: PARTS_EACH }, () => uploads.read('gh:1', slow()));
+  expect((await caught(() => uploads.read('gh:1', slow()))).code).toBe('too_many');
+  const other = uploads.read('gh:2', slow());
+  resolve();
+  for (const read of [...reads, other]) expect((await read).length).toBe(2);
+  expect((await uploads.read('gh:1', slow())).length).toBe(2);
 });

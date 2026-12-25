@@ -1,10 +1,11 @@
 name: warm
 
-# main's caches, filled after a merge. A merge takes its PR's verdict and builds nothing (ci.yml),
-# and a PR's caches are its own: no other PR may read them, nor main. So without this the next PR
-# started from the objects of before the merge: after #145 it compiled 435 of 503 files anew, in 20
-# to 28 minutes. It runs the legs with a cache once more, on main, beside everything else: nothing
-# waits for it, no release and no PR. It does nothing where ci.yml builds on main itself.
+# main's caches, filled after a merge. A merge takes its PR's verdict and builds nothing (ci.yml), and
+# GitHub lets neither main nor another PR read a PR's caches. So without this the next PR started from
+# the objects of before the merge: after #145 it compiled 435 of 503 files anew, in 20 to 28 minutes.
+# The PR's legs kept what they compiled as artifacts: `carry` saves them as main's caches. The legs
+# run on main only when there is none to take, or the packages changed (scripts/ci-warm.ts says why).
+# Nothing waits for any of it, no release and no PR; it does nothing where ci.yml builds on main itself.
 on:
   push:
     branches: [main]
@@ -16,7 +17,62 @@ permissions:
 # and takes no waiting one's place.
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the PR's runs and their artifacts
+      pull-requests: read # the PR the merge came from
+    outputs:
+      carry: ${{ steps.plan.outputs.carry }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 2, persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOL_PUSH_BEFORE: ${{ github.event.before }}
+          DEPS: ${{ hashFiles('vcpkg.json') }}
+        run: |
+          set -euo pipefail
+          bun scripts/ci-warm.ts | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+  # An artifact of the PR's run becomes the cache entry its leg restores: the same path, main's key.
+  # What a PR of this repository compiled is as trusted as the PR: who may push a branch here may push
+  # to main. No release is built from these: release.yml has objects of its own.
+  carry:
+    needs: plan
+    if: needs.plan.outputs.carry != '[]'
+    name: carry (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      actions: read # an artifact of another run
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.carry) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.artifact }}
+          merge-multiple: true
+          path: ${{ matrix.path }}
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.path }}
+          key: ${{ matrix.key }}
+
   legs:
+    needs: [plan, carry]
+    if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
     uses: ./.github/workflows/ci.yml
     with: { warm: true }
     permissions: # what ci.yml's jobs name, the ones that do not run here too: GitHub asks for it

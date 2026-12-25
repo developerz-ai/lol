@@ -193,6 +193,9 @@ public:
 
     // Live subagents, and mail to one of them (or "main", "all") from the user. Any thread.
     [[nodiscard]] std::vector<std::string> agents() const;
+    // What still works between two runs and ends with lol: subagents, and commands in the
+    // background by what they do. Any thread.
+    [[nodiscard]] std::vector<std::string> still_running() const;
     [[nodiscard]] std::expected<std::string, std::string> mail(std::string_view to,
                                                                std::string_view text);
 

@@ -9,9 +9,9 @@ namespace {
 
 constexpr double kNewest = 0.3; // the weight of the latest item
 
-// One of the open items may take this many times what the others did, as the last of a list (a gate,
-// a PR) often does. Of 2,500 simulated runs whose last item was twice as big, the end lay past the
-// range in 24 % of the looks with this and in 37 % without.
+// One of the open items may take this many times what the others did, as the last of a list (a
+// gate, a PR) often does. Of 2,500 simulated runs whose last item was twice as big, the end lay
+// past the range in 24 % of the looks with this and in 37 % without.
 constexpr double kBiggest = 3;
 
 // Items ticked off before that are the list being made, or work done before it was: no pace.

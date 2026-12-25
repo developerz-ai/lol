@@ -338,11 +338,13 @@ export class Line {
         try {
           trunk.client.exec(command, options, (error, opened) => {
             clearTimeout(timer);
-            if (error) return resolve('reason' in error ? 'full' : 'lost');
-            if (!late) return resolve(opened);
-            opened.on('close', () => {
+            if (!late) return resolve(error ? ('reason' in error ? 'full' : 'lost') : opened);
+            // Nobody waits for it any more.
+            const free = (): void => {
               trunk.used -= 1;
-            });
+            };
+            if (error) return free();
+            opened.on('close', free);
             opened.close();
           });
         } catch {

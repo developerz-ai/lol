@@ -501,6 +501,66 @@ TEST_CASE("agent: /compact without a compact model says so and changes nothing",
     CHECK(after == before); // no tool output elided by the failed command
 }
 
+namespace {
+
+// Writes no summary: it refuses, or an Esc comes while it is asked.
+struct NoSummary final : Model {
+    explicit NoSummary(bool esc) : esc_(esc) {}
+
+    asio::awaitable<std::expected<Message, lol::provider::Error>>
+    stream(const lol::provider::Request& /*req*/, lol::provider::EventSink& /*sink*/) override {
+        if (!esc_) {
+            co_return std::unexpected(fake_error(400, "no"));
+        }
+        agent->cancel();
+        asio::steady_timer never(co_await asio::this_coro::executor, std::chrono::hours{1});
+        co_await never.async_wait(asio::use_awaitable); // throws
+        co_return say("never");
+    }
+
+    Agent* agent = nullptr;
+
+private:
+    bool esc_;
+};
+
+} // namespace
+
+TEST_CASE("agent: a compaction that an Esc or an error ends leaves the history as it was",
+          "[agent][compact]") {
+    // Failure first: old output was cut out before the summary was asked for, and stayed out when
+    // none came: the next request paid for a history that the vendor still had cached.
+    const bool esc = GENERATE(false, true);
+    const auto before = rounds(12, "old tool output\nsecond line");
+    NoSummary model(esc);
+    FakeTools tools;
+    RecordingObserver obs;
+    const TempDir dir;
+    const auto after = run_async([&](auto ex) {
+        return [](auto ex2, NoSummary& m, Services services, const Messages& seed, bool stops)
+                   -> asio::awaitable<Messages> {
+            Compactor compactor(m, "main", "SUMMARISE");
+            services.compactor = &compactor;
+            AgentSpec spec;
+            spec.models = {"main"};
+            spec.compact = *CompactPolicy::parse("1"); // due at once
+            Agent agent(ex2, spec, services);
+            m.agent = &agent;
+            REQUIRE(agent.restore(seed));
+            if (stops) {
+                const auto end = co_await agent.run("go on");
+                CHECK(end.status == TurnEnd::Status::cancelled);
+            } else {
+                const auto done = co_await agent.compact_now();
+                CHECK_FALSE(done);
+            }
+            co_return agent.history();
+        }(ex, model, Services{model, tools, obs, dir.path(), dir.path(), nullptr}, before, esc);
+    });
+    REQUIRE(after.size() >= before.size());
+    CHECK(std::equal(before.begin(), before.end(), after.begin()));
+}
+
 TEST_CASE("summary: a cut message never ends inside a UTF-8 character", "[agent][compact]") {
     FakeProvider p;
     p.push(say("summary"));
@@ -1574,7 +1634,7 @@ TEST_CASE("agent: a cut of the history is worth the cache that is written anew f
     r.edits = true;
     r.steps = 150;
     r.run();
-    std::erase_if(r.asked, &DearPrompt::Asked::summary);
+    std::erase_if(r.asked, [](const DearPrompt::Asked& one) { return one.summary; });
     int cuts = 0;
     for (std::size_t i = 1; i < r.asked.size(); ++i) {
         const auto& last = r.asked[i - 1];
@@ -1633,7 +1693,7 @@ struct RereadRig {
     FakeTools tools;
     RecordingObserver obs;
     TempDir dir;
-    std::chrono::steady_clock::time_point clock{};
+    std::chrono::system_clock::time_point clock{};
     std::chrono::minutes step{0}; // the gap before each request
 
     RereadRig() {
@@ -1657,7 +1717,7 @@ struct RereadRig {
                 spec.window = 100'000;
                 spec.max_tokens = 2'000;
                 Services services{r.model, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
-                services.now = [&r] { return r.clock += r.step; };
+                services.wall_now = [&r] { return r.clock += r.step; };
                 Agent agent(ex2, spec, services);
                 (void)co_await agent.run("read a.cpp, five times");
             }(ex, *this);
@@ -1710,6 +1770,7 @@ TEST_CASE("elision: the next line and a resume know how warm the conversation st
                                  Case{for_an_hour, minutes{40}, false},
                                  Case{by_itself, minutes{40}, false}, // nobody says how long
                                  Case{by_itself, minutes{61}, true},
+                                 Case{marked, minutes{-5}, true},   // a clock that was set back
                                  Case{marked, std::nullopt, true}); // nobody knows
     CAPTURE(c.last.cache_write, c.last.cache_write_hour, c.ago);
     RereadRig rig;
@@ -1735,11 +1796,15 @@ TEST_CASE("elision: the next line and a resume know how warm the conversation st
             spec.models = {"main"};
             spec.window = 100'000;
             spec.max_tokens = 2'000;
-            Agent agent(ex2, spec, Services{m, r.tools, r.obs, r.dir.path(), r.dir.path()});
+            const Services services{m, r.tools, r.obs, r.dir.path(), r.dir.path(), nullptr};
             // The hash of what stands before the conversation, as the agent before it had it.
-            Agent first(ex2, spec, Services{m, r.tools, r.obs, r.dir.path(), r.dir.path()});
+            Agent first(ex2, spec, services);
             (void)co_await first.compact_now();
-            REQUIRE(agent.restore(std::move(h), first.prefix(), age));
+            Agent agent(ex2, spec, services);
+            const auto sent =
+                age.transform([](minutes ago) { return std::chrono::system_clock::now() - ago; });
+            const auto restored = agent.restore(std::move(h), first.prefix(), sent);
+            REQUIRE(restored);
             (void)co_await agent.run("and now?");
         }(ex, model, rig, before, c.ago);
     });

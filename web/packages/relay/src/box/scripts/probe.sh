@@ -37,15 +37,19 @@ vitals() { # full
   brief
   if [[ -n $1 ]]; then
     cat "$proc/vmstat" "$proc"/[0-9]*/stat 2>/dev/null
-    stat -f -c '@disk %S %b %f %a' "$disk"
+    # A network drive that is gone hangs; the numbers of the last look stay then.
+    timeout 2 stat -f -c '@disk %S %b %f %a' "$disk"
   fi
   echo @end
   [[ -z $1 ]] || others
 }
 
 others() {
-  [[ -S $sock ]] && tmux -u list-sessions \
-    -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
+  if [[ -S $sock ]]; then
+    timeout 2 tmux -u list-sessions \
+      -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_path}\t#{pane_current_command}' 2>/dev/null
+    (($? != 124)) || return # it hangs, and says nothing about what is in it
+  fi
   echo @others
 }
 

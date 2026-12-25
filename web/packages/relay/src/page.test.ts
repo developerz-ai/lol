@@ -148,8 +148,18 @@ test('a session that is gone ends its streams and tells its terminals', () => {
   page.attach(page.nextTerm(), { session: 'b.1', terminal });
   page.attach(page.nextTerm(), { session: 'b.2', terminal: other });
   expect([page.sees('b.1'), page.sees('b.2'), page.sees('b.3')]).toEqual([true, true, false]);
+  const late = page.turn('b.1');
   page.forget((session) => session === 'b.1');
   expect([follow.calls, terminal.calls, other.calls]).toEqual([['close'], ['close'], []]);
   expect(kinds()).toEqual(['term.end']);
   expect(page.sees('b.1')).toBe(false);
+  // One that was on its way is let go, also when the session is opened once more meanwhile.
+  const again = page.turn('b.1');
+  page.follow('b.1', late, other);
+  expect(other.calls).toEqual(['close']);
+  expect(page.sees('b.1')).toBe(false);
+  // And of what is over, or never was, nothing is kept: a page can stay open for months.
+  page.giveUp('b.1', again);
+  const { turns } = page as unknown as { readonly turns: ReadonlyMap<string, number> };
+  expect(turns.size).toBe(0);
 });

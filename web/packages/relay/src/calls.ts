@@ -103,12 +103,17 @@ export const calls: Handlers = {
     }
     const turn = page.turn(session);
     const run = gate(place);
-    const follow = await host.follow(session, from, {
-      events: (start, to, events) =>
-        run(() => page.stream({ t: 'events', session, from: start, to, events })),
-    });
-    page.follow(session, turn, follow);
-    return { from: follow.from, todo: follow.todo };
+    try {
+      const follow = await host.follow(session, from, {
+        events: (start, to, events) =>
+          run(() => page.stream({ t: 'events', session, from: start, to, events })),
+      });
+      page.follow(session, turn, follow);
+      return { from: follow.from, todo: follow.todo };
+    } catch (thrown) {
+      page.giveUp(session, turn);
+      throw thrown;
+    }
   },
   'session.leave': ({ member, page }, { session }) => {
     member.hostOf(session);

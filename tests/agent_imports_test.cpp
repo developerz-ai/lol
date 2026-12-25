@@ -747,6 +747,30 @@ TEST_CASE("imports: an instruction file edited during a run is a reminder with i
     CHECK(told[1].contains("New rules."));
 }
 
+TEST_CASE("imports: an instruction file written anew with the text the model has is no news",
+          "[agent][imports]") {
+    // Failure first: a branch left and come back to put the whole of CLAUDE.md into the
+    // conversation a second time.
+    const Repo r;
+    r.dir.write("CLAUDE.md", "Use bin/check.\n\nNo new flags.\n");
+    const auto roots = r.roots();
+    imports::InstructionEdits edits(roots, imports::InstructionSet::discover(roots));
+    const auto again = [&](std::string_view text) { // another file at that path
+        r.dir.write("CLAUDE.new", text);
+        fs::rename(r.dir.path() / "CLAUDE.new", r.dir.path() / "CLAUDE.md");
+        return edits.reminders().size();
+    };
+    CHECK(again("Use bin/check.\n\nNo new flags.\n") == 0);
+    CHECK(again("Use bin/ship.") == 1);
+    CHECK(again("Use bin/ship.") == 0);
+    CHECK(again("Use bin/check.\n\nNo new flags.\n") == 1); // the model has the other text by now
+    fs::remove(r.dir.path() / "CLAUDE.md");
+    CHECK(edits.reminders().size() == 1);
+    CHECK(again("Use bin/check.\n\nNo new flags.\n") == 1); // it was told that they are gone
+    CHECK(again(std::string(imports::kInstructionBudget + 1, 'x')) == 1);
+    CHECK(again("Use bin/check.\n\nNo new flags.\n") == 1);
+}
+
 TEST_CASE("imports: an instruction file over the budget is named by size, not inlined",
           "[agent][imports]") {
     const Repo r;

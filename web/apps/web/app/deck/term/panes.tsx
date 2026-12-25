@@ -3,7 +3,7 @@
 // or dragged, no other pane is made anew, and what a terminal shows stays.
 
 import type { JSX } from '@solidjs/web';
-import { createMemo, For } from 'solid-js';
+import { createMemo, For, untrack } from 'solid-js';
 import { useT } from '../parts/text';
 import type { PaneId } from './desk';
 import type { DeskState } from './desk-state';
@@ -14,6 +14,8 @@ export interface PanesProps {
   readonly desk: DeskState;
   /** One pane at a time: a narrow window, where each of them is a tab. */
   readonly single: boolean;
+  /** What the tab in front is called. */
+  readonly label: string;
   readonly name: (pane: PaneId) => string;
   readonly children: (pane: PaneId, is: PaneIs) => JSX.Element;
 }
@@ -69,6 +71,8 @@ export function Panes(props: PanesProps): JSX.Element {
   return (
     <div
       class={styles.panes}
+      role="tabpanel"
+      aria-label={props.label}
       ref={(el) => {
         frame = el;
       }}
@@ -84,11 +88,8 @@ export function Panes(props: PanesProps): JSX.Element {
             if (!is.focused()) props.desk.enter(pane);
           };
           return (
-            // biome-ignore lint/a11y/noStaticElementInteractions: it only learns where one is
             <section
-              class={
-                [styles.pane, { [styles.front ?? '']: isSplit() && is.focused() }] as string[]
-              }
+              class={[styles.pane, { [styles.front ?? '']: isSplit() && is.focused() }] as string[]}
               aria-label={props.name(pane)}
               data-pane={pane}
               hidden={!is.shown()}
@@ -101,13 +102,20 @@ export function Panes(props: PanesProps): JSX.Element {
               onPointerDown={enter}
               onFocusIn={enter}
             >
-              {props.children(pane, is)}
+              {/* Once: a pane is not made anew because something around it changed. */}
+              {untrack(() => props.children(pane, is))}
             </section>
           );
         }}
       </For>
       <For each={layout().lines} keyed={(line) => line.path}>
-        {(line) => <Divider line={line()} onDrag={(at, done) => drag(line(), at, done)} at={(event) => shareAt(line(), event)} />}
+        {(line) => (
+          <Divider
+            line={line()}
+            onDrag={(at, done) => drag(line(), at, done)}
+            at={(event) => shareAt(line(), event)}
+          />
+        )}
       </For>
     </div>
   );

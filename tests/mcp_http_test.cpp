@@ -269,14 +269,15 @@ TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mc
             {"id", sent.at("id")},
             {"error",
              {{"code", -32602},
-              {"message", "Invalid arguments for tool get_issue: owner is required, not longtoken"}}}});
+              {"message",
+               "Invalid arguments for tool get_issue: owner is required, not longtoken"}}}});
         return r;
     });
     auto c = http_config();
     c.headers = {{"Authorization", "Bearer longtoken"}};
     Client client(start_http(http, c));
-    const auto got = lol::test::run(
-        io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
+    const auto got =
+        lol::test::run(io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
     REQUIRE_FALSE(got);
     // "server error -32602: tools/call" left the agent to guess.
     CHECK(describe(got.error()) == "server error -32602: tools/call: Invalid arguments for tool "

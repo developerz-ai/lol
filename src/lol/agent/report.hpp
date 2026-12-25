@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lol/agent/judge.hpp"
 #include "lol/provider/messages.hpp"
 
 #include <span>
@@ -44,6 +45,9 @@ public:
     // The reply so far answered the goal, whatever its form (the judge read it): it stands from
     // here on, as a final report does by itself.
     void stands() { stands_ = !text_.empty(); }
+
+    // What the judge found wrong in the words of text(), put right where it stands.
+    void correct(std::span<const Correction> corrections);
 
     [[nodiscard]] const std::string& text() const { return text_; }
 

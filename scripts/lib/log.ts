@@ -15,6 +15,7 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
+import { cpus } from 'node:os';
 import { join, relative } from 'node:path';
 import type { Runner, RunOptions, RunResult } from './exec';
 import { EXIT, ScriptExit, shutdown } from './exit';
@@ -190,6 +191,30 @@ export interface StepOptions extends Pick<RunOptions, 'cwd' | 'env' | 'timeoutMs
   readonly limitMs?: number;
 }
 
+/** The processor time of the whole machine so far, all of it and what was not idle. */
+export function machineCpu(cores = cpus()): { busy: number; total: number } {
+  let busy = 0;
+  let total = 0;
+  for (const { times } of cores) {
+    const all = times.user + times.nice + times.sys + times.idle + times.irq;
+    total += all;
+    busy += all - times.idle;
+  }
+  return { busy, total };
+}
+
+/**
+ * How busy the machine was in between, for a step's time: a CI runner has one job, so it was the
+ * step. Below some 80% it mostly waited, and could run more processes than there are cores.
+ */
+export function cpuShare(
+  before: ReturnType<typeof machineCpu>,
+  after: ReturnType<typeof machineCpu>,
+): string {
+  const total = after.total - before.total;
+  return total <= 0 ? '' : ` at ${Math.round((100 * (after.busy - before.busy)) / total)}% cpu`;
+}
+
 /** coreutils timeout's exit when the limit hit. */
 const TIMED_OUT = 124;
 
@@ -277,6 +302,7 @@ export class Steps {
     const limit = options.limitMs;
     const bounded = limit === undefined ? argv : timeLimited(argv, limit);
     const command = options.heavy === true ? heavyWrap(bounded, this.env) : bounded;
+    const before = machineCpu();
     const result = await this.watched(name, log, command, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.env === undefined ? {} : { env: options.env }),
@@ -286,8 +312,9 @@ export class Steps {
     });
     if (this.ci) this.write('::endgroup::\n');
     const secs = Math.round(result.ms / 1000);
-    this.times.push(`${name} ${secs}s`);
-    this.summaryRow(name, result.code, secs);
+    const took = `${secs}s${this.ci ? cpuShare(before, machineCpu()) : ''}`;
+    this.times.push(`${name} ${took}`);
+    this.summaryRow(name, result.code, took);
     const where = relative(this.options.root, log);
     if (result.code !== 0 && (this.options.signal ?? shutdown.signal).aborted) {
       // Cut by Ctrl-C: main prints "interrupted" and exits 130; a digest or "is red" would lie.
@@ -373,7 +400,7 @@ export class Steps {
     return line;
   }
 
-  private summaryRow(name: string, code: number, secs: number): void {
+  private summaryRow(name: string, code: number, took: string): void {
     const file = this.env['GITHUB_STEP_SUMMARY'];
     if (file === undefined || file === '') return;
     if (!this.summaryTable) {
@@ -381,6 +408,6 @@ export class Steps {
       const head = '| stage | result | time |\n| --- | --- | --- |\n';
       appendFileSync(file, `### ${this.options.script}\n\n${head}`);
     }
-    appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${secs}s |\n`);
+    appendFileSync(file, `| ${name} | ${code === 0 ? 'ok' : `exit ${code}`} | ${took} |\n`);
   }
 }

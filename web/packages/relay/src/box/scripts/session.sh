@@ -23,6 +23,8 @@ settle() {
   done
 }
 
+# Fails, with the session still in the queue, when the disk takes nothing: one that runs and has no
+# number here would be taken for dead, and begun a second time beside itself.
 launch() {
   local id=$1 d=$web/$1 server=() pid i
   settle "$id"
@@ -39,7 +41,7 @@ launch() {
   # 9>&-: the tmux server would keep the lock for as long as it runs.
   if pid=$("${server[@]}" tmux -u -L lol -f "$web/tmux.conf" new-session -d -P -F '#{pane_pid}' \
     -s "$id" -x 120 -y 40 bash "$web/run" "$id" 2>&1 </dev/null 9>&-); then
-    put "$d/pid" "$pid"
+    put "$d/pid" "$pid" || { t kill-session -t "=$id" &>/dev/null; return 1; }
     # Until it is what it will be: on a slow server that takes seconds, and one that is neither
     # queued nor alive in between would be taken for dead and started twice.
     for ((i = 0; i < 600; i++)); do
@@ -77,7 +79,7 @@ fill() {
   for d in "$web"/*/queued; do
     ((busy < limit)) && [[ -e $d ]] || break
     d=${d%/queued}
-    launch "${d##*/}"
+    launch "${d##*/}" || return
     busy=$((busy + 1))
   done
 }
@@ -96,13 +98,13 @@ new) # id kind dir model meta line limit like: prints how it went, and the folde
   fi
   [[ ${now:-} && -d $now ]] && dir=$now
   [[ -d $dir ]] || exit 4
-  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" || exit 1
-  [[ -z $5 ]] || put "$d/model" "$5"
-  [[ -z $7 ]] || put "$d/line" "$7"
-  # Last: from here on the probe sees it, and it must not look like one that has ended.
   to_json "$dir"
-  put "$d/meta.json" "{\"dir\":\"$json\",${6#\{}" || exit 1
-  if [[ $3 == shell ]]; then launch "$2"; else fill "$8"; fi
+  # The meta last: from there on the probe sees it, and it must not look like one that has ended.
+  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" &&
+    { [[ -z $5 ]] || put "$d/model" "$5"; } && { [[ -z $7 ]] || put "$d/line" "$7"; } &&
+    put "$d/meta.json" "{\"dir\":\"$json\",${6#\{}" &&
+    { [[ $3 != shell ]] || launch "$2"; } || { rm -rf -- "${d:?}"; exit 1; }
+  [[ $3 == shell ]] || fill "$8"
   if [[ -e $d/queued ]]; then echo queued; else echo; fi
   printf %s "$dir"
   [[ ! -e $d/last ]] || cat "$d/last" >&2
@@ -120,19 +122,18 @@ resume) # id lol-session by-itself limit
     if ! alive "$2" && [[ ! -e $d/queued ]]; then
       tries=$(cat "$d/tries" 2>/dev/null)
       ((${tries:-0} < 3)) || exit 6
-      : >"$d/queued" # first: nobody is to see it neither queued nor alive
-      put "$d/tries" $((${tries:-0} + 1))
-      [[ -z $3 ]] || put "$d/resume" "$3"
+      # The queue first: nobody is to see it neither queued nor alive. And counted, or not at all.
+      : >"$d/queued" && put "$d/tries" $((${tries:-0} + 1)) &&
+        { [[ -z $3 ]] || put "$d/resume" "$3"; } || { rm -f "$d/queued"; exit 1; }
     fi
   else
     rm -f "$d/tries"
     if [[ -e $d/queued ]]; then
       # Somebody does not want to wait: now, over the limit. It counts as working from here on, and
       # the lock lets it leave the queue only once.
-      launch "$2"
+      launch "$2" || exit 1
     elif ! alive "$2"; then
-      [[ -z $3 ]] || put "$d/resume" "$3"
-      : >"$d/queued"
+      { [[ -z $3 ]] || put "$d/resume" "$3"; } && : >"$d/queued" || exit 1
     fi
   fi
   fill "$5"

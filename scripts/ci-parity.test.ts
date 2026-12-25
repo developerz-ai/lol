@@ -2,7 +2,8 @@
 // named job that grades nothing; each leg runs bin/check and nothing else builds; together the
 // legs run every bin/check stage once per compiler and every tidy shard once.
 import { describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { STAGES } from './check';
 import { CI_SCRIPT_JOBS, planFor, RELEASE_JOBS, WORKFLOW, webPlanFor } from './ci';
@@ -69,6 +70,7 @@ describe('the legs', () => {
     const expr = (inner: string): string => ['${{ ', inner, ' }}'].join('');
     expect(workflow).toContain(`run: bin/check ${expr('matrix.args')}`);
     expect(workflow).toContain(`LOL_TIDY_SHARD: ${expr("matrix.shard || '1/1'")}`);
+    expect(workflow).toContain(`LOL_TEST_PART: ${expr("matrix.part || '1/1'")}`);
     expect(workflow).not.toMatch(/run: .*\b(cmake|ctest|bin\/tidy|bun test)\b/);
   });
 
@@ -86,7 +88,7 @@ describe('the legs', () => {
     const last = legs.find((l) => l.name === 'tidy-8');
     expect(last && planFor(last)).toEqual({
       argv: ['bin/check', '--only', 'tidy'],
-      env: { CC: 'clang-19', CXX: 'clang++-19', LOL_TIDY_SHARD: '8/8' },
+      env: { CC: 'clang-19', CXX: 'clang++-19', LOL_TIDY_SHARD: '8/8', LOL_TEST_PART: '1/1' },
     });
   });
 
@@ -103,8 +105,16 @@ describe('the legs', () => {
     const built = STAGES.filter((s) => !alone.includes(s) && s !== 'web'); // web: below
     for (const stage of built) expect(legs.some((l) => runs(l.args).includes(stage))).toBe(true);
     // asan is the stage whose verdict depends on the compiler; the rest are the same code.
-    const asan = legs.filter((l) => runs(l.args).includes('asan')).map((l) => l.cxx);
-    expect(asan.sort()).toEqual(['clang++-19', 'g++-14']);
+    // On each, the legs that share it have every part of the tests' files once.
+    const asan = legs.filter((l) => runs(l.args).includes('asan'));
+    const compilers = [...new Set(asan.map((l) => l.cxx))].sort();
+    expect(compilers).toEqual(['clang++-19', 'g++-14']);
+    for (const cxx of compilers) {
+      const parts = asan.filter((l) => l.cxx === cxx).map((l) => l.part);
+      expect(parts.sort()).toEqual(parts.map((_, i) => `${i + 1}/${parts.length}`));
+    }
+    for (const leg of legs.filter((l) => !runs(l.args).includes('asan')))
+      expect(leg.part).toBe('1/1');
     // Every other stage runs exactly once on a PR, except tidy, which runs once per shard.
     const pr = legs.filter((l) => !l.nightly);
     for (const stage of built.filter((s) => s !== 'asan' && s !== 'tidy'))
@@ -126,6 +136,49 @@ describe('the legs', () => {
     expect(tidy.map((l) => Number(l.shard.split('/')[0])).sort((a, b) => a - b)).toEqual(
       Array.from({ length: tidy.length }, (_, i) => i + 1),
     );
+  });
+});
+
+describe('cmake/test_part.cmake: the tests a leg builds (LOL_TEST_PART)', () => {
+  const files = readdirSync(join(root, 'tests')).filter((f) => f.endsWith('_test.cpp'));
+  const script = `
+file(GLOB LOL_TEST_SOURCES ${root}/tests/*_test.cpp)
+include(${root}/cmake/test_part.cmake)
+foreach(file IN LISTS LOL_TEST_SOURCES)
+  get_filename_component(name \${file} NAME)
+  message(STATUS \${name})
+endforeach()
+message(STATUS "e2e \${LOL_TEST_PART_E2E}")
+`;
+  /** The files of a part, and whether the end-to-end suite is built with it; undefined: refused. */
+  function part(text: string | undefined): { files: string[]; e2e: boolean } | undefined {
+    const dir = mkdtempSync(join(tmpdir(), 'lol-test-part-'));
+    try {
+      writeFileSync(join(dir, 'part.cmake'), script);
+      const env = { ...process.env, LOL_TEST_PART: text };
+      const r = Bun.spawnSync(['cmake', '-P', join(dir, 'part.cmake')], { env });
+      if (r.exitCode !== 0) return undefined;
+      const lines = [...r.stdout.toString().matchAll(/^-- (.*)$/gm)].map((m) => m[1] ?? '');
+      return { files: lines.slice(0, -1), e2e: lines.at(-1) === 'e2e ON' };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('no part, one that is none: everything, and refused', () => {
+    expect(part(undefined)).toEqual({ files: files.sort(), e2e: true });
+    expect(part('1/1')).toEqual({ files: files.sort(), e2e: true });
+    for (const bad of ['3/2', '0/2', 'x', '1/2/3']) expect(part(bad)).toBeUndefined();
+  });
+
+  test("the legs' parts: each file in one, the setup in all, the end-to-end suite's in the last", () => {
+    const parts = legs.filter((l) => l.part !== '1/1').map((l) => part(l.part));
+    expect(parts.length).toBeGreaterThan(1);
+    const setup = 'process_setup_test.cpp';
+    const cases = parts.flatMap((p) => p?.files.filter((f) => f !== setup) ?? []);
+    expect(cases.sort()).toEqual(files.filter((f) => f !== setup));
+    for (const p of parts) expect(p?.files).toContain(setup);
+    expect(parts.map((p) => p?.e2e)).toEqual(parts.map((_, i) => i === parts.length - 1));
   });
 });
 

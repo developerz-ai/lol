@@ -92,6 +92,8 @@ struct Services {
     HandOver* hand_over = nullptr;     // null = this agent's work has one phase
     Progress* progress = nullptr; // plan, work done and PRs pinned at a compaction; null = none
     std::function<std::chrono::steady_clock::time_point()> now{}; // unset = steady_clock (tests)
+    std::function<std::chrono::system_clock::time_point()>
+        wall_now{}; // unset = system_clock (tests)
 
     // --max-cost, in USD, and what is left of it now.
     struct Cap {
@@ -174,14 +176,19 @@ public:
     // Resume (-c/-r): seeds the history from the store. Only before the first run: a live
     // history is never swapped underneath the loop. `prefix`: prefix() of the agent that sent it
     // last; behind the same prompt and tools its signed thinking still holds. 0: nobody knows, and
-    // it goes. `sent_ago`: when that agent last sent it to the same model; behind the same prefix
-    // the vendor may still have it cached. Unset: nobody knows, and it is taken for gone.
+    // it goes. `sent_at`: when that agent last sent it, to the model this one starts with; behind
+    // the same prefix the vendor may still have it cached. Unset: nobody knows, so it has not.
     [[nodiscard]] std::expected<void, std::string>
     restore(provider::Messages history,
             std::uint64_t prefix = 0,
-            std::optional<std::chrono::steady_clock::duration> sent_ago = std::nullopt);
+            std::optional<std::chrono::system_clock::time_point> sent_at = std::nullopt);
 
     [[nodiscard]] std::uint64_t prefix() const { return prefix_; }
+
+    // When its last request behind that prefix went out; unset: none did.
+    [[nodiscard]] std::optional<std::chrono::system_clock::time_point> sent_at() const {
+        return sent_at_;
+    }
 
     // What its next request carries besides the messages: model, system, tools, thinking, session.
     // A summary on the same model, and a /compact between two runs, ask with the same, so the
@@ -300,6 +307,7 @@ private:
     // or another prefix.
     [[nodiscard]] bool cache_cold() const;
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
+    [[nodiscard]] std::chrono::system_clock::time_point wall_now() const;
     // Compacts where Services::hand_over says the next phase begins. Never ends the turn.
     boost::asio::awaitable<void> hand_over();
     boost::asio::awaitable<void> hand_over_bound();
@@ -406,7 +414,8 @@ private:
         std::make_shared<boost::asio::cancellation_signal>();
     std::uint64_t prefix_ = 0; // fnv1a of the system prompt and tools last sent
     // The last request behind this prefix, for whether its cache is still warm; unset = none yet.
-    std::optional<std::chrono::steady_clock::time_point> sent_at_{};
+    // Wall time: a lol that was stopped, and a laptop that was asleep, count.
+    std::optional<std::chrono::system_clock::time_point> sent_at_{};
     std::string sent_model_{};
     std::string cut_text_;         // their text, for the reply that continues them
     std::int64_t reply_limit_ = 0; // what a reply may take after longer ones were cut off; 0 = all

@@ -155,13 +155,6 @@ constexpr std::string_view kAnswerKept = "Your answer is kept: add only what was
 // ladder's rungs are about work.
 constexpr int kAnswerRounds = 1;
 
-// Did this request change a file, a data file that git ignores included? Not its PRs: they are the
-// session's, so a question after a run that opened one has some.
-bool changed_something(const Evidence& evidence) {
-    return !evidence.data.empty() ||
-           (!evidence.diff_stat.empty() && !evidence.diff_stat.starts_with("unavailable: "));
-}
-
 // Are these the gaps of the round before? A judge words one gap anew each time.
 bool alike(const std::vector<std::string>& gaps, const std::vector<std::string>& before) {
     const auto words = [](const std::vector<std::string>& from) {
@@ -361,14 +354,16 @@ boost::asio::awaitable<std::vector<std::string>> bent_gaps(Agent& agent,
     const auto goal = pins.goal_with_user_lines();
     const auto sources = read_before(evidence, files);
     const auto answer = co_await on_behalf(
-        agent, judging.judge.ask(bent_question(goal, sources, change), failover_notice(observer)));
+        agent,
+        judging.judge.ask(bent_question(goal, sources, change, evidence.final_text),
+                          failover_notice(observer)));
     if (!answer || !*answer) {
         // The judge that said `met` a moment ago is gone: its verdict stands, and the report says
         // which checks the run loosened.
         co_return std::vector<std::string>{};
     }
     std::vector<std::string> gaps;
-    for (const auto& file : unasked(**answer, files, goal, sources)) {
+    for (const auto& file : unasked(**answer, files, goal, sources, evidence.final_text)) {
         gaps.push_back(name_change(file,
                                    rows_of(evidence.loosened, {file}),
                                    !part_about(diff, file).empty(),
@@ -454,7 +449,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
     int answer_rounds = 0; // a question sent back
     int round = 0;         // of gaps sent back
     std::vector<std::string> sent_back;
-    std::vector<std::string> dropped;    // by without_wishes(), over all rounds
+    std::vector<LeftOpen> open;          // what without_wishes() took out, over all rounds
     std::set<std::uint64_t> asked_about; // change_key() of each test the run bent
     int still = 0; // rounds in a row in which nothing landed: no change, proof, PR or plan step
     std::optional<std::uint64_t> last_landed;
@@ -539,14 +534,14 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         }
         collected->conversation = conversation;
         collected->sent_back = sent_back;
-        if (judging->loosened && changed_something(*collected)) {
+        if (judging->loosened && collected->changed()) {
             auto rows = co_await on_behalf(agent, judging->loosened());
             if (agent.cancelled()) {
                 co_return cancelled();
             }
             collected->loosened = rows ? std::move(*rows) : "unknown: " + rows.error();
         }
-        if (judging->hosts && changed_something(*collected)) {
+        if (judging->hosts && collected->changed()) {
             auto line = co_await on_behalf(agent, judging->hosts());
             if (agent.cancelled()) {
                 co_return cancelled();
@@ -590,11 +585,12 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             co_return result;
         }
         auto verdict = std::move(**judged);
-        std::ranges::copy_if(verdict.dropped, std::back_inserter(dropped), [&](const auto& gap) {
-            return std::ranges::none_of(dropped, [words = words_of(gap)](const auto& before) {
-                return said_in(words, words_of(before)) >= 60; // the same, of another round
-            });
-        });
+        keep_open(open, verdict, pins.done_when);
+        report.correct(verdict.corrections);
+        for (const auto& [wrong, right, call] : verdict.corrections) {
+            observer.on_notice(
+                std::format("lol: the report said \"{}\"; corrected: \"{}\"", wrong, right));
+        }
         if (verdict.gaps.empty() && !agent.awaits(Agent::Since::session)) {
             verdict.met = true; // it would wait, and nothing runs that could still bring anything
         }
@@ -619,7 +615,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
         observer.on_judge(verdict);
         result.verdicts.push_back(verdict);
         if (verdict.met) {
-            result.report = with_all_sections(report.text()) + not_checked(dropped);
+            result.report = with_all_sections(report.text()) + left_open(open);
             result.status = RunResult::Status::met;
             co_return result;
         }
@@ -665,7 +661,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
             sent_back.push_back(std::format("round {}: {}", round, gap));
         }
         goal.set_gaps(verdict.gaps);
-        if (verdict.answer && !changed_something(evidence)) {
+        if (verdict.answer && !evidence.changed()) {
             if (++answer_rounds > kAnswerRounds) {
                 result.report = report.text();
                 result.status = RunResult::Status::done;
@@ -758,7 +754,7 @@ drive(Agent& agent, Goal& goal, std::string prompt, Judging* judging, Observer& 
                 co_return cancelled();
             }
         }
-        if (end.stopped && !report.kept() && !changed_something(evidence)) {
+        if (end.stopped && !report.kept() && !evidence.changed()) {
             // Not one whole answer came and nothing was done. The ladder made the second
             // try: the same model on the same history would only cost the same once more.
             result.status = RunResult::Status::failed;

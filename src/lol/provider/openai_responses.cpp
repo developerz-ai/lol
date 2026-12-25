@@ -279,7 +279,7 @@ private:
                 kept[key] = *value;
             }
         }
-        const auto text = boost::json::serialize(kept);
+        const auto text = json::serialized(kept);
         out.on_event(ThinkingDelta{.signature = text, .block_start = !streamed});
     }
 

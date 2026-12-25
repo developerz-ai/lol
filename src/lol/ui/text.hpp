@@ -10,6 +10,9 @@
 // Every width in the UI goes through here, so a CJK goal or an emoji never breaks a row.
 namespace lol::ui::text {
 
+// `cp` at the end of `out`, as UTF-8.
+void append(std::string& out, char32_t cp);
+
 // Columns one code point takes: 0 (combining, zero-width), 1, or 2 (East Asian wide, emoji).
 [[nodiscard]] int codepoint_width(char32_t cp) noexcept;
 

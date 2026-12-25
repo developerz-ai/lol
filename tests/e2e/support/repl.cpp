@@ -1,15 +1,10 @@
 #include "repl.hpp"
 
-#include "anthropic_sse.hpp"
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <catch2/catch_test_macros.hpp>
 
 #include <csignal>
 #include <format>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 namespace lol::e2e {
@@ -32,47 +27,6 @@ std::string report(std::string_view text) {
     return std::format(
         "{}\nChanged: nothing.\nVerified: nothing to run.\nDeferred: nothing.\nNext: nothing.",
         text);
-}
-
-bool within(std::chrono::milliseconds limit, const std::function<bool()>& done) {
-    const auto deadline = std::chrono::steady_clock::now() + limit;
-    while (!done()) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(20ms);
-    }
-    return true;
-}
-
-Gate::Gate(std::filesystem::path dir, std::string name)
-    : dir_(std::move(dir)), name_(std::move(name)) {
-}
-
-std::string Gate::command(std::string_view then) const {
-    const auto at = (dir_ / name_).string();
-    // A fifo, not a sleep loop: lol refuses those.
-    return std::format(
-        "mkfifo '{0}.open'; touch '{0}.reached'; read -r go < '{0}.open'; {1}", at, then);
-}
-
-std::string Gate::bash(std::string_view then) const {
-    return std::format(R"({{"command":{}}})", json_quote(command(then)));
-}
-
-void Gate::open() const {
-    // Non-blocking: with no command reading any more, this fails instead of hanging the test.
-    const auto path = dir_ / (name_ + ".open");
-    int fd = -1;
-    (void)within(10s, [&] {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open(2)
-        fd = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        return fd >= 0;
-    });
-    INFO("a command must still wait at " << path);
-    REQUIRE(fd >= 0);
-    CHECK(::write(fd, "go\n", 3) == 3);
-    ::close(fd);
 }
 
 Repl::Repl(const ScriptedModel& model)
@@ -167,6 +121,10 @@ bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {
         UNSCOPED_INFO("never shown: " << text << "\nafter the mark:\n" << since());
     }
     return shown;
+}
+
+bool Repl::stays_quiet(std::size_t so_far) {
+    return !reads_until(1500ms, [&] { return asked().size() != so_far; });
 }
 
 bool Repl::sends(std::string_view text, std::chrono::milliseconds limit) {

@@ -179,7 +179,11 @@ export function ciScope(legs: readonly Leg[], i: ScopeInputs): CiScope {
     const all = everyLeg(legs, `${gate} is part of the gate`);
     const files = toTidy();
     const shards = Math.max(1, tidyLegs(files, maxTidy));
-    return { ...all, legs: all.legs.map((c) => tidyChoice(c.leg, files, shards) ?? c) };
+    return {
+      ...all,
+      legs: all.legs.map((c) => tidyChoice(c.leg, files, shards) ?? c),
+      why: `${all.why}; tidy: ${files} file(s), ${shards} leg(s)`,
+    };
   }
   const kinds = new Map(touched.map((f) => [f, kindOf(f)]));
   const first = (k: Kind): string | undefined => touched.find((f) => kinds.get(f) === k);

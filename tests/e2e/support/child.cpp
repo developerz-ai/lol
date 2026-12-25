@@ -5,6 +5,7 @@
 #include "lol/tools/process.hpp"
 
 #include "../../support/platform.hpp"
+#include "stop_pipe.hpp"
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -76,9 +77,6 @@ public:
                 ::fcntl(fd->get(), F_SETFL, ::fcntl(fd->get(), F_GETFL) | O_NONBLOCK);
             }
         }
-        if (!make_pipe(stopped_, stop_)) {
-            throw std::system_error(errno, std::generic_category(), "pipe2");
-        }
         thread_ = std::jthread([this] { read(); });
     }
 
@@ -88,7 +86,7 @@ public:
     Reader& operator=(Reader&&) = delete;
 
     ~Reader() {
-        stop_.reset();
+        stop_.stop();
         thread_.join(); // before the descriptors it polls close
     }
 
@@ -112,7 +110,7 @@ private:
     void read() {
         std::array<pollfd, 3> fds{pollfd{.fd = out_.get(), .events = POLLIN, .revents = 0},
                                   pollfd{.fd = err_.get(), .events = POLLIN, .revents = 0},
-                                  pollfd{.fd = stopped_.get(), .events = POLLIN, .revents = 0}};
+                                  pollfd{.fd = stop_.fd(), .events = POLLIN, .revents = 0}};
         while (fds[0].fd >= 0 || fds[1].fd >= 0) { // poll skips a negative one
             if (::poll(fds.data(), fds.size(), -1) < 0) {
                 continue; // EINTR
@@ -148,8 +146,7 @@ private:
 
     os::Fd out_;
     os::Fd err_;
-    os::Fd stopped_; // readable once stop_ is closed
-    os::Fd stop_;
+    StopPipe stop_;
     std::mutex mutex_; // the four below
     std::string new_out_;
     std::string new_err_;
@@ -182,7 +179,9 @@ public:
         }
     }
 
-    void read(os::Fd out, os::Fd err) { reader_.emplace(std::move(out), std::move(err)); }
+    void read(os::Fd out, os::Fd err) {
+        reader_ = std::make_unique<Reader>(std::move(out), std::move(err));
+    }
 
     void close_in() { in_.reset(); }
 
@@ -214,7 +213,7 @@ public:
 private:
     pid_t pid_;
     os::Fd in_; // stdin's pipe, or the terminal
-    std::optional<Reader> reader_;
+    std::unique_ptr<Reader> reader_;
     Reader::Open open_;
     std::string out_;
     std::string err_;

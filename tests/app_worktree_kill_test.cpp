@@ -192,7 +192,7 @@ TEST_CASE("app: killed at a worktree's submodules, the next open has them whole,
                                    const fs::path&) -> std::expected<CommandResult, std::string> {
             throw Killed{};
         };
-        CHECK_THROWS_AS(ensure_worktree(p.root, "x", p.git.runner(), dies), Killed);
+        CHECK_THROWS_AS(ensure_worktree(p.root, "x", p.git.runner(), dies).has_value(), Killed);
         REQUIRE(fs::is_empty(p.tree / "sub"));
     }
     SECTION("as one was cloned") {

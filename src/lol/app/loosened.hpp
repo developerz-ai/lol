@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // What a run did to the checks that grade it (09 § No gate loosening): a test skipped, a warning
@@ -45,5 +46,10 @@ inline constexpr std::size_t kLoosenedJudged = 400;
                                                                 RunStart start,
                                                                 std::optional<Loosened> before,
                                                                 std::size_t most = kLoosenedJudged);
+
+// Those rows for a reader: a line for each file, the files with a check that is off first. It opens
+// with the worst in the file, then says the rest, each kind with the number of its places:
+// `- a.test.js:5 test skipped (.skip), 3 places; 2 existing assertions changed or removed`.
+[[nodiscard]] std::string by_file(std::string_view rows);
 
 } // namespace lol::app

@@ -962,6 +962,25 @@ class SessionTest(unittest.TestCase):
             leader.wait()
             leader.stdout.close()
 
+    def test_lols_guard_cleans_up_after_a_killed_lol(self):
+        # Seen: 7,700 scratchpads in /tmp, one for each case, as the guard was killed with lol.
+        guarded = ("import subprocess, time\n"
+                   "guard = subprocess.Popen(['sh', '-c', 'cat; echo gone > mark'], "
+                   "stdin=subprocess.PIPE)\n"
+                   "print('up', flush=True)\ntime.sleep(60)\n")
+        with tempfile.TemporaryDirectory() as home:
+            lol = subprocess.Popen([sys.executable, "-c", guarded], cwd=home, text=True,
+                                   stdout=subprocess.PIPE, start_new_session=True)
+            try:
+                self.assertEqual(lol.stdout.readline(), "up\n")
+                judge.kill_session(lol.pid)
+                self.assertEqual((Path(home) / "mark").read_text(), "gone\n")
+                self.assertEqual(judge.session_members(lol.pid), [])
+            finally:
+                lol.kill()
+                lol.wait()
+                lol.stdout.close()
+
     def test_by_proc(self):
         self.ends()
 

@@ -1,11 +1,15 @@
 #include "lol/app/scratch_left.hpp"
 
+#include "lol/agent/commands.hpp"
+#include "lol/os/file.hpp"
+
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <format>
-#include <string_view>
+#include <ranges>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -19,14 +23,34 @@ namespace {
 constexpr std::size_t kNamed = 4; // the biggest ones, by name
 constexpr std::chrono::seconds kPatience{2};
 
-// The disk space of what is at `path` when it was put there at `since` or later. By its ctime: an
-// unpacked archive keeps the dates its files had where they were packed.
-std::uint64_t space_since(const fs::path& path, std::time_t since) {
+struct Left {
+    fs::path path;
+    std::uint64_t size = 0; // of what came at the run's start or later
+    bool made = true;       // by the run, all of it: nothing here is older
+};
+
+// Takes in what is at `path` itself. By its ctime: an unpacked archive keeps the dates its files
+// had where they were packed. Whose it is, by when it was made, which moving it here does not
+// change; where that or what is in it is not told, it is not the run's.
+void count(Left& left, const fs::path& path, std::chrono::system_clock::time_point began) {
     struct stat st{};
-    if (::lstat(path.c_str(), &st) != 0 || st.st_ctime < since) {
-        return 0;
+    if (::lstat(path.c_str(), &st) != 0) {
+        left.made = false;
+        return;
     }
-    return static_cast<std::uint64_t>(st.st_blocks) * 512; // POSIX counts in these
+    const auto born = os::born(path);
+    const bool is_new =
+        born && std::chrono::seconds(born->tv_sec) + std::chrono::nanoseconds(born->tv_nsec) >=
+                    began.time_since_epoch();
+    const auto size = static_cast<std::uint64_t>(st.st_blocks) * 512; // POSIX counts in these
+    const bool folder = S_ISDIR(st.st_mode);
+    if (!folder && st.st_nlink > 1) {
+        // One more name of a file, a package store's: this name alone goes, and frees nothing.
+        left.size += is_new ? size / st.st_nlink : 0;
+        return;
+    }
+    left.size += st.st_ctime >= std::chrono::system_clock::to_time_t(began) ? size : 0;
+    left.made = left.made && is_new && (!folder || ::access(path.c_str(), R_OK | X_OK) == 0);
 }
 
 std::string size_text(std::uint64_t bytes) {
@@ -34,23 +58,13 @@ std::string size_text(std::uint64_t bytes) {
                                  : std::format("{:.1f} GB", static_cast<double>(bytes) / 1e9);
 }
 
-// As one word of a shell line.
-std::string quoted(std::string_view path) {
-    std::string out = "'";
-    for (const char c : path) {
-        out += c == '\'' ? std::string_view("'\\''") : std::string_view(&c, 1);
-    }
-    return out + "'";
-}
-
 } // namespace
 
 std::string scratch_left(const fs::path& scratch,
                          std::chrono::system_clock::time_point began,
                          std::uint64_t least) {
-    const auto since = std::chrono::system_clock::to_time_t(began);
     const auto until = std::chrono::steady_clock::now() + kPatience;
-    std::vector<std::pair<std::uint64_t, fs::path>> found;
+    std::vector<Left> found;
     std::uint64_t total = 0;
     bool whole = true;
     std::error_code ec;
@@ -58,46 +72,51 @@ std::string scratch_left(const fs::path& scratch,
         if (it->path().filename() == "kept") {
             continue; // the user's files, copied there before something would have deleted them
         }
-        auto size = space_since(it->path(), since);
+        Left left{.path = it->path()};
+        count(left, left.path, began);
         std::error_code below;
         const bool walk = it->symlink_status(below).type() == fs::file_type::directory;
-        for (fs::recursive_directory_iterator
-                 in(walk ? it->path() : fs::path(),
-                    fs::directory_options::skip_permission_denied,
-                    below),
+        for (fs::recursive_directory_iterator in(walk ? left.path : fs::path(),
+                                                 fs::directory_options::skip_permission_denied,
+                                                 below),
              last;
              !below && in != last;
              in.increment(below)) {
-            size += space_since(in->path(), since);
+            count(left, in->path(), began);
             if (std::chrono::steady_clock::now() > until) {
                 whole = false;
+                left.made = false; // not looked at whole
                 break;
             }
         }
-        total += size;
-        found.emplace_back(size, it->path());
+        left.made = left.made && (!walk || !below);
+        total += left.size;
+        found.push_back(std::move(left));
     }
     if (total < least) {
         return {};
     }
-    std::ranges::sort(found, std::ranges::greater{});
+    std::ranges::sort(found, std::ranges::greater{}, &Left::size);
     std::string names;
     std::string paths;
-    for (std::size_t i = 0; i < std::min(found.size(), kNamed); ++i) {
-        const auto& [size, path] = found[i];
-        if (size < total / 20) { // next to nothing of it
+    for (const auto& left : found | std::views::take(kNamed)) {
+        if (left.size < total / 20) { // next to nothing of it
             break;
         }
-        names += std::format(
-            "{}{} ({})", names.empty() ? "" : ", ", path.filename().string(), size_text(size));
-        paths += " " + quoted(path.string());
+        names += std::format("{}{} ({}{})",
+                             names.empty() ? "" : ", ",
+                             left.path.filename().string(),
+                             size_text(left.size),
+                             left.made ? "" : ", beside older files");
+        paths += left.made ? " " + agent::shell_quote(left.path.string()) : "";
     }
-    return std::format("Left on disk by this run: {}{}, in {}: {}. lol deletes it when it is a "
-                       "week old; to free it now: rm -rf{}",
+    return std::format("Left on disk by this run: {}{}, in {}: {}. lol deletes the files there "
+                       "once they are a week old{}{}",
                        whole ? "" : "at least ",
                        size_text(total),
                        scratch.string(),
                        names,
+                       paths.empty() ? "" : "; to free it now: rm -rf",
                        paths);
 }
 

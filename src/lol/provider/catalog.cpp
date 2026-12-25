@@ -370,8 +370,9 @@ Lookup lookup_as_written(const std::vector<ModelInfo>& models, std::string_view 
         return {.match = &*m, .listed = true};
     }
     const ModelInfo* match = nullptr;
+    const auto wanted = priced_id(model);
     for (const auto& info : models) {
-        if (priced_id(info.id) == priced_id(model)) {
+        if (priced_id(info.id) == wanted) {
             if (match != nullptr) {
                 return {.match = nullptr, .listed = true};
             }

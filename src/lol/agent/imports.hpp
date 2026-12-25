@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -88,7 +89,6 @@ private:
                    const std::filesystem::path& root,
                    const std::filesystem::path& scope,
                    std::vector<Loaded>& out);
-    static std::string dedup_paragraphs(std::string_view body, std::set<std::uint64_t>& seen);
 
     Roots roots_;
     std::vector<Instruction> always_;
@@ -126,11 +126,11 @@ class InstructionEdits {
 public:
     InstructionEdits() = default;
 
-    InstructionEdits(const Roots& roots, const InstructionSet& set)
-        : roots_(roots), watch_(instruction_files(roots, set)) {}
+    InstructionEdits(const Roots& roots, const InstructionSet& set);
 
     // One reminder per path that changed since the last call: a file's new text (over the 32 KB
-    // budget: its size, to read), or that it is gone.
+    // budget: its size, to read), or that it is gone. None for a file written anew with the text
+    // the model has: a branch left and come back to, a formatter.
     [[nodiscard]] std::vector<std::string> reminders();
 
     // Stamp, then read: the files of a discovery after the stamps, exactly. One it kept keeps its
@@ -141,6 +141,7 @@ public:
 private:
     Roots roots_;
     tools::FileWatch watch_;
+    std::map<std::string, std::uint64_t> shown_; // path → hash of the text the model has of it
 };
 
 struct CommandDef {

@@ -12,11 +12,14 @@ import { useNav } from './nav';
 import { placeOfShell } from './new-terminal';
 import { linkOf, type Place } from './place';
 import styles from './sidebar.module.scss';
+import { walk } from './walk';
 
 export function SessionLink(props: {
   readonly id: DeckId;
   /** Among those that wait: apart from its server, so it names that in place of its goal. */
   readonly waits?: boolean | undefined;
+  /** What its server does with a key. */
+  readonly onKey?: ((event: KeyboardEvent) => void) | undefined;
 }): JSX.Element {
   const deck = useDeck();
   const nav = useNav();
@@ -45,6 +48,10 @@ export function SessionLink(props: {
             ] as string[]
           }
           data-row
+          onKeyDown={(event) => {
+            walk(event);
+            props.onKey?.(event);
+          }}
           href={linkOf(place())}
           aria-current={here()}
           title={goalOf(one()) ?? one().dir}

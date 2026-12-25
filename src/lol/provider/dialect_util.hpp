@@ -10,7 +10,6 @@
 
 #include <boost/json/monotonic_resource.hpp>
 #include <boost/json/parse.hpp>
-#include <boost/json/serialize.hpp>
 
 #include <algorithm>
 #include <array>
@@ -122,7 +121,7 @@ enum class Signature : std::uint8_t { none, anthropic, details, item };
 
 // The args exactly as the model sent them when they never parsed; else re-serialised.
 [[nodiscard]] inline std::string args_text(const ToolCall& call) {
-    return call.raw_args.empty() ? boost::json::serialize(call.args) : call.raw_args;
+    return call.raw_args.empty() ? json::serialized(call.args) : call.raw_args;
 }
 
 // How long a model call waits for its first byte (contracts § 2; 16 § Sockets): a local model
@@ -199,7 +198,7 @@ mark_shared(boost::json::object& block, const Endpoint& endpoint, const Request&
     return net::Request{.method = net::Method::post,
                         .url = std::move(url),
                         .headers = std::move(headers),
-                        .body = simd::valid_utf8(boost::json::serialize(body)),
+                        .body = simd::valid_utf8(json::serialized(body)),
                         .first_byte_timeout = kFirstByte,
                         .replay_unanswered = true};
 }

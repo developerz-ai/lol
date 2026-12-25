@@ -280,20 +280,23 @@ struct Prewarm::State {
     asio::strand<asio::io_context::executor_type> strand;
     asio::cancellation_signal cancel;  // touched on the strand only, as the next two
     bool over = false;                 // cancel() was called
-    std::chrono::nanoseconds began{0}; // the last warm
+    std::chrono::nanoseconds tried{0}; // when it last had to connect
     std::atomic<bool> ended{false};
     std::mutex mutex;
     std::string outcome; // under mutex
 
     // On the strand.
     static void warm(const std::shared_ptr<State>& state) {
-        state->began = state->since_boot();
         state->ended = false;
         // The coroutine records the outcome and completes with nothing: a completion carrying the
         // expected<void, net::Error> trips GCC 14's -Wmaybe-uninitialized inside co_spawn.
         // Captureless: its state comes in as a parameter, which the coroutine frame owns.
         constexpr auto warm_into = [](std::shared_ptr<State> s) -> asio::awaitable<void> {
+            const auto now = s->since_boot();
             const auto done = co_await s->client.warm(s->url);
+            if (!done || *done) {
+                s->tried = now;
+            }
             const std::scoped_lock lock(s->mutex);
             s->outcome = done ? std::string{} : done.error().message;
         };
@@ -323,9 +326,9 @@ Prewarm::~Prewarm() {
 }
 
 void Prewarm::again() {
-    constexpr std::chrono::seconds kApart{10};
+    static constexpr std::chrono::seconds kApart{10};
     asio::post(state_->strand, [state = state_] {
-        if (state->over || !state->ended || state->since_boot() - state->began < kApart) {
+        if (state->over || !state->ended || state->since_boot() - state->tried < kApart) {
             return;
         }
         {

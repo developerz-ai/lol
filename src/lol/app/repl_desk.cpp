@@ -72,7 +72,7 @@ std::string spent_text(const Ledger::Totals& t) {
     auto out =
         ui::show::tokens(static_cast<std::uint64_t>(std::max<std::int64_t>(t.tokens, 0))) + " tok";
     if (t.cost_usd) {
-        out += (t.estimated ? " · ~" : " · ") + ui::show::money(*t.cost_usd);
+        out += " · " + ui::show::money(*t.cost_usd, t.estimated);
     }
     return out;
 }
@@ -720,6 +720,14 @@ void ReplDesk::say_end(const Job& job, const Outcome& outcome) {
         return;
     }
     auto full = report;
+    const bool goes_on = [this] { // a line that waits starts the next run at once
+        const std::scoped_lock lock(mutex_);
+        return std::ranges::any_of(queued_,
+                                   [](const Queued& q) { return q.kind != Queued::Kind::note; });
+    }();
+    if (!goes_on) {
+        full.running = session_.still_running();
+    }
     full.outcome = outcome.exit == Exit::done     ? "done"
                    : outcome.exit == Exit::budget ? "stopped: budget"
                                                   : "stopped";

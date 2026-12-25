@@ -118,7 +118,7 @@ std::string note_codes(std::string_view line, const std::function<bool(const Wor
     std::string joints;
     for (std::size_t i = 0; i < parsed.commands.size(); ++i) {
         const bool last = i + 1 == parsed.commands.size();
-        names += std::format("{} ", name_of(parsed.commands[i]));
+        names += std::format("'{}' ", name_of(parsed.commands[i])); // a bare `[` opens an index
         joints += std::format("'{}' ", last ? "" : between(parsed.links[i]));
     }
     return std::format("__lol_w=({}); __lol_j=({}); {}", names, joints, kWalk);

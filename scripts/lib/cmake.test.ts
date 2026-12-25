@@ -70,6 +70,26 @@ describe('configure', () => {
     expect(line(fake.calls[0] ?? [])).toContain('--fresh');
   });
 
+  test('a shared vcpkg tree somebody deleted is unpacked again: a fresh configure', async () => {
+    const toolchain = join(root, 'vcpkg.cmake');
+    writeFileSync(toolchain, '');
+    const tree = join(root, 'trees', '0123456789abcdef');
+    mkdirSync(tree, { recursive: true });
+    writeFileSync(
+      join(build, 'CMakeCache.txt'),
+      `${cache(toolchain)}\nLOL_SHARED_VCPKG_DIR:INTERNAL=${tree}\n`,
+    );
+    writeFileSync(join(build, 'build.ninja'), '');
+    writeFileSync(join(build, DEPS_RECORD), `${dependencySet(root)}\n`);
+    const there = fakeRunner(() => ({}));
+    await configure(harness(there), root, 'asan', compiler);
+    expect(there.calls).toEqual([]);
+    rmSync(tree, { recursive: true });
+    const gone = fakeRunner(() => ({}));
+    await configure(harness(gone), root, 'asan', compiler);
+    expect(line(gone.calls[0] ?? [])).toContain('--preset asan --log-level=WARNING --fresh');
+  });
+
   test('only a build dir these scripts configured proves its compiler', () => {
     writeFileSync(join(build, 'CMakeCache.txt'), cache(''));
     expect(provenCxx(root, 'asan')).toBeUndefined(); // by hand: nobody probed it

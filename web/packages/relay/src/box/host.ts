@@ -11,13 +11,15 @@ import type {
   Vitals,
 } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
+import { distrust, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
-import { earlier, Following } from './events';
+import { earlier } from './events';
 import { readFacts } from './facts';
 import { cloneRepo, listDirs, putFile } from './folders';
+import { Follows } from './follows';
 import { readToken } from './github';
-import { sameKey } from './keys';
+import { absolute } from './new-session';
 import type {
   BoxEnv,
   BoxEvents,
@@ -32,27 +34,34 @@ import type {
   TermSink,
 } from './port';
 import { type Probe, type Seen, startProbe, TOO_LOUD } from './probe';
-import keysScript from './scripts/keys.sh' with { type: 'text' };
+import { Recent } from './recent';
 import { Sessions } from './sessions';
-import { Line, type LineOptions, type Ran } from './ssh/line';
+import { Line, type LineOptions } from './ssh/line';
 import { Steps } from './steps';
 import { openTerminal } from './terminal/open';
 
 /** Before a script that stays is started again on a connection that is still there. */
 const AGAIN_MS = 1000;
 
+/** Without a word of the probe, which speaks every half minute at least. */
+const SILENT_MS = 90_000;
+const SILENT: Problem = {
+  code: 'silent',
+  message: 'The server is there, but nothing on it answers any more.',
+  fix: 'It may be out of memory, or one of its disks hangs. The relay tries again by itself.',
+};
+
 /** A release of lol that is not out yet, or a download that failed. */
 const LOL_AGAIN_MS = 30 * 60_000;
 
 const HOST_KEY = 'hostkey';
 const FACTS = 'facts';
-const RECENT = 'recent';
-const MOST_RECENT = 8;
 
 export interface HostOptions extends LineOptions {
   /** The address of lol's installer. */
   readonly installer?: string;
   readonly againMs?: number;
+  readonly silentMs?: number;
   readonly lolAgainMs?: number;
 }
 
@@ -72,6 +81,7 @@ export class Host implements BoxHost {
   readonly #keeper: Keeper;
   readonly #steps: Steps;
   readonly #againMs: number;
+  readonly #silentMs: number;
   readonly #lolAgainMs: number;
   #spec: BoxSpec;
   #state: BoxState = 'connecting';
@@ -87,21 +97,23 @@ export class Host implements BoxHost {
   #ready = Promise.withResolvers<void>();
   /** The key was put there with the password, and is tried now. */
   #trusted = false;
-  readonly #follows = new Set<Following>();
-  #recent: NonNullable<Box['recent']>;
+  readonly #follows: Follows;
+  readonly #recent: Recent;
   #lolAgain: ReturnType<typeof setTimeout> | undefined;
+  #silence: ReturnType<typeof setTimeout> | undefined;
 
   constructor(env: BoxEnv, events: BoxEvents, options: HostOptions = {}) {
     this.#env = env;
     this.#events = events;
     this.#spec = env.spec;
     this.#againMs = options.againMs ?? AGAIN_MS;
+    this.#silentMs = options.silentMs ?? SILENT_MS;
     this.#lolAgainMs = options.lolAgainMs ?? LOL_AGAIN_MS;
     this.#ready.promise.catch(() => undefined);
     const { notes } = env;
     const facts = notes.get(FACTS);
     if (facts !== null) this.#facts = JSON.parse(facts) as Facts;
-    this.#recent = JSON.parse(notes.get(RECENT) ?? '[]') as NonNullable<Box['recent']>;
+    this.#recent = new Recent(notes);
     this.#line = new Line(
       {
         address: () => env.dial(this.#spec.host),
@@ -118,6 +130,7 @@ export class Host implements BoxHost {
       options,
     );
     this.#share = shareOf(env.member);
+    this.#follows = new Follows(this.#line, this.#share, this.#againMs);
     this.#reader = {
       run: (script, run) => this.#share.use(() => this.#line.run(script, run)),
     };
@@ -159,7 +172,7 @@ export class Host implements BoxHost {
       ...(this.#why === undefined ? {} : { why: this.#why }),
       ...(this.#facts === undefined ? {} : { facts: this.#facts }),
       ...(this.#vitals === undefined ? {} : { vitals: this.#vitals }),
-      recent: this.#recent,
+      recent: this.#recent.list(),
       setup: this.#steps.list(),
       care: this.#keeper.care(),
     };
@@ -209,6 +222,7 @@ export class Host implements BoxHost {
   #over(): void {
     this.#turn += 1;
     clearTimeout(this.#lolAgain);
+    clearTimeout(this.#silence);
     this.#probe?.close();
     this.#probe = null;
     this.#ready.reject(OFFLINE());
@@ -252,8 +266,9 @@ export class Host implements BoxHost {
     this.#become(this.#steps.fresh() ? 'setup' : 'online', 'done');
     // First of all, also before a setup: from here on a session can start, and waits for this.
     this.syncProviders();
+    this.#listen();
     void this.#watchOver(turn);
-    for (const follow of this.#follows) this.#go(follow);
+    this.#follows.resume();
     await this.#prepare(turn);
   }
 
@@ -287,6 +302,12 @@ export class Host implements BoxHost {
     this.#tell();
   }
 
+  /** A script that hangs keeps its place in the connection, so all of that goes and comes anew. */
+  #listen(): void {
+    clearTimeout(this.#silence);
+    this.#silence = setTimeout(() => this.#line.letGo(SILENT), this.#silentMs);
+  }
+
   async #watchOver(turn: number): Promise<void> {
     this.#sessions.begin();
     const again = (): void => {
@@ -312,6 +333,7 @@ export class Host implements BoxHost {
   }
 
   #hear(what: Seen, size: number): void {
+    this.#listen();
     if (!this.#sessions.hear(what, size)) this.#line.letGo(TOO_LOUD);
     if (what.t === 'ready') this.#ready.resolve();
     if (what.t === 'oom') this.#keeper.oom(what.name);
@@ -330,7 +352,7 @@ export class Host implements BoxHost {
   async close(): Promise<void> {
     this.#closed = true;
     this.#over();
-    for (const follow of this.#follows) follow.close();
+    this.#follows.close();
     this.#line.close();
     this.#share.leave();
   }
@@ -356,36 +378,12 @@ export class Host implements BoxHost {
     if (this.#line.up) void this.#steps.providers().catch(() => undefined);
   }
 
-  async trust(key: KeyPair): Promise<void> {
-    const ran = await this.#line.run(keysScript, { args: ['trust', key.publicKey] });
-    if (ran.code === 0) return;
-    throw refuse(
-      'box_failed',
-      `Your key could not be added there: ${ran.err || 'authorized_keys cannot be written'}`,
-    );
+  trust(key: KeyPair): Promise<void> {
+    return trust(this.#line, key);
   }
 
-  async distrust(publicKey: string, { leaving }: { readonly leaving: boolean }): Promise<void> {
-    const ran = leaving
-      ? await this.#line.run(keysScript, { args: ['distrust', publicKey, ''] })
-      : await this.#replaced(publicKey);
-    if (ran.code === 0) return;
-    if (ran.code === 7) {
-      throw refuse('no_new_key', 'Your new key is not on this server, so the old one stays there.');
-    }
-    throw refuse('box_failed', `The old key could not be taken off: ${ran.err || 'try again'}`);
-  }
-
-  /** Over a connection which the key that took its place has signed in, so it is known to work. */
-  async #replaced(publicKey: string): Promise<Ran> {
-    const now = this.#env.key().publicKey;
-    if (now === '' || sameKey(now, publicKey)) {
-      throw refuse(
-        'no_new_key',
-        'No other key has taken the place of this one, so it stays there.',
-      );
-    }
-    return this.#line.runAnew(keysScript, { args: ['distrust', publicKey, now] });
+  distrust(publicKey: string, { leaving }: { readonly leaving: boolean }): Promise<void> {
+    return distrust(this.#line, publicKey, leaving ? null : this.#env.key().publicKey);
   }
 
   async githubToken(): Promise<string | null> {
@@ -426,23 +424,16 @@ export class Host implements BoxHost {
     try {
       const session = await this.#sessions.start(input);
       // Where a split happened to be is nobody's choice of a folder.
-      if (input.like === undefined) this.#remember(session.dir, session.name);
+      if (input.like === undefined) this.#recent.started(session.dir, session.name);
       return session;
     } catch (error) {
-      if (problemIn(error)?.code === 'no_dir') this.#remember(this.#sessions.absolute(input.dir));
+      if (problemIn(error)?.code === 'no_dir') {
+        this.#recent.gone(absolute(input.dir, this.#sessions.home));
+      }
       throw error;
+    } finally {
+      this.#tell();
     }
-  }
-
-  /** The folder comes first from now on, or is no more when it has no name. */
-  #remember(path: string, name?: string): void {
-    const others = this.#recent.filter((one) => one.path !== path);
-    this.#recent = [...(name === undefined ? [] : [{ path, name }]), ...others].slice(
-      0,
-      MOST_RECENT,
-    );
-    this.#env.notes.set(RECENT, JSON.stringify(this.#recent));
-    this.#tell();
   }
 
   say(session: string, text: string): Promise<void> {
@@ -473,37 +464,8 @@ export class Host implements BoxHost {
     return this.#sessions.end(session);
   }
 
-  async follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow> {
-    const { id } = this.#sessions.place(session);
-    const giveBack = this.#share.follow();
-    if (giveBack === null) {
-      throw refuse('busy', 'Too many sessions are open in your pages. Close one first.');
-    }
-    const lost = (): void => {
-      const turn = this.#turn;
-      setTimeout(() => {
-        if (turn === this.#turn) this.#go(follow);
-      }, this.#againMs);
-    };
-    const left = (): void => {
-      giveBack();
-      this.#follows.delete(follow);
-    };
-    const budget = this.#share.events;
-    const follow: Following = new Following(this.#line, id, from, sink, { lost, budget, left });
-    try {
-      await follow.connect();
-    } catch (error) {
-      follow.close();
-      throw error;
-    }
-    this.#follows.add(follow);
-    return follow;
-  }
-
-  #go(follow: Following): void {
-    // Offline again: the next connection goes on with it.
-    void follow.connect().catch(() => undefined);
+  follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow> {
+    return this.#follows.open(this.#sessions.place(session).id, from, sink);
   }
 
   earlier(session: string, before: number): ReturnType<BoxHost['earlier']> {

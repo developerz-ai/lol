@@ -242,8 +242,9 @@ TEST_CASE("embed: the agent and its judge go by the same rules", "[embed]") {
         CHECK_FALSE(lol::embedded::get(run).value_or("").contains("\nRoot cause:"));
     }
     // Nor the cause of a fault that the run itself had made, told as if the user's program had it.
-    contains("prompts/commands/goal.md",
-             "Only a bug the user had adds `Root cause: <chain>`, above Changed, never one you made");
+    contains(
+        "prompts/commands/goal.md",
+        "Only a bug the user had adds `Root cause: <chain>`, above Changed, never one you made");
     contains("prompts/commands/goal.md", "a wrong gap of lol's judge (the user never saw it)");
     contains("prompts/commands/goal.md", "never one that deletes data");
 }
@@ -344,15 +345,13 @@ TEST_CASE("embed: the prompts aim the work at the people who use it", "[embed]")
     contains("prompts/system.md", "judge it as they will meet it, not as the diff reads");
     // The owner (2026-12-20): lol is about solving root problems, said once, up front.
     contains("prompts/system.md", "a fix that only hides the error is not done");
-    contains("prompts/system.md",
-             "symptom → mechanism → cause before you fix");
+    contains("prompts/system.md", "symptom → mechanism → cause before you fix");
     contains("prompts/system.md", "# What you ship is used");
     contains("prompts/system.md", "Name who uses it and what for before you build");
     contains("prompts/system.md", "Why: tests prove the code; use proves the product.");
     contains("prompts/system.md", "The paths nobody demos end in a clear state or message");
     contains("prompts/system.md", "Depth follows the ask");
     contains("prompts/system.md", "A line the user types mid-run is part of the goal");
-    contains("prompts/system.md", "`bash {until:");
     contains("prompts/system.md", "A page: `web {look}`, \"desktop\" and \"phone\"");
     contains("prompts/commands/goal.md", "Try it:");
     contains("prompts/judge.md", "The user added while it ran");

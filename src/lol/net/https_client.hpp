@@ -97,10 +97,9 @@ struct ClientOptions {
     // Empty = the kernel's; tests pass a fake.
     std::function<std::chrono::nanoseconds()> since_boot{};
     std::size_t max_idle_per_host = 8;
-    // How long a connection may have been idle, or as long as the server says in Keep-Alive, less a
-    // second, when that is shorter. A request that is never sent twice gets none that
-    // was for longer than this, below the keep-alive of common servers (25 s and more): one closed
-    // in the moment it is written to would lose the request.
+    // How long a connection may have been idle for a request that is never sent twice: below the
+    // keep-alive of common servers (25 s and more), as one closed in the moment it is written to
+    // would lose the request. Less when the server says so (`Keep-Alive: timeout=5`).
     std::chrono::milliseconds pool_idle_timeout{std::chrono::seconds{20}};
     // Any other request gets one idle for as long as this, if the peer answered the kernel's last
     // question (os::last_heard) and the machine did not sleep since. Most model APIs keep an idle
@@ -209,8 +208,8 @@ public:
     // proxy's CONNECT when there is one), and leaves the connection in the pool for the first
     // request to that origin. Nothing is sent. Does nothing when an idle connection is pooled
     // already. Honours the awaiting coroutine's cancellation. Run it on the io_context the
-    // requests run on: sockets are pooled per io_context.
-    [[nodiscard]] boost::asio::awaitable<std::expected<void, Error>> warm(std::string url);
+    // requests run on: sockets are pooled per io_context. Whether it opened one.
+    [[nodiscard]] boost::asio::awaitable<std::expected<bool, Error>> warm(std::string url);
 
     [[nodiscard]] ClientStats stats() const;
 

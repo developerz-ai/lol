@@ -478,7 +478,7 @@ TEST_CASE("app: the first request finds its connection open however long the use
     lol::app::Prewarm warm(client, thread.io, server.url(), since_boot);
     const auto warmed = [&](std::uint64_t handshakes) {
         return eventually(
-            [&] { return warm.ended() && client.stats().tls_handshakes == handshakes; });
+            [&] { return client.stats().tls_handshakes == handshakes && warm.ended(); });
     };
     REQUIRE(warmed(1));
     const auto handshakes_inside_a_request = [&] {
@@ -499,7 +499,7 @@ TEST_CASE("app: the first request finds its connection open however long the use
             warm.again();
         }
         seconds = 25;
-        warm.again(); // not 10 s later
+        warm.again(); // it is there
         CHECK(handshakes_inside_a_request() == 0);
         CHECK(server.connections() == 2);
     }

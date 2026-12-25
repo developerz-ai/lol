@@ -84,6 +84,23 @@ TEST_CASE("ui links: the terminals that take them", "[ui]") {
     CHECK(support({{"TERM", "xterm-256color"}, {"TERM_PROGRAM", "vscode"}}) == urls);
 }
 
+TEST_CASE("ui links: the terminals that cut their rows when they become narrower", "[ui]") {
+    const auto wraps = [](const Env& env) {
+        return wraps_anew([&env](const char* name) -> const char* {
+            const auto at = env.find(name);
+            return at == env.end() ? nullptr : at->second.c_str();
+        });
+    };
+    CHECK(wraps({}));
+    CHECK(wraps({{"TERM", "xterm-256color"}})); // many go by that name, and most wrap
+    CHECK_FALSE(wraps({{"TERM", "xterm-256color"}, {"XTERM_VERSION", "XTerm(390)"}}));
+    CHECK_FALSE(wraps({{"TERM", "linux"}}));
+    CHECK_FALSE(wraps({{"TERM", "screen-256color"}, {"STY", "1.a"}}));
+    // tmux wraps them itself; and a terminal started from an xterm is none.
+    CHECK(wraps({{"TERM", "screen-256color"}, {"TMUX", "/tmp/t"}, {"XTERM_VERSION", "XTerm"}}));
+    CHECK(wraps({{"TERM", "xterm-256color"}, {"XTERM_VERSION", "X"}, {"TERM_PROGRAM", "vscode"}}));
+}
+
 TEST_CASE("ui links: a URL without the sentence around it", "[ui]") {
     const Links links{kAll, "."};
     const std::string pr = "https://github.com/acme/shop/pull/12";

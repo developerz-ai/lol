@@ -1683,7 +1683,7 @@ asio::awaitable<std::expected<Stream, Error>> HttpsClient::open(Request request)
     }
 }
 
-asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_text) {
+asio::awaitable<std::expected<bool, Error>> HttpsClient::warm(std::string url_text) {
     auto url = parse_url(url_text);
     if (!url) {
         co_return std::unexpected(std::move(url.error()));
@@ -1697,7 +1697,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
     std::string key = pool_key(*url, *proxy, owner);
     if (auto idle = impl_->take_idle(key, true)) {
         impl_->keep(std::move(idle));
-        co_return std::expected<void, Error>{};
+        co_return false;
     }
     auto conn = co_await or_cancelled(impl_->connect(*url, *proxy, std::move(key), owner));
     if (!conn) {
@@ -1711,7 +1711,7 @@ asio::awaitable<std::expected<void, Error>> HttpsClient::warm(std::string url_te
         (*conn)->unused = true;
         impl_->release(std::move(*conn));
     }
-    co_return std::expected<void, Error>{};
+    co_return true;
 }
 
 asio::awaitable<std::expected<Response, Error>> HttpsClient::request(Request request) {

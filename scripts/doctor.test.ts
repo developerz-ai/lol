@@ -483,7 +483,7 @@ describe('what runs leave behind', () => {
     const { text, fixes } = await said((r) => scratchDir(r, run, root, true));
     expect(fixes).toBe(1);
     expect(text).toMatch(/FIX {3}tmp\/lol\/clone \(101M\), .*2 days: rm -rf 'tmp\/lol\/clone'$/m);
-    expect(text).toMatch(/note {2}2 more in tmp\/lol .*2 days/);
+    expect(text).toMatch(/note {2}2 small ones in tmp\/lol .*2 days/);
     expect(readdirSync(join(root, 'tmp/lol'))).toHaveLength(5);
   });
 
