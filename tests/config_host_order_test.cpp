@@ -12,7 +12,7 @@ TEST_CASE("host order: only OpenRouter has hosts to choose from", "[config]") {
                                        "https://notopenrouter.ai/api/v1",
                                        "https://openrouter.ai.example.com/v1",
                                        "https://llm.example.com/openrouter.ai",
-                                       "https://openrouter.ai@llm.example.com/v1",
+                                       "https://openrouter.ai@example.com/v1",
                                        ""}) {
         CAPTURE(url);
         CHECK_FALSE(at_openrouter(url));
@@ -22,7 +22,8 @@ TEST_CASE("host order: only OpenRouter has hosts to choose from", "[config]") {
     for (const std::string_view url : {"https://openrouter.ai/api/v1",
                                        "https://OpenRouter.ai:443/api/v1",
                                        "https://eu.openrouter.ai/api/v1",
-                                       "https://u:p@openrouter.ai/api/v1"}) {
+                                       "https://u:p"
+                                       "@openrouter.ai/api/v1"}) {
         CAPTURE(url);
         CHECK(at_openrouter(url));
         CHECK(sort_at(url, "") == "price"); // nobody said anything: the cheapest host

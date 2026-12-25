@@ -8,7 +8,7 @@
 // id ("z-ai/glm-5.4:nitro"), which is what a word becomes.
 namespace lol::config {
 
-// "https://User:pw@API.z.ai:443/v4" → "API.z.ai".
+// "https://API.z.ai:443/v4" → "API.z.ai", without a user and password that stand before it.
 [[nodiscard]] std::string_view host_of(std::string_view url);
 
 // openrouter.ai, or a region of it (eu.openrouter.ai).

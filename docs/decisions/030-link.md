@@ -1,6 +1,6 @@
 # 030 — `LOL_LINK`: a second window on one REPL
 
-**Context.** A page in a browser that shows a run, `lol.developerz.ai`, needs it as text, questions and progress, and has to let the user type. Reading that off a terminal's screen breaks with every change of the screen, and `lol -p --json` takes no second line and has no terminal to look at.
+**Context.** A page in a browser that shows a run needs it as text, questions and progress, and has to let the user type. Reading that off a terminal's screen breaks with every change of the screen, and `lol -p --json` takes no second line and has no terminal to look at.
 
 **Decision.** `LOL_LINK=<dir>` in the environment of an interactive lol. The REPL works as ever, and beside it:
 
