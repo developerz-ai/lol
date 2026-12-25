@@ -1,15 +1,16 @@
 # One line of input, $2 bytes from stdin, into the `in` of session $1, within $3 seconds. Exit codes
-# of `into`, and 8: the line did not get here whole.
+# of `into`, and 8: the line did not get here whole; 9: lol is not up yet.
 umask 077
 d=$web/$1
-alive "$1" && [[ -p $d/in ]] || exit 3
+alive "$1" || exit 3
 # A connection that is lost looks like the end of the line.
 line=$(cat)
 [[ $(LC_ALL=C; echo ${#line}) == "$2" ]] || exit 8
-# lol has made its FIFO a moment before it reads.
-for i in 1 2 3 4 5; do
-  read_there "$d/in" && break
-  ((i < 5)) || exit 3
+# While its window lives and nobody reads, lol is on its way: on a slow server that takes seconds.
+for ((i = 0; i < 400; i++)); do
+  [[ -p $d/in ]] && read_there "$d/in" && break
+  alive "$1" || exit 3
+  ((i < 399)) || exit 9
   sleep 0.05
 done
 # The first line, from the start of the session, is on its way there too: it goes before this one.

@@ -102,7 +102,9 @@ nameless() {
 journals() { root sh -c 'ls /var/log/journal/*/*@*.journal' 2>/dev/null; }
 
 measure() {
-  local sock=/var/run/docker.sock
+  # As docker itself finds it. Over the network it is another machine's cache.
+  local sock=${DOCKER_HOST:-unix:///var/run/docker.sock}
+  sock=${sock#unix://}
   { packages bytes
     [[ -d $HOME/.local/share/pnpm/store ]] && bytes "$HOME/.local/share/pnpm/store"
     may && system_bytes /var/cache/apt/archives -name '*.deb'; } | tell packages

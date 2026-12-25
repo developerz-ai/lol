@@ -1,5 +1,5 @@
 // A whole host on a test server, as the relay has one, and what it told.
-import type { Box, Session } from '@web/protocol';
+import type { Box, Session, Step, StepId } from '@web/protocol';
 import { Host, type HostOptions } from '../host';
 import type { BoxSpec, KeyPair, ProviderSecret } from '../port';
 import { makeGate } from '../ssh/gate';
@@ -118,3 +118,9 @@ export const startHost = (
   };
   return test;
 };
+
+export const step = ({ host }: TestHost, id: StepId): Step | undefined =>
+  host.box().setup.find((each) => each.id === id);
+
+export const online = (it: TestHost): Promise<void> =>
+  it.until(() => it.host.box().state === 'online');

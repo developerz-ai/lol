@@ -40,6 +40,8 @@ export const failed = (ran: Ran): ReturnType<typeof refuse> => {
       );
     case 8:
       return refuse('offline', 'The connection to the server was lost. Send it again.');
+    case 9:
+      return refuse('not_ready', 'lol is still starting there.', 'Send it again in a moment.');
     case 75:
       return refuse('busy', 'The server is busy with another start. Try again.');
     default:
@@ -84,7 +86,8 @@ export class Talk {
         this.#env.run(common + into + sayScript, {
           args: [seen.id, String(Buffer.byteLength(line)), String(TAKE_S)],
           input: line,
-          timeoutMs: 60_000,
+          // Longer than all the waits of the script together: it knows better why.
+          timeoutMs: 90_000,
         }),
       );
     this.#last.set(seen.id, said);

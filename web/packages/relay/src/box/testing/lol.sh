@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A lol for the tests: it keeps the link (docs/idea/15-contracts.md § 14) and does nothing else.
 # What it is told, it does: `/goal …` works, `ask …` asks, `finish` is done, `die` is a kill -9,
-# `hold` reads nothing more until there is a file `lol-go`, `/exit` leaves. `lol_fake_fails` in its home: it cannot begin.
+# `hold` reads nothing more until there is a file `lol-go`, `/exit` leaves. `lol_fake_fails` in its home: it cannot begin;
+# `lol-slow`: it is not up before that is gone.
 d=$LOL_LINK
 args="$*"
 case $1 in
@@ -28,6 +29,7 @@ if [[ -e $HOME/lol_fake_fails ]]; then
   event '{"at":3,"t":"bye"}'
   exit 2
 fi
+until [[ ! -e $HOME/lol-slow ]]; do sleep 0.02; done
 mkfifo -m 600 "$d/in"
 exec 7<>"$d/in"
 echo "fake lol is up, PATH has ${EXTRA_FROM_PROFILE:-nothing extra}"

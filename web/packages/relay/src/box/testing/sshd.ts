@@ -1,7 +1,8 @@
 // An SSH server in this process for the tests: it runs what it is asked to for real, as this user,
 // but in a home of its own under a temporary directory, so a test reaches no network and no real
 // home. tmux gets its sockets from there too.
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Connection, ServerChannel, Session } from 'ssh2';
@@ -12,6 +13,8 @@ export interface SshdOptions {
   /** `publickey` for the keys in `accept`, `password` for `password`. */
   readonly methods?: readonly ('publickey' | 'password' | 'keyboard-interactive')[];
   readonly password?: string;
+  /** Goes by the home's authorized_keys as well, read at each sign-in as a real one does. */
+  readonly readsKeys?: boolean;
   /** Channels a connection may have at once. */
   readonly maxSessions?: number;
   readonly env?: Readonly<Record<string, string>>;
@@ -26,7 +29,7 @@ export interface Sshd extends AsyncDisposable {
   readonly logins: string[];
   /** Commands run, terminals included. */
   readonly commands: string[];
-  /** Public keys that may sign in, as in authorized_keys; read at each sign-in. */
+  /** Public keys that may sign in, whatever its files say. */
   readonly accept: Set<string>;
   readonly env: Record<string, string>;
   connections(): number;
@@ -36,6 +39,7 @@ export interface Sshd extends AsyncDisposable {
   listen(on: boolean): Promise<void>;
   /** The file in the home, whole; `null` when there is none. */
   read(path: string): Promise<string | null>;
+  /** The file is there whole or not at all. */
   write(path: string, text: string, mode?: number): Promise<void>;
   /** Waits until the file in the home ends in `text`. */
   ends(path: string, text: string): Promise<void>;
@@ -64,9 +68,9 @@ export const closeLeft = async (): Promise<void> => {
   for (const close of left) await close();
 };
 
-const sameKey = (accept: ReadonlySet<string>, blob: Buffer): boolean => {
+const sameKey = (accept: readonly string[], blob: Buffer): boolean => {
   const wanted = blob.toString('base64');
-  return [...accept].some((line) => line.split(' ')[1] === wanted);
+  return accept.some((line) => line.split(' ')[1] === wanted);
 };
 
 export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
@@ -86,6 +90,8 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     USER: 'dev',
     SHELL: '/bin/bash',
     TMUX_TMPDIR: home,
+    // Not the docker of the machine the tests run on.
+    DOCKER_HOST: `unix://${home}/no-docker.sock`,
     // No user bus there: nothing of a test runs under this machine's own systemd.
     XDG_RUNTIME_DIR: `${home}/run`,
     ...options.env,
@@ -130,7 +136,8 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     });
     const pump = async (from: ReadableStream<Uint8Array>, to: NodeJS.WritableStream) => {
       for await (const bytes of from) {
-        if (gone || to.write(bytes)) continue;
+        if (gone) break;
+        if (to.write(bytes)) continue;
         await new Promise<void>((resolve) => {
           to.once('drain', resolve);
           channel.once('close', resolve);
@@ -169,6 +176,11 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
     });
   };
 
+  const keysInHome = (): readonly string[] => {
+    const file = join(home, '.ssh/authorized_keys');
+    return options.readsKeys && existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+  };
+
   const serve = (client: Connection): void => {
     const state = { channels: 0 };
     client.on('authentication', (ctx) => {
@@ -176,7 +188,7 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
       if (!methods.some((method) => method === ctx.method)) return ctx.reject([...methods]);
       let ok = false;
       if (ctx.method === 'publickey') {
-        ok = sameKey(sshd.accept, ctx.key.data);
+        ok = sameKey([...sshd.accept, ...keysInHome()], ctx.key.data);
         // The first of two rounds only asks whether the key would do.
         if (ok && ctx.signature === undefined) return ctx.accept();
       } else if (ctx.method === 'password') {
@@ -257,8 +269,11 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
       while (!(await read(path))?.endsWith(text)) await Bun.sleep(5);
     },
     write: async (path, text, mode = 0o600) => {
-      await mkdir(dirname(join(home, path)), { recursive: true });
-      await writeFile(join(home, path), text, { mode });
+      const file = join(home, path);
+      await mkdir(dirname(file), { recursive: true });
+      // Whole at once: what runs there may look at it at any moment.
+      await writeFile(`${file}.new`, text, { mode });
+      await rename(`${file}.new`, file);
     },
     shell,
     [Symbol.asyncDispose]: close,

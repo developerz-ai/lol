@@ -112,9 +112,12 @@ test('it ends with its input, and leaves nothing behind', async () => {
     () => expect().fail('it says too much'),
   );
   while (!seen.some((each) => each.t === 'ready')) await Bun.sleep(5);
+  // Only of this home: other tests of this process have scripts too.
   const running = () =>
     sshd.shell(
-      `pgrep -f "sock=.*/tmux-" -U $(id -u) >/dev/null; pgrep -P ${process.pid} bash | wc -l`,
+      `for p in $(pgrep -P ${process.pid} bash); do
+        [ "$(readlink /proc/$p/cwd)" = "$HOME" ] && echo $p
+      done | wc -l`,
     );
   expect(Number(await running())).toBeGreaterThan(1);
   probe.fast(true);

@@ -95,6 +95,19 @@ test('two pages that send long lines while lol does not read: both wait, and arr
   expect((await heard(box, 3)).toSorted()).toEqual([one, 'hold', two].toSorted());
 });
 
+test('what is said while lol is still starting waits for it', async () => {
+  await using box = await startBox();
+  await box.sshd.write('lol-slow', '');
+  const { id } = await box.sessions.start({ dir: '~/workspace/acme/shop', kind: 'lol' });
+  const said = box.sessions.talk.say(id, 'early');
+  said.catch(() => undefined); // looked at below
+  await box.line.run('sleep 0.5');
+  expect(await Promise.race([said.then(() => 'said'), 'waits'])).toBe('waits');
+  await box.sshd.shell('rm lol-slow');
+  await said;
+  expect(await heard(box, 1)).toEqual(['early']);
+});
+
 test('where no lol reads any more the answer comes at once', async () => {
   await using box = await startBox();
   const lol = await holding(box);
