@@ -132,17 +132,9 @@ describeStage(
     });
 
     test('the model for new tasks is one of theirs, or lol picks', async () => {
-      const select = () => it.page().find('main select');
-      const pick = async (ref: string) => {
-        const field = select();
-        if (field === null) expect.unreachable('nothing to pick a model with');
-        (field as { value: string }).value = ref;
-        it.page().fire(field, 'change');
-        await it.settle();
-      };
-      expect(select()?.textContent).toContain('lol picks');
-      await pick('openrouter/anthropic/claude-opus-5.5');
-      await pick('');
+      expect(it.chosen('Model')).toBe('openrouter/z-ai/glm-5.4');
+      await it.choose('Model', 'openrouter/anthropic/claude-opus-5.5', 'opus');
+      await it.choose('Model', 'lol picks');
       expect(it.asked('defaults.set')).toEqual([
         { model: 'openrouter/anthropic/claude-opus-5.5' },
         { model: null },
@@ -150,7 +142,7 @@ describeStage(
       // One that its provider has no more is still named.
       it.stage().setRelay('home', { defaults: { model: 'openrouter/gone' } });
       await it.settle();
-      expect(select()?.textContent).toContain('openrouter/gone');
+      expect(it.chosen('Model')).toBe('openrouter/gone');
     });
 
     test('a provider is added, and removed after a question', async () => {
@@ -219,12 +211,7 @@ describeStage(
     test('two relays: providers and keys are of the one that is picked', async () => {
       await it.stage().deck.join({ address: 'relay-2.example.com' });
       await go('providers');
-      const select = it.page().find('main select');
-      if (select === null) expect.unreachable('nothing to pick a relay with');
-      expect(it.button('On relay')).toBeDefined();
-      (select as { value: string }).value = 'new';
-      it.page().fire(select, 'change');
-      await it.settle();
+      await it.choose('On relay', 'relay-2');
       expect(main()).toContain('No provider yet.');
     });
 

@@ -39,9 +39,11 @@
   "copied": "Copied",
   "copy": "Copy",
   "disk": {
+    "cleanGoal": "Free disk space on this server. Look at what takes the most: build directories, old git worktrees, caches of compilers and package managers, Docker images, logs. List what can go, how much it is and why nothing is lost, and ask me before you delete anything. Never touch uncommitted work, databases or volumes.",
     "cleaned": "{size} freed {time} ago",
     "cleanedItself": "{size} freed by itself {time} ago",
-    "free": "{size} free"
+    "free": "{size} free",
+    "nearlyFull": "The disk is nearly full. Builds of large projects and old worktrees fill it fast. Press to have lol look for what can go: it asks before it deletes."
   },
   "edit": {
     "limit": "Tasks at a time",
@@ -147,6 +149,12 @@
     "words": "The relay forgets it. The server keeps its files, and tasks that run there go on without you."
   },
   "retry": "Try again",
+  "select": {
+    "clear": "Clear",
+    "more": "The first {shown} of {total}: type to find others",
+    "none": "Nothing fits",
+    "pick": "Pick one"
+  },
   "selected": "Selected",
   "short": {
     "disk": "disk full",

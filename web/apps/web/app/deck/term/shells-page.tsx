@@ -9,6 +9,7 @@ import { linkOf, type Place } from '../nav/place';
 import { LinkButton } from '../parts/button';
 import { PageHeader } from '../parts/header';
 import { PathText } from '../parts/path-text';
+import { ServerNow } from '../parts/server-now';
 import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
@@ -56,11 +57,14 @@ export function ShellsPage(props: {
           </Show>
         }
         actions={
-          <span class={styles.server}>
-            <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>
-              {t('session.head.server', { box: deck.box(box)?.name ?? '' })}
-            </LinkButton>
-          </span>
+          <>
+            <ServerNow box={box} />
+            <span class={styles.server}>
+              <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>
+                {t('session.head.server', { box: deck.box(box)?.name ?? '' })}
+              </LinkButton>
+            </span>
+          </>
         }
       />
       <div class={styles.body}>

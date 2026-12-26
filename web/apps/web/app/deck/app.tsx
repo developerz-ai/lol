@@ -318,7 +318,9 @@ function Sheets(): JSX.Element {
         {(sheet) => {
           switch (sheet.name) {
             case 'start':
-              return <StartSheet box={sheet.box} dir={sheet.dir} onClose={close} />;
+              return (
+                <StartSheet box={sheet.box} dir={sheet.dir} text={sheet.text} onClose={close} />
+              );
             case 'add-box':
               return <AddBox relay={sheet.relay} onClose={close} />;
             case 'switch':

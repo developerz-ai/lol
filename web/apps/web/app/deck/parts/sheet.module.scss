@@ -47,7 +47,7 @@
   @include t.on-kit {
     @include inside;
 
-    --dialog-max: #{t.rem(480px)};
+    --dialog-max: #{t.rem(640px)};
 
     // On a phone from the bottom, where the thumb is, as high as what is in it.
     @include t.respond-down(md) {
@@ -84,9 +84,10 @@
   }
 }
 
-.broad {
+// A question is read at a glance.
+.small {
   @include t.on-kit {
-    --dialog-max: #{t.rem(720px)};
+    --dialog-max: #{t.rem(440px)};
   }
 }
 

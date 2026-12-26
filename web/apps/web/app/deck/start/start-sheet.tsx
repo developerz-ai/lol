@@ -35,6 +35,8 @@ export interface StartSheetProps {
   readonly box?: DeckId | undefined;
   /** Absolute, as `Dir.path`. */
   readonly dir?: string | undefined;
+  /** In place of the draft, which stays for the next time. */
+  readonly text?: string | undefined;
   readonly onClose: () => void;
 }
 
@@ -52,8 +54,8 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   const last = readLast(() => localStorage);
   const kept = readDraft(() => localStorage, DRAFT);
 
-  const [text, setText] = createSignal(kept.text);
-  const [how, setHow] = createSignal<How>(kept.as ?? 'goal');
+  const [text, setText] = createSignal(props.text ?? kept.text);
+  const [how, setHow] = createSignal<How>(props.text === undefined ? (kept.as ?? 'goal') : 'goal');
   const [picked, setPicked] = createSignal<DeckId | undefined>();
   const [chosen, setChosen] = createSignal<readonly Target[]>([]);
   /** The folder chosen by hand here, by its name: it goes along to another server. */
@@ -200,10 +202,10 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     nav.go({ at: 'box', box });
   };
 
-  const boxWords = ({ box, tasks, hasPlace, cpu, mem }: BoxLoad): string => {
-    const relay = deck.relays().length > 1 ? deck.relayOf(box.id)?.name : undefined;
-    return [
-      relay === undefined ? box.name : `${box.name} (${relay})`,
+  /** How busy it is, for the choice between them. */
+  const boxWords = ({ box, tasks, hasPlace, cpu, mem }: BoxLoad): string =>
+    [
+      deck.relays().length > 1 ? deck.relayOf(box.id)?.name : undefined,
       box.state === 'online' ? undefined : t('deck.box.offline'),
       hasPlace
         ? tasks === 0
@@ -215,7 +217,6 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     ]
       .filter((each) => each !== undefined)
       .join(' · ');
-  };
   const usualModel = (): string => {
     const ref = deck.relayOf(boxId() ?? '')?.defaults()?.model;
     return ref == null ? t('setup.model.own') : modelName(ref);
@@ -303,7 +304,11 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
             <SelectField
               label={t('start.server')}
               value={boxId() ?? ''}
-              options={loads().map((each) => ({ value: each.box.id, label: boxWords(each) }))}
+              options={loads().map((each) => ({
+                value: each.box.id,
+                label: each.box.name,
+                hint: boxWords(each),
+              }))}
               onChange={setPicked}
             />
             <Show when={load()?.hasPlace === false && !isShell() && online()}>
@@ -355,7 +360,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
                   value={model()}
                   options={[
                     { value: '', label: t('start.modelDefault', { model: usualModel() }) },
-                    ...all().map((each) => ({ value: each.ref, label: each.name })),
+                    ...all().map((each) => ({ value: each.ref, label: each.name, hint: each.ref })),
                   ]}
                   onChange={setModel}
                 />

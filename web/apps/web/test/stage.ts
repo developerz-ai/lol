@@ -30,6 +30,10 @@ export interface Driver {
   type(selector: string, text: string): Promise<void>;
   /** Types into the field with this name, in the sheet that is open or on the page. */
   fill(label: string, text: string): Promise<void>;
+  /** Chooses in the list with this name; `typed` finds it there first. */
+  choose(label: string, words: string, typed?: string): Promise<void>;
+  /** What is chosen in it. */
+  chosen(label: string): string;
   key(selector: string, key: string, more?: Readonly<Record<string, unknown>>): Promise<boolean>;
   /** Lets answers arrive and the page draw. */
   settle(): Promise<void>;
@@ -291,6 +295,14 @@ export const describeStage = (
       }
       await settle();
     };
+    /** The field that is called so, the last one where several are. */
+    const called = (label: string): Element => {
+      const named = mounted().all('label[for]');
+      const id = named.findLast((each) => each.textContent.trim() === label)?.getAttribute('for');
+      const field = id ? mounted().find(`input[id="${id}"], textarea[id="${id}"]`) : null;
+      if (field === null) expect.unreachable(`no field is called "${label}"`);
+      return field;
+    };
     about({
       stage,
       page: mounted,
@@ -317,6 +329,22 @@ export const describeStage = (
         if (!id) expect.unreachable(`no field is called "${label}"`);
         await type(`[id="${id}"]`, text);
       },
+      choose: async (label, words, typed) => {
+        const field = called(label);
+        mounted().fire(field, 'click');
+        if (typed !== undefined) {
+          (field as { value: string }).value = typed;
+          mounted().fire(field, 'input');
+        }
+        await settle();
+        const row = mounted()
+          .all('[role="option"]')
+          .find((each) => each.textContent.includes(words));
+        if (row === undefined) expect.unreachable(`no "${words}" to choose in "${label}"`);
+        mounted().fire(row, 'click');
+        await settle();
+      },
+      chosen: (label) => String((called(label) as { value: string }).value),
       key: async (selector, key, more) => {
         let stopped = false;
         mounted().fire(selector, 'keydown', {

@@ -24,6 +24,8 @@ export type Sheet =
       readonly box?: DeckId | undefined;
       /** Absolute, as `Dir.path`. */
       readonly dir?: string | undefined;
+      /** What to do, for a start that somebody is led to. */
+      readonly text?: string | undefined;
     }
   | { readonly name: 'add-box'; readonly relay?: string | undefined }
   /** `pick`: for a new terminal, where no server is in view. */

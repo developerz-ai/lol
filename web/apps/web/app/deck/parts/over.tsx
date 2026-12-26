@@ -83,7 +83,7 @@ export function SheetOver(props: SheetProps): JSX.Element {
     <span class={sheet.around} ref={closedOnLeaving(untrack(() => props.focus))}>
       <Dialog
         open
-        class={props.broad === true ? `${sheet.dialog} ${sheet.broad}` : sheet.dialog}
+        class={props.small === true ? `${sheet.dialog} ${sheet.small}` : sheet.dialog}
         title={props.title}
         footer={props.footer}
         onClose={() => props.onClose()}
@@ -120,6 +120,7 @@ export function ConfirmOver(props: ConfirmProps): JSX.Element {
       onClose={close}
       // The way out: Enter by mistake takes nothing away.
       focus="footer button"
+      small
       footer={
         <>
           <Button onClick={close}>{t('deck.keep')}</Button>

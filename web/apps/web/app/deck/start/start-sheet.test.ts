@@ -4,7 +4,8 @@ import { describeStage } from '../../../test/stage';
 
 const WHAT = 'dialog textarea';
 const SEARCH = 'dialog input[type="search"]';
-const BOX_3 = 'home/box-3-with-a-name-that-is-much-too-long';
+const NAME_3 = 'box-3-with-a-name-that-is-much-too-long';
+const BOX_3 = `home/${NAME_3}`;
 
 describeStage('start', (it) => {
   const again = async (): Promise<void> => {
@@ -16,8 +17,7 @@ describeStage('start', (it) => {
 
   test('says what is chosen already: the freest server, its newest folder, the usual model', async () => {
     await it.until(() => it.text('dialog').includes('acme/web'));
-    expect(it.page().find('dialog select')?.value).toBe(BOX_3);
-    expect(it.text('dialog')).toContain('1 task works · cpu 3% · mem 12%');
+    expect(it.chosen('Server')).toBe(NAME_3);
     expect(it.text('dialog')).toContain('Model: glm-5.4');
     // A server that is away is not offered.
     expect(it.text('dialog')).not.toContain('box-4');
@@ -60,31 +60,26 @@ describeStage('start', (it) => {
 
   test('a full server says so, and another one is a tap away', async () => {
     await it.type(WHAT, 'dark mode');
-    const select = it.page().find('dialog select');
-    if (select !== null) select.value = 'home/box-2';
-    it.page().fire(select, 'change');
+    // How busy each is stands beside its name, and a part of the name finds it.
+    await it.choose('Server', 'full', 'x-2');
+    expect(it.chosen('Server')).toBe('box-2');
     await it.until(() => it.text('dialog').includes('acme/docs'));
     expect(it.text('dialog')).toContain('The task waits for a place on box-2.');
     expect(it.button('Put in line')).toBeDefined();
     await it.press('Start on box-3');
     await it.until(() => it.text('dialog').includes('acme/web'));
-    expect(it.page().find('dialog select')?.value).toBe(BOX_3);
+    expect(it.chosen('Server')).toBe(NAME_3);
   });
 
   test('a folder chosen by hand goes along to a server that lacks it', async () => {
-    const pick = async (box: string): Promise<void> => {
-      const select = it.page().find('dialog select');
-      if (select !== null) select.value = box;
-      it.page().fire(select, 'change');
-      await it.settle();
-    };
+    const pick = (box: string): Promise<void> => it.choose('Server', box);
     await it.press('acme/web');
     await it.press('acme/infra');
-    await pick('home/box-2');
+    await pick('box-2');
     expect(it.text('dialog')).toContain('acme/infrais cloned first');
-    await pick('home/box-1');
+    await pick('box-1');
     expect(it.text('dialog button[aria-expanded="false"]')).toBe('acme/inframain');
-    await pick(BOX_3);
+    await pick(NAME_3);
   });
 
   test('a repo that is not there is cloned, with another model, and is the choice next time', async () => {
@@ -95,11 +90,7 @@ describeStage('start', (it) => {
     await it.press('Clone acme/refunds');
     expect(it.text('dialog')).toContain('acme/refunds');
     await it.press('Model: glm-5.4');
-    const models = it.page().all('dialog select').at(-1);
-    expect(models?.textContent).toContain('Claude Opus 5.5');
-    if (models !== undefined) models.value = 'openrouter/anthropic/claude-opus-5.5';
-    it.page().fire(models, 'change');
-    await it.settle();
+    await it.choose('Model', 'Claude Opus 5.5', 'opus');
     const made = it.stage().deck.session('home/1');
     it.stage().answer('session.start', () => made as never);
     expect(await it.key(WHAT, 'Enter')).toBe(true);
@@ -169,7 +160,7 @@ describeStage('start', (it) => {
     it.stage().nav.go({ at: 'fleet' });
     it.stage().nav.open({ name: 'start', box: 'home/box-4' });
     await it.until(() => it.text('dialog').includes('box-4 does not answer since 09:12.'));
-    expect(it.text('dialog')).toContain('box-4 · offline');
+    expect(it.chosen('Server')).toBe('box-4');
   });
 
   test('models that cannot be read are told, and the usual one stays', async () => {
