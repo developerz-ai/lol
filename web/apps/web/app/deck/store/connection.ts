@@ -14,7 +14,7 @@ import {
 } from '@web/protocol';
 import type { Host, Socket } from './browser';
 import { problemOf, relayError } from './error';
-import { answerTo, readFrame } from './frames';
+import { answerTo, type Frame, readFrame } from './frames';
 import type { RelayState } from './types';
 
 /** What the hub gives for one relay. */
@@ -77,6 +77,8 @@ const SILENT_MS = 45_000;
 const PROBE_MS = 5000;
 /** The same when somebody has just come back to it: they wait for the answer. */
 const WAKE_PROBE_MS = 2500;
+/** No answer yet: another one is dialled beside it, and either may speak for so long. */
+const DOUBT_MS = 12_000;
 /** A machine that is off says nothing at all: a connect is given up after this. */
 const CONNECT_MS = 15_000;
 
@@ -91,14 +93,21 @@ interface Waiting {
 export class Connection {
   readonly #in: ConnectionInput;
   #socket: Socket | undefined;
+  /** Dialled while the other is silent, which may only be slow: the first that answers stays. */
+  #spare: Socket | undefined;
   #access: Access | undefined;
   #password: string | undefined;
   #state: RelayState = 'connecting';
   #asked = 0;
   #tries = 0;
   #heardAt = 0;
+  #dialledAt = 0;
   #stopped = false;
-  readonly #open = new Map<number, Waiting>();
+  /** What waits for an answer, and on which connection: another has none to give. */
+  readonly #open = new Map<
+    number,
+    { readonly waiting: Waiting; readonly on: Socket | undefined }
+  >();
   readonly #queue: Waiting[] = [];
   #cancelRetry: (() => void) | undefined;
   #cancelRenew: (() => void) | undefined;
@@ -190,36 +199,107 @@ export class Connection {
   #connect(): void {
     this.#cancelRetry?.();
     this.#cancelRetry = undefined;
+    this.#socket = this.#dial();
+    this.#heardAt = this.#in.host.now();
+    this.#watchdog(CONNECT_MS);
+  }
+
+  #dial(): Socket {
     const socket = this.#in.host.connect(`${this.#in.address.replace(/^http/, 'ws')}/ws`);
     socket.binaryType = 'arraybuffer';
-    this.#socket = socket;
-    this.#heardAt = this.#in.host.now();
+    this.#dialledAt = this.#in.host.now();
     const mine = (): boolean => this.#socket === socket;
+    const spare = (): boolean => this.#spare === socket;
     // Both at once: on a slow line each is a trip around the world.
     const token = this.token();
     token.catch((error: unknown) => {
       if (mine()) this.#lose(problemOf(error));
+      else if (spare()) this.#dropSpare();
     });
     socket.onopen = () => {
       void token.then(
         () => {
-          if (mine()) this.#hello();
+          if (mine() || spare()) this.#hello(socket);
         },
         () => undefined,
       );
     };
     socket.onmessage = (event) => {
-      if (mine()) this.#hear(event.data);
+      if (mine()) this.#hear(event.data, socket);
+      else if (spare()) this.#hearBeside(event.data, socket);
     };
     socket.onclose = ({ code }) => {
-      if (!mine()) return;
+      if (!mine() && !spare()) return;
       if (code === CLOSED_FOR_TOKEN) this.#access = undefined;
-      this.#lose();
+      // The other may still speak, unless there is no way for it either.
+      if (!this.#in.host.online()) this.#lose();
+      else if (spare()) this.#dropSpare();
+      else if (this.#spare !== undefined && this.#access !== undefined) this.#goOnWith(this.#spare);
+      else this.#lose();
     };
-    this.#watchdog(CONNECT_MS);
+    return socket;
   }
 
-  #hello(): void {
+  /** The other one is in and this one still silent. */
+  #change(socket: Socket): void {
+    this.#spare = undefined;
+    this.#become('connecting');
+    this.#drop();
+    this.#socket = socket;
+    this.#heardAt = this.#in.host.now();
+  }
+
+  /** The first is gone while the second signs in: that one is all there is, until its time is up. */
+  #goOnWith(spare: Socket): void {
+    const gone = this.#socket;
+    this.#spare = undefined;
+    this.#socket = spare;
+    // Its own time runs: whoever comes back to the tab does not begin it anew, and it gets no more.
+    this.#heardAt = this.#dialledAt;
+    this.#cancelRenew?.();
+    this.#cancelRenew = undefined;
+    this.#become('connecting');
+    this.#leave(gone);
+  }
+
+  #dropSpare(): void {
+    const spare = this.#spare;
+    this.#spare = undefined;
+    this.#leave(spare);
+  }
+
+  /** Closed, and whoever waits for an answer on it is told. */
+  #leave(socket: Socket | undefined): void {
+    if (socket === undefined) return;
+    socket.close();
+    for (const [id, { waiting, on }] of [...this.#open]) {
+      if (on !== socket) continue;
+      this.#open.delete(id);
+      // The hello has no caller; what became of it is said by the state.
+      if (waiting.name !== 'hello') this.#refuse(waiting, 'interrupted');
+    }
+  }
+
+  /** One beside another that is silent takes its place only when it is in; that one goes on. */
+  #hello(socket: Socket): void {
+    const beside = (): boolean => this.#spare === socket;
+    this.#greet(
+      socket,
+      (snapshot) => {
+        const why = this.#in.admits(snapshot.relay);
+        if (why !== undefined) return beside() ? this.#dropSpare() : this.#turnedAway(why);
+        if (beside()) this.#change(socket);
+        this.#welcome(snapshot);
+      },
+      (error) => (beside() ? this.#dropSpare() : this.#turnedAway(problemOf(error))),
+    );
+  }
+
+  #greet(
+    socket: Socket,
+    resolve: (snapshot: Snapshot) => void,
+    reject: (error: Error) => void,
+  ): void {
     const access = this.#access;
     if (access === undefined) return;
     const input: Input<'hello'> = {
@@ -228,16 +308,7 @@ export class Connection {
       notify: access.notify,
       ...(this.#password === undefined ? {} : { password: this.#password }),
     };
-    this.#send({
-      name: 'hello',
-      input,
-      resolve: ((snapshot: Snapshot) => {
-        const why = this.#in.admits(snapshot.relay);
-        if (why === undefined) this.#welcome(snapshot);
-        else this.#turnedAway(why);
-      }) as (out: never) => void,
-      reject: (error) => this.#turnedAway(problemOf(error)),
-    });
+    this.#send({ name: 'hello', input, resolve: resolve as (out: never) => void, reject }, socket);
   }
 
   #welcome(snapshot: Snapshot): void {
@@ -271,14 +342,15 @@ export class Connection {
     }
   }
 
-  #send(waiting: Waiting): void {
+  #send(waiting: Waiting, socket = this.#socket): void {
     this.#asked += 1;
-    this.#open.set(this.#asked, waiting);
-    this.#socket?.send(JSON.stringify({ ...waiting.input, id: this.#asked, t: waiting.name }));
+    this.#open.set(this.#asked, { waiting, on: socket });
+    socket?.send(JSON.stringify({ ...waiting.input, id: this.#asked, t: waiting.name }));
   }
 
-  #hear(data: unknown): void {
+  #hear(data: unknown, socket: Socket): void {
     this.#heardAt = this.#in.host.now();
+    this.#dropSpare();
     if (data instanceof ArrayBuffer) {
       const frame = readTermFrame(new Uint8Array(data));
       if (frame !== null && this.online) this.#in.on.term(frame.term, frame.data);
@@ -291,8 +363,19 @@ export class Connection {
       if (this.online) this.#in.on.push(frame.push);
       return;
     }
-    const waiting = this.#open.get(frame.re);
-    if (waiting === undefined) return;
+    this.#settle(frame, socket);
+  }
+
+  /** Of the one beside it nothing counts but the answer to its hello. */
+  #hearBeside(data: unknown, socket: Socket): void {
+    const frame = data instanceof ArrayBuffer ? undefined : readFrame(String(data));
+    if (frame?.is === 'answer') this.#settle(frame, socket);
+  }
+
+  #settle(frame: Extract<Frame, { is: 'answer' }>, socket: Socket): void {
+    const asked = this.#open.get(frame.re);
+    if (asked?.on !== socket) return;
+    const { waiting } = asked;
     this.#open.delete(frame.re);
     if (!frame.ok) {
       waiting.reject(relayError(frame.why ?? this.#in.words('bad_answer')));
@@ -322,15 +405,10 @@ export class Connection {
     this.#cancelRetry = undefined;
     this.#cancelRenew = undefined;
     this.#cancelProbe = undefined;
+    this.#dropSpare();
     const socket = this.#socket;
     this.#socket = undefined;
-    socket?.close();
-    const open = [...this.#open.values()];
-    this.#open.clear();
-    for (const waiting of open) {
-      // The hello has no caller; what became of it is said by the state.
-      if (waiting.name !== 'hello') this.#refuse(waiting, 'interrupted');
-    }
+    this.#leave(socket);
   }
 
   #renewLater(): void {
@@ -364,8 +442,11 @@ export class Connection {
 
   #probe(ms: number): void {
     const token = this.#access?.token;
-    if (token === undefined) return;
-    this.#watchdog(ms);
+    if (token === undefined || this.#spare !== undefined) return;
+    this.#watchdog(ms, () => {
+      this.#spare = this.#dial();
+      this.#watchdog(DOUBT_MS);
+    });
     void this.call('renew', { token }).then(
       () => {
         this.#cancelProbe?.();
@@ -375,13 +456,13 @@ export class Connection {
     );
   }
 
-  #watchdog(ms: number): void {
+  #watchdog(ms: number, silent = (): void => this.#lose()): void {
     this.#cancelProbe?.();
     const since = this.#in.host.now();
     this.#cancelProbe = this.#in.host.later(() => {
       // Slow and alive: the answer waits behind what a terminal writes.
-      if (this.#heardAt > since) this.#watchdog(ms);
-      else this.#lose();
+      if (this.#heardAt > since) this.#watchdog(ms, silent);
+      else silent();
     }, ms);
   }
 }

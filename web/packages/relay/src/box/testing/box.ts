@@ -5,6 +5,7 @@ import { refuse } from '../../problem';
 import type { Notes } from '../port';
 import { type Probe, startProbe, TOO_LOUD } from '../probe';
 import { Sessions } from '../sessions';
+import { quote } from '../ssh/command';
 import { testLine } from './line';
 import fakeLol from './lol.sh' with { type: 'text' };
 import { type Sshd, type SshdOptions, startSshd } from './sshd';
@@ -129,3 +130,7 @@ export const startBox = async (
   Object.assign(box, { sessions: await watch() });
   return box;
 };
+
+/** Types a line into a shell, as somebody does. */
+export const type = (box: TestBox, id: string, line: string): Promise<string> =>
+  box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} ${quote(line)} Enter`);

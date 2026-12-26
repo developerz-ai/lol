@@ -1,4 +1,5 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { advanceClock } from '@ultimat3/testing';
 import { furnish, online, startHost, step, type TestHost } from './testing/host';
 import { closeLeft, startSshd } from './testing/sshd';
 
@@ -137,6 +138,48 @@ test('a lol that is too old starts nothing, and is tried again until the new one
   expect((await it.host.start({ dir: '~', kind: 'shell' })).state).toBe('idle');
   await sshd.write('lol-new', '1.10.0');
   await it.until(() => step(it, 'lol')?.detail === 'lol 1.9.0 → 1.10.0');
+});
+
+test('lol there is brought up to date once a day, and one built by hand is left alone', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd);
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await online(it);
+  await sshd.write('lol-new', '10.0.0');
+  const comesBack = async (days: number): Promise<string | undefined> => {
+    const note = JSON.parse(it.kept.get('setup') ?? '{}');
+    // `github` is looked at after lol, each time: once it is told anew, lol's turn is over.
+    const steps = note.steps.map((each: { id: string }) =>
+      each.id === 'github' ? { id: 'github', state: 'skipped', detail: 'before' } : each,
+    );
+    it.kept.set('setup', JSON.stringify({ steps, lolAt: note.lolAt - days * 24 * 3_600_000 }));
+    await using next = startHost(sshd, { kept: it.kept });
+    next.key = it.key;
+    next.host.open();
+    await next.until(() => step(next, 'github')?.detail !== 'before');
+    return step(next, 'lol')?.detail;
+  };
+  await it.host.close();
+  expect(await comesBack(0.9)).toBe('lol 9.9.9');
+  expect(await comesBack(0.2)).toBe('lol 9.9.9 → 10.0.0');
+  await sshd.write('lol-version', '10.0.0-dev');
+  await sshd.write('lol-new', '11.0.0');
+  expect(await comesBack(1)).toBe('lol 10.0.0-dev');
+});
+
+test('a server that stays connected gets the new lol as well', async () => {
+  await using sshd = await startSshd();
+  await furnish(sshd);
+  await using it = startHost(sshd, { lolEachMs: 1500 });
+  sshd.accept.add(it.key.publicKey);
+  it.host.open();
+  await it.until(() => step(it, 'lol')?.detail === 'lol 9.9.9');
+  await sshd.write('lol-new', '10.0.0');
+  advanceClock(1500);
+  await it.until(() => step(it, 'lol')?.detail === 'lol 9.9.9 → 10.0.0');
+  expect(it.boxes.filter(({ state }) => state === 'offline')).toEqual([]);
 });
 
 test('gh is signed in with a code, and a code nobody types is a failed step', async () => {

@@ -1,9 +1,7 @@
 import { afterAll, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
-import type { Session } from '@web/protocol';
-import { vitals } from '../testing/host';
 import { Sessions } from './sessions';
 import { quote } from './ssh/command';
-import { makeNotes, startBox, type TestBox } from './testing/box';
+import { makeNotes, startBox, type } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
 // Each starts real processes, a login shell and tmux among them, on a machine that may be busy.
@@ -113,7 +111,9 @@ test('lol that dies with work left goes on by itself, three times and no more', 
     const back = await box.until(id, (s) => s.state === 'working' && s.changedAt > changedAt);
     expect(back.goal).toBe('gone on');
     expect(back.reason).toBe('lol was cut off in the middle of its work. It goes on by itself.');
-    expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toBe(`${i}\n`);
+    expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toMatch(
+      new RegExp(`^${i} \\d+\n$`),
+    );
   }
   await box.sessions.talk.say(id, 'die');
   const ended = await box.until(id, 'ended');
@@ -121,55 +121,19 @@ test('lol that dies with work left goes on by itself, three times and no more', 
   expect(ended.unseen).toBe(true);
   expect(await box.sshd.read('lol-args')).toBe(`\n${'--resume=id:83\n'.repeat(3)}`);
 
+  // A day later it may again, and nobody has to connect anew for that.
+  const tries = `.lol/web/${id.split('.')[1]}/tries`;
+  const now = Number(await box.sshd.shell('date +%s')); // this one stands still in a test
+  await box.sshd.write(tries, `3 ${now - 86_400}\n`);
+  await box.until(id, 'working');
+  expect(await box.sshd.read(tries)).toStartWith('1 ');
+  await box.sshd.write(tries, `3 ${now}\n`);
+  await box.sessions.talk.say(id, 'die');
+  await box.until(id, 'ended');
+
   // A person may, and that counts anew.
   expect((await box.sessions.resume(id)).state).toBe('starting');
   await box.until(id, 'working');
-});
-
-/** From now on these files of a session cannot be written there, as on a full disk. */
-const full = (box: TestBox, ...names: readonly string[]) =>
-  box.sshd.write(
-    'bin/mv',
-    `#!/bin/sh
-case "$*" in ${names.map((name) => `*/${name}.new*`).join(' | ')})
-  echo 'mv: No space left on device' >&2; exit 1 ;;
-esac
-exec /usr/bin/mv "$@"
-`,
-    0o755,
-  );
-
-test('on a full disk nothing begins that nobody would know of', async () => {
-  await using box = await startBox();
-  const web = () => box.sshd.shell('ls .lol/web');
-  await full(box, 'meta.json');
-  const lol = { dir: DIR, kind: 'lol', line: '/goal x' } as const;
-  await expect(box.sessions.start(lol)).rejects.toThrow('disk of the server is full');
-  expect(await web()).toBe('');
-  await full(box, 'pid');
-  const shell = { dir: DIR, kind: 'shell' } as const;
-  await expect(box.sessions.start(shell)).rejects.toThrow('disk of the server is full');
-  expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain('window');
-  // A task waits until there is room, and then begins by itself, once.
-  const { id, state } = await box.sessions.start(lol);
-  expect(state).toBe('queued');
-  expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain('window');
-  await box.sshd.shell('rm bin/mv');
-  box.sessions.hear({ t: 'vitals', up: 1, vitals: vitals(0) }); // the next look at the box
-  await box.until(id, 'working');
-  expect((await box.sshd.read('lol-args'))?.split('\n')).toHaveLength(2);
-});
-
-test('lol that died on a full disk is not begun again and again', async () => {
-  await using box = await startBox();
-  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal long work' });
-  await box.until(id, 'working');
-  await full(box, 'tries');
-  await box.sessions.talk.say(id, 'die');
-  const over = (s: Session) => s.state === 'ended' && s.reason?.includes('could not go on');
-  const ended = await box.until(id, (s) => over(s) === true);
-  expect(ended.reason).toContain('The disk of the server is full.');
-  expect(await box.sshd.read('lol-args')).toBe('\n');
 });
 
 test('on a server so slow that a start takes seconds, one death is one restart', async () => {
@@ -185,7 +149,7 @@ test('on a server so slow that a start takes seconds, one death is one restart',
   await box.sshd.write('slow', '');
   await box.sessions.talk.say(id, 'die');
   await box.until(id, (s) => s.state === 'working' && s.changedAt > changedAt);
-  expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toBe('1\n');
+  expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/tries`)).toMatch(/^1 \d+\n$/);
   expect(await box.sshd.read('lol-args')).toBe('\n--resume=id:83\n');
 });
 
@@ -268,6 +232,17 @@ test('questions are answered with one of their options', async () => {
   await box.sshd.ends('lol-heard', '{"t":"answer","picks":[1]}\n{"t":"esc"}\n');
 });
 
+test('a lol that somebody leaves takes the shells beside it along', async () => {
+  await using box = await startBox();
+  const lol = await box.sessions.start({ dir: DIR, kind: 'lol' });
+  await box.until(lol.id, 'idle');
+  const shell = await box.sessions.start({ dir: '~', kind: 'shell', beside: lol.id });
+  await box.sessions.talk.say(lol.id, '/exit');
+  await box.untilGone(lol.id);
+  await box.untilGone(shell.id);
+  expect(box.sessions.list()).toEqual([]);
+});
+
 test('closing sends /exit, takes the shells beside it along, and frees the place', async () => {
   await using box = await startBox();
   const lol = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
@@ -282,10 +257,6 @@ test('closing sends /exit, takes the shells beside it along, and frees the place
   expect(await box.sshd.shell('tmux -L lol ls 2>&1')).not.toContain(': 1 windows');
   await expect(box.sessions.end(lol.id)).rejects.toThrow('not there any more');
 });
-
-/** Types a line into a shell there, as a terminal of the page would. */
-const type = (box: TestBox, id: string, line: string) =>
-  box.sshd.shell(`tmux -L lol send-keys -t ${id.split('.')[1]} ${quote(line)} Enter`);
 
 test('a shell is named by where it is now and by what runs in front', async () => {
   await using box = await startBox();

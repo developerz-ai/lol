@@ -37,7 +37,7 @@ A piece of your ssh config works too. The relay signs in with an SSH key it made
 |---|---|
 | Tools | installs what is missing of tmux, git, curl, ripgrep and gh |
 | Memory | a swap file of 2 to 8 GB where there is no swap, and earlyoom, which ends the program that eats the memory before the server hangs |
-| lol | installs or updates it |
+| lol | installs it, and keeps it up to date: it looks once a day |
 | Providers | writes your providers into `~/.lol/config.toml`, between two marks. What you wrote there yourself stays, and wins over an entry of the same name from here |
 | GitHub | signs `gh` in: as on another server of yours, or with a code you type at GitHub |
 | Folder for work | `~/workspace` |
@@ -91,7 +91,7 @@ Open the page and add it to the home screen. In Settings, under **This device**,
 | a disk is over 90 % full | says so on top. The button frees the caches of apt, npm, Bun, pnpm, pip, uv, cargo, Go and ccache, Docker's build cache unused for a week and images without a name, older test browsers, old system logs and crash dumps. Nothing goes before you press it, and never a file of a repository, a volume or an image with a name |
 | memory or load stays high | tells you |
 | memory runs out | ends the task that took it, not the server, and says which program that was and when. One that reached a limit of its own is told as that: the server is not full then |
-| the server restarts | starts unfinished tasks again, at most three times each |
+| the server restarts | starts unfinished tasks again, at most three times a day each, and opens your terminals again in the folders they were in. The programs that ran in them are not started again |
 
 ## Behind an ingress
 If something else already answers on 443, let it do the TLS:

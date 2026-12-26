@@ -9,6 +9,8 @@ export interface TestFront<T> extends AsyncDisposable {
   released(): Promise<void>;
   /** From now on nothing goes through, and nobody is told. */
   stand(): void;
+  /** From now on it hangs up on whoever speaks, as a server does that is starting up. */
+  cut(): void;
 }
 
 export const frontOf = async <T extends { readonly port: number }>(
@@ -17,11 +19,15 @@ export const frontOf = async <T extends { readonly port: number }>(
   const open = new Set<Socket>();
   const others = new Set<Socket>();
   let stands = false;
+  let cuts = false;
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     const other = connect(sshd.port, '127.0.0.1');
     others.add(other);
     open.add(socket);
-    socket.on('data', (bytes) => stands || other.write(bytes));
+    socket.on('data', (bytes) => {
+      if (cuts) socket.destroy();
+      else if (!stands) other.write(bytes);
+    });
     other.on('data', (bytes) => stands || socket.write(bytes));
     for (const each of [socket, other]) each.on('error', () => undefined);
     other.on('close', () => others.delete(other));
@@ -42,6 +48,9 @@ export const frontOf = async <T extends { readonly port: number }>(
     },
     stand: () => {
       stands = true;
+    },
+    cut: () => {
+      cuts = true;
     },
     [Symbol.asyncDispose]: async () => {
       for (const socket of [...open, ...others]) socket.destroy();

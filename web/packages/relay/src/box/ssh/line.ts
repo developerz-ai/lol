@@ -16,6 +16,11 @@ const MAX_TRUNKS = 6;
 const MAX_OUTPUT = 256 * 1024;
 /** After a box was let go for talking too much, the pauses begin here. */
 const LOUD_TRIES = 4;
+/** A server that cuts the sign-in may be starting up. Each such try can count as a failure there. */
+const CUT_TRIES = 4;
+/** Nobody signs in at a server that is away, so it may be asked this often while somebody looks. */
+const LOOKED_AT_S = 20;
+const AWAY = new Set(['no_ssh', 'timeout', 'unreachable']);
 /** What of a script's complaints is worth more than its cost. */
 const MAX_WORDS = 4000;
 const RUN_TIMEOUT_MS = 30_000;
@@ -120,6 +125,8 @@ export class Line {
   #turn = 0;
   readonly #leashed = new Set<ClientChannel>();
   #expected = false;
+  /** While it waits to ask a server that is away: asks now. */
+  #hurry: (() => void) | null = null;
 
   constructor(target: LineTarget, events: LineEvents, options: LineOptions = {}) {
     this.#target = target;
@@ -157,6 +164,7 @@ export class Line {
   #drop(): void {
     this.#turn += 1;
     clearTimeout(this.#retry);
+    this.#hurry = null;
     clearInterval(this.#still);
     const trunks = this.#trunks;
     this.#trunks = [];
@@ -211,8 +219,9 @@ export class Line {
       if (accepted !== undefined) this.#target.pin(accepted);
       // A person waits for this one: they try again, not we.
       const ends = refused || given.password !== undefined || given.accept !== undefined;
+      if (why.code === 'cut') this.#tries = Math.max(this.#tries, CUT_TRIES);
       this.#events.down(why, ends);
-      if (!ends && turn === this.#turn) this.#again(turn);
+      if (!ends && turn === this.#turn) this.#again(turn, AWAY.has(why.code));
       return;
     }
     const { hostKey, by } = dialed.opened;
@@ -226,10 +235,17 @@ export class Line {
     this.#events.up(by);
   }
 
-  #again(turn: number): void {
+  #again(turn: number, away = false): void {
     const pause = this.#pauses[Math.min(this.#tries, this.#pauses.length - 1)] ?? 60;
     this.#tries += 1;
-    this.#retry = setTimeout(() => void this.#connect(turn), pause * 1000);
+    const go = (): void => {
+      clearTimeout(this.#retry);
+      this.#hurry = null;
+      void this.#connect(turn);
+    };
+    this.#hurry = away ? go : null;
+    const most = away && this.#expected ? LOOKED_AT_S : pause;
+    this.#retry = setTimeout(go, Math.min(pause, most) * 1000);
   }
 
   /** One that drops again at once is a server in trouble: the pauses go on growing. */
@@ -257,7 +273,9 @@ export class Line {
 
   /** While somebody may ask something of the box, the next thing they do finds a channel open. */
   expect(on: boolean): void {
+    const comes = on && !this.#expected;
     this.#expected = on;
+    if (comes) this.#hurry?.();
     this.#trunks[0]?.keepOneAhead(on);
   }
 
