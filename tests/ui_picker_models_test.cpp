@@ -392,7 +392,7 @@ TEST_CASE("ui model list: it takes the room the window has", "[ui]") {
     const auto drawn = [&](std::size_t height) {
         test::VtSink sink{height, 100};
         Screen screen{sink, {.size = {.rows = height, .cols = 100}, .style = {}, .sync = false}};
-        REQUIRE(screen.open(1));
+        REQUIRE(screen.open());
         test::ScriptedKeys keys{{{}, {key(KeyKind::enter)}}};
         Picker picker{"/model · model", ModelList{all, router_sources()}};
         const auto picked = run_picker(screen, keys, picker, Style{});

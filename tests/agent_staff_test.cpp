@@ -611,6 +611,9 @@ TEST_CASE("staff: a version said apart from the family's name is still the user'
     // Failure first: each of these ran on the newest instead.
     CHECK(Talk({"use deepseek flash 1017"}).means("deepseek/deepseek-v4.1-flash-1017") ==
           "or/deepseek/deepseek-v4.1-flash-1017");
+    // Failure first: "no model matches", and the run began with an error.
+    CHECK(Talk({"do work with ds 1214 and plan opus 5.6"}).means("ds 1214") ==
+          "or/deepseek/deepseek-v4.1-flash-1214");
     CHECK(Talk({"opus version 5, not the newest"}).means("claude-opus-5") ==
           "or/anthropic/claude-opus-5");
     CHECK(Talk({"the old sonnet, 5"}).means("claude-sonnet-5") == "or/anthropic/claude-sonnet-5");

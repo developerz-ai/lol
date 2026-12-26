@@ -247,10 +247,6 @@ long rows_hook(const char* input, long rows, long row, long col, void* arg) {
     return rows;
 }
 
-void cursor_hook(long row, long /*col*/, void* arg) {
-    static_cast<Repl*>(arg)->on_cursor(static_cast<std::size_t>(row));
-}
-
 ic_key_action_t key_hook(long key, const char* input, void* arg) {
     auto* repl = static_cast<Repl*>(arg);
     const auto action = repl->on_key(key, input, std::chrono::steady_clock::now());
@@ -318,7 +314,6 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
     ic_set_key_handler(&key_hook, repl.get());
     ic_set_paste_handler(&paste_hook, repl.get());
     ic_set_rows_handler(&rows_hook, repl.get());
-    ic_set_cursor_handler(&cursor_hook, repl.get());
     if (repl->options_.wake >= 0) {
         ic_set_wake_handler(repl->options_.wake, &wake_hook, repl.get());
     }
@@ -331,7 +326,6 @@ Repl::create(Screen& screen, ReplHandler& handler, Pastes& pastes, ReplOptions o
 
 Repl::~Repl() {
     ic_set_wake_handler(-1, nullptr, nullptr);
-    ic_set_cursor_handler(nullptr, nullptr);
     ic_set_rows_handler(nullptr, nullptr);
     ic_set_paste_handler(nullptr, nullptr);
     ic_set_key_handler(nullptr, nullptr);
@@ -383,10 +377,6 @@ void Repl::on_drawn(std::size_t rows, Cell cursor) {
         const std::scoped_lock lock{mutex_};
         screen_error_ = std::move(r.error());
     }
-}
-
-void Repl::on_cursor(std::size_t row) {
-    screen_.cursor_at(row);
 }
 
 bool Repl::on_wake() {

@@ -171,7 +171,7 @@ TEST_CASE("ui repl: nobody writes between the editor's last redraw and the end o
                              EchoHandler handler{screen};
                              Pastes pastes;
                              auto repl = Repl::create(screen, handler, pastes, {.color = false});
-                             if (!repl || !screen.open(1)) {
+                             if (!repl || !screen.open()) {
                                  return 100;
                              }
                              int nth = 0;
@@ -206,7 +206,7 @@ TEST_CASE("ui repl: typing while busy queues; Esc interrupts; keys reach the app
             FdSink out{STDOUT_FILENO};
             Screen screen{out,
                           {.size = terminal_size(STDIN_FILENO).value_or(Size{}), .style = Style{}}};
-            if (!screen.open(1)) {
+            if (!screen.open()) {
                 return 10;
             }
             EchoHandler handler{screen};
