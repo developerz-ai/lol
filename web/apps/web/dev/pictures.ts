@@ -11,10 +11,12 @@ import {
   INK,
   MARK_BOX,
   type MarkColours,
+  MOUTH,
   markShapes,
   ON_DARK,
   ON_LIGHT,
   PAPER,
+  scaled,
   TAB,
   tile,
 } from '../shared/mark';
@@ -40,7 +42,7 @@ export interface Drawing {
 }
 
 const logo = (colours: MarkColours): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MARK_BOX}" role="img" aria-label="lol"><title>lol</title>${markShapes(colours)}</svg>`;
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MARK_BOX}" role="img" aria-label="lol"><title>lol</title>${markShapes(colours, MOUTH)}</svg>`;
 
 export const vectors = (): readonly TextFile[] => [
   { file: join(ASSETS, 'favicon.svg'), text: `${tile(TAB)}\n` },
@@ -64,23 +66,28 @@ const TAB_SIZES = [16, 32, 48] as const;
 export const tabs = (): readonly Drawing[] =>
   TAB_SIZES.map((size) => square(`favicon ${size}`, size, tile(TAB)));
 
-const icon = { ground: INK, colours: ON_DARK } as const;
+const icon = { ground: INK, colours: ON_DARK, mouth: MOUTH } as const;
 /** Android paints it in the colours of the phone: only its shape counts, and the mouth is a hole. */
 const shapeOnly = (): string =>
-  tile({ ...icon, ground: 'none', scale: MASKED, colours: { ...ON_DARK, face: PAPER, mouth: INK } })
+  tile({
+    ...icon,
+    ground: 'none',
+    place: scaled(MASKED),
+    colours: { ...ON_DARK, face: PAPER, mouth: INK },
+  })
     .replace('<g transform', '<mask id="m"><g transform')
     .replace('</svg>', `</mask><rect width="16" height="16" fill="${PAPER}" mask="url(#m)"/></svg>`)
     .replaceAll(`fill="${INK}"`, 'fill="#000"');
 
 export const icons = (): readonly Drawing[] => [
   // Cut by iOS, so it goes to the edge: the framework makes the apple-touch-icons from it.
-  square(join(SITE, 'icon.png'), 1024, tile({ ...icon, corner: 0, scale: ICON })),
+  square(join(SITE, 'icon.png'), 1024, tile({ ...icon, corner: 0, place: scaled(ICON) })),
   ...[192, 512].flatMap((size) => [
-    square(join(ASSETS, `icon-${size}.png`), size, tile({ ...icon, scale: ICON })),
+    square(join(ASSETS, `icon-${size}.png`), size, tile({ ...icon, place: scaled(ICON) })),
     square(
       join(ASSETS, `icon-maskable-${size}.png`),
       size,
-      tile({ ...icon, corner: 0, scale: MASKED }),
+      tile({ ...icon, corner: 0, place: scaled(MASKED) }),
     ),
   ]),
   square(join(ASSETS, 'icon-mono-512.png'), 512, shapeOnly()),

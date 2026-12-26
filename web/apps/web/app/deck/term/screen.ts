@@ -29,6 +29,7 @@ export interface ScreenHost {
   readonly theme: () => ITheme;
   readonly font: string;
   readonly copy: (text: string) => void;
+  /** Whatever a program called a link: it may be no web page. */
   readonly visit: (link: string) => void;
   readonly later: (fn: () => void, ms: number) => () => void;
   /** Calls `tick` once a frame until the returned function is called. */
@@ -63,8 +64,6 @@ export interface Screen extends Paper {
 const ADVANCE = 0.6;
 const SCROLLBACK = 10_000;
 
-const safeLink = (link: string): boolean => /^https?:\/\//i.test(link);
-
 /**
  * OSC 52, what a program on the box asks to be copied: `c;<base64>`. Asking back gets nothing.
  * Without the signs nobody sees: it is pasted anywhere, also into a shell of one's own.
@@ -92,7 +91,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     fontFamily: host.font,
     fontSize: fontFor(0, ADVANCE, host.hand),
     lineHeight: 1.2,
-    linkHandler: { activate: (_event, link) => safeLink(link) && host.visit(link) },
+    linkHandler: { activate: (_event, link) => host.visit(link) },
     minimumContrastRatio: CONTRAST,
     scrollback: SCROLLBACK,
     theme: host.theme(),

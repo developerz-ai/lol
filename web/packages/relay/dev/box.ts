@@ -276,6 +276,8 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     this.queue();
   }
 
+  expect(): void {} // nothing here is far away
+
   watch(on: boolean): void {
     if (this.state === 'online') this.beat(on);
   }

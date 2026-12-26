@@ -74,7 +74,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
           </span>
         </div>
         <Menu
-          label={t('setup.relay.menu', { name: props.relay.name })}
+          label={t('setup.server.menu', { name: props.relay.name })}
           items={[
             { label: t('setup.relay.rename'), onSelect: () => setOver('rename') },
             { label: t('setup.relay.leave'), danger: true, onSelect: () => setOver('leave') },
@@ -104,7 +104,7 @@ function Relay(props: { readonly relay: RelayLink }): JSX.Element {
       <Show when={online()}>
         <div>
           <Button small onClick={() => nav.open({ name: 'add-box', relay: props.relay.id })}>
-            {t('setup.server.add')}
+            {t('deck.addServer')}
           </Button>
         </div>
       </Show>
@@ -147,13 +147,13 @@ function Rename(props: { readonly relay: RelayLink; readonly onClose: () => void
       onClose={props.onClose}
       footer={
         <Button kind="primary" busy={busy()} onClick={() => void save()}>
-          {t('setup.relay.save')}
+          {t('deck.edit.save')}
         </Button>
       }
     >
       <TextField
         autofocus
-        label={t('setup.relay.name')}
+        label={t('deck.edit.name')}
         value={name()}
         placeholder={hostOf(props.relay.address)}
         onInput={setName}
@@ -178,7 +178,7 @@ function Server(props: {
     void deck.call(props.box.id, 'box.edit', { box: props.box.id, order }).catch(toast.fail);
   const remove = () => deck.call(props.box.id, 'box.remove', { box: props.box.id });
   const items = (): readonly MenuItem[] => [
-    { label: t('setup.server.edit'), onSelect: () => setOver('edit') },
+    { label: t('deck.edit.title'), onSelect: () => setOver('edit') },
     {
       label: t('setup.server.up'),
       disabled: props.at === 0,

@@ -21,6 +21,7 @@ It looks whether the ports are free, puts Docker there when there is none, start
 | change the password | `curl … \| RELAY_PASSWORD=<new> sh`. Members who are in stay in |
 | see who is in | `docker exec lol-relay relay members` |
 | take somebody out | `docker exec lol-relay relay remove <github login>`, or the `gh:…` that `relay members` shows, when two have the same login. Their keys and servers go from the relay, their page and connections close within a second, and the key the relay made for them goes from the servers it can reach. Change the password too |
+| see why a connection is bad | `docker logs lol-relay`: a line when a server is lost, with the reason and how long it had been there, and when it is back; one when a page's connection breaks (a page that is closed is no news) |
 | back up | `docker exec lol-relay relay backup /data/copy.db`, then copy that file and `/data/secret` |
 | remove it | `curl … \| sh -s -- --uninstall`. It also closes the ports it opened in ufw; a rule that was there before stays. The data stays in the volume: `docker volume rm lol-relay` deletes it |
 

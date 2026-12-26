@@ -11,6 +11,7 @@ import { ProviderDesk, type ProviderDeskParts } from './providers/desk';
 import type { Dial } from './reach';
 import type { MemberStore } from './store/member-store';
 import type { Uploads } from './uploads';
+import { span, wayOf } from './ways';
 
 export interface MemberParts {
   readonly ssh: Ssh;
@@ -27,6 +28,8 @@ const DEFAULT_LIMIT = 2;
 /** What their pages may send: the largest paste twice, then far more than anybody types. */
 const SENT_AT_ONCE = 2 * 1024 * 1024;
 const SENT_A_SECOND = 256 * 1024;
+/** Closed, reloaded, or gone elsewhere: what a browser says of a page that nobody lost. */
+const LEFT: ReadonlySet<number> = new Set([1000, 1001, 1005]);
 /** A box that hangs does not hold up a new key, or a goodbye. */
 const DISTRUST_WITHIN = 5_000;
 
@@ -94,9 +97,12 @@ export class Member {
       githubToken: () => this.githubToken(id),
     };
     const isMine = () => this.hosts.get(id) === host;
+    const { log, providers } = this.parts;
+    const way = wayOf(() => this.me.login, log, providers.now);
     const host: BoxHost = this.parts.ssh.host(env, {
       box: (box) => {
         if (!isMine()) return; // a last word of one that was removed
+        way(box);
         for (const page of this.pages) page.drop(`vitals:${id}`);
         this.push(`box:${id}`, { t: 'box', box });
       },
@@ -113,6 +119,7 @@ export class Member {
       },
     });
     this.hosts.set(id, host);
+    host.expect(this.pages.any);
     this.pasts.set(id, new History());
     return host;
   }
@@ -161,9 +168,15 @@ export class Member {
 
   connect(page: Page): void {
     this.pages.add(page);
+    this.rewatch();
   }
 
-  disconnect(page: Page): void {
+  /** `code`: of the socket; anything but a page that was left is a connection that broke. */
+  disconnect(page: Page, code?: number): void {
+    if (code !== undefined && !LEFT.has(code)) {
+      const lasted = span(this.parts.providers.now() - page.since);
+      this.parts.log(`${this.me.login}: a page was lost after ${lasted} (${code})`);
+    }
     page.end();
     this.pages.delete(page);
     this.rewatch();
@@ -271,9 +284,10 @@ export class Member {
     await host.close();
   }
 
-  /** A box is watched while any page watches it. */
+  /** A box is watched while any page watches it, and ready for one while any is open. */
   rewatch(): void {
     for (const [id, host] of this.hosts) {
+      host.expect(this.pages.any);
       const on = [...this.pages].some((page) => page.watching.has(id));
       if (on === this.watched.has(id)) continue;
       if (on) this.watched.add(id);

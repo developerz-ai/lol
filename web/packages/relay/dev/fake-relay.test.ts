@@ -217,7 +217,8 @@ test('terminals: a shell that answers, and the screen of a lol', async () => {
   await page.until(() => page.terms.get(screen.term)?.includes('You wrote') === true);
   await page.ask('term.close', { term: screen.term });
   const external = world.sessions.find((one) => one.external)?.id ?? '';
-  expect((await page.refused('session.close', { session: external })).code).toBe('invalid');
+  await page.ask('session.close', { session: external });
+  await page.until(() => page.of('session.gone').some((each) => each.session === external));
 });
 
 test('a shell moves, runs what is in front, is split, and ends with a code', async () => {

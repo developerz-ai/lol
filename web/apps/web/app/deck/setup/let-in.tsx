@@ -83,7 +83,7 @@ export function LetIn(props: LetInProps): JSX.Element {
                 <KeyLine line={keyCommand(publicKey(), [props.box])} />
                 <div>
                   <Button busy={busy()} onClick={() => void reconnect({})}>
-                    {t('setup.box.again')}
+                    {t('deck.retry')}
                   </Button>
                 </div>
               </div>
@@ -106,8 +106,8 @@ export function LetIn(props: LetInProps): JSX.Element {
           </div>
           <Show when={sure()}>
             <Confirm
-              title={t('setup.box.strangerTitle', { name: props.box.name })}
-              action={t('setup.box.strangerTrust')}
+              title={t('deck.relay.sureTitle', { name: props.box.name })}
+              action={t('deck.relay.sure')}
               onConfirm={() =>
                 deck.call(props.box.id, 'box.reconnect', { box: props.box.id, accept: seen() })
               }

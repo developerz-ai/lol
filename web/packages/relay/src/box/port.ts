@@ -154,6 +154,8 @@ export interface BoxHost {
   edit(spec: BoxSpec): void;
   /** Vitals every 2 s while on, else slow. */
   watch(on: boolean): void;
+  /** While somebody may ask something of it a channel is open for that, so it has one way to go. */
+  expect(on: boolean): void;
   /** Every setup step again. */
   setup(): void;
   /** The providers changed: write them there, now or when it is back. */
@@ -183,7 +185,8 @@ export interface BoxHost {
   reset(session: string): Promise<void>;
   resume(session: string): Promise<Session>;
   seen(session: string): void;
-  end(session: string): Promise<void>;
+  /** `startedAt`: which one is meant, of those that are not ours. */
+  end(session: string, startedAt?: number): Promise<void>;
   /** From byte `from` on; unset: the last part of it. */
   follow(session: string, from: number | undefined, sink: EventSink): Promise<Follow>;
   earlier(

@@ -46,6 +46,10 @@ export class FakeTerminal {
     addon.activate?.(this);
     this.addons.push(addon);
   }
+  /** Opens a link that a program made: any words over any address (OSC 8). */
+  activate(link: string): void {
+    this.options.linkHandler?.activate(null as never, link, null as never);
+  }
   open(el: { ownerDocument?: Document }): void {
     el.ownerDocument?.createElement('style');
   }

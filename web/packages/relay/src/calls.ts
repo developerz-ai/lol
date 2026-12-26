@@ -143,8 +143,8 @@ export const calls: Handlers = {
     member.hostOf(session).seen(session);
     return null;
   },
-  'session.close': async ({ member }, { session }) => {
-    await member.hostOf(session).end(session);
+  'session.close': async ({ member }, { session, startedAt }) => {
+    await member.hostOf(session).end(session, startedAt);
     return null;
   },
 

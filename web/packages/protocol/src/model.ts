@@ -97,7 +97,11 @@ export type AlertKind = 'disk' | 'memory' | 'load' | 'oom';
 export interface Alert {
   readonly kind: AlertKind;
   readonly level: 'warn' | 'bad';
-  /** Percent for disk and memory, load per core for load, the killed program for oom. */
+  /**
+   * Percent for disk and memory, load per core for load, the killed program for oom: `bad` when the
+   * server was out of memory, `warn` when that program was at a ceiling of its own. Empty when the
+   * kernel's words cannot be read: then nobody knows which program it was, or why.
+   */
   readonly value: number | string;
   readonly at: Millis;
 }
@@ -200,7 +204,7 @@ export interface Session {
   readonly kind: SessionKind;
   /** Of a shell opened beside a lol: that session. */
   readonly beside: string | null;
-  /** A tmux session somebody else started on this box; it can be looked at, not closed. */
+  /** A tmux session that was not started from here: whoever closes it is asked. */
   readonly external: boolean;
   /** Of a shell: where it is now. */
   readonly dir: string;

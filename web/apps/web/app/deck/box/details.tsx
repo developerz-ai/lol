@@ -144,9 +144,9 @@ export function Facts(props: { readonly facts: BoxFacts; readonly limit: number 
       }),
     },
     { name: t('deck.facts.system'), value: `${props.facts.os} ${props.facts.arch}` },
-    { name: t('deck.facts.lol'), value: props.facts.lol ?? t('deck.facts.none') },
-    { name: t('deck.facts.github'), value: props.facts.gh ?? t('deck.facts.signedOut') },
-    { name: t('deck.facts.limit'), value: String(props.limit) },
+    { name: t('deck.step.lol'), value: props.facts.lol ?? t('deck.facts.none') },
+    { name: t('deck.step.github'), value: props.facts.gh ?? t('deck.facts.signedOut') },
+    { name: t('deck.edit.limit'), value: String(props.limit) },
   ];
   return (
     <section class={styles.part}>

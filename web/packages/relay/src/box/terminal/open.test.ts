@@ -74,6 +74,26 @@ test('a lost connection ends a terminal with its reason, a closed one without a 
   expect(closed.ends).toEqual([]);
 });
 
+test("one of the user's own tmux that is not there says that, and is not just over", async () => {
+  await using box = await startBox();
+  const [none, other] = [watch(), watch()];
+  await openTerminal(box.line, { name: 'work', ours: false }, 80, 24, none);
+  await none.over();
+  await box.sshd.shell('tmux new-session -d -s worker');
+  await openTerminal(box.line, { name: 'work', ours: false }, 80, 24, other);
+  await other.over();
+  const why = { code: 'not_found', message: 'This tmux session is not there any more.' };
+  expect([none.ends, other.ends]).toEqual([[{ why }], [{ why }]]);
+  // Left by its own key it goes on without us.
+  const left = watch();
+  const term = await openTerminal(box.line, { name: 'worker', ours: false }, 80, 24, left);
+  await left.shows('$');
+  term.write(encoder.encode('\x02d'));
+  await left.over();
+  expect(left.ends).toEqual([{}]);
+  expect(await box.sshd.shell(`tmux list-sessions -F '#{session_name}'`)).toBe('worker\n');
+});
+
 test('what is typed gets there, and what scrolled by before is in the scrollback', async () => {
   await using box = await startBox();
   const { target } = await shell(box);

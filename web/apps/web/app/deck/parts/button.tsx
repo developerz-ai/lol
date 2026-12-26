@@ -39,6 +39,8 @@ export interface LinkButtonProps extends Shared {
   readonly href: string;
   /** Another site, in a tab of its own. Anything but a web page is no link. */
   readonly away?: boolean | undefined;
+  /** Beside going there. */
+  readonly onClick?: (() => void) | undefined;
 }
 
 const LOOKS = {
@@ -110,6 +112,7 @@ export function LinkButton(props: LinkButtonProps): JSX.Element {
         fullWidth={props.wide}
         class={classOf(props)}
         iconStart={<Picture glyph={props.icon} />}
+        onClick={() => props.onClick?.()}
       >
         {props.children}
       </Link>

@@ -8,7 +8,9 @@
     "load": "Overloaded: load {load} per core",
     "memory": "Memory almost full: {free} left",
     "memoryPlain": "Memory almost full",
-    "oom": "{name} was ended: out of memory"
+    "oom": "{name} was ended {time} ago: the server was out of memory",
+    "oomOwn": "{name} was ended {time} ago: it reached its own memory limit",
+    "oomPlain": "A program was ended {time} ago: out of memory"
   },
   "back": "Back",
   "box": {
@@ -32,6 +34,7 @@
     "words": "Your servers and tasks go on. Load the page again; if it stays like this, look at Servers and open it from there."
   },
   "busy": "Working on it",
+  "cancel": "Cancel",
   "close": "Close",
   "copied": "Copied",
   "copy": "Copy",
@@ -51,9 +54,6 @@
   "facts": {
     "cores_one": "1 core, {ram}",
     "cores_other": "{count} cores, {ram}",
-    "github": "GitHub",
-    "limit": "Tasks at a time",
-    "lol": "lol",
     "machine": "Machine",
     "none": "not installed",
     "signedOut": "not signed in",
@@ -82,18 +82,18 @@
   "justNow": "just now",
   "keep": "Keep it",
   "keys": {
-    "close": "Close the terminal",
-    "down": "Split down",
     "grow": "Larger, smaller",
-    "home": "All servers",
     "move": "To the pane on that side",
     "panes": "Panes, also from inside a terminal",
-    "right": "Split to the right",
     "session": "The first nine tasks and terminals",
     "side": "Fold or show the sidebar",
     "title": "Keys"
   },
   "left": "{time} left",
+  "link": {
+    "open": "Open in a new tab",
+    "title": "Open {host}?"
+  },
   "meter": {
     "cpu": "cpu",
     "disk": "disk",
@@ -161,6 +161,7 @@
     "runs_one": "1 runs",
     "runs_other": "{count} run",
     "show": "Unfold {name}",
+    "split": "{what}, side by side with others",
     "unfold": "Show the sidebar"
   },
   "state": {
@@ -236,7 +237,6 @@
     "inOut": "{in} in, {out} out",
     "load": "load {load}",
     "loadOf": "load {load} of {cores}",
-    "memory": "Memory",
     "network": "Network",
     "of": "{used} of {total}",
     "span": "The last {time}"

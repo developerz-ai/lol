@@ -124,7 +124,7 @@ export function FolderField(props: FolderFieldProps): JSX.Element {
                   <span class={styles.name}>{dir.name}</span>
                   <span class={styles.note}>{dir.branch ?? ''}</span>
                   <span class={styles.used}>
-                    {t('start.used', {
+                    {t('deck.ago', {
                       time: duration(t.locale, (deck.now() - dir.usedAt) / 1000),
                     })}
                   </span>

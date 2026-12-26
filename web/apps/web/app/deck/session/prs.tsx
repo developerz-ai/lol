@@ -4,6 +4,7 @@ import type { JSX } from '@solidjs/web';
 import { iconCheck } from '@ultimat3/ui/icons/check';
 import type { Pr } from '@web/protocol';
 import { createMemo, For, Show } from 'solid-js';
+import { AwayLink } from '../nav/away-link';
 import { useT } from '../parts/text';
 import { webPage } from '../parts/web-page';
 import { Folded } from './folded';
@@ -41,9 +42,9 @@ const Rows = (props: { readonly prs: readonly Pr[] }): JSX.Element => {
                 fallback={<span class={styles.pr}>{inside()}</span>}
               >
                 {(url) => (
-                  <a class={styles.pr} href={url()} target="_blank" rel="noreferrer">
+                  <AwayLink class={styles.pr} href={url()}>
                     {inside()}
-                  </a>
+                  </AwayLink>
                 )}
               </Show>
             </li>

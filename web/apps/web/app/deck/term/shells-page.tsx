@@ -46,7 +46,7 @@ export function ShellsPage(props: {
   return (
     <div class={styles.page}>
       <PageHeader
-        title={deck.box(box)?.name ?? t('term.tabs.terminal')}
+        title={deck.box(box)?.name ?? t('deck.terminal')}
         sub={<span class={styles.where}>{where()}</span>}
         actions={
           <LinkButton small kind="quiet" href={linkOf({ at: 'box', box })}>

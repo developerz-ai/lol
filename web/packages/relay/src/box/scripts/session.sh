@@ -14,6 +14,27 @@ put() { printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"; }
 t() { timeout 5 tmux -u -L lol "$@"; }
 SILENT='tmux on the server does not answer.'
 
+# Asks the user's own tmux: `said` is its last line, `code` how that went, empty when it never told,
+# and `one` the number of the session that $was names, as `<when it began> <name>`: in the probe's
+# milliseconds, the second and then its number, as two of one second would be the same otherwise.
+theirs() {
+  local line
+  said='' code=''
+  while IFS= read -r -t 6 line; do
+    if [[ $line =~ ^\$([0-9]+)\ ([0-9]+)\ (.*)$ ]]; then
+      line="$((BASH_REMATCH[2] * 1000 + BASH_REMATCH[1] % 1000)) ${BASH_REMATCH[3]}"
+      [[ $line != "$was" ]] || one="\$${BASH_REMATCH[1]}"
+    elif [[ $line == =* ]]; then
+      code=${line#=}
+    else
+      said=$line
+    fi
+  done < <(
+    timeout 5 tmux -u "$@" 2>&1 </dev/null 9>&-
+    echo "=$?"
+  )
+}
+
 # The lol of before is gone from session $1. Its window can end a moment before it does, and a second
 # lol in one directory does not start.
 settle() {
@@ -156,6 +177,21 @@ resume) # id lol-session by-itself limit
   fill "$5"
   [[ ! -e $d/queued ]] || echo queued
   [[ ! -e $d/last ]] || cat "$d/last" >&2
+  ;;
+end-other) # name began: the session of the user's own tmux that has this name since then
+  one='' was="$3 $2"
+  theirs list-sessions -F '#{session_id} #{session_created} #{session_name}'
+  # By its number, as the name may be another one's a moment later. A tmux that was started again since
+  # gives the numbers anew, so it looks at the second once more, in one step with the end.
+  [[ $code != 0 || ! $one ]] ||
+    theirs if-shell -F -t "$one" "#{==:#{session_created},${3%???}}" "kill-session -t '$one'"
+  case $code:$said in
+    0:*) ;;
+    # Gone already is what was wanted.
+    1:'no server running'* | 1:*'(No such file or directory)' | 1:"can't find session"*) ;;
+    124:* | :*) echo "$SILENT" >&2; exit 1 ;;
+    *) echo "${said:-tmux on the server failed.}" >&2; exit 1 ;;
+  esac
   ;;
 end) # id limit
   d=$web/$2

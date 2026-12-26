@@ -28,6 +28,7 @@ const stage = () => {
       reasons.push(why?.code);
     },
   });
+  term.begin();
   const say = (line: string): void => term.feed(encoder.encode(`${line}\n`));
   const answer = (...answers: readonly string[]): void => {
     for (const each of answers) {
@@ -89,7 +90,7 @@ test('output without a line end is the end of the terminal, not of the memory', 
   it.answer('', '', '', '');
   it.type('x');
   expect(it.ends()).toBe(1);
-  expect(it.lines).toEqual([]);
+  expect(it.lines).toHaveLength(4);
 });
 
 test('an answer without an end is one too, also when its lines are empty', () => {
@@ -187,10 +188,8 @@ test('a pane by another name than tmux gives is not put into a command', () => {
   expect(it.lines.join('')).not.toContain('kill-server');
 });
 
-test('it claims the size and asks for all of the screen in one line', () => {
+test('before tmux says a word it has claimed the size and asked for all of the screen', () => {
   const it = stage();
-  expect(it.lines).toEqual([]);
-  it.answer('');
   expect(it.lines[0]).toBe("switch-client -t '=a'\\''b'\n");
   expect(it.lines[1]).toBe('refresh-client -C 80,24\n');
   expect(it.lines[2]).toBe('refresh-client -f pause-after=5\n');

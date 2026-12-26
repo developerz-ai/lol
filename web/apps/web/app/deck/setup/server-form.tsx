@@ -126,7 +126,7 @@ export function ServerForm(props: {
   return (
     <div class={styles.form}>
       <TextField
-        label={t('setup.server.label')}
+        label={t('deck.fleet.title')}
         hint={t('setup.server.labelHint')}
         machine
         rows={2}
@@ -187,7 +187,7 @@ export function ServerForm(props: {
         <Button kind="primary" busy={busy()} onClick={() => void add()}>
           {fresh().length > 1
             ? t('setup.server.addMany', { count: fresh().length })
-            : t('setup.server.add')}
+            : t('deck.addServer')}
         </Button>
       </div>
     </div>

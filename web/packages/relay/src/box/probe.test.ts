@@ -41,68 +41,82 @@ const start = async (options: Parameters<typeof startSshd>[0] = {}) => {
   return { sshd, box };
 };
 
-test('what the machine says, counted from one look to the next', async () => {
-  const { sshd, box } = await start();
-  await sshd.write(
-    'bin/dmesg',
-    '#!/bin/sh\necho "[1.2] Out of memory: Killed process 77 (bad) guy) total-vm:1kB"\n',
-    0o755,
-  );
-  // The disk is the last thing of a look at the machine, and the first look comes after `ready`.
-  await sshd.write('bin/stat', '#!/bin/sh\necho >>~/looked\nexec /usr/bin/stat "$@"\n', 0o755);
-  await machine(sshd, 100, 100, 3, [
-    ['idle one', 10, 2],
-    ['kthread', 0, 0],
-    ['we"ird) (x', 100, 1],
-  ]);
-  const seen: Seen[] = [];
-  let look = (): void => undefined;
-  const got = (t: Seen['t']) =>
-    new Promise<Seen>((resolve) => {
-      look = () => {
-        const found = seen.find((each) => each.t === t);
-        if (found !== undefined) resolve(found);
-      };
-      look();
+test.each([
+  ['Out of memory', false],
+  ['Memory cgroup out of memory', true],
+  // Not for this user to read: neither which program it was, nor why.
+  [null, null],
+] as const)(
+  'what the machine says, counted from one look to the next: %s',
+  async (killed, capped) => {
+    const { sshd, box } = await start();
+    await sshd.write(
+      'bin/dmesg',
+      killed === null
+        ? '#!/bin/sh\nexit 1\n'
+        : `#!/bin/sh\necho "[1.2] ${killed}: Killed process 77 (bad) guy) total-vm:1kB"\n`,
+      0o755,
+    );
+    for (const other of killed === null ? ['sudo', 'journalctl'] : []) {
+      await sshd.write(`bin/${other}`, '#!/bin/sh\nexit 1\n', 0o755);
+    }
+    // The disk is the last thing of a look at the machine, and the first look comes after `ready`.
+    await sshd.write('bin/stat', '#!/bin/sh\necho >>~/looked\nexec /usr/bin/stat "$@"\n', 0o755);
+    await machine(sshd, 100, 100, 3, [
+      ['idle one', 10, 2],
+      ['kthread', 0, 0],
+      ['we"ird) (x', 100, 1],
+    ]);
+    const seen: Seen[] = [];
+    let look = (): void => undefined;
+    const got = (t: Seen['t']) =>
+      new Promise<Seen>((resolve) => {
+        look = () => {
+          const found = seen.find((each) => each.t === t);
+          if (found !== undefined) resolve(found);
+        };
+        look();
+      });
+    let out = '';
+    const pipe = await box.line.pipe(common + script, [awk, `${sshd.home}/proc`], {
+      data: (bytes) => {
+        out += bytes;
+        const lines = out.split('\n');
+        out = lines.pop() ?? '';
+        seen.push(...lines.flatMap((line) => readSeen(line) ?? []));
+        look();
+      },
+      end: () => undefined,
     });
-  let out = '';
-  const pipe = await box.line.pipe(common + script, [awk, `${sshd.home}/proc`], {
-    data: (bytes) => {
-      out += bytes;
-      const lines = out.split('\n');
-      out = lines.pop() ?? '';
-      seen.push(...lines.flatMap((line) => readSeen(line) ?? []));
-      look();
-    },
-    end: () => undefined,
-  });
-  await sshd.ends('looked', '\n');
-  // A second later: half of both cores were busy, most of that in the one with the odd name.
-  await machine(sshd, 101, 200, 4, [
-    ['idle one', 10, 2],
-    ['kthread', 0, 0],
-    ['we"ird) (x', 160, 1],
-  ]);
-  pipe.send('all');
-  const vitals = await got('vitals');
-  expect(vitals).toMatchObject({
-    up: 101,
-    vitals: {
-      cpu: 50,
-      load: [1.5, 0.75, 0.1],
-      mem: { used: 600 * 1024, total: 1000 * 1024 },
-      swap: { used: 30 * 1024, total: 50 * 1024 },
-      net: { rx: 100, tx: 10 },
-      top: [
-        { pid: 12, name: 'we"ird) (x', cpu: 30 },
-        { pid: 10, name: 'idle one', cpu: 0 },
-      ],
-    },
-  });
-  expect(await got('oom')).toEqual({ t: 'oom', name: 'bad) guy' });
-  pipe.close();
-  box[Symbol.dispose]();
-});
+    await sshd.ends('looked', '\n');
+    // A second later: half of both cores were busy, most of that in the one with the odd name.
+    await machine(sshd, 101, 200, 4, [
+      ['idle one', 10, 2],
+      ['kthread', 0, 0],
+      ['we"ird) (x', 160, 1],
+    ]);
+    pipe.send('all');
+    const vitals = await got('vitals');
+    expect(vitals).toMatchObject({
+      up: 101,
+      vitals: {
+        cpu: 50,
+        load: [1.5, 0.75, 0.1],
+        mem: { used: 600 * 1024, total: 1000 * 1024 },
+        swap: { used: 30 * 1024, total: 50 * 1024 },
+        net: { rx: 100, tx: 10 },
+        top: [
+          { pid: 12, name: 'we"ird) (x', cpu: 30 },
+          { pid: 10, name: 'idle one', cpu: 0 },
+        ],
+      },
+    });
+    const name = killed === null ? '' : 'bad) guy';
+    expect(await got('oom')).toEqual({ t: 'oom', name, capped });
+    pipe.close();
+    box[Symbol.dispose]();
+  },
+);
 
 test('it ends with its input, and leaves nothing behind', async () => {
   const { sshd, box } = await start();

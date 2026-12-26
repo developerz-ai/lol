@@ -1,11 +1,8 @@
 {
   "as": {
-    "goal": "Goal",
     "goalHint": "until it is done",
     "label": "How",
-    "message": "Message",
     "messageHint": "an answer",
-    "shell": "Terminal",
     "shellHint": "just a shell"
   },
   "clone": "Clone {repo}",
@@ -21,28 +18,21 @@
   "free": "free",
   "full": "full",
   "isCloned": "is cloned first",
-  "model": "Model",
   "modelDefault": "Default ({model})",
   "modelIs": "Model: {model}",
-  "modelOwn": "lol picks",
   "more": "Do it in several folders",
   "noServer": {
-    "add": "Add a server",
     "title": "No server is online",
     "words": "A task needs one."
   },
   "notReady": "This server is not ready yet.",
-  "offline": "offline",
   "openShell": "Open a terminal",
   "queue": "Put in line",
   "server": "Server",
   "start": "Start",
   "startMany": "Start {count} tasks",
   "started": "{count} tasks started.",
-  "title": "New task",
-  "used": "{time} ago",
   "waits": "The task waits for a place on {box}.",
-  "what": "What should be done?",
   "works_one": "{count} task works",
   "works_other": "{count} tasks work"
 }

@@ -144,20 +144,39 @@ describeStage('fleet', (it) => {
     const alerts = [
       { kind: 'memory', level: 'bad', value: 95 },
       { kind: 'load', level: 'high', value: 2.4 },
-      { kind: 'oom', level: 'bad', value: 'postgres' },
+      { kind: 'oom', level: 'bad', value: 'postgres', at: it.stage().deck.now() - 12 * 60_000 },
       { kind: 'disk', level: 'high', value: 82 },
     ] as unknown as readonly Alert[];
     it.stage().setBox('home/box-2', { care: { alerts } });
     await it.settle();
     expect(main()).toContain('Memory almost full: 4.2GB left');
     expect(main()).toContain('Overloaded: load 2.4 per core');
-    expect(main()).toContain('postgres was ended: out of memory');
+    expect(main()).toContain('postgres was ended 12m ago: the server was out of memory');
     expect(main()).toContain('Disk fills up: 29GB left');
     it.stage().setBox('home/box-2', { vitals: undefined });
     await it.settle();
     expect(main()).toContain('Memory almost full');
     expect(main()).toContain('Disk almost full');
     expect(main()).toContain('cpu–mem–disk–');
+  });
+
+  test('a program that was killed is told with its time, and is no full server', async () => {
+    const at = it.stage().deck.now() - 40_000;
+    const killed = (level: Alert['level']): readonly Alert[] => [
+      { kind: 'oom', level, value: 'tsc', at },
+    ];
+    it.stage().setBox('home/box-2', { care: { alerts: killed('warn') } });
+    await it.settle();
+    expect(main()).toContain('tsc was ended 40s ago: it reached its own memory limit');
+    it.stage().setBox('home/box-2', { care: { alerts: killed('bad') } });
+    await it.settle();
+    expect(it.text('aside')).not.toContain('memory full');
+    // The server's user may not read the kernel's words: then nobody says why.
+    it.stage().setBox('home/box-2', {
+      care: { alerts: [{ kind: 'oom', level: 'warn', value: '', at }] },
+    });
+    await it.settle();
+    expect(main()).toContain('A program was ended 40s ago: out of memory');
   });
 
   test('a full server says that the next task waits', async () => {

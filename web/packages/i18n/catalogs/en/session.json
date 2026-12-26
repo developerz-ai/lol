@@ -2,9 +2,7 @@
   "agents": {
     "calls_one": "{count} step",
     "calls_other": "{count} steps",
-    "done": "done",
     "nothing": "Nothing seen of it yet.",
-    "starts": "starts",
     "title_one": "{count} agent",
     "title_other": "{count} agents",
     "tokens": "{tokens} tokens"
@@ -23,7 +21,6 @@
     "waits": "It waits for you."
   },
   "call": {
-    "cut": "stopped",
     "exit": "exit {code}",
     "failed": "failed",
     "failed_one": "{count} failed",
@@ -41,7 +38,6 @@
     "title": "Close this task on {name}?"
   },
   "command": {
-    "auto": "lol picks",
     "clear": "forget the conversation, begin anew here",
     "compact": "shorten its memory now",
     "effort": "how much it thinks",
@@ -116,9 +112,7 @@
     "web_other": "looked on the web {count} times"
   },
   "end": {
-    "again": "New task here",
     "blocked": "Needs you",
-    "close": "Close",
     "done": "Done",
     "doneIn": "Done in {time}",
     "failed": "Failed",
@@ -126,20 +120,16 @@
     "measured": "Measured",
     "paused": "Paused",
     "pausedAfter": "Paused after {time}",
-    "prs": "Pull requests",
     "stopped": "Stopped",
     "stoppedAfter": "Stopped after {time}",
-    "tokens": "{tokens} tokens",
     "unknown": "Not known",
     "verified": "Checked"
   },
   "ended": {
-    "resume": "Go on",
     "title": "lol is not running any more",
     "words": "What it did is kept. It can go on where it was."
   },
   "gone": {
-    "fleet": "All servers",
     "title": "This task is not there any more",
     "words": "It was closed, or its server was removed."
   },
@@ -233,13 +223,10 @@
     "agents": "Agents",
     "cost": "Cost",
     "dropped": "dropped",
-    "goal": "Goal",
     "label": "About this task",
     "later": "{count} more",
-    "model": "Model",
     "open": "List, pull requests and server",
     "over": "{count} done",
-    "progress": "{done} of {total}",
     "prs": "Pull requests",
     "time": "Time",
     "todo": "To do",

@@ -160,6 +160,53 @@
   display: flex;
 }
 
+// A task or a terminal, and what closes it.
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+
+  > .link {
+    flex: 1;
+    min-inline-size: 0;
+  }
+}
+
+.close {
+  flex: none;
+  display: flex;
+
+  // Where a mouse points: the list stays a list.
+  @media (hover: hover) {
+    .row:not(:hover, :focus-within) > & {
+      opacity: 0;
+    }
+  }
+}
+
+// Terminals that stand side by side: one line along all of them, with its ends turned in.
+.split::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: t.space(3);
+  inline-size: t.space(2);
+  border-inline-start: t.stroke(hairline) solid t.role('fg-muted');
+  pointer-events: none;
+}
+
+.first::before {
+  inset-block-start: 50%;
+  border-block-start: t.stroke(hairline) solid t.role('fg-muted');
+  border-start-start-radius: t.radius(sm);
+}
+
+.last::before {
+  inset-block-end: 50%;
+  border-block-end: t.stroke(hairline) solid t.role('fg-muted');
+  border-end-start-radius: t.radius(sm);
+}
+
 .session {
   padding-inline-start: t.space(6);
 }

@@ -276,11 +276,11 @@ export const startRelay = (options: RelayOptions): Relay => {
       },
       message: (ws, data) => ws.data.connection?.message(data),
       drain: (ws) => ws.data.connection?.drained(),
-      close(ws) {
+      close(ws, code) {
         const { connection } = ws.data;
         if (connection === undefined) return;
         connections.delete(connection);
-        connection.closed();
+        connection.closed(code);
       },
     },
   });

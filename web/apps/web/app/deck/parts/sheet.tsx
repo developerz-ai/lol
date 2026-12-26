@@ -12,6 +12,8 @@ export interface SheetProps {
   readonly footer?: JSX.Element | undefined;
   /** Room for two columns; a phone does not care. */
   readonly broad?: boolean | undefined;
+  /** What has the focus first, as a selector: Enter does that. */
+  readonly focus?: string | undefined;
   readonly children: JSX.Element;
 }
 

@@ -2,12 +2,14 @@
 // keys that split, close and walk them. A task's page has the agent among them.
 
 import type { JSX } from '@solidjs/web';
+import type { IconGlyph } from '@ultimat3/ui';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
 import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconRows2 } from '@ultimat3/ui/icons/rows-2';
 import { iconX } from '@ultimat3/ui/icons/x';
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, onCleanup, Show, untrack } from 'solid-js';
+import { useCloser } from '../nav/closer';
 import { useNav } from '../nav/nav';
 import { shellBy, useOpener } from '../nav/new-terminal';
 import { shortcutOf } from '../nav/shortcut-of';
@@ -15,20 +17,19 @@ import { hearKeys } from '../nav/shortcuts';
 import { Button, IconButton } from '../parts/button';
 import { isApple, keyNames } from '../parts/key-names';
 import { createMedia, ROOMY } from '../parts/media';
-import { Confirm } from '../parts/sheet';
 import { terminalName } from '../parts/state';
 import { type TabItem, Tabs } from '../parts/tabs';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import { useDeck } from '../store/context';
-import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { namer, type PaneId } from './desk';
 import styles from './desk.module.scss';
 import { createDesk } from './desk-state';
 import { EarlyKeys } from './early-keys';
 import { Panes } from './panes';
-import { panesOf } from './split';
+import { panesOf, type Way } from './split';
+import { useDesks } from './splits';
 import { Terminal } from './terminal';
 
 export interface DeskHandle {
@@ -56,10 +57,10 @@ export function Desk(props: DeskProps): JSX.Element {
   const opener = useOpener();
   const t = useT();
   const toast = useToast();
+  const closer = useCloser();
+  const desks = useDesks();
   const roomy = createMedia(ROOMY);
   let root: HTMLElement | undefined;
-  /** The shell somebody wants to close: a program runs in it. */
-  const [closing, setClosing] = createSignal<DeckId | undefined>();
 
   const sessionOf = (pane: PaneId): DeckId =>
     pane === 'agent' || pane === 'term' ? (props.task ?? pane) : pane;
@@ -89,13 +90,9 @@ export function Desk(props: DeskProps): JSX.Element {
       if (made === undefined) opener.early.drop(fresh);
       else opener.early.moved(fresh, made);
     },
-    end: (pane) =>
-      deck.call(pane, 'session.close', { session: pane }).catch((error: unknown) => {
-        // The relay was quicker, or another page: it is over, and that was all that was wanted.
-        if (problemOf(error).code !== 'not_found') throw error;
-      }),
+    end: closer.end,
     fail: (error) => toast.fail(error),
-    store: () => localStorage,
+    store: () => desks,
   });
 
   const numbered = namer();
@@ -105,7 +102,7 @@ export function Desk(props: DeskProps): JSX.Element {
     const shells = panes.map((id) => {
       const session = known(id);
       if (id === 'agent') return { id, base: t('term.tabs.agent') };
-      if (id === 'term') return { id, base: t('term.tabs.terminal') };
+      if (id === 'term') return { id, base: t('deck.terminal') };
       if (session === undefined) return { id, base: t('term.tabs.shell') };
       // Where the task itself works the folder says nothing.
       const isHome = session.dir === home && typeof session.runs !== 'string';
@@ -116,18 +113,30 @@ export function Desk(props: DeskProps): JSX.Element {
   });
   const name = (pane: PaneId): string => names().get(pane) ?? '';
 
+  /** The agent and lol's own terminal go with their task, and what is not there yet cannot go. */
+  const closes = (pane: PaneId): boolean =>
+    pane !== 'agent' && pane !== 'term' && !desk.isComing(pane);
+  /** What the cross of a tab closes: of several panes the one that was used last. */
+  const itemOf = (panes: readonly PaneId[], last: PaneId) => ({
+    last,
+    value: panes[0] ?? '',
+    label: panes.map(name).join(' | '),
+    ...(closes(last) ? { close: t('term.tabs.close', { name: name(last) }) } : {}),
+  });
   /** On a narrow window each pane is a tab. */
-  const items = createMemo((): readonly TabItem<PaneId>[] =>
-    roomy()
-      ? desk.tabs().map((tab) => ({
-          value: panesOf(tab)[0] ?? '',
-          label: panesOf(tab).map(name).join(' | '),
-        }))
+  const items = createMemo((): readonly (TabItem<PaneId> & { readonly last: PaneId })[] => {
+    const front = desk.front();
+    return roomy()
+      ? desk.tabs().map((tab) => {
+          const panes = panesOf(tab);
+          const isFront = front !== undefined && panes.includes(front);
+          return itemOf(panes, isFront ? front : desk.lastIn(tab));
+        })
       : desk
           .tabs()
           .flatMap(panesOf)
-          .map((pane) => ({ value: pane, label: name(pane) })),
-  );
+          .map((pane) => itemOf([pane], pane));
+  });
   const chosen = (): PaneId => {
     const tab = desk.tab();
     return (roomy() && tab !== undefined ? panesOf(tab)[0] : desk.front()) ?? '';
@@ -137,44 +146,30 @@ export function Desk(props: DeskProps): JSX.Element {
     desk.enter(roomy() && tab !== undefined ? desk.lastIn(tab) : value);
   };
 
-  /** How often the server was looked at, and after which look one knows what a line started. */
-  let looks = 0;
-  const sureAt = new Map<DeckId, number>();
   const shellOf = (pane: DeckId) => ({
-    left: () => desk.close(pane),
+    theirs: known(pane)?.external === true,
+    left: () => void desk.close(pane),
     broke: () => desk.broke(pane),
     anew: () => void desk.anew(pane),
-    // The next look may have begun before the line went there.
-    told: () => void sureAt.set(pane, looks + 2),
+    told: () => closer.told(pane),
   });
   const box = createMemo(() =>
     props.task === undefined ? props.of : deck.session(props.task)?.box,
   );
   // Looked at, a server says every other second what runs, and not twice a minute.
   createEffect(box, (id) => (id === undefined ? undefined : deck.watch(id)));
-  const lookedAt = createMemo(() => deck.vitals(box() ?? '')?.at);
-  createEffect(lookedAt, () => {
-    looks += 1;
-  });
 
   /** The shell in front that can be closed here. */
   const shell = createMemo((): DeckId | undefined => {
     const pane = desk.front();
-    if (pane === undefined || pane === 'agent' || pane === 'term' || desk.isComing(pane)) {
-      return undefined;
-    }
-    return known(pane)?.external === true ? undefined : pane;
+    return pane !== undefined && closes(pane) ? pane : undefined;
   });
-  const close = (): void => {
-    const pane = shell();
-    if (pane === undefined) return;
-    // At its prompt, or gone already: nothing is lost.
-    const session = deck.session(pane);
-    const idle = session?.runs === null && looks >= (sureAt.get(pane) ?? 0);
-    if (session === undefined || idle || session.state === 'ended') {
-      desk.close(pane);
-    } else setClosing(pane);
+  const close = (pane: PaneId | undefined): void => {
+    if (pane !== undefined) closer.close(pane, name(pane), () => desk.close(pane));
   };
+  /** By the cross of a tab. */
+  const closeTab = (value: PaneId): void =>
+    close(items().find((item) => item.value === value)?.last);
 
   /** How each pane is given the keys. */
   const keys = new Map<PaneId, () => void>([
@@ -182,7 +177,7 @@ export function Desk(props: DeskProps): JSX.Element {
   ]);
   /** While something lies over the page the keys are not to be had. */
   const top = createMemo(() =>
-    closing() === undefined && nav.sheet() === undefined ? desk.front() : undefined,
+    closer.asks() === undefined && nav.sheet() === undefined ? desk.front() : undefined,
   );
   // The terminal that had them is gone, or what lay over the page, and nobody has them now.
   let had: PaneId | undefined;
@@ -206,11 +201,11 @@ export function Desk(props: DeskProps): JSX.Element {
   );
   // Before the terminal hears it.
   hearKeys((event) => {
-    if (nav.sheet() !== undefined || closing() !== undefined) return false;
+    if (nav.sheet() !== undefined || closer.asks() !== undefined) return false;
     const shortcut = shortcutOf(event, true);
     switch (shortcut?.does) {
       case 'close':
-        close();
+        close(shell());
         return true;
       case 'split':
         if (roomy()) void desk.split(shortcut.way);
@@ -226,6 +221,24 @@ export function Desk(props: DeskProps): JSX.Element {
     }
   });
 
+  const Split = (one: {
+    readonly way: Way;
+    readonly icon: IconGlyph;
+    readonly keys: string;
+    readonly children: JSX.Element;
+  }): JSX.Element => (
+    <Button
+      small
+      kind="quiet"
+      icon={one.icon}
+      title={keyNames(one.keys, isApple(navigator.platform))}
+      disabled={desk.busy()}
+      onClick={() => void desk.split(one.way)}
+    >
+      {one.children}
+    </Button>
+  );
+
   return (
     <div
       class={styles.desk}
@@ -234,7 +247,13 @@ export function Desk(props: DeskProps): JSX.Element {
       }}
     >
       <div class={styles.strip}>
-        <Tabs label={t('term.tabs.label')} value={chosen()} items={items()} onChange={choose} />
+        <Tabs
+          label={t('term.tabs.label')}
+          value={chosen()}
+          items={items()}
+          onChange={choose}
+          onClose={closeTab}
+        />
         <IconButton
           small
           icon={iconPlus}
@@ -245,26 +264,12 @@ export function Desk(props: DeskProps): JSX.Element {
         />
         <span class={styles.tools}>
           <Show when={roomy()}>
-            <Button
-              small
-              kind="quiet"
-              icon={iconColumns2}
-              title={keyNames('alt+shift+r', isApple(navigator.platform))}
-              disabled={desk.busy()}
-              onClick={() => void desk.split('row')}
-            >
+            <Split way="row" icon={iconColumns2} keys="alt+shift+r">
               {t('term.panes.right')}
-            </Button>
-            <Button
-              small
-              kind="quiet"
-              icon={iconRows2}
-              title={keyNames('alt+shift+d', isApple(navigator.platform))}
-              disabled={desk.busy()}
-              onClick={() => void desk.split('column')}
-            >
+            </Split>
+            <Split way="column" icon={iconRows2} keys="alt+shift+d">
               {t('term.panes.down')}
-            </Button>
+            </Split>
           </Show>
           <IconButton
             small
@@ -272,14 +277,15 @@ export function Desk(props: DeskProps): JSX.Element {
             label={t('deck.keys.title')}
             onClick={() => nav.open({ name: 'keys' })}
           />
-          <Show when={shell()}>
+          {/* On a narrow window each pane is a tab, with a cross of its own. */}
+          <Show when={roomy() && shell()}>
             {(pane) => (
               <IconButton
                 small
                 icon={iconX}
                 label={t('term.tabs.close', { name: name(pane()) })}
                 keys="alt+shift+x"
-                onClick={close}
+                onClick={() => close(pane())}
               />
             )}
           </Show>
@@ -318,18 +324,6 @@ export function Desk(props: DeskProps): JSX.Element {
           )
         }
       </Panes>
-      <Show when={closing()}>
-        {(pane) => (
-          <Confirm
-            title={t('term.tabs.closeTitle', { name: name(pane()) })}
-            action={t('term.tabs.closeAction')}
-            onConfirm={async () => desk.close(pane())}
-            onClose={() => setClosing(undefined)}
-          >
-            {t('session.close.shell')}
-          </Confirm>
-        )}
-      </Show>
     </div>
   );
 }
