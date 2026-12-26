@@ -35,6 +35,8 @@ export interface StartSheetProps {
   readonly box?: DeckId | undefined;
   /** Absolute, as `Dir.path`. */
   readonly dir?: string | undefined;
+  /** In place of the draft, which stays for the next time. */
+  readonly text?: string | undefined;
   readonly onClose: () => void;
 }
 
@@ -52,8 +54,8 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   const last = readLast(() => localStorage);
   const kept = readDraft(() => localStorage, DRAFT);
 
-  const [text, setText] = createSignal(kept.text);
-  const [how, setHow] = createSignal<How>(kept.as ?? 'goal');
+  const [text, setText] = createSignal(props.text ?? kept.text);
+  const [how, setHow] = createSignal<How>(props.text === undefined ? (kept.as ?? 'goal') : 'goal');
   const [picked, setPicked] = createSignal<DeckId | undefined>();
   const [chosen, setChosen] = createSignal<readonly Target[]>([]);
   /** The folder chosen by hand here, by its name: it goes along to another server. */
@@ -76,7 +78,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
       .map((id) => deck.box(id))
       .filter((box) => box !== undefined)
       // One that somebody opened this sheet from is offered, whatever its state: it says why not.
-      .filter((box) => box.state === 'online' || box.id === props.box);
+      .filter(({ id, state }) => state === 'online' || id === props.box || id === picked());
     return byFreedom(boxes.map((box) => loadOf(box, sessions, deck.vitals(box.id))));
   });
   /** Chosen once, when there is something to choose from: it does not change under the hand. */
@@ -136,7 +138,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
 
   const type = (next: string): void => {
     setText(next);
-    writeDraft(() => localStorage, DRAFT, { text: next });
+    if (props.text === undefined) writeDraft(() => localStorage, DRAFT, { text: next });
   };
   const isShell = (): boolean => how() === 'shell';
   /** A terminal needs no folder: without one it opens at home. */
@@ -200,10 +202,10 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     nav.go({ at: 'box', box });
   };
 
-  const boxWords = ({ box, tasks, hasPlace, cpu, mem }: BoxLoad): string => {
-    const relay = deck.relays().length > 1 ? deck.relayOf(box.id)?.name : undefined;
-    return [
-      relay === undefined ? box.name : `${box.name} (${relay})`,
+  /** How busy it is, for the choice between them. */
+  const boxWords = ({ box, tasks, hasPlace, cpu, mem }: BoxLoad): string =>
+    [
+      deck.relays().length > 1 ? deck.relayOf(box.id)?.name : undefined,
       box.state === 'online' ? undefined : t('deck.box.offline'),
       hasPlace
         ? tasks === 0
@@ -215,7 +217,6 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     ]
       .filter((each) => each !== undefined)
       .join(' · ');
-  };
   const usualModel = (): string => {
     const ref = deck.relayOf(boxId() ?? '')?.defaults()?.model;
     return ref == null ? t('setup.model.own') : modelName(ref);
@@ -303,7 +304,11 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
             <SelectField
               label={t('start.server')}
               value={boxId() ?? ''}
-              options={loads().map((each) => ({ value: each.box.id, label: boxWords(each) }))}
+              options={loads().map((each) => ({
+                value: each.box.id,
+                label: each.box.name,
+                hint: boxWords(each),
+              }))}
               onChange={setPicked}
             />
             <Show when={load()?.hasPlace === false && !isShell() && online()}>
@@ -355,7 +360,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
                   value={model()}
                   options={[
                     { value: '', label: t('start.modelDefault', { model: usualModel() }) },
-                    ...all().map((each) => ({ value: each.ref, label: each.name })),
+                    ...all().map((each) => ({ value: each.ref, label: each.name, hint: each.ref })),
                   ]}
                   onChange={setModel}
                 />

@@ -40,7 +40,7 @@ const FULL = {
   ],
   model: 'work/m1',
   boxes: [
-    { host: '203.0.113.7', name: 'eu-3' },
+    { host: '203.0.113.7', name: 'box-1' },
     { host: '203.0.113.8', user: 'dev', port: 2222 },
   ],
 };
@@ -64,7 +64,7 @@ test('a member gets key, providers, model and servers, and an open page sees the
     'openrouter  1 models',
     'work  1 models',
     'model  work/m1',
-    'eu-3  online',
+    'box-1  online',
     '203.0.113.8  online',
   ]);
   expect(code).toBe(0);
@@ -77,7 +77,7 @@ test('a member gets key, providers, model and servers, and an open page sees the
   ]);
   expect(mine.model()).toBe('work/m1');
   expect(hosts(world, 'gh:1')).toEqual([
-    'eu-3 root@203.0.113.7:22',
+    'box-1 root@203.0.113.7:22',
     '203.0.113.8 dev@203.0.113.8:2222',
   ]);
   await ann.until(() => ann.of('box').length >= 2 && ann.of('provider').length >= 2);

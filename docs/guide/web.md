@@ -47,7 +47,7 @@ Tools and Memory need root, or `sudo` without a password. Without it, the page s
 **4. Add a provider**: a key, a router you sign in to, or any address that speaks one of the APIs lol knows, one on the server itself too. The relay checks it at once and gives it to all your servers. From then on the page shows only the end of a key.
 
 ## Give it work
-**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. You can close the page: it goes on.
+**New task**: pick a server and a folder, or write `org/repo` to clone one, and say what to do. It is a `/goal`: lol works until it is done and checked. As a **Message** it answers and stops. Type into the server or the model to find one. You can close the page: it goes on.
 
 A server works on two tasks at a time. The next one waits in line and starts by itself. The limit is a setting of each server, but memory runs out long before your models do.
 
@@ -60,7 +60,13 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
+On top stands how the server does: cpu, memory and disk, in percent and in GB. A disk over 85 % is red. Press it to have lol clean up: it opens a new task with the request written, and lol asks before it deletes anything.
+
+**Files**: the folder button beside the tabs, or `Alt+Shift+F`, opens the folder you are in over the page: what changed since the last commit first, then everything as a tree. Pick a file to read it, change a little and save with `Ctrl+S`. If an agent has written the file meanwhile, nothing is overwritten and you are told. Esc takes you back to the terminal, and what you typed and did not save is still there when you open the file again.
+
 The keyboard button beside the tabs shows shortcuts. Every terminal has a cross, on its tab and on its row in the sidebar; the middle mouse button on a tab does the same. The one in the task header closes the whole task. A tmux session that was not started from here, by VS Code for one, can be closed too: that always asks, as somebody may still use it.
+
+On a slow line, a plane for one, the letters you type show at once and the server catches up. What a program asks for without showing it, a password for one, is not drawn.
 
 Going to a terminal on another server and back is at once: the last six you left stay open for a quarter of an hour.
 
@@ -76,6 +82,7 @@ Going to a terminal on another server and back is at once: the last six you left
 | +, - | larger, smaller |
 | X | close |
 | B | fold the sidebar |
+| F | the files of this folder |
 
 These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 

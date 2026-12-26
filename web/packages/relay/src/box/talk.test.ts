@@ -1,7 +1,10 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { problemIn } from '../problem';
 import common from './scripts/common.sh' with { type: 'text' };
 import into from './scripts/into.sh' with { type: 'text' };
 import sayScript from './scripts/say.sh' with { type: 'text' };
+import type { Ran } from './ssh/line';
+import { failed } from './talk';
 import { startBox, type TestBox } from './testing/box';
 import { closeLeft } from './testing/sshd';
 
@@ -115,4 +118,21 @@ test('where no lol reads any more the answer comes at once', async () => {
   await box.sessions.talk.say(lol.id, 'die');
   await box.until(lol.id, (session) => session.state !== 'idle');
   expect(await lol.put(lineOf('hello'))).toBe(3);
+});
+
+test('what a script could not do is said in words, and a full disk whatever its code is', () => {
+  const said = (code: number, err = '') => problemIn(failed({ code, out: '', err } as Ran));
+  const codes = [3, 4, 5, 7, 8, 9, 75].map((code) => said(code)?.code);
+  expect(codes).toEqual([
+    'not_found',
+    'no_dir',
+    'no_tmux',
+    'not_taken',
+    'offline',
+    'not_ready',
+    'busy',
+  ]);
+  expect(said(1, 'tee: in: No space left on device')).toMatchObject({ code: 'disk_full' });
+  expect(said(12)?.message).toBe('It ended with 12.');
+  expect(said(12, 'why')?.message).toBe('why');
 });

@@ -10,8 +10,10 @@ export interface SheetProps {
   readonly onClose: () => void;
   /** Stays in reach while the content scrolls: the action, last on the right. */
   readonly footer?: JSX.Element | undefined;
-  /** Room for two columns; a phone does not care. */
-  readonly broad?: boolean | undefined;
+  /** For one sentence; a phone does not care. */
+  readonly small?: boolean | undefined;
+  /** The whole window, for work beside a terminal; what is in it scrolls by itself. */
+  readonly wide?: boolean | undefined;
   /** What has the focus first, as a selector: Enter does that. */
   readonly focus?: string | undefined;
   readonly children: JSX.Element;

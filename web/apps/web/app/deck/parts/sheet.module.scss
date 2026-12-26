@@ -47,7 +47,7 @@
   @include t.on-kit {
     @include inside;
 
-    --dialog-max: #{t.rem(480px)};
+    --dialog-max: #{t.rem(640px)};
 
     // On a phone from the bottom, where the thumb is, as high as what is in it.
     @include t.respond-down(md) {
@@ -84,9 +84,37 @@
   }
 }
 
-.broad {
+// A question is read at a glance.
+.small {
   @include t.on-kit {
-    --dialog-max: #{t.rem(720px)};
+    --dialog-max: #{t.rem(440px)};
+  }
+}
+
+.wide {
+  @include t.on-kit {
+    --dialog-max: #{t.rem(1600px)};
+
+    inline-size: calc(100vw - #{t.space(12)});
+    block-size: calc(100dvh - #{t.space(12)});
+    max-block-size: none;
+
+    @include t.respond-down(md) {
+      inline-size: 100%;
+      block-size: calc(100dvh - #{t.space(10)});
+    }
+
+    > div {
+      block-size: 100%;
+    }
+
+    > div > div {
+      flex: 1;
+      min-block-size: 0;
+      display: flex;
+      padding: 0;
+      overflow: hidden;
+    }
   }
 }
 

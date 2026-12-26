@@ -20,5 +20,7 @@ test('the kit speaks as the deck does, and what nobody gave it words for is loud
   expect(words.has('ui.close')).toBe(true);
   expect(words.raw('ui.dismiss')).toBe('Close');
   expect(words.raw('toString')).toBeUndefined();
-  for (const key of words.keys()) expect(words(key)).not.toContain('⟦');
+  const some = { shown: 8, total: 90 };
+  for (const key of words.keys()) expect(words(key, some)).not.toContain('⟦');
+  expect(words('ui.select.more', some)).toBe('The first 8 of 90: type to find others');
 });

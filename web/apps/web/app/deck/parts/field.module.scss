@@ -100,31 +100,72 @@
   max-block-size: 40dvh;
 }
 
-// The kit's list in the box of the other fields, with the kit's arrow.
+// The kit's list in the box of the other fields. Its arrow is ours: the kit's field looks like one
+// to write in, and this is one to choose with.
 .select {
-  @include t.on-kit {
+  position: relative;
+
+  input {
     @include t.type(body);
 
-    display: flex;
-    min-block-size: t.space(8);
-    padding: 0;
-    background: t.role('bg');
+    padding-inline-end: t.space(6);
+    text-overflow: ellipsis;
+    cursor: pointer;
 
-    > select {
-      align-self: stretch;
-      padding-block: t.rem(4px);
-      padding-inline: t.space(2) t.space(6);
-      cursor: pointer;
+    &:focus {
+      cursor: text;
     }
 
     @media (pointer: coarse) {
       @include t.type(read);
+    }
+  }
 
+  // The box around it.
+  span:has(> [role='combobox']) {
+    min-block-size: t.space(8);
+    padding-block: t.rem(4px);
+    padding-inline: t.space(2);
+    background: t.role('bg');
+
+    @media (pointer: coarse) {
       min-block-size: t.touch(target);
+      padding-inline: t.space(3);
+    }
+  }
 
-      > select {
-        padding-inline-start: t.space(3);
-      }
+  // In the flow, as the list of folders: a sheet grows with it, and its footer covers no row.
+  [role='listbox'] {
+    position: static;
+    margin-block-start: 0;
+  }
+
+  [role='option'] {
+    @include t.type(body);
+
+    padding-block: t.rem(4px);
+    padding-inline: t.space(2);
+
+    @media (pointer: coarse) {
+      padding-inline: t.space(3);
+    }
+  }
+
+  // The second line of a row: what tells two alike apart.
+  [id$='-desc'] {
+    @include t.type(small);
+  }
+
+  > svg {
+    position: absolute;
+    inset-block-start: calc((#{t.space(8)} - 1em) / 2);
+    inset-inline-end: t.space(2);
+    color: t.role('fg-muted');
+    pointer-events: none;
+
+    @media (pointer: coarse) {
+      inset-block-start: calc((#{t.touch(target)} - 1em) / 2);
+      inset-inline-end: t.space(3);
     }
   }
 }

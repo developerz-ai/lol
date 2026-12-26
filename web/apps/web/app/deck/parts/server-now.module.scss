@@ -1,0 +1,59 @@
+@use '../../../shared/tokens' as t;
+
+.now {
+  @include t.type(small);
+  @include t.figures;
+
+  display: flex;
+  align-items: baseline;
+  gap: t.space(4);
+  color: t.role('fg');
+  white-space: nowrap;
+}
+
+// On a phone the folder needs the room: only what somebody has to do something about.
+.one {
+  @include t.respond-down(md) {
+    display: none;
+  }
+}
+
+.label,
+.bytes {
+  color: t.role('fg-muted');
+}
+
+.bytes {
+  @include t.respond-down(lg) {
+    display: none;
+  }
+}
+
+.bad {
+  color: t.role('danger');
+  font-weight: t.weight(semibold);
+}
+
+.full {
+  @include t.focus-ring;
+
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: t.role('danger');
+  font: inherit;
+  font-weight: t.weight(semibold);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+
+  .label,
+  .bytes {
+    color: inherit;
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}

@@ -1,0 +1,200 @@
+@use '../../../shared/tokens' as t;
+
+.window {
+  flex: 1;
+  min-block-size: 0;
+  display: grid;
+  grid-template-columns: minmax(t.rem(220px), 28%) minmax(0, 1fr);
+
+  // On a phone one after the other: the list, then the file.
+  @include t.respond-down(md) {
+    grid-template-columns: minmax(0, 1fr);
+
+    &[data-open] > .side,
+    &:not([data-open]) > .pick {
+      display: none;
+    }
+  }
+}
+
+.side {
+  @include t.custom-scrollbar;
+
+  min-block-size: 0;
+  padding: t.space(3);
+  overflow: auto;
+  border-inline-end: t.stroke(hairline) solid t.role('line');
+  background: t.role('surface');
+
+  @include t.respond-down(md) {
+    border-inline-end: 0;
+  }
+}
+
+.group {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(1) t.space(2);
+  color: t.role('fg-muted');
+  font-weight: t.weight(semibold);
+}
+
+.where {
+  display: flex;
+  align-items: center;
+  gap: t.space(2);
+  padding: t.space(1) t.space(1) t.space(1) t.space(2);
+
+  .rows + & {
+    margin-block-start: t.space(3);
+    padding-block-start: t.space(3);
+    border-block-start: t.stroke(hairline) solid t.role('line');
+  }
+}
+
+.path {
+  @include t.machine;
+  @include t.truncate;
+
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  @include t.machine;
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  display: flex;
+  align-items: center;
+  gap: t.space(1);
+  inline-size: 100%;
+  min-block-size: t.rem(26px);
+  padding-inline: calc(#{t.space(2)} + var(--level, 0) * #{t.space(4)}) t.space(2);
+  border: 0;
+  border-radius: t.radius(md);
+  background: none;
+  color: t.role('fg');
+  text-align: start;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: t.role('fg', 0.05);
+  }
+
+  &[aria-current] {
+    background: t.role('fg', 0.08);
+    color: t.role('fg-strong');
+    font-weight: t.weight(semibold);
+  }
+
+  &:disabled {
+    color: t.role('fg-muted');
+    cursor: default;
+  }
+
+  @media (pointer: coarse) {
+    min-block-size: t.touch(target);
+  }
+}
+
+.fold {
+  flex: none;
+  display: flex;
+  inline-size: t.space(4);
+  color: t.role('fg-muted');
+}
+
+.name {
+  @include t.truncate;
+
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.mark {
+  @include t.type(micro);
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.none,
+.pick {
+  @include t.type(small);
+
+  margin: 0;
+  padding: t.space(1) t.space(2);
+  color: t.role('fg-muted');
+}
+
+.pick {
+  place-self: center;
+}
+
+.file {
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.head {
+  @include t.rule;
+
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: t.space(3);
+  min-block-size: t.space(12);
+  padding-inline: t.space(4);
+
+  .path {
+    color: t.role('fg-strong');
+    font-weight: t.weight(semibold);
+  }
+}
+
+.back {
+  display: none;
+
+  @include t.respond-down(md) {
+    display: contents;
+  }
+}
+
+.state {
+  @include t.type(small);
+
+  flex: none;
+  color: t.role('fg-muted');
+}
+
+.text {
+  @include t.custom-scrollbar;
+  @include t.focus-ring($offset: t.rem(-2px));
+
+  flex: 1;
+  min-block-size: 0;
+  padding: t.space(3) t.space(4);
+  border: 0;
+  resize: none;
+  background: t.role('bg');
+  color: t.role('fg');
+  font: #{t.rem(13px)} / 1.5 var(--font-mono);
+  // What is saved is what is seen: `=>` is two letters.
+  font-variant-ligatures: none;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+
+  // iOS zooms the page into any field below 16 px.
+  @media (pointer: coarse) {
+    font-size: 1rem;
+  }
+}

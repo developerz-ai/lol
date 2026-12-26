@@ -14,6 +14,7 @@ import type {
 } from '@web/protocol';
 import type { BoxEnv, BoxEvents, BoxHost, BoxSpec } from '../src/box/port';
 import { refuse } from '../src/problem';
+import { scriptedFiles } from './files';
 import { HOME, ScriptedSessions, type SessionPlot } from './sessions';
 
 const GB = 1024 ** 3;
@@ -358,6 +359,8 @@ export class ScriptedBox extends ScriptedSessions implements BoxHost {
     await this.takes(250);
     return [...this.folders].sort((a, b) => b.usedAt - a.usedAt);
   }
+
+  readonly files = scriptedFiles(() => this.ready());
 
   async clone(repo: string): Promise<Dir> {
     this.ready();

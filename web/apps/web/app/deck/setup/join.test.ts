@@ -65,11 +65,7 @@ describeStage(
       expect(it.text('dialog')).not.toContain('Relay');
       await it.stage().deck.join({ address: 'relay-2.example.com' });
       await it.settle();
-      const select = it.page().find('dialog select');
-      if (select === null) expect.unreachable('nothing to pick a relay with');
-      (select as { value: string }).value = 'new';
-      it.page().fire(select, 'change');
-      await it.settle();
+      await it.choose('Relay', 'relay-2');
       await it.fill('Servers', 'root@203.0.113.77');
       await it.fill('Password of the server', 'once');
       await it.press('Add server');

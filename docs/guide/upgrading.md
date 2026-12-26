@@ -18,6 +18,12 @@ These only break in a major version (2.0), never in a 1.x update ([decision 014]
 
 Free to change in any release: the prompts, the tools the model is given, the screen (status line, panel, messages), and which model a role picks by default. A script that wants a stable surface reads `--json` and the exit code, not the transcript.
 
+## From 1.11 to 1.12
+Your config, your sessions, your repos' `.claude/` and `lol.db` are kept, and 1.11 can still open that `lol.db`.
+
+- **lol updates itself from here on.** Opened, it looks for a new version at most once a day, installs it and says so; the session you are in goes on with the old one. A new major version, a build of your own and a lol from a package manager stay with you. `LOL_NO_UPDATE_CHECK=1` turns it off ([how](trouble.md#update)). To 1.12 itself you still go by hand, with `lol update`.
+- **[lol on the web](web.md)** tells you when a goal is done or needs you, also in a terminal where you started lol yourself. It keeps a line that stalls, brings your terminals back after a restart of the server, shows letters at once on a slow line, shows the server's cpu, memory and disk, and opens the files of a folder.
+
 ## From 1.10 to 1.11
 Your config, your sessions and your repos' `.claude/` are kept.
 

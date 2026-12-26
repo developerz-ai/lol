@@ -24,7 +24,7 @@ import { CloserContext, createCloser } from './nav/closer';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
-import { staysNewest } from './nav/newest';
+import { nothingOpen, staysNewest } from './nav/newest';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
@@ -56,6 +56,7 @@ const FirstSteps = part(() => import('./setup/first-steps'), 'FirstSteps');
 const Join = part(() => import('./setup/join'), 'Join');
 const AddBox = part(() => import('./setup/add-box'), 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
+const FilesWindow = part(() => import('./files/files-window'), 'FilesWindow');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
 
 setOver(() => import('./parts/over'));
@@ -318,13 +319,17 @@ function Sheets(): JSX.Element {
         {(sheet) => {
           switch (sheet.name) {
             case 'start':
-              return <StartSheet box={sheet.box} dir={sheet.dir} onClose={close} />;
+              return (
+                <StartSheet box={sheet.box} dir={sheet.dir} text={sheet.text} onClose={close} />
+              );
             case 'add-box':
               return <AddBox relay={sheet.relay} onClose={close} />;
             case 'switch':
               return <Switcher pick={sheet.pick} onClose={close} />;
             case 'side':
               return <SideSheet onClose={close} />;
+            case 'files':
+              return <FilesWindow box={sheet.box} dir={sheet.dir} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
             case 'link':
@@ -362,9 +367,7 @@ function StaysNewest(): null {
       ? staysNewest({
           worker: navigator.serviceWorker,
           page: document,
-          // Also a question that belongs to no sheet: whether to close a task, for one.
-          isFree: () =>
-            nav.sheet() === undefined && document.querySelector('dialog[open]') === null,
+          isFree: () => nothingOpen(nav.sheet(), document),
           reload: () => location.reload(),
           later: (run, ms) => {
             const id = setTimeout(run, ms);

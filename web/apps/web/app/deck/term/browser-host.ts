@@ -25,6 +25,7 @@ export const browserHost = (
     font: style.getPropertyValue('--font-mono').trim() || 'monospace',
     ...acts,
     later,
+    now: () => performance.now(),
     frames: (tick) => frameLoop(tick, { el }),
   };
 };

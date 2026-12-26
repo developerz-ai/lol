@@ -3,7 +3,8 @@
 // anew when an error comes or goes, and the focus and what was typed are gone with the old one.
 
 import type { JSX } from '@solidjs/web';
-import { Switch as KitSwitch, Radio, Select } from '@ultimat3/ui';
+import { Icon, Switch as KitSwitch, Radio, SearchableSelect } from '@ultimat3/ui';
+import { iconChevronDown } from '@ultimat3/ui/icons/chevron-down';
 import { iconEye } from '@ultimat3/ui/icons/eye';
 import { iconEyeOff } from '@ultimat3/ui/icons/eye-off';
 import { createSignal, createUniqueId, onSettled, Show } from 'solid-js';
@@ -165,21 +166,34 @@ const pick =
     if (picked !== undefined) props.onChange(picked.value);
   };
 
-/** One of many. The platform's own list: on a phone nothing beats it. */
+/** One of many, found by typing a part of it. */
 export function SelectField<V extends string>(props: SelectFieldProps<V>): JSX.Element {
   const id = createUniqueId();
+  /** What is chosen can leave the list, as a server that goes offline: it stands there until another is. */
+  const options = (): readonly Option<V>[] =>
+    props.options.some(({ value }) => value === props.value)
+      ? props.options
+      : [{ value: props.value, label: props.value }, ...props.options];
   return (
     <Frame id={id} label={props.label} bare={props.bare} hint={props.hint} error={props.error}>
-      <Select
-        id={id}
-        class={styles.select}
-        options={props.options}
-        value={props.value}
-        disabled={props.disabled}
-        aria-invalid={props.error !== undefined}
-        aria-describedby={noteOf(props, id)}
-        onChange={pick(props)}
-      />
+      <div class={styles.select}>
+        <SearchableSelect
+          id={id}
+          name={id}
+          options={options().map(({ value, label, hint }) => ({
+            value,
+            label,
+            description: hint,
+          }))}
+          value={props.value}
+          disabled={props.disabled}
+          required
+          aria-invalid={props.error !== undefined}
+          aria-describedby={noteOf(props, id)}
+          onChange={(value) => pick(props)({ currentTarget: { value } })}
+        />
+        <Icon glyph={iconChevronDown} />
+      </div>
     </Frame>
   );
 }

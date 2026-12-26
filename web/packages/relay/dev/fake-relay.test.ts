@@ -65,6 +65,7 @@ test('trouble has one of each', async () => {
   await page.until(() => page.of('box').at(-1)?.box.care.lastClean !== undefined);
   const offline = world.boxes[1]?.id ?? '';
   expect((await page.refused('box.dirs', { box: offline })).code).toBe('offline');
+  expect((await page.refused('files.list', { box: offline, dir: '/w' })).code).toBe('offline');
   await page.ask('box.reconnect', { box: offline });
   await page.until(() => page.of('box').some(({ box: one }) => one.state === 'connecting'));
   await page.until(() => page.of('box').at(-1)?.box.state === 'offline');
@@ -320,6 +321,25 @@ test('providers and keys answer as real ones would', async () => {
   const own = `-----${'BEGIN'} OPENSSH PRIVATE KEY-----`; // in parts: it is no key of anybody
   expect((await page.ask('key.set', { privateKey: own })).source).toBe('brought');
   expect((await page.ask('key.make', {})).source).toBe('made');
+});
+
+test('files: a small repo in each folder, and a save that meets another one', async () => {
+  const { page, hello } = await open();
+  const world = await hello();
+  const box = world.boxes.find(({ state }) => state === 'online')?.id ?? '';
+  const dir = '/home/me/workspace/acme/api';
+  const { entries } = await page.ask('files.list', { box, dir });
+  expect(entries.map(({ name }) => name)).toEqual(['src', 'tests', 'README.md', 'package.json']);
+  const { files } = await page.ask('files.changed', { box, dir: `${dir}/src` });
+  const [first] = files;
+  const path = first?.path ?? '';
+  expect(path).toBe(`${dir}/src/change.ts`);
+  const { stamp } = await page.ask('files.read', { box, path });
+  await page.ask('files.write', { box, path, text: 'mine', stamp });
+  expect((await page.ask('files.read', { box, path })).text).toBe('mine');
+  const late = { box, path, text: 'late', stamp };
+  expect((await page.refused('files.write', late)).code).toBe('changed');
+  expect((await page.refused('files.read', { box, path: `${dir}/none` })).code).toBe('not_found');
 });
 
 test('a file goes up in parts', async () => {

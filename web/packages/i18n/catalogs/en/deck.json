@@ -39,9 +39,11 @@
   "copied": "Copied",
   "copy": "Copy",
   "disk": {
+    "cleanGoal": "Free disk space on this server. Look at what takes the most: build directories, old git worktrees, caches of compilers and package managers, Docker images, logs. List what can go, how much it is and why nothing is lost, and ask me before you delete anything. Never touch uncommitted work, databases or volumes.",
     "cleaned": "{size} freed {time} ago",
     "cleanedItself": "{size} freed by itself {time} ago",
-    "free": "{size} free"
+    "free": "{size} free",
+    "nearlyFull": "The disk is nearly full. Builds of large projects and old worktrees fill it fast. Press to have lol look for what can go: it asks before it deletes."
   },
   "edit": {
     "limit": "Tasks at a time",
@@ -60,6 +62,23 @@
     "system": "System",
     "title": "About",
     "uptime": "Up for"
+  },
+  "files": {
+    "anew": "Open what is on the server",
+    "changed": "changed",
+    "changedTitle": "Changed",
+    "empty": "Nothing in here",
+    "gone": "gone",
+    "mixed": "Its lines end in two ways, so it can only be read here: a save would change lines nobody touched.",
+    "more": "There are more. Look for them in the terminal.",
+    "new": "new",
+    "pick": "Pick a file",
+    "save": "Save",
+    "saved": "Saved",
+    "throwAway": "Throw my text away",
+    "title": "Files",
+    "unsaved": "Not saved",
+    "up": "The folder above"
   },
   "fleet": {
     "connecting": "Connecting to your servers.",
@@ -147,6 +166,12 @@
     "words": "The relay forgets it. The server keeps its files, and tasks that run there go on without you."
   },
   "retry": "Try again",
+  "select": {
+    "clear": "Clear",
+    "more": "The first {shown} of {total}: type to find others",
+    "none": "Nothing fits",
+    "pick": "Pick one"
+  },
   "selected": "Selected",
   "short": {
     "disk": "disk full",

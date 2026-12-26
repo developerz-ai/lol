@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { FakeHost } from '../../../test/relay';
-import { staysNewest, UNSEEN_MS } from './newest';
+import { keepDraft } from '../files/drafts';
+import { nothingOpen, staysNewest, UNSEEN_MS } from './newest';
 
 const setup = (controller: unknown = {}) => {
   const host = new FakeHost();
@@ -84,4 +85,15 @@ test('a page that ends leaves nothing behind', async () => {
   release();
   await host.pass(UNSEEN_MS);
   expect(it.reloads).toBe(0);
+});
+
+test('a sheet, a question, or a file that is not saved keeps the page as it is', () => {
+  const page = (found: unknown) => ({ querySelector: () => found }) as never;
+  expect(nothingOpen(undefined, page(null))).toBe(true);
+  expect(nothingOpen({ name: 'start' }, page(null))).toBe(false);
+  expect(nothingOpen(undefined, page({}))).toBe(false);
+  keepDraft('home/1', '/a', { text: 'mine', stamp: 'x', ends: '\n' });
+  expect(nothingOpen(undefined, page(null))).toBe(false);
+  keepDraft('home/1', '/a', undefined);
+  expect(nothingOpen(undefined, page(null))).toBe(true);
 });
