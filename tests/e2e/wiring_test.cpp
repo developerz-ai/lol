@@ -564,7 +564,7 @@ TEST_CASE("e2e: a run parked on a rate limit says until when", "[e2e]") {
     const bool parked = lol->wait_for_output(R"({"t":"park","until":")", 30s);
     INFO(lol->out() << "\n" << lol->err());
     REQUIRE(parked);
-    CHECK(lol->read_until(30s, [&] { return lol->err().contains("rate limited; resumes "); }));
+    CHECK(lol->read_until(30s, [&] { return lol->err().contains(" is out of fuel until "); }));
 }
 
 TEST_CASE("e2e: read shows a picture to a model that sees, and says so to one that does not",
