@@ -9,8 +9,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include <algorithm>
-#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -372,32 +370,43 @@ TEST_CASE("of two updates that end at once the second looks when the first is th
     const TempDir dir;
     const auto exe = dir.path() / "lol";
     test::write_file(exe, "0.1.0", 0755);
-    auto began_with = file_at(exe).value();
+    const auto began_with = file_at(exe).value();
     auto slow = StagedBinary::write(dir.path(), "0.2.0").value();
-    // The quicker one is root's, to whom both are open, and is between its look and its rename.
-    const std::array held{::open(dir.path().c_str(), O_RDONLY | O_CLOEXEC),
-                          ::open(exe.c_str(), O_RDONLY | O_CLOEXEC)};
-    for (const int each : held) {
-        REQUIRE(::flock(each, LOCK_EX) == 0);
-    }
-    // Either is enough for this one, and so for its lock.
-    SECTION("in a folder that nobody can list") {
-        std::filesystem::permissions(dir.path(), std::filesystem::perms{0300});
-    }
-    SECTION("of a file that one can run and not read") {
-        std::filesystem::permissions(exe, std::filesystem::perms{0111});
-        began_with = file_at(exe).value();
-    }
+    // The quicker one is between its look and its rename.
+    const auto lock = dir.path() / ".lol.update.lock";
+    const int held = ::open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    REQUIRE(::flock(held, LOCK_EX) == 0);
     auto ended = std::async(std::launch::async, [&] { return slow.commit(exe, began_with); });
     CHECK(ended.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
     test::write_file(dir.path() / "other", "0.3.0", 0755);
     std::filesystem::rename(dir.path() / "other", exe);
-    std::ranges::for_each(held, ::close);
+    std::filesystem::remove(lock);
+    ::close(held);
     const auto r = ended.get();
-    std::filesystem::permissions(dir.path(), std::filesystem::perms{0700});
     REQUIRE_FALSE(r.has_value());
     CHECK(r.error().code == Code::overtaken);
     CHECK(test::read_file(exe) == "0.3.0");
+    CHECK_FALSE(std::filesystem::exists(lock));
+}
+
+TEST_CASE("an update that cannot have the lock replaces nothing, and an old one is no hindrance",
+          "[update]") {
+    const TempDir dir;
+    const auto exe = dir.path() / "lol";
+    const auto lock = dir.path() / ".lol.update.lock";
+    test::write_file(exe, "0.1.0", 0755);
+    const auto began_with = file_at(exe).value();
+    auto staged = StagedBinary::write(dir.path(), "0.2.0").value();
+    std::filesystem::create_directory(lock);
+    const auto r = staged.commit(exe, began_with);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Code::io);
+    CHECK(test::read_file(exe) == "0.1.0");
+    std::filesystem::remove(lock);
+    test::write_file(lock, "", 0600); // of an update that was killed
+    REQUIRE(staged.commit(exe, began_with).has_value());
+    CHECK(test::read_file(exe) == "0.2.0");
+    CHECK(test::listing(dir.path()) == std::vector<std::string>{"lol"});
 }
 
 TEST_CASE("an update does not bring back a lol that was removed meanwhile", "[update]") {

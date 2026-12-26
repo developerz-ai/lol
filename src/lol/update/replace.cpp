@@ -106,6 +106,31 @@ std::string shell_word(const std::string& path) {
 }
 
 constexpr std::string_view kStagePrefix = ".lol.update.";
+// Beside the binary: whoever may replace that may write here, and a lock on NFS needs a file that
+// is open for writing. One that a killed update left is taken by the next one.
+constexpr std::string_view kLock = ".lol.update.lock";
+
+std::expected<os::Fd, Error> lock_file(const fs::path& path) {
+    for (;;) {
+        os::Fd fd{::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+        if (!fd) {
+            return std::unexpected(io_error("cannot open", path, errno));
+        }
+        while (::flock(fd.get(), LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                return std::unexpected(io_error("cannot lock", path, errno));
+            }
+        }
+        struct stat st{};
+        if (::fstat(fd.get(), &st) != 0 && errno != ESTALE) {
+            return std::unexpected(io_error("cannot look at", path, errno));
+        }
+        if (st.st_nlink > 0) {
+            return fd;
+        }
+        // The one before has removed it, and somebody may have made another by now.
+    }
+}
 
 } // namespace
 
@@ -232,21 +257,20 @@ StagedBinary::~StagedBinary() {
 }
 
 std::expected<void, Error> StagedBinary::commit(const fs::path& target, const FileId& replaces) {
-    // From the look to the rename the file there is nobody else's: of two updates one looks when
-    // the other is through, and finds another file. The lock is on the folder and on the file, as
-    // one may be closed to this user and open to root: two updates have one of them in common.
-    // Closed, they give it back. On a file system without locks only the look is left: an update
-    // in a home on NFS must not fail for that.
-    const std::array held{
-        os::Fd{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)},
-        os::Fd{::open(target.c_str(), O_RDONLY | O_CLOEXEC)}};
-    if (!held[0] && !held[1]) {
-        return std::unexpected(io_error("cannot open", target, errno));
+    // From the look to the rename one update at a time: the next one looks when this is through,
+    // and finds another file.
+    const auto lock = target.parent_path() / kLock;
+    const auto held = lock_file(lock);
+    if (!held) {
+        return std::unexpected(held.error());
     }
-    for (const auto& each : held) {
-        while (each && ::flock(each.get(), LOCK_EX) != 0 && errno == EINTR) {
-        }
-    }
+    auto done = rename_over(target, replaces);
+    ::unlink(lock.c_str()); // before `held` lets go: whoever waits for it sees that it is gone
+    return done;
+}
+
+std::expected<void, Error> StagedBinary::rename_over(const fs::path& target,
+                                                     const FileId& replaces) {
     const auto there = file_at(target);
     if (!there) {
         return std::unexpected(there.error());

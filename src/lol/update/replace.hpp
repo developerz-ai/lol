@@ -67,6 +67,9 @@ public:
 private:
     explicit StagedBinary(std::filesystem::path path) : path_(std::move(path)) {}
 
+    [[nodiscard]] std::expected<void, Error> rename_over(const std::filesystem::path& target,
+                                                         const FileId& replaces);
+
     std::filesystem::path path_; // empty once committed or moved from
 };
 
