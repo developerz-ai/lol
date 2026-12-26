@@ -31,6 +31,19 @@ describeStage(
       expect(shown).toMatch(/box-1\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
       // A terminal is called by what runs in it, with its folder under that.
       expect(shown).toMatch(/htop ~/);
+      // Whatever is cut stands in full where one points at it.
+      it.stage().set('home/9', { goal: 'my-tmux' });
+      await it.settle();
+      const titles = it
+        .page()
+        .all('aside nav a[title]')
+        .map((each) => each.getAttribute('title'));
+      expect(titles).toContain('my-tmux\n/home/me');
+      expect(titles).toContain(
+        'invoices as PDF\n/home/me/workspace/acme/billing-and-subscriptions-service',
+      );
+      it.stage().set('home/9', { goal: null });
+      await it.settle();
       // No numbers of a server that is well, a word for one that is not.
       expect(shown).not.toContain('cpu');
       expect(shown).toMatch(/box-4.*(offline|away)/);
