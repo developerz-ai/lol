@@ -56,7 +56,9 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     let who: Me | undefined;
     let stopped = false;
     const watching = new Map<DeckId, number>();
-    const telling = new Set<Relay>();
+    const looking = new Map<DeckId, number>();
+    const partOf = (all: ReadonlyMap<DeckId, number>, relay: string): readonly string[] =>
+      [...all.keys()].filter((id) => relayPart(id) === relay).map(wireId);
 
     let resting: (() => void) | undefined;
 
@@ -118,10 +120,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         access: () => hub.access(relay.id),
         words: (code, address) => words(code, { address: hostOf(address) }),
         changed: keep,
-        watched: () =>
-          host.visible()
-            ? [...watching.keys()].filter((id) => relayPart(id) === relay.id).map(wireId)
-            : [],
+        watched: () => (host.visible() ? partOf(watching, relay.id) : []),
+        looked: () => (host.looked() ? partOf(looking, relay.id) : []),
       });
     const linkOf = (id: DeckId): Relay | undefined => {
       const relay = relayPart(id);
@@ -219,7 +219,10 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
             for (const relay of all) relay.rest(true);
           }, REST_MS);
         }
-        for (const relay of all) relay.sendWatched();
+        for (const relay of all) {
+          relay.sendWatched();
+          relay.sendLooked();
+        }
       }),
       () => untick?.(),
       onForgotten(host, goAway),
@@ -301,16 +304,35 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       await hub.remove(id);
     };
 
-    /** Several change at once when a page opens: one request says all of them. */
-    const tell = (id: DeckId): void => {
-      const relay = linkOf(id);
-      if (relay === undefined || telling.has(relay)) return;
-      telling.add(relay);
-      queueMicrotask(() => {
-        telling.delete(relay);
-        if (!stopped) relay.sendWatched();
-      });
+    /**
+     * Counts the places that show each, and tells its relay when that changes. Several change at
+     * once when a page opens: one request says all of them.
+     */
+    const counter = (all: Map<DeckId, number>, send: (relay: Relay) => void) => {
+      const telling = new Set<Relay>();
+      const tell = (id: DeckId): void => {
+        const relay = linkOf(id);
+        if (relay === undefined || telling.has(relay)) return;
+        telling.add(relay);
+        queueMicrotask(() => {
+          telling.delete(relay);
+          if (!stopped) send(relay);
+        });
+      };
+      /** One more place, until the returned function is called. */
+      return (id: DeckId): (() => void) => {
+        all.set(id, (all.get(id) ?? 0) + 1);
+        tell(id);
+        return () => {
+          const left = (all.get(id) ?? 1) - 1;
+          if (left > 0) all.set(id, left);
+          else all.delete(id);
+          tell(id);
+        };
+      };
     };
+    const watch = counter(watching, (relay) => relay.sendWatched());
+    const look = counter(looking, (relay) => relay.sendLooked());
 
     return {
       me: me.read,
@@ -352,16 +374,8 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
       loadHistory: async (id) => {
         await linkOf(id)?.loadHistory(wireId(id));
       },
-      watch: (id) => {
-        watching.set(id, (watching.get(id) ?? 0) + 1);
-        tell(id);
-        return () => {
-          const left = (watching.get(id) ?? 1) - 1;
-          if (left > 0) watching.set(id, left);
-          else watching.delete(id);
-          tell(id);
-        };
-      },
+      watch,
+      look,
       sessionIds,
       session: (id) => tables.sessions.get(id),
       beside: (id) => groups().get(id) ?? NONE,

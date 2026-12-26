@@ -150,6 +150,11 @@ export interface Calls {
   'session.resume': { in: { readonly session: string }; out: Session };
   'session.seen': { in: { readonly session: string }; out: null };
   /**
+   * All that somebody has in front of them on this page now, none while they are elsewhere: about
+   * these no message goes to their devices. Until a page says it, what it has open counts.
+   */
+  'session.look': { in: { readonly sessions: readonly string[] }; out: null };
+  /**
    * Ends it and takes it off the list. A queued one is dropped. One that is `external` is ended only
    * with the `startedAt` of the one somebody meant: its id is made of its name, and another one may
    * have that by now. That one is left alone, and so is one closed without it: `not_ours`.

@@ -16,7 +16,7 @@ The browser talks to the relay directly, so terminals and agent text never pass 
 - The hub signs a short token (Ed25519, 1 hour) naming the GitHub user and **one** relay as audience. A relay checks it against the hub's public key (`/.well-known/jwks.json`) and its own address, so a token given to one relay is refused by every other.
 - The hub signs a second kind, the notify token: 90 days, for one user and one relay. It opens nothing on a relay. The relay sends it back with `POST /api/notify` to reach that user's devices, and it is dead as soon as the user takes the relay off their list. A signing key that is replaced therefore stays published for 90 days.
 - A relay has a password. Who knows it can join, once; after that the sign-in is enough. The join link, `/deck#/join/<address>~<password>`, carries it in the URL fragment, which no server sees.
-- Every place of the page is in the fragment (`/deck#/session/<relay>/<session>`): one static page, kept on the device, and the hub never learns which server or session somebody looks at.
+- Every place of the page is in the fragment (`/deck#/session/<relay>/<session>`): one static page, kept on the device, and the hub never learns which server or session somebody looks at. The page takes a new release by itself, where it is, once nobody has looked at it for 45 s and no sheet is open; whoever opens it before that has the one from before, once.
 - A member sees and reaches **only their own** boxes, sessions, keys and providers. Every request is answered from the member's own rows.
 
 ## A relay in one line
@@ -50,7 +50,11 @@ A **session** is a lol or a plain shell in its own tmux window on a socket of it
 - **A terminal is there again after a restart of the server**: the same one in the list, its tab and its split, as a new shell in the folder it was in. Its first line says so, and which program ran in the last: that is not started again, as nobody can know whether it should be. One that was closed or killed before stays gone. A tmux session of the user's own is not begun again; it leaves the list.
 
 ## Bird's-eye view
-One row per box: CPU, memory, disk, and under it each session with its repo, its goal in a line, how far it is and how long it still takes. Percent is time done of time expected, `elapsed ÷ (elapsed + ETA)`; without an ETA it is the todo list's. **Yellow means it needs you**: a question, a finished run you have not looked at, a blocked one. Nothing else is yellow. A push message says the same when the page is closed.
+One row per box: CPU, memory, disk, and under it each session with its repo, its goal in a line, how far it is and how long it still takes. Percent is time done of time expected, `elapsed ÷ (elapsed + ETA)`; without an ETA it is the todo list's. **Yellow means it needs you**: a question, a finished run you have not looked at, a blocked one. Nothing else is yellow.
+
+**A push message says the same** when what it is about is in front of nobody: the page is closed, hidden, behind another window, or at another task. The page tells the relay what it shows, as a terminal that was left stays open for a while. The message goes through the hub, so one about a lol in somebody's own terminal says `lol` and the server's name, never the folder: the path of one may name another server. The switch for it is in the sheet a task is started from, for as long as it is off, and in Settings.
+
+**A lol that somebody runs by hand in a terminal counts as well**, `/goal` or not, in one of ours or in a tmux of the user's own. It has no link to the relay; the relay reads the title that lol gives its terminal ([`src/lol/app/title.cpp`](../../src/lol/app/title.cpp)), at every tenth second while the box is in view and every thirtieth else, and shows its state as a task's. How it stood when it was first looked at is news to nobody. Other programs are not told apart from any other: only lol's titles are known.
 
 ## The sidebar
 On every page from 768 px on, the same at each. It answers "what runs where, and who waits for me" without a click, and starts work in one.

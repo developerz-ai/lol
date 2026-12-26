@@ -29,6 +29,8 @@ export interface TestBox extends AsyncDisposable {
   /** Waits until the session is so, and gives it. */
   until(id: string, state: SessionState | ((session: Session) => boolean)): Promise<Session>;
   untilGone(id: string): Promise<void>;
+  /** The probe looks at everything, as it does by itself every ten seconds. */
+  all(): void;
   /** A second relay: nothing in memory, the same box. */
   again(): Promise<Sessions>;
 }
@@ -118,6 +120,7 @@ export const startBox = async (
         waiting.add(check);
         check();
       }),
+    all: () => probes.at(-1)?.all(),
     again: async () => {
       for (const probe of probes.splice(0)) probe.close();
       return watch();

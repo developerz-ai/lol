@@ -87,6 +87,7 @@ const SHAPES: { readonly [C in Call]: unknown } = {
   'session.reset': ofSession,
   'session.resume': ofSession,
   'session.seen': ofSession,
+  'session.look': t.object({ sessions: t.array(id, { max: 200 }) }),
   'session.close': t.object({ session: id, startedAt: t.number.int().min(0).optional() }),
   'term.open': t.object({ session: id, cols: cells, rows: cells }),
   'term.size': t.object({ term: t.number.int().min(1), cols: cells, rows: cells }),

@@ -88,7 +88,10 @@ test("one of the user's own tmux that is not there says that, and is not just ov
   const left = watch();
   const term = await openTerminal(box.line, { name: 'worker', ours: false }, 80, 24, left);
   await left.shows('$');
-  term.write(encoder.encode('\x02d'));
+  // As a person types them: keys less than a millisecond apart are text that was pasted to tmux.
+  term.write(encoder.encode('\x02'));
+  await Bun.sleep(50);
+  term.write(encoder.encode('d'));
   await left.over();
   expect(left.ends).toEqual([{}]);
   expect(await box.sshd.shell(`tmux list-sessions -F '#{session_name}'`)).toBe('worker\n');

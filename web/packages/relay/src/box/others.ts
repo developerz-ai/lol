@@ -3,7 +3,8 @@
 import type { Session } from '@web/protocol';
 import { refuse } from '../problem';
 import type { Other } from './probe';
-import { viewOfOther } from './view';
+import { Told } from './told';
+import { otherName, viewOfOther } from './view';
 
 export interface OthersEnv {
   readonly box: string;
@@ -19,6 +20,7 @@ const GONE = () => refuse('not_found', 'This tmux session is not there any more.
 export class Others {
   readonly #env: OthersEnv;
   #list: readonly Other[] = [];
+  readonly #says = new Told();
   /** This connection has told them. */
   #told = false;
   /** Closed here, and when each began; a look that began before that may still tell them. */
@@ -54,6 +56,14 @@ export class Others {
     return { name, ours: false };
   }
 
+  /** `false`: the session is none of theirs. */
+  seen(id: string): boolean {
+    const name = otherName(id.slice(id.indexOf('.') + 1));
+    const other = this.#list.find((each) => each.name === name);
+    if (other !== undefined && this.#says.seen(other.name)) this.#env.changed(this.#view(other));
+    return name !== null;
+  }
+
   /**
    * The page has asked whether somebody means it, and says which one that was: an editor may have
    * begun another one under the same name since, with work in it.
@@ -74,15 +84,23 @@ export class Others {
   }
 
   #view(other: Other): Session {
-    return viewOfOther(other, this.#env.box, this.#env.home());
+    return viewOfOther(other, this.#env.box, this.#env.home(), this.#says.of(other.name));
   }
 
   #keep(next: readonly Other[]): void {
     const before = this.#list;
     this.#list = next;
+    const was = new Map(before.map((other) => [other.name, other.began]));
+    for (const { name, says, began } of next) {
+      // Another one by the same name: what the one before it said is not of this one.
+      if (was.get(name) !== began) this.#says.hear(name, null, 0);
+      this.#says.hear(name, says, began, was.get(name) === began);
+    }
     for (const other of next) this.#env.changed(this.#view(other));
     for (const other of before) {
-      if (!this.#has(other.name)) this.#env.gone(this.#view(other).id);
+      if (this.#has(other.name)) continue;
+      this.#says.hear(other.name, null, 0);
+      this.#env.gone(this.#view(other).id);
     }
   }
 }

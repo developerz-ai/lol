@@ -143,6 +143,10 @@ export const calls: Handlers = {
     member.hostOf(session).seen(session);
     return null;
   },
+  'session.look': ({ page }, { sessions }) => {
+    page.looking = new Set(sessions);
+    return null;
+  },
   'session.close': async ({ member }, { session, startedAt }) => {
     await member.hostOf(session).end(session, startedAt);
     return null;

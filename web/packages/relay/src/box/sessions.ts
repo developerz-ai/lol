@@ -7,21 +7,13 @@ import { Fate } from './fate';
 import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
 import { Others } from './others';
 import type { Notes, StartSession } from './port';
-import type { Front, Meta, Seen, SeenSession } from './probe';
-import common from './scripts/common.sh' with { type: 'text' };
-import into from './scripts/into.sh' with { type: 'text' };
-import runText from './scripts/run.sh' with { type: 'text' };
-import sessionScript from './scripts/session.sh' with { type: 'text' };
-import confText from './scripts/tmux.conf' with { type: 'text' };
-import { quote } from './ssh/command';
+import type { Meta, Seen, SeenSession } from './probe';
+import { script } from './session-script';
+import { Shells } from './shells';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
 import { markOf, otherName, viewOf } from './view';
 import { Waiting } from './waiting';
-
-const script = `run_text=${quote((into + runText).trimEnd())}
-conf_text=${quote(confText.trimEnd())}
-${common}${into}${sessionScript}`;
 
 /** A run that died longer ago than this is not taken up by itself any more. */
 const FRESH_MS = 7 * 24 * 60 * 60_000;
@@ -57,7 +49,7 @@ export class Sessions {
   #home = '/';
   readonly #tally: Tally;
   #seen = new Map<string, SeenSession>();
-  readonly #fronts = new Map<string, Front>();
+  readonly #shells = new Shells();
   /** Of the user's own tmux. */
   readonly #others: Others;
   /** What the page has of each, as text, so that only a change is told. */
@@ -175,10 +167,11 @@ export class Sessions {
         return;
       case 'front':
         if (!this.#seen.has(what.id)) return;
-        this.#fronts.set(what.id, {
-          dir: what.dir ?? this.#fronts.get(what.id)?.dir ?? null,
-          runs: what.runs,
-        });
+        this.#shells.front(what.id, what);
+        this.#tell(what.id);
+        return;
+      case 'says':
+        this.#shells.says(what.id, what.says, this.#seen.get(what.id)?.meta.created ?? 0);
         this.#tell(what.id);
         return;
       case 'ready':
@@ -239,7 +232,7 @@ export class Sessions {
       home: this.#home,
       note: notes.get(`note.${seen.id}`),
       mark: notes.get(`seen.${seen.id}`),
-      front: this.#fronts.get(seen.id),
+      ...this.#shells.of(seen.id),
     });
   }
 
@@ -258,7 +251,7 @@ export class Sessions {
   #drop(id: string): void {
     const { box, notes } = this.#env;
     this.#seen.delete(id);
-    this.#fronts.delete(id);
+    this.#shells.drop(id);
     this.#tally.drop(id);
     this.#tally.drop(`front ${id}`);
     this.talk.forget(id);
@@ -461,7 +454,9 @@ export class Sessions {
   }
 
   seen(id: string): void {
+    if (this.#others.seen(id)) return;
     const seen = this.#find(id);
+    this.#shells.seen(seen.id);
     this.#env.notes.set(`seen.${seen.id}`, markOf(this.#view(seen)));
     this.#tell(seen.id);
   }

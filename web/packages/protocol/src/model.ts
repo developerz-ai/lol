@@ -212,6 +212,7 @@ export interface Session {
   readonly name: string;
   /** Of a shell: the program in front, `htop`; `null` at its prompt. Unset where nobody can tell. */
   readonly runs?: string | null;
+  /** Of a shell `idle`, or what the lol says that somebody runs in it by hand. */
   readonly state: SessionState;
   readonly reason?: string;
   /** What it was asked to do, as typed. */

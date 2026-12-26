@@ -60,6 +60,7 @@ const open = async (
           furnish();
           // biome-ignore lint/suspicious/noDocumentCookie: the micro-DOM has only the property
           document.cookie = `${WHO_COOKIE}=${encodeURIComponent(before.here ?? 'gh:1')}`;
+          document.hasFocus = () => true;
           document.querySelector = ((selector: string) =>
             selector === 'meta[name="viewport"]' ? viewport : null) as never;
           return session.get(key) ?? null;

@@ -31,6 +31,12 @@ const lasted = (millis: number): string => {
 };
 
 /**
+ * A lol that somebody runs in a terminal goes by no name: a terminal can be in any folder, and the
+ * path of one may name a server, as that of a mounted one does.
+ */
+const nameOf = ({ kind, name }: Session): string => (kind === 'shell' ? 'lol' : name);
+
+/**
  * No word of the agent and no server address: the hub sees neither (docs/idea/19-web.md). A box
  * that has only its address as a name is left out.
  */
@@ -39,10 +45,11 @@ export const noticeOf = (session: Session, box: Box): Notice => {
   const parts = [
     box.name === box.host ? null : box.name,
     prs === 0 ? null : prs === 1 ? '1 pull request' : `${prs} pull requests`,
-    lasted(session.changedAt - session.startedAt),
+    // Since when a lol has worked in somebody's own terminal is not known.
+    session.kind === 'shell' ? null : lasted(session.changedAt - session.startedAt),
   ];
   return {
-    title: `${session.name}: ${WORDS[session.state] ?? session.state}`,
+    title: `${nameOf(session)}: ${WORDS[session.state] ?? session.state}`,
     body: parts.filter((part) => part !== null).join(' · '),
     session: session.id,
   };

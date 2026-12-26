@@ -98,3 +98,14 @@ test('the message holds neither the words of the agent nor the address of the se
     body: 'shop · 2 pull requests · 2 h 5 min',
   });
 });
+
+test('a lol in a terminal goes by no folder: the path of one may name a server', () => {
+  const box = { name: 'shop', host: '203.0.113.7' } as unknown as Box;
+  for (const name of ['acme/shop', 'mnt/db.example.com/data', '~']) {
+    const session = { id: 'b.1', kind: 'shell', state: 'done', prs: [], name, dir: `/w/${name}` };
+    const { title, body } = noticeOf(session as never, box);
+    expect(title).toBe('lol: done');
+    expect(body).toContain('shop');
+    expect(body).not.toContain(name);
+  }
+});

@@ -232,6 +232,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
       live?.attached.claim();
     },
   );
+  createEffect(shown, (shown) => (shown ? deck.look(props.session) : undefined));
   // On a phone the keyboard would come up over what one wants to read.
   createEffect(taking, (paper) => {
     if (!hand) paper?.focus();

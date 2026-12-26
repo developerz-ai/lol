@@ -115,6 +115,11 @@ export class FakeHost implements Host {
   visible(): boolean {
     return this.shown;
   }
+  /** Its window has the focus. */
+  worked = true;
+  looked(): boolean {
+    return this.shown && this.worked;
+  }
   onWake(run: () => void): () => void {
     this.#wakes.add(run);
     return () => void this.#wakes.delete(run);

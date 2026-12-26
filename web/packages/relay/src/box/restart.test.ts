@@ -65,7 +65,10 @@ test("the user's own tmux that a restart ended is off the list", async () => {
   await using box = await startBox();
   const { sessions } = box;
   await box.again(); // the probe of these is over
-  sessions.hear({ t: 'others', list: [{ name: 'mine', path: '/', cmd: 'bash', began: 1 }] });
+  sessions.hear({
+    t: 'others',
+    list: [{ name: 'mine', path: '/', cmd: 'bash', says: null, began: 1 }],
+  });
   expect(sessions.list()).toHaveLength(1);
   sessions.begin();
   const probe = await startProbe(

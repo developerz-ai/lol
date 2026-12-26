@@ -42,6 +42,7 @@ const TABLE: { readonly [C in Exclude<Call, 'hello'>]: Attack } = {
   'session.reset': ({ session }) => ({ session }),
   'session.resume': ({ session }) => ({ session }),
   'session.seen': ({ session }) => ({ session }),
+  'session.look': { own: { sessions: [] } },
   'session.close': ({ session }) => ({ session }),
   'term.open': ({ session }) => ({ session, cols: 80, rows: 24 }),
   'term.size': ({ term }) => ({ term, cols: 1, rows: 1 }),

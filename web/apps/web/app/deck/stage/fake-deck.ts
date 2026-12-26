@@ -184,6 +184,7 @@ export const fakeDeck = (scene: Scene): Stage => {
       watched.add(id);
       return () => void watched.delete(id);
     },
+    look: () => () => undefined,
     sessionIds: (at) =>
       sessions()
         .filter((each) => each.beside === null && (at === undefined || each.box === at))

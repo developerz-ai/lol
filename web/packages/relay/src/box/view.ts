@@ -1,6 +1,7 @@
 // What the page shows of a session, out of what the probe has seen of it.
 import { percentOf, type Session } from '@web/protocol';
 import type { Front, Other, SeenSession } from './probe';
+import type { Said } from './told';
 
 /** `org/repo` and what is under it for `~/workspace/org/repo`, else the path from home. */
 export const nameOf = (dir: string, home: string): string => {
@@ -37,15 +38,26 @@ export interface ViewOf {
   readonly mark: string | null;
   /** Of a shell, once the probe has told it. */
   readonly front: Front | undefined;
+  /** Of a shell with a lol in it. */
+  readonly said: Said | undefined;
 }
 
-const ATTENTION = new Set<Session['state']>(['asking', 'done', 'blocked', 'stopped', 'ended']);
+export const ATTENTION: ReadonlySet<Session['state']> = new Set<Session['state']>([
+  'asking',
+  'done',
+  'blocked',
+  'stopped',
+  'ended',
+]);
 
 /** Names one state of a session: seen once, it stays seen until the state is another one. */
 export const markOf = (session: Pick<Session, 'state' | 'changedAt'>): string =>
   `${session.state} ${session.changedAt}`;
 
-export const viewOf = (seen: SeenSession, { box, home, note, mark, front }: ViewOf): Session => {
+export const viewOf = (
+  seen: SeenSession,
+  { box, home, note, mark, front, said }: ViewOf,
+): Session => {
   const { meta, state } = seen;
   const now = stateOf(seen);
   const changedAt = state === null ? meta.created : state.changed_at * 1000;
@@ -80,6 +92,7 @@ export const viewOf = (seen: SeenSession, { box, home, note, mark, front }: View
       meta.kind === 'lol' &&
       ATTENTION.has(now.state) &&
       markOf({ state: now.state, changedAt }) !== mark,
+    ...(seen.live ? said : {}),
   };
 };
 
@@ -96,7 +109,12 @@ export const otherName = (id: string): string | null =>
 /** tmux names the program and not whose child it is, so a script of a shell counts as its prompt. */
 const SHELL = /^(ba|z|fi|k|mk|da|tc|c)?sh$/;
 
-export const viewOfOther = (other: Other, box: string, home: string): Session => ({
+export const viewOfOther = (
+  other: Other,
+  box: string,
+  home: string,
+  said: Said | undefined,
+): Session => ({
   id: `${box}.${otherId(other.name)}`,
   box,
   kind: 'shell',
@@ -119,4 +137,5 @@ export const viewOfOther = (other: Other, box: string, home: string): Session =>
   model: null,
   ask: null,
   unseen: false,
+  ...said,
 });

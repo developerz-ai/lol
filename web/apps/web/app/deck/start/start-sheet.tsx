@@ -14,6 +14,7 @@ import { useToast } from '../parts/toast';
 import { Trouble } from '../parts/trouble';
 import { type As, lineOf, readDraft, writeDraft } from '../session/compose';
 import { modelName } from '../session/words';
+import { PushSwitch } from '../setup/push-switch';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
@@ -360,6 +361,9 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
                 />
               )}
             </Show>
+          </Show>
+          <Show when={!isShell()}>
+            <PushSwitch offer />
           </Show>
           <Show when={trouble()}>{(problem) => <Trouble problem={problem()} />}</Show>
         </div>
