@@ -139,6 +139,7 @@ struct Recorded {
     Messages messages; // shared with the request: shows if the loop ever changed one it sent
     std::vector<std::string> tools;
     bool wait_out_outages = true;
+    std::optional<std::chrono::minutes> longest_park{};
     std::string session_secret{};
     bool cache = true;
     std::string agent{};
@@ -249,6 +250,7 @@ public:
                          .messages = req.messages,
                          .tools = {},
                          .wait_out_outages = req.wait_out_outages,
+                         .longest_park = req.longest_park,
                          .session_secret = req.session_secret,
                          .cache = req.cache,
                          .agent = req.agent,

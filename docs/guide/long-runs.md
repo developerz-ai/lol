@@ -31,9 +31,11 @@ It asks again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes, and ne
 ## A usage limit
 A limit with a reset time parks the run until then:
 ```
-⏸ out of fuel until tomorrow 00:50 (1h00m): goes on by itself
+⏸ work.router/glm-5.4 is out of fuel until tomorrow 00:50 (1h00m): team plan. Goes on by itself
 ```
-If you would rather go on now with another model: Esc, `/model <name>`, then type a line.
+It names the model and, behind a [router](providers.md#pool-your-subscriptions-and-keys) that says it, the account. Another account of the router may be free and still not help: it does not serve that model. If you would rather go on now with another one: Esc, `/model <name>`, then type a line.
+
+An agent that works for the main one waits an hour at most. Is its model back later than that, the main agent is told which one is empty and until when, and gives the work to another.
 
 ## A reply cut off halfway
 Nothing of a cut reply has run, because tools run only from a complete one. lol asks again after 2 s, 10 s, 30 s, 1 and 2 minutes; after the sixth cut in a row it asks for shorter replies (when they were long ones), then the next model of the agent's list, and then again after 10, 30 and 90 minutes. A line you type ends such a wait. Only then does the run end, saying what it tried, and `lol -c` goes on. What a cut reply cost, no provider says: lol estimates it from the bytes, so the cost reads `~$1.23` from then on, and `--max-cost` counts it on the high side.

@@ -126,7 +126,11 @@ reading_from_rate_limit_headers(std::span<const net::Header> headers, SystemTime
 class FuelGauge {
 public:
     void update(std::string_view provider, FuelReading reading);
-    void mark_exhausted(std::string_view provider, std::string_view model, SystemTime until);
+    // `accounts`: whose quota it is, as Park names them.
+    void mark_exhausted(std::string_view provider,
+                        std::string_view model,
+                        SystemTime until,
+                        std::string accounts = {});
     // Another key or URL goes by this name now: what the old one had left, or had used up, is no
     // word on it.
     void forget(std::string_view provider);
@@ -136,11 +140,19 @@ public:
     // out of fuel and the reset is still ahead.
     [[nodiscard]] std::optional<SystemTime>
     exhausted_until(std::string_view provider, std::string_view model, SystemTime now) const;
+    // As mark_exhausted() was told last.
+    [[nodiscard]] std::string accounts_of(std::string_view provider, std::string_view model) const;
 
 private:
     mutable std::mutex mutex_;
     std::map<std::string, FuelReading, std::less<>> readings_{};
-    std::map<std::pair<std::string, std::string>, SystemTime> spent_{}; // {provider, model} → reset
+
+    struct Spent {
+        SystemTime until{};
+        std::string accounts{};
+    };
+
+    std::map<std::pair<std::string, std::string>, Spent> spent_{}; // {provider, model} →
 };
 
 // --- fetches ------------------------------------------------------------------------------------

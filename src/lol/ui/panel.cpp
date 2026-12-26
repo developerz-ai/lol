@@ -18,7 +18,7 @@ namespace {
 
 constexpr std::size_t kNameMax = 14;
 constexpr std::size_t kNameWide = 28; // where the row has room to spare
-constexpr std::size_t kModelMax = 32; // `router/gpt-6.2-sol[400k]`, `anthropic/claude-opus-5-5[1m]`
+constexpr std::size_t kModelMax = 56; // `work/openrouter/deepseek-v4.1-flash-1214[1m]`
 constexpr std::size_t kElapsedCols = 5;
 constexpr std::size_t kTokenCols = 6;
 constexpr std::size_t kActionMin = 8;
@@ -62,9 +62,10 @@ std::string window(std::uint64_t tokens) {
 
 // A row's model in its parts: `work/` `gpt-6.2-sol` `[400k]` for `work.router/openai/gpt-6.2-sol`
 // with a 400k window. The provider loses its profile, but a `router` its name instead: with two of
-// them only `work/` and `home/` say which. The model is its last part (show::model); the window is
-// unknown → no brackets. The ref's shape is the config's (`[<profile>.]<provider>/<model>`), split
-// here because `ui` sits below `config` (12-architecture § dependency rule).
+// them only `work/` and `home/` say which. Whose accounts serve it there comes next: `work/sub/`,
+// `work/openrouter/`. The model is its last part (show::model); the window is unknown → no
+// brackets. The ref's shape is the config's (`[<profile>.]<provider>/<model>`), split here because
+// `ui` sits below `config` (12-architecture § dependency rule).
 struct RowModel {
     std::string provider, name, window;
 
@@ -84,6 +85,9 @@ RowModel row_model(const AgentRow& row, bool whole) {
             provider = own == "router" ? provider.substr(0, dot) : own;
         }
         m.provider = one_line(provider) + "/";
+        if (!row.served_by.empty()) {
+            m.provider += one_line(row.served_by) + "/";
+        }
     }
     if (row.context_window > 0) {
         m.window = "[" + window(row.context_window) + "]";
@@ -91,7 +95,7 @@ RowModel row_model(const AgentRow& row, bool whole) {
     return m;
 }
 
-// `router/gpt-6.2-sol[400k]` fitted to `cols`: provider and window dim, the model in an accent. A
+// `work/sub/gpt-6.2-sol[400k]` fitted to `cols`: provider and window dim, the model in an accent. A
 // cut one is dim whole: its parts no longer line up.
 std::string model_cell(const RowModel& m, std::size_t cols, const Style& s) {
     const auto plain = m.plain();

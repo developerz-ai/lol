@@ -158,9 +158,9 @@ void Fanout::on_compact(std::string_view agent, std::int64_t before, std::int64_
     }
 }
 
-void Fanout::on_park(std::chrono::system_clock::time_point until) {
+void Fanout::on_park(const provider::Park& park) {
     for (auto* s : sinks_) {
-        s->on_park(until);
+        s->on_park(park);
     }
 }
 
@@ -314,18 +314,19 @@ void Ledger::on_usage(const provider::UsageRecord& record) {
     }
 }
 
-void Ledger::on_park(provider::SystemTime until) {
+void Ledger::on_park(const provider::Park& park) {
     {
         // A reset given as "in 300 s" moves a little with every agent that asks.
         constexpr auto kSame = std::chrono::minutes{1};
         const std::scoped_lock lock(mutex_);
-        if (parked_until_ && until < *parked_until_ + kSame && until > *parked_until_ - kSame) {
+        const auto [known, first] = parked_until_.try_emplace(park.model, park.until);
+        if (!first && park.until < known->second + kSame && park.until > known->second - kSame) {
             return;
         }
-        parked_until_ = until;
+        known->second = park.until;
     }
     if (parked_) {
-        parked_(until);
+        parked_(park);
     }
 }
 
@@ -444,9 +445,9 @@ void JsonObserver::on_judge(const agent::Verdict& verdict) {
     events_.judge(verdict.met, verdict.gaps, verdict.wait.value_or(false));
 }
 
-void JsonObserver::on_park(std::chrono::system_clock::time_point until) {
+void JsonObserver::on_park(const provider::Park& park) {
     const std::scoped_lock lock(mutex_);
-    events_.park(until);
+    events_.park(park);
 }
 
 void JsonObserver::on_wait(std::string_view provider,
@@ -589,13 +590,22 @@ std::string until_text(std::chrono::system_clock::time_point until,
     return std::format("{} ({})", at, ui::show::duration(wait));
 }
 
-void StderrObserver::on_park(std::chrono::system_clock::time_point until) {
+void StderrObserver::on_park(const provider::Park& park) {
     const auto now = std::chrono::system_clock::now();
-    tell_stderr(std::format("lol: ⏸ rate limited; resumes {} by itself\n", until_text(until, now)));
-    if (until - now >= std::chrono::hours{1}) { // longer than anyone waits for it unasked
+    tell_stderr(std::format("lol: ⏸ {}; goes on by itself\n",
+                            for_fd(STDERR_FILENO, out_of_fuel(park, now))));
+    if (park.until - now >= std::chrono::hours{1}) { // longer than anyone waits for it unasked
         tell_stderr("lol: to go on now, stop it and run the command it prints with another model: "
                     "-m <ref> (lol models lists them)\n");
     }
+}
+
+std::string out_of_fuel(const provider::Park& park, std::chrono::system_clock::time_point now) {
+    return std::format("{} is out of fuel until {}{}{}",
+                       park.model,
+                       until_text(park.until, now),
+                       park.accounts.empty() ? "" : ": ",
+                       park.accounts);
 }
 
 void StderrObserver::on_wait(std::string_view provider,

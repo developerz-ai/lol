@@ -421,6 +421,21 @@ std::optional<GatewayVerdict> gateway_verdict(const Error& error) {
     if (const auto after = json::int_at(*router, "retry_after_s"); after && *after >= 0) {
         verdict.retry_after = std::chrono::seconds{*after};
     }
+    if (const auto* accounts = router->if_contains("accounts");
+        accounts != nullptr && accounts->is_array()) {
+        for (const auto& each : accounts->get_array()) {
+            const auto* account = each.if_object();
+            if (account == nullptr || json::string_at(*account, "reset_at").empty()) {
+                continue;
+            }
+            // The first refusal of a pool names nobody, only the provider.
+            const auto label = json::string_at(*account, "label");
+            if (const auto name = label.empty() ? json::string_at(*account, "provider") : label;
+                !name.empty()) {
+                verdict.cooling.emplace_back(name);
+            }
+        }
+    }
     return verdict;
 }
 

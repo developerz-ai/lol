@@ -30,12 +30,16 @@ class RecordingListener final : public RouterListener {
 public:
     std::vector<UsageRecord> usage;
     std::vector<SystemTime> parks;
+    Park parked;                        // the last one
     std::vector<std::string> failovers; // "<status> → <next provider>"
     std::vector<std::string> skips;     // "<model not asked> → <model asked>"
 
     void on_usage(const UsageRecord& record) override { usage.push_back(record); }
 
-    void on_park(SystemTime until) override { parks.push_back(until); }
+    void on_park(const Park& park) override {
+        parks.push_back(park.until);
+        parked = park;
+    }
 
     void on_failover(const Error& error, const Target& next) override {
         failovers.push_back(std::to_string(error.status) + " → " + next.provider->name());
@@ -853,6 +857,62 @@ TEST_CASE("router: with every target out of fuel the pause ends with whoever is 
     CHECK(w.listener.parks.size() == 1);
     CHECK(known.asked.size() == 1);
     CHECK(w.listener.skips == std::vector<std::string>{"glm → glm-b"});
+}
+
+constexpr std::string_view kPoolEmpty = R"({"error":{"message":"rate limited","router":{
+    "retryable":true,"reset_at":"2026-12-14T17:00:00.000Z","retry_after_s":18000,"accounts":[
+    {"account":"acct_1","label":"team plan","state":"cooling-down","reset_at":"2026-12-14T17:00:00Z"},
+    {"account":"acct_2","label":"chat plan","state":"model-unsupported","reset_at":null},
+    {"account":"acct_3","label":null,"provider":"zai","state":"cooling-down","reset_at":"2026-12-14T18:00:00Z"}]}}})";
+
+TEST_CASE("router: a pause says which model is out of fuel, and whose accounts",
+          "[provider][router]") {
+    World w;
+    w.transport.push(response(429, std::string{kPoolEmpty}));
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    REQUIRE(run(router.stream(hello(), sink)).has_value());
+    CHECK(w.listener.parks.size() == 1);
+    CHECK(w.listener.parked.model == "zai/glm");
+    // Not the one that does not serve it. Without a name its provider has to do.
+    CHECK(w.listener.parked.accounts == "team plan, zai");
+}
+
+TEST_CASE("router: a caller that main waits for is not parked for longer than it allows",
+          "[provider][router]") {
+    // A worker sat out a weekly limit, and the run with it: nobody was told.
+    World w;
+    const auto back = w.clock.now() + std::chrono::hours{2};
+    w.gauge.mark_exhausted("zai", "glm", back, "team plan");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    auto request = hello();
+    SECTION("an hour is too long") {
+        request.longest_park = std::chrono::hours{1};
+    }
+    SECTION("no wait at all: it has another model to turn to") {
+        request.wait_out_outages = false;
+    }
+    const auto r = run(router.stream(request, sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().back_at == back);
+    CHECK(can_fail_over(r.error())); // the next model of a role's list is asked
+    CHECK(r.error().model == "glm");
+    CHECK(w.listener.parks.empty());
+    CHECK(w.transport.requests.empty());
+}
+
+TEST_CASE("router: a wait that its caller allows is waited out", "[provider][router]") {
+    World w;
+    w.gauge.mark_exhausted("zai", "glm", w.clock.now() + std::chrono::minutes{50});
+    w.transport.push_fixture("openrouter/text.sse");
+    auto router = w.router({{&w.first, "glm"}});
+    RecordingSink sink;
+    auto request = hello();
+    request.longest_park = std::chrono::hours{1};
+    REQUIRE(run(router.stream(request, sink)).has_value());
+    CHECK(w.listener.parks.size() == 1);
 }
 
 TEST_CASE("router: with reasoning off, only a target its list says can think is told so",

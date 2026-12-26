@@ -210,9 +210,15 @@ void JsonEvents::judge(bool met, const std::vector<std::string>& gaps, bool wait
     emit(std::move(event));
 }
 
-void JsonEvents::park(std::chrono::system_clock::time_point until) {
-    emit({{"t", "park"},
-          {"until", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(until))}});
+void JsonEvents::park(const provider::Park& park) {
+    boost::json::object event{
+        {"t", "park"},
+        {"until", std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(park.until))},
+        {"model", park.model}};
+    if (!park.accounts.empty()) {
+        event["accounts"] = park.accounts;
+    }
+    emit(std::move(event));
 }
 
 void JsonEvents::wait(std::string_view provider,

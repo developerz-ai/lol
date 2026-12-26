@@ -238,9 +238,9 @@ public:
     virtual void
     on_compact(std::string_view /*agent*/, std::int64_t /*before*/, std::int64_t /*after*/) {}
 
-    // Every account of the provider is out of fuel: nothing runs until `until`. There is no end
-    // event; it is over once that time has passed or the run ended.
-    virtual void on_park(std::chrono::system_clock::time_point /*until*/) {}
+    // Out of fuel: whoever asks this model waits. There is no end event; it is over once that time
+    // has passed or the run ended.
+    virtual void on_park(const provider::Park& /*park*/) {}
 
     // The provider is down and the run waits for it, without an end: once per outage, however many
     // agents wait. `why`: "503", or what the connection said.

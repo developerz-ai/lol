@@ -40,6 +40,9 @@ struct Error {
     // all the same: what it likely used, and the most it can have used (estimate.hpp). Else empty.
     Usage likely{};
     Usage at_most{};
+    // Its quota is used up until then, longer than this caller waits (Request::longest_park): the
+    // run goes on with another model, and nobody asks this one again before.
+    std::optional<std::chrono::system_clock::time_point> back_at{};
     // The picture a refusal names by its place in the request: its ordinal among the request's
     // pictures, in order (named_image).
     std::optional<std::size_t> image{};
@@ -94,6 +97,18 @@ struct Error {
 struct GatewayVerdict {
     bool retryable = true;
     std::optional<std::chrono::seconds> retry_after{};
+    // The accounts that a clock brings back, by the names their owner gave them; empty: the gateway
+    // does not say them.
+    std::vector<std::string> cooling{};
+};
+
+// A call waits: `model`, as it was asked for (`provider/model`), and what stands in for it have
+// used up their quota. The first one of them is back at `until`; `accounts` are that one's, by name
+// (`team plan, spare key`), where a gateway says them.
+struct Park {
+    std::chrono::system_clock::time_point until{};
+    std::string model{};
+    std::string accounts{};
 };
 
 // The verdict of an http or stream error whose body carries `error.router`; nullopt otherwise.

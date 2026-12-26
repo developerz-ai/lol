@@ -45,7 +45,7 @@ public:
     void on_judge(const agent::Verdict& verdict) override;
     void on_mail(std::string_view from, std::string_view to, std::string_view text) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
@@ -89,7 +89,7 @@ public:
     using OverBudget = std::function<void(double spent)>;
     using Record = std::function<void(const provider::UsageRecord&)>;
 
-    using Parked = std::function<void(provider::SystemTime until)>;
+    using Parked = std::function<void(const provider::Park& park)>;
 
     Ledger(std::optional<double> max_cost_usd,
            OverBudget over_budget,
@@ -97,7 +97,7 @@ public:
            Parked parked = {});
 
     void on_usage(const provider::UsageRecord& record) override;
-    void on_park(provider::SystemTime until) override;
+    void on_park(const provider::Park& park) override;
     void on_failover(const provider::Error& error, const provider::Target& next) override;
 
     // `heard` gets every record from now on, with what one call cost, besides `record`.
@@ -139,11 +139,12 @@ private:
     };
 
     Totals totals_;
-    std::map<std::string, PerModel> run_;              // by model id
-    std::size_t failovers_ = 0;                        // in this run
-    bool unpriced_ = false;                            // some reply had no known cost
-    double ceiling_usd_ = 0;                           // what the cap compares with
-    std::optional<provider::SystemTime> parked_until_; // said once, not by every agent that parks
+    std::map<std::string, PerModel> run_; // by model id
+    std::size_t failovers_ = 0;           // in this run
+    bool unpriced_ = false;               // some reply had no known cost
+    double ceiling_usd_ = 0;              // what the cap compares with
+    // Model → until when: said once, not by every agent that parks.
+    std::map<std::string, provider::SystemTime, std::less<>> parked_until_;
     std::atomic<bool> tripped_{false};
 };
 
@@ -174,11 +175,15 @@ void tell_stderr(std::string_view text) noexcept;
 [[nodiscard]] std::string until_text(std::chrono::system_clock::time_point until,
                                      std::chrono::system_clock::time_point now);
 
+// `work.router/glm-5.4 is out of fuel until 14:05: team plan`, the accounts where they are known.
+[[nodiscard]] std::string out_of_fuel(const provider::Park& park,
+                                      std::chrono::system_clock::time_point now);
+
 // `lol -p` on stderr: why the run stands still, and what the user should know. stdout stays the
 // report's, or the --json stream's.
 class StderrObserver final : public agent::Observer {
 public:
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
@@ -209,7 +214,7 @@ public:
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;

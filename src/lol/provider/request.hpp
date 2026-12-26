@@ -9,6 +9,7 @@
 
 #include <boost/json/object.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,6 +48,9 @@ struct Request {
     // False: a provider that is down ends the call after the quick tries, for a caller that has
     // another model to turn to (an automatic pick, which main replaces; docs/idea/15 § 2).
     bool wait_out_outages = true;
+    // How long it waits for a quota that is used up; unset: until it is back. A subagent's: main
+    // sits and waits for it, and can give its work to another model.
+    std::optional<std::chrono::minutes> longest_park{};
     std::string agent{}; // the asking agent's name ("main", a subagent's); empty = unnamed
     // How the model list says this model takes thinking (Anthropic format); the router sets it per
     // target. Unset: a form learned from a 400, else the model's name decides.

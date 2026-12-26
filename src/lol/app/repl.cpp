@@ -119,7 +119,7 @@ std::unique_ptr<RunBoard> watch(Session& session) {
         [&session](std::string_view model, const provider::Usage& usage) {
             return session.price(model, usage);
         },
-        [&session](std::string_view model) { return session.context_window(model); });
+        [&session](std::string_view model) { return session.served(model); });
     session.observers().add(*board);
     return board;
 }

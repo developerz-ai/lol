@@ -115,7 +115,7 @@ public:
     on_usage(std::string_view agent, std::string_view model, const provider::Usage& usage) override;
     void on_judge(const agent::Verdict& verdict) override;
     void on_compact(std::string_view agent, std::int64_t before, std::int64_t after) override;
-    void on_park(std::chrono::system_clock::time_point until) override;
+    void on_park(const provider::Park& park) override;
     void on_wait(std::string_view provider,
                  std::chrono::system_clock::time_point since,
                  std::string_view why) override;
