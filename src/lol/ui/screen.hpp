@@ -266,8 +266,8 @@ private:
     std::vector<std::string> waiting_; // printed before open(), or while the terminal is lent_
     Voice last_ = Voice::plain;        // of the last print
     bool blank_last_ = true;           // it ended in a blank row, or nothing is printed yet
-    std::string appended_;             // what append_frame() said last
     bool prompted_ = false;            // the last row is the prompt's (append_prompt)
+    std::string appended_;             // what append_frame() said last
 
     // Geometry of what is on screen now.
     std::size_t blank_below_ = 0; // when placed: blank rows under the live area
@@ -290,8 +290,8 @@ private:
     bool input_active_ = false;
     bool lent_ = false;   // the editor writes, or is about to
     bool unsaid_ = false; // it will not say when it is done
+    bool rings_ = false;  // the bell, meanwhile
     std::optional<std::chrono::steady_clock::time_point> lent_since_; // of an unsaid_ one
-    bool rings_ = false;                                              // the bell, meanwhile
     std::string input_;
     // The width the editor laid it out at: after a resize the old one, until its next key.
     std::size_t input_cols_ = 0;

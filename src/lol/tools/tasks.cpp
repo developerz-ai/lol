@@ -102,13 +102,13 @@ void Job::offer(std::string_view line) {
     if (matched_ || !spec_.until(line)) {
         return;
     }
-    matched_ = std::string(line);
+    const auto& matched = matched_.emplace(line);
     if (!spec_.silence_after_match) {
         spec_.silence = milliseconds(0); // ready: a quiet server from here on is fine
     }
     wake_waiters();
     for (auto& fn : std::exchange(on_matched_, {})) {
-        fn(*matched_);
+        fn(matched);
     }
 }
 

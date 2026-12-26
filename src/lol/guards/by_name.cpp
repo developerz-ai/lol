@@ -15,11 +15,11 @@
 
 namespace lol::guards {
 
-namespace {
-
 bool holds_variable(std::string_view word) {
     return word.find_first_of("$`") != std::string_view::npos;
 }
+
+namespace {
 
 // `$@`, `${*}`, `"${@:2}"`: all arguments.
 bool all_arguments(std::string_view word) {

@@ -3,7 +3,6 @@
 
 import type { JSX } from '@solidjs/web';
 import {
-  ConfirmDialog,
   Dialog,
   Drawer,
   type IconGlyph,
@@ -12,15 +11,17 @@ import {
   type ToastStore,
   toastStore,
 } from '@ultimat3/ui';
-import { createSignal, flush, onCleanup, onSettled } from 'solid-js';
+import type { Problem } from '@web/protocol';
+import { createSignal, flush, onCleanup, onSettled, Show } from 'solid-js';
 import { problemOf } from '../store/error';
-import { IconButton } from './button';
+import { Button, IconButton } from './button';
 import type { MenuProps } from './menu';
 import menu from './menu.module.scss';
 import type { ConfirmProps, SheetProps } from './sheet';
 import sheet from './sheet.module.scss';
 import { useT } from './text';
 import toast from './toast.module.scss';
+import { Trouble } from './trouble';
 
 export { toastStore };
 
@@ -110,46 +111,54 @@ export function SheetOver(props: SheetProps): JSX.Element {
   );
 }
 
-/**
- * The kit's is opened by a button of its own and does not say when it closes. Here it is a menu
- * that opens it: that button is not shown, and the dialog's own events do the rest.
- */
+/** A sheet that asks. */
 export function ConfirmOver(props: ConfirmProps): JSX.Element {
   const t = useT();
-  const closed = closedOnLeaving();
-  let around: HTMLElement | undefined;
+  const [busy, setBusy] = createSignal(false);
+  const [trouble, setTrouble] = createSignal<Problem | undefined>();
+  let words: HTMLElement | undefined;
+  // The way out has the focus: Enter by mistake takes nothing away.
   onSettled(() => {
-    const dialog = around?.querySelector('dialog');
-    const answered = (): void => props.onClose();
-    dialog?.addEventListener('close', answered);
-    dialog?.showModal();
-    return () => dialog?.removeEventListener('close', answered);
+    words?.closest('dialog')?.querySelector<HTMLElement>('footer button')?.focus();
   });
+  // Not while it runs: a refusal would be told to nobody.
+  const close = (): void => {
+    if (!busy()) props.onClose();
+  };
+  const confirm = async (): Promise<void> => {
+    setBusy(true);
+    setTrouble(undefined);
+    try {
+      await props.onConfirm();
+      props.onClose();
+    } catch (error) {
+      setTrouble(problemOf(error));
+      setBusy(false);
+    }
+  };
   return (
-    <span
-      class={sheet.confirm}
-      ref={(el) => {
-        around = el;
-        closed(el);
-      }}
+    <SheetOver
+      title={props.title}
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close}>{t('deck.keep')}</Button>
+          <Button kind="danger" busy={busy()} onClick={() => void confirm()}>
+            {props.action}
+          </Button>
+        </>
+      }
     >
-      <ConfirmDialog
-        title={props.title}
-        consequence={props.children}
-        trigger={props.action}
-        confirmLabel={props.action}
-        cancelLabel={t('deck.keep')}
-        onConfirm={async () => {
-          try {
-            await props.onConfirm();
-            return undefined;
-          } catch (error) {
-            const { message, fix } = problemOf(error);
-            return fix === undefined ? message : `${message} ${fix}`;
-          }
+      <p
+        class={sheet.question}
+        ref={(el) => {
+          words = el;
         }}
-      />
-    </span>
+      >
+        {props.children}
+      </p>
+      <Show when={trouble()}>{(why) => <Trouble problem={why()} />}</Show>
+    </SheetOver>
   );
 }
 

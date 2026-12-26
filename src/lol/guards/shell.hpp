@@ -82,15 +82,15 @@ enum class Block : std::uint8_t { none, opens, parts, closes };
 
 // Of the places a line may stand in each once, and no more than anyone can follow: the newest.
 // False: there were more. Every `cd` that may not run would double them.
-inline constexpr std::size_t kMostPlaces = 64;
+inline constexpr std::size_t kMostPlaces = 128;
 
 template <class Place>
-[[nodiscard]] bool keep_few(std::vector<Place>& places) {
+[[nodiscard]] bool keep_few(std::vector<Place>& places, std::size_t most = kMostPlaces) {
     std::vector<Place> few;
     bool all = true;
     for (auto at = places.rbegin(); at != places.rend() && all; ++at) {
         if (!std::ranges::contains(few, *at)) {
-            all = few.size() < kMostPlaces;
+            all = few.size() < most;
             if (all) {
                 few.push_back(std::move(*at));
             }

@@ -477,6 +477,7 @@ struct Line {
 
 Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int depth) {
     constexpr int kDeepest = 3;
+    constexpr std::size_t kPlaces = 32; // the newest: these rules are about the repository
     const auto& known = whole.known;
     const auto& commands = parsed.commands;
     whole.runners.learn(parsed);
@@ -491,13 +492,20 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
             stayed.clear();
         }
         blocks.enter(parsed, at, wheres, stayed);
-        (void)keep_few(wheres);
-        if (!whole.looks.take(wheres.size() + parsed.inside[at].size() / 256)) {
+        (void)keep_few(wheres, kPlaces);
+        const auto& w = commands[at];
+        const auto i = command_index(w);
+        const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
+        const auto line = i < w.size() ? inner_line(parsed, at, i) : std::string();
+        // Any other command is the same in every place.
+        const bool in_each = !line.empty() || !parsed.inside[at].empty() || cd_target(called) ||
+                             whole.runners.calls(called) ||
+                             (!called.empty() && (basename(called.front()) == "git" ||
+                                                  holds_variable(called.front())));
+        if (!whole.looks.take((in_each ? wheres.size() : 1) + parsed.inside[at].size() / 256)) {
             return Redirect{"not run: this line goes through more directories and shells than lol "
                             "can follow. Split it into calls of their own."};
         }
-        const auto& w = commands[at];
-        const auto i = command_index(w);
         if (const auto inside =
                 parse_commands(depth < kDeepest ? parsed.inside[at] : std::string());
             !inside.commands.empty()) {
@@ -507,12 +515,11 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
                 }
             }
         }
-        const Words called(w.begin() + static_cast<std::ptrdiff_t>(i), w.end());
         if (cd_target(called)) {
             std::vector<Where> next;
             if (cd_may_not_last(parsed, at)) {
                 stayed.insert(stayed.end(), wheres.begin(), wheres.end());
-                (void)keep_few(stayed);
+                (void)keep_few(stayed, kPlaces);
             }
             for (const auto& where : wheres) {
                 const auto to = cd_to(called, where.cwd);
@@ -533,12 +540,11 @@ Verdict inspect_one(const Parsed& parsed, const Where& start, Line& whole, int d
         if (auto r = check_gh(parsed, at, wheres, known)) {
             return *r;
         }
-        const auto line = i < w.size() ? inner_line(parsed, at, i) : std::string();
         const auto inner = parse_commands(depth < kDeepest ? line : std::string());
         const auto called_by_name = depth < kDeepest ? whole.runners.called(called) : Words{};
         // `timeout 60 bash -c 'until …; do sleep 1; done'` has an end.
         const bool bounded = std::ranges::contains(std::span(w).first(i), "timeout");
-        for (const auto& where : wheres) {
+        for (const auto& where : std::span(wheres).first(in_each ? wheres.size() : 0)) {
             if (!inner.commands.empty()) {
                 auto there = where;
                 there.background = there.background || bounded;

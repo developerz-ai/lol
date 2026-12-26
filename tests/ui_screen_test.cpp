@@ -380,6 +380,27 @@ TEST_CASE("ui screen: a lent terminal comes back with the end of the input, or a
     CHECK(sink.bytes().contains("two"));
 }
 
+TEST_CASE("ui screen: the title and the bell come after what they are about", "[ui]") {
+    test::VtSink sink{8, 40};
+    Screen screen{sink, opts(8, 40)};
+    REQUIRE(screen.open(1));
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.lend());
+    REQUIRE(screen.print(V{"the reply"})); // it waits, as the editor writes
+    screen.set_frame({"status"});
+    screen.set_title("done");
+    REQUIRE(screen.bell());
+    test::FakeClock clock;
+    CHECK(screen.tick(clock.now) == false);
+    clock.advance(100ms);
+    CHECK(screen.tick(clock.now) == true);
+    const auto at = [&](std::string_view what) { return sink.bytes().find(what); };
+    REQUIRE(sink.bytes().contains("\x1b]2;done\a"));
+    CHECK(at("the reply") < at("\x1b]2;done"));
+    CHECK(at("status") < at("\x1b]2;done"));
+    CHECK(sink.bytes().ends_with('\a'));
+}
+
 TEST_CASE("ui screen: a key at a terminal that takes nothing holds no run up",
           "[ui][concurrency]") {
     for (const bool entered : {false, true}) {

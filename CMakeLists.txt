@@ -161,7 +161,8 @@ file(GLOB LOL_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/lol/simd/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/proc/*.cpp
   ${CMAKE_SOURCE_DIR}/src/lol/os/*.cpp
   ${CMAKE_SOURCE_DIR}/src/lol/config/*.cpp ${CMAKE_SOURCE_DIR}/src/lol/guards/*.cpp)
-foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/text)
+foreach(name IN ITEMS net/sse tools/fs tools/output tools/state tools/walk tools/workers ui/style
+        ui/text)
   list(APPEND LOL_KERNEL_SOURCES ${CMAKE_SOURCE_DIR}/src/lol/${name}.cpp)
 endforeach()
 list(REMOVE_ITEM LOL_CORE_SOURCES ${LOL_KERNEL_SOURCES})

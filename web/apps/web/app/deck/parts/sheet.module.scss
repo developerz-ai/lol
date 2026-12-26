@@ -92,36 +92,10 @@
   }
 }
 
-// What opens it is a menu, or a button elsewhere: not the one the kit puts beside it.
-.confirm {
-  display: contents;
+.question {
+  @include t.type(body);
 
-  > div > button {
-    display: none;
-  }
-
-  dialog {
-    @include inside;
-
-    p {
-      @include t.type(body);
-
-      text-wrap: pretty;
-    }
-  }
-
-  form button {
-    @include t.type(body);
-
-    min-block-size: t.space(8);
-    padding-block: 0;
-    padding-inline: t.space(3);
-    font-weight: t.weight(medium);
-
-    @media (pointer: coarse) {
-      min-block-size: t.touch(target);
-    }
-  }
+  text-wrap: pretty;
 }
 
 @keyframes rise {

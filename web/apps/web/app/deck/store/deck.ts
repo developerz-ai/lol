@@ -1,6 +1,5 @@
 // The deck's one store: all relays behind one interface (`types.ts`).
 
-import { visibleInterval } from '@ultimat3/core/page';
 import type { Box, Me, Problem, Sample, Session, Vitals } from '@web/protocol';
 import { createMemo, createRoot } from 'solid-js';
 import { needsYou } from '../parts/state';
@@ -188,12 +187,22 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
     for (const relay of all) relay.connection.start();
     void begin();
 
+    let untick: (() => void) | undefined;
+    /** What says how long ago something was; a page nobody sees needs none. */
+    const tick = (): void => {
+      untick?.();
+      if (!host.visible()) return;
+      now.write(host.now());
+      untick = host.later(tick, TICK_MS);
+    };
+    untick = host.later(tick, TICK_MS);
     const undo = [
       host.onWake(() => {
         if (hubLater !== undefined) void begin();
         for (const relay of all) relay.connection.wake();
       }),
       host.onVisible(() => {
+        tick();
         resting?.();
         resting = undefined;
         if (host.visible()) {
@@ -211,7 +220,7 @@ export const createDeck = (input: DeckInput): Deck & { stop(): void } =>
         }
         for (const relay of all) relay.sendWatched();
       }),
-      visibleInterval(() => now.write(host.now()), TICK_MS),
+      () => untick?.(),
       onForgotten(host, goAway),
     ];
     const stop = (): void => {

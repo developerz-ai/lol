@@ -100,9 +100,30 @@ describe('looking and not looking', () => {
     expect(said).toEqual(['offline']);
   });
 
-  test('the clock ticks, and a stopped deck leaves nothing behind', async () => {
+  test('the clock ticks while somebody looks, and is right at once when they come back', async () => {
     const { deck, host } = await start();
-    expect(deck.now()).toBe(host.time);
+    const began = host.time;
+    await host.pass(3000);
+    flush();
+    expect(deck.now()).toBe(began + 3000);
+    host.show(false);
+    await host.pass(60_000);
+    flush();
+    expect(deck.now()).toBe(began + 3000);
+    host.show(true);
+    flush();
+    expect(deck.now()).toBe(began + 63_000);
+    await host.pass(1000);
+    flush();
+    expect(deck.now()).toBe(began + 64_000);
+    deck.stop();
+    await host.pass(5000);
+    flush();
+    expect(deck.now()).toBe(began + 64_000);
+  });
+
+  test('a stopped deck leaves nothing behind', async () => {
+    const { deck, host } = await start();
     deck.stop();
     expect(host.listeners).toBe(0);
     expect(host.socket.closed).toBe(true);

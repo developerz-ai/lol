@@ -50,7 +50,12 @@ struct Where {
     bool background = false;             // the command runs as a background task
     const config::Scrubber* known = nullptr; // configured keys: secrets in public text too
 
-    friend bool operator==(const Where&, const Where&) = default;
+    // As text: comparing paths part by part is slow, and a long line compares very many.
+    friend bool operator==(const Where& a, const Where& b) {
+        return a.cwd.native() == b.cwd.native() && a.repo_root.native() == b.repo_root.native() &&
+               a.scratch.native() == b.scratch.native() && a.user_work == b.user_work &&
+               a.background == b.background && a.known == b.known;
+    }
 };
 
 // Where a refused command is told to move what must not be lost: the weekly sweep of the scratch

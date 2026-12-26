@@ -14,6 +14,9 @@
 
 namespace lol::guards {
 
+// Does the shell, or a command it runs, fill in a part of `word`?
+[[nodiscard]] bool holds_variable(std::string_view word);
+
 struct ByName {
     std::vector<std::string> lines{}; // each as the shell would run it
     bool unseen = false;              // or one that only running the line tells
@@ -34,6 +37,10 @@ public:
 
     // The lines that `w` runs when it calls one.
     [[nodiscard]] std::vector<std::string> called(const Words& w) const;
+
+    [[nodiscard]] bool calls(const Words& w) const {
+        return !w.empty() && bodies_.contains(w.front());
+    }
 
 private:
     struct Body {

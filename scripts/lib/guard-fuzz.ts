@@ -134,6 +134,16 @@ const BEFORE = [
   'test -f gone && cd src && (ls; ls);',
   '! cd nowhere &&',
   'cd src/nowhere/..;',
+  // Back again, to what a glob finds, and into a repository that the line makes.
+  'cd src; cd - >/dev/null;',
+  'pushd src >/dev/null; pushd ../out >/dev/null; popd >/dev/null;',
+  'cd nowhere; cd ..; cd repo;',
+  'mkdir -p p/q && cd p/q; cd ../..;',
+  'cd s*c &&',
+  'for d in */; do cd "$d"; cd ..; done;',
+  'git init -q made && cd made &&',
+  'git clone -q . made && cd made &&',
+  'function go { cd src; }; go;',
 ];
 const WRAPPERS = 'nice|timeout 9|timeout -k 1 9|env A=1|nice -n 3|A=1 B=2|command|!|nohup'.split(
   '|',
@@ -200,6 +210,17 @@ export function commandOf(next: () => number): string {
       `t=$(mktemp -d -p /work); h=$t/home; [ -f gone ] || h=${a}; rm -rf "$h"`,
       `d=${a}; t=/work/x-$(date +%s); touch $t; rm -rf $t`,
       `gone() { rm -rf ./$1; }; gone ${a}`,
+      // A program that the line names elsewhere.
+      `RM='rm -rf'; $RM ${a}`,
+      `G=git; $G ${pick(['checkout --', 'clean -fd', 'restore'])} ${a}`,
+      `for c in status 'checkout -- ${a}'; do git $c; done`,
+      `C='rm -rf ${a}'; eval "$C"`,
+      `run() { echo "+ $*"; "$@"; }; run rm -rf ${a}`,
+      `run() { local n=$1; shift; "$@"; }; run n git clean -fd ${a}`,
+      `run() { eval "$*"; }; run rm -rf ${a}`,
+      `function go { rm -rf ${a}; }; go`,
+      `for d in */; do (cd "$d" && rm -rf ${a}); done`,
+      `for d in s* out; do cd $d; rm -f ${a}; cd ..; done`,
       // A subshell of its own.
       `(cd ${a} && rm -rf *)`,
       `(cd ${a} && git checkout -- . && git clean -fdq); rm -f ${b}`,

@@ -76,7 +76,8 @@ struct Checkout {
     }
 };
 
-constexpr const char* kDeep = "home/me/work/a/b/c/d/e/";
+// Deeper than people work, as a temporary directory on macOS is.
+constexpr const char* kDeep = "home/me/work/a/b/c/d/e/f/g/h/i/j/k/";
 
 std::string repeated(int times, const std::function<std::string(int)>& piece) {
     std::string out;
@@ -100,7 +101,7 @@ TEST_CASE("guards: each package of a line costs what the first one did", "[guard
     CHECK_FALSE(ten.refused);
     CHECK_FALSE(forty.refused);
     // Four commands each, in some places at once: linear, where it doubled with each package.
-    CHECK(forty.looks < 40 * 4 * kMostPlaces);
+    CHECK(forty.looks < std::size_t{40} * 4 * kMostPlaces);
     CHECK(forty.looks < 8 * ten.looks);
     // It still knows where the last command may run.
     CHECK(c.read(packages(40) + "rm -f calc.py").refused);
@@ -186,7 +187,7 @@ TEST_CASE("guards: long ordinary lines are read to their end", "[guards]") {
         const auto read = c.read(text);
         most = std::max(most, read.looks);
         CHECK(read.looks < Looks::kMost / 2);
-        REQUIRE_FALSE(read.refused);
+        REQUIRE(c.refusal(text).empty());
         CHECK(c.read(text + "rm -f calc.py").refused);
     }
     CAPTURE(most);
@@ -271,6 +272,38 @@ TEST_CASE("guards: a `cd` to what a glob finds, and one back, lead there", "[gua
     CHECK(c.refusal("cd src; ls; cd -; cd docs; rm x.md").empty());
     CHECK(c.refusal("for d in */; do (cd \"$d\" && rm -rf dist); done").empty());
     CHECK(c.refusal("for d in b*; do (cd \"$d\" && rm -f *.o); done").empty());
+}
+
+TEST_CASE("guards: `popd` leads back to where `pushd` was called", "[guards]") {
+    const Checkout c;
+    for (const auto* refused : {"pushd src; ls; popd; rm notes.txt",
+                                "pushd src && ls && popd && rm notes.txt",
+                                "pushd src && make && popd; rm new.ts", // when make fails
+                                "pushd src; rm new.ts; popd",
+                                "pushd src; pushd ../docs; popd; rm new.ts",
+                                "pushd src; pushd gone; popd; rm notes.txt",
+                                "pushd src; pushd; rm notes.txt",
+                                "popd; rm notes.txt"}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    CHECK(c.refusal("pushd src > /dev/null; ls; popd > /dev/null; rm -f new.ts").empty());
+    CHECK(c.refusal("pushd src; pushd ../docs; popd; popd; rm -f new.ts").empty());
+}
+
+TEST_CASE("guards: where a `cd` that went wrong may lead is still looked at", "[guards]") {
+    const Checkout c;
+    for (const auto* refused : {"test -d x && cd src; rm -f new.ts",
+                                "cd gone; cd src; cd ..; cd src; rm -f new.ts",
+                                "cd gone; cd src; rm ../calc.py",
+                                "test -d x && cd a; cd b/c/d/e/f; cd ../../../../..; rm -f calc.py",
+                                "test -d x && cd a; cd b/c/d/e/f; cd ../..; cd ../..; cd ..; cd "
+                                "src; rm -f new.ts"}) {
+        CAPTURE(refused);
+        const auto told = c.refusal(refused);
+        CHECK(told.starts_with("refused: "));
+        CHECK_FALSE(told.contains("LOL_"));
+    }
 }
 
 TEST_CASE("guards: a checkout that the line makes is nobody's yet", "[guards]") {

@@ -24,7 +24,8 @@ struct Range {
 
 // Zero-width: every nonspacing and enclosing mark (Mn, Me) of Unicode 17, and what is invisible:
 // joiners, directions, skin tones behind their emoji. Made with Python's unicodedata, as kWide.
-constexpr std::array kZeroWidth{
+// Its size is written: Clang 19 counts at most 256 elements by itself.
+constexpr std::array<Range, 367> kZeroWidth{
     Range{0x0300, 0x036F},   Range{0x0483, 0x0489},   Range{0x0591, 0x05BD},
     Range{0x05BF, 0x05BF},   Range{0x05C1, 0x05C2},   Range{0x05C4, 0x05C5},
     Range{0x05C7, 0x05C7},   Range{0x0610, 0x061A},   Range{0x064B, 0x065F},

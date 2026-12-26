@@ -107,7 +107,7 @@ They stand on the kit, `@ultimat3/ui`, wherever it can carry this look and does 
 | Part | From | Why |
 |---|---|---|
 | `Button`, `LinkButton`, `IconButton`, `Bar`, `Keys` | kit | in our sizes; on the first picture |
-| `Menu`, `Sheet` (`Dialog`, on a phone `Drawer` from the bottom), `Confirm` (`ConfirmDialog`), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
+| `Menu`, `Sheet` (`Dialog`, on a phone `Drawer` from the bottom), `Confirm` (a `Sheet` with two buttons), `useToast` (`Toaster`) | kit | one chunk, `parts/over.tsx`, fetched when the page stands idle or at the first press |
 | `SelectField`, `Choice` (`Radio`, segmented), `Switch` | kit | the chosen part is shaded, not filled: it is not the button |
 | `TextField` | ours | the kit's `Field` makes the input anew when an error appears: focus and typed text are gone |
 | `Tabs` | ours | the kit's makes every panel anew when a tab is added: a second terminal would end the first |

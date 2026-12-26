@@ -610,26 +610,25 @@ void Screen::set_title(std::string_view title) {
 }
 
 std::expected<void, Error> Screen::paint_locked() {
-    if (title_ != drawn_title_ || title_moved_) {
+    ++frames_;
+    resized();
+    auto painted = update(std::exchange(waiting_, {}));
+    // After the text: whoever waits for the title or the bell looks at the screen then.
+    if (painted && (title_ != drawn_title_ || title_moved_)) {
         const std::string keep = drawn_title_.empty() ? "\x1b[22;2t" : "";
         if (!keep.empty()) {
             TerminalGuard::title_pushed(true);
         }
-        auto osc = keep + "\x1b]2;" + title_ + "\x07";
-        if (auto r = emit(osc); !r) {
-            return r;
-        }
-        drawn_title_ = title_;
-        title_moved_ = false;
-    }
-    if (std::exchange(rings_, false)) {
-        if (auto r = emit("\a"); !r) {
-            return r;
+        painted = emit(keep + "\x1b]2;" + title_ + "\x07");
+        if (painted) {
+            drawn_title_ = title_;
+            title_moved_ = false;
         }
     }
-    ++frames_;
-    resized();
-    return update(std::exchange(waiting_, {}));
+    if (painted && std::exchange(rings_, false)) {
+        painted = emit("\a");
+    }
+    return painted;
 }
 
 std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point now) {

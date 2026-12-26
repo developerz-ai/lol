@@ -79,9 +79,10 @@ private:
     }
 
     Found check_all(const Parsed& parsed, const std::filesystem::path& cwd, int depth) {
-        std::vector<Stand> dirs{{.dir = cwd}}; // where the next command may run
-        std::vector<Stand> stayed;             // and where, had a `cd` been skipped
-        std::vector<Stand> left;               // where it stood before: `cd -`
+        std::vector<Stand> dirs{{.dir = cwd}};  // where the next command may run
+        std::vector<Stand> stayed;              // and where, had a `cd` been skipped
+        std::vector<Stand> left;                // where it stood before: `cd -`
+        std::vector<std::vector<Stand>> pushed; // and before each `pushd`
         Blocks<Stand> blocks;
         for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
             if (at > 0 && parsed.links[at - 1] != Link::and_then) {
@@ -92,7 +93,7 @@ private:
             keep(dirs);
             // First what the line means to do, then what it does when a `cd` fails.
             std::ranges::stable_partition(dirs, std::logical_not{}, &Stand::fell);
-            look(dirs.size());
+            look(1);
             if (lost_) {
                 if (may_take(parsed, at)) {
                     return too_long();
@@ -100,7 +101,12 @@ private:
                 continue;
             }
             const auto inside = read(parsed.inside[at], depth);
+            const bool writes = std::ranges::any_of(parsed.redirects[at], truncates);
             for (const auto& stand : dirs) {
+                if (inside.commands.empty() && !writes) {
+                    break; // the same from everywhere: nothing
+                }
+                look(1);
                 stand_in(stand, blocks.in_function());
                 if (const auto here = dir_; !inside.commands.empty()) {
                     if (auto refused = check_inside(inside, here, depth + 1)) {
@@ -119,11 +125,20 @@ private:
             }
             const Words w(line.begin() + static_cast<std::ptrdiff_t>(i), line.end());
             const auto name = basename(w.front());
-            if (name == "cd" || name == "pushd") {
-                if (cd_may_not_last(parsed, at) || name == "pushd") { // which a popd takes back
-                    std::ranges::transform(dirs, std::back_inserter(stayed), &Stand::fallen_back);
+            if (name == "cd" || name == "pushd" || name == "popd") {
+                look(dirs.size());
+                if (cd_may_not_last(parsed, at)) {
+                    add_fallen(stayed, dirs);
                 }
                 const auto from = dirs;
+                if (name == "popd" || turns_stack(w)) {
+                    take_back(w, cd_may_be_left_out(parsed, at), dirs, pushed);
+                    keep(stayed);
+                    continue;
+                }
+                if (name == "pushd") {
+                    pushed.push_back(from);
+                }
                 auto failed = change_dir(w, cd_may_be_left_out(parsed, at), dirs, left);
                 left.insert(left.end(), from.begin(), from.end());
                 keep(left);
@@ -136,6 +151,10 @@ private:
             const auto called = inner_line(parsed, at, i);
             const auto inner = read(called, depth);
             for (const auto& stand : dirs) {
+                if (inner.commands.empty() && !runners_.calls(w) && !may_lose(w)) {
+                    break;
+                }
+                look(1);
                 stand_in(stand, blocks.in_function());
                 if (auto refused =
                         command(parsed, at, w, called, inner, blocks.in_function(), depth)) {
@@ -195,6 +214,13 @@ private:
                    : std::nullopt;
     }
 
+    // Is `w`, from its program on, one that a loss may come from, wherever it runs?
+    static bool may_lose(const Words& w) {
+        static constexpr std::array<std::string_view, 7> kPrograms{
+            "rm", "unlink", "shred", "find", "xargs", "git", "eval"};
+        return holds_variable(w.front()) || std::ranges::contains(kPrograms, basename(w.front()));
+    }
+
     // Might command `at` take a file away? By its words alone, also those of a shell it starts.
     static bool may_take(const Parsed& parsed, std::size_t at) {
         static constexpr std::array<std::string_view, 5> kDeletes{
@@ -223,15 +249,67 @@ private:
         bool fell = false; // only when a `cd` before failed or was skipped
 
         bool operator==(const Stand& other) const {
-            return dir == other.dir && guess == other.guess;
-        }
-
-        [[nodiscard]] Stand fallen_back() const {
-            auto out = *this;
-            out.fell = true;
-            return out;
+            return dir.native() == other.dir.native() && guess == other.guess;
         }
     };
+
+    // A directory that is not there, by no name of its own.
+    static constexpr std::string_view kGone = "LOL_GONE";
+    static constexpr int kGoneDeepest = 3; // so many levels of them, or more
+
+    // `dir`, or how far it lies below the nearest directory that is there. Where a `cd` went wrong,
+    // the next ones lead to `src/src`, `pkg/a/pkg/b` and so on: names without end for nothing.
+    [[nodiscard]] std::filesystem::path without_name(const std::filesystem::path& dir) const {
+        std::error_code ec;
+        auto there = dir;
+        int below = 0;
+        while (there.has_relative_path() && there != kNewPlace &&
+               !std::ranges::contains(made_, there) && !std::filesystem::exists(there, ec)) {
+            there = there.parent_path();
+            ++below;
+        }
+        for (int level = 0; level < std::min(below, kGoneDeepest); ++level) {
+            there /= kGone;
+        }
+        return there;
+    }
+
+    void add_fallen(std::vector<Stand>& to, const std::vector<Stand>& from) const {
+        for (const auto& stand : from) {
+            to.push_back({.dir = without_name(stand.dir), .guess = stand.guess, .fell = true});
+        }
+    }
+
+    // `pushd`, `pushd +1`: one of the places before takes the turn of this one.
+    static bool turns_stack(const Words& w) {
+        return w.front() == "pushd" &&
+               (w.size() == 1 || w[1].starts_with('+') || w[1].starts_with('-'));
+    }
+
+    // `popd`: back to before the last `pushd`. Where one failed, it leads to before another one.
+    void take_back(const Words& w,
+                   bool both,
+                   std::vector<Stand>& dirs,
+                   std::vector<std::vector<Stand>>& pushed) const {
+        if (pushed.empty()) {
+            return;
+        }
+        std::vector<Stand> next;
+        for (const auto& before : pushed) {
+            add_fallen(next, before);
+        }
+        if (w.size() > 1 || w.front() == "pushd") {
+            next.insert(next.end(), dirs.begin(), dirs.end());
+        } else {
+            if (both) {
+                add_fallen(next, dirs);
+            }
+            next.insert(next.end(), pushed.back().begin(), pushed.back().end());
+            pushed.pop_back();
+        }
+        dirs = std::move(next);
+        keep(dirs);
+    }
 
     // Each place once; where both a `cd` that fails and one that does not lead there, the latter.
     void keep(std::vector<Stand>& places) const {
@@ -289,6 +367,15 @@ private:
         return out;
     }
 
+    static bool deepest(const std::filesystem::path& dir) {
+        auto at = dir;
+        int levels = 0;
+        for (; at.filename() == kGone; at = at.parent_path()) {
+            ++levels;
+        }
+        return levels >= kGoneDeepest;
+    }
+
     // `both`: what follows may run where it was as well. Returns where the shell stands when the
     // `cd` fails, which is no place for what `&&` joins to it.
     std::vector<Stand> change_dir(const Words& w,
@@ -304,7 +391,7 @@ private:
         for (const auto& from : dirs) {
             stand_in(from, false);
             if (both) {
-                next.push_back(from.fallen_back());
+                add_fallen(next, {from});
             }
             if (word == "-" && !left.empty()) {
                 continue;
@@ -328,7 +415,15 @@ private:
                          : std::filesystem::is_directory(dir, ignored_) &&
                                std::filesystem::is_directory(from.dir / each, ignored_);
                 if (!both && dir != kNewPlace && !there) {
-                    failed.push_back(from.fallen_back());
+                    add_fallen(failed, {from});
+                }
+                if (from.fell) {
+                    dir = without_name(dir);
+                    // Up from the deepest level is any level, as nobody counted them.
+                    for (auto up = from.dir; deepest(from.dir) && under(up, dir) && up != dir;
+                         up = up.parent_path()) {
+                        next.push_back({.dir = up, .guess = from.guess, .fell = true});
+                    }
                 }
                 next.push_back({.dir = std::move(dir), .guess = from.guess, .fell = from.fell});
             }
@@ -1207,7 +1302,7 @@ private:
                 "refused: when the `cd` before it fails or is skipped, this {} runs in {} and "
                 "loses the user's uncommitted work: {}. Join them with `&&`: `cd <dir> && …`.",
                 what,
-                dir_.string(),
+                dir_.native().contains(kGone) ? "another directory" : dir_.string(),
                 in_list(files))};
         }
         const auto keep = shell_word((where_.scratch / kKeptDir).string());
