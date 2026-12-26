@@ -24,16 +24,15 @@ constexpr double kHourWriteMarkup = 2.0;
 
 // The target out of fuel that is back first.
 struct Refill {
-    const Target* target = nullptr;
-    std::optional<SystemTime> at{};
-
-    void add(const Target& other, SystemTime back) {
-        if (!at || back < *at) {
-            target = &other;
-            at = back;
-        }
-    }
+    const Target* target;
+    SystemTime at;
 };
+
+void keep_first(std::optional<Refill>& first, const Target& target, SystemTime at) {
+    if (!first || at < first->at) {
+        first = Refill{.target = &target, .at = at};
+    }
+}
 
 // The names in a gateway's refusal, for a line on the screen.
 std::string names(const Error& error) {
@@ -336,7 +335,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         Soonest soonest{};
-        Refill refill{};
+        std::optional<Refill> refill{};
         std::vector<const Target*> pass{};
         const auto add = [&pass](const std::vector<Target>& targets) {
             for (const auto& target : targets) {
@@ -355,7 +354,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 const auto& name = target->provider->name();
                 if (const auto until =
                         deps_.gauge.exhausted_until(name, target->model, deps_.clock.now())) {
-                    refill.add(*target, *until);
+                    keep_first(refill, *target, *until);
                     skipped.push_back(target);
                     if (!passed_over) {
                         passed_over.emplace(target, *until);
@@ -421,7 +420,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         co_return std::unexpected(std::move(error)); // never retry after output
                     }
                     if (reset) { // a wait, not a failure: no retries
-                        refill.add(*target, *reset);
+                        keep_first(refill, *target, *reset);
                         out_of_fuel = true;
                         last = std::move(error);
                         break;
@@ -460,7 +459,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
             if (!pass.empty()) {
                 continue;
             }
-            if (!failed && !refill.at && !refusers.empty()) {
+            if (!failed && !refill && !refusers.empty()) {
                 nobody_else = true;
                 pass = std::exchange(refusers, {});
                 continue;
@@ -480,33 +479,35 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         // Park only when every target is out of fuel: a target that failed otherwise has had
         // its retries, and waiting for another's quota would retry it forever.
         if (failed) {
-            co_return std::unexpected(is_retryable(*failed)
-                                          ? std::move(soonest).take(refill.at, deps_.clock.now())
-                                          : std::move(*failed));
+            co_return std::unexpected(
+                is_retryable(*failed)
+                    ? std::move(soonest).take(refill ? std::optional{refill->at} : std::nullopt,
+                                              deps_.clock.now())
+                    : std::move(*failed));
         }
-        if (!refill.at) {
+        if (!refill) {
             co_return std::unexpected(
                 last ? std::move(*last)
                      : Error{.kind = ErrorKind::config, .message = "no target could be tried"});
         }
-        const auto& spent = *refill.target;
+        const auto& [spent, back] = *refill;
         if (!request.wait_out_outages ||
-            (request.longest_park && *refill.at - deps_.clock.now() > *request.longest_park)) {
+            (request.longest_park && back - deps_.clock.now() > *request.longest_park)) {
             co_return std::unexpected(Error{.kind = ErrorKind::http,
                                             .status = 429,
                                             .message = "out of quota",
-                                            .provider = spent.provider->name(),
-                                            .model = spent.model,
-                                            .back_at = refill.at});
+                                            .provider = spent->provider->name(),
+                                            .model = spent->model,
+                                            .back_at = back});
         }
         if (deps_.listener != nullptr) {
             const auto& asked = targets_.front();
             deps_.listener->on_park(
-                {.until = *refill.at,
+                {.until = back,
                  .model = std::format("{}/{}", asked.provider->name(), asked.model),
-                 .accounts = deps_.gauge.accounts_of(spent.provider->name(), spent.model)});
+                 .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model)});
         }
-        if (!co_await sleep_until(deps_.clock, *refill.at)) {
+        if (!co_await sleep_until(deps_.clock, back)) {
             co_return std::unexpected(cancelled());
         }
     }
