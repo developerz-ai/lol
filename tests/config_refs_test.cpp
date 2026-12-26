@@ -196,6 +196,41 @@ TEST_CASE("refs: a date is no part of the version in front of it", "[config][ref
     }
 }
 
+TEST_CASE("refs: deepseek as people write it, and never a variant nobody asked for",
+          "[config][refs]") {
+    const std::vector<CatalogProvider> providers{
+        {.name = "openrouter",
+         .profile = "",
+         .url = "https://openrouter.ai/api/v1",
+         .models = {{.id = "deepseek/deepseek-v4.1-flash-1214:batch", .created = 95},
+                    {.id = "deepseek/deepseek-v4.1-flash-1214:tee", .created = 95},
+                    {.id = "deepseek/deepseek-v4.1-flash-1214", .created = 90},
+                    {.id = "deepseek/deepseek-v4-pro-0813", .created = 70},
+                    {.id = "mistralai/devstral-2-1214", .created = 99},
+                    {.id = "acme/ds-coder", .created = 10}}}};
+    const auto found = [&](std::string_view name) {
+        const auto r = resolve(name, providers, "");
+        return r ? r->model : r.error().message;
+    };
+    // Failure first: no model matches "ds 1214".
+    for (const auto* name : {"ds 1214",
+                             "ds",
+                             "DS flash",
+                             "ds 4.1",
+                             "dsv4.1 flash",
+                             "ds-v4.1",
+                             "deepseek 4.1",
+                             "deepseek 1214"}) {
+        INFO(name);
+        CHECK(found(name) == "deepseek/deepseek-v4.1-flash-1214");
+    }
+    CHECK(found("ds 4 pro") == "deepseek/deepseek-v4-pro-0813");
+    CHECK(found("ds 1214 batch") == "deepseek/deepseek-v4.1-flash-1214:batch");
+    CHECK(found("ds coder") == "acme/ds-coder"); // one that is called so
+    CHECK(found("ds 9") == "no model matches \"ds 9\"");
+    CHECK(near("ds 9", providers, "", 1).at(0).model.starts_with("deepseek/"));
+}
+
 TEST_CASE("refs: a full ref that a provider lacks falls back to an exact id only",
           "[config][refs]") {
     const std::vector<CatalogProvider> providers{
