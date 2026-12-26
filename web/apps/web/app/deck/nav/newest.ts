@@ -2,6 +2,8 @@
 // new release waits beside it for the next open: a tab that is never closed would stay behind.
 
 /** So long nobody has looked. By then the page has let go of its terminals as well. */
+import { hasDrafts } from '../files/drafts';
+
 export const UNSEEN_MS = 45_000;
 
 export interface Newest {
@@ -42,3 +44,7 @@ export const staysNewest = ({ worker, page, isFree, reload, later }: Newest): ((
     page.removeEventListener('visibilitychange', look);
   };
 };
+
+/** No sheet, no question, and nothing written that is kept in this tab alone. */
+export const nothingOpen = (sheet: unknown, page: Pick<Document, 'querySelector'>): boolean =>
+  sheet === undefined && page.querySelector('dialog[open]') === null && !hasDrafts();

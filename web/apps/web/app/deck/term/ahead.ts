@@ -10,12 +10,15 @@ export interface Ahead {
   forget(): void;
 }
 
+const LOOK_MS = 1000;
+
 export const lettersAhead = (
   terminal: Terminal,
   page: Pick<Document, 'createElement'>,
   /** Where xterm draws. */
   screen: () => HTMLElement,
   now: () => number,
+  later: (fn: () => void, ms: number) => () => void,
 ): Ahead => {
   const guess = guessing(() => {
     const { baseY, cursorX, cursorY, getLine } = terminal.buffer.active;
@@ -24,10 +27,12 @@ export const lettersAhead = (
     return { row, before: line?.translateToString(false, 0, cursorX) ?? '' };
   }, now);
   let over: HTMLElement | undefined;
+  let stop = (): void => undefined;
 
   const draw = (): void => {
     const { baseY, cursorX, cursorY, viewportY } = terminal.buffer.active;
     const text = guess.ahead();
+    stop();
     const row = baseY + cursorY - viewportY;
     // The last cell is left alone, there each program wraps in its own way.
     if (text === '' || row >= terminal.rows || cursorX + text.length >= terminal.cols) {
@@ -35,6 +40,8 @@ export const lettersAhead = (
       over = undefined;
       return;
     }
+    // Also when the server says nothing more: what never comes back is not left standing.
+    stop = later(draw, LOOK_MS);
     const at = screen();
     const box = at.getBoundingClientRect();
     const [width, height] = [box.width / terminal.cols, box.height / terminal.rows];

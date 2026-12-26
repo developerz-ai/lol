@@ -17,7 +17,6 @@ import {
 } from 'solid-js';
 import styles from './app.module.scss';
 import { BoxPage } from './box/box-page';
-import { hasDrafts } from './files/drafts';
 import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
@@ -25,7 +24,7 @@ import { CloserContext, createCloser } from './nav/closer';
 import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
-import { staysNewest } from './nav/newest';
+import { nothingOpen, staysNewest } from './nav/newest';
 import type { SettingsSection } from './nav/place';
 import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
@@ -368,12 +367,7 @@ function StaysNewest(): null {
       ? staysNewest({
           worker: navigator.serviceWorker,
           page: document,
-          // Also a question that belongs to no sheet: whether to close a task, for one. And what
-          // somebody has changed in a file and not saved is kept in this tab alone.
-          isFree: () =>
-            nav.sheet() === undefined &&
-            document.querySelector('dialog[open]') === null &&
-            !hasDrafts(),
+          isFree: () => nothingOpen(nav.sheet(), document),
           reload: () => location.reload(),
           later: (run, ms) => {
             const id = setTimeout(run, ms);

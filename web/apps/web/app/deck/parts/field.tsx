@@ -169,13 +169,18 @@ const pick =
 /** One of many, found by typing a part of it. */
 export function SelectField<V extends string>(props: SelectFieldProps<V>): JSX.Element {
   const id = createUniqueId();
+  /** What is chosen can leave the list, as a server that goes offline: it stands there until another is. */
+  const options = (): readonly Option<V>[] =>
+    props.options.some(({ value }) => value === props.value)
+      ? props.options
+      : [{ value: props.value, label: props.value }, ...props.options];
   return (
     <Frame id={id} label={props.label} bare={props.bare} hint={props.hint} error={props.error}>
       <div class={styles.select}>
         <SearchableSelect
           id={id}
           name={id}
-          options={props.options.map(({ value, label, hint }) => ({
+          options={options().map(({ value, label, hint }) => ({
             value,
             label,
             description: hint,

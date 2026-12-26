@@ -121,12 +121,12 @@ export class Host implements BoxHost {
       },
       options,
     );
-    this.files = filesOf(this.#line);
     this.#share = shareOf(env.member);
     this.#follows = new Follows(this.#line, this.#share, this.#againMs);
     this.#reader = {
       run: (script, run) => this.#share.use(() => this.#line.run(script, run)),
     };
+    this.files = filesOf(this.#reader);
     this.#listDirs = once(() => listDirs(this.#reader, this.#sessions.home));
     this.#sessions = new Sessions({
       box: env.spec.id,

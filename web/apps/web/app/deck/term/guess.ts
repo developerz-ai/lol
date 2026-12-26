@@ -1,7 +1,9 @@
 // Which letters are on their way to a program and will come back as they were typed, so that a line
 // around the world does not hold up whoever writes. Nothing here touches the terminal: `ahead.ts`
 // draws the answer over it. A letter shows only after the program has echoed others of the same
-// line where they were expected: what nothing echoes, a password, never does.
+// line where they were expected, and only in a line that began with something, a prompt. In an
+// empty one the terminal itself echoes what is typed ahead of a program that is still at work, and
+// that program may ask for a password next.
 
 /** Where the cursor is, and what stands before it in its row. */
 export interface Spot {
@@ -42,6 +44,8 @@ export const guessing = (spot: () => Spot, now: () => number): Guess => {
   let keys: readonly Key[] = [];
   /** The cursor as it was last understood. */
   let base: Spot | undefined;
+  /** Something stood in the line before its first letter. */
+  let hasPrompt = false;
   let echoed = 0;
   let took = 0;
 
@@ -50,6 +54,14 @@ export const guessing = (spot: () => Spot, now: () => number): Guess => {
     base = undefined;
     echoed = 0;
   };
+
+  const startAt = (here: Spot): void => {
+    base = here;
+    echoed = 0;
+    hasPrompt = here.before.trim() !== '';
+  };
+  /** So long a letter is waited for. */
+  const patience = (): number => STALE_MS + 2 * took;
 
   /** What stands after `base` once the first `count` keys have come back. */
   const after = (count: number): string | undefined => {
@@ -68,8 +80,7 @@ export const guessing = (spot: () => Spot, now: () => number): Guess => {
       keys = [...keys, { text, at: now() }];
       // It takes away what is there already, not what is on its way.
       if (text === BACK && after(keys.length) === undefined) return forget();
-      base ??= spot();
-      if (text === ENTER) echoed = 0;
+      if (base === undefined) startAt(spot());
     },
     drawn() {
       if (base === undefined) return;
@@ -89,11 +100,15 @@ export const guessing = (spot: () => Spot, now: () => number): Guess => {
       const enter = keys.findIndex((key) => key.text === ENTER);
       if (enter === 0 || here.row > base.row) keys = keys.slice(enter + 1);
       const [oldest] = keys;
-      if (oldest !== undefined && now() - oldest.at > STALE_MS + 2 * took) keys = [];
-      echoed = 0;
-      base = here;
+      if (oldest !== undefined && now() - oldest.at > patience()) keys = [];
+      startAt(here);
     },
-    ahead: () => (echoed < SURE || took < SLOW_MS ? '' : (after(keys.length) ?? '')),
+    ahead() {
+      const [oldest] = keys;
+      // A program that does nothing with a key says nothing about it either.
+      if (oldest !== undefined && now() - oldest.at > patience()) forget();
+      return !hasPrompt || echoed < SURE || took < SLOW_MS ? '' : (after(keys.length) ?? '');
+    },
     forget,
   };
 };

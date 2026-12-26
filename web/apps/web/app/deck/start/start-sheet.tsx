@@ -78,7 +78,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
       .map((id) => deck.box(id))
       .filter((box) => box !== undefined)
       // One that somebody opened this sheet from is offered, whatever its state: it says why not.
-      .filter((box) => box.state === 'online' || box.id === props.box);
+      .filter(({ id, state }) => state === 'online' || id === props.box || id === picked());
     return byFreedom(boxes.map((box) => loadOf(box, sessions, deck.vitals(box.id))));
   });
   /** Chosen once, when there is something to choose from: it does not change under the hand. */
@@ -138,7 +138,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
 
   const type = (next: string): void => {
     setText(next);
-    writeDraft(() => localStorage, DRAFT, { text: next });
+    if (props.text === undefined) writeDraft(() => localStorage, DRAFT, { text: next });
   };
   const isShell = (): boolean => how() === 'shell';
   /** A terminal needs no folder: without one it opens at home. */

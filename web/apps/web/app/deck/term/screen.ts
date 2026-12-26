@@ -124,7 +124,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
   };
 
   const drawnIn = (): HTMLElement => el.querySelector<HTMLElement>('.xterm-screen') ?? el;
-  const ahead = lettersAhead(terminal, host.page, drawnIn, host.now);
+  const ahead = lettersAhead(terminal, host.page, drawnIn, host.now, host.later);
   terminal.onData((text) => {
     ahead.typed(text);
     onInput(text);
@@ -316,6 +316,7 @@ export const openScreen = (options: ScreenOptions): Screen => {
     cut: () => ahead.forget(),
     dispose() {
       halt();
+      ahead.forget();
       touch.cancel();
       for (const each of undo) each();
       plain();

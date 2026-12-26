@@ -44,6 +44,10 @@ describeStage('shells', (it) => {
     expect(it.chosen('Server')).toBe(
       it.stage().deck.box(it.stage().deck.session('home/9')?.box ?? '')?.name ?? '',
     );
+    await it.type('dialog textarea', 'Free disk space, but leave the caches.');
+    it.stage().answer('session.start', () => it.stage().deck.session('home/1') as never);
+    await it.press('Put in line'); // that server is full
+    await it.until(() => it.asked('session.start').length === 1);
     expect(it.kept.get('lol.draft.new')).toContain('my own words');
   });
 });

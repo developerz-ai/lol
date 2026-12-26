@@ -12,6 +12,7 @@ const place = () => {
   const el = Object.assign(new EventTarget(), {
     clientWidth: 600,
     clientHeight: 240,
+    append: () => undefined,
     querySelector: () => null,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 240 }),
   });
@@ -31,10 +32,24 @@ const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } = {}) =
     wheels: [] as number[],
     ticks: [] as ((ms: number) => void)[],
     held: [] as (() => void)[],
+    clock: 0,
     theme: { background: 'white' },
   };
   el.addEventListener('wheel', (event) => did.wheels.push((event as unknown as Wheel).deltaY));
-  const page = { defaultView: view, createElement: () => ({}), adoptedStyleSheets: [] };
+  /** What is drawn over the terminal: the letters that are on their way. */
+  const ahead = { texts: [] as string[] };
+  const element = () => ({
+    style: {},
+    textContent: '',
+    append: () => undefined,
+    remove: () => {
+      ahead.texts = [];
+    },
+    replaceChildren: (...all: readonly { readonly textContent: string }[]) => {
+      ahead.texts = all.map(({ textContent }) => textContent);
+    },
+  });
+  const page = { defaultView: view, createElement: element, adoptedStyleSheets: [] };
   const screen: Screen = openScreen({
     el: el as unknown as HTMLElement,
     xterm: fake.module,
@@ -50,7 +65,7 @@ const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } = {}) =
         did.held.push(fn);
         return () => did.held.splice(did.held.indexOf(fn), 1);
       },
-      now: () => 0,
+      now: () => did.clock,
       frames: (tick) => {
         did.ticks.push(tick);
         return () => did.ticks.splice(did.ticks.indexOf(tick), 1);
@@ -87,7 +102,7 @@ const setup = (over: { readonly hand?: boolean; readonly mac?: boolean } = {}) =
     const goes = terminal.key(event as unknown as KeyboardEvent);
     return { goes, stopped };
   };
-  return { fake, el, view, did, screen, terminal, touch, key };
+  return { fake, el, view, did, screen, terminal, touch, key, ahead };
 };
 
 const own = globalThis.WheelEvent;
@@ -324,4 +339,35 @@ test('the key bar, paste, colours and the end go through', () => {
   el.dispatchEvent(new Event('mousedown'));
   view.dispatchEvent(new Event('mouseup'));
   expect(did.copies).toEqual([]);
+});
+
+test('letters on their way over a slow line stand there until the server has them', () => {
+  const { screen, terminal, did, ahead } = setup();
+  const { active } = terminal.buffer;
+  const row = active.baseY + active.cursorY;
+  const server = (line: string): void => {
+    did.clock += 500;
+    terminal.lines[row] = line;
+    Object.assign(active, { cursorX: line.length });
+    screen.write(new Uint8Array(1), () => undefined);
+  };
+  server('$ ');
+  for (const letter of 'git ') screen.type(letter);
+  server('$ git ');
+  screen.type('a');
+  screen.type('d');
+  expect(ahead.texts).toEqual(['a', 'd']);
+  server('$ git ad');
+  expect(ahead.texts).toEqual([]);
+  screen.type('d');
+  expect(ahead.texts).toEqual(['d']);
+  screen.cut(); // the line to the server is gone
+  expect(ahead.texts).toEqual([]);
+  server('$ git add');
+  for (const letter of ' .x') screen.type(letter);
+  server('$ git add .x');
+  screen.type('y');
+  expect(ahead.texts).toEqual(['y']);
+  screen.dispose();
+  expect([ahead.texts, did.held]).toEqual([[], []]);
 });

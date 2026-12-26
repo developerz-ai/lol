@@ -41,6 +41,27 @@ describeStage('start', (it) => {
     await it.until(() => it.text('dialog').includes('acme/web'));
   });
 
+  test('what was chosen stands there also when it is offered no more', async () => {
+    it.kept.set('lol.start', JSON.stringify({ model: 'openrouter/acme/gone-1' }));
+    await again();
+    await it.until(() => it.text('dialog').includes('Model: gone-1'));
+    await it.press('Model: gone-1');
+    await it.until(() => it.asked('provider.models').length > 0);
+    expect(it.chosen('Model')).toBe('openrouter/acme/gone-1');
+    const { deck } = it.stage();
+    const name = 'box-1';
+    const box = deck.boxIds().find((id) => deck.box(id)?.name === name) ?? '';
+    await it.choose('Server', name);
+    it.stage().setBox(box, { state: 'offline' });
+    await it.settle();
+    expect(it.chosen('Server')).toBe(name);
+    expect(it.button('Start')?.hasAttribute('disabled')).toBe(true);
+    it.stage().setBox(box, { state: 'online' });
+    it.kept.delete('lol.start');
+    await again();
+    await it.until(() => it.text('dialog').includes('acme/web'));
+  });
+
   test('nothing starts without words', async () => {
     expect(it.button('Start')?.hasAttribute('disabled')).toBe(true);
     await it.key(WHAT, 'Enter');

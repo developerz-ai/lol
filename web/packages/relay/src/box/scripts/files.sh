@@ -26,16 +26,28 @@ case $1 in
     cat -- "$2" >"$part" && stamp "$part" && echo && base64 -w0 "$part"
     ;;
   write)
-    to=$(realpath -e -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3
-    [[ -w $to && -w ${to%/*}/ ]] || exit 4
+    IFS= read -rd '' to < <(realpath -ez -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3
+    dir=${to%/*}/
+    [[ -w $to && -w $dir ]] || exit 4
     umask 077
-    part=$(mktemp "${to%/*}/.lol.XXXXXX") || exit 1
-    trap 'rm -f -- "$part"' EXIT
+    part=$(mktemp "$dir.lol.XXXXXX") && old=$(mktemp "$dir.lol.XXXXXX") || exit 1
+    trap 'rm -f -- "$part" "$old"' EXIT
     head -c "$4" >"$part" || exit 1
     [[ $(stat -c %s "$part") == "$4" ]] || { echo 'It was cut off on its way.' >&2; exit 1; }
-    chmod --reference="$to" "$part" && { chown --reference="$to" "$part" 2>/dev/null || true; }
     new=$(stamp "$part")
-    [[ $(stamp "$to") == "$3" ]] || exit 11
-    mv -fT -- "$part" "$to" && printf %s "$new"
+    # Two of these at once: the second one sees what the first has written.
+    exec 9<"$dir" && flock -w 10 9
+    now=$(stamp "$to")
+    # The answer to this very save was lost on its way.
+    [[ $now == "$new" ]] && { printf %s "$new"; exit 0; }
+    [[ $now == "$3" ]] || exit 11
+    # In one step, as long as the new file can be all that the old one is: its owner, its group and
+    # its rights, those beyond the usual ones too. Else into the file itself, which keeps them.
+    if cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
+      mv -fT -- "$part" "$to" || exit 1
+    else
+      cat -- "$to" >"$old" && { cat -- "$part" >"$to" || { cat -- "$old" >"$to"; exit 1; }; }
+    fi
+    printf %s "$new"
     ;;
 esac

@@ -1,7 +1,11 @@
 import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { MAX_FILE_BYTES } from '@web/protocol';
 import { problemIn } from '../problem';
 import { filesOf } from './files';
+import script from './scripts/files.sh' with { type: 'text' };
 import { testLine } from './testing/line';
 import { closeLeft, startSshd } from './testing/sshd';
 
@@ -120,6 +124,82 @@ test('what git sees changed, from any folder of the repo, and nothing outside of
   ]);
   expect(found.find(({ state }) => state === 'gone')?.path).toBe(`${root}/old.txt`);
   expect(await at.files.changed(`${at.home}/plain`)).toEqual([]);
-  // An agent at work there is not disturbed: its git finds no lock and no other index.
-  expect(await at.sshd.shell('ls shop/.git/index.lock 2>/dev/null; echo none')).toBe('none\n');
+});
+
+test('an agent at work there is not disturbed: git writes nothing for a look, its index either', async () => {
+  // Touched and as it was: a git that may, notes that in its index, and holds the lock for it.
+  await using at = await start(`${REPO} touch -d '1 hour ago' src/a.ts b.md old.txt`);
+  const index = () => at.sshd.shell('stat -c "%i %Y %Z" shop/.git/index');
+  const before = await index();
+  expect(await at.files.changed(`${at.home}/shop`)).toEqual([]);
+  expect(await index()).toBe(before);
+});
+
+test('a merge that stopped, a file added and gone again, and a repo in the repo', async () => {
+  await using at = await start(`${REPO}
+    git checkout -qb other && printf 'theirs\\n' >src/a.ts && git rm -q b.md && git commit -qam two
+    git checkout -q main && printf 'ours\\n' >src/a.ts && printf 'ours\\n' >b.md && git commit -qam three
+    git merge -q other >/dev/null 2>&1
+    touch brief && git add brief && rm brief && git init -q inner`);
+  const found = await at.files.changed(`${at.home}/shop`);
+  expect(found.map(({ name, state }) => `${state} ${name}`).toSorted()).toEqual([
+    'changed b.md',
+    'changed src/a.ts',
+    'gone brief',
+  ]);
+});
+
+/** The script by itself, where another `cp` can stand in front of the real one. */
+const here = async (setup: string) => {
+  const dir = await mkdtemp(join(tmpdir(), 'lol-files-'));
+  const run = async (args: readonly string[], input = '') => {
+    const ran = Bun.spawn(['bash', '-c', script, 'files', ...args], {
+      cwd: dir,
+      env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}` },
+      stdin: new TextEncoder().encode(input),
+      stderr: 'pipe',
+    });
+    const out = await new Response(ran.stdout).text();
+    return { code: await ran.exited, out };
+  };
+  await Bun.$`cd ${dir} && mkdir bin && bash -c ${setup}`.quiet();
+  const stampOf = async (name: string): Promise<string> =>
+    (await run(['read', join(dir, name), '9999'])).out.split('\n')[0] ?? '';
+  return {
+    dir,
+    stampOf,
+    write: (name: string, text: string, stamp: string) =>
+      run(['write', join(dir, name), stamp, String(new TextEncoder().encode(text).length)], text),
+    [Symbol.asyncDispose]: () => rm(dir, { recursive: true, force: true }),
+  };
+};
+
+test('a file whose owner cannot be given to another one is written itself, and stays theirs', async () => {
+  // As `cp` ends for somebody of the group who does not own the file.
+  await using at = await here(`printf '#!/bin/sh\\nexit 1\\n' >bin/cp && chmod 755 bin/cp
+    printf 'old text' >config && chmod 660 config`);
+  const inode = async (): Promise<number> => (await stat(join(at.dir, 'config'))).ino;
+  const before = await inode();
+  expect(await at.write('config', 'new', await at.stampOf('config'))).toMatchObject({ code: 0 });
+  expect(await Bun.file(join(at.dir, 'config')).text()).toBe('new');
+  expect(await inode()).toBe(before);
+  expect((await readdir(at.dir)).toSorted()).toEqual(['bin', 'config']);
+});
+
+test('of two saves at once one is refused, and one whose answer was lost is no conflict', async () => {
+  await using at = await here("printf one >a && printf x >'b' && printf x >$'b\\n'");
+  const stamp = await at.stampOf('a');
+  for (let round = 0; round < 10; round += 1) {
+    const from = await at.stampOf('a');
+    const codes = await Promise.all(
+      ['first', 'second'].map(async (who) => (await at.write('a', who + round, from)).code),
+    );
+    expect(codes.toSorted((a, b) => a - b)).toEqual([0, 11]);
+  }
+  const held = await Bun.file(join(at.dir, 'a')).text();
+  expect(await at.write('a', held, stamp)).toEqual({ code: 0, out: await at.stampOf('a') });
+  // A name that ends in a new line is not the one without it.
+  expect((await at.write('b\n', 'y', await at.stampOf('b\n'))).code).toBe(0);
+  expect(await Bun.file(join(at.dir, 'b')).text()).toBe('x');
+  expect(await Bun.file(join(at.dir, 'b\n')).text()).toBe('y');
 });

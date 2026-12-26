@@ -51,9 +51,13 @@ const checked = (path: string): string => {
 
 const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
+/** Of the two marks the first is what a commit would take, the second what is in the folder. */
 const stateOf = (mark: string): ChangedFile['state'] => {
-  if (mark === '??' || mark.includes('A')) return 'new';
-  return mark.includes('D') ? 'gone' : 'changed';
+  if (mark === 'DD') return 'gone';
+  // Two branches that do not agree: the file is there, with both in it or one of them.
+  if (mark.includes('U') || mark === 'AA') return 'changed';
+  if (mark.endsWith('D') || mark === 'D ') return 'gone';
+  return mark === '??' || mark.startsWith('A') ? 'new' : 'changed';
 };
 
 /** `XY <path>`, and after one that was renamed the name it had. */
@@ -62,8 +66,9 @@ const readStatus = (root: string, parts: readonly string[]): readonly ChangedFil
   for (let at = 0; at < parts.length; at += 1) {
     const [, mark = '', path = ''] = /^(..) (.+)$/s.exec(parts[at] ?? '') ?? [];
     if (path === '') continue;
-    out.push({ path: `${root === '/' ? '' : root}/${path}`, name: path, state: stateOf(mark) });
     if (/[RC]/.test(mark)) at += 1;
+    if (path.endsWith('/')) continue; // a repo in the repo, which git does not look into
+    out.push({ path: `${root === '/' ? '' : root}/${path}`, name: path, state: stateOf(mark) });
   }
   return out;
 };

@@ -63,6 +63,17 @@ test('a password never shows, however well the line before it was known', () => 
   expect(it.type('more\r').filter((shown) => shown !== '')).toEqual([]);
 });
 
+test('nor does one that is typed ahead of the prompt that asks for it', () => {
+  const it = line();
+  it.type('sudo ls\r');
+  it.pass(800);
+  // sudo is at work and has not asked: the terminal itself still echoes, on a line with no prompt.
+  expect(it.type('hunte').filter((shown) => shown !== '')).toEqual([]);
+  it.hides();
+  it.prints('[sudo] password for ada: ');
+  expect(it.type('r2se\r').filter((shown) => shown !== '')).toEqual([]);
+});
+
 test('from the second echo on, each letter shows at once, and goes when it is there', () => {
   const it = line();
   const on = ['', '', '', '', 't s', ' st', 'sta', 'tat', 'atu', 'tus'];

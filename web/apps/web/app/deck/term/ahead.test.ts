@@ -31,11 +31,16 @@ const setup = () => {
   const screen = new Drawn();
   const { active } = terminal.buffer;
   let clock = 0;
+  const held: (() => void)[] = [];
   const ahead = lettersAhead(
     terminal as unknown as Terminal,
     { createElement: () => new Drawn() } as never,
     () => screen as never,
     () => clock,
+    (fn) => {
+      held.push(fn);
+      return () => void held.splice(held.indexOf(fn), 1);
+    },
   );
   /** Half a second later the server has written so much. */
   const shows = (line: string): void => {
@@ -55,6 +60,14 @@ const setup = () => {
     ahead,
     shows,
     type,
+    held,
+    /** The server says nothing more. */
+    pass: (seconds: number): void => {
+      for (let second = 0; second < seconds; second += 1) {
+        clock += 1000;
+        for (const each of held.splice(0)) each();
+      }
+    },
     over: () => screen.children[0],
     text: () => screen.children[0]?.children.map((cell) => cell.textContent).join('') ?? null,
   };
@@ -105,4 +118,15 @@ test('nothing over vim, at the end of a row, where one scrolled away, or without
   expect(cut.text()).toBe('a');
   cut.ahead.forget();
   expect(cut.text()).toBeNull();
+});
+
+test('a key that a program does nothing with is not left standing, and nothing runs on after it', () => {
+  const it = setup();
+  it.type('q');
+  it.pass(2);
+  expect(it.text()).toBe('q');
+  it.pass(3);
+  expect([it.text(), it.held.length]).toEqual([null, 0]);
+  it.type('a');
+  expect(it.text()).toBeNull(); // until the program echoes again
 });
