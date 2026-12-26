@@ -47,6 +47,7 @@ std::vector<std::string> posts(const FakeProvider& provider) {
 
 TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]") {
     const bool plain = GENERATE(false, true); // the first one at a plain line, or at a goal
+    CAPTURE(plain);
     auto repo = FixtureRepo::create("calc", {.with_origin = false});
     REQUIRE(repo.has_value());
     const Gate one{repo->root(), "one"};
@@ -64,20 +65,29 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
                        "[two]\nurl = \"{}\"\nkey = \"KEY-TWO-0123456789\"\n",
                        (*first)->base_url(),
                        (*second)->base_url());
-    const auto there = [](const std::filesystem::path& file) {
-        return within(60s, [&] { return std::filesystem::exists(file); });
-    };
-
     std::vector<std::string> args{"-m", "one/claude-e2e-1", "-p", "GOAL-ALPHA"};
     if (plain) {
         std::erase(args, "-p");
     }
     auto a = world.start(repo->root(), std::move(args), /*pty=*/plain);
     REQUIRE(a.has_value());
-    REQUIRE(there(one.reached()));
+    // Drain even before the first FIFO: a full terminal can block startup too.
+    {
+        const bool reached =
+            a->read_until(60s, [&] { return std::filesystem::exists(one.reached()); });
+        INFO("first lol reaching its FIFO, provider POSTs: " << posts(**first).size());
+        INFO("stdout:\n" << a->out() << "\nstderr:\n" << a->err());
+        REQUIRE(reached);
+    }
     auto b = world.start(repo->root(), {"-m", "two/claude-e2e-1", "-p", "GOAL-BETA"}, false);
     REQUIRE(b.has_value());
-    REQUIRE(there(two.reached()));
+    {
+        const bool reached =
+            b->read_until(60s, [&] { return std::filesystem::exists(two.reached()); });
+        INFO("second lol reaching its FIFO, provider POSTs: " << posts(**second).size());
+        INFO("stdout:\n" << b->out() << "\nstderr:\n" << b->err());
+        REQUIRE(reached);
+    }
 
     const auto to_b = posts(**second);
     REQUIRE_FALSE(to_b.empty());
@@ -87,7 +97,12 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
 
     one.open();
     // Read meanwhile: a lol on a terminal nobody reads stands still once that is full.
-    REQUIRE(a->read_until(60s, [&] { return posts(**first).size() >= 2; }));
+    {
+        const bool sent = a->read_until(60s, [&] { return posts(**first).size() >= 2; });
+        INFO("first lol sending its next request, provider POSTs: " << posts(**first).size());
+        INFO("stdout:\n" << a->out() << "\nstderr:\n" << a->err());
+        REQUIRE(sent);
+    }
     if (plain) {
         CHECK(quit(*a).has_value());
     } else {
@@ -106,6 +121,10 @@ TEST_CASE("e2e: two lols at work in one checkout are told of each other", "[e2e]
     const auto before = posts(**first).size();
     auto c = world.start(repo->root(), {"-m", "one/claude-e2e-1", "-p", "GOAL-GAMMA"}, false);
     REQUIRE(c.has_value());
-    REQUIRE(within(60s, [&] { return posts(**first).size() > before; }));
+    const bool sent = c->read_until(60s, [&] { return posts(**first).size() > before; });
+    CAPTURE(before);
+    INFO("next lol sending its first request, provider POSTs: " << posts(**first).size());
+    INFO("stdout:\n" << c->out() << "\nstderr:\n" << c->err());
+    REQUIRE(sent);
     CHECK_FALSE(posts(**first)[before].contains("Another lol"));
 }

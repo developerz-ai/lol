@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 using namespace lol::e2e;
@@ -82,6 +83,26 @@ std::string text_of(const std::filesystem::path& file) {
     return {std::istreambuf_iterator<char>{in}, {}};
 }
 
+std::filesystem::path install_fake_opener(LolWorld& world) {
+    const auto bin = world.home() / "bin";
+    const auto opener = bin / lol::os::kOpener;
+    INFO("fake opener: " << opener);
+    std::error_code error;
+    std::filesystem::create_directories(bin, error);
+    REQUIRE_FALSE(error);
+    std::ofstream script{opener};
+    script << "#!/bin/sh\nprintf '%s\\n' \"$#:$1\" > \"$0.opened\"\n";
+    script.close();
+    REQUIRE(script.good());
+    std::filesystem::permissions(opener, std::filesystem::perms::owner_all, error);
+    REQUIRE_FALSE(error);
+    world.path_first(bin);
+    world.set("DISPLAY=:0");
+    auto opened = opener;
+    opened += ".opened";
+    return opened;
+}
+
 } // namespace
 
 TEST_CASE("e2e: lol init <url> signs in to a router without a terminal", "[e2e]") {
@@ -124,7 +145,11 @@ TEST_CASE("e2e: lol connect <url> <profile> asks nothing, on a terminal too", "[
     const TempDir cwd{"connect"};
     LolWorld world{work.server->base_url()};
     world.set("ANTHROPIC_API_KEY=");
+    const auto opened = install_fake_opener(world);
+    // A PTY alone can open a browser on macOS, even without screen variables.
+    world.set("SSH_CONNECTION=192.0.2.1 5 192.0.2.2 22");
     for (const auto& [router, profile] : {std::pair{&work, "work"}, std::pair{&home, "home"}}) {
+        INFO("profile: " << profile);
         auto lol = world.start(
             cwd.path(), {"connect", router->server->base_url() + "/", profile}, /*pty=*/true);
         REQUIRE(lol.has_value());
@@ -132,7 +157,10 @@ TEST_CASE("e2e: lol connect <url> <profile> asks nothing, on a terminal too", "[
         INFO(lol->out());
         REQUIRE(exit.has_value());
         CHECK(exit.value_or(Exit{}).code == 0);
-        CHECK(lol->out().contains("in any browser")); // no screen here, so none is opened
+        CHECK(lol->out().contains("in any browser")); // SSH prevents opening a local browser
+        CHECK_FALSE(lol->out().contains("your browser opens"));
+        CHECK(lol->out().contains(router->server->base_url() + "/connect?code=WDJB-MJHT"));
+        CHECK_FALSE(std::filesystem::exists(opened));
     }
     const auto saved = text_of(world.home() / ".lol" / "config.toml");
     CHECK(saved.contains("[work.router]"));
@@ -149,25 +177,27 @@ TEST_CASE("e2e: lol connect opens the browser where there is a screen", "[e2e]")
     const Router router{true};
     const TempDir cwd{"connect"};
     LolWorld world{router.server->base_url()};
-    const auto bin = world.home() / "bin";
-    const auto opened = world.home() / "opened";
-    std::filesystem::create_directories(bin);
-    const auto opener = bin / lol::os::kOpener;
-    std::ofstream(opener) << "#!/bin/sh\nprintf '%s' \"$#:$1\" > '" << opened.string() << "'\n";
-    std::filesystem::permissions(opener, std::filesystem::perms::owner_all);
-    world.path_first(bin);
-    world.set("DISPLAY=:0");
+    const auto opened = install_fake_opener(world);
     const auto link = router.server->base_url() + "/connect?code=WDJB-MJHT";
     SECTION("here") {
         auto lol =
             world.start(cwd.path(), {"connect", router.server->base_url(), "work"}, /*pty=*/true);
         REQUIRE(lol.has_value());
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
         const auto exit = lol->wait(30s);
         INFO(lol->out());
         CHECK(exit.value_or(Exit{.code = -1}).code == 0);
         CHECK(lol->out().contains("your browser opens"));
         CHECK(lol->out().contains(link)); // all the same: it may be another browser's
-        CHECK(text_of(opened) == "1:" + link);
+        // The opener runs in the background; the newline marks a complete record.
+        const auto remaining = std::chrono::floor<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        std::string record;
+        REQUIRE(lol->read_until(remaining, [&] {
+            record = text_of(opened);
+            return record.ends_with('\n');
+        }));
+        CHECK(record == "1:" + link + "\n");
     }
     SECTION("over ssh there is nobody to see it") {
         world.set("SSH_CONNECTION=192.0.2.1 5 192.0.2.2 22");
