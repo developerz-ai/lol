@@ -60,7 +60,7 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
 
-The keyboard button beside the tabs shows shortcuts. Use the close button in the task header for the whole task, or the one beside the tabs for the active shell.
+The keyboard button beside the tabs shows shortcuts. Use the close button in the task header for the whole task, or the one beside the tabs for a shell started by lol. External tmux sessions have no close button.
 
 `exit` or Ctrl-D closes a terminal at once, and the one beside it gets the room. One that ended with an error stays, says why, and Enter starts a new one in the same folder. Closing one by hand asks while a program runs in it, or may have just started.
 
