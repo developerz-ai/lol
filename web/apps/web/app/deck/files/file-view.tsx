@@ -41,6 +41,8 @@ export function FileView(props: {
   const [isSaved, setIsSaved] = createSignal(false);
   /** Closed: what this one asked for is of no concern to the next one, which has its own. */
   let closed = false;
+  /** Saves that went through: what was read before one is the text it replaced. */
+  let saves = 0;
   onCleanup(() => {
     closed = true;
   });
@@ -59,9 +61,10 @@ export function FileView(props: {
     setBusy(false);
     setDraft(draftOf(box, path));
     setWhy(undefined);
+    const before = saves;
     try {
       const got = await deck.call(box, 'files.read', { box, path });
-      if (closed) return;
+      if (closed || saves !== before) return;
       setKnown({ ...readText(got.text), stamp: got.stamp });
       if (instead !== undefined && draftOf(box, path) === instead) keep(undefined);
     } catch (error) {
@@ -87,6 +90,7 @@ export function FileView(props: {
         text: withEnds(mine.text, mine.ends),
         stamp: mine.stamp,
       });
+      saves += 1;
       // Whoever typed on meanwhile has a draft of the file as it is now.
       const now = draftOf(box, path);
       keep(now === undefined || now.text === mine.text ? undefined : { ...now, stamp });

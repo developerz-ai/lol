@@ -275,6 +275,26 @@ describeStage('shells', (it) => {
     expect(kept).toBe('one\r\n2\r\n3\r\n');
   });
 
+  test('what was read before a save and comes after it is not what the server has', async () => {
+    await leave('mine\n');
+    const late = Promise.withResolvers<void>();
+    it.stage().answer('files.read', async () => {
+      const [then, stamp] = [kept, `of ${kept}`];
+      await late.promise;
+      return { text: then, stamp };
+    });
+    await again('src/a.ts');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    late.resolve();
+    await it.settle();
+    expect(text()?.value).toBe('mine\n');
+    await it.type('dialog textarea', 'mine, and more\n');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    expect(kept).toBe('mine, and more\r\n');
+  });
+
   test('typed back while a save is on its way, that is what stands there', async () => {
     await open();
     await it.press('src/a.ts');
