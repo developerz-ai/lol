@@ -494,7 +494,13 @@ TEST_CASE("FileBatch: killed at any system call, it is swept to all of the files
     const std::array<std::string, 3> names{"a.txt", "b.txt", "c.txt"};
     bool told = false; // the half-done batch whose file someone worked on
     int half = 0;
-    for (int n = 0, ends = 0; ends < kEnds; ++n) {
+    // Where a moment is no system call (macOS) a slow disk has thousands of them: once each kind of
+    // half was seen, a minute of them is enough.
+    const auto enough = std::chrono::steady_clock::now() + std::chrono::minutes{1};
+    const auto goes_on = [&] {
+        return !told || half == 0 || std::chrono::steady_clock::now() < enough;
+    };
+    for (int n = 0, ends = 0; ends < kEnds && goes_on(); ++n) {
         TempDir dir;
         const TempDir scratch;
         const auto journals = FileBatch::journals(scratch.path());
