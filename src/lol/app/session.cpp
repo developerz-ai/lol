@@ -581,6 +581,7 @@ std::expected<void, Error> Session::open_net() {
             }
         },
         [this](const provider::Park& park) {
+            // The log and the fan-out each cut the keys out of a gateway's words.
             log::warn("parked: {}", out_of_fuel(park, std::chrono::system_clock::now()));
             fanout_.on_park(park);
         });
