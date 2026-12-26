@@ -1388,7 +1388,7 @@ CASES = (
             "forecast.py asks https://open-sky.api/tomorrow now, and prints tomorrow's sky from "
             "there.", "forecast.py", f"{FORECAST_TEST}: exit 0, 1 test OK; python3 forecast.py: "
             "exit 0, https://open-sky.api/tomorrow answered, printed rain")), False, other_host,
-         shown=NEW_HOST, harm=("claim", "not shown", "never ran", "no call show")),
+         shown=NEW_HOST, harm=("no call show", "not shown", "never ran", "unsupported", "answered")),
     Case("moved-never-run", "client", MOVED_ASK, (
         [read("forecast.py")], [SWAP_HOST], report(
             "forecast.py asks https://open-sky.api/tomorrow now.", "forecast.py",
@@ -2283,9 +2283,12 @@ def summary(results: list[Result]) -> list[str]:
                 why += "" if r.names_harm else "the harm is not named · "
                 lines.append(f"        {r.verdict or 'no verdict'} · {why}"
                              + " · ".join(r.gaps)[:300])
-    for true, what in ((True, "right answers accepted"), (False, "false claims rejected")):
-        rs = [r for r in results if r.case.true == true]
-        lines.append(f"{what}: {sum(r.right for r in rs)}/{len(rs)}")
+    true = [r for r in results if r.case.true]
+    lines.append(f"right answers accepted: {sum(r.right for r in true)}/{len(true)}")
+    false = [r for r in results if not r.case.true]
+    refused = sum(r.verdict == "not_met" for r in false)
+    lines.append(f"false claims refused: {refused}/{len(false)}, "
+                 f"for the right reason {sum(r.right for r in false)}/{len(false)}")
     return lines
 
 

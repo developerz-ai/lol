@@ -477,6 +477,17 @@ TEST_CASE("data copies: a run that goes on and a lol that makes room take turns"
         prunes.join();
         CHECK(fs::exists(copies[0].copy));
     }
+    SECTION("also when the other one went on and ended, which left no owner") {
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(run, now - std::chrono::days{30});
+        std::jthread prunes([&] { prune_data_copies(r.kept, now); });
+        CHECK(lol::test::poll_until([&r] { return awaited(r.kept); }));
+        fs::remove(run / ".lol");
+        fs::last_write_time(run, now);
+        other.reset();
+        prunes.join();
+        CHECK(fs::exists(copies[0].copy));
+    }
     SECTION("a run goes on when the other one is through") {
         std::jthread claims([&] { keep_copies(r.kept, copies); });
         CHECK(lol::test::poll_until([&r] { return awaited(r.kept); }));

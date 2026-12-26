@@ -375,8 +375,8 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         auto going = run.dir;
         if (run.whole) {
             const auto locked = lock(under);
-            if (still_runs(run.dir)) {
-                continue; // one went on with it since it was looked at
+            if (still_runs(run.dir) || fs::last_write_time(run.dir, gone) != run.at || gone) {
+                continue; // one went on with it since it was looked at, and may be through already
             }
             going = under / (std::string(kGoing) + run.dir.filename().string());
             fs::rename(run.dir, going, gone);
