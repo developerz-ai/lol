@@ -62,6 +62,28 @@ TEST_CASE("a DB from a newer lol is refused, not migrated down", "[store]") {
     CHECK(db.error().fix == "lol update");
 }
 
+TEST_CASE("a lol.db that a newer lol migrated meanwhile is still used, and known as such",
+          "[store]") {
+    const TempDir dir;
+    const auto path = dir.path() / "lol.db";
+    auto db = Db::open(path);
+    REQUIRE(db);
+    CHECK(db->opens_again());
+    {
+        SQLite::Database newer(path.string(), SQLite::OPEN_READWRITE);
+        newer.exec(std::format("PRAGMA user_version = {}", schema_version() + 1));
+    }
+    const auto refused = Db::open(path);
+    const auto again = db->opens_again();
+    REQUIRE_FALSE(refused);
+    REQUIRE_FALSE(again);
+    CHECK(again.error().code == Code::newer_schema);
+    CHECK(again.error().message == refused.error().message);
+    CHECK(again.error().fix == refused.error().fix);
+    CHECK(kv::set(*db, "key", "value"));
+    CHECK(kv::get(*db, "key").value() == "value");
+}
+
 TEST_CASE("a file that is not a database is reported as damaged with a fix", "[store]") {
     const TempDir dir;
     const auto path = dir.path() / "lol.db";

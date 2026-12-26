@@ -45,7 +45,7 @@ In scope for a report: a way for somebody without write access to start the acti
 | web search queries | DuckDuckGo; when it refuses, a search service whose key is in your environment, then [Parallel](https://parallel.ai). With `[search] brave`, Brave comes first. With your own server in `[search] url`, only there, also when it fails ([Web search](docs/guide/project-setup.md#web-search)) |
 | what your MCP servers are asked | the servers in your MCP config |
 | a request for models and prices | [models.dev](https://models.dev), and Epoch's open index for auto staff (`LOL_AUTO_STAFF=0` turns that off) |
-| a request for the newest version, once a day | GitHub's release API (`LOL_NO_UPDATE_CHECK=1` turns it off) |
+| a request for the newest version, once a day, and its download when there is one | GitHub's releases (`LOL_NO_UPDATE_CHECK=1` turns both off) |
 
 lol sends no telemetry. `lol bug` writes a report from an allowlist and never sends it ([decision 011](docs/decisions/011-bug-report.md)).
 
@@ -68,7 +68,7 @@ The public key is in the repo three times, and the release run checks they match
 
 **`install.sh`** downloads `SHA256SUMS` and `SHA256SUMS.sig`, verifies the signature with the embedded public key (`openssl pkeyutl -verify`, which needs OpenSSL 3; without it, `ssh-keygen -Y verify` over `SHA256SUMS.sshsig`), then checks the binary's SHA-256 against the signed list, runs it once to check its version, and only then moves it into place. A failed check installs nothing. Where neither can be had, `LOL_SKIP_SIGNATURE=1` installs on the checksum alone and says loudly that the signature was not verified: that proves the download arrived intact, not who made it.
 
-**`lol update`** verifies the same signature with the key compiled into it, checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one.
+**`lol update`** verifies the same signature with the key compiled into it, checks the SHA-256, and replaces its own binary atomically (a `rename` in the same directory). Before a release is published, the previous release's own `lol update` must accept it, so a release can never strand the users of the last one. An interactive lol runs this command by itself, at most once a day, for a new release of the same major version ([decision 032](docs/decisions/032-updates-itself.md)).
 
 To verify a download by hand:
 

@@ -38,7 +38,9 @@ public:
 struct Options {
     std::string_view current_version; // lol::kVersion
     std::filesystem::path exe;        // current_exe()
+    std::filesystem::path running{};  // leads to the file that runs, when `exe` may be another
     bool pre = false;                 // consider pre-releases (`lol update --pre`)
+    bool unasked = false;             // nobody typed it: another major version is refused
     std::string_view target = kTarget;
     std::span<const unsigned char, 32> public_key = kReleasePublicKey;
     std::string_view api = kReleasesApi;
@@ -86,6 +88,12 @@ public:
     get(std::string_view key) = 0;
     [[nodiscard]] virtual std::expected<void, Error> set(std::string_view key,
                                                          std::string_view value) = 0;
+    // Sets `key` only when it still holds `expected` (nullopt: nothing), as one step no other lol
+    // comes between. Whether it did.
+    [[nodiscard]] virtual std::expected<bool, Error>
+    replace_if(std::string_view key,
+               const std::optional<std::string>& expected,
+               std::string_view value) = 0;
 };
 
 inline constexpr std::string_view kCheckedAtKey = "update.checked_at";
@@ -99,9 +107,37 @@ struct PassiveOptions {
 };
 
 // The passive check behind the REPL banner: asks the API at most once per `interval` (timestamp
-// and answer cached in kv) and returns the newer version when there is one. Never installs.
+// and answer cached in kv) and returns the newer version when there is one.
 [[nodiscard]] std::expected<std::optional<std::string>, Error>
 passive_check(const PassiveOptions& options, Kv& kv, Http& http);
+
+// Whether lol may put `newer` in the place of `exe` without being asked (decision 032). Not for a
+// pre-release or a build by hand (`-dev`), nor to another major version, nor where `lol update`
+// would refuse: a package manager's binary, a directory that cannot be written.
+[[nodiscard]] bool installs_itself(std::string_view current_version,
+                                   std::string_view newer,
+                                   const std::filesystem::path& exe);
+
+// Where lol.db has the last try at an update of the lol at `exe`, as `<version> <when>`: two copies
+// of lol under one HOME are updated each by itself.
+[[nodiscard]] std::string tried_key(const std::filesystem::path& exe);
+
+// A try that was taken: `claim` stands at `key` for as long as it is this lol's.
+struct Try {
+    std::string key;
+    std::string claim;
+};
+
+// Takes the one try per `interval` at putting `version` in the place of `exe` unasked: nullopt when
+// it was taken, by whichever lol. Noted before the try, so that one a crash or a kill -9 cut short
+// counts too.
+[[nodiscard]] std::expected<std::optional<Try>, Error> take_try(const PassiveOptions& options,
+                                                                std::string_view version,
+                                                                const std::filesystem::path& exe,
+                                                                Kv& kv);
+
+// `mine` was no try: lol ended it itself, as it closes. Another lol's claim stays.
+[[nodiscard]] std::expected<void, Error> give_back_try(const Try& mine, Kv& kv);
 
 inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 
@@ -111,5 +147,12 @@ inline constexpr std::string_view kNoCheckEnv = "LOL_NO_UPDATE_CHECK";
 
 // The dim banner line: `lol 0.4.0 available · lol update`.
 [[nodiscard]] std::string banner_line(std::string_view newer_version);
+// The same once it is in place: `lol 0.4.0 installed · the next start has it`.
+[[nodiscard]] std::string installed_line(std::string_view version);
+
+// lol's word to the `lol update` it starts itself that nobody typed it (Options::unasked), and the
+// seconds after which that one ends by itself: by then the lol that watches it may have been
+// killed. No setting: lol sets it for that one process.
+inline constexpr std::string_view kUnaskedEnv = "LOL_UPDATE_UNASKED";
 
 } // namespace lol::update

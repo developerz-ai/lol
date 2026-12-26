@@ -48,11 +48,18 @@ void LolWorld::path_first(const std::filesystem::path& bin) {
     set(std::format("PATH={}:{}", bin.string(), hermetic_path()));
 }
 
+std::filesystem::path LolWorld::own_binary() {
+    own_.emplace("bin", lol_binary().parent_path()); // beside it: a hard link costs no copy
+    exe_ = own_->path() / "lol";
+    std::filesystem::create_hard_link(lol_binary(), exe_);
+    return exe_;
+}
+
 std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& cwd,
                                                    std::vector<std::string> args,
                                                    std::string stdin_data,
                                                    std::chrono::milliseconds timeout) const {
-    args.insert(args.begin(), lol_binary().string());
+    args.insert(args.begin(), exe_.string());
     auto child = Child::spawn(SpawnOptions{.argv = std::move(args),
                                            .cwd = cwd,
                                            .env = env(),
@@ -75,7 +82,7 @@ std::expected<Captured, std::string> LolWorld::run(const std::filesystem::path& 
 
 std::expected<Child, std::string>
 LolWorld::start(const std::filesystem::path& cwd, std::vector<std::string> args, bool pty) const {
-    args.insert(args.begin(), lol_binary().string());
+    args.insert(args.begin(), exe_.string());
     // Wide enough for a line that names the repo, however long the TMPDIR it is in: a wrapped line
     // hides the text a case waits for.
     return Child::spawn(SpawnOptions{.argv = std::move(args),

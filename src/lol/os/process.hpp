@@ -130,8 +130,12 @@ struct Libc {
 
 [[nodiscard]] Libc libc();
 
-// The real path of the running binary, symlinks resolved; or why there is none.
+// The real path of the running binary, symlinks resolved; or why there is none. Where an update has
+// put another file in its place since, that one's.
 [[nodiscard]] std::expected<std::filesystem::path, std::string> executable();
+// Leads to the file that runs, whatever stands at executable() by now. Where the system has no such
+// path: executable().
+[[nodiscard]] std::expected<std::filesystem::path, std::string> running_file();
 
 // Fills `out` (256 bytes at most) from the kernel's generator. False: a sandbox refused the call.
 [[nodiscard]] bool random_bytes(std::span<char> out) noexcept;

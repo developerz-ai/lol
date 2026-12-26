@@ -37,6 +37,10 @@ public:
     // `bin` before the rest of the PATH for every later run: the test's own gh, git or heavy.
     void path_first(const std::filesystem::path& bin);
 
+    // Every later run is of a lol of this world's own, at the path this gives: a test can put
+    // another file in its place, as an update does.
+    [[nodiscard]] std::filesystem::path own_binary();
+
     // `lol args...` in `cwd`, stdin fed from `stdin_data`, to completion or `timeout`.
     [[nodiscard]] std::expected<Captured, std::string>
     run(const std::filesystem::path& cwd,
@@ -52,6 +56,8 @@ private:
     TempDir home_;
     std::string base_url_;
     std::vector<std::string> extra_;
+    std::optional<TempDir> own_;
+    std::filesystem::path exe_ = lol_binary();
 };
 
 // Leaves a REPL on a pty: types /exit until lol is gone, since the editor drops what was typed

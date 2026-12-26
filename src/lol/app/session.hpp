@@ -212,6 +212,9 @@ public:
 
     // Between runs: an unfinished run waits for the user's next line, after a resume too.
     void pause();
+    // Can another session be opened here? Not once a newer lol has migrated lol.db; this one goes
+    // on with it.
+    [[nodiscard]] store::Result<void> opens_another();
     // Does another lol have that session open?
     [[nodiscard]] bool open_elsewhere(std::int64_t id) const;
     // Is a subagent running? Any thread.

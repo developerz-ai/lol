@@ -6,6 +6,7 @@
 #include "lol/app/command.hpp"
 #include "lol/app/log.hpp"
 #include "lol/app/model_choices.hpp"
+#include "lol/app/new_release.hpp"
 #include "lol/app/work_elsewhere.hpp"
 #include "lol/tools/state.hpp"
 #include "lol/ui/checklist.hpp"
@@ -1221,11 +1222,36 @@ void ReplDesk::clear() {
     switch_to(std::nullopt, session_.model());
 }
 
+// What does a /resume (of session `id`) or a /clear once only a lol started anew can: `lol` starts
+// it, and a session of `lol -w` is found only from its worktree.
+std::string ReplDesk::way_on(std::string_view lol, std::optional<std::int64_t> id) {
+    const auto where = flags_.worktree.empty() ? "" : " -w " + flags_.worktree;
+    const auto resume = [&](std::int64_t session) {
+        return std::format("{} --resume={}{}{}", lol, cli::kSessionId, session, where);
+    };
+    if (id) {
+        return "/exit, then " + resume(*id);
+    }
+    const auto anew = std::format("/exit, then {}{}", lol, where);
+    // One without a line is deleted as lol leaves.
+    const auto kept = session_.recent();
+    return kept && std::ranges::contains(*kept, session_.id(), &store::Session::id)
+               ? anew + "; this session goes on with " + resume(session_.id())
+               : anew;
+}
+
 // The next session opens beside this one, so a failure leaves the user where they were. The
 // REPL leaves this one when it sees leaving().
 void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
     if (id && session_.open_elsewhere(*id)) { // before anything is stopped for it
         say(std::format("/resume: session {} is open in another lol", *id));
+        return;
+    }
+    const std::string_view command = id ? "resume" : "clear";
+    if (auto ok = session_.opens_another(); !ok) { // nor is anything stopped for this
+        const auto told =
+            db_error(std::move(ok.error()), [&](std::string_view lol) { return way_on(lol, id); });
+        say(std::format("/{}: {}", command, with_fix(told)));
         return;
     }
     auto run = flags_;
@@ -1248,7 +1274,7 @@ void ReplDesk::switch_to(std::optional<std::int64_t> id, std::string model) {
     auto opened = open_(id, run);
     if (!opened) {
         say(std::format("/{}: {}{}",
-                        id ? "resume" : "clear",
+                        command,
                         with_fix(opened.error()),
                         agents ? ". This session's agents were stopped for it" : ""));
         return;
