@@ -58,10 +58,13 @@ export const scriptedFiles = (ready: () => void): Files => {
     },
     changed: async (dir) => {
       const { root } = at(dir);
-      return [
-        { path: `${root}/src/change.ts`, name: 'src/change.ts', state: 'new' },
-        { path: `${root}/src/refund.ts`, name: 'src/refund.ts', state: 'changed' },
-      ];
+      return {
+        files: [
+          { path: `${root}/src/change.ts`, name: 'src/change.ts', state: 'new' },
+          { path: `${root}/src/refund.ts`, name: 'src/refund.ts', state: 'changed' },
+        ],
+        more: false,
+      };
     },
     read: async (path) => {
       const text = textOf(path);

@@ -357,6 +357,13 @@ test('letters on their way over a slow line stand there until the server has the
   screen.type('a');
   screen.type('d');
   expect(ahead.texts).toEqual(['a', 'd']);
+  const { viewportY } = active;
+  Object.assign(active, { viewportY: viewportY - terminal.rows });
+  terminal.render();
+  expect(ahead.texts).toEqual([]); // scrolled away with their line
+  Object.assign(active, { viewportY });
+  terminal.render();
+  expect(ahead.texts).toEqual(['a', 'd']);
   server('$ git ad');
   expect(ahead.texts).toEqual([]);
   screen.type('d');

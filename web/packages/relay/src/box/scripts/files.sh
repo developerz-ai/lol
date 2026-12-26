@@ -16,14 +16,17 @@ case $1 in
     root=$(git -C "$2" rev-parse --show-toplevel 2>/dev/null) || exit 0
     printf '%s\0' "$root"
     timeout 10 git --no-optional-locks -C "$root" status --porcelain=v1 -z -uall 2>/dev/null | head -zn 1001
+    # 141: it had more to say than anybody listens to.
+    case ${PIPESTATUS[0]} in 0 | 141) ;; *) echo 'git could not say what has changed there.' >&2 && exit 1 ;; esac
     ;;
   read)
     [[ -f $2 ]] || exit 3
     [[ -r $2 ]] || exit 4
-    (($(stat -Lc %s "$2") <= $3)) || exit 6
     # In one go: what is told is what the stamp is of, also while somebody writes.
     part=$(mktemp) && trap 'rm -f -- "$part"' EXIT || exit 1
-    cat -- "$2" >"$part" && stamp "$part" && echo && base64 -w0 "$part"
+    head -c "$(($3 + 1))" -- "$2" >"$part" || exit 1
+    (($(stat -c %s "$part") <= $3)) || exit 6
+    stamp "$part" && echo && base64 -w0 "$part"
     ;;
   write)
     IFS= read -rd '' to < <(realpath -ez -- "$2" 2>/dev/null) && [[ -f $to ]] || exit 3
@@ -36,17 +39,19 @@ case $1 in
     [[ $(stat -c %s "$part") == "$4" ]] || { echo 'It was cut off on its way.' >&2; exit 1; }
     new=$(stamp "$part")
     # Two of these at once: the second one sees what the first has written.
-    exec 9<"$dir" && flock -w 10 9
+    { exec 9<"$dir" && flock -w 10 9; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
     now=$(stamp "$to")
     # The answer to this very save was lost on its way.
     [[ $now == "$new" ]] && { printf %s "$new"; exit 0; }
     [[ $now == "$3" ]] || exit 11
     # In one step, as long as the new file can be all that the old one is: its owner, its group and
-    # its rights, those beyond the usual ones too. Else into the file itself, which keeps them.
-    if cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
+    # its rights, those beyond the usual ones too, and no other name leads to that one. Else into the
+    # file itself, which keeps them.
+    if [[ $(stat -c %h "$to") == 1 ]] && cp --attributes-only --preserve=mode,ownership,xattr -- "$to" "$part" 2>/dev/null; then
       mv -fT -- "$part" "$to" || exit 1
     else
-      cat -- "$to" >"$old" && { cat -- "$part" >"$to" || { cat -- "$old" >"$to"; exit 1; }; }
+      cat -- "$to" >"$old" || exit 1
+      cat -- "$part" >"$to" || { cat -- "$old" >"$to"; exit 1; }
     fi
     printf %s "$new"
     ;;

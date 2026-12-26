@@ -1,6 +1,6 @@
 // The files of a box, for a look and a small change from the page: what a folder holds, what git
 // sees changed there, and one file of text.
-import { type ChangedFile, type FileList, MAX_FILE_BYTES } from '@web/protocol';
+import { type ChangedFile, type ChangedFiles, type FileList, MAX_FILE_BYTES } from '@web/protocol';
 import { refuse } from '../problem';
 import { MAX_PATH } from './read';
 import script from './scripts/files.sh' with { type: 'text' };
@@ -14,7 +14,7 @@ const ANSWER = 1024 * 1024;
 
 export interface Files {
   list(dir: string): Promise<FileList>;
-  changed(dir: string): Promise<readonly ChangedFile[]>;
+  changed(dir: string): Promise<ChangedFiles>;
   read(path: string): Promise<{ readonly text: string; readonly stamp: string }>;
   /** Refused with `changed` when the file is no more what `stamp` was given for. */
   write(path: string, text: string, stamp: string): Promise<{ readonly stamp: string }>;
@@ -40,6 +40,9 @@ const failed = (ran: Ran): ReturnType<typeof refuse> => {
         : refuse('box_failed', ran.err || 'The files could not be read there.');
   }
 };
+
+const noText = (): ReturnType<typeof refuse> =>
+  refuse('not_text', 'This is no text, so it cannot be shown or saved here.');
 
 /** Absolute, and nothing in it that ends an argument. */
 const checked = (path: string): string => {
@@ -98,7 +101,8 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
     },
     async changed(dir) {
       const [root = '', ...parts] = (await run(['changed', checked(dir)])).out.split('\0');
-      return root === '' ? [] : readStatus(root, parts).slice(0, MOST_CHANGED);
+      const files = root === '' ? [] : readStatus(root, parts);
+      return { files: files.slice(0, MOST_CHANGED), more: parts.length > MOST_CHANGED };
     },
     async read(path) {
       const { out } = await run(
@@ -115,10 +119,11 @@ export const filesOf = (line: Pick<Line, 'run'>): Files => {
       } catch {
         // Bytes that are no text: said below, as for one with a NUL.
       }
-      throw refuse('not_text', 'This is no text file, so it cannot be shown here.');
+      throw noText();
     },
     async write(path, text, stamp) {
       const bytes = new TextEncoder().encode(text);
+      if (text.includes('\0')) throw noText();
       if (bytes.length > MAX_FILE_BYTES) throw failed({ code: 6, out: '', err: '' });
       const { out } = await run(['write', checked(path), stamp, String(bytes.length)], bytes);
       return { stamp: out };

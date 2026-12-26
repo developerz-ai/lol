@@ -86,6 +86,7 @@ test('what is no text, too large, not there or not allowed is said, and nothing 
   for (const bad of ['relative', '', '/a\0b'])
     expect(await code(at.files.read(bad))).toBe('invalid');
   const { stamp } = await at.files.read(`${dir}/b.md`);
+  expect(await code(at.files.write(`${dir}/b.md`, 'a\0b', stamp))).toBe('not_text');
   const large = 'ü'.repeat(MAX_FILE_BYTES / 2 + 1);
   expect(await code(at.files.write(`${dir}/b.md`, large, stamp))).toBe('too_big');
 });
@@ -115,7 +116,8 @@ test('what git sees changed, from any folder of the repo, and nothing outside of
     printf 'more\\n' >>src/a.ts && rm old.txt && mkdir -p new/deep && touch new/deep/c.ts
     git mv b.md 'b 2.md' && mkdir -p ~/plain`);
   const root = `${at.home}/shop`;
-  const found = await at.files.changed(`${root}/src`);
+  const { files: found, more } = await at.files.changed(`${root}/src`);
+  expect(more).toBe(false);
   expect(found.map(({ name, state }) => `${state} ${name}`).toSorted()).toEqual([
     'changed b 2.md',
     'changed src/a.ts',
@@ -123,7 +125,7 @@ test('what git sees changed, from any folder of the repo, and nothing outside of
     'new new/deep/c.ts',
   ]);
   expect(found.find(({ state }) => state === 'gone')?.path).toBe(`${root}/old.txt`);
-  expect(await at.files.changed(`${at.home}/plain`)).toEqual([]);
+  expect(await at.files.changed(`${at.home}/plain`)).toEqual({ files: [], more: false });
 });
 
 test('an agent at work there is not disturbed: git writes nothing for a look, its index either', async () => {
@@ -131,7 +133,7 @@ test('an agent at work there is not disturbed: git writes nothing for a look, it
   await using at = await start(`${REPO} touch -d '1 hour ago' src/a.ts b.md old.txt`);
   const index = () => at.sshd.shell('stat -c "%i %Y %Z" shop/.git/index');
   const before = await index();
-  expect(await at.files.changed(`${at.home}/shop`)).toEqual([]);
+  expect(await at.files.changed(`${at.home}/shop`)).toEqual({ files: [], more: false });
   expect(await index()).toBe(before);
 });
 
@@ -141,7 +143,7 @@ test('a merge that stopped, a file added and gone again, and a repo in the repo'
     git checkout -q main && printf 'ours\\n' >src/a.ts && printf 'ours\\n' >b.md && git commit -qam three
     git merge -q other >/dev/null 2>&1
     touch brief && git add brief && rm brief && git init -q inner`);
-  const found = await at.files.changed(`${at.home}/shop`);
+  const { files: found } = await at.files.changed(`${at.home}/shop`);
   expect(found.map(({ name, state }) => `${state} ${name}`).toSorted()).toEqual([
     'changed b.md',
     'changed src/a.ts',
@@ -167,6 +169,7 @@ const here = async (setup: string) => {
     (await run(['read', join(dir, name), '9999'])).out.split('\n')[0] ?? '';
   return {
     dir,
+    run,
     stampOf,
     write: (name: string, text: string, stamp: string) =>
       run(['write', join(dir, name), stamp, String(new TextEncoder().encode(text).length)], text),
@@ -184,6 +187,40 @@ test('a file whose owner cannot be given to another one is written itself, and s
   expect(await Bun.file(join(at.dir, 'config')).text()).toBe('new');
   expect(await inode()).toBe(before);
   expect((await readdir(at.dir)).toSorted()).toEqual(['bin', 'config']);
+});
+
+test('of more than a thousand the first are told, and that there are more', async () => {
+  await using at = await start(`${REPO} seq -f 'n%g' 1100 | xargs touch`);
+  const { files, more } = await at.files.changed(`${at.home}/shop`);
+  expect([files.length, more]).toEqual([1000, true]);
+});
+
+test('a git that gives up is told as that, and never as a folder without changes', async () => {
+  await using at =
+    await here(`printf '#!/bin/sh\\ncase "$*" in *status*) exit 124; esac; pwd\\n' >bin/git
+    chmod 755 bin/git`);
+  expect((await at.run(['changed', at.dir])).code).toBe(1);
+});
+
+test('a file with two names stays one, and one that grows while it is read is refused', async () => {
+  await using at = await here(`printf old >a && ln a b
+    printf '#!/bin/sh\\nexec /usr/bin/head "$@"\\n' >bin/head && chmod 755 bin/head
+    head -c 10000 /dev/zero | tr '\\\\0' a >log`);
+  expect((await at.write('a', 'new', await at.stampOf('a'))).code).toBe(0);
+  expect(await Bun.file(join(at.dir, 'b')).text()).toBe('new');
+  expect((await at.run(['read', join(at.dir, 'log'), '9999'])).code).toBe(6);
+});
+
+test('without the lock, or without room for what was there, nothing is written', async () => {
+  await using at = await here(
+    `printf old >a && printf '#!/bin/sh\\nexit 1\\n' >bin/flock && chmod 755 bin/flock`,
+  );
+  const stamp = await at.stampOf('a');
+  expect((await at.write('a', 'new', stamp)).code).toBe(1);
+  // The copy of the old text finds no room: every `cat` fails, the one that would write as well.
+  await Bun.$`cd ${at.dir}/bin && rm flock && printf '#!/bin/sh\nexit 1\n' >cp && cp cp cat && chmod 755 cp cat`.quiet();
+  expect((await at.write('a', 'new', stamp)).code).toBe(1);
+  expect(await Bun.file(join(at.dir, 'a')).text()).toBe('old');
 });
 
 test('of two saves at once one is refused, and one whose answer was lost is no conflict', async () => {

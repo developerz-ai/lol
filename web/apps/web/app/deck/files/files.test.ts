@@ -33,10 +33,13 @@ describeStage('shells', (it) => {
   const serve = (): void => {
     const dir = it.stage().deck.session('home/9')?.dir ?? '';
     kept = 'one\r\ntwo\r\n';
-    it.stage().answer('files.changed', () => [
-      { path: `${dir}/src/a.ts`, name: 'src/a.ts', state: 'changed' },
-      { path: `${dir}/old.ts`, name: 'old.ts', state: 'gone' },
-    ]);
+    it.stage().answer('files.changed', () => ({
+      files: [
+        { path: `${dir}/src/a.ts`, name: 'src/a.ts', state: 'changed' },
+        { path: `${dir}/old.ts`, name: 'old.ts', state: 'gone' },
+      ],
+      more: false,
+    }));
     it.stage().answer('files.list', ({ dir: asked }) => ({
       dir: asked,
       entries:
@@ -81,6 +84,7 @@ describeStage('shells', (it) => {
     await it.until(() => it.asked('files.list').length === 2);
     expect(it.asked('files.list').at(-1)).toEqual({ box, dir: `${dir}/src` });
     expect(it.button('a.ts')).toBeDefined();
+    expect(it.button('old.ts')?.hasAttribute('disabled')).toBe(true);
   });
 
   test('a small change is saved with the ends of its lines, and Ctrl+S does it', async () => {
@@ -128,37 +132,94 @@ describeStage('shells', (it) => {
     await it.settle();
   };
 
-  test('what was typed is there also when the file is not, or cannot be written any more', async () => {
+  const gone = (): void => {
+    const dir = it.stage().deck.session('home/9')?.dir ?? '';
+    it.stage().answer('files.read', () => {
+      throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
+    });
+    it.stage().answer('files.list', () => ({ dir, entries: [], more: false }));
+  };
+  const again = async (name: string): Promise<void> => {
+    it.stage().nav.close();
+    await it.settle();
+    await it.press('Files');
+    await it.until(() => it.button(name) !== undefined);
+    await it.press(name);
+    await it.until(() => text() !== null);
+  };
+
+  test('what was typed is reached when git says that the file is gone, or nothing at all', async () => {
     await leave('mine\n');
-    it.stage().answer('files.read', () => {
-      throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
-    });
-    await it.press('Files');
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
+    gone();
+    const dir = it.stage().deck.session('home/9')?.dir ?? '';
+    it.stage().answer('files.changed', () => ({
+      files: [{ path: `${dir}/src/a.ts`, name: 'src/a.ts', state: 'gone' }],
+      more: true,
+    }));
+    await again('src/a.ts');
     expect(text()?.value).toBe('mine\n');
-    expect(it.text('dialog')).toContain('It is not there any more.');
-    // Both ends by now: what was typed is of a file that had one.
-    it.stage().nav.close();
-    await it.settle();
-    it.stage().answer('files.read', () => ({ text: 'a\r\nb\n', stamp: 'other' }));
-    await it.press('Files');
-    await it.press('src/a.ts');
-    await it.until(() => text() !== null);
-    expect([text()?.value, text()?.hasAttribute('readonly')]).toEqual(['mine\n', false]);
-    it.stage().answer('files.read', () => {
-      throw it.stage().refuse({ code: 'not_found', message: 'It is not there any more.' });
-    });
-    it.stage().nav.close();
-    await it.settle();
-    await it.press('Files');
-    await it.press('src/a.ts');
+    await it.until(() => it.text('dialog').includes('It is not there any more.'));
+    expect(it.text('dialog')).toContain('There are more.');
+    // One that git never knew is in no list of its.
+    it.stage().answer('files.changed', () => ({ files: [], more: false }));
+    await again(`${dir}/src/a.ts`);
+    expect([text()?.value, it.text('dialog')]).toEqual([
+      'mine\n',
+      expect.stringMatching('Not saved'),
+    ]);
     await it.until(() => it.button('Throw my text away') !== undefined);
     await it.press('Throw my text away');
     expect(text()).toBeNull();
-    await it.press('src/a.ts');
-    await it.until(() => it.text('dialog').includes('It is not there any more.'));
-    expect(text()).toBeNull();
+    await it.until(() => it.button(`${dir}/src/a.ts`) === undefined);
+  });
+
+  test('what was typed can be written although the file has two kinds of ends by now', async () => {
+    await leave('mine\n');
+    kept = 'a\r\nb\n';
+    await again('src/a.ts');
+    await it.until(() => it.asked('files.read').length > 1);
+    expect([text()?.value, text()?.hasAttribute('readonly')]).toEqual(['mine\n', false]);
+    await it.press('Save');
+    await it.press('Open what is on the server');
+    await it.until(() => text()?.hasAttribute('readonly') === true);
+  });
+
+  test('typed back to what the server has, the next change is one of that', async () => {
+    await leave('mine\n');
+    kept = 'by an agent\n';
+    await again('src/a.ts');
+    await it.until(() => it.asked('files.read').length > 1);
+    await it.settle();
+    await it.type('dialog textarea', 'by an agent\n');
+    expect(it.button('Save')?.hasAttribute('disabled')).toBe(true);
+    await it.type('dialog textarea', 'by an agent\nand me\n');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    expect(kept).toBe('by an agent\nand me\n');
+  });
+
+  test('a look at the server’s text that was asked for in a closed window drops nothing', async () => {
+    await leave('mine\n');
+    kept = 'by an agent\n';
+    await again('src/a.ts');
+    await it.press('Save');
+    const late = Promise.withResolvers<void>();
+    it.stage().answer('files.read', async () => {
+      await late.promise;
+      return { text: kept, stamp: `of ${kept}` };
+    });
+    await it.press('Open what is on the server');
+    await again('src/a.ts');
+    await it.type('dialog textarea', 'mine, and more\n');
+    late.resolve();
+    await it.settle();
+    expect(text()?.value).toBe('mine, and more\n');
+    await again('src/a.ts');
+    expect(text()?.value).toBe('mine, and more\n');
+    it.stage().answer('files.read', () => ({ text: kept, stamp: `of ${kept}` }));
+    await it.press('Save');
+    await it.press('Open what is on the server');
+    await it.until(() => text()?.value === 'by an agent\n');
   });
 
   test('what was typed goes only once the text of the server is here', async () => {
@@ -185,7 +246,7 @@ describeStage('shells', (it) => {
     await it.until(() => text()?.value === 'by an agent\n');
   });
 
-  test('opened again while a save is on its way it waits for that, and goes on from there', async () => {
+  test('typed on in a new window while a save is on its way, the next save goes through', async () => {
     await open();
     await it.press('src/a.ts');
     await it.until(() => text() !== null);
@@ -197,15 +258,12 @@ describeStage('shells', (it) => {
       return { stamp: `of ${kept}` };
     });
     await it.press('Save');
-    it.stage().nav.close();
-    await it.settle();
-    await it.press('Files');
-    await it.press('src/a.ts');
-    await it.settle();
-    expect(text()).toBeNull();
-    answer.resolve();
-    await it.until(() => text()?.value === 'one\n2\n');
+    await again('src/a.ts');
     await it.type('dialog textarea', 'one\n2\n3\n');
+    answer.resolve();
+    await it.until(() => it.asked('files.read').length > 1);
+    await it.settle();
+    expect([kept, text()?.value]).toEqual(['one\r\n2\r\n', 'one\n2\n3\n']);
     await it.press('Save');
     await it.until(() => it.text('dialog').includes('Saved'));
     expect(kept).toBe('one\r\n2\r\n3\r\n');

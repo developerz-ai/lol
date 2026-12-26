@@ -6,6 +6,8 @@ import { guessing } from './guess';
 export interface Ahead {
   typed(text: string): void;
   drawn(): void;
+  /** The picture is another one, of the same words. */
+  moved(): void;
   /** Another size, another screen, no connection: what was on its way is no more. */
   forget(): void;
 }
@@ -90,6 +92,7 @@ export const lettersAhead = (
       else guess.forget();
       draw();
     },
+    moved: draw,
     forget() {
       guess.forget();
       draw();

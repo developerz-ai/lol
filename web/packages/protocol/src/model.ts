@@ -171,6 +171,12 @@ export interface FileList {
   readonly more: boolean;
 }
 
+export interface ChangedFiles {
+  readonly files: readonly ChangedFile[];
+  /** There are more than this shows. */
+  readonly more: boolean;
+}
+
 /** What git sees changed since the last commit, or not in it yet. */
 export interface ChangedFile {
   /** Absolute. */

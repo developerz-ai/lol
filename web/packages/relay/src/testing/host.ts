@@ -159,7 +159,7 @@ export class FakeHost implements BoxHost {
     },
     changed: async (dir) => {
       this.note('files.changed', dir);
-      return [];
+      return { files: [], more: false };
     },
     read: async (path) => {
       this.note('files.read', path);

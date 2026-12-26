@@ -16,6 +16,7 @@ export type {
   BoxState,
   Care,
   ChangedFile,
+  ChangedFiles,
   Defaults,
   Dir,
   Facts,

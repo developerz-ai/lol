@@ -25,6 +25,12 @@ export const keepDraft = (box: DeckId, path: string, draft: Draft | undefined): 
 
 export const hasDrafts = (): boolean => drafts.size > 0;
 
+/** The files of that server which somebody has typed in and not saved. */
+export const unsavedOn = (box: DeckId): readonly string[] =>
+  [...drafts.keys()]
+    .filter((key) => key.startsWith(`${box}\n`))
+    .map((key) => key.slice(box.length + 1));
+
 const saves = new Map<string, Promise<void>>();
 
 /** Whoever opens the file meanwhile waits for it (`saved`), and then reads what it has made. */

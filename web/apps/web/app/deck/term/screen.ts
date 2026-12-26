@@ -129,6 +129,8 @@ export const openScreen = (options: ScreenOptions): Screen => {
     ahead.typed(text);
     onInput(text);
   });
+  // Somebody scrolls: they stay with their line.
+  terminal.onRender(() => ahead.moved());
   terminal.onBinary(onInput);
   terminal.parser.registerOscHandler(52, (data) => {
     const text = copied(data);

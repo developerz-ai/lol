@@ -43,6 +43,7 @@ export class FakeTerminal {
   /** What the page's own keys are asked first. */
   key: (event: KeyboardEvent) => boolean = () => true;
   readonly #data: Listener[] = [];
+  readonly #pictures: (() => void)[] = [];
 
   constructor(options: ITerminalOptions) {
     this.options = options;
@@ -63,6 +64,13 @@ export class FakeTerminal {
     this.#data.push(listener);
   }
   onBinary(): void {}
+  onRender(listener: () => void): void {
+    this.#pictures.push(listener);
+  }
+  /** Drawn anew: scrolled, for one. */
+  render(): void {
+    for (const listener of this.#pictures) listener();
+  }
   attachCustomKeyEventHandler(run: (event: KeyboardEvent) => boolean): void {
     this.key = run;
   }

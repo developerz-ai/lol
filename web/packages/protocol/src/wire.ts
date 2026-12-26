@@ -3,7 +3,7 @@
 import type { LinkEvent, TodoItem } from './link';
 import type {
   Box,
-  ChangedFile,
+  ChangedFiles,
   Defaults,
   Dir,
   FileList,
@@ -97,7 +97,7 @@ export interface Calls {
   /** Of the repo the folder is in, at most 1000; none outside of one. */
   'files.changed': {
     in: { readonly box: string; readonly dir: string };
-    out: readonly ChangedFile[];
+    out: ChangedFiles;
   };
   /** One file of text, up to `MAX_FILE_BYTES`. `stamp` stands for what was in it. */
   'files.read': {

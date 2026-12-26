@@ -5,6 +5,7 @@ import type {
   Box,
   Care,
   ChangedFile,
+  ChangedFiles,
   Defaults,
   Dir,
   Facts,
@@ -209,10 +210,11 @@ export const fileList = row<FileList>(
   },
   {},
 );
-export const changedFile = row<ChangedFile>(
+const changedFile = row<ChangedFile>(
   { path: text, name: text, state: oneOf('new', 'changed', 'gone') },
   {},
 );
+export const changedFiles = row<ChangedFiles>({ files: list(changedFile), more: flag }, {});
 
 export const todo = list(
   row<TodoItem>({ text, state: oneOf('pending', 'in_progress', 'done', 'dropped') }, { pr: text }),

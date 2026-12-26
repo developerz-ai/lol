@@ -18,7 +18,7 @@ import {
 import { events } from './fit-events';
 import {
   box,
-  changedFile,
+  changedFiles,
   defaults,
   dir,
   fileList,
@@ -76,7 +76,7 @@ const ANSWERS: { readonly [C in Call]: Fit<Output<C>> } = {
   'box.dirs': list(dir),
   'box.clone': dir,
   'files.list': fileList,
-  'files.changed': list(changedFile),
+  'files.changed': changedFiles,
   'files.read': row<Output<'files.read'>>({ text, stamp: text }, {}),
   'files.write': row<Output<'files.write'>>({ stamp: text }, {}),
   'box.reclaim': junk,

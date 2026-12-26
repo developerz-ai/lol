@@ -4,20 +4,20 @@
 import type { JSX } from '@solidjs/web';
 import { iconChevronLeft } from '@ultimat3/ui/icons/chevron-left';
 import { MAX_FILE_BYTES, type Problem } from '@web/protocol';
-import { createSignal, onSettled, Show, untrack } from 'solid-js';
+import { createSignal, onCleanup, onSettled, Show, untrack } from 'solid-js';
 import { Button } from '../parts/button';
 import { useT } from '../parts/text';
 import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
-import { draftOf, keepDraft, saved as savedBefore, saving } from './drafts';
+import { type Draft, draftOf, keepDraft, saved as savedBefore, saving } from './drafts';
 import styles from './files.module.scss';
 import { type Ends, readText, withEnds } from './line-ends';
 
-interface Shown {
-  /** `undefined`: it could not be read, and there is only what somebody typed. */
-  readonly text: string | undefined;
+/** As it is on the server, for all this page knows. */
+interface Known {
+  readonly text: string;
   readonly stamp: string;
   readonly ends: Ends | null;
 }
@@ -32,60 +32,62 @@ export function FileView(props: {
   const t = useT();
   const deck = useDeck();
   const { box, path } = untrack(() => ({ box: props.box, path: props.path }));
-  /** As it is on the server, for all this page knows. */
-  const [file, setFile] = createSignal<Shown>();
-  const [text, setText] = createSignal('');
+  /** None before it is read, and when it cannot be: then there is only what somebody typed. */
+  const [known, setKnown] = createSignal<Known>();
+  /** What was typed and is not saved. */
+  const [draft, setDraft] = createSignal(untrack(() => draftOf(box, path)));
   const [why, setWhy] = createSignal<Problem>();
   const [busy, setBusy] = createSignal(false);
-  const [saved, setSaved] = createSignal(false);
+  const [isSaved, setIsSaved] = createSignal(false);
+  /** Closed: what this one asked for is of no concern to the next one, which has its own. */
+  let closed = false;
+  onCleanup(() => {
+    closed = true;
+  });
 
-  /** `anew`: what is on the server, in place of what was typed, once it is here. */
-  const read = async (anew = false): Promise<void> => {
+  const text = (): string => draft()?.text ?? known()?.text ?? '';
+  const ends = (): Ends | null => draft()?.ends ?? known()?.ends ?? null;
+  const keep = (next: Draft | undefined): void => {
+    setDraft(next);
+    keepDraft(box, path, next);
+  };
+  /** `instead`: of this draft, which goes once the text of the server is here. */
+  const read = async (instead?: Draft): Promise<void> => {
     await savedBefore(box, path);
+    if (closed) return;
+    setDraft(draftOf(box, path));
     setWhy(undefined);
     try {
       const got = await deck.call(box, 'files.read', { box, path });
-      const shown = readText(got.text);
-      if (anew) keepDraft(box, path, undefined);
-      const draft = draftOf(box, path);
-      setFile({
-        ...shown,
-        stamp: got.stamp,
-        ...(draft && { stamp: draft.stamp, ends: draft.ends }),
-      });
-      setText(draft?.text ?? shown.text);
+      if (closed) return;
+      setKnown({ ...readText(got.text), stamp: got.stamp });
+      if (instead !== undefined && draftOf(box, path) === instead) keep(undefined);
     } catch (error) {
-      setWhy(problemOf(error));
-      const draft = draftOf(box, path);
-      if (draft === undefined || file() !== undefined) return;
-      setFile({ text: undefined, stamp: draft.stamp, ends: draft.ends });
-      setText(draft.text);
+      if (!closed) setWhy(problemOf(error));
     }
   };
   onSettled(() => void read());
 
-  const isChanged = (): boolean => file() !== undefined && text() !== file()?.text;
   const type = (next: string): void => {
-    const now = file();
-    if (now === undefined || now.ends === null) return;
-    const { stamp, ends } = now;
-    setText(next);
-    setSaved(false);
-    keepDraft(box, path, next === now.text ? undefined : { text: next, stamp, ends });
+    // A save is refused when the file is not what this was typed in, so that goes along.
+    const from = draft() ?? known();
+    if (from === undefined || from.ends === null) return;
+    setIsSaved(false);
+    keep(next === known()?.text ? undefined : { text: next, stamp: from.stamp, ends: from.ends });
   };
-  const write = async (mine: string, now: Shown & { readonly ends: Ends }): Promise<void> => {
-    const { ends } = now;
+  const write = async (mine: Draft): Promise<void> => {
     try {
       const { stamp } = await deck.call(box, 'files.write', {
         box,
         path,
-        text: withEnds(mine, ends),
-        stamp: now.stamp,
+        text: withEnds(mine.text, mine.ends),
+        stamp: mine.stamp,
       });
-      setFile({ text: mine, stamp, ends });
       // Whoever typed on meanwhile has a draft of the file as it is now.
-      keepDraft(box, path, text() === mine ? undefined : { text: text(), stamp, ends });
-      setSaved(true);
+      const now = draftOf(box, path);
+      keep(now === undefined || now.text === mine.text ? undefined : { ...now, stamp });
+      setKnown({ text: mine.text, stamp, ends: mine.ends });
+      setIsSaved(true);
       props.onSaved();
     } catch (error) {
       setWhy(problemOf(error));
@@ -94,14 +96,15 @@ export function FileView(props: {
     }
   };
   const save = (): void => {
-    const now = file();
-    if (now === undefined || now.ends === null || busy() || !isChanged()) return;
+    const mine = draft();
+    if (mine === undefined || busy()) return;
     setBusy(true);
     setWhy(undefined);
-    void saving(box, path, write(text(), { ...now, ends: now.ends }));
+    void saving(box, path, write(mine));
   };
   const throwAway = (): void => {
-    keepDraft(box, path, undefined);
+    keep(undefined);
+    props.onSaved();
     props.onBack();
   };
   return (
@@ -116,10 +119,16 @@ export function FileView(props: {
           {path.slice(path.lastIndexOf('/') + 1)}
         </span>
         <span class={styles.state} role="status">
-          {isChanged() ? t('deck.files.unsaved') : saved() ? t('deck.files.saved') : ''}
+          {draft() !== undefined ? t('deck.files.unsaved') : isSaved() ? t('deck.files.saved') : ''}
         </span>
-        <Show when={file()?.ends !== null}>
-          <Button small kind="primary" disabled={!isChanged()} busy={busy()} onClick={save}>
+        <Show when={ends() !== null}>
+          <Button
+            small
+            kind="primary"
+            disabled={draft() === undefined}
+            busy={busy()}
+            onClick={save}
+          >
             {t('deck.files.save')}
           </Button>
         </Show>
@@ -129,51 +138,49 @@ export function FileView(props: {
           <Trouble
             problem={problem()}
             action={
-              <Show
-                when={file()?.text === undefined}
-                fallback={
-                  <Show when={problem().code === 'changed'}>
-                    <Button small onClick={() => void read(true)}>
-                      {t('deck.files.anew')}
-                    </Button>
+              <Show when={draft()}>
+                {(mine) => (
+                  <Show
+                    when={known()}
+                    fallback={
+                      <Button small onClick={throwAway}>
+                        {t('deck.files.throwAway')}
+                      </Button>
+                    }
+                  >
+                    <Show when={problem().code === 'changed'}>
+                      <Button small onClick={() => void read(mine())}>
+                        {t('deck.files.anew')}
+                      </Button>
+                    </Show>
                   </Show>
-                }
-              >
-                <Show when={file()}>
-                  <Button small onClick={throwAway}>
-                    {t('deck.files.throwAway')}
-                  </Button>
-                </Show>
+                )}
               </Show>
             }
           />
         )}
       </Show>
-      <Show when={file()}>
-        {(now) => (
-          <>
-            <Show when={now().ends === null}>
-              <p class={styles.none}>{t('deck.files.mixed')}</p>
-            </Show>
-            <textarea
-              class={styles.text}
-              aria-label={path}
-              value={text()}
-              readonly={now().ends === null}
-              maxlength={MAX_FILE_BYTES}
-              wrap="off"
-              spellcheck="false"
-              autocapitalize="none"
-              autocomplete="off"
-              onInput={(event) => type(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey)) return;
-                event.preventDefault();
-                save();
-              }}
-            />
-          </>
-        )}
+      <Show when={known() !== undefined || draft() !== undefined}>
+        <Show when={ends() === null}>
+          <p class={styles.none}>{t('deck.files.mixed')}</p>
+        </Show>
+        <textarea
+          class={styles.text}
+          aria-label={path}
+          value={text()}
+          readonly={ends() === null}
+          maxlength={MAX_FILE_BYTES}
+          wrap="off"
+          spellcheck="false"
+          autocapitalize="none"
+          autocomplete="off"
+          onInput={(event) => type(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey)) return;
+            event.preventDefault();
+            save();
+          }}
+        />
       </Show>
     </section>
   );
