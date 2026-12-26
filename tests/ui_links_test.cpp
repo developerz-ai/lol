@@ -164,7 +164,7 @@ TEST_CASE("ui links: they change no row, and nothing a model wrote is one", "[ui
         sink,
         {.size = {.rows = 8, .cols = 24}, .style = Style{}, .links = Links{{.urls = true}, "."}}};
     screen.learn_link("#12", "https://github.com/acme/shop/pull/12");
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     const std::vector<std::string> lines{"PR #12 opened, and its text is a long one",
                                          "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\"};
     REQUIRE(screen.print(lines));

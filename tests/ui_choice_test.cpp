@@ -42,7 +42,7 @@ TEST_CASE("ui choice: arrows move the mark, Enter takes it, Esc leaves it", "[ui
 TEST_CASE("ui choice: it gives way to what must not wait, and its title is one row", "[ui]") {
     test::VtSink sink{24, 80};
     Screen screen{sink, {.size = {.rows = 24, .cols = 80}, .style = Style{}}};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     test::ScriptedKeys keys{{{{KeyKind::right}}, {}, {{KeyKind::enter}}}};
     int asked = 0;
     auto c = effort(0);

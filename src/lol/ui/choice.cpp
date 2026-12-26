@@ -42,7 +42,6 @@ FormState Choice::key(const Key& key) {
     case KeyKind::text:
     case KeyKind::pasted:
     case KeyKind::backspace:
-    case KeyKind::cursor:
     case KeyKind::other:
         return FormState::open;
     }
@@ -111,10 +110,6 @@ std::expected<std::size_t, Error> run_choice(Screen& screen,
             return std::unexpected(std::move(got.error()));
         }
         for (const auto& key : *got) {
-            if (key.kind == KeyKind::cursor) {
-                screen.cursor_at(key.ch);
-                continue;
-            }
             const auto state = choice.key(key);
             if (state == FormState::done) {
                 return choice.at();

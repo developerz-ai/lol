@@ -106,7 +106,7 @@ TEST_CASE("ui picker: a pasted digit filters, it picks nothing", "[ui]") {
 TEST_CASE("ui picker: run on a screen with scripted keys", "[ui]") {
     test::VtSink sink{12, 60};
     Screen screen{sink, opts(12, 60)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     Picker picker{"/model", models()};
     test::ScriptedKeys keys{
         {{text_key('g'), text_key('l')}, {}, {text_key('m'), key(KeyKind::enter)}}};
@@ -140,7 +140,7 @@ TEST_CASE("ui picker: /resume rows", "[ui]") {
 TEST_CASE("ui picker: the selected row stays on a short screen", "[ui]") {
     test::VtSink sink{8, 40};
     Screen screen{sink, opts(8, 40)};
-    REQUIRE(screen.open(1));
+    REQUIRE(screen.open());
     std::vector<std::string> items;
     for (int i = 1; i <= 8; ++i) {
         items.push_back(std::format("item {}", i));

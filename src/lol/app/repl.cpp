@@ -33,11 +33,6 @@ namespace lol::app {
 
 namespace {
 
-// The answer to where the cursor is takes a round trip to the terminal: the session opens
-// meanwhile, and only what is left of this is waited for. A terminal that never answers, or over a
-// slower line, gets the prompt on its last row.
-constexpr std::chrono::milliseconds kCursorAnswer{50};
-
 struct Window {
     ui::Screen& screen;
     ScreenObserver& out;
@@ -239,10 +234,9 @@ int run_repl(const cli::Run& run,
             return code(Exit::config);
         }
     }
-    const auto early = edits ? typed_before(STDIN_FILENO) : std::string{};
+    auto typed = edits ? typed_before(STDIN_FILENO) : std::string{};
     ui::FdSink sink(STDOUT_FILENO);
-    const bool asked = edits && ui::mark_pastes(sink) && ui::ask_cursor(sink);
-    const auto answer_by = std::chrono::steady_clock::now() + kCursorAnswer;
+    const auto marked = edits ? ui::mark_pastes(sink) : std::expected<void, ui::Error>{};
     const auto size = ui::terminal_size(STDOUT_FILENO).value_or(ui::Size{});
     // --width is the subagent cap (docs/idea/05-subagents.md), the session's business; the
     // render width is the terminal's.
@@ -270,13 +264,9 @@ int run_repl(const cli::Run& run,
     }
     // Once: for the picker, else when the session is there.
     std::optional<std::expected<void, ui::Error>> opened;
-    std::string typed;
     const auto open_screen = [&] {
         if (!opened) {
-            auto answer = asked ? ui::cursor_row(STDIN_FILENO, answer_by) : ui::CursorAnswer{};
-            // Without an answer yet it draws from where the cursor is; without a question, low.
-            opened = screen.open(asked && answer ? answer->row : std::optional{size.rows});
-            typed = early + (answer ? answer->typed : "");
+            opened = marked ? screen.open() : marked;
         }
         return *opened;
     };
