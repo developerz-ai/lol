@@ -146,7 +146,9 @@ release_of() { # $1: the ref in `uses: developerz-ai/lol@<ref>`
 
 # A labelled issue's text was a stranger's, so a person merges what became of it, and lol works from
 # the text that person approved. The task says both; this `gh`, the first on lol's PATH, holds it to
-# them: lol's own tools and its shell both go through it.
+# them: lol's own tools and its shell both go through it. An issue goes by its number alone: a
+# repository has many names (-R, GH_REPO, {owner}, one from before a rename), so the same number
+# elsewhere is refused with it.
 guard_gh() { # $1: the issue
     local real
     real=$(command -v gh)
@@ -158,7 +160,7 @@ merge() {
     exit 1
 }
 issue() {
-    echo "refused by the lol action: work from the issue as it was approved, on stdin. By now anybody may have changed it here" >&2
+    echo "refused by the lol action: work from issue $1 as it was approved, on stdin. By now anybody may have changed it here. (That goes for issue $1 of any repository)" >&2
     exit 1
 }
 case \$1 in

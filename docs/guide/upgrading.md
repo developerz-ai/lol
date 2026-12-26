@@ -29,7 +29,7 @@ Your config, your sessions and your repos' `.claude/` are kept.
 - **A check that the run broke keeps the run open.** Named by the judge a second time it was let go, and the run ended as done; now it is mended, or the run ends as not proven. One that was red before the run touched anything still holds nobody up.
 - **A provider that refuses the content** of a request, not your key, is told as that. lol asks the models you named to stand in, then tries once without the text that was refused ([what to do](trouble.md#during-a-run)).
 - **A model that costs more than ten times yours** gets a job only when you name it, a plan marks the job as hard, or a slice failed its check twice; one line says so ([who runs on what](models-and-cost.md#who-runs-on-what)).
-- **`lol` without a provider asks for one, then starts.** It used to end with `no provider configured`, as `lol -p` still does. `lol init` says where each provider's key is made, and asks for a name only for a URL of your own.
+- **`lol` without a provider asks for one, then starts.** It used to end with `no provider configured`, as `lol -p` still does. `lol init` says where each provider's key is made, and asks for a name only for a URL of your own or a second account at the same provider.
 - **The GitHub action holds lol back on a labelled issue**: the `gh` it runs with refuses to merge, and to read the issue again ([who can start it](ci.md#who-can-start-it)).
 
 ## From 1.9 to 1.10

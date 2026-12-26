@@ -51,3 +51,22 @@ TEST_CASE("what a run fetched and left is named, with its size", "[app]") {
     CHECK(scratch_left(dir.path(), began).empty());
     CHECK(scratch_left(dir.path(), system_clock::now() + std::chrono::hours(1), 1).empty());
 }
+
+TEST_CASE("the look at what a run left ends when its time is up, wherever it is", "[app]") {
+    const lol::test::TempDir dir;
+    const auto began = system_clock::now() - std::chrono::seconds(1);
+    SECTION("among many files") {
+        for (const auto* const name : {"a", "b", "c"}) {
+            put(dir.path() / name, 1'000'000);
+        }
+    }
+    SECTION("among many directories") {
+        for (const auto* const name : {"a/x", "a/y", "b/x", "b/y"}) {
+            put(dir.path() / name, 1'000'000);
+        }
+    }
+    const auto told = scratch_left(dir.path(), began, 0, std::chrono::seconds(0));
+    CAPTURE(told);
+    CHECK(told.starts_with("New on disk since this run began: at least "));
+    CHECK((told.contains("at least 1 MB") || told.contains("at least 0 MB")));
+}

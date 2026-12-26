@@ -4,6 +4,7 @@
 #include "lol/guards/keeper.hpp"
 #include "lol/guards/shell.hpp"
 
+#include "support/process_state.hpp"
 #include "support/tools_fakes.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -118,6 +119,14 @@ TEST_CASE(
         }
         return line;
     };
+    // Nothing is lost here, and it ends: what a name holds is asked in thousands of blocks.
+    CHECK_FALSE(c.read(repeated(2000, [](int i) { return std::format("v{0}=a{0}; ", i); }) +
+                       repeated(2000,
+                                [](int i) {
+                                    return std::format("if test -f x; then echo $v{}; fi; ", i);
+                                }) +
+                       "rm -f \"$v5\"")
+                    .refused);
     const auto cds = repeated(3000, [](int i) { return std::format("cd d{}; ", i); });
     for (const auto& line :
          {cds + "rm x",
@@ -376,9 +385,80 @@ TEST_CASE("guards: a checkout that the line makes is nobody's yet", "[guards]") 
     CHECK(told.contains("Join them with `&&`"));
 }
 
+TEST_CASE("guards: a name that the line may not have set yet holds what it held before",
+          "[guards]") {
+    const Checkout c;
+    const lol::test::ScopedEnv env({{"LOL_F", "notes.txt"}, {"HOME", c.work.root.c_str()}});
+    for (const auto* refused : {"test -f gone && unset LOL_F; rm -f \"$LOL_F\"",
+                                "test -f gone && LOL_F=x; rm -f \"$LOL_F\"",
+                                "test -f gone || LOL_F=x; rm -f \"$LOL_F\"",
+                                "if test -f gone; then LOL_F=x; fi; rm -f \"$LOL_F\"",
+                                "rm -f \"$LOL_F\"; LOL_F=x",
+                                "LOL_F=x make; rm -f \"$LOL_F\"",
+                                "D=$PWD/$LOL_F; LOL_F=x; rm -f \"$D\"",
+                                "cd gone && D=x; rm -rf \"data/$D\"",
+                                // Nothing: it is the directory itself.
+                                "test -f gone && D=x; rm -rf \"data/$D\""}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"unset LOL_F; rm -f \"$LOL_F\"",
+                             "LOL_F=x; rm -f \"$LOL_F\"",
+                             "test -f gone && LOL_F=x && rm -f \"$LOL_F\"",
+                             "if test -f gone; then D=x; rm -rf \"data/$D\"; fi",
+                             "for d in x y; do f=$d.o; rm -rf \"data/$f\"; done",
+                             "test -d docs && for d in x y; do rm -rf \"data/$d\"; done",
+                             "D=${D:-x}; rm -rf \"data/$D\"",
+                             "cd ~/docs && D=x; rm -rf \"../data/$D\"",
+                             "go() { D=x; }; go; rm -rf \"data/$D\""}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: `seq` prints a number for sure only when its own numbers say so", "[guards]") {
+    const Checkout c;
+    put(c.dir, "data/-1", "x");
+    for (const auto* refused : {"rm -f \"data/$(seq -1 -1)\"",
+                                "rm -f \"notes$(seq 1 0).txt\"",
+                                "rm -f \"notes$(seq 0).txt\"",
+                                "rm -f \"data/$(seq $A $B)\"",
+                                "rm -f \"data/$(seq -f 'a.csv' 1)\""}) {
+        CAPTURE(refused);
+        CHECK(c.refusal(refused).starts_with("refused: "));
+    }
+    for (const auto* runs : {"rm -f \"data/$(seq 1 3)\"",
+                             "rm -f \"data/$(seq -w 0 2 8)\"",
+                             "for i in $(seq 1 $N); do rm -f \"notes-$i.txt\"; done"}) {
+        CAPTURE(runs);
+        CHECK(c.refusal(runs).empty());
+    }
+}
+
+TEST_CASE("guards: a public text is read in each place the line may run in", "[guards]") {
+    const Checkout c;
+    const auto key =
+        "k = " + std::string("sk-") + "abcdefghijklmnopqrstuvwxyz1234567890"; // made up
+    put(c.dir, "body.md", key);
+    put(c.dir, "src/body.md", "fine");
+    put(c.dir, "docs/body.md/a", "a directory");
+    for (const auto* file : {"body.md", "\"$PWD/body.md\"", "$PWD/body.md"}) {
+        const auto edit = std::string("gh pr edit 3 --body-file ") + file;
+        CAPTURE(edit);
+        CHECK(c.refusal("test -d gone && cd src; " + edit).contains("a secret"));
+        CHECK(c.refusal("cd src; test -d gone && cd ..; " + edit).contains("a secret"));
+        CHECK(c.refusal("cd src && " + edit).empty());
+        CHECK(
+            c.refusal("cd src; test -d gone && cd ../docs; " + edit).contains("lol cannot check"));
+    }
+}
+
 TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[guards]") {
     const Checkout c;
     for (const auto* refused : {"git read-tree -u --reset HEAD",
+                                "printf 'calc.py\\n' | git checkout-index -f --stdin",
+                                "ls | xargs git checkout-index -f",
+                                "git checkout-index -f $(ls)",
                                 "git checkout-index -f -a",
                                 "git checkout-index -af",
                                 "git checkout-index -f -- calc.py"}) {
@@ -387,6 +467,8 @@ TEST_CASE("guards: git's plumbing that writes the tree counts as a revert", "[gu
     }
     CHECK(c.refusal("git read-tree HEAD").empty());
     CHECK(c.refusal("git checkout-index -f docs/x.md").empty());
+    CHECK(c.refusal("git checkout-index -a -f --prefix=/tmp/lol-line-test/").empty());
+    CHECK(c.refusal("ls | git checkout-index --stdin").empty()); // it keeps what is there
 }
 
 TEST_CASE("guards: a pathspec's glob reaches into an untracked directory", "[guards]") {
@@ -416,6 +498,24 @@ TEST_CASE("guards: a git that a variable names is stopped before it commits or p
     }
     CHECK(calls("G=/usr/bin/git; $G push", "/usr/bin/git"));
     CHECK(calls("G=git; timeout 60 $G push", "timeout"));
+    // No stop reaches it behind these.
+    for (const auto* line : {"for c in 'push -q'; do command git $c; done",
+                             "G=git; command $G push -q",
+                             "run() { command \"$@\"; }; run git push",
+                             "run() { command \"$@\"; }; echo \"$(run git push)\"",
+                             "git() { echo git; command git \"$@\"; }; git push",
+                             "bash -c 'X=push; exec git $X'"}) {
+        CAPTURE(line);
+        CHECK(git_stops(line).refusal.contains("hides them from it"));
+    }
+    for (const auto* line : {"for t in gh jq; do command -v $t; done; git push",
+                             "command \"$BIN\" --help; git commit -qm x",
+                             "run() { command \"$@\"; }; run npm test; git commit -qm x",
+                             "g() { command git \"$@\"; }; g status; git push",
+                             "for c in status diff; do command git $c; done"}) {
+        CAPTURE(line);
+        CHECK(git_stops(line).refusal.empty());
+    }
     // Nothing on the line can be a commit or a push: no stop to set up.
     CHECK(git_stops("BIN=./app; $BIN --help").programs.empty());
     CHECK(git_stops("run() { \"$@\"; }; run npm test").programs.empty());

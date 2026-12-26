@@ -635,18 +635,19 @@ bool names_data(std::string_view gap, std::string_view data) {
 // in backticks, whole: `make` is also a word. `gap` folded.
 bool names_broken_check(std::string_view gap, const Evidence& evidence) {
     return std::ranges::any_of(evidence.checks, [&](const CheckFact& check) {
+        if (!check.broken_here) { // the exit of its call may be another's: `make test | tail`
+            return false;
+        }
         const auto line = shown_call("bash", check.command);
         const auto last =
             std::ranges::find_last_if(evidence.commands, [&](const CommandRecord& call) {
                 return call.tool.starts_with("bash") && call.command == line;
             });
-        if (!check.broken_here || last.empty() || last.front().exit_code == 0) {
-            return false;
-        }
-        const auto number = std::format("#{}", last.front().seq);
+        const auto number = last.empty() ? "" : std::format("#{}", last.front().seq);
         return gap.contains(std::format("`{}`", folded(line))) ||
                std::ranges::any_of(gap | std::views::split(' '), [&](auto part) {
-                   return trim_chars(std::string_view(part), "()[]\"'`,:;.") == number;
+                   const auto word = trim_chars(std::string_view(part), "()[]\"'`,:;.");
+                   return !word.empty() && word == number;
                });
     });
 }

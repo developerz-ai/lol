@@ -261,12 +261,8 @@ Session::~Session() {
             }
             deleted = unused.value_or(false);
         }
-        if (!deleted && !typed_.empty()) { // no thread is left that could add one
-            auto txn = store::Txn::begin(*db_);
-            if (auto ok = txn ? commit_with_typed(std::move(*txn)) : std::unexpected(txn.error());
-                !ok) {
-                log::warn("typed lines: {}", ok.error().message);
-            }
+        if (!deleted) {
+            store_typed();
         }
     }
     // One line per exit: where a slow one spent its time.
@@ -452,6 +448,7 @@ std::expected<void, Error> Session::open_config() {
         cwd_ = wt->path;
         repo_root_ = wt->path;
     }
+    typed_repo_ = typed_repo(store::scope_of(cwd_.string(), repo_root_.string())).string();
     auto scratch = config::scratch_dir(repo_root_.empty() ? cwd_ : repo_root_, env);
     if (!scratch) {
         return std::unexpected(setup_error(scratch.error().message, scratch.error().fix));

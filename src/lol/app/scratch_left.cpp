@@ -18,7 +18,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr std::size_t kNamed = 4; // the biggest ones, by name
-constexpr std::chrono::seconds kPatience{2};
 
 // The disk space of what is at `path` when it came there at `since` or later. By its ctime: an
 // unpacked archive keeps the dates its files had where they were packed.
@@ -40,9 +39,11 @@ std::string size_text(std::uint64_t bytes) {
 
 std::string scratch_left(const fs::path& scratch,
                          std::chrono::system_clock::time_point began,
-                         std::uint64_t least) {
+                         std::uint64_t least,
+                         std::chrono::milliseconds patience) {
     const auto since = std::chrono::system_clock::to_time_t(began);
-    const auto until = std::chrono::steady_clock::now() + kPatience;
+    const auto until = std::chrono::steady_clock::now() + patience;
+    const auto late = [until] { return std::chrono::steady_clock::now() >= until; };
     std::vector<std::pair<std::uint64_t, std::string>> found; // by name
     std::uint64_t total = 0;
     bool whole = true;
@@ -58,16 +59,16 @@ std::string scratch_left(const fs::path& scratch,
                                                  fs::directory_options::skip_permission_denied,
                                                  below),
              last;
-             !below && in != last;
+             !below && in != last && !late();
              in.increment(below)) {
             size += space_since(in->path(), since);
-            if (std::chrono::steady_clock::now() > until) {
-                whole = false;
-                break;
-            }
         }
         total += size;
         found.emplace_back(size, it->path().filename().string());
+        if (late()) { // maybe with the last of them, and nobody looks whether it was
+            whole = false;
+            break;
+        }
     }
     if (total < least) {
         return {};

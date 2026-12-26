@@ -41,6 +41,16 @@ describeStage(
       expect([sheet(), words(), hash()]).toEqual(['start', 'remove the old', place]);
     });
 
+    test('no key of the page takes it either, and none goes to the browser', async () => {
+      const [place, asked] = [hash(), it.asked('session.start').length];
+      const field = it.page().find('dialog textarea');
+      for (const key of ['T', 'N']) expect(desk.hold(key).defaultPrevented).toBe(true);
+      await it.settle();
+      expect(it.page().find('dialog textarea')).toBe(field);
+      expect([sheet(), words(), hash()]).toEqual(['start', 'remove the old', place]);
+      expect(it.asked('session.start')).toHaveLength(asked);
+    });
+
     test('nor does the shell under it that ends', async () => {
       it.stage().term(HTOP)?.end(undefined, 0);
       await it.settle();

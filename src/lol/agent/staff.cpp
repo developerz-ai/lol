@@ -371,6 +371,25 @@ std::string StaffBoard::model_for(std::string_view role) {
     return models_for(role).front();
 }
 
+namespace {
+
+// Whose lineup `role` runs on.
+std::string_view lineup_key(std::string_view role) {
+    return role == "review"                      ? std::string_view{"judge"}
+           : std::ranges::contains(kRoles, role) ? role
+                                                 : "worker";
+}
+
+} // namespace
+
+std::vector<std::string> StaffBoard::seats_for(std::string_view role) const {
+    const std::scoped_lock lock(mu_);
+    const auto& words = command_ ? *command_ : base_;
+    const auto s = filled(words);
+    const auto key = lineup_key(role);
+    return key == "judge" ? judge_for(words).mix : role_of(s, key).mix;
+}
+
 std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     const std::scoped_lock lock(mu_);
     const auto& words = command_ ? *command_ : base_;
@@ -378,9 +397,7 @@ std::vector<std::string> StaffBoard::models_for(std::string_view role) {
     if (role == "main") {
         return {s.main};
     }
-    const std::string_view key = role == "review"                      ? std::string_view{"judge"}
-                                 : std::ranges::contains(kRoles, role) ? role
-                                                                       : "worker";
+    const auto key = lineup_key(role);
     const auto lineup = key == "judge" ? judge_for(words) : role_of(s, key);
     // Agents started in parallel take the mix's seats in turn; each call falls back through
     // the rest of the mix, then the fallbacks.

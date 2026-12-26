@@ -640,7 +640,7 @@ std::expected<void, Error> Repl::run() {
         input.text = input.kind == Input::Kind::shell ? pastes_.expand(input.text)
                                                       : pastes_.expand_marked(input.text);
         input.typed = trim(line);
-        input.pieces = pastes_.pieces(input.typed);
+        input.pieces = pastes_.pieces(line); // as the editor's history has it, indentation too
         input.sent = sent_.has_value();
         if (input.kind == Input::Kind::command && input.name == "exit") {
             return {};

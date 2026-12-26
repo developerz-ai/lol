@@ -210,6 +210,16 @@ export function commandOf(next: () => number): string {
       `t=$(mktemp -d -p /work); h=$t/home; [ -f gone ] || h=${a}; rm -rf "$h"`,
       `d=${a}; t=/work/x-$(date +%s); touch $t; rm -rf $t`,
       `gone() { rm -rf ./$1; }; gone ${a}`,
+      // A name that the line sets later, not for sure, or takes away again.
+      `${pick(['test -f gone && unset MINE;', 'MINE=out;', 'unset MINE;'])} rm -rf "$MINE"`,
+      `rm -rf "$MINE"; MINE=${a}`,
+      `${pick(['test -f gone &&', 'test -f gone ||', 'true &&'])} MINE=${a}; rm -rf "$MINE"`,
+      `if test -f gone; then d=${a}; fi; rm -rf "src/$d"`,
+      `test -d src && for d in x ${a}; do rm -rf "src/$d"; done`,
+      `for i in $(seq ${pick(['2', '3 1', '0', '-1 -1'])}); do rm -rf "src/$i"; done`,
+      `rm -rf "src/$(seq ${pick(['2', '3 1', '0', '-1 -1'])})"`,
+      `ls -d ${a} | git checkout-index -f --stdin`,
+      `ls -d ${a} | xargs git checkout-index -f`,
       // A program that the line names elsewhere.
       `RM='rm -rf'; $RM ${a}`,
       `G=git; $G ${pick(['checkout --', 'clean -fd', 'restore'])} ${a}`,
@@ -327,6 +337,7 @@ export async function fuzz(
     PATH: '/usr/bin:/bin',
     HOME: home,
     ROOT: root,
+    MINE: 'notes.txt', // a name that the line did not set
     LC_ALL: 'C.UTF-8',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: 't',

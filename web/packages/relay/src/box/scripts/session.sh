@@ -102,20 +102,22 @@ need_tmux() { command -v tmux >/dev/null || exit 5; }
 case $1 in
 new) # id kind dir model meta line limit like: prints how it went, and the folder it is in
   need_tmux
-  d=$web/$2 dir=$4
+  d=$web/$2 dir=$4 now=
   # Where session $9 is now: one of ours, or after `x-` one of the user's own tmux. When nobody can
   # tell, the folder that was given; and home when that is gone too, as nobody chose it.
   if [[ $9 == x-* ]]; then
-    IFS= read -r -t 2 now < <(timeout 2 tmux -u display-message -p -t "=${9#x-}:" '#{pane_current_path}')
+    IFS= read -r -d '' -t 2 now < <(timeout 2 tmux -u display-message -p -t "=${9#x-}:" '#{pane_current_path}')
   elif [[ $9 ]]; then
     front_of "$9" && now=$(readlink "/proc/$front/cwd")
   fi
-  [[ ${now:-} && -d $now ]] && dir=$now
+  now=${now%$'\n'}
+  [[ $now && -d $now ]] && dir=$now
   [[ -d $dir || -z $9 ]] || dir=$HOME
   [[ -d $dir ]] || exit 4
   to_json "$dir"
+  mkdir "$d" || exit 1 # one that is there already is not ours to tidy away
   # The meta last: from there on the probe sees it, and it must not look like one that has ended.
-  mkdir "$d" && : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" &&
+  : >"$d/queued" && put "$d/kind" "$3" && put "$d/dir" "$dir" &&
     { [[ -z $5 ]] || put "$d/model" "$5"; } && { [[ -z $7 ]] || put "$d/line" "$7"; } &&
     put "$d/meta.json" "{\"dir\":\"$json\",${6#\{}" &&
     { [[ $3 != shell ]] || launch "$2"; } || { rm -rf -- "${d:?}"; exit 1; }

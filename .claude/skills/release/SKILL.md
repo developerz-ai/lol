@@ -9,14 +9,17 @@ description: "Use when cutting a lol release or release candidate: tag from gree
 2. **Version.** SemVer: `vX.Y.Z`, or `vX.Y.Z-rc.N` for a candidate (a pre-release; `lol update --pre` takes it). Breaking anything [decision 014](../../../docs/decisions/014-v1-stability.md) promises needs a major version. Never tag a published version again: the next patch.
 3. **Tag the SHA, not a moving ref, and grade it before the push:**
    ```bash
-   git fetch origin main --tags && sha=$(git rev-parse origin/main)
-   git tag -a vX.Y.Z -m "lol vX.Y.Z" "$sha"
-   GITHUB_REPOSITORY=developerz-ai/lol sh ci/release-preflight.sh vX.Y.Z   # says what is missing, and the command that waits for it
-   sh ci/release-notes.sh vX.Y.Z                                          # read them as a user
+   export GITHUB_REPOSITORY=developerz-ai/lol
+   git fetch origin main --tags && git tag -a vX.Y.Z -m "lol vX.Y.Z" "$(git rev-parse origin/main)" &&
+     sh ci/release-preflight.sh vX.Y.Z &&   # says what is missing, and the command that waits for it
+     sh ci/release-notes.sh vX.Y.Z          # read them as a user
+   ```
+   Only after `release-preflight: vX.Y.Z ok` and notes that read well, by itself:
+   ```bash
    git push origin vX.Y.Z
    ```
-   A fetch with `pruneTags` deletes a tag that is not pushed yet: tag after it. The preflight wants `ci.yml` green on that SHA and main's own release build of it done: the tag's build takes its objects (2 to 4 minutes instead of 8). `git tag -d vX.Y.Z` undoes a tag that was not pushed.
+   A fetch with `pruneTags` deletes a tag that is not pushed yet: tag after it. The preflight wants a version above every published one, a candidate's too, `ci.yml` green on that SHA and main's own release build of it done: the tag's build takes its objects (2 to 4 minutes instead of 8). `git tag -d vX.Y.Z` undoes a tag that was not pushed.
 4. **Watch without a polling loop:** find the run with a bounded retry of a minute (`gh run list --workflow release.yml --branch vX.Y.Z --json databaseId --jq '.[0].databaseId'`), then `gh run watch "$id" --interval 60 --exit-status`. The jobs: `preflight` → `build`, `build-macos` → `bench` (the budgets) beside `sign` → `old-update` (the latest release's own `lol update` takes this one) → `publish` (released, not yet the latest) → `verify`, `verify-macos` (install.sh and `lol update`, four distros per arch and two Macs) → `major` (moves the branch `v1`, then makes the release the latest; not for a candidate).
-5. **Red:** `gh run view "$id" --log-failed`. A registry, a runner or the network → `gh run rerun "$id" --failed`: each job can run again, also after `publish`. A real fault → fix it on main through a PR and tag the next patch (or rc). Red after `publish` means that nobody was given it: `install.sh` and `lol update` still answer with the release before. Never `--force` a move of `v1`, never a tag `v1` ([decision 023](../../../docs/decisions/023-github-action.md)).
+5. **Red:** `gh run view "$id" --log-failed`. A registry, a runner or the network → `gh run rerun "$id" --failed`: each job can run again, also after `publish`. A real fault → fix it on main through a PR and tag the next patch (or rc). Red after `publish`: `install.sh` and `lol update` still answer with the release before; only `lol update --pre` takes the new one. Never `--force` a move of `v1`, never a tag `v1` ([decision 023](../../../docs/decisions/023-github-action.md)).
 6. **Green, look once yourself:** `gh release view vX.Y.Z` lists three `.gz`, three `.tar.gz`, `install.sh`, `SHA256SUMS`, `.sig` and `.sshsig`; `gh release list -L 1` says `Latest`; `git ls-remote origin refs/heads/v1 'refs/tags/vX.Y.Z^{}'` prints one commit twice; `lol update` in a lol of the last release reaches this one (`--pre` for a candidate). Notes that read badly: `gh release edit vX.Y.Z --notes-file <f>`. The site's changelog shows it (`publish` starts `pages.yml`).
 7. **The numbers follow, in a small PR:** `bench/from-release.sh vX.Y.Z` writes the run's measurements to `bench/baseline.json` and `bench/history.json`; the README's five numbers, version, date and run link change with them (`bun test site` holds them equal).

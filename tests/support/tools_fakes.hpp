@@ -77,29 +77,35 @@ T run(boost::asio::io_context& io, boost::asio::awaitable<T> aw) {
     return fut.get();
 }
 
-// Waits for what another thread does, with no io_context to run: returns pred(), at the latest
-// after `cap` (the way out of a red run, never the expected wait).
+// Waits for what another thread does, with no io_context to run: whether pred() held at one look,
+// the last of them after `cap` (the way out of a red run, never the expected wait).
 template <typename Pred>
 bool poll_until(Pred pred, std::chrono::milliseconds cap = std::chrono::seconds(30)) {
     const auto end = std::chrono::steady_clock::now() + cap;
-    while (!pred() && std::chrono::steady_clock::now() < end) {
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= end) {
+            return false;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return pred();
+    return true;
 }
 
-// Runs the io_context until pred() holds or the deadline passes; returns pred().
+// Runs the io_context until pred() holds or the deadline passes: whether it held.
 template <typename Pred>
 bool run_until(boost::asio::io_context& io,
                Pred pred,
                std::chrono::milliseconds deadline = std::chrono::milliseconds(10'000)) {
     const auto end = std::chrono::steady_clock::now() + deadline;
     io.restart();
-    while (!pred() && std::chrono::steady_clock::now() < end) {
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= end) {
+            return false;
+        }
         io.run_one_for(std::chrono::milliseconds(20)); // one handler, then pred() again
         io.restart();
     }
-    return pred();
+    return true;
 }
 
 // A fifo in `dir` the test writes and a command reads (`read -r _ < '<path>'`, `cat '<path>'`): the

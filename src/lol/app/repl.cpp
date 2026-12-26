@@ -136,7 +136,7 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                                     .resume_id = id,
                                     .terminal = w.terminal,
                                     .link = w.link,
-                                    .first_typed = session.first_typed()},
+                                    .own_typed = session.own_typed()},
                              &w.out);
     };
     ReplDesk desk(
@@ -177,7 +177,7 @@ run_session(Window& w, Session& session, RunBoard& board, const std::string& pro
                 if (auto painted = w.screen.tick(std::chrono::steady_clock::now()); !painted) {
                     log::warn("screen: {}", painted.error().message);
                 }
-                desk.wait_tick(stop);
+                desk.wait_tick(stop, w.screen.owes_frame());
             }
         });
         auto ran = (*repl)->run();

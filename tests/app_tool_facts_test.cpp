@@ -338,6 +338,31 @@ TEST_CASE("app facts: a check whose exit code the shell line still tells is repo
              Case{"make lint || true; make test; ls",
                   "exit=0 (3 ms)\n[exit codes: make 2 || true 0; make 0; ls 0]",
                   {{"make lint", 2}, {"make test", 0}}},
+             // A row that a program printed: the bash tool gives none where nothing is hidden.
+             Case{"cd app && make test",
+                  "exit=1 (3 ms)\n1 failed\n[exit codes: cd 0 && make 0]",
+                  {{"cd app && make test", 1}}},
+             Case{"cd app && make test",
+                  "exit=1 (3 ms)\n1 failed\n[exit codes: npm 0 && jest 1]",
+                  {{"cd app && make test", 1}}},
+             Case{"make test | cat",
+                  "exit=1 (3 ms)\n1 failed\n[exit codes of the pipe: 0 0]",
+                  {{"make test", {}}}},
+             // `pipefail` hands on the code of any command of the last pipe.
+             Case{"set -o pipefail; make lint; make test | tail -5",
+                  "exit=2 (3 ms)\n[exit codes: set 0; make 0; make 2 | tail 0]",
+                  {{"make lint", 0}, {"make test", 2}}},
+             // The names are the bash tool's: a redirection in front is none.
+             Case{"make test; >&2 echo red; 2>err.txt ls",
+                  "exit=0 (3 ms)\n[exit codes: make 2; echo 0; ls 0]",
+                  {{"make test", 2}}},
+             Case{"</dev/null make test; ls",
+                  "exit=0 (3 ms)\n[exit codes: make 2; ls 0]",
+                  {{"</dev/null make test", 2}}},
+             // An error of the shell's own ends the line with another code than the command has.
+             Case{"set -u; make test; echo $UNSET",
+                  "exit=127 (3 ms)\nUNSET: unbound variable\n[exit codes: set 0; make 0; echo 1]",
+                  {{"make test", 0}}},
              // One that the line never came to is no check, green or red.
              Case{"[ -f a ] && make test; ls",
                   "exit=0 (3 ms)\n[exit codes: [ 1 && make -; ls 0]",
@@ -485,6 +510,7 @@ TEST_CASE("app facts: a check whose exit code the shell line hides has none", "[
              {"make test; git status; ls", "exit=0 (3 ms)\n[exit codes: make 0; git 0]"},
              {"make test; ls", "exit=0 (3 ms)\n[exit codes: make 0 && ls 0]"},
              {"make test; ls", "exit=0 (3 ms)\n[exit codes: make 0"},
+             {"make test; ls", "exit=0 (3 ms)\n[exit codes: npm 0; ls 0]"}, // or of other names
              {"make build && make test | tail -5", "exit=1 (3 ms)"},    // which one is not known
              {"set -o pipefail; make test | tee log", "exit=2 (3 ms)"}, // it may be tee's
              {"set -o pipefail; set +o pipefail; make test | tail", "exit=0 (3 ms)"},

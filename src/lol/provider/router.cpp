@@ -24,6 +24,57 @@ void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
     earliest = earliest ? std::min(*earliest, t) : t;
 }
 
+// When the server of a target that failed said to come back; nullopt: it did not say.
+std::optional<SystemTime> told_back(const Error& error, SystemTime now) {
+    // Of a gateway's word: whoever waits asks again far sooner, and any number may stand there.
+    constexpr std::chrono::seconds kMost = std::chrono::hours{24};
+    auto wait = retry_after(error.headers, now);
+    if (const auto verdict = gateway_verdict(error); verdict && verdict->retry_after) {
+        wait = std::max<std::chrono::milliseconds>(wait.value_or(std::chrono::milliseconds{0}),
+                                                   std::min(*verdict->retry_after, kMost));
+    }
+    return wait ? std::optional{now + *wait} : std::nullopt;
+}
+
+// Of the failures a wait can cure, the one whose target is back first: whoever waits asks them all
+// again then. A target whose server named no time may be back at once.
+class Soonest {
+public:
+    void add(const Error& error, SystemTime now) {
+        const auto back = told_back(error, now);
+        told_ = told_ || back;
+        if (!any_ || !back || (back_ && *back <= *back_)) {
+            error_ = error;
+            back_ = back;
+            any_ = true;
+        }
+    }
+
+    // `quota`: when the first of the targets out of fuel is back. Once any target named a time, in
+    // a header or a gateway's body, the error does in its first header, the one retry_after()
+    // reads: that host has answered, so its caller may wait (ModelHub::stream).
+    [[nodiscard]] Error take(std::optional<SystemTime> quota, SystemTime now) && {
+        if (told_ || quota) {
+            auto back = back_.value_or(now);
+            if (quota) {
+                back = std::min(back, *quota);
+            }
+            const auto wait =
+                std::chrono::ceil<std::chrono::milliseconds>(std::max(back, now) - now);
+            error_.headers.insert(
+                error_.headers.begin(),
+                {.name = "retry-after-ms", .value = std::to_string(wait.count())});
+        }
+        return std::move(error_);
+    }
+
+private:
+    Error error_{};
+    std::optional<SystemTime> back_{};
+    bool any_ = false;
+    bool told_ = false;
+};
+
 // What the cap counts: a call that asked for the hour-long cache whose reply reports its writes
 // without the hour split (a router dropped Anthropic's `cache_creation`) may have written them
 // all for the hour.
@@ -259,6 +310,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
     while (true) {
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
+        Soonest soonest{};
         std::optional<SystemTime> earliest_reset{};
         std::vector<const Target*> pass{};
         const auto add = [&pass](const std::vector<Target>& targets) {
@@ -366,6 +418,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                     if (!can_fail_over(*last)) {
                         co_return std::unexpected(std::move(*last)); // a 400 fails anywhere
                     }
+                    if (is_retryable(*last)) {
+                        soonest.add(*last, deps_.clock.now());
+                    }
                     failed = last;
                 }
             }
@@ -400,7 +455,9 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         // Park only when every target is out of fuel: a target that failed otherwise has had
         // its retries, and waiting for another's quota would retry it forever.
         if (failed) {
-            co_return std::unexpected(std::move(*failed));
+            co_return std::unexpected(
+                is_retryable(*failed) ? std::move(soonest).take(earliest_reset, deps_.clock.now())
+                                      : std::move(*failed));
         }
         if (!earliest_reset) {
             co_return std::unexpected(

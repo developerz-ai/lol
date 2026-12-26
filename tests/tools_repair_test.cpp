@@ -522,7 +522,11 @@ TEST_CASE("web: `look` as models send it opens the page", "[tools][repair]") {
              {R"({"urls":["a.example"],"look":["desktop","phone"]})",
               R"({"urls":["a.example"],"look":"both"})"},
              {R"({"urls":["a.example"],"look":"mobile"})",
-              R"({"urls":["a.example"],"look":"phone"})"}}) {
+              R"({"urls":["a.example"],"look":"phone"})"},
+             {R"({"urls":["a.example"],"look":["mobile"]})",
+              R"({"urls":["a.example"],"look":"phone"})"},
+             {R"({"look":["localhost:3000"]})",
+              R"({"urls":["localhost:3000"],"look":"desktop"})"}}) {
         INFO(sent);
         CHECK(args_of(r, "web", sent) == json::parse(meant).as_object());
     }

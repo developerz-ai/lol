@@ -31,9 +31,9 @@ struct Atom {
 };
 
 // Digits → value; an overflow counts as "many".
-unsigned long number(std::string_view digits) {
+unsigned long number(std::string_view digits, int base = 10) {
     unsigned long v = 0;
-    const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), v);
+    const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), v, base);
     return r.ec == std::errc{} ? v : ~0UL;
 }
 
@@ -155,7 +155,163 @@ std::size_t group_end(std::string_view p, std::size_t i) {
     return std::string_view::npos;
 }
 
+// `\Q` at p[i]: the index after its `\E`; what lies between is text.
+std::size_t quoted_end(std::string_view p, std::size_t i) {
+    const auto end = p.find("\\E", i + 2);
+    return end == std::string_view::npos ? p.size() : end + 2;
+}
+
+// Calls each(the pattern behind the backslash) for every escape, in a class or not, until it
+// returns false.
+template <class Each>
+void each_escape(std::string_view p, Each&& each) {
+    for (std::size_t i = 0; i + 1 < p.size();) {
+        if (p[i] != '\\') {
+            ++i;
+        } else if (p[i + 1] == 'Q') {
+            i = quoted_end(p, i);
+        } else if (each(p.substr(i + 1))) {
+            i += 2;
+        } else {
+            return;
+        }
+    }
+}
+
+// Why an escape is refused: it means another thing to Boost.Regex over bytes than to rg, or looks
+// into the bytes that stand for characters. "": it is not.
+std::string_view refused(std::string_view escape) {
+    switch (escape.front()) {
+    case 'p': // `\p{L}` was `[[:lower:]]`
+    case 'P':
+        return "`\\p{…}` is not known to this engine: write `\\w`, or the characters themselves "
+               "(`[a-zà-ÿ]`)";
+    case 'u': // an upper-case letter
+    case 'U':
+        return "`\\u…` is not known to this engine: write the character itself";
+    case 'l':
+    case 'L':
+        return "`\\l` is not known to this engine: write `[a-z]`";
+    case 'x':
+    case '0': {
+        const bool hex = escape.front() == 'x';
+        const auto digits = !hex                       ? escape.substr(0, 4)
+                            : escape.starts_with("x{") ? escape.substr(2)
+                                                       : escape.substr(1, 2);
+        return number(digits, hex ? 16 : 8) < 0x80
+                   ? std::string_view()
+                   : "a character over 7F is not known to this engine by its number: write the "
+                     "character itself (`[^\\x00-\\x7F]` is any of them)";
+    }
+    default:
+        return {};
+    }
+}
+
+constexpr std::string_view kFlagLetters = "imsx-";
+
+// Whether the whole pattern ignores case: it starts with `(?i)`, other flags beside it or not.
+bool starts_ignoring_case(std::string_view p) {
+    if (!p.starts_with("(?")) {
+        return false;
+    }
+    const auto end = std::min(p.find_first_not_of(kFlagLetters, 2), p.size());
+    const auto flags = p.substr(2, end - 2);
+    return flags.contains('i') && !flags.contains('-') && p.substr(end).starts_with(')');
+}
+
+// Whether a flag turns that on or off for a part.
+bool ignores_case_in_part(std::string_view p) {
+    const std::size_t from = starts_ignoring_case(p) ? 2 : 0;
+    for (auto at = p.find("(?", from); at != std::string_view::npos; at = p.find("(?", at + 2)) {
+        const auto end = std::min(p.find_first_not_of(kFlagLetters, at + 2), p.size());
+        if ((at == 0 || p[at - 1] != '\\') && p.substr(at + 2, end - at - 2).contains('i')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+bool refers_back(std::string_view pattern) {
+    bool found = pattern.contains("(?P=");
+    each_escape(pattern, [&found](std::string_view escape) {
+        const char c = escape.front();
+        found = found || (c >= '1' && c <= '9') || c == 'g' || c == 'k';
+        return !found;
+    });
+    return found;
+}
+
+bool refers_back_plainly(std::string_view p) {
+    const auto named = [](std::string_view group) { // `(?<name>`, not `(?<=` nor `(?<!`
+        return group.starts_with("(?<") && group.size() > 3 && group[3] != '=' && group[3] != '!';
+    };
+    for (std::size_t i = 0; i < p.size();) {
+        const auto rest = p.substr(i);
+        switch (p[i]) {
+        case '\\':
+            i = rest.starts_with("\\Q") ? quoted_end(p, i) : i + 2;
+            continue;
+        case '[':
+            i = class_end(p, i);
+            continue;
+        case '(': {
+            const bool plain = rest.starts_with("(?:");
+            if (rest.starts_with("(?") && !plain && !named(rest)) {
+                return false;
+            }
+            const auto end = group_end(p, i);
+            bool repeats = false;
+            bool unbounded = false;
+            if (end < p.size() && quantifier(p, end, repeats, unbounded) > 0 && repeats) {
+                // It captures, or something in it does.
+                for (auto at = i; at != std::string_view::npos && at < end;
+                     at = p.find('(', at + 1)) {
+                    if (!p.substr(at).starts_with("(?:")) {
+                        return false;
+                    }
+                }
+            }
+            break;
+        }
+        case '+': // possessive behind another quantifier
+            if (i > 0 && std::string_view("*+?}").contains(p[i - 1])) {
+                return false;
+            }
+            break;
+        default:
+            break;
+        }
+        ++i;
+    }
+    return true;
+}
+
+bool exact_in_bytes(std::string_view p) {
+    bool wide = false; // the character before is outside ASCII
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        bool repeats = false;
+        bool unbounded = false;
+        if (wide && quantifier(p, i, repeats, unbounded) > 0) {
+            return false;
+        }
+        wide = static_cast<unsigned char>(p[i]) >= 0x80U;
+        const auto rest = p.substr(i);
+        if (p[i] == '\\') {
+            if (i + 1 >= p.size() || std::isalnum(static_cast<unsigned char>(p[i + 1])) != 0 ||
+                std::string_view("<>`'").contains(p[i + 1])) {
+                return false; // `\w`, `\b`, `\1`
+            }
+            ++i;
+        } else if (p[i] == '.' || p[i] == '[' ||
+                   (rest.starts_with("(?") && !rest.starts_with("(?:"))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string required_literal(std::string_view p) {
     std::string best;
@@ -281,36 +437,66 @@ char Alphabet::byte_of(char32_t code) const {
     return static_cast<char>(0x80 + (2 * slot) + (is_letter(code) ? 0 : 1));
 }
 
-void Alphabet::narrow(std::string_view text, Narrow& out) const {
-    out.text.clear();
-    out.at.clear();
+void Alphabet::narrow(std::string_view text,
+                      std::string& out,
+                      std::vector<std::uint32_t>* starts) const {
+    out.clear();
     for (std::size_t i = 0; i < text.size();) {
-        out.at.push_back(static_cast<std::uint32_t>(i));
+        if (starts != nullptr) {
+            starts->push_back(static_cast<std::uint32_t>(i));
+        }
         if (static_cast<unsigned char>(text[i]) < 0x80U) {
-            out.text.push_back(text[i++]);
+            out.push_back(text[i++]);
             continue;
         }
         const auto [code, size] = simd::character_at(text.substr(i));
-        out.text.push_back(size == 0 ? '\xFF' : byte_of(code)); // 0xFF: part of no character
+        out.push_back(size == 0 ? '\xFF' : byte_of(code)); // 0xFF: part of no character
         i += std::max(size, 1UZ);
     }
-    out.at.push_back(static_cast<std::uint32_t>(text.size()));
+    if (starts != nullptr) {
+        starts->push_back(static_cast<std::uint32_t>(text.size()));
+    }
 }
 
-std::optional<Alphabet> Alphabet::of(std::string_view pattern, bool ignore_case) {
-    Alphabet out;
-    out.ignore_case_ = ignore_case;
-    for (std::size_t i = 0; i < pattern.size();) {
-        const auto [code, size] = simd::character_at(pattern.substr(i));
-        if (size > 1) {
-            out.own_.push_back(ignore_case ? lower_of(code) : code);
-        }
-        i += std::max(size, 1UZ);
+std::size_t offset_of(std::string_view text, std::size_t before) noexcept {
+    std::size_t at = 0;
+    for (; before > 0 && at < text.size(); --before) {
+        at += std::max(simd::character_at(text.substr(at)).size, 1UZ);
     }
-    std::ranges::sort(out.own_);
-    out.own_.erase(std::ranges::unique(out.own_).begin(), out.own_.end());
-    if (out.own_.size() > kMostOwn) {
-        return std::nullopt;
+    return at;
+}
+
+std::optional<Alphabet>
+Alphabet::of(std::string_view pattern, bool ignore_case, std::string_view text) {
+    Alphabet out;
+    out.ignore_case_ = ignore_case || starts_ignoring_case(pattern);
+    // One more character with a byte of its own; false: there is none left.
+    const auto own = [&out](char32_t code) {
+        code = out.ignore_case_ ? lower_of(code) : code;
+        const auto at = std::ranges::lower_bound(out.own_, code);
+        if (at != out.own_.end() && *at == code) {
+            return true;
+        }
+        if (out.own_.size() == kMostOwn) {
+            return false;
+        }
+        out.own_.insert(at, code);
+        return true;
+    };
+    for (const bool of_text : {false, true}) {
+        const auto from = of_text ? text : pattern;
+        for (std::size_t i = 0; i < from.size();) {
+            if (static_cast<unsigned char>(from[i]) < 0x80U) {
+                ++i;
+                continue;
+            }
+            const auto [code, size] = simd::character_at(from.substr(i));
+            // Bytes that are no character all look the same.
+            if (size == 0 ? of_text : !own(code)) {
+                return std::nullopt;
+            }
+            i += std::max(size, 1UZ);
+        }
     }
     // What `\w` and `\W` hold, as parts of a class.
     std::string word = "\\w";
@@ -319,9 +505,9 @@ std::optional<Alphabet> Alphabet::of(std::string_view pattern, bool ignore_case)
         word.push_back(static_cast<char>(0x80 + (2 * slot)));
         no_word.push_back(static_cast<char>(0x81 + (2 * slot)));
     }
-    Narrow narrowed;
+    std::string narrowed;
     out.narrow(pattern, narrowed);
-    const std::string_view p = narrowed.text;
+    const std::string_view p = narrowed;
     std::size_t class_ends = 0; // of the class `i` is in
     for (std::size_t i = 0; i < p.size(); ++i) {
         if (p[i] == '[' && i >= class_ends) {
@@ -333,12 +519,22 @@ std::optional<Alphabet> Alphabet::of(std::string_view pattern, bool ignore_case)
         }
         const char c = p[++i];
         const bool in_class = i < class_ends;
-        if (c == 'w') {
+        if (c == 'Q' && !in_class) {
+            const auto end = quoted_end(p, i - 1);
+            out.pattern_ += p.substr(i - 1, end - i + 1);
+            i = end - 1;
+        } else if (c == 'R' && !in_class) { // Boost.Regex has 0x85 in it
+            out.pattern_ += "(?>\\r\\n?|[\\n\\x0B\\f])";
+        } else if (c == 'w') {
             out.pattern_ += in_class ? word : std::format("[{}]", word);
         } else if (c == 'W') {
             out.pattern_ += in_class ? no_word : std::format("[{}]", no_word);
         } else if (c == 'b' && !in_class) {
             out.pattern_ += std::format("(?:(?<=[{0}])(?![{0}])|(?<![{0}])(?=[{0}]))", word);
+        } else if (c == '<' && !in_class) {
+            out.pattern_ += std::format("(?<![{0}])(?=[{0}])", word);
+        } else if (c == '>' && !in_class) {
+            out.pattern_ += std::format("(?<=[{0}])(?![{0}])", word);
         } else if (c == 'B' && !in_class) {
             out.pattern_ += std::format("(?:(?<=[{0}])(?=[{0}])|(?<![{0}])(?![{0}]))", word);
         } else {
@@ -349,6 +545,18 @@ std::optional<Alphabet> Alphabet::of(std::string_view pattern, bool ignore_case)
 }
 
 std::expected<void, std::string> check_regex(std::string_view p) {
+    std::string_view why;
+    each_escape(p, [&why](std::string_view escape) {
+        why = refused(escape);
+        return why.empty();
+    });
+    if (why.empty() && !is_ascii(p) && ignores_case_in_part(p)) {
+        why = "case is ignored in a part of a pattern with characters outside ASCII: start the "
+              "pattern with `(?i)`, or write both (`[éÉ]`)";
+    }
+    if (!why.empty()) {
+        return std::unexpected(std::string(why));
+    }
     std::vector<Frame> frames{Frame{}};
     Atom last;
     std::size_t i = 0;
@@ -379,7 +587,7 @@ std::expected<void, std::string> check_regex(std::string_view p) {
         switch (c) {
         case '\\':
             last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};
-            i += 2;
+            i = p.substr(i).starts_with("\\Q") ? quoted_end(p, i) : i + 2;
             continue;
         case '[':
             last = Atom{.present = true, .group = false, .inner_unbounded = false, .start = i};

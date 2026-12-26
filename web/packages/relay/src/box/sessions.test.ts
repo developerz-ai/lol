@@ -1,4 +1,4 @@
-import { afterAll, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import type { Session } from '@web/protocol';
 import { vitals } from '../testing/host';
 import { Sessions } from './sessions';
@@ -347,6 +347,49 @@ test('a split of a shell whose folder was deleted starts at home', async () => {
   expect((await box.sessions.start(like)).name).toBe('~');
   // Without one to go by, the folder was somebody's choice.
   await expect(box.sessions.start({ dir, kind: 'shell' })).rejects.toThrow('not on the server');
+});
+
+test('a start under an id that is there already leaves that session as it is', async () => {
+  await using box = await startBox();
+  const run = spyOn(box.line, 'run');
+  const { id } = await box.sessions.start({ dir: DIR, kind: 'lol', line: '/goal x' });
+  await box.until(id, 'working');
+  const again = run.mock.calls.find(([, options]) => options?.args?.[0] === 'new');
+  if (again === undefined) return expect.unreachable();
+  expect((await box.line.run(...again)).code).toBe(1);
+  expect(await box.sshd.read(`.lol/web/${id.split('.')[1]}/meta.json`)).toContain('/goal x');
+  expect((await box.until(id, 'working')).goal).toBe('working');
+});
+
+test('a folder may be named with any sign there is', async () => {
+  await using box = await startBox();
+  const name = 'a\tb\u0001c"d\\e';
+  await box.sshd.shell(`mkdir -p ${quote(name)}/${quote(name)}`);
+  const { id } = await box.sessions.start({ dir: `~/${name}`, kind: 'shell' });
+  const pid = async () => (await box.sshd.read(`.lol/web/${id.split('.')[1]}/pid`)) !== null;
+  while (!(await pid())) await Bun.sleep(5);
+  await box.until(id, (session) => session.runs === null && session.name === name);
+  await type(box, id, 'cd *');
+  await box.until(id, (session) => session.name === `${name}/${name}`);
+  // A new relay knows it from what is written there.
+  const [known] = (await box.again()).list();
+  expect(known?.dir).toBe(`${box.sshd.home}/${name}/${name}`);
+  // tmux writes the rarer ones out by itself, but not a tab.
+  const work = 'a\tb"c\\d';
+  await box.sshd.shell(
+    `mkdir ${quote(work)} && tmux new-session -d -s work -c "$HOME"/${quote(work)}`,
+  );
+  const theirs = (await box.again()).list().find(({ external }) => external);
+  expect(theirs).toMatchObject({ name: work, goal: 'work', runs: null });
+  // The list has a line for each, so a line break ends the name there; the box itself knows better.
+  await box.sshd.shell(
+    `mkdir up $'up\\ndown' && tmux new-session -d -s two -c "$HOME"/$'up\\ndown'`,
+  );
+  const sessions = await box.again();
+  const two = sessions.list().find(({ goal }) => goal === 'two');
+  expect(two?.name).toBe('up');
+  const split = await sessions.start({ dir: '~/up', kind: 'shell', like: two?.id ?? '' });
+  expect(split.name).toBe('up\ndown');
 });
 
 test('a tmux that stands still holds up nobody', async () => {

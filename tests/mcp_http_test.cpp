@@ -12,6 +12,7 @@
 #include <boost/json/parse.hpp>
 #include <boost/json/serialize.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -256,9 +257,16 @@ TEST_CASE("mcp http: a short token echoed in a JSON-RPC error is not forwarded",
 }
 
 TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mcp]") {
+    // "server error -32602: tools/call" left the agent to guess. But no redaction knows a token as
+    // short as the second one: the text stays out.
+    const auto token = GENERATE(as<std::string>{}, "longtoken", "xyz");
+    const std::string_view told =
+        token == "xyz" ? "server error -32602: tools/call"
+                       : "server error -32602: tools/call: Invalid arguments for tool get_issue: "
+                         "owner is required, not [redacted]";
     boost::asio::io_context io;
     FakeHttp http;
-    http.replies.push_back([](const lol::tools::web::HttpRequest& req)
+    http.replies.push_back([&token](const lol::tools::web::HttpRequest& req)
                                -> std::expected<lol::tools::web::HttpResponse, std::string> {
         const auto sent = boost::json::parse(req.body);
         lol::tools::web::HttpResponse r;
@@ -270,18 +278,16 @@ TEST_CASE("mcp http: what is wrong with a call's arguments is told", "[tools][mc
             {"error",
              {{"code", -32602},
               {"message",
-               "Invalid arguments for tool get_issue: owner is required, not longtoken"}}}});
+               "Invalid arguments for tool get_issue: owner is required, not " + token}}}});
         return r;
     });
     auto c = http_config();
-    c.headers = {{"Authorization", "Bearer longtoken"}};
+    c.headers = {{"Authorization", "Bearer " + token}};
     Client client(start_http(http, c));
     const auto got =
         lol::test::run(io, client.call("get_issue", {}, Clock::now() + std::chrono::seconds(5)));
     REQUIRE_FALSE(got);
-    // "server error -32602: tools/call" left the agent to guess.
-    CHECK(describe(got.error()) == "server error -32602: tools/call: Invalid arguments for tool "
-                                   "get_issue: owner is required, not [redacted]");
+    CHECK(describe(got.error()) == told);
 }
 
 TEST_CASE("mcp http: an HTTP error surfaces with its status, never its body", "[tools][mcp]") {

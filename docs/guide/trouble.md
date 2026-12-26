@@ -46,7 +46,7 @@ Most errors come with a `fix:` line. Try that first. For the rest, find what lol
 
 **It seems stuck.** Look at the agent rows: they say what each agent does and since when, `bash make test · 3m`. A command that prints nothing for 2 minutes and does no work either is stopped; one that works without a word gets 30. `/status` prints where the run is.
 
-**The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. By then lol has asked the models you named to stand in, and has tried once without that text. Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down) the run does not stop at all: `/model opus, then glm 5.4`.
+**The provider refused the content.** `mar/claude-opus-5-5: refused the content — …` is no matter of your key or your credit: a filter of the provider, or the model itself, declined something in the conversation, mostly a page or a file lol had read. By then lol has asked the models you named to stand in, and has tried once without that text. Another model mostly takes it: `/model <name>`, then "go on"; in a script `lol -c -m <model>`. With [one that stands in](models-and-cost.md#a-model-that-stands-in-when-one-goes-down), `/model opus, then glm 5.4`, the run goes on by itself as long as one of them takes it; it ends when all refuse and the try without that text fails too.
 
 **It stopped and said why.** Fix what it names, then type "go on", or `lol -c` if you have left. Nothing that was finished is lost.
 

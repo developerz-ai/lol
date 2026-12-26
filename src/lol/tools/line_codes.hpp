@@ -20,6 +20,10 @@ namespace lol::tools {
 [[nodiscard]] std::string note_codes(std::string_view line,
                                      const std::function<bool(const guards::Words&)>& is_check);
 
+// The name that a command has in that row: `npx`, `A=` for an assignment; empty for one that no
+// part of its text names (`> file`, `$CMD`), and a line with such a command gets no row.
+[[nodiscard]] std::string name_of(const guards::Words& command);
+
 // Whether the line sends what the shell itself prints from there on somewhere else: `exec > log`.
 [[nodiscard]] bool moves_its_output(std::string_view line);
 

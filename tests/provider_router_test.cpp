@@ -1058,6 +1058,69 @@ TEST_CASE("router: a server that asks for a long wait is left to the next model,
     CHECK(w.clock.sleeps.empty());
 }
 
+TEST_CASE("router: of targets that are all down, the one that is back first says when to ask again",
+          "[provider][router]") {
+    // Failure first: the last one's word stood for all. A stand-in in maintenance for an hour put a
+    // run to sleep whose own model was back in seconds, and of a first model that said when it is
+    // back, nothing was left behind a stand-in that did not.
+    struct Case {
+        std::vector<std::pair<unsigned, const char*>> say; // status, retry-after ("" none)
+        std::string who;
+        std::optional<milliseconds> wait;
+    };
+
+    const auto c = GENERATE(values<Case>({
+        {{{503, ""}, {503, "3600"}}, "zai", seconds{0}},
+        {{{503, "600"}, {503, ""}}, "openrouter", seconds{0}},
+        {{{503, "600"}, {503, "1800"}}, "zai", seconds{600}},
+        {{{503, "1800"}, {503, "600"}}, "openrouter", seconds{600}},
+        {{{429, "120"}, {503, "3600"}}, "openrouter", seconds{120}}, // a quota that is back sooner
+        {{{503, ""}, {503, ""}}, "openrouter", std::nullopt},
+        {{{401, ""}, {503, "600"}}, "openrouter", seconds{600}}, // no wait cures the first
+        {{{503, "600"}, {401, ""}}, "openrouter", std::nullopt}, // the last ends the call
+        {{{503, ""}, {401, ""}, {503, "3600"}}, "zai", seconds{0}},
+    }));
+    World w;
+    std::string said; // for a red case
+    for (const auto& [code, told] : c.say) {
+        const bool named = !std::string_view{told}.empty();
+        said += std::format("{} {}, ", code, named ? told : "-");
+        // One that says nothing is asked five times, before the next is.
+        for (int i = 0; i < (named || code == 401 ? 1 : 5); ++i) {
+            w.transport.push(named ? response(code, "down", {{"retry-after", told}})
+                                   : response(code, "down"));
+        }
+    }
+    Provider third{endpoint("third"), {.transport = w.transport}};
+    std::vector<Target> targets{{&w.first, "glm"}, {&w.second, "glm"}, {&third, "glm"}};
+    targets.resize(c.say.size());
+    auto router = w.router(std::move(targets));
+    NullSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    CAPTURE(said);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(w.transport.pending() == 0);
+    CHECK(w.listener.parks.empty());
+    CHECK(r.error().provider == c.who);
+    CHECK(retry_after(r.error().headers, w.clock.now()) == c.wait);
+}
+
+TEST_CASE("router: a gateway's word on when to ask again does not outlast another target",
+          "[provider][router]") {
+    World w;
+    for (int i = 0; i < 5; ++i) {
+        w.transport.push(status(503));
+    }
+    w.transport.push_fixture("router/503-no-healthy-capacity.http"); // in 42 s
+    auto router = w.router({{&w.first, "glm"}, {&w.second, "glm"}});
+    NullSink sink;
+    const auto r = run(router.stream(hello(), sink));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().provider == "zai");
+    CHECK_FALSE(gateway_verdict(r.error()));
+    CHECK(retry_after(r.error().headers, w.clock.now()) == seconds{0});
+}
+
 TEST_CASE("router: a retry-after past the longest park is no wait, the ladder is",
           "[provider][router]") {
     World w;

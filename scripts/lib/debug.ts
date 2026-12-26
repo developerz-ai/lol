@@ -22,10 +22,10 @@ export async function buildDebug(script: string, target: 'lol' | 'lol_tests'): P
   // A first build fills the machine and waits for its turn; the few files of a later one do not.
   const first = !existsSync(binary);
   using lock = await lockBuild(steps, root, 'debug', script);
-  if (!first) lock.note(holderNote(script, false));
   steps.locks.push(lock);
   const cxx = await needCxx(run, script, process.env, provenCxx(root, 'debug'));
-  await configure(steps, root, 'debug', cxx);
+  await configure(steps, root, 'debug', cxx); // this one may queue: only then does the note change
+  if (!first) lock.note(holderNote(script, false));
   await build(steps, root, 'debug', [target], { heavy: first });
   return binary;
 }

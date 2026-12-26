@@ -252,6 +252,26 @@ TEST_CASE("ui text: the rows of a line with many colours cost no more than its t
     CHECK(bytes <= line.size() + rows.size() * 16); // each began with all colours so far
 }
 
+TEST_CASE("ui text: a joiner makes one picture of pictures, and of nothing else", "[ui]") {
+    for (const std::string_view one : {"👩\u200d💻",
+                                       "👩\u200d⚕\ufe0f",
+                                       "🐈\u200d⬛",
+                                       "❤\ufe0f\u200d🔥",
+                                       "🙂\u200d↔\ufe0f",
+                                       "🙂\u200d↕\ufe0f",
+                                       "👨\u200d👩\u200d👧",
+                                       "🏃🏽\u200d♀\ufe0f\u200d➡\ufe0f"}) {
+        INFO(one);
+        CHECK(text::width(one) == 2);
+        CHECK(text::first_row(one, 2) == one);
+    }
+    CHECK(text::width("👩\u200d界") == 4);
+    CHECK(text::width("界\u200d👩") == 4);
+    CHECK(text::width("👩\u200d한국") == 6);
+    CHECK(text::width("👩\u200da") == 3);
+    CHECK(text::split_cols("👩\u200d界", 2).size() == 2);
+}
+
 TEST_CASE("ui text: marks of every script are on the character before them", "[ui]") {
     CHECK(text::width("शब्द और क्या स्थिति है अब") == 21);
     CHECK(text::width("தமிழ் எழுத்துக்கள்") == 14);

@@ -194,7 +194,7 @@ ALTER TABLE kv_by_rowid RENAME TO kv;
 
 // v7: the lines a person entered at the prompt, for ↑ in a later lol: `messages` mixes them with
 // what lol wrote, and has no command. The order is the id's, so no clock can shuffle it. `repo` is
-// sessions.scope, but a worktree of lol's counts as its repository.
+// sessions.scope, but a worktree of lol's counts as its repository (app::typed_repo).
 void v7(SQLite::Database& db) {
     db.exec(R"sql(
 CREATE TABLE typed (

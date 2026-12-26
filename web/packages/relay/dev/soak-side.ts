@@ -3,18 +3,10 @@ import { type Call, type Input, type Output, readTermFrame, termFrame } from '@w
 import type { Connection, ServerChannel } from 'ssh2';
 import { Server, utils } from 'ssh2';
 import { frontOf } from '../src/box/testing/front';
+import { refuse } from '../src/problem';
 
-export interface Counts {
-  readonly pages: number;
-  readonly signIns: number;
-  readonly cuts: number;
-  readonly views: number;
-  readonly terminals: number;
-  readonly refused: Readonly<Record<string, number>>;
-}
-
-/** Of this process: it has one side. */
-const counts = { pages: 0, signIns: 0, cuts: 0, views: 0, terminals: 0 };
+/** Terminals that were opened, and what was refused how often. */
+let terminals = 0;
 const refused: Record<string, number> = {};
 const pick = <T>(all: readonly T[]): T => all[Math.floor(Math.random() * all.length)] as T;
 
@@ -110,7 +102,6 @@ const serve = async (
     client.on('authentication', (ctx) => ctx.accept());
     client.on('error', () => undefined);
     client.on('ready', () => {
-      counts.signIns += 1;
       client.on('session', (accept) => {
         const session = accept();
         session.on('exec', (yes) => {
@@ -201,7 +192,6 @@ const visit = async (relay: number, who: string, over: () => boolean): Promise<v
   if (over()) return socket.close(); // it was on its way when the others were closed
   connected.add(socket);
   socket.addEventListener('close', () => connected.delete(socket));
-  counts.pages += 1;
   const page = new Visitor(socket);
   const world = await page.ask('hello', { protocol: 1, token: who, password: 'lol' });
   const online = world?.boxes.filter(({ state }) => state === 'online') ?? [];
@@ -212,11 +202,10 @@ const visit = async (relay: number, who: string, over: () => boolean): Promise<v
     const made = await page.ask('session.start', { box, dir: '/w', kind: 'lol', line: 'x' });
     const session = made?.id;
     if (session === undefined) continue;
-    counts.views += 1;
     await page.ask('session.open', { session });
     const term = await page.ask('term.open', { session, cols: 80, rows: 24 });
     if (term !== null) {
-      counts.terminals += 1;
+      terminals += 1;
       page.type(term.term, 'ls\r');
       await page.ask('term.seen', { term: term.term, bytes: 1 });
     }
@@ -233,14 +222,16 @@ const visit = async (relay: number, who: string, over: () => boolean): Promise<v
 };
 
 export interface Side {
-  readonly counts: Counts;
   /** The pages go, and nobody cuts a connection any more. */
   rest(): void;
   stop(): Promise<void>;
 }
 
-/** Three people with these servers between them, each with three pages that come and go. */
-export const startSide = async (relay: number, many: number): Promise<Side> => {
+/**
+ * Three people with these servers between them, each with three pages that come and go. Resolves once
+ * they are at work: where nobody gets to a server nothing is left behind either, and that is no proof.
+ */
+export const startSide = async (relay: number, many: number, workWithin: number): Promise<Side> => {
   const boxes = await Promise.all(Array.from({ length: many }, serve));
   const people = ['gh:1', 'gh:2', 'gh:3'];
   for (const [i, who] of people.entries()) {
@@ -268,7 +259,6 @@ export const startSide = async (relay: number, many: number): Promise<Side> => {
     // One in three is never cut: what stays until the next loss shows there.
     const nth = Math.floor(Math.random() * boxes.length);
     if (nth % 3 === 1) return;
-    counts.cuts += 1;
     for (const socket of boxes[nth]?.box.open ?? []) socket.destroy();
   }, 300);
   const rest = (): void => {
@@ -277,20 +267,27 @@ export const startSide = async (relay: number, many: number): Promise<Side> => {
     // Some wait for a server that stands still.
     for (const socket of connected) socket.close();
   };
-  return {
-    counts: { ...counts, refused },
-    rest,
-    stop: async () => {
-      rest();
-      await Promise.all(visits);
-      await Promise.all(boxes.map(({ close }) => close()));
-    },
+  const stop = async (): Promise<void> => {
+    rest();
+    await Promise.all(visits);
+    await Promise.all(boxes.map(({ close }) => close()));
   };
+  const before = terminals;
+  const until = performance.now() + workWithin;
+  while (terminals === before) {
+    if (performance.now() > until) {
+      await stop();
+      const why = JSON.stringify(refused);
+      throw refuse('no_work', `no terminal was open after ${workWithin} ms: ${why}`);
+    }
+    await Bun.sleep(50);
+  }
+  return { rest, stop };
 };
 
 if (import.meta.main) {
-  const [relay = 0, many = 1] = process.argv.slice(2).map(Number);
-  const side = await startSide(relay, many);
+  const [relay = 0, many = 1, workWithin = 0] = process.argv.slice(2).map(Number);
+  const side = await startSide(relay, many, workWithin);
   process.on('message', () => side.rest());
   process.send?.('ready');
 }

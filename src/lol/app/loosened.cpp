@@ -263,14 +263,16 @@ std::string by_file(std::string_view rows, std::size_t most) {
     std::string rest; // how many more there are, or why nobody knows
     for (const auto part : std::views::split(rows, '\n')) {
         const std::string_view row(part);
-        // `- file:12 what`, `- file: what`: up to the first colon with a number, or nothing, and a
-        // blank behind it.
-        auto colon = row.find(':');
+        // `- file:12 what`: up to the last colon with a number and a blank behind it, as a name may
+        // hold both; `- new files: what` has none: up to the first with a blank.
+        auto colon = row.npos;
         auto blank = row.npos;
-        for (; colon != row.npos; colon = row.find(':', colon + 1)) {
-            blank = row.find_first_not_of("0123456789", colon + 1);
-            if (blank != row.npos && row[blank] == ' ') {
-                break;
+        for (auto next = row.find(':'); next != row.npos; next = row.find(':', next + 1)) {
+            const auto end = row.find_first_not_of("0123456789", next + 1);
+            const bool number = end != next + 1;
+            if (end != row.npos && row[end] == ' ' && (number || colon == row.npos)) {
+                colon = next;
+                blank = end;
             }
         }
         if (!row.starts_with("- ") || row.starts_with("- …") || colon == row.npos) {

@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { Host } from '../src/box/host';
 import { ssh } from '../src/box/index';
 import { makeGate } from '../src/box/ssh/gate';
+import { refuse } from '../src/problem';
 import { type Relay, startRelay } from '../src/server';
 import { Store } from '../src/store/store';
 import { census } from '../src/testing/census';
@@ -39,11 +40,14 @@ const openRelay = (): Relay => {
 };
 
 /** The servers and the pages in a process of their own, so that what grows here is the relay's. */
-const startApart = async (relay: number, boxes: number): Promise<Pick<Side, 'rest' | 'stop'>> => {
+const startApart = async (relay: number, boxes: number, workWithin: number): Promise<Side> => {
   const ready = Promise.withResolvers<void>();
-  const child = Bun.spawn(['bun', `${import.meta.dir}/soak-side.ts`, `${relay}`, `${boxes}`], {
+  const args = [relay, boxes, workWithin].map(String);
+  const child = Bun.spawn(['bun', `${import.meta.dir}/soak-side.ts`, ...args], {
     stdio: ['ignore', 'inherit', 'inherit'],
     ipc: () => ready.resolve(),
+    onExit: () =>
+      ready.reject(refuse('no_work', 'the other side ended before anybody was at work')),
   });
   await ready.promise;
   return {
@@ -67,6 +71,8 @@ export interface SoakOptions {
   /** A process for the other side; without it the numbers are of both. */
   readonly apart: boolean;
   readonly log: (line: string) => void;
+  /** Milliseconds for the first terminal to be open. */
+  readonly workWithin?: number;
 }
 
 /**
@@ -75,14 +81,16 @@ export interface SoakOptions {
  * Twice that, for a machine that is busy.
  */
 const REST_WITHIN = 120_000;
+/** A server that is busy signs nobody in for a while. */
+const WORK_WITHIN = 60_000;
 /** To count is to stop everything for a while, those timers too: not more often than this. */
 const COUNT_EVERY = 3_000;
 
 /** What is left once the pages are gone. */
 export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
-  const { seconds, boxes, apart, log } = options;
+  const { seconds, boxes, apart, log, workWithin = WORK_WITHIN } = options;
   const relay = openRelay();
-  const side = await (apart ? startApart : startSide)(relay.port, boxes);
+  let side: Side | undefined;
   const tell = (when: string): void => {
     Bun.gc(true);
     const { rss, heapUsed } = process.memoryUsage();
@@ -91,6 +99,7 @@ export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
     log(`${when.padStart(8)}  rss ${mb} MB  heap ${kb} KB  descriptors ${fds}`);
   };
   try {
+    side = await (apart ? startApart : startSide)(relay.port, boxes, workWithin);
     for (let at = 0; at < seconds; at += 5) {
       await Bun.sleep(Math.min(5, seconds - at) * 1000);
       tell(`${Math.min(at + 5, seconds)} s`);
@@ -115,7 +124,7 @@ export const soak = async (options: SoakOptions): Promise<readonly Left[]> => {
     }
   } finally {
     await relay.stop();
-    await side.stop();
+    await side?.stop();
   }
 };
 

@@ -110,8 +110,8 @@ struct Launch {
     std::optional<termios> terminal{};
     // Hears the session too, from its first event on, beside the `ui` of Session::open.
     agent::Observer* link = nullptr;
-    // Session::first_typed() of the one before it in this process.
-    std::optional<std::int64_t> first_typed{};
+    // Session::own_typed() of the one before it in this process.
+    std::vector<std::int64_t> own_typed{};
 };
 
 // How a run or a plain line ended, mapped to lol's exit codes (contracts § 13).
@@ -273,13 +273,13 @@ public:
     [[nodiscard]] std::expected<std::vector<store::UsageTotal>, std::string>
     usage_since(store::TimePoint since);
 
-    // A line the user entered at the prompt, for ↑ in a later lol: stored with the next save, or as
-    // the session closes.
+    // A line the user entered at the prompt, for ↑ in a later lol: stored after the next save, or
+    // as the session closes.
     void typed(std::span<const ui::Pastes::Piece> line);
-    // Those entered in this repository before this process stored its first, newest first.
+    // Those entered in this repository in other lols, newest first.
     [[nodiscard]] std::vector<std::vector<ui::Pastes::Piece>> typed_before();
-    // The first line this process stored: the prompt's history has it and all after it.
-    [[nodiscard]] std::optional<std::int64_t> first_typed();
+    // The rows of the lines this process stored: its prompt's history has them.
+    [[nodiscard]] std::vector<std::int64_t> own_typed();
 
     // What the open run used before now, for the board that shows it from here on; nothing without
     // one, or when `line` begins another. Between two runs.
@@ -473,8 +473,9 @@ private:
     [[nodiscard]] WorkState work_state();
     // Stores work_state() with the session, and its status when given.
     void save_work(std::string_view status = {});
-    // Commits, and the lines typed since the last save with it (under db_mutex_).
-    store::Result<void> commit_with_typed(store::Txn txn);
+    // Stores the lines typed since the last save (under db_mutex_), in a transaction of their own:
+    // a full disk undoes a whole one, and a line must never cost what was saved before it.
+    void store_typed();
 
     [[nodiscard]] bool resuming() const { return launch_.resume_id || !launch_.run.resume.empty(); }
 
@@ -589,6 +590,9 @@ private:
     Launch launch_;
     std::filesystem::path cwd_;
     std::filesystem::path repo_root_; // empty outside a git repo
+    // Whose typed lines these are (typed_repo). Asked once, at the open: a worktree can be removed
+    // while its session goes on, and then nothing says any more what it was of.
+    std::string typed_repo_;
     std::filesystem::path scratch_dir_;
 
     // Before any member that starts a thread, as the guard is a fork; and so it closes last: its

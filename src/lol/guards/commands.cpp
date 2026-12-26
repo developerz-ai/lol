@@ -341,6 +341,14 @@ private:
 
     void read(const std::string& file, bool expands) {
         out_.body = true;
+        std::string why;
+        if (!found(file, expands, why) && out_.unread.empty()) {
+            out_.unread = std::format("lol could not read {} ({})", file, why);
+        }
+    }
+
+    // Reads what `file` may hold when gh opens it. False: there is none, for the reason in `why`.
+    bool found(const std::string& file, bool expands, std::string& why) {
         if (file == "-") {
             // Any other standard input (`<<<`, `<`, a pipe) is text lol never sees.
             if (const auto* const here = here_document(parsed_, at_)) {
@@ -348,38 +356,44 @@ private:
             } else {
                 out_.unread = "`-` is standard input, which lol can read only as a here-document";
             }
-            return;
+            return true;
         }
         const auto now = written_before(parsed_, at_, file);
         out_.filed += now.text;
-        if (expands && !now.unseen && !now.sure && file.contains('$')) {
-            // `S=/tmp/x; gh pr edit 12 --body-file $S/body.md`
-            if (const auto name = only_text(known_, file, places_.front().cwd)) {
-                read(*name, false);
-                return;
-            }
-        }
-        if (now.unseen || (expands && !now.sure)) {
-            out_.unread = now.unseen ? std::format("{} is written earlier in this call", file)
-                                     : std::format("the shell expands {}", file);
-            return;
+        if (now.unseen) {
+            out_.unread = std::format("{} is written earlier in this call", file);
+            return true;
         }
         if (now.sure) {
-            return;
+            return true;
         }
-        std::string why;
-        bool found = !now.text.empty();
+        bool any = !now.text.empty();
+        if (expands) {
+            // `S=/tmp/x; gh pr edit 12 --body-file $S/body.md`, and `$PWD/body.md` is another file
+            // in each place.
+            for (const auto& place : places_) {
+                const auto name =
+                    file.contains('$') ? only_text(known_, file, place.cwd) : std::nullopt;
+                if (!name) {
+                    out_.unread = std::format("the shell expands {}", file);
+                    return true;
+                }
+                any = found(*name, false, why) || any;
+            }
+            return any;
+        }
         for (const auto& place : places_) {
-            if (const auto text = tools::read_file(place.cwd / home_path(file))) {
-                found = true;
+            const auto path = place.cwd / home_path(file);
+            std::error_code ec;
+            if (const auto text = tools::read_file(path)) {
+                any = true;
                 out_.filed += *text + "\n";
-            } else {
-                why = text.error();
+            } else if (why = text.error(); std::filesystem::exists(path, ec)) {
+                out_.unread = std::format("lol could not read {} ({})", file, why);
+                return true;
             }
         }
-        if (!found) {
-            out_.unread = std::format("lol could not read {} ({})", file, why);
-        }
+        return any;
     }
 
     const Parsed& parsed_;

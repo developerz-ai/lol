@@ -1494,9 +1494,9 @@ void ReplDesk::poke_locked() {
     tick_.notify_all();
 }
 
-void ReplDesk::wait_tick(const std::stop_token& stop) {
+void ReplDesk::wait_tick(const std::stop_token& stop, bool owed) {
     std::unique_lock lock(mutex_);
-    const bool moving = has_run_locked() || shell_command_;
+    const bool moving = owed || has_run_locked() || shell_command_;
     (void)tick_.wait_for(lock, stop, moving ? kBusyTick : kIdleTick, [this] { return poked_; });
     poked_ = false;
 }

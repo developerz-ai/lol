@@ -310,14 +310,14 @@ BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zli
     zs_.next_in = in.data();
     zs_.avail_in = in.size();
     for (;;) {
+        // Never more room than the cap leaves: of a stream that breaks, Beast does not say how much
+        // it wrote before that, and whether it was too much would depend on how the body was cut.
+        const auto room = std::min(buf.size(), max - std::min(max, out.size()));
         zs_.next_out = buf.data();
-        zs_.avail_out = buf.size();
+        zs_.avail_out = room;
         boost::system::error_code ec;
         inflater_.write(zs_, flush, ec);
-        const auto produced = buf.size() - zs_.avail_out;
-        if (produced > max - std::min(max, out.size())) {
-            return std::unexpected(over(max));
-        }
+        const auto produced = room - zs_.avail_out;
         const std::string_view got(buf.data(), produced);
         out.append(got);
         size_ += static_cast<std::uint32_t>(produced);
@@ -346,6 +346,9 @@ BodyDecoder::inflate(std::string_view in, std::string& out, std::size_t max, zli
         }
         if (ec && ec != zlib::error::need_buffers) {
             return bad(std::format("{} body: {}", name(), ec.message()));
+        }
+        if (room == 0 && zs_.avail_in != 0) {
+            return std::unexpected(over(max)); // it stopped for want of room, not of input
         }
         if (ec == zlib::error::need_buffers || (zs_.avail_in == 0 && zs_.avail_out != 0)) {
             if (real) { // all input taken: its last bytes may be the trailer's, read ahead

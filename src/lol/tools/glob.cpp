@@ -21,6 +21,7 @@
 #include <string_view>
 #include <system_error>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -143,10 +144,11 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
                            .patterns = &patterns,
                            .shown = search::display_path(root, ctx.cwd)});
     }
-    // Walks from two roots (an outside one may lie above the base) can list a file twice, and only
-    // the whole lists tell: then every path is kept, absolute.
+    // Walks from two roots (an outside one may lie above the base) can list a file twice, saved in
+    // between with two times: then every path is kept, absolute, before the newest are taken.
     const bool many = jobs.size() > 1;
-    search::NewestFiles newest(many ? search::NewestFiles::kAll : kMaxResults);
+    std::unordered_map<std::string, std::int64_t> met; // to its mtime
+    search::NewestFiles newest(kMaxResults);
     std::size_t unreadable = 0;
     search::FirstFew pruned;
     search::FirstFew ignored; // what would match, were it not for an ignore file
@@ -161,7 +163,7 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
             };
             auto stats = search::walk(job.options, [&](const search::WalkEntry& e) {
                 if (many) {
-                    newest.add(e.path().native(), e.mtime_ns);
+                    met.insert_or_assign(e.path().native(), e.mtime_ns);
                 } else {
                     newest.add(e.rel, e.mtime_ns);
                 }
@@ -179,14 +181,11 @@ asio::awaitable<ToolResult> run_glob(const Args& args, Ctx& ctx) {
         }
         return true;
     });
-    auto total = newest.seen();
-    auto found = newest.take();
-    if (many) {
-        found.erase(std::ranges::unique(found, {}, &search::NewestFiles::File::path).begin(),
-                    found.end());
-        total = found.size();
-        found.resize(std::min(total, kMaxResults));
+    for (const auto& [path, mtime_ns] : met) {
+        newest.add(path, mtime_ns);
     }
+    const auto total = newest.seen();
+    const auto found = newest.take();
     std::string out;
     std::string first_quoted;
     for (const auto& f : found) {

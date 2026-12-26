@@ -10,7 +10,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -36,8 +38,8 @@ Error io_error(std::string_view what, const fs::path& path, int err) {
                  .fix = err == ENOSPC || err == EDQUOT ? "free 20 MB there, then: lol update" : ""};
 }
 
-// A program with a process group of its own: killed, with what it started, and reaped in the
-// destructor unless wait() reaped it.
+// A program with a process group of its own, killed in the destructor with all it started, whether
+// it ended or not.
 class Child {
 public:
     explicit Child(pid_t pid) : pid_(pid) {}
@@ -48,23 +50,21 @@ public:
     Child& operator=(const Child&) = delete;
 
     ~Child() {
-        if (pid_ > 0) {
-            (void)::kill(-pid_, SIGKILL); // ESRCH: it is over
-            int status = 0;
-            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-            }
+        (void)::kill(-pid_, SIGKILL);
+        int status = 0;
+        while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
         }
     }
 
-    // The raw wait status; ETIMEDOUT when the child is still running at `deadline` (the
-    // destructor then kills it), else the errno of waitpid.
-    [[nodiscard]] std::expected<int, int> wait(std::chrono::steady_clock::time_point deadline) {
+    // Whether it exited with 0; ETIMEDOUT when it is still running at `deadline`, else the errno of
+    // waitid. Not reaped here: until then its number is its group's and nobody else's.
+    [[nodiscard]] std::expected<bool, int> wait(std::chrono::steady_clock::time_point deadline) {
         for (;;) {
-            int status = 0;
-            const pid_t rc = ::waitpid(pid_, &status, WNOHANG);
-            if (rc == pid_) {
-                pid_ = -1;
-                return status;
+            siginfo_t info{};
+            const int rc =
+                ::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
+            if (rc == 0 && info.si_signo != 0) {
+                return info.si_code == CLD_EXITED && info.si_status == 0;
             }
             if (rc < 0 && errno != EINTR) {
                 return std::unexpected(errno);
@@ -85,6 +85,22 @@ Error smoke_error(const fs::path& binary, std::string_view why) {
                  .message = std::format(
                      "the downloaded binary failed its smoke test ({}): {}", binary.string(), why),
                  .fix = "report it at https://github.com/developerz-ai/lol/issues"};
+}
+
+// The path as one word of a shell line: as it is when nothing in it needs quotes.
+std::string shell_word(const std::string& path) {
+    const bool plain = std::ranges::all_of(path, [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"/._-"}.contains(c);
+    });
+    if (plain) {
+        return path;
+    }
+    std::string quoted = "'";
+    for (const char c : path) {
+        quoted += c == '\'' ? std::string{R"('\'')"} : std::string(1, c);
+    }
+    return quoted + "'";
 }
 
 constexpr std::string_view kStagePrefix = ".lol.update.";
@@ -156,13 +172,11 @@ std::expected<void, Error> check_writable(const fs::path& exe) {
     }
     const int err = errno;
     // By its path: sudo has a PATH of its own, without ~/.local/bin.
-    const auto quoted =
-        exe.string().contains(' ') ? std::format("'{}'", exe.string()) : exe.string();
     return std::unexpected(
         Error{.code = Code::not_writable,
               .message = std::format("cannot write {}: {}", dir.string(), errno_text(err)),
               .fix = err == EROFS ? "remount it read-write, or update lol where it is built from"
-                                  : std::format("sudo {} update", quoted)});
+                                  : std::format("sudo {} update", shell_word(exe.string()))});
 }
 
 std::expected<StagedBinary, Error> StagedBinary::write(const fs::path& dir,
@@ -272,14 +286,14 @@ smoke_test(const fs::path& binary, std::string_view version, std::chrono::millis
         out.append(buf.data(), static_cast<std::size_t>(n));
     }
     // stdout closed is not exit: a binary can close it and keep running.
-    const auto status = child.wait(deadline);
-    if (!status && status.error() == ETIMEDOUT) {
+    const auto passed = child.wait(deadline);
+    if (!passed && passed.error() == ETIMEDOUT) {
         return std::unexpected(smoke_error(binary, "timed out"));
     }
-    if (!status) {
-        return std::unexpected(io_error("cannot wait for", binary, status.error()));
+    if (!passed) {
+        return std::unexpected(io_error("cannot wait for", binary, passed.error()));
     }
-    if (!WIFEXITED(*status) || WEXITSTATUS(*status) != 0) {
+    if (!*passed) {
         return std::unexpected(smoke_error(binary, "--version did not exit 0"));
     }
     while (out.ends_with('\n') || out.ends_with('\r')) {

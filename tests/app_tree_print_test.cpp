@@ -319,7 +319,7 @@ TEST_CASE("app tree: a repository that ignores its tmp/ is read like any other",
     // Seen with git 2.43: `git add` fails on an exclusion that is ignored already, and every check
     // of the run was `unknown`. lol's own /init writes that line.
     const auto* const ignored =
-        GENERATE("tmp/\n", "tmp\n", "/tmp\n", "tmp/*\n!tmp/.keep\n", "tmp/lol/\n", "*.o\n");
+        GENERATE("tmp/\n", "tmp\n", "/tmp\n", "tmp/*\n!tmp/.keep\n", "tmp/x\n", "*.o\n");
     CAPTURE(ignored);
     Repo r;
     r.write(".gitignore", ignored);
@@ -339,7 +339,7 @@ TEST_CASE("app tree: a repository that ignores its tmp/ is read like any other",
     const auto before = r.read();
     r.write("tmp/lol/notes.txt", "x");
     r.write("tmp/.keep", "y");
-    CHECK(r.since(before).empty());
+    CHECK(r.read() == before); // no copy of any is made, whatever its size
     r.write("a.txt", "1\n");
     CHECK(r.since(before) == Files{"a.txt"});
 }

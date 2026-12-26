@@ -383,12 +383,13 @@ struct Hive::Member {
     fs::path saved;           // its history while evicted
     std::uint64_t prefix = 0; // and what it was sent behind (Agent::prefix)
     std::shared_ptr<const provider::Messages> parked; // that history until its file is complete
-    int failed = 0;                                   // rounds that did not pass (failed_last)
-    bool ended = false;                               // its last run came to its own end,
-    bool passed = false;                              // and its report was no failure of its own
-    std::uint64_t reported = 0;                       // the command log's newest entry by then
-    std::set<int> landed; // merged PRs that are no news: before its time, or told in a report
-    int unanswered = 0;   // main's messages since it last said anything
+    int failed = 0;             // rounds on its model that did not pass (failed_last)
+    bool escalated = false;     // they brought it to the planner's model
+    bool ended = false;         // its last run came to its own end,
+    bool passed = false;        // and its report was no failure of its own
+    std::uint64_t reported = 0; // the command log's newest entry by then
+    std::set<int> landed;       // merged PRs that are no news: before its time, or told in a report
+    int unanswered = 0;         // main's messages since it last said anything
     std::chrono::steady_clock::time_point started{}; // its run
 
     // Since when it is at the step it is at: it looks at its mail between two.
@@ -1485,10 +1486,7 @@ Hive::spawn(const boost::json::object& args) {
     }
 
     // Models: an explicit `model`, then the role file's, then the staff's list for the role.
-    // An advisor answers a hard question: the planner's (strongest) model.
-    const auto kind = advises              ? std::string_view("plan")
-                      : read_only || plans ? std::string_view(role)
-                                           : std::string_view("worker");
+    const auto kind = job_of(*member);
     const auto pick = arg_string(args, "model");
     member->models = pick == kStrong ? deps_.staff.strong() : deps_.staff.models_for(kind);
     if (!pick.empty() && pick != kStrong && pick != kCheap) {
@@ -1947,12 +1945,21 @@ bool Hive::failed_last(const Member& member) const {
     });
 }
 
+std::string_view Hive::job_of(const Member& member) {
+    // An advisor answers a hard question: the planner's (strongest) model.
+    return member.advises                     ? std::string_view{"plan"}
+           : member.read_only || member.plans ? std::string_view{member.role}
+                                              : std::string_view{"worker"};
+}
+
 void Hive::escalate(Member& member) {
     const std::string from{member.agent->model()};
     const auto models = deps_.staff.models_for("plan");
     if (!deps_.staff.picked(from) || models.front() == from) {
         return; // the user's choice, or nothing above it
     }
+    member.escalated = true;
+    member.note.clear(); // of the model that main named: another one runs
     member.models = models;
     member.agent->use_models(models);
     deps_.staff.worked(models.front());
@@ -1967,11 +1974,30 @@ void Hive::escalate(Member& member) {
 
 asio::awaitable<std::expected<void, std::string>> Hive::restaff(std::shared_ptr<Member> member,
                                                                 std::string pick) {
-    if (pick.empty() || pick == kCheap) {
-        co_return std::expected<void, std::string>{}; // it stays where it is
+    // Without a word it stays where it is; where failed checks have brought it, also on `cheap`,
+    // which a plan's cell says in each call.
+    if (pick.empty() || (pick == kCheap && member->escalated)) {
+        co_return std::expected<void, std::string>{};
     }
     auto models = member->models;
-    if (pick == kStrong) {
+    if (pick == kCheap) {
+        const auto job = job_of(*member);
+        const auto mix = deps_.staff.seats_for(job);
+        auto seats = mix;
+        if (member->role_def != nullptr) {
+            co_await use_role_model(*member->role_def, seats);
+        }
+        if (seats != mix) {
+            seats.resize(1); // its file's model, and no other
+        }
+        if (std::ranges::contains(seats, member->agent->model())) {
+            co_return std::expected<void, std::string>{};
+        }
+        models = deps_.staff.models_for(job); // takes a seat: asked for only when it moves
+        if (member->role_def != nullptr) {
+            co_await use_role_model(*member->role_def, models);
+        }
+    } else if (pick == kStrong) {
         models = deps_.staff.strong();
     } else {
         co_await deps_.staff.read_lists_for(pick);
@@ -2272,10 +2298,16 @@ asio::awaitable<CallOutcome> Hive::task(const provider::ToolCall& call, const Ca
         // Per call: a follow-up without `thinking` is back on the tier and role default.
         member->thinking = *thinking;
         member->agent->use_thinking(*thinking); // between its runs: it is not busy
+        const std::string ran_on{member->agent->model()};
         if (auto ok = co_await restaff(member, arg_string(call.args, "model")); !ok) {
             co_return error(call, ok.error());
         }
-        if (!member->read_only && failed_last(*member) && ++member->failed == kFailedChecks) {
+        // Another model than before is main's own answer to a failure: that one starts anew.
+        if (member->agent->model() != ran_on) {
+            member->failed = 0;
+            member->escalated = false;
+        } else if (!member->read_only && failed_last(*member) &&
+                   ++member->failed == kFailedChecks) {
             escalate(*member);
         }
     } else {

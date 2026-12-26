@@ -898,14 +898,8 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
                     outages_, ref->provider, deps_.clock.now(), provider::in_brief(error));
             }
             gap = outage_gap(tries++, deps_.roll ? deps_.roll() : roll());
-            // A server may say when to come back, and a gateway that walked all its accounts when
-            // one is free again.
-            if (told) {
+            if (told) { // by a server, or a gateway in its body (the router puts it in a header)
                 gap = std::max(gap, std::min(*told, kLongestGap));
-            }
-            if (const auto verdict = provider::gateway_verdict(error);
-                verdict && verdict->retry_after) {
-                gap = std::max<std::chrono::milliseconds>(gap, *verdict->retry_after);
             }
         } else {
             co_return reply;

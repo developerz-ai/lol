@@ -570,6 +570,32 @@ TEST_CASE(
           !asked_again); // told now
 }
 
+TEST_CASE("loop: news that waits for the next request is in the history it goes on from",
+          "[agent][loop]") {
+    // The REPL has an agent for each line, and only the history goes from one to the next.
+    Rig rig;
+    rig.tools.news = std::make_shared<lol::tools::Reminders>();
+    rig.provider.respond([&, n = 0](const auto&) mutable {
+        if (++n == 1) {
+            rig.tools.news->push("task bg_1 (server) exited=143 (900 ms)\nlistening");
+        }
+        return FakeProvider::Reply(say("Done.\nChanged: a.cpp\nVerified: make test → 0"));
+    });
+    run_async([&](auto ex) {
+        return [](auto ex2, Rig& r) -> asio::awaitable<void> {
+            Agent first(ex2, r.spec(), r.services());
+            (void)co_await first.run("fix it");
+            Agent second(ex2, r.spec(), r.services());
+            CHECK(second.restore(first.history()).has_value());
+            (void)co_await second.run("and now?");
+        }(ex, rig);
+    });
+    const auto requests = rig.provider.requests();
+    REQUIRE(requests.size() == 2); // none for the news alone
+    CHECK(last_text(requests.back()).contains("exited=143"));
+    CHECK(last_text(requests.back()).contains("and now?"));
+}
+
 TEST_CASE("loop: mail that comes after the report adds to it, never replaces it", "[agent][loop]") {
     constexpr std::string_view kDone = "Done.\nChanged: a.cpp\nVerified: make test → 0";
     Rig rig;

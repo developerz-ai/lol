@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { refuse, ScriptExit, shutdown, usage } from './exit';
 import { heavyWrap } from './heavy';
 import { holderOf, type Lock, tryLock } from './lock';
@@ -125,6 +126,16 @@ export function cacheValue(dir: string, key: string): string | undefined {
   return new RegExp(`^${key}:[A-Z]*=(.*)$`, 'm').exec(readFileSync(path, 'utf8'))?.[1];
 }
 
+/** In a shared vcpkg tree, written by every build that reads the tree. bin/doctor --prune goes by
+ * its age: a build in another clone is not to be seen from here. */
+export const TREE_USED = '.lol-used';
+
+/** Says that the build dir `dir` uses its shared vcpkg tree now. */
+function useTree(dir: string): void {
+  const tree = cacheValue(dir, 'LOL_SHARED_VCPKG_DIR') ?? '';
+  if (tree !== '' && existsSync(tree)) writeFileSync(join(tree, TREE_USED), '');
+}
+
 /** Where a build dir records the dependency set it was configured with. */
 export const DEPS_RECORD = 'lol-deps.sha256';
 
@@ -167,6 +178,14 @@ export function provenCxx(root: string, preset: string): string | undefined {
 export const CONFIGURE_LIMIT_MS = 45 * 60_000;
 export const BUILD_LIMIT_MS = 60 * 60_000;
 
+/** vcpkg's words for a download that failed at the server's end or on the way: worth another try,
+ * unlike a wrong address or hash. */
+const SERVER_FAILED =
+  /curl operation failed with (response code (429|5\d\d)|error code (28|35|52|56|92))\b/;
+
+/** vcpkg itself tries three times in as many seconds; what is built by then stays in its cache. */
+const DOWNLOAD_WAITS_MS: readonly number[] = [30_000, 90_000];
+
 /**
  * Configure a preset's build dir when it has no build files (or always), and from scratch (--fresh)
  * when CMake would otherwise keep something that no longer holds, silently or to fail much later:
@@ -183,6 +202,7 @@ export async function configure(
   preset: string,
   compiler: { readonly cxx: string; readonly cc: string },
   always = false,
+  downloadWaits = DOWNLOAD_WAITS_MS,
 ): Promise<void> {
   const { cxx, cc } = compiler;
   const dir = buildDir(root, preset);
@@ -204,19 +224,32 @@ export async function configure(
   // A cache alone holds the stale package paths too.
   const depsChanged = (built || existsSync(join(dir, 'CMakeCache.txt'))) && recorded !== deps;
   const fresh = differs('CXX', cxx) || (cc !== '' && differs('C', cc)) || gone || depsChanged;
-  if (!always && !fresh && built) return;
-  await steps.step(
-    `${preset} configure`,
-    ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
-    // The probed pair, exported: with CXX unset CMake would pick the system default instead.
-    {
-      cwd: root,
-      env: { CXX: cxx, CC: cc },
-      heavy: true,
-      limitMs: CONFIGURE_LIMIT_MS,
-    },
-  );
+  if (!always && !fresh && built) return useTree(dir);
+  const name = `${preset} configure`;
+  for (const wait of [...downloadWaits, undefined]) {
+    try {
+      await steps.step(
+        name,
+        ['cmake', '--preset', preset, '--log-level=WARNING', ...(fresh ? ['--fresh'] : [])],
+        // The probed pair, exported: with CXX unset CMake would pick the system default instead.
+        {
+          cwd: root,
+          env: { CXX: cxx, CC: cc },
+          heavy: true,
+          limitMs: CONFIGURE_LIMIT_MS,
+        },
+      );
+      break;
+    } catch (e) {
+      const log = steps.logFor(name) ?? '';
+      if (wait === undefined || !existsSync(log)) throw e;
+      if (!SERVER_FAILED.test(readFileSync(log, 'utf8'))) throw e;
+      steps.say(`a server could not serve a download: again in ${wait / 1000}s`);
+      await sleep(wait, undefined, { signal: shutdown.signal });
+    }
+  }
   writeFileSync(record, `${deps}\n`);
+  useTree(dir);
 }
 
 /** Build, past a failing translation unit (ninja -k 0): one round reports every broken file. */

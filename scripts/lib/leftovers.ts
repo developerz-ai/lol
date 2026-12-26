@@ -3,7 +3,7 @@
 
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { cacheValue } from './cmake';
+import { cacheValue, TREE_USED } from './cmake';
 import type { Runner } from './exec';
 import { oldRuns } from './log';
 import {
@@ -58,14 +58,14 @@ const ages = (paths: readonly string[]): Map<string, number> =>
 /** A shared vcpkg tree's name: the key cmake/vcpkg_installed.cmake makes. */
 const TREE_KEY = /^[0-9a-f]{16}$/;
 
-/** A shared vcpkg tree is kept this long after the last configure that used it. */
+/** A shared vcpkg tree is kept this long after the last build that used it. */
 const KEEP_TREES_DAYS = 14;
 
 /**
  * The shared vcpkg_installed trees, one per dependency set (cmake/vcpkg_installed.cmake). Each is
  * unpacked again from vcpkg's cache in seconds (cmake.ts's configure sees that one is gone), so one
- * goes that no build dir of `checkouts` names and nothing was configured with for two weeks: every
- * configure writes its manifest-info.json.
+ * goes that no build dir of `checkouts` names and no build of any clone used for two weeks: each
+ * writes TREE_USED, and every configure its manifest-info.json.
  */
 export async function vcpkgTrees(
   r: Report,
@@ -87,8 +87,10 @@ export async function vcpkgTrees(
     run,
     new Map(
       trees.flatMap((tree) => {
-        const used = join(tree, 'vcpkg/manifest-info.json');
-        return existsSync(used) ? [[tree, age(used)] as const] : [];
+        const uses = [TREE_USED, 'vcpkg/manifest-info.json']
+          .map((name) => join(tree, name))
+          .filter((path) => existsSync(path));
+        return uses.length > 0 ? [[tree, Math.min(...uses.map(age))] as const] : [];
       }),
     ),
   );
@@ -122,6 +124,9 @@ const BIG_KIB = 100 * 1024;
 /** Nobody works on what they have not touched for so long. */
 const IDLE_DAYS = 2;
 
+/** Where lol puts a file it would else have lost (docs/idea/07-storage.md): maybe the only copy. */
+const KEPT = 'kept';
+
 /** What is under tmp/lol: the logs of a script nobody runs again (each run prunes its own
  * script's), and what somebody put there, which only they can call done. */
 export async function scratchDir(
@@ -145,7 +150,13 @@ export async function scratchDir(
   const all = await measured(run, ages(there));
   ok(r, `tmp/lol: ${total(all)}`);
   const unused = new Set(await untouched(run, there, IDLE_DAYS));
-  const idle = all.filter((l) => unused.has(l.path));
+  const kept = all.find((l) => l.path === join(dir, KEPT));
+  if (kept !== undefined)
+    note(
+      r,
+      `tmp/lol/${KEPT} (${mib(kept.kib)}): files lol saved, maybe their only copy: look first`,
+    );
+  const idle = all.filter((l) => l !== kept && unused.has(l.path));
   const since = `untouched for ${IDLE_DAYS} days`;
   const big = (l: Leftover): boolean => l.kib >= BIG_KIB;
   for (const { kib, path } of idle.filter(big))

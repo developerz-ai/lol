@@ -24,7 +24,7 @@ import {
   tidyCache,
   web,
 } from './doctor';
-import { BUILD_LOCK } from './lib/cmake';
+import { BUILD_LOCK, TREE_USED } from './lib/cmake';
 import { type Runner, run } from './lib/exec';
 import { fakeRunner } from './lib/fake-runner';
 import { scratchDir, testDirs, vcpkgTrees } from './lib/leftovers';
@@ -474,6 +474,27 @@ describe('what runs leave behind', () => {
     expect(existsSync(join(root, live))).toBe(true);
   });
 
+  test('what lol saved from being lost is never named for deletion, however big and old', async () => {
+    file('tmp/lol/kept/notes.csv', 9);
+    file('tmp/lol/dump/heap.bin', 9);
+    const huge: Runner = async (argv, options) =>
+      argv[0] === 'du'
+        ? {
+            ...(await answer(0)),
+            stdout: argv
+              .slice(1)
+              .filter((a) => a.startsWith('/'))
+              .map((p) => `204800\t${p}\n`)
+              .join(''),
+          }
+        : run(argv, options);
+    const { text } = await said((r) => scratchDir(r, huge, root, true));
+    expect(text).toContain("rm -rf 'tmp/lol/dump'");
+    expect(text).not.toMatch(/rm -rf \S*kept/);
+    expect(text).toMatch(/tmp\/lol\/kept \(.*\): files lol saved.*look first/);
+    expect(existsSync(join(root, 'tmp/lol/kept/notes.csv'))).toBe(true);
+  });
+
   test("only a script's own directory of a run goes, and only when no log in it is new", async () => {
     const RUN = '20261201T101010-12-abcd';
     const outside = mkdtempSync(join(root, 'outside-'));
@@ -546,13 +567,21 @@ describe('what runs leave behind', () => {
 
   test('a vcpkg tree no build dir names and nothing configured for 14 days goes', async () => {
     // Named by cmake/vcpkg_installed.cmake: 16 hex digits. Another name, or a link, is somebody's.
-    const [old, named, recent] = ['0', '1', '2'].map((c) => c.repeat(16)) as [
+    const [old, named, recent, built] = ['0', '1', '2', '4'].map((c) => c.repeat(16)) as [
+      string,
       string,
       string,
       string,
     ];
-    for (const [key, days] of Object.entries({ [old]: 20, [named]: 20, [recent]: 3, mine: 20 }))
+    for (const [key, days] of Object.entries({
+      [old]: 20,
+      [named]: 20,
+      [recent]: 3,
+      [built]: 20,
+      mine: 20,
+    }))
       file(`cache/${key}/vcpkg/manifest-info.json`, days);
+    file(`cache/${built}/${TREE_USED}`, 2); // by another clone, configured long ago
     symlinkSync('mine', join(root, 'cache', '3'.repeat(16)));
     mkdirSync(join(root, 'build/debug'), { recursive: true });
     writeFileSync(
@@ -562,10 +591,10 @@ describe('what runs leave behind', () => {
     const look = (prune: boolean) =>
       said((r) => vcpkgTrees(r, run, join(root, 'cache'), [root], prune));
     expect((await look(false)).text).toMatch(
-      /trees: 3, .*\n.*1 of them unused.*--prune.*\n.*\/0{16} \(/,
+      /trees: 4, .*\n.*1 of them unused.*--prune.*\n.*\/0{16} \(/,
     );
     expect((await look(true)).text).toContain('removed 1');
-    const left = [named, recent, '3'.repeat(16), 'mine'];
+    const left = [named, recent, '3'.repeat(16), built, 'mine'];
     expect(readdirSync(join(root, 'cache')).sort()).toEqual(left);
   });
 });

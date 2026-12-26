@@ -92,6 +92,17 @@ struct Silent {
 
 } // namespace
 
+TEST_CASE("tests: what held once is not asked again", "[tools][bash]") {
+    // A count that can fall, like the CPU of a command whose child is just ending, was enough at
+    // one look and too little at the next: red on macOS, one run in three.
+    int asked = 0;
+    const auto once = [&asked] { return ++asked == 1; };
+    CHECK(lol::test::poll_until(once, milliseconds(0)));
+    asked = 0;
+    boost::asio::io_context io;
+    CHECK(lol::test::run_until(io, once, milliseconds(0)));
+}
+
 TEST_CASE("silence: a command at work is let live, up to a bound", "[tools][bash]") {
     // A user's own slow script, and 200 test runs that print at their end, were killed at 120 s.
     const auto script = GENERATE(std::string(kShortLived),

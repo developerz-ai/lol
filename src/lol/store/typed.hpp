@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,21 +14,20 @@
 // lines). Each goes with its session.
 namespace lol::store::typed {
 
-// What ↑ reaches: isocline keeps no more lines, and this much text is read at most.
+// What ↑ reaches: isocline keeps no more lines, and they hold this much text at most.
 inline constexpr std::size_t kLines = 200;
 inline constexpr std::size_t kBytes = std::size_t{4} << 20U;
-
-// The repository a session's scope is of: a worktree of lol's (`lol -w`) belongs to the checkout it
-// stands in.
-[[nodiscard]] std::string_view repo_of(std::string_view scope) noexcept;
+// How much is read to find them, repeated lines included; a row counts as kRow at least.
+inline constexpr std::size_t kRead = std::size_t{16} << 20U;
+inline constexpr std::size_t kRow = 1024;
 
 // Stores a line of the session, as the newest; its id. `line_json` is opaque to the store.
 [[nodiscard]] Result<std::int64_t>
-add(Db& db, std::int64_t session_id, std::string_view scope, std::string_view line_json);
+add(Db& db, std::int64_t session_id, std::string_view repo, std::string_view line_json);
 
-// The lines entered in the scope's repository, newest first, each once; `before`: only those with
-// a lower id.
+// The lines entered in the repository, newest first, each once, but for the rows in `except`. One
+// that has no room any more is passed over: the shorter ones behind it still come.
 [[nodiscard]] Result<std::vector<std::string>>
-lines(Db& db, std::string_view scope, std::optional<std::int64_t> before = {});
+lines(Db& db, std::string_view repo, std::span<const std::int64_t> except = {});
 
 } // namespace lol::store::typed

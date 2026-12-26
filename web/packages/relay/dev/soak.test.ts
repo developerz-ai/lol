@@ -11,3 +11,8 @@ test('pages that come and go, over servers that are cut, leave nothing behind', 
   }
   expect(said.at(-1)).toContain('at rest');
 });
+
+test('a soak in which nobody got to work is none', async () => {
+  const none = soak({ seconds: 1, boxes: 0, apart: false, log: () => undefined, workWithin: 500 });
+  await expect(none).rejects.toThrow('no terminal');
+});

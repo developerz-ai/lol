@@ -89,6 +89,15 @@ TEST_CASE("find: characters nobody sees do not hide a match", "[tools][edit_matc
     CHECK_FALSE(find(text, "\xE2\x80\x8B\xE2\x80\x8B"));
 }
 
+TEST_CASE("find: matches side by side share no character nobody sees", "[tools][edit_match]") {
+    const std::string text = "\u200B\u2019a\u200B\u2019a\u200B";
+    const auto m = must(find(text, "\u200B'a\u200B"));
+    REQUIRE(m.spans.size() == 2);
+    CHECK(slice(text, m.spans[0]) == "\u200B\u2019a\u200B");
+    CHECK(slice(text, m.spans[1]) == "\u2019a\u200B");
+    CHECK(slice(text, must(find(text, "'a")).spans[0]) == "\u2019a");
+}
+
 TEST_CASE("find: lines that start like `old` over and over", "[tools][edit_match]") {
     // The match starts inside a run that looked like its start.
     const auto m = must(find("  a\n  a\n  a\n  b\n  a\n", "a \na\nb\n"));

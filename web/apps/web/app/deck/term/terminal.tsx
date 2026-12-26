@@ -11,7 +11,7 @@ import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import { quiet } from '../store/relay';
 import type { DeckId } from '../store/types';
-import { type Attached, type AttachState, attach } from './attach';
+import { type Attached, type AttachState, attach, KILLED } from './attach';
 import { browserHost, later, onHand, onReturn, onTheme } from './browser-host';
 import type { Early } from './early';
 import { EarlyKeys } from './early-keys';
@@ -55,8 +55,6 @@ type Note = 'copied' | 'refused' | null;
 
 /** The server has no such shell any more; for any other reason the same one is opened again. */
 const GONE: ReadonlySet<string> = new Set(['not_found', 'not_running']);
-/** SIGKILL. On a small machine it is mostly the kernel, out of memory. */
-const KILLED = 137;
 
 export function Terminal(props: TerminalProps): JSX.Element {
   const deck = useDeck();

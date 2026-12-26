@@ -62,6 +62,31 @@ TEST_CASE("decode: the cap holds over every gzip member together", "[net][decode
     CHECK(got.error().message == "response body over 10000 bytes");
 }
 
+TEST_CASE("decode: a body that breaks past the cap is too large however it is cut",
+          "[net][decode]") {
+    // Two stored blocks: 20 bytes, then one whose length does not match its complement.
+    const std::string body = std::string("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03", 10) +
+                             std::string("\x00\x14\x00\xeb\xff", 5) + std::string(20, 'x') +
+                             std::string("\x00\x05\x00\x00\x00", 5);
+    const std::size_t piece = GENERATE(1UZ, 3UZ, 7UZ, 1UZ << 20U);
+    const std::size_t max = GENERATE(0UZ, 19UZ, 20UZ, 21UZ);
+    CAPTURE(piece, max);
+    const auto got = decode(Coding::gzip, body, piece, max);
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().code == (max < 20 ? Code::too_large : Code::protocol));
+}
+
+TEST_CASE("decode: a body as large as the cap is not too large", "[net][decode]") {
+    const auto a = text(40'000, "a "); // more than the decoder writes at once
+    const std::size_t piece = GENERATE(1UZ, 7UZ, 4096UZ, 1UZ << 20U);
+    CHECK(decode(Coding::gzip, lol::test::gzip(a), piece, a.size()) == a);
+    CHECK(decode(Coding::deflate, lol::test::zlib_wrap(a), piece, a.size()) == a);
+    CHECK(decode(Coding::deflate, lol::test::deflate_raw(a), piece, a.size()) == a);
+    const auto over = decode(Coding::gzip, lol::test::gzip(a), piece, a.size() - 1);
+    REQUIRE_FALSE(over.has_value());
+    CHECK(over.error().code == Code::too_large);
+}
+
 TEST_CASE("decode: a second gzip member cut short is an error", "[net][decode]") {
     const auto a = text(3'000, "a ");
     const auto second = lol::test::gzip(a);

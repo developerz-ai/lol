@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -465,6 +466,44 @@ std::expected<std::optional<std::string>, Error> only_in_half_made(const fs::pat
     return std::optional<std::string>{};
 }
 
+// A checkout without an index that is no half made one: git had finished it, and work was done
+// there.
+Error index_lost(const fs::path& tree, std::string_view so) {
+    return Error{
+        .exit = Exit::config,
+        .message = std::format(
+            "{} has lost its index, and {}: lol takes nothing of it away", tree.string(), so),
+        .fix = std::format("git -C {} reset", shell_word(tree.string()))};
+}
+
+// Asked before lol takes the checkout `tree` away, and `git_dir` with it: refuses while there is a
+// repository in either, as what is in that may be nowhere else. Git makes a checkout's submodules
+// once its index is written, so none is in a half made one.
+std::expected<void, Error> refuse_with_repositories(const fs::path& tree, const fs::path& git_dir) {
+    if (fs::exists(git_dir / "modules")) {
+        return std::unexpected(index_lost(tree, "it has submodules"));
+    }
+    std::error_code ec;
+    fs::recursive_directory_iterator it(tree, ec);
+    for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+        if (it->path().filename() != ".git") {
+            continue;
+        }
+        if (it.depth() > 0) {
+            return std::unexpected(index_lost(
+                tree, std::format("{} in it is a repository", it->path().parent_path().string())));
+        }
+        it.disable_recursion_pending(); // its own
+    }
+    if (ec) {
+        return std::unexpected(
+            Error{.exit = Exit::stopped,
+                  .message = std::format("cannot read {}: {}", tree.string(), ec.message()),
+                  .fix = {}});
+    }
+    return {};
+}
+
 // Takes the worktree away when git was killed while it checked the files out (a timeout, an exit, a
 // power cut). Git writes a worktree's index last: without one, every file of the commit passes for
 // deleted, and the next commit there would delete them.
@@ -477,6 +516,9 @@ drop_half_made(const fs::path& repo_root, const fs::path& tree, const RunCommand
     const std::optional<fs::path>& git_dir = *found;
     if (!git_dir || fs::exists(*git_dir / "index")) {
         return {};
+    }
+    if (auto ok = refuse_with_repositories(tree, *git_dir); !ok) {
+        return ok;
     }
     auto only = only_in_half_made(tree, *git_dir, "HEAD", run);
     if (!only) {
@@ -535,6 +577,17 @@ struct Submodule {
 
 std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
                                                            const RunCommand& run) {
+    // No answer and half of one are not "none": that would be marked as done, for good.
+    const auto no_answer = [&tree](const std::expected<CommandResult, Error>& r) {
+        return std::unexpected(
+            r ? Error{.exit = Exit::stopped,
+                      .message =
+                          std::format("git cannot say which submodules {} has: {}",
+                                      tree.string(),
+                                      r->truncated ? "more than lol reads" : trim(tail(r->err))),
+                      .fix = {}}
+              : r.error());
+    };
     std::vector<Submodule> out;
     if (!fs::exists(tree / ".gitmodules")) {
         return out;
@@ -543,8 +596,12 @@ std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
         git(run,
             tree,
             {"config", "-z", "-f", ".gitmodules", "--get-regexp", R"(^submodule\..*\.path$)"});
-    if (!named) {
-        return std::unexpected(named.error());
+    // It names none; git says the same of one that it may not read.
+    if (named && named->exit == 1 && std::ifstream{tree / ".gitmodules"}) {
+        return out;
+    }
+    if (!named || named->truncated || named->exit != 0) {
+        return no_answer(named);
     }
     std::vector<std::string> args{"--literal-pathspecs", "ls-files", "-s", "-z", "--"};
     for (const auto part : std::views::split(std::string_view{named->out}, '\0')) {
@@ -553,12 +610,9 @@ std::expected<std::vector<Submodule>, Error> submodules_of(const fs::path& tree,
             args.emplace_back(entry.substr(at + 1));
         }
     }
-    if (args.back() == "--") {
-        return out; // it names none
-    }
     const auto listed = git(run, tree, args);
-    if (!listed) {
-        return std::unexpected(listed.error());
+    if (!listed || listed->truncated || listed->exit != 0) {
+        return no_answer(listed);
     }
     for (const auto part : std::views::split(std::string_view{listed->out}, '\0')) {
         const std::string_view entry{part}; // `160000 <commit> 0\t<path>`
@@ -577,15 +631,49 @@ std::string update_submodules(const fs::path& tree) {
 }
 
 // Takes a submodule away that git was killed in, as drop_half_made() does a worktree: `git
-// submodule update` would pass over it, every file of its commit staged as deleted.
+// submodule update` would pass over it, every file of its commit staged as deleted. Its git dir
+// goes only when it was still being cloned: one with refs may hold commits that are nowhere else,
+// and git checks the submodule out from it again.
 std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                                     const fs::path& git_dir,
                                                     const std::string& commit,
                                                     const RunCommand& run) {
+    const auto refs = git_ok(run, at, {"for-each-ref", "--count=1"});
+    // What HEAD alone has: checked out anew, nothing would show it any more.
+    const auto adrift = git_ok(run,
+                               at,
+                               {"rev-list",
+                                "--ignore-missing",
+                                "--max-count=1",
+                                "--all",
+                                "--not",
+                                "--branches",
+                                "--tags",
+                                "--remotes",
+                                commit});
+    if (!refs || !adrift) {
+        return std::unexpected(!refs ? refs.error() : adrift.error());
+    }
+    if (!adrift->empty()) {
+        return std::unexpected(
+            index_lost(at, std::format("its commit {} is on no branch", adrift->substr(0, 12))));
+    }
+    const auto rest = refs->empty() ? git_dir : git_dir / "index.lock"; // the killed git's own
+    if (auto ok = refuse_with_repositories(at, rest); !ok) {
+        return ok;
+    }
     std::error_code ec;
+    const auto from = fs::relative(git_dir, at, ec);
+    if (!refs->empty() &&
+        (from.empty() || *from.begin() != "..")) { // `git clone X at`, not git's own doing
+        return std::unexpected(index_lost(at, "its git directory is in it"));
+    }
+    const auto known = git(run, at, {"cat-file", "-e", commit + "^{commit}"});
+    if (!known) {
+        return std::unexpected(known.error());
+    }
     std::optional<std::string> only;
-    if (const auto known = git(run, at, {"cat-file", "-e", commit + "^{commit}"});
-        known && known->exit == 0) {
+    if (known->exit == 0) {
         auto found = only_in_half_made(at, git_dir, commit, run);
         if (!found) {
             return std::unexpected(found.error());
@@ -597,6 +685,12 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                 only = it->path().filename().string();
             }
         }
+        if (ec) {
+            return std::unexpected(
+                Error{.exit = Exit::stopped,
+                      .message = std::format("cannot read {}: {}", at.string(), ec.message()),
+                      .fix = {}});
+        }
     }
     if (only) {
         return std::unexpected(Error{
@@ -607,9 +701,9 @@ std::expected<void, Error> drop_half_made_submodule(const fs::path& at,
                                    *only),
             .fix = std::format("keep what you need of it, then: rm -rf {} {}",
                                shell_word(at.string()),
-                               shell_word(git_dir.string()))});
+                               shell_word(rest.string()))});
     }
-    for (const auto& gone : {at, git_dir}) {
+    for (const auto& gone : {at, rest}) {
         fs::remove_all(gone, ec);
         if (ec) {
             return std::unexpected(
@@ -647,7 +741,10 @@ missing_submodules(const fs::path& tree, const RunCommand& run, std::string& lin
         }
         const std::optional<fs::path>& git_dir = *found;
         if (!git_dir) {
-            continue; // somebody's own doing: git says so itself
+            return std::unexpected(
+                Error{.exit = Exit::config,
+                      .message = std::format("git cannot read the submodule {}", at.string()),
+                      .fix = std::format("git -C {} status says why", shell_word(at.string()))});
         }
         if (!fs::exists(*git_dir / "index")) { // git writes it last
             if (auto ok = drop_half_made_submodule(at, *git_dir, sub.commit, run); !ok) {

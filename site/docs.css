@@ -41,6 +41,10 @@ main > .search { max-width: 46rem; margin-bottom: 1.25rem; }
   .code button { opacity: 0; }
   .code:hover button, .code button:focus-visible { opacity: 1; }
 }
+/* No pointer to hover with: the button stays, on a line of its own above the code. */
+@media (hover: none) {
+  .code:has(button) pre { padding-top: 3rem; }
+}
 /* Narrow: the text comes first, and the list is a line that stays at the top. */
 @media (width < 60rem) {
   html { scroll-padding-block-start: 4rem; }

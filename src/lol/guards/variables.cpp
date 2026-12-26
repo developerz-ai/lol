@@ -4,13 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <iterator>
+#include <map>
 #include <optional>
+#include <ranges>
+#include <set>
+#include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -27,9 +35,37 @@ constexpr std::string_view kGitDir = "LOL_GIT_DIR";
 constexpr std::string_view kNew = "LOL_NEW";         // kNewPlace
 constexpr std::string_view kUnknown = "LOL_UNKNOWN"; // never set
 constexpr std::string_view kNumber = "[0-9]*";
+constexpr std::string_view kNumbers = "LOL_NUMBERS"; // `$(seq $a $b)`: any number, or nothing
+
+using Names = std::set<std::string, std::less<>>;
 
 constexpr std::size_t kMostTexts = 256; // that a name is followed through, or a word
 constexpr std::size_t kLongest = 4096;  // of a text: no path is longer
+
+// What stands for `$(seq …)`. Only of plain numbers it is sure that one is printed, and none below
+// 0. nullopt: an option says how they look.
+std::optional<std::string> numbers(std::string_view args) {
+    std::vector<std::uint64_t> plain;
+    std::istringstream words{std::string(args)};
+    bool sure = true;
+    for (std::string word; words >> word;) {
+        if (word == "-w") {
+            continue; // with zeros before them
+        }
+        if (word.starts_with('-') && word.find_first_of("$.0123456789") != 1) {
+            return std::nullopt;
+        }
+        std::uint64_t value = 0;
+        const char* const end = word.data() + word.size();
+        sure = std::from_chars(word.data(), end, value).ptr == end && sure;
+        plain.push_back(value);
+    }
+    const bool upwards = plain.size() == 1 ? plain[0] > 0
+                         : plain.size() == 2
+                             ? plain[0] <= plain[1]
+                             : plain.size() == 3 && plain[1] > 0 && plain[0] <= plain[2];
+    return sure && upwards ? std::string(kNumber) : std::format("${{{}}}", kNumbers);
+}
 
 // What stands in a line for `$(asks)`. nullopt: it may be anything, or do something.
 std::optional<std::string> answer(std::string_view asks) {
@@ -65,7 +101,7 @@ std::optional<std::string> answer(std::string_view asks) {
     }
     const auto program = asks.substr(0, asks.find(' '));
     if (program == "seq") {
-        return std::string(kNumber);
+        return numbers(asks.substr(program.size()));
     }
     for (const auto& [said, name] : kPlaces) {
         if (asks == said) {
@@ -122,6 +158,126 @@ bool holds_argument(std::string_view word) {
     return false;
 }
 
+// The names that `word` has the shell fill in, but for those it has another value ready for:
+// `${x:-y}`.
+void names_read(std::string_view word, Names& names) {
+    for (auto at = word.find('$'); at != word.npos; at = word.find('$', at + 1)) {
+        const bool braced = word.substr(at + 1).starts_with('{');
+        const auto rest = word.substr(at + (braced ? 2 : 1));
+        const auto name = rest.substr(
+            0, static_cast<std::size_t>(std::ranges::find_if_not(rest, named) - rest.begin()));
+        const auto then = rest.substr(name.size());
+        const bool ready = braced && !then.empty() && std::string_view(":-=+?").contains(then[0]);
+        if (!name.empty() && !ready) {
+            names.emplace(name);
+        }
+    }
+}
+
+// The names that `words` give a value: `S=x`.
+Names names_given(std::span<const std::string> words) {
+    Names out;
+    for (const auto& word : words | std::views::filter(is_assignment)) {
+        out.insert(word.substr(0, word.find('=')));
+    }
+    return out;
+}
+
+// The names that `w`, whose program is word `i`, gives one from there on, or takes it from.
+Names names_set(const Words& w, std::size_t i) {
+    static constexpr std::array<std::string_view, 4> kGive{
+        "export", "readonly", "local", "declare"};
+    static constexpr std::array<std::string_view, 4> kFill{"read", "mapfile", "readarray", "unset"};
+    const std::string_view name = i < w.size() ? std::string_view(w[i]) : std::string_view();
+    if ((name == "for" || name == "select") && i + 1 < w.size()) {
+        return {w[i + 1]};
+    }
+    if (std::ranges::contains(kFill, name)) {
+        return {w.begin(), w.end()};
+    }
+    // `S=x make` gives it to that command alone.
+    return name.empty() || std::ranges::contains(kGive, name) ? names_given(w) : Names{};
+}
+
+// The names that a line sets, but reads where it may not have done so yet: `[ -d x ] && D=x; rm
+// -rf "out/$D"`, `rm $F; F=x`. A function's body is read as if all of the line had run.
+Names read_early(const Parsed& parsed, const std::filesystem::path& cwd) {
+    static constexpr std::array<std::string_view, 6> kOnlyLook{
+        "echo", "printf", "test", "[", "[[", "case"};
+    // A bit for each name, by its number: a long line copies very many of these. One that gets no
+    // number any more counts as not set yet.
+    using Sure = std::bitset<kMostTexts>;
+    std::map<std::string, std::size_t, std::less<>> numbered;
+    const auto is_set = [&numbered](const Sure& sure, const std::string& name) {
+        const auto at = numbered.find(name);
+        return at != numbered.end() && sure.test(at->second);
+    };
+    Blocks<Sure> blocks;
+    std::vector<Sure> here(1); // what is set for sure by now, on each way that may lead here
+    std::vector<Sure> stayed;  // and on the one where the `&&` before it did not go on
+    Names early;
+    Names all;
+    Names called;        // set in a function: nobody knows here when it is called
+    bool goes_on = true; // nothing before the next `&&` can fail: `cd <a directory> && S=x`
+    for (std::size_t at = 0; at < parsed.commands.size(); ++at) {
+        const auto before = at > 0 ? parsed.links[at - 1] : Link::next;
+        if (before != Link::and_then) {
+            here.insert(here.end(), stayed.begin(), stayed.end());
+            stayed.clear();
+            goes_on = before == Link::next || before == Link::background;
+        }
+        blocks.enter(parsed, at, here, stayed);
+        auto sure = here.front();
+        for (const auto& way : here) {
+            sure &= way;
+        }
+        const auto& w = parsed.commands[at];
+        const auto i = command_index(w);
+        const bool looks = i < w.size() && std::ranges::contains(kOnlyLook, w[i]);
+        if (!blocks.in_function() && (!looks || !parsed.inside[at].empty())) {
+            Names read;
+            for (std::size_t k = 0; k < w.size(); ++k) {
+                if (parsed.expands[at][k]) {
+                    names_read(w[k], read);
+                }
+            }
+            std::ranges::copy_if(read,
+                                 std::inserter(early, early.end()),
+                                 [&](const std::string& name) { return !is_set(sure, name); });
+        }
+        const auto set = names_set(w, i);
+        all.merge(names_given(std::span(w).first(i)));
+        all.insert(set.begin(), set.end());
+        if (blocks.in_function()) {
+            called.insert(set.begin(), set.end());
+        }
+        const bool opens = parsed.brackets[at].contains('(') ||
+                           std::ranges::contains(std::span(w).first(std::min(i + 1, w.size())),
+                                                 Block::opens,
+                                                 block_word);
+        if (!opens && before == Link::and_then && !goes_on) {
+            stayed.push_back(sure);
+        }
+        std::error_code ec;
+        const auto to = cd_to(w, cwd);
+        goes_on = goes_on && !opens &&
+                  ((i == w.size() && !parsed.cut[at] && parsed.inside[at].empty()) ||
+                   (to && std::filesystem::is_directory(*to, ec)));
+        if (opens || (before != Link::or_else && before != Link::pipe)) {
+            for (const auto& name : set) {
+                if (numbered.size() < kMostTexts || numbered.contains(name)) {
+                    sure.set(numbered.try_emplace(name, numbered.size()).first->second);
+                }
+            }
+        }
+        here.assign(1, sure);
+    }
+    std::erase_if(early, [&](const std::string& name) {
+        return !all.contains(name) || called.contains(name);
+    });
+    return early;
+}
+
 } // namespace
 
 std::string places_named(std::string_view line, bool all) {
@@ -172,6 +328,13 @@ void Variables::learn(const Parsed& parsed, const std::filesystem::path& cwd) {
         return std::ranges::any_of(
             w, [](const auto& word) { return std::ranges::contains(kAgain, word); });
     });
+    // What such a name held before the line, or nothing.
+    for (const auto& name : read_early(parsed, cwd)) {
+        if (!known_.contains(name)) {
+            auto held = value_of(name, cwd);
+            add(name, held.values.empty() ? Filled{.values = {""}} : std::move(held));
+        }
+    }
     for (int round = 1; learn_once(parsed, cwd, again) && again; ++round) {
         if (round == kRounds) {
             for (auto& [name, held] : known_) {
@@ -291,7 +454,7 @@ bool Variables::add(const std::string& name, Filled more) {
 
 Variables::Filled Variables::value_of(std::string_view name,
                                       const std::filesystem::path& dir) const {
-    static constexpr std::array<std::string_view, 6> kNumbers{
+    static constexpr std::array<std::string_view, 6> kNumeric{
         "RANDOM", "SECONDS", "UID", "EUID", "PPID", "EPOCHSECONDS"};
     if (const auto known = known_.find(name); known != known_.end()) {
         return known->second;
@@ -302,8 +465,11 @@ Variables::Filled Variables::value_of(std::string_view name,
     if (name == "OLDPWD") {
         return {}; // lol's own, no longer the shell's
     }
-    if (std::ranges::contains(kNumbers, name)) {
+    if (std::ranges::contains(kNumeric, name)) {
         return {.values = {std::string(kNumber)}};
+    }
+    if (name == kNumbers) {
+        return {.values = {std::string(kNumber), "-" + std::string(kNumber), ""}};
     }
     if (const char* set = std::getenv(std::string(name).c_str()); // NOLINT(concurrency-mt-unsafe)
         set != nullptr) {

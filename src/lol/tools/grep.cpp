@@ -235,16 +235,18 @@ bool is_literal(std::string_view pattern) {
 
 // Match lines of one file plus `context` lines around each. At most `budget` of them are kept, and
 // the first past it sets `more` and ends the search of this file (it stays in `out`, shown as
-// context when inside the window of the last kept one). Returns how many matched.
+// context when inside the window of the last kept one). `too_long`: a line of over kMaxFileBytes
+// with more than ASCII in it was left out. Returns how many matched.
 std::size_t search_text(std::string_view text,
                         const Matcher& matcher,
                         int context,
                         FileHits& out,
                         std::size_t budget,
-                        bool& more) {
+                        bool& more,
+                        bool& too_long) {
     std::vector<LineHit> hits;
     boost::cmatch m;
-    Narrow narrow;
+    std::string narrowed;
     std::uint64_t number = 1; // of the line that starts at `counted`
     std::size_t counted = 0;
     for (std::size_t begin = 0; begin < text.size();) {
@@ -266,14 +268,22 @@ std::size_t search_text(std::string_view text,
             auto line = text.substr(begin, end - begin);
             line.remove_suffix(line.ends_with('\r') ? 1 : 0);
             const bool wide = matcher.alphabet && !is_ascii(line);
-            if (wide) {
-                matcher.alphabet->narrow(line, narrow);
-                line = narrow.text;
+            if (wide && line.size() > kMaxFileBytes) {
+                too_long = true; // it needs as much room again
+                begin = end + 1;
+                continue;
             }
-            hit = boost::regex_search(
-                line.data(), line.data() + line.size(), m, wide ? matcher.narrow_re : matcher.re);
+            std::string_view subject = line;
+            if (wide) {
+                matcher.alphabet->narrow(line, narrowed);
+                subject = narrowed;
+            }
+            hit = boost::regex_search(subject.data(),
+                                      subject.data() + subject.size(),
+                                      m,
+                                      wide ? matcher.narrow_re : matcher.re);
             at = hit ? static_cast<std::size_t>(m.position()) : 0;
-            at = hit && wide ? narrow.at[at] : at;
+            at = hit && wide ? offset_of(line, at) : at;
         }
         if (hit) {
             number += static_cast<std::uint64_t>(
@@ -294,13 +304,14 @@ std::size_t search_text(std::string_view text,
     return hits.size();
 }
 
-// Whether a pattern asks for a line break: `\n` (or the character) outside a class, where
+// Whether a pattern asks for a line break: `\n`, `\R` (or the character) outside a class, where
 // `[^\n]` is common and harmless. Neither engine matches past the end of a line.
 bool spans_lines(std::string_view pattern) {
     bool in_class = false;
     for (std::size_t i = 0; i < pattern.size(); ++i) {
         const bool escaped = pattern[i] == '\\' && i + 1 < pattern.size();
-        if (!in_class && (pattern[i] == '\n' || (escaped && pattern[i + 1] == 'n'))) {
+        if (!in_class &&
+            (pattern[i] == '\n' || (escaped && (pattern[i + 1] == 'n' || pattern[i + 1] == 'R')))) {
             return true;
         }
         if (escaped) {
@@ -325,6 +336,8 @@ std::string bad_regex(std::string_view pattern, std::string_view reason) {
                pattern.find("(?<=") != std::string_view::npos ||
                pattern.find("(?<!") != std::string_view::npos) {
         hint = "; look-around needs PCRE2: run `rg -P` through bash, or match without it";
+    } else if (reason.contains("backreferences")) {
+        hint = "; run `grep -nE` through bash";
     } else if (reason.find("group") != std::string_view::npos ||
                reason.find("parenthesis") != std::string_view::npos) {
         hint = "; to match a literal parenthesis, escape it: `\\(`, `\\)`";
@@ -547,7 +560,8 @@ struct Searched {
     What what = What::done;
     std::vector<HitLine> lines{};
     std::size_t matches = 0;
-    bool more = false; // a match past the budget
+    bool more = false;     // a match past the budget
+    bool too_long = false; // a line was left out for its length
 };
 
 // A regular file of at most `most` bytes whole, in one read(2) (procfs says its files hold nothing:
@@ -602,7 +616,8 @@ Searched search_file(const std::filesystem::path& p,
         // As rg: the first line starts behind a BOM, where `^` finds it.
         const std::string_view text = content;
         const auto start = text.starts_with(kUtf8Bom) ? kUtf8Bom.size() : 0;
-        out.matches = search_text(text.substr(start), matcher, context, hits, budget, out.more);
+        out.matches =
+            search_text(text.substr(start), matcher, context, hits, budget, out.more, out.too_long);
     } catch (const std::runtime_error&) {
         out.what = Searched::What::too_complex; // Boost.Regex's own backtracking limit tripped
     }
@@ -617,6 +632,9 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
     if (spans_lines(q.pattern)) {
         return std::unexpected(bad_regex(q.pattern, "a match cannot cross a line break"));
     }
+    if (refers_back(q.pattern)) { // as rg: two characters may look the same to this engine
+        return std::unexpected(bad_regex(q.pattern, "backreferences are not supported"));
+    }
     Matcher out;
     const auto flags = static_cast<boost::regex::flag_type>(
         boost::regex::perl | (q.case_insensitive ? boost::regex::icase : 0));
@@ -625,10 +643,9 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
         out.alphabet = Alphabet::of(q.pattern, q.case_insensitive);
         if (out.alphabet) {
             out.narrow_re.assign(out.alphabet->pattern(), flags);
-            if (!is_ascii(q.pattern)) {
-                out.re =
-                    out.narrow_re; // `é?` finds a line of ASCII too: a character, not its last byte
-            }
+        }
+        if (out.alphabet && !is_ascii(q.pattern)) {
+            out.re = out.narrow_re; // `é?` finds a line of ASCII too: a character, not a byte
         }
     } catch (const boost::regex_error& err) {
         const std::string_view what = err.what();
@@ -638,6 +655,9 @@ std::expected<Matcher, std::string> matcher_of(const GrepQuery& q) {
     if (!q.case_insensitive) {
         out.only_literal = !q.pattern.empty() && is_literal(q.pattern);
         out.literal = out.only_literal ? q.pattern : required_literal(q.pattern);
+    }
+    if (!out.alphabet && (q.case_insensitive || !exact_in_bytes(q.pattern))) {
+        return std::unexpected(bad_regex(q.pattern, kTooManyOwn));
     }
     return out;
 }
@@ -691,6 +711,12 @@ std::expected<GrepFindings, std::string> grep_fallback(const GrepQuery& q) {
         case Searched::What::too_complex:
             too_complex = true;
             return false;
+        }
+        if (found.too_long) { // only in a file that was named: no other is as big as such a line
+            out.notes.push_back(std::format("{} has lines over {} MiB with characters outside "
+                                            "ASCII: those not searched (bash: `grep -n`)",
+                                            display_path(p, q.cwd),
+                                            kMaxFileBytes >> 20U));
         }
         budget -= std::min(budget, found.matches);
         out.more = found.more;

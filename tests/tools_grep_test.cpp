@@ -581,6 +581,63 @@ TEST_CASE("grep: the first line of a file with a BOM starts behind it, by either
     });
 }
 
+TEST_CASE("grep: a pattern that cannot be answered truly is refused", "[tools][grep]") {
+    ToolHarness h;
+    (void)put(h.dir, "a.txt", "\u00e9\u00f6\nA2014\n\u0436\n");
+    with_each_engine([&](bool with_rg) {
+        const auto r = h.call(grep_tool(), {{"pattern", "(.)\\1"}});
+        INFO(with_rg << ": " << r.content); // found line 1 without rg
+        CHECK(r.is_error);
+        CHECK(r.content.contains("backreferences are not supported; "));
+        for (const auto* pattern : {"\\p{L}", "\\u2014", "[\\x80-\\xFF]", "x|(?i:\u00e9)"}) {
+            const auto other = h.call(grep_tool(), {{"pattern", pattern}});
+            INFO(with_rg << " " << pattern << ": " << other.content);
+            CHECK(other.is_error != with_rg); // rg knows them
+        }
+    });
+}
+
+TEST_CASE("grep: any number of plain words outside ASCII", "[tools][grep]") {
+    // Over 31 different characters in them were refused without rg.
+    ToolHarness h;
+    std::string words;
+    for (char32_t c = 0; c < 40; ++c) { // U+0410 on, two a word
+        words += c == 0 || c % 2 == 1 ? "" : "|";
+        words += "\xD0";
+        words += static_cast<char>(0x90 + c);
+    }
+    (void)put(h.dir, "a.txt", "\u0410\u0411\n\u0411\u0412\n\u0412\u0413 x\n");
+    with_each_engine([&](bool with_rg) {
+        auto r = h.call(grep_tool(), {{"pattern", words}});
+        INFO(with_rg << ": " << r.content);
+        CHECK(r.content == "a.txt\n1:\u0410\u0411\n3:\u0412\u0413 x");
+        r = h.call(grep_tool(), {{"pattern", "^(?:" + words + ")$"}});
+        CHECK(r.content == "a.txt\n1:\u0410\u0411");
+        r = h.call(grep_tool(), {{"pattern", words + "."}}); // a character, not a byte
+        CHECK(r.is_error != with_rg);
+    });
+}
+
+TEST_CASE("grep: a line too long to look at by characters is said", "[tools][grep]") {
+    // It took five times its size in memory: 1.3 GiB for a log of 256 MiB in one line.
+    ToolHarness h;
+    const std::string wide = "\u00e9" + std::string(6UZ * 1024 * 1024, 'a');
+    (void)put(h.dir, "a.log", wide + "\nbb\n");
+    (void)put(h.dir, "b.log", wide.substr(2) + "\nbb\n");
+    with_each_engine([&](bool with_rg) {
+        if (with_rg) {
+            return;
+        }
+        auto r = h.call(grep_tool(), {{"pattern", "^[b]+$"}, {"path", "a.log"}});
+        INFO(r.content);
+        CHECK(r.content.starts_with("a.log\n2:bb\n[a.log has lines over 5 MiB "));
+        r = h.call(grep_tool(), {{"pattern", "^[b]+$"}, {"path", "b.log"}});
+        CHECK(r.content == "b.log\n2:bb"); // ASCII needs nothing beside it
+        r = h.call(grep_tool(), {{"pattern", "bb"}, {"path", "a.log"}});
+        CHECK(r.content == "a.log\n2:bb"); // nor does text without regex syntax
+    });
+}
+
 TEST_CASE("grep: .rgignore and .ignore hide the same with rg and without", "[tools][grep]") {
     ToolHarness h;
     const auto hides = [&h](const char* path, std::string_view found) {
@@ -754,6 +811,10 @@ TEST_CASE("grep: a character is one, whatever its bytes, by either engine", "[to
         {"^f\u00e9{2}o$", "d.txt\n2:f\u00e9\u00e9o"},
         {"^f[\u00e9]?o$", "a.txt\n1:f\u00e9o\n\nd.txt\n1:fo"},
         {"caf\\b", "no matches"},
+        {"caf\\>", "no matches"},
+        {"\\<caf\u00e9\\>", "c.txt\n1:caf\u00e9 \U0001F600 na\u00efve x\xFFy"},
+        {"(?i)^F\u00c9O$", "a.txt\n1:f\u00e9o"},
+        {"(?i)^f[^\u00c9]o$", "a.txt\n2:foo\n3:f\u2014o"},
         {"\\bcaf\u00e9\\b", "c.txt\n1:caf\u00e9 \U0001F600 na\u00efve x\xFFy"},
         {"^[\u0430-\u044f]+ [\u0410-\u042f]{3}$",
          "b.txt\n1:\u043f\u0440\u0438\u0432\u0435\u0442 \u041c\u0418\u0420"},

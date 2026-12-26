@@ -35,10 +35,6 @@ std::size_t argument(std::string_view word) {
     return one ? static_cast<std::size_t>(word[open] - '0') : 0;
 }
 
-bool positional(std::string_view word) {
-    return all_arguments(word) || argument(word) > 0;
-}
-
 // Index of git's subcommand in `w`; 0: it is no git call, or has none.
 std::size_t subcommand(const Words& w) {
     const auto g = git_call(w, {});
@@ -79,6 +75,10 @@ Words by_blanks(const std::string& text) {
 }
 
 } // namespace
+
+bool positional(std::string_view word) {
+    return all_arguments(word) || argument(word) > 0;
+}
 
 ByName by_name(const Words& w,
                std::string_view inner,

@@ -249,6 +249,11 @@ describe("changelog", () => {
   test("how to install is said once on this site, not in the notes of every release", () => {
     expect(withoutInstall("## Fixes\n- a\n\n## Install\n```sh\n# or: lol update\n```\nSigned.\n\n### More\nx\n\n## Good to know\n- b")).toBe("## Fixes\n- a\n\n## Good to know\n- b");
     expect(withoutInstall("## Fixes\n- Install it\n")).toBe("## Fixes\n- Install it\n");
+    // An example is no section, whatever fences it, and a shorter or other fence does not end it.
+    for (const [open, inside] of [["~~~", "```"], ["````md", "```"], ["```", "~~~"]] as const) {
+      const example = `## Fixes\n${open}\n${inside}\n## Install\n${open.replace("md", "")}\n- b\n`;
+      expect(withoutInstall(`${example}## Install\ncurl`)).toBe(example.trimEnd());
+    }
     const html = changelog([rel({ body: "## Fixes\n\n- a\n\n## Install\n\ncurl\n\n**Full changelog**: https://a.example" })]);
     expect(html).toContain("<li>a</li>");
     expect(html).not.toMatch(/curl|Full changelog/);

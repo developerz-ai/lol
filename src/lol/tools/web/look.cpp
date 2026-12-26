@@ -1035,16 +1035,17 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
             no_browser("no Chrome or Chromium", "install --with-deps chromium", rooted)));
     }
     const auto dir = ctx.scratch_dir / "web";
-    const auto id = [&ctx](const LookAt& page) {
+    const auto id = [&](std::size_t i) { // by its place too: a page may be asked for twice
         return std::format(
             "{:016x}",
-            hash_bytes(std::format("{}\n{}\n{}", page.url, page.viewport.width, ctx.call_id)));
+            hash_bytes(std::format(
+                "{}\n{}\n{}\n{}", pages[i].url, pages[i].viewport.width, ctx.call_id, i)));
     };
     // One limit for the whole look (decision 018): the browser's start counts against the page.
     const auto began = std::chrono::steady_clock::now();
     auto browser = co_await Browser::launch(
         {.exe = std::move(exe),
-         .profile_dir = dir / ("chrome-" + id(pages.front())),
+         .profile_dir = dir / ("chrome-" + id(0)),
          .hooks = {.on_spawn = ctx.services.on_spawn, .on_exit = ctx.services.on_exit},
          .secret_env = ctx.services.secret_env});
     if (!browser) {
@@ -1078,7 +1079,7 @@ asio::awaitable<ToolResult> run_look(std::vector<LookAt> pages, Ctx& ctx) {
     for (std::size_t i = 0; i < pages.size(); ++i) {
         auto seen = describe(pages[i],
                              std::move(got[i]),
-                             dir / (id(pages[i]) + ".png"),
+                             dir / (id(i) + ".png"),
                              std::min(kMaxOutline, kMaxOutlines / pages.size()));
         result.content += result.content.empty() ? "" : "\n\n";
         result.content += seen.text;

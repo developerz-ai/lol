@@ -1282,7 +1282,7 @@ TEST_CASE("task: a model far dearer than main is told of with its price, or not 
     }
     // Failure first: the first ran on smart-m, and "cheap" and "strong" matched no model.
     CHECK(asked == std::vector<std::string>{
-                       "step-m", "cheap-m", "smart-m", "smart-m", "step-m", "smart-m", "smart-m"});
+                       "step-m", "cheap-m", "smart-m", "smart-m", "step-m", "step-m", "smart-m"});
     CHECK(out.at(0).starts_with("smart-m costs 40x main's price, and the user did not ask for it: "
                                 "step-m does this job."));
     CHECK(out.at(1).starts_with("agent worker:2 · "));
@@ -2092,6 +2092,107 @@ TEST_CASE("task: a planner gets its brief, the plan files only, and the smart mo
     // A planner is not a coder: its family may still judge.
     h.staff.worked("main-m");
     CHECK(h.staff.judge_now().front() == "cheap-judge");
+}
+
+namespace {
+
+// One worker spawned on the first of these, and called again with each of the rest; no command is
+// recorded here, so each round before a call counts as failed.
+std::vector<std::string> models_run(Hive_& h, std::vector<std::string> said) {
+    h.provider.respond([](const auto&) { return say("Status: done"); });
+    (void)with_hive(h, [&said](std::shared_ptr<Hive> hive) {
+        return
+            [](std::shared_ptr<Hive> to, std::vector<std::string> models) -> asio::awaitable<int> {
+                for (std::size_t i = 0; i < models.size(); ++i) {
+                    boost::json::object args{{"prompt", "x"}, {"model", models[i]}};
+                    if (i == 0) {
+                        args["files_owned"] = boost::json::array{"src/**"};
+                    } else {
+                        args["id"] = "worker:src";
+                    }
+                    (void)co_await task(to, std::move(args));
+                }
+                co_return 0;
+            }(std::move(hive), said);
+    });
+    std::vector<std::string> out;
+    for (const auto& r : h.provider.requests()) {
+        out.push_back(r.model);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("task: a follow-up on `cheap` brings a worker back to what its role runs on",
+          "[agent][subagents][staff]") {
+    using Models = std::vector<std::string>;
+    Hive_ h;
+    use_picks(h);
+    SECTION("from the planner's model, which it was given for a hard slice") {
+        // Failure first: it stayed there, and each easy slice after the hard one was billed so.
+        CHECK(models_run(h, {"strong", "cheap"}) == Models{"smart-m", "cheap-m"});
+    }
+    SECTION("from main's own, which stands in for the cheap one too") {
+        // Failure first: main's model is in the worker's list, so `cheap` changed nothing.
+        CHECK(models_run(h, {"cheap", "main-m", "cheap"}) ==
+              Models{"cheap-m", "main-m", "cheap-m"});
+    }
+    SECTION("also after it failed twice there: nobody but main had put it there") {
+        CHECK(models_run(h, {"strong", "", "", "cheap"}) ==
+              Models{"smart-m", "smart-m", "smart-m", "cheap-m"});
+    }
+    SECTION("but not from where its failed checks brought it") {
+        // A plan's cell says `cheap` in each call.
+        CHECK(models_run(h, {"cheap", "cheap", "cheap", "cheap"}) ==
+              Models{"cheap-m", "cheap-m", "smart-m", "smart-m"});
+    }
+    SECTION("nor from one seat of a mix to another") {
+        REQUIRE(h.staff.apply({{"role", "worker"}, {"model", "one, two"}}));
+        CHECK(models_run(h, {"cheap", "cheap", "cheap"}) == Models{"one", "one", "one"});
+        CHECK(h.staff.model_for("worker") == "two"); // and it took no seat of the next one's
+    }
+    SECTION("the model of its role's file, if that names one") {
+        h.roles.roles.push_back(imports::RoleDef{.name = "porter",
+                                                 .description = "ports",
+                                                 .model = "file-m",
+                                                 .tools = {},
+                                                 .body = {},
+                                                 .path = {}});
+        h.provider.respond([](const auto&) { return say("Status: done"); });
+        (void)with_hive(h, [](std::shared_ptr<Hive> hive) -> asio::awaitable<int> {
+            (void)co_await task(hive, {{"role", "porter"}, {"prompt", "x"}, {"model", "strong"}});
+            for (const auto* model : {"main-m", "cheap", "cheap"}) {
+                (void)co_await task(hive, {{"id", "porter"}, {"prompt", "x"}, {"model", model}});
+            }
+            co_return 0;
+        });
+        Models asked;
+        for (const auto& r : h.provider.requests()) {
+            asked.push_back(r.model);
+        }
+        REQUIRE(asked.size() == 4);
+        CHECK(asked[1] == "main-m");
+        CHECK(asked[2] == "file-m");
+        CHECK(asked[3] == "file-m");
+    }
+}
+
+TEST_CASE("task: the model main names for a slice that failed twice is the one that gets it",
+          "[agent][subagents][staff]") {
+    Hive_ h;
+    auto picks = some_picks();
+    picks.choices.push_back(Pick{.ref = "step-m", .family = "step", .score = {}, .price = 0.8});
+    h.staff.main_is("main-m");
+    h.staff.offer(std::move(picks));
+    h.staff.run_on(h.staff.base());
+    // Failure first: the third ran on the planner's model, and main read nothing of it; then the
+    // fourth did, for one failure of step-m's, and the user read of three.
+    CHECK(models_run(h, {"", "", "step-m", "", ""}) ==
+          std::vector<std::string>{"cheap-m", "cheap-m", "step-m", "step-m", "smart-m"});
+    CHECK(h.observer.notices ==
+          std::vector<std::string>{
+              "worker:src failed its check 2 times on step-m: smart-m takes over"});
 }
 
 TEST_CASE("task: a cheap worker that failed two checks hands its slice to the planner's model",

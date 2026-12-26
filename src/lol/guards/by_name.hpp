@@ -17,6 +17,9 @@ namespace lol::guards {
 // Does the shell, or a command it runs, fill in a part of `word`?
 [[nodiscard]] bool holds_variable(std::string_view word);
 
+// `$1`, `"$@"`: what a function, or a script, is given.
+[[nodiscard]] bool positional(std::string_view word);
+
 struct ByName {
     std::vector<std::string> lines{}; // each as the shell would run it
     bool unseen = false;              // or one that only running the line tells

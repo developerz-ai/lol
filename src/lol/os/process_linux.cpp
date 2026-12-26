@@ -198,20 +198,24 @@ std::vector<pid_t> pids() {
     return out;
 }
 
-template <typename Wanted>
-std::map<pid_t, Process> processes_if(Wanted wanted) {
+// Those `asked` picks by their number alone, which is cheap, if their record says so too: a process
+// may leave its group or its session between the two.
+template <typename Asked, typename Is>
+std::map<pid_t, Process> processes_if(Asked asked, Is is) {
     std::map<pid_t, Process> out;
     for (const pid_t pid : pids()) {
-        auto s = wanted(pid) ? stat_of(pid) : std::nullopt;
-        if (s) {
-            out.emplace_hint(out.end(),
-                             pid,
-                             Process{.ppid = s->ppid,
-                                     .pgrp = s->pgrp,
-                                     .session = s->session,
-                                     .zombie = s->state == 'Z',
-                                     .started = s->started,
-                                     .name = std::move(s->name)});
+        auto s = asked(pid) ? stat_of(pid) : std::nullopt;
+        if (!s) {
+            continue;
+        }
+        Process process{.ppid = s->ppid,
+                        .pgrp = s->pgrp,
+                        .session = s->session,
+                        .zombie = s->state == 'Z',
+                        .started = s->started,
+                        .name = std::move(s->name)};
+        if (is(process)) {
+            out.emplace_hint(out.end(), pid, std::move(process));
         }
     }
     return out;
@@ -231,17 +235,17 @@ std::uint64_t written_in(std::string_view io) {
 } // namespace
 
 std::map<pid_t, Process> processes() {
-    return processes_if([](pid_t) { return true; });
+    return processes_if([](pid_t) { return true; }, [](const Process&) { return true; });
 }
 
 std::map<pid_t, Process> group_of(pid_t pgid) {
-    return processes_if([pgid](pid_t pid) { return ::getpgid(pid) == pgid; });
+    return processes_if([pgid](pid_t pid) { return ::getpgid(pid) == pgid; },
+                        [pgid](const Process& p) { return p.pgrp == pgid; });
 }
 
 std::map<pid_t, Process> session_of(pid_t leader) {
-    auto out = processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; });
-    std::erase_if(out, [](const auto& p) { return p.second.zombie; });
-    return out;
+    return processes_if([leader](pid_t pid) { return ::getsid(pid) == leader; },
+                        [leader](const Process& p) { return p.session == leader && !p.zombie; });
 }
 
 std::optional<Usage> usage_of(pid_t pid, std::uint64_t started) {

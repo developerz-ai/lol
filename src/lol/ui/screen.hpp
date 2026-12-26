@@ -148,10 +148,14 @@ public:
     // Paints pending preview/frame/title changes when `min_frame` has passed since the last
     // paint. Returns whether it painted.
     [[nodiscard]] std::expected<bool, Error> tick(std::chrono::steady_clock::time_point now);
+    // Whether the last tick() left something to paint, or did not look: it came too soon, the
+    // editor had the terminal, or that was behind. The next one is due after `min_frame`.
+    [[nodiscard]] bool owes_frame() const;
 
     // Paints pending changes now (pickers, the final frame).
     [[nodiscard]] std::expected<void, Error> paint_now();
 
+    // Not on a terminal that is not live: it may show the character.
     [[nodiscard]] std::expected<void, Error> bell();
 
     // Around each line-editor call: make room for the prompt and leave the cursor on its row; give
@@ -303,6 +307,7 @@ private:
     // Set to another title since the last paint, even if it is back: a run quicker than a frame
     // still shows that it ended to whoever watches the title.
     bool title_moved_ = false;
+    bool owes_ = false; // what owes_frame() says
     bool layout_dirty_ = false;
     std::optional<std::chrono::steady_clock::time_point> last_paint_;
     std::size_t frames_ = 0;

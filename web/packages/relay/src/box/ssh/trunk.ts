@@ -13,6 +13,15 @@ export const OPEN_WITHIN_MS = 30_000;
 export const LATE = () => refuse('timeout', 'The server took too long to answer.');
 export const OFFLINE = () => refuse('offline', 'The server is not connected right now.');
 
+/** What `work` gives, for as long as somebody has time for it: it goes on without them. */
+export const within = <T>(ms: number, work: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(LATE()), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+};
+
 export interface Pty {
   readonly cols: number;
   readonly rows: number;
@@ -93,11 +102,16 @@ export class Trunk {
 
   /** A channel for `command`; `null` when the server opens no more on this connection. */
   async channel(command: string, options: ChannelOptions): Promise<ClientChannel | null> {
+    const { timeoutMs = OPEN_WITHIN_MS } = options;
+    const until = performance.now() + timeoutMs;
     // The one that is on its way has the last place.
-    if (command === BOOT && this.#used >= this.#room) await this.#opening;
+    if (command === BOOT && this.#used >= this.#room && this.#opening !== null) {
+      await within(timeoutMs, this.#opening);
+    }
     const ahead = command === BOOT ? this.#ahead : null;
     if (ahead !== null) this.#ahead = null;
-    const channel = ahead ?? (await this.#open(command, options));
+    const left = until - performance.now();
+    const channel = ahead ?? (await this.#open(command, { ...options, timeoutMs: left }));
     this.#prepare();
     return channel;
   }

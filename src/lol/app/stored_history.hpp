@@ -6,6 +6,7 @@
 #include "lol/ui/pastes.hpp"
 
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,6 +44,11 @@ struct StoredHistory {
 
 // nullopt: not such a line (a newer lol's, a damaged one).
 [[nodiscard]] std::optional<std::vector<ui::Pastes::Piece>> typed_from_json(std::string_view json);
+
+// The repository whose typed lines a checkout shares: a worktree under `.claude/worktrees/`
+// (`lol -w`) has those of the checkout it stands in, by git's word for it (its `.git` file), so a
+// repository that was cloned in there keeps its own.
+[[nodiscard]] std::filesystem::path typed_repo(const std::filesystem::path& checkout);
 
 [[nodiscard]] store::Tokens tokens_of(const provider::Usage& u);
 

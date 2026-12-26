@@ -231,6 +231,24 @@ describeStage(
       expect(tabs()).toHaveLength(2);
     });
 
+    test('a tmux of somebody else is looked at: no agent, and nothing here ends it', async () => {
+      const place = it.stage().nav.place();
+      it.stage().set(HTOP, { external: true });
+      it.stage().nav.go({ at: 'session', session: HTOP }, { replace: true });
+      await it.settle();
+      expect(panes()).toEqual([HTOP]);
+      expect(it.text('main')).not.toContain('Agent');
+      expect(it.button('Close htop')).toBeUndefined();
+      server.hold('X');
+      await it.settle();
+      expect(it.page().find('dialog')).toBeNull();
+      expect(it.asked('session.close')).toEqual([]);
+      it.stage().set(HTOP, { external: false });
+      await it.settle();
+      expect(it.button('Close htop')).toBeDefined();
+      it.stage().nav.go(place, { replace: true });
+    });
+
     test('after the last one is where one came from', async () => {
       await layOut();
       for (const shell of [panes()[0] ?? '', HTOP]) {

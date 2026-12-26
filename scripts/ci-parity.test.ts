@@ -145,8 +145,8 @@ describe('the legs', () => {
 describe('cmake/test_part.cmake: the tests a leg builds (LOL_TEST_PART)', () => {
   const files = readdirSync(join(root, 'tests')).filter((f) => f.endsWith('_test.cpp'));
   const script = `
-file(GLOB LOL_TEST_SOURCES ${root}/tests/*_test.cpp)
-include(${root}/cmake/test_part.cmake)
+file(GLOB LOL_TEST_SOURCES "\${ROOT}/tests/*_test.cpp")
+include("\${ROOT}/cmake/test_part.cmake")
 foreach(file IN LISTS LOL_TEST_SOURCES)
   get_filename_component(name \${file} NAME)
   message(STATUS \${name})
@@ -159,7 +159,7 @@ message(STATUS "e2e \${LOL_TEST_PART_E2E}")
     try {
       writeFileSync(join(dir, 'part.cmake'), script);
       const env = { ...process.env, LOL_TEST_PART: text };
-      const r = Bun.spawnSync(['cmake', '-P', join(dir, 'part.cmake')], { env });
+      const r = Bun.spawnSync(['cmake', `-DROOT=${root}`, '-P', join(dir, 'part.cmake')], { env });
       if (r.exitCode !== 0) return undefined;
       const lines = [...r.stdout.toString().matchAll(/^-- (.*)$/gm)].map((m) => m[1] ?? '');
       return { files: lines.slice(0, -1), e2e: lines.at(-1) === 'e2e ON' };

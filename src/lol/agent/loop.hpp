@@ -424,7 +424,6 @@ private:
     std::string dead_why_;         // what the last of them was told, its first line
     std::int64_t cut_at_ = 0;      // the last reply was cut at this output limit; 0 = it was not
     std::vector<std::string> user_lines_; // what the user typed while it ran, newest last
-    std::vector<std::string> old_news_;   // came after the report, and goes with the next request
     std::vector<Mail> unsent_;       // the user's lines taken since the last request, on the strand
     std::int64_t prefix_tokens_ = 0; // the system prompt and tools last sent, at bytes / 4
     std::int64_t settled_ = 0;       // the context right after the last compaction; 0 = none yet

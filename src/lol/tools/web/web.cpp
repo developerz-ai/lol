@@ -57,14 +57,14 @@ run_web(std::shared_ptr<web::FetchState> state, const Args& args, Ctx& ctx) {
             co_return fail(shaped.error());
         }
         if (clean.contains("look")) {
-            const auto& look = clean.at("look");
+            const auto& look = clean.at("look"); // one of the schema's three: repair saw to it
             std::vector<web::LookAt> pages;
             for (const auto& url : clean.at("urls").as_array()) {
                 const auto address = web::full_url(url.as_string());
                 if (look != "phone") {
                     pages.push_back({.url = address, .viewport = web::kDesktop});
                 }
-                if (look != "desktop") { // or "both": the schema's enum
+                if (look != "desktop") {
                     pages.push_back({.url = address, .viewport = web::kPhone});
                 }
             }

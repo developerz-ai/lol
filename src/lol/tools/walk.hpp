@@ -195,8 +195,6 @@ public:
         std::int64_t mtime_ns = 0;
     };
 
-    static constexpr std::size_t kAll = ~std::size_t{0};
-
     explicit NewestFiles(std::size_t most) : most_(most) {}
 
     void add(std::string_view path, std::int64_t mtime_ns);

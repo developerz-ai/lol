@@ -44,6 +44,8 @@ interface Entry {
   readonly sheet?: Sheet | undefined;
   /** Had a sheet that was answered: the next place or sheet comes here. */
   readonly spare?: boolean | undefined;
+  /** The page went on under a sheet: the address of the step before this one by now. */
+  readonly below?: string | undefined;
 }
 
 const entryOf = (state: unknown): Entry => {
@@ -62,7 +64,8 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
 
   // Marked as the first of ours, or on the way back it would look like a link that was clicked.
   if (host.history.state === null) host.history.replaceState({ deck: { depth: 0 } }, '');
-  let at = { hash: host.location.hash, depth: entryOf(host.history.state).depth };
+  const here = () => ({ ...entryOf(host.history.state), hash: host.location.hash });
+  let at = here();
   let passes: ((place: Place) => boolean) | undefined;
 
   const read = (): void => {
@@ -71,9 +74,13 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
     if (host.history.state === null && hash !== at.hash) {
       host.history.replaceState({ deck: { depth: at.depth + 1 } }, '');
     }
-    at = { hash, depth: entryOf(host.history.state).depth };
-    setPlace(placeOf(hash));
-    setSheet(entryOf(host.history.state).sheet);
+    // Only now that one is there it can be told.
+    if (at.below !== undefined && here().depth === at.depth - 1) {
+      host.history.replaceState(host.history.state, '', at.below);
+    }
+    at = here();
+    setPlace(placeOf(at.hash));
+    setSheet(at.sheet);
   };
   const moved = (): void => {
     read();
@@ -85,9 +92,9 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
   host.addEventListener('hashchange', read);
 
   const write = (entry: Entry, replace: boolean, url?: string): void => {
-    const state = { deck: entry };
-    if (replace) host.history.replaceState(state, '', url);
-    else host.history.pushState(state, '', url);
+    const { below } = entryOf(host.history.state);
+    if (replace) host.history.replaceState({ deck: { below, ...entry } }, '', url);
+    else host.history.pushState({ deck: entry }, '', url);
     read();
   };
 
@@ -108,9 +115,10 @@ export const createNav = (host: NavHost): Nav & { stop(): void } => {
       const url = linkOf(next);
       if (how?.replace === true) {
         // Not read again: the history gives a copy, and drawn anew it would lose what is typed in it.
-        host.history.replaceState({ deck: entry }, '', url);
-        at = { hash: host.location.hash, depth: entry.depth };
-        setPlace(placeOf(host.location.hash));
+        const deck = takes(entry) ? { ...entry, below: url } : entry;
+        host.history.replaceState({ deck }, '', url);
+        at = here();
+        setPlace(placeOf(at.hash));
         return;
       }
       const replace = takes(entry) || url === host.location.hash;

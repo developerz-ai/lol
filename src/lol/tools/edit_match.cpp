@@ -195,6 +195,16 @@ Folded fold(std::string_view s) {
     return f;
 }
 
+// The characters nobody sees in `s` before its folded byte `k` (or the end), as a range of `s`.
+Span unseen_before(std::string_view s, const Folded& f, std::size_t k) {
+    std::size_t begin = 0;
+    if (k > 0) {
+        const auto last = f.origin[k - 1];
+        begin = last + std::max(simd::character_at(s.substr(last)).size, 1UZ);
+    }
+    return {.begin = begin, .end = f.origin[k]};
+}
+
 std::vector<Span> find_all(std::string_view text, std::string_view needle) {
     std::vector<Span> out;
     if (needle.empty()) {
@@ -392,9 +402,18 @@ std::optional<Match> find(std::string_view text, std::string_view old) {
         const auto ft = fold(text);
         const auto fo = fold(old);
         if (ft.changed || fo.changed) {
+            // Characters nobody sees on either side belong to the match when `old` has some there.
+            const bool before = fo.origin.front() > 0;
+            const auto last = unseen_before(old, fo, fo.text.size());
+            const bool behind = last.begin < last.end;
             std::vector<Span> spans;
             for (const auto s : find_all(ft.text, fo.text)) {
-                spans.push_back({.begin = ft.origin[s.begin], .end = ft.origin[s.end]});
+                const auto first = unseen_before(text, ft, s.begin);
+                const auto next = unseen_before(text, ft, s.end);
+                // Those between two matches belong to the first.
+                const auto from = spans.empty() ? 0 : spans.back().end;
+                spans.push_back({.begin = std::max(from, before ? first.begin : first.end),
+                                 .end = behind ? next.end : next.begin});
             }
             if (auto k = keep(std::move(spans)); !k.empty()) {
                 return Match{.rung = Rung::typographic, .spans = std::move(k)};
@@ -447,35 +466,57 @@ std::optional<std::string> xml_unescape(std::string_view s) {
 
 namespace {
 
+bool within_character(std::string_view s, std::size_t at) {
+    return at < s.size() && (static_cast<unsigned char>(s[at]) & 0xC0U) == 0x80U;
+}
+
 // keep_typography of one stretch: what stands before the first and after the last change is kept.
+// A character is unchanged only when old and new spell it alike: `-` in old and `–` in new fold the
+// same, yet new asks for the en dash.
 std::string
 keep_around(std::string_view matched, std::string_view old, std::string_view replacement) {
     const auto fm = fold(matched);
     const auto fo = fold(old);
-    const auto fn = fold(replacement);
     if (fm.text != fo.text) {
         return std::string(replacement); // not a typographic match: nothing to keep
     }
-    const std::string_view o = fo.text;
-    const std::string_view n = fn.text;
-    // A character is unchanged only when old and new spell it alike: `-` in old and `–` in new
-    // fold the same, yet new asks for the en dash.
-    const auto same = [&](std::size_t at_o, std::size_t at_n) {
-        return o[at_o] == n[at_n] &&
-               old.substr(fo.origin[at_o], fo.origin[at_o + 1] - fo.origin[at_o]) ==
-                   replacement.substr(fn.origin[at_n], fn.origin[at_n + 1] - fn.origin[at_n]);
+    const auto most = std::min(old.size(), replacement.size());
+    std::size_t head = 0;
+    while (head < most && old[head] == replacement[head]) {
+        ++head;
+    }
+    while (head > 0 && (within_character(old, head) || within_character(replacement, head))) {
+        --head;
+    }
+    std::size_t tail = 0;
+    while (tail < most - head &&
+           old[old.size() - 1 - tail] == replacement[replacement.size() - 1 - tail]) {
+        ++tail;
+    }
+    while (tail > 0 && within_character(old, old.size() - tail)) {
+        --tail;
+    }
+    // Where in the file the change begins or ends. A character nobody sees that `old` holds is in
+    // it or not as in `old`; one that only the file has stays.
+    const auto in_file = [&](std::size_t at, bool begins) {
+        const auto k =
+            static_cast<std::size_t>(std::ranges::lower_bound(fo.origin, at) - fo.origin.begin());
+        const auto sent = unseen_before(old, fo, k);
+        const auto there = unseen_before(matched, fm, k);
+        const auto held = old.substr(sent.begin, sent.end - sent.begin);
+        const auto same = held.empty()
+                              ? std::string_view::npos
+                              : matched.substr(there.begin, there.end - there.begin).find(held);
+        if (same != std::string_view::npos) {
+            return there.begin + same + (at - sent.begin);
+        }
+        return begins ? there.end : there.begin;
     };
-    std::size_t p = 0;
-    while (p < o.size() && p < n.size() && same(p, p)) {
-        ++p;
-    }
-    std::size_t s = 0;
-    while (s < o.size() - p && s < n.size() - p && same(o.size() - 1 - s, n.size() - 1 - s)) {
-        ++s;
-    }
-    std::string out(matched.substr(0, fm.origin[p]));
-    out += replacement.substr(fn.origin[p], fn.origin[n.size() - s] - fn.origin[p]);
-    out += matched.substr(fm.origin[o.size() - s]);
+    const auto from = in_file(head, true);
+    const auto to = std::max(from, in_file(old.size() - tail, false));
+    std::string out(matched.substr(0, from));
+    out += replacement.substr(head, replacement.size() - tail - head);
+    out += matched.substr(to);
     return out;
 }
 

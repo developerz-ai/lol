@@ -48,6 +48,8 @@ test('what the machine says, counted from one look to the next', async () => {
     '#!/bin/sh\necho "[1.2] Out of memory: Killed process 77 (bad) guy) total-vm:1kB"\n',
     0o755,
   );
+  // The disk is the last thing of a look at the machine, and the first look comes after `ready`.
+  await sshd.write('bin/stat', '#!/bin/sh\necho >>~/looked\nexec /usr/bin/stat "$@"\n', 0o755);
   await machine(sshd, 100, 100, 3, [
     ['idle one', 10, 2],
     ['kthread', 0, 0],
@@ -74,7 +76,7 @@ test('what the machine says, counted from one look to the next', async () => {
     },
     end: () => undefined,
   });
-  await got('ready');
+  await sshd.ends('looked', '\n');
   // A second later: half of both cores were busy, most of that in the one with the odd name.
   await machine(sshd, 101, 200, 4, [
     ['idle one', 10, 2],

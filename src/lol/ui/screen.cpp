@@ -640,6 +640,7 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
         auto drawn = append_frame(held_);
         return drawn ? append_prompt(now).transform([&] { return *drawn; }) : drawn;
     }
+    owes_ = true;
     if (lent_) {
         // Of its prompt and the end of its last row the editor does not say that they are written.
         constexpr std::chrono::milliseconds kWritten{100};
@@ -659,7 +660,11 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
     const bool pending = rings_ || layout_dirty_ || shown.frame != drawn_frame_ ||
                          shown_preview(shown) != drawn_preview_ || title_ != drawn_title_ ||
                          title_moved_;
-    if (!at_once && (!pending || (last_paint_ && now - *last_paint_ < options_.min_frame))) {
+    if (!at_once && !pending) {
+        owes_ = false;
+        return false;
+    }
+    if (!at_once && last_paint_ && now - *last_paint_ < options_.min_frame) {
         return false;
     }
     last_paint_ = now;
@@ -667,6 +672,11 @@ std::expected<bool, Error> Screen::tick(std::chrono::steady_clock::time_point no
         return std::unexpected(std::move(r.error()));
     }
     return true;
+}
+
+bool Screen::owes_frame() const {
+    const std::scoped_lock lock{mutex_};
+    return owes_;
 }
 
 std::expected<void, Error> Screen::paint_now() {
@@ -682,6 +692,9 @@ std::expected<void, Error> Screen::paint_now() {
 
 std::expected<void, Error> Screen::bell() {
     const std::scoped_lock lock{mutex_};
+    if (!options_.live) {
+        return {};
+    }
     rings_ = lent_; // then it rings with the next frame
     return lent_ ? std::expected<void, Error>{} : emit("\a");
 }

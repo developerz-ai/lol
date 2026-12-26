@@ -401,6 +401,29 @@ TEST_CASE("web look: several pages in one call, their pictures with them", "[too
     CHECK(both.content.contains("viewport: 1280×800\n"));
     CHECK(both.content.contains("viewport: 390×844 (phone)\n"));
     CHECK(both.more_images.size() == 1);
+
+    // One page twice: the second picture took the first one's file.
+    const auto twice = h.call(
+        tools::web_tool(),
+        boost::json::parse(R"({"urls":["a.example","a.example"],"look":"desktop"})").as_object());
+    REQUIRE_FALSE(twice.is_error);
+    CAPTURE(twice.content);
+    const auto file_after = [&twice](std::size_t from) {
+        const auto at = twice.content.find("\nscreenshot: ", from);
+        REQUIRE(at != std::string::npos);
+        return twice.content.substr(at, twice.content.find('\n', at + 1) - at);
+    };
+    CHECK(file_after(0) != file_after(twice.content.rfind("\n## ")));
+
+    // `true`, as a model sends it, is one size: the desktop's (decision 018).
+    tools::Registry registry;
+    REQUIRE(registry.add(tools::web_tool()));
+    tools::LocalExecutor exec{registry};
+    const auto yes =
+        h.call(exec, "web", boost::json::parse(R"({"urls":["a.example"],"look":true})"));
+    REQUIRE_FALSE(yes.is_error);
+    CHECK(yes.content.contains("viewport: 1280×800\n"));
+    CHECK_FALSE(yes.content.contains("(phone)"));
 }
 
 TEST_CASE("web look: through the tool, the text then the picture", "[tools][web][look]") {

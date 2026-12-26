@@ -254,7 +254,7 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
     std::array<int, 2> ready{-1, -1};
     REQUIRE(os::pipe2(ready.data(), O_CLOEXEC) == 0);
     const os::Fd told{ready[0]};
-    const os::Fd tell{ready[1]};
+    os::Fd tell{ready[1]};
     std::array<int, 2> held{-1, -1};
     REQUIRE(os::pipe2(held.data(), O_CLOEXEC) == 0);
     const os::Fd hold{held[0]};
@@ -272,6 +272,7 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
         }
         ::_exit(0); // a zombie from here on
     });
+    tell.reset(); // with no member to write its number, the read below ends
     pid_t member = 0;
     REQUIRE(::read(told.get(), &member, sizeof member) == static_cast<ssize_t>(sizeof member));
     siginfo_t info{};
@@ -290,6 +291,21 @@ TEST_CASE("os: a group is who is in it, zombies too, a session who still runs in
 
     CHECK(os::group_of(::getpgrp()).contains(other.pid()));
     CHECK(os::session_of(::getsid(0)).contains(other.pid()));
+}
+
+TEST_CASE("os: who leaves a group while it is read is not in it", "[os]") {
+    // Listed with the group it had gone to, it was signalled there.
+    const Forked wanderer([home = ::getpgrp()] {
+        for (;;) {
+            ::setpgid(0, 0);
+            ::setpgid(0, home);
+        }
+    });
+    for (int i = 0; i < 500; ++i) {
+        const auto group = os::group_of(::getpgrp());
+        const auto it = group.find(wanderer.pid());
+        REQUIRE((it == group.end() || it->second.pgrp == ::getpgrp()));
+    }
 }
 
 TEST_CASE("os: a process has the name of the program it runs", "[os]") {

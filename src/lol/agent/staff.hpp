@@ -140,6 +140,8 @@ public:
     // A role nobody names (a custom one) is the workers'; "review" is the judge's.
     [[nodiscard]] std::vector<std::string> models_for(std::string_view role);
     [[nodiscard]] std::string model_for(std::string_view role);
+    // The role's mix alone, without who stands in for it.
+    [[nodiscard]] std::vector<std::string> seats_for(std::string_view role) const;
     // The judge of the running command: never of a family that did some of the work, when the
     // profile serves another that is good enough, or the user's list names one.
     [[nodiscard]] std::vector<std::string> judge_now() const;

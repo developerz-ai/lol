@@ -75,20 +75,17 @@ export function Desk(props: DeskProps): JSX.Element {
     asked: () => props.asked,
     go: (pane) => props.onGo(pane),
     empty: () => props.onEmpty(),
-    start: async (like, fresh) => {
+    start: async (like) => {
       const session = untrack(() => known(like));
       const input =
         session === undefined
           ? { box: props.of, dir: '~', kind: 'shell' as const }
           : shellBy(session);
-      try {
-        const { id } = await deck.call(input.box, 'session.start', input);
-        opener.early.moved(fresh, id);
-        return id;
-      } catch (error) {
-        opener.early.drop(fresh);
-        throw error;
-      }
+      return (await deck.call(input.box, 'session.start', input)).id;
+    },
+    typed: (fresh, made) => {
+      if (made === undefined) opener.early.drop(fresh);
+      else opener.early.moved(fresh, made);
     },
     end: (pane) =>
       deck.call(pane, 'session.close', { session: pane }).catch((error: unknown) => {

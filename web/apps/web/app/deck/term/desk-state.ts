@@ -1,13 +1,14 @@
 // The panes of one page while it is open: which there are, which has the keys, and what splitting,
 // closing and dragging does to them. The arithmetic is in `split.ts` and `desk.ts`; here is what
 // changes, and when. Nothing of the DOM.
-import { createEffect, createMemo, createSignal, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
 import { sameList } from '../store/table';
 import type { DeckId } from '../store/types';
 import { type Desk, keepDesk, nextTo, type PaneId, readDesk, settled, tabOf } from './desk';
 import {
   beyond,
   grown,
+  only,
   panesOf,
   renamed,
   resized,
@@ -27,8 +28,10 @@ export interface DeskInput {
   readonly go: (pane: PaneId) => void;
   /** The last one went. */
   readonly empty: () => void;
-  /** Starts a shell in the folder that `like` is in; answers its id. `fresh`: what waits for it. */
-  readonly start: (like: PaneId, fresh: PaneId) => Promise<DeckId>;
+  /** Starts a shell in the folder that `like` is in; answers its id. */
+  readonly start: (like: PaneId) => Promise<DeckId>;
+  /** What was typed at the place `fresh` is for the shell `made`; without one it is for nobody. */
+  readonly typed: (fresh: PaneId, made?: DeckId) => void;
   /** Ends a shell on its server. */
   readonly end: (pane: DeckId) => Promise<unknown>;
   readonly fail: (error: unknown) => void;
@@ -68,6 +71,9 @@ const added = <T>(all: ReadonlySet<T>, one: T): ReadonlySet<T> => new Set([...al
 const removed = <T>(all: ReadonlySet<T>, one: T): ReadonlySet<T> =>
   new Set([...all].filter((each) => each !== one));
 
+/** Of the places that wait for a shell, on all pages: each has a name of its own. */
+let count = 0;
+
 export const createDesk = (input: DeskInput): DeskState => {
   const { of, store } = input;
   /** As somebody made them; what is gone by now is still in there, and tells who its neighbour was. */
@@ -80,8 +86,13 @@ export const createDesk = (input: DeskInput): DeskState => {
     { readonly pane: PaneId; readonly known: ReadonlySet<PaneId> } | undefined
   >();
   const [ahead, setAhead] = createSignal<PaneId | undefined>();
-  let count = 0;
   let starting = false;
+  /** Without the place that waits for a shell: only this page knows of it, and only for now. */
+  let sure = (desk: Desk): Desk => desk;
+  let gone = false;
+  onCleanup(() => {
+    gone = true;
+  });
   /** What was in front, the latest last. */
   let before: readonly PaneId[] = [];
   const seen = new Set<PaneId>();
@@ -118,7 +129,7 @@ export const createDesk = (input: DeskInput): DeskState => {
       }
       before = [...before.filter((each) => each !== pane && all.includes(each)), pane];
       // The address follows. A link to one that has not been here yet may only be early.
-      if (left && ahead === undefined) input.go(pane);
+      if (left && ahead === undefined) enter(pane);
     },
   );
 
@@ -127,10 +138,15 @@ export const createDesk = (input: DeskInput): DeskState => {
     const now = untrack(tab);
     const next = untrack(tabs).map((each) => (each === now ? to(each) : each));
     setKept(next);
-    if (done) keepDesk(store, of, next);
+    if (done) keepDesk(store, of, sure(next));
   };
 
   const enter = (pane: PaneId): void => {
+    // It has no address yet.
+    if (untrack(coming)?.pane === pane) {
+      setAhead(pane);
+      return;
+    }
     setAhead(undefined);
     if (untrack(input.asked) !== pane) input.go(pane);
   };
@@ -148,21 +164,29 @@ export const createDesk = (input: DeskInput): DeskState => {
     starting = true;
     count += 1;
     const fresh = `new:${count}`;
-    const was = untrack(tabs);
-    setKept(was.map((tree) => place(tree, fresh)));
+    sure = (desk) =>
+      desk
+        .map((tree) =>
+          old === undefined ? only(tree, (pane) => pane !== fresh) : renamed(tree, fresh, old),
+        )
+        .filter((tree) => tree !== undefined);
+    setKept(untrack(tabs).map((tree) => place(tree, fresh)));
     if (old !== undefined) setClosed((all) => added(all, old));
     setComing({ pane: fresh, known: new Set(untrack(input.listed)) });
     setAhead(fresh);
     try {
-      const made = await input.start(like, fresh);
+      const made = await input.start(like);
+      // Somebody who left the page is not called back, and finds it here.
+      input.typed(fresh, gone ? undefined : made);
       const next = untrack(kept).map((tree) => renamed(tree, fresh, made));
       setKept(next);
       keepDesk(store, of, next);
       setComing(undefined);
-      if (untrack(ahead) === fresh) enter(made);
+      if (!gone && untrack(ahead) === fresh) enter(made);
       if (old !== undefined) close(old);
     } catch (error) {
-      setKept(was);
+      input.typed(fresh);
+      setKept(sure(untrack(kept)));
       if (old !== undefined) setClosed((all) => removed(all, old));
       setComing(undefined);
       if (untrack(ahead) === fresh) setAhead(undefined);

@@ -154,8 +154,31 @@ test('the page moves on under a sheet: that stays, with what is typed in it', ()
   // The same one: another object would be drawn anew, and empty.
   expect(nav.sheet()).toBe(sheet as never);
   expect(entries()).toBe(2);
+  // Under the sheet is where it went, not where it was: what is there may be over.
   nav.close();
-  expect(seen()[1]).toBeUndefined();
+  expect(seen()).toEqual(['#/session/r/s2', undefined]);
+  nav.back();
+  expect(seen()).toEqual(['#/', undefined]);
+});
+
+test('the page that moved on under a sheet is the one before what comes of the sheet', () => {
+  const page = open('#/');
+  page.nav.go({ at: 'session', session: 'r/s1' });
+  page.nav.open({ name: 'start', box: 'r/b' });
+  page.nav.go({ at: 'session', session: 'r/s2' }, { replace: true });
+  // Also after a reload.
+  page.nav.stop();
+  const nav = createNav(page.host);
+  stops.push(() => nav.stop());
+  nav.open({ name: 'switch' });
+  nav.go({ at: 'session', session: 'r/new' });
+  nav.back();
+  flush();
+  expect(page.host.location.hash).toBe('#/session/r/s2');
+  expect(nav.place()).toEqual({ at: 'session', session: 'r/s2' });
+  nav.back();
+  flush();
+  expect(page.host.location.hash).toBe('#/');
 });
 
 test('a sheet that is answered goes at once, and what comes of it takes its step', () => {

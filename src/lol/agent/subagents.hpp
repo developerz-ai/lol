@@ -324,8 +324,11 @@ private:
     // Did the last round of an idle member fail, as far as lol can tell? New work for one that did
     // its last slice is no failure, and no reason for a dearer model.
     [[nodiscard]] bool failed_last(const Member& member) const;
-    // The planner's model takes over a worker that lol picked; it is not at work.
+    // The planner's model takes over a worker that lol picked and that keeps failing; it is not at
+    // work.
     void escalate(Member& member);
+    // The staff's name for what it does: whose models it runs on, unless told otherwise.
+    [[nodiscard]] static std::string_view job_of(const Member& member);
     // `task {model}` in a follow-up: the member goes on with that model, and main is told what
     // StaffBoard::for_job() has to say of it.
     boost::asio::awaitable<std::expected<void, std::string>> restaff(std::shared_ptr<Member> member,

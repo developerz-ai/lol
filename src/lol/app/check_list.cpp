@@ -453,7 +453,8 @@ std::vector<agent::CheckFact> for_judge(std::span<const CheckList::Check> checks
             fact = out.insert(fact, {.command = line, .tree = Tree::same});
         }
         if (standing.still == Still::changed) {
-            *fact = {.command = line, .tree = Tree::changed, .detail = named(standing.files)};
+            fact->tree = Tree::changed;
+            fact->detail = named(standing.files);
         } else if (standing.still == Still::unknown && fact->tree == Tree::same) {
             fact->tree = Tree::unknown;
             fact->detail = doubt(standing);

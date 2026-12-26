@@ -56,7 +56,14 @@ const RETRY_MS = 2000;
 const PAUSE_MS = 5000;
 /** A shell that ends this soon after Enter or Ctrl-D was told to, whatever its code is. */
 const TOLD_MS = 3000;
-const TELLS: readonly (string | undefined)[] = ['\r', '\n', '\x04'];
+const tells = (text: string): boolean => ['\r', '\n', '\x04'].includes(text.at(-1) ?? '');
+/** SIGKILL. On a small machine it is mostly the kernel, out of memory. */
+export const KILLED = 137;
+/** The end of a line that leaves a shell. */
+const leaves = (line: string): boolean =>
+  line.endsWith('\x04') || /\b(?:exit|logout)[ \d]*[\r\n]$/.test(line);
+/** As much of a line as that needs. */
+const LINE = 16;
 
 export const attach = ({ open, paper, onState, later }: AttachOptions): Attached => {
   let size: Size | null = null;
@@ -74,6 +81,8 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
   let early = '';
   let live = false;
   let told = false;
+  /** The last line that was typed, up to its Enter. */
+  let line = '';
   let untell = (): void => {};
 
   const claim = (): void => {
@@ -86,7 +95,8 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
       return;
     }
     untell();
-    told = TELLS.includes(text.at(-1));
+    line = `${tells(line) ? '' : line}${text}`.slice(-LINE);
+    told = tells(text);
     if (told) {
       untell = later(() => {
         told = false;
@@ -106,8 +116,10 @@ export const attach = ({ open, paper, onState, later }: AttachOptions): Attached
   const over = (why: Problem | undefined, code: number | undefined): void => {
     ended = true;
     early = '';
-    // The code of a shell is that of its last command: after `exit` it is nobody's failure.
-    if (why === undefined && (code === undefined || code === 0 || told)) onState({ at: 'left' });
+    // The code of a shell is that of its last command: after `exit` it is nobody's failure. Not so
+    // when a command was sent and the shell itself was killed: that is news.
+    const meant = told && (code !== KILLED || leaves(line));
+    if (why === undefined && (code === undefined || code === 0 || meant)) onState({ at: 'left' });
     else onState({ at: 'ended', why: why ?? null, code: code ?? null });
   };
 

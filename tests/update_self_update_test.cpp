@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
 #include <csignal>
@@ -171,6 +172,15 @@ TEST_CASE("update refuses an unwritable directory with the sudo hint", "[update]
     // Fails before downloading anything big.
     CHECK(f.http.requests().size() == 1);
     f.untouched();
+
+    // The line is pasted into a shell.
+    const auto odd = f.tmp.path() / "o'brien's $(bin)";
+    std::filesystem::create_directory(odd);
+    const test::ReadOnlyDir read_only{odd};
+    const auto refused = check_writable(odd / "lol");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().fix.starts_with("sudo '/"));
+    CHECK(refused.error().fix.ends_with(R"(/o'\''brien'\''s $(bin)/lol' update)"));
 }
 
 TEST_CASE("update refuses a package-managed binary", "[update]") {
@@ -307,11 +317,15 @@ TEST_CASE("update's smoke test hands the new binary no environment and ends all 
     }
     SECTION("its children") {
         const auto pid_file = tmp.path() / "child";
-        test::write_file(
-            binary,
-            std::format("#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n", pid_file.string()),
-            0755);
-        CHECK_FALSE(smoke_test(binary, "0.2.0", std::chrono::milliseconds{500}).has_value());
+        const bool hangs = GENERATE(true, false);
+        INFO((hangs ? "it hangs" : "it passes and leaves one behind"));
+        test::write_file(binary,
+                         std::format("#!/bin/sh\nsleep 30 >/dev/null &\necho $! > '{}'\n{}\n",
+                                     pid_file.string(),
+                                     hangs ? "wait" : "echo 'lol 0.2.0'"),
+                         0755);
+        const auto limit = std::chrono::milliseconds{hangs ? 500 : 5000};
+        CHECK(smoke_test(binary, "0.2.0", limit).has_value() != hangs);
         const auto child = static_cast<pid_t>(std::stol(test::read_file(pid_file)));
         const auto gone = [child] { return ::kill(child, 0) != 0; };
         for (int tries = 0; tries < 250 && !gone(); ++tries) { // whoever adopts it reaps it

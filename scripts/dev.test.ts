@@ -1,7 +1,7 @@
 // bin/dev and bin/mem as a user starts them, in a checkout of their own whose cmake is a fake.
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Checkout } from './lib/checkout-fixture';
 
@@ -37,6 +37,19 @@ describe('bin/dev', () => {
     const got = await at.run('dev', ['-v'], { GITHUB_ACTIONS: 'true' });
     expect(got.err).toContain('::group::bin/dev: debug build\n[1/2] Building CXX object a.o\n');
     expect(got.out).toStartWith('lol:-v\n');
+  });
+
+  test('its note says that it may queue for as long as a configure may', async () => {
+    expect((await at.run('dev', ['-v'])).code).toBe(7); // a binary is there from now on
+    const note = join(at.root, 'note');
+    at.tool(
+      'cmake',
+      `case "$*" in *--build*) ;; *) cat build/debug/.lol-lock > '${note}' ;; esac; exit 1`,
+    );
+    rmSync(join(at.root, 'build/debug/build.ninja'));
+    at.tool('heavy', 'exec "$@"');
+    await at.run('dev', ['-v'], { ULTIMATE_HEAVY_HOLD: undefined });
+    expect(JSON.parse(readFileSync(note, 'utf8'))).toMatchObject({ queues: true });
   });
 
   test('killed while it builds, it takes the build along', async () => {
@@ -93,6 +106,14 @@ describe('bin/mem', () => {
     expect(got.out).toContain('total runtime: 1s.\npeak heap memory: 2M\ntemporary memory');
     expect(got.out).not.toContain('noise');
     expect(got.err).toMatch(/profile in \S*tmp\/lol\/heaptrack\.lol_tests\.\d+\.zst/);
+  });
+
+  test('a profile nobody can read is red', async () => {
+    at.tool('heaptrack', 'echo data > "$2.zst"');
+    at.tool('heaptrack_print', 'echo "bad magic" >&2; exit 2');
+    const got = await at.run('mem', ['heaptrack', '[net]']);
+    expect(got.code).toBe(1);
+    expect(got.err).toContain('heaptrack_print cannot read it: bad magic');
   });
 
   test('anything else is bad usage; a missing tool refuses before the build', async () => {

@@ -85,10 +85,14 @@ export function Shortcuts(): null {
     const isLetter =
       !(event.altKey || event.ctrlKey || event.metaKey) &&
       (event.key.length === 1 || event.key === 'Enter');
+    const sheet = nav.sheet()?.name;
     // A sheet asked for and not drawn yet: until it is, a letter would go into what lies under it.
-    if (isLetter && nav.sheet() !== undefined && !isOver(event.target)) return true;
+    if (isLetter && sheet !== undefined && !isOver(event.target)) return true;
     const shortcut = shortcutOf(event, isLetter && isTaken(event));
-    return shortcut !== undefined && does(shortcut);
+    if (shortcut === undefined) return false;
+    // Somebody writes in it. Nor may the browser have the key: its Ctrl+K leads away as well.
+    if (sheet === 'start' || sheet === 'add-box') return true;
+    return does(shortcut);
   });
   return null;
 }

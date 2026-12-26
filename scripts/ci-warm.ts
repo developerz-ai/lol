@@ -15,8 +15,8 @@ import { type Leg, parseLegs } from './lib/workflow';
 export const HELP = `Usage: bun scripts/ci-warm.ts
 warm.yml's plan: prints three lines for $GITHUB_OUTPUT, nothing else on stdout:
   carry=<JSON>       the merged PR's artifacts that become main's caches ([] when none)
-  build=true|false   must main build for its caches: no artifact is left, the PR came from a fork,
-                     or the packages changed, whose archives no artifact holds
+  build=true|false   must main build for its caches: no compiler's artifact is left, the PR came from
+                     a fork, or the packages changed, whose archives no artifact holds
   why=<text>         why that
 Nothing to do when nothing compiled changed, or ci.yml builds this commit on main itself.
 Reads GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_RUN_ID,
@@ -51,7 +51,8 @@ const TIDY = /^tidy-\d+$/;
 const RUNS = 20;
 
 /** The newest run of the PR that kept each leg's objects; the clang-tidy legs count as one, "tidy":
- * each holds all it restored and its own new results, so one run's are all there are. Only a green
+ * each restores all eight shards of main and of the PR and keeps those with its own new ones, so one
+ * leg of the newest run has what the runs before it found. Only a green
  * run, on a commit that was merged, from before the merge: main links and runs what it takes. */
 async function kept(
   runner: Runner,
@@ -146,7 +147,9 @@ export async function warmPlan(
       const id = found.get(name);
       return id === undefined ? [] : [carried(name, id, env)];
     });
-    if (carry.length === 0) return { carry, build: true, why: `${pr.url} kept no objects` };
+    // clang-tidy's results alone fill no compiler's cache.
+    if (carry.every((c) => c.name === 'tidy'))
+      return { carry, build: true, why: `${pr.url} kept no objects` };
     const packages = changed.find((f) => PACKAGES.test(f));
     return {
       carry,

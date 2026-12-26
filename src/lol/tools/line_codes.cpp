@@ -57,22 +57,6 @@ bool leaves_the_line(const Words& words) {
            (at < words.size() && words[at] == "set" && !plain_set(words, at));
 }
 
-// `npx`, `A=` for an assignment; empty for what no part of its text names (`> file`, `$CMD`).
-std::string name_of(const Words& words) {
-    if (words.empty()) {
-        return {};
-    }
-    const auto at = guards::command_index(words);
-    const std::string_view word = at < words.size() ? words[at] : words.back();
-    const auto set = at < words.size() ? word.npos : word.find('='); // of an assignment alone
-    const auto name = set == word.npos ? guards::basename(word) : word.substr(0, set + 1);
-    const auto plain = [](char c) {
-        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
-               std::string_view{"._+-=[@"}.contains(c);
-    };
-    return std::ranges::all_of(name, plain) ? std::string(name) : std::string();
-}
-
 // Only commands joined by `;`, `&&`, `||`, `|` or a new line, each with a name.
 bool straight(const Parsed& line) {
     return !line.nested && !line.open && !std::ranges::contains(line.links, Link::background) &&
@@ -152,6 +136,21 @@ constexpr std::string_view kWatch =
     R"(trap '__lol_step "$?" "$_" "${PIPESTATUS[@]}"; : "$__lol_u"' DEBUG)";
 
 } // namespace
+
+std::string name_of(const guards::Words& command) {
+    if (command.empty()) {
+        return {};
+    }
+    const auto at = guards::command_index(command);
+    const std::string_view word = at < command.size() ? command[at] : command.back();
+    const auto set = at < command.size() ? word.npos : word.find('='); // of an assignment alone
+    const auto name = set == word.npos ? guards::basename(word) : word.substr(0, set + 1);
+    const auto plain = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ||
+               std::string_view{"._+-=[@"}.contains(c);
+    };
+    return std::ranges::all_of(name, plain) ? std::string(name) : std::string();
+}
 
 bool moves_its_output(std::string_view line) {
     return std::ranges::any_of(guards::simple_commands(line), [](const Words& words) {

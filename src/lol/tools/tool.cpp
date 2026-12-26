@@ -853,16 +853,15 @@ void repair_look(json::object& args) {
     if (look == nullptr) {
         return;
     }
+    if (const auto* sizes = look->if_array(); sizes != nullptr && !sizes->empty()) {
+        args["look"] = sizes->size() == 1 ? sizes->front() : json::value("both");
+    }
     if (look->is_bool()) {
         if (look->get_bool()) {
             args["look"] = "desktop";
         } else {
             args.erase("look");
         }
-        return;
-    }
-    if (const auto* sizes = look->if_array(); sizes != nullptr && !sizes->empty()) {
-        args["look"] = sizes->size() == 1 ? sizes->front() : json::value("both");
         return;
     }
     const auto* text = look->if_string();
@@ -932,6 +931,7 @@ std::expected<RepairedArgs, std::string> repair_args(const Tool& t, const json::
     auto args = coerce_object(std::move(raw), t.schema);
     if (t.name == "web") {
         repair_look(args);
+        args = coerce_object(std::move(args), t.schema); // out of its list, "mobile" is "phone"
     }
     if (auto valid = validate(t.schema, args); !valid) {
         return std::unexpected(corrected(t, valid.error(), json::value(args)));

@@ -25,6 +25,8 @@ const later = async (): Promise<void> => {
 const open = (first: readonly PaneId[], asked: PaneId, kept = new Map<string, string>()) =>
   createRoot((dispose) => {
     stops.push(dispose);
+    /** The place of a shell that is on its way has a name of its own each time. */
+    const isFresh = (pane: PaneId): boolean => pane.startsWith('new:');
     const [listed, setListed] = createSignal(first, { ownedWrite: true });
     const [place, setPlace] = createSignal(asked, { ownedWrite: true });
     const log: string[] = [];
@@ -44,6 +46,7 @@ const open = (first: readonly PaneId[], asked: PaneId, kept = new Map<string, st
         log.push(`start like ${like}`);
         return new Promise((yes, no) => starts.push({ yes, no }));
       },
+      typed: (fresh, made) => void log.push(`typed at ${isFresh(fresh)}: ${made}`),
       end: async (pane) => {
         log.push(`end ${pane}`);
         if (refuses) throw new Error('no');
@@ -74,7 +77,14 @@ const open = (first: readonly PaneId[], asked: PaneId, kept = new Map<string, st
       refuse: (no: boolean) => {
         refuses = no;
       },
-      shape: () => desk.tabs().map((tab) => panesOf(tab).join('|')),
+      leave: dispose,
+      shape: () =>
+        desk.tabs().map((tab) =>
+          panesOf(tab)
+            .map((pane) => (isFresh(pane) ? 'new' : pane))
+            .join('|'),
+        ),
+      fresh: () => desk.tabs().flatMap(panesOf).find(isFresh) ?? '',
     };
   });
 
@@ -85,7 +95,7 @@ describe('a split', () => {
     const it = open(TASK, 'r/1');
     void it.desk.split('row');
     flush();
-    expect(it.shape()).toEqual(['agent', 'term', 'r/1|new:1']);
+    expect(it.shape()).toEqual(['agent', 'term', 'r/1|new']);
     expect(it.desk.busy()).toBe(true);
     it.starts[0]?.no(new Error('no'));
     await later();
@@ -101,15 +111,15 @@ describe('a split', () => {
     // Pressed twice it is still one.
     void it.desk.split('column');
     flush();
-    expect(it.desk.front()).toBe('new:1');
-    expect(it.desk.isComing('new:1')).toBe(true);
+    expect(it.desk.front()).toBe(it.fresh());
+    expect(it.desk.isComing(it.fresh())).toBe(true);
     // The relay tells of it before it answers: no tab of its own comes and goes.
     it.list([...TASK, 'r/2']);
-    expect(it.shape()).toEqual(['agent', 'term', 'r/1|new:1']);
+    expect(it.shape()).toEqual(['agent', 'term', 'r/1|new']);
     it.starts[0]?.yes('r/2');
     await later();
     expect(it.shape()).toEqual(['agent', 'term', 'r/1|r/2']);
-    expect(it.log).toEqual(['start like r/1', 'go r/2']);
+    expect(it.log).toEqual(['start like r/1', 'typed at true: r/2', 'go r/2']);
     expect(it.desk.front()).toBe('r/2');
     expect(it.desk.busy()).toBe(false);
   });
@@ -124,6 +134,80 @@ describe('a split', () => {
     await later();
     expect(it.desk.front()).toBe('agent');
     expect(it.shape()).toContain('r/1|r/2');
+  });
+
+  test('on its way it is chosen as any other, and the address never names it', async () => {
+    const it = open(TASK, 'r/1');
+    void it.desk.split('row');
+    flush();
+    expect(it.desk.move('left')).toBe('r/1');
+    flush();
+    expect(it.desk.move('right')).toBe(it.fresh());
+    flush();
+    expect(it.desk.front()).toBe(it.fresh());
+    it.starts[0]?.yes('r/2');
+    it.list([...TASK, 'r/2']);
+    await later();
+    expect(it.desk.front()).toBe('r/2');
+    expect(it.log.filter((line) => line.startsWith('go'))).toEqual(['go r/2']);
+  });
+
+  test('beside one that ends meanwhile it has the keys, and still no address', async () => {
+    const it = open(TASK, 'r/1');
+    void it.desk.split('row');
+    flush();
+    it.desk.enter('r/1');
+    it.list(['agent', 'term']);
+    expect(it.desk.front()).toBe(it.fresh());
+    it.starts[0]?.yes('r/2');
+    it.list(['agent', 'term', 'r/2']);
+    await later();
+    expect(it.log.filter((line) => line.startsWith('go'))).toEqual(['go r/2']);
+  });
+
+  test('refused after a line was moved: that stays moved, and a reload shows the same', async () => {
+    const it = open(
+      [...TASK, 'r/2'],
+      'r/1',
+      new Map([
+        [
+          'lol.desks',
+          JSON.stringify([['r/task', [{ way: 'row', at: 0.5, first: 'r/1', second: 'r/2' }]]]),
+        ],
+      ]),
+    );
+    void it.desk.split('column');
+    flush();
+    it.desk.drag('', 0.3, true);
+    flush();
+    // A page that is closed now has only what is there.
+    expect(it.kept.get('lol.desks')).not.toContain('new:');
+    it.starts[0]?.no(new Error('no'));
+    await later();
+    const tree = { way: 'row', at: 0.3, first: 'r/1', second: 'r/2' };
+    expect(it.desk.tab()).toEqual(tree as never);
+    expect(open([...TASK, 'r/2'], 'r/1', it.kept).desk.tab()).toEqual(tree as never);
+  });
+
+  test('two pages wait for two terminals: what is typed for one is not for the other', () => {
+    const [one, two] = [open(TASK, 'r/1'), open(['r/8'], 'r/8')];
+    void one.desk.split('row');
+    void two.desk.split('row');
+    flush();
+    expect(one.fresh()).not.toBe(two.fresh());
+  });
+
+  test('somebody who left the page is not called back, and what they typed does not run', async () => {
+    const it = open(TASK, 'r/1');
+    void it.desk.split('row');
+    flush();
+    it.leave();
+    it.starts[0]?.yes('r/2');
+    await later();
+    expect(it.log).toEqual(['start like r/1', 'typed at true: undefined']);
+    // It stands where it was asked for when they are back.
+    const again = open([...TASK, 'r/2'], 'agent', it.kept);
+    expect(again.shape()).toContain('r/1|r/2');
   });
 
   test('is there again after a reload, also before the relay has said a word', async () => {
@@ -212,7 +296,7 @@ describe('one that broke', () => {
     it.desk.broke('r/1');
     void it.desk.anew('r/1');
     flush();
-    expect(it.shape()).toEqual(['agent', 'term', 'new:1']);
+    expect(it.shape()).toEqual(['agent', 'term', 'new']);
     it.starts[0]?.no(new Error('no'));
     await later();
     expect(it.shape()).toEqual(TASK);
@@ -221,7 +305,14 @@ describe('one that broke', () => {
     it.list([...TASK, 'r/3']);
     await later();
     expect(it.shape()).toEqual(['agent', 'term', 'r/3']);
-    expect(it.log).toEqual(['start like r/1', 'start like r/1', 'go r/3', 'end r/1']);
+    expect(it.log).toEqual([
+      'start like r/1',
+      'typed at true: undefined',
+      'start like r/1',
+      'typed at true: r/3',
+      'go r/3',
+      'end r/1',
+    ]);
   });
 });
 

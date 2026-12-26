@@ -48,6 +48,8 @@ async function heaptrack(program: string, args: readonly string[]): Promise<numb
   )?.[0];
   if (totals !== undefined) process.stdout.write(`${totals}\n`);
   process.stderr.write(`${SCRIPT}: profile in ${path}; open with heaptrack_gui\n`);
+  if (code === 0 && printed.code !== 0)
+    throw red(`${SCRIPT}: heaptrack_print cannot read it: ${printed.stderr.trim()}`);
   return code;
 }
 

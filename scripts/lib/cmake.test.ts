@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -11,6 +11,7 @@ import {
   dependencySet,
   lockBuild,
   provenCxx,
+  TREE_USED,
   useSeat,
 } from './cmake';
 import type { ScriptExit } from './exit';
@@ -84,10 +85,28 @@ describe('configure', () => {
     const there = fakeRunner(() => ({}));
     await configure(harness(there), root, 'asan', compiler);
     expect(there.calls).toEqual([]);
+    // Another clone's bin/doctor --prune sees no build dir of ours, only this.
+    expect(readdirSync(tree)).toEqual([TREE_USED]);
     rmSync(tree, { recursive: true });
     const gone = fakeRunner(() => ({}));
     await configure(harness(gone), root, 'asan', compiler);
     expect(line(gone.calls[0] ?? [])).toContain('--preset asan --log-level=WARNING --fresh');
+  });
+
+  test('a download that a server could not serve is tried again; another failure is not', async () => {
+    const said = (code: string) => `error: curl operation failed with response code ${code}.`;
+    const busy = fakeRunner(() => (busy.calls.length < 3 ? { code: 1, stdout: said('503') } : {}));
+    await configure(harness(busy), root, 'asan', compiler, true, [1, 1]);
+    expect(busy.calls).toHaveLength(3);
+    expect(out.join('')).toContain('a server could not serve a download: again in');
+    const down = fakeRunner(() => ({ code: 1, stdout: said('502') }));
+    const tried = configure(harness(down), root, 'asan', compiler, true, [1, 1]);
+    await expect(tried).rejects.toThrow('asan configure is red');
+    expect(down.calls).toHaveLength(3);
+    const wrong = fakeRunner(() => ({ code: 1, stdout: said('404') }));
+    const once = configure(harness(wrong), root, 'asan', compiler, true, [1, 1]);
+    await expect(once).rejects.toThrow('asan configure is red');
+    expect(wrong.calls).toHaveLength(1);
   });
 
   test('each file that decides the vcpkg tree configures again: a port, a triplet of our own', async () => {

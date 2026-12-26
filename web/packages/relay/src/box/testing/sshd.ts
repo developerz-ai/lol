@@ -262,8 +262,13 @@ export const startSshd = async (options: SshdOptions = {}): Promise<Sshd> => {
   };
 
   const read = async (path: string): Promise<string | null> => {
-    const file = Bun.file(join(home, path));
-    return (await file.exists()) ? file.text() : null;
+    try {
+      return await readFile(join(home, path), 'utf8');
+    } catch (error) {
+      // Not asked before: it can go between the question and the reading.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
   };
 
   const close = async (): Promise<void> => {

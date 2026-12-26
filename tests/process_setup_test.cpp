@@ -1,3 +1,4 @@
+#include "support/process_state.hpp"
 #include "support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -82,15 +83,12 @@ CATCH_REGISTER_LISTENER(SetUp)
 
 TEST_CASE("tests: git is the same whoever runs them, and wherever", "[os]") {
     const lol::test::TempDir dir;
+    // By the environment: an apostrophe in the path would end the quotes of a command line.
+    const lol::test::ScopedEnv here{{"HERE", dir.path().c_str()}};
     const auto said = [&dir](const std::string& command) {
-        const auto file = dir / "said";
-        // What it says is what counts: `grep` ends with 1 when it finds nothing.
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): one thread here
-        [[maybe_unused]] const int code = std::system(
-            std::format(
-                "cd '{}' && {{ {}; }} > '{}' 2>&1", dir.path().string(), command, file.string())
-                .c_str());
-        std::ifstream in(file);
+        const auto line = std::format("cd \"$HERE\" && {{ {}; }} > said 2>&1", command);
+        REQUIRE(std::system(line.c_str()) == 0); // NOLINT(concurrency-mt-unsafe): one thread here
+        std::ifstream in(dir / "said");
         return std::string{std::istreambuf_iterator<char>(in), {}};
     };
     CHECK(said("git config --list").empty());

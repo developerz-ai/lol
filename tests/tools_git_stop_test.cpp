@@ -81,7 +81,7 @@ TEST_CASE("a push reads the message of a merge commit as well", "[tools][git_sto
     // As the refusal says, it stays a merge.
     c.must("git commit -q --amend -m 'merge x'");
     CHECK(c.push().empty());
-    CHECK(c.run("git log -1 --format=%P").content.contains(' '));
+    CHECK(c.run("git cat-file -p HEAD | grep -c ^parent").content.contains("\n2"));
 }
 
 TEST_CASE("a push that a variable or a function's arguments name is stopped as well",

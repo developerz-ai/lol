@@ -380,6 +380,33 @@ TEST_CASE("ui screen: a lent terminal comes back with the end of the input, or a
     CHECK(sink.bytes().contains("two"));
 }
 
+TEST_CASE("ui screen: what a tick held back is owed until one finds nothing to paint", "[ui]") {
+    test::VtSink sink{8, 20};
+    Screen screen{sink, opts(8, 20)};
+    REQUIRE(screen.open(1));
+    test::FakeClock clock;
+    screen.set_frame({"busy"});
+    CHECK(screen.tick(clock.now) == true);
+    screen.set_frame({"idle"}); // the run ended right after a frame
+    clock.advance(10ms);
+    CHECK(screen.tick(clock.now) == false);
+    CHECK(screen.owes_frame());
+    clock.advance(100ms);
+    CHECK(screen.tick(clock.now) == true);
+    CHECK(sink.vt().screen().at(1) == "idle");
+    CHECK(screen.tick(clock.now) == false);
+    CHECK_FALSE(screen.owes_frame());
+
+    REQUIRE(screen.begin_input());
+    REQUIRE(screen.lend());
+    CHECK(screen.tick(clock.now) == false);
+    CHECK(screen.owes_frame()); // else a line printed now waits for the next idle look
+    clock.advance(100ms);
+    REQUIRE(screen.tick(clock.now));
+    CHECK(screen.tick(clock.now) == false);
+    CHECK_FALSE(screen.owes_frame());
+}
+
 TEST_CASE("ui screen: the title and the bell come after what they are about", "[ui]") {
     test::VtSink sink{8, 40};
     Screen screen{sink, opts(8, 40)};
@@ -566,6 +593,7 @@ TEST_CASE("ui screen: a terminal that knows no escape codes gets lines and none 
             screen.set_frame({marked});
             REQUIRE(screen.paint_now());
         }
+        REQUIRE(screen.bell()); // Emacs' shell shows it as `^G`
         CHECK(sink.bytes().substr(picker) == "▸ a\n  b\n  a\n▸ b\n");
         REQUIRE(screen.relayout());
     }

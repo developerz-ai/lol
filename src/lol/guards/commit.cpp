@@ -1,6 +1,7 @@
 // `git commit` and `git push` in a bash call: where the shell has to stop and ask lol first, and,
 // once it asks, what such a command takes along (09 § What is committed was scanned).
 
+#include "lol/guards/by_name.hpp"
 #include "lol/guards/git.hpp"
 #include "lol/guards/guards.hpp"
 #include "lol/guards/shell.hpp"
@@ -273,7 +274,30 @@ bool can_name(std::string_view word) {
 struct Stops {
     GitStops sure{};
     std::vector<std::string> maybe{};
+    std::string hidden{}; // GitStops::refusal if one of them is a commit or a push
 };
+
+std::string hides(std::string_view word) {
+    return std::format("not run: lol reads what `git commit` takes and `git push` sends right "
+                       "before they run, and `{}` hides them from it. Run plain `git …`.",
+                       word);
+}
+
+// Is a function of the line that runs what it is given (`run() { command "$@"; }`) given a commit
+// or a push?
+bool hands_on_stop(const Parsed& parsed) {
+    Runners runners;
+    runners.learn(parsed);
+    const auto hands_on = [&runners](const Words& w) {
+        const auto called = std::span(w).subspan(command_index(w));
+        return runners.calls(Words(called.begin(), called.end())) &&
+               (std::ranges::contains(called, "commit") || std::ranges::contains(called, "push"));
+    };
+    return std::ranges::any_of(parsed.commands, hands_on) ||
+           std::ranges::any_of(parsed.inside, [&](const std::string& line) {
+               return std::ranges::any_of(simple_commands(line), hands_on);
+           });
+}
 
 // `outer`: the variables of the line that `command` is a `"$(…)"` of.
 void find_stops(std::string_view command,
@@ -311,6 +335,7 @@ void find_stops(std::string_view command,
             Stops in_shell;
             find_stops(line, depth + 1, {}, known, in_shell);
             auto& inner = in_shell.sure;
+            found.hidden = found.hidden.empty() ? std::move(in_shell.hidden) : found.hidden;
             const bool exports = basename(w[k]) == "bash" && program != "sudo";
             if (exports && !in_shell.maybe.empty()) {
                 out.in_shells = true;
@@ -340,7 +365,16 @@ void find_stops(std::string_view command,
             (g && in_variable(g->sub)) || (!g && k < w.size() && in_variable(w[k]))) {
             if (!g && k == i) {
                 found.maybe.emplace_back("git");
-            } else if (!passes && can_name(w[i]) && (runner || program == "git")) {
+            } else if (passes || !can_name(w[i])) { // `command git $c` goes past every stop
+                const auto then = words.subspan(std::min(k + 1, w.size()));
+                const bool stops = positional(g ? g->sub : w[k])
+                                       ? hands_on_stop(parsed)
+                                       : g || std::ranges::contains(then, "push") ||
+                                             std::ranges::contains(then, "commit");
+                if (stops) { // else it runs another program: `command -v $tool`
+                    found.hidden = hides(w[i]);
+                }
+            } else if (runner || program == "git") {
                 found.maybe.push_back(w[i]);
             }
             continue;
@@ -349,10 +383,7 @@ void find_stops(std::string_view command,
             continue;
         }
         if (passes || !can_name(w[i])) {
-            out.refusal = std::format("not run: lol reads what `git commit` takes and `git push` "
-                                      "sends right before they run, and `{}` hides them from it. "
-                                      "Run plain `git …`.",
-                                      w[i]);
+            out.refusal = hides(w[i]);
             continue;
         }
         out.programs.push_back(w[i]);
@@ -371,7 +402,11 @@ GitStops git_stops(std::string_view command, const config::Scrubber* known) {
     Stops found;
     find_stops(command, 0, {}, known, found);
     auto& out = found.sure;
-    if (!found.maybe.empty() && (command.contains("commit") || command.contains("push"))) {
+    const bool may_stop = command.contains("commit") || command.contains("push");
+    if (may_stop && out.refusal.empty()) {
+        out.refusal = std::move(found.hidden);
+    }
+    if (!found.maybe.empty() && may_stop) {
         if (!out.in_shells && std::ranges::contains(found.maybe, "git")) { // none to export
             out.programs.insert(out.programs.end(), kPaths.begin(), kPaths.end());
         }

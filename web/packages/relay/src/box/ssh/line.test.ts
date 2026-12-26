@@ -239,6 +239,32 @@ test("a connection made for one script is nobody else's", async () => {
   for (const pipe of pipes) pipe.close();
 });
 
+test('a line that is closed ends the script that has a connection to itself as well', async () => {
+  await using sshd = await startSshd();
+  using box = testLine(sshd);
+  box.line.open();
+  await box.next();
+  const alone = box.line.runAnew('until [ -e "$HOME/go" ]; do sleep 0.02; done');
+  const ended = alone.catch((error: Error) => error.message);
+  while (sshd.connections() < 2 || sshd.commands.length < 1) await Bun.sleep(5);
+  box.line.close();
+  expect(await ended).toContain('not connected');
+  while (sshd.connections() > 0) await Bun.sleep(5);
+});
+
+test('who has little time does not wait for one more connection to be made', async () => {
+  await using sshd = await startSshd();
+  await using front = await frontOf(sshd);
+  using box = testLine(front.sshd);
+  box.line.open();
+  await box.next();
+  const sink = { data: () => undefined, end: () => undefined };
+  for (let n = 0; n < 8; n += 1) await box.line.pipe('cat', [], sink); // all its places
+  front.stand();
+  const run = box.line.run('true', { timeoutMs: 50 }).catch((error: Error) => error.message);
+  expect(await Promise.race([run, Bun.sleep(5000)])).toContain('too long');
+});
+
 test('a big stream goes in whole', async () => {
   await using sshd = await startSshd();
   using box = testLine(sshd);

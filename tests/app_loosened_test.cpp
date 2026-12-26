@@ -599,6 +599,10 @@ TEST_CASE("app loosened: the report has a line for each file, the worst first", 
     CHECK(lol::app::by_file("- a.js:1 test skipped (.skip)\n- b.js:1 test skipped (.skip)\n"
                             "- c.js:1 test skipped (.skip)\n- c.js:9 test skipped (.skip)",
                             1) == "- a.js:1 test skipped (.skip)\n- … and 2 more files");
+    // A colon and a blank in a name: two files were one, `tests/api`.
+    constexpr std::string_view kColons = "- tests/api: legacy.cpp:5 test skipped (SKIP)\n"
+                                         "- tests/api: 9 lives.cpp:7 test skipped (SKIP)";
+    CHECK(lol::app::by_file(kColons) == kColons);
     for (const std::string_view alone :
          {"", "- a.test.js:1 test skipped (.skip)", "Cannot tell what this run changed: 12: why"}) {
         CHECK(lol::app::by_file(alone) == alone);

@@ -319,6 +319,12 @@ bool can_be_emoji(char32_t cp) noexcept {
     return cp >= 0xA9 || (cp >= '0' && cp <= '9') || cp == '#' || cp == '*';
 }
 
+// Whether a joiner between two of these makes one picture: signs, dingbats, arrows and emoji.
+bool pictographic(char32_t cp) noexcept {
+    return (cp >= 0x2194 && cp <= 0x2199) || (cp >= 0x2600 && cp <= 0x27BF) ||
+           (cp >= 0x2B00 && cp <= 0x2BFF) || (cp >= 0x1F000 && cp <= 0x1FAFF);
+}
+
 struct Cluster {
     std::size_t len = 0;
     std::size_t cols = 0;
@@ -342,9 +348,10 @@ Cluster cluster(std::string_view s, std::size_t i) noexcept {
         out.len += mark.len;
         if (mark.cp == kAsEmoji && can_be_emoji(base)) {
             out.cols = 2;
-        } else if (mark.cp == kJoiner && out.cols == 2 && i + out.len < s.size()) {
+        } else if (mark.cp == kJoiner && out.cols == 2 && pictographic(base) &&
+                   i + out.len < s.size()) {
             const auto joined = decode(s, i + out.len);
-            out.len += joined.cp >= 0x2600 && codepoint_width(joined.cp) != 0 ? joined.len : 0;
+            out.len += pictographic(joined.cp) ? joined.len : 0;
         }
     }
     return out;

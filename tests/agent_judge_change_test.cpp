@@ -584,8 +584,13 @@ TEST_CASE("verdict: a check that the run broke stays open, however often it is n
     evidence.checks = {{.command = "exit", .broken_here = true}};
     CHECK(lets_go("the report: it says exit 0, and ./check.sh exits 1"));
     CHECK_FALSE(lets_go("the report: it says exit 0, and `exit` of ./check.sh is 1"));
-    evidence.checks = {{.command = "./check.sh", .broken_here = true}};
-    evidence.commands.push_back(run("./check.sh", 0, 5)); // green since
+    // The shell's exit is that of the last command: `[exit codes of the pipe: 2 0]`.
+    evidence.commands.push_back(run("make test | tail -5", 0, 5));
+    evidence.checks = {{.command = "make test | tail -5", .broken_here = true}};
+    CHECK_FALSE(lets_go("the report: it says exit 0, and #5 exits 1"));
+    CHECK_FALSE(lets_go("the report: it says exit 0, and `make test | tail -5` exits 1"));
+    evidence.commands.push_back(run("./check.sh", 0, 6)); // green since
+    evidence.checks = {{.command = "./check.sh"}};
     CHECK(lets_go("the report: it says exit 0, and #2 of `./check.sh` exits 1"));
 }
 

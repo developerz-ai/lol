@@ -31,9 +31,17 @@ front_of() {
   runs=${line#*(} runs=${runs%)*}
 }
 
-# $1 as the inside of a JSON string, in `json`.
+# $1 as the inside of a JSON string, in `json`: all of it, as a folder may be named with any sign.
 to_json() {
-  json=${1//\\/\\\\} json=${json//\"/\\\"} json=${json//$'\n'/\\n} json=${json//[[:cntrl:]]/ }
+  local i sign code
+  json=${1//\\/\\\\} json=${json//\"/\\\"}
+  [[ $json == *[[:cntrl:]]* ]] || return 0
+  for ((i = 1; i < 32; i++)); do
+    printf -v code '\\x%02x' "$i"
+    printf -v sign "$code"
+    printf -v code '\\u%04x' "$i"
+    json=${json//"$sign"/"$code"}
+  done
 }
 
 # For a script that stays: ends when its input does, or when the relay was not heard for five

@@ -107,8 +107,13 @@ void Repl::mark() {
 }
 
 std::string Repl::since() {
+    const auto seen = rows();
+    return child().out().substr(mark_) + "\n" + seen;
+}
+
+std::string Repl::rows() {
     look();
-    return child().out().substr(mark_) + "\n" + terminal_->seen().substr(seen_mark_);
+    return terminal_->seen().substr(seen_mark_);
 }
 
 bool Repl::shows(std::string_view text, std::chrono::milliseconds limit) {

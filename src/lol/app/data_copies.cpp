@@ -37,6 +37,12 @@ std::string new_name() {
     return std::format("{:%Y%m%d-%H%M%S}-{}-{}", now, ::getpid(), ++made);
 }
 
+// Before the name of a run's directory while nobody can tell yet whose it is, or while it goes.
+// Whoever makes room passes over it: a rename is what makes it a run's, or takes it from one. Both
+// take a moment, so one that is older was left by a lol that was killed.
+constexpr std::string_view kNobodys = ".";
+constexpr std::chrono::minutes kMoment{5};
+
 // In the directory of a run: the lol that works on it, which need not be the one that made the
 // copies, by its pid and when it started, as another program may have the pid by now. (A lol before
 // v1.11 wrote the pid alone.) A run that is over has none.
@@ -55,6 +61,26 @@ store::ProcessId owner_of(const fs::path& run) {
 
 bool still_runs(const fs::path& run) {
     return store::alive(owner_of(run));
+}
+
+// Makes the directory of a run, which says whose it is from the moment it has its name.
+std::expected<void, std::string> make_run(const fs::path& dir) {
+    const auto first = dir.parent_path() / (std::string(kNobodys) + dir.filename().string());
+    if (const auto error = config::create_private_dir(first)) {
+        return std::unexpected(error.message());
+    }
+    auto made = own(first);
+    std::error_code error;
+    if (made) {
+        fs::rename(first, dir, error);
+    }
+    if (error) {
+        made = std::unexpected(error.message());
+    }
+    if (!made) {
+        fs::remove_all(first, error);
+    }
+    return made;
 }
 
 // The directory that a run has under `under`, by one of its copies. nullopt: there is no copy, or
@@ -133,10 +159,8 @@ std::vector<DataCopy> copy_data(const fs::path& under,
     // Whose it is comes first, or another lol that makes room takes a large copy away half made.
     std::string no_place;
     if (std::ranges::any_of(out, [](const DataCopy& one) { return one.why_not.empty(); })) {
-        if (const auto error = config::create_private_dir(dir)) {
-            no_place = error.message();
-        } else if (const auto owned = own(dir); !owned) {
-            no_place = owned.error();
+        if (const auto made = make_run(dir); !made) {
+            no_place = made.error();
         }
     }
     for (auto& one : out) {
@@ -302,6 +326,7 @@ std::string copies_text(const std::vector<DataCopy>& told) {
 
 void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintmax_t most) {
     struct Run {
+        bool whole = true; // false: what a killed lol left of one
         fs::file_time_type at;
         fs::path dir;
         std::uintmax_t size = 0;
@@ -316,17 +341,28 @@ void prune_data_copies(const fs::path& under, fs::file_time_type now, std::uintm
         const auto at = fs::last_write_time(it->path(), gone);
         const auto size = size_below(it->path());
         all += size;
-        if (!gone && !still_runs(it->path())) {
-            ended.push_back({.at = at, .dir = it->path(), .size = size});
+        const bool nobodys = it->path().filename().native().starts_with(kNobodys);
+        if (!gone && !still_runs(it->path()) && (!nobodys || now - at > kMoment)) {
+            ended.push_back({.whole = !nobodys, .at = at, .dir = it->path(), .size = size});
         }
     }
-    std::ranges::sort(ended, {}, &Run::at);
+    std::ranges::sort(ended, {}, [](const Run& run) { return std::pair(run.whole, run.at); });
     for (const auto& run : ended) {
-        if (now - run.at <= kDataKept && all <= most) {
+        if (run.whole && now - run.at <= kDataKept && all <= most) {
             break;
         }
+        const auto going =
+            under / (std::string(kNobodys) + run.dir.filename().string()); // nobody's by now
         std::error_code gone;
-        fs::remove_all(run.dir, gone);
+        fs::rename(run.dir, going, gone);
+        if (gone) {
+            continue; // another lol was first
+        }
+        if (still_runs(going)) { // one went on with it since it was looked at
+            fs::rename(going, run.dir, gone);
+            continue;
+        }
+        fs::remove_all(going, gone);
         all -= run.size;
     }
 }

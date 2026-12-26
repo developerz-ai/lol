@@ -115,8 +115,9 @@ public:
     // The live rows, the title, the 10-minute pulse and what the prompt offers: called by the
     // ticker.
     void tick();
-    // Blocks the ticker until the next tick is due: 10 Hz while something moves, slow otherwise.
-    void wait_tick(const std::stop_token& stop);
+    // Blocks the ticker until the next tick is due: 10 Hz while something moves or the screen has
+    // something to paint (`owed`), slow otherwise.
+    void wait_tick(const std::stop_token& stop, bool owed);
 
 private:
     // Tells the prompt what it can offer: lol's commands with the words they know, those of files_,

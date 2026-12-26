@@ -154,6 +154,15 @@ describe("main's caches after a merge", () => {
     expect(await plan({ gh: { [runsOf('feat/x')]: undefined } })).toMatchObject({ build: true });
   });
 
+  // Failure first: with lint results alone to carry, no compiler's cache of main was filled.
+  test('lint results but no objects: they are carried, and main builds the objects', async () => {
+    const lint = artifacts('objects-tidy-1');
+    const p = await plan({ gh: { 'repos/o/r/actions/runs/11/artifacts?per_page=100': lint } });
+    expect(names(p.carry)).toEqual(['tidy@11']);
+    expect(p.build).toBe(true);
+    expect(p.why).toContain('no objects');
+  });
+
   // Failure first: objects of a commit that was pushed away, from a run that ended red, became main's.
   test('only a green run on a commit that was merged, from before the merge, has objects for main', async () => {
     const others = {

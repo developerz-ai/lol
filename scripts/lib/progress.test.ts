@@ -36,7 +36,8 @@ describe('on a terminal', () => {
   });
 
   test('a long line is cut before it wraps, and a compiler cannot colour the terminal', () => {
-    const { after } = step(40);
+    const { progress, after } = step(40);
+    using _ = progress;
     const line = after(3, `\x1b[31m[7/9] ${'x'.repeat(200)}\x1b[0m\n`) ?? '';
     expect(line.slice('\r\x1b[K'.length)).toHaveLength(39);
     expect(line).toContain('· [7/9] xxx');

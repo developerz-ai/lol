@@ -782,7 +782,7 @@ asio::awaitable<std::optional<TurnEnd>> Agent::compact_for_request(Why why) {
 
 asio::awaitable<void> Agent::begin_step() {
     co_await services_.tools.begin_step(spec_.name);
-    auto notes = std::exchange(old_news_, {});
+    std::vector<std::string> notes;
     if (const auto reminders = services_.tools.reminders(spec_.name); reminders && !cancelled_) {
         for (const auto& text : reminders->drain()) {
             notes.push_back(std::format("<lol-reminder>{}</lol-reminder>", text));
@@ -1499,13 +1499,14 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
                       : spec_.waits_for_commands ? Hold::all
                                                  : Hold::what_ends;
     std::vector<std::string> mail;
+    std::vector<std::string> later; // goes with the next request, whichever agent makes it
     for (bool again = true; again;) {
         mail = co_await wait_for_news(hold, Since::run);
         again = false;
         if (is_final_report(said) && std::ranges::all_of(mail, tells_of_a_stop)) {
             // Nothing to add to the report, and the whole context to send for it: it can wait.
             again = !mail.empty();
-            std::ranges::move(mail, std::back_inserter(old_news_));
+            std::ranges::move(mail, std::back_inserter(later));
             mail.clear();
         }
     }
@@ -1524,11 +1525,15 @@ asio::awaitable<std::optional<TurnEnd>> Agent::end_turn(std::string said, Report
     }
     asked_empty_ = false;
     report.add(std::move(said));
-    if (mail.empty()) {
+    const bool over = mail.empty();
+    std::ranges::move(mail, std::back_inserter(later));
+    if (!later.empty()) {
+        tell(history_, in_one(later));
+    }
+    if (over) {
         co_return TurnEnd{cancelled_ ? TurnEnd::Status::cancelled : TurnEnd::Status::end_turn,
                           report.text()};
     }
-    tell(history_, in_one(mail));
     co_return std::nullopt;
 }
 

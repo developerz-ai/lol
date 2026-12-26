@@ -63,11 +63,13 @@ public:
 
     [[nodiscard]] bool stopped() { return shows("\x1b]2;✗ lol"); }
 
-    // Only what comes from here on counts for shows() and since().
+    // Only what comes from here on counts for shows(), since() and rows().
     void mark();
 
     // The bytes, then the rows as each update left them.
     [[nodiscard]] std::string since();
+    // Those rows alone: each is whole, and in the order the user saw them.
+    [[nodiscard]] std::string rows();
 
     [[nodiscard]] const std::string& out() { return child().out(); }
 

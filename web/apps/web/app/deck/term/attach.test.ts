@@ -166,7 +166,8 @@ test('a shell that broke stays with its code; one that was left is over', () => 
     const it = stage();
     it.terminal.size(small);
     it.sinks[0]?.open();
-    if (typed !== '') it.terminal.type(typed);
+    // As somebody types: one key after the other.
+    for (const key of typed) it.terminal.type(key);
     if (pass) it.timers.at(-1)?.fn();
     it.sinks[0]?.end(undefined, code);
     return it.last();
@@ -178,6 +179,12 @@ test('a shell that broke stays with its code; one that was left is over', () => 
   // `exit` after a command that failed, and Ctrl-D: the code is not its own.
   expect(ends('exit\r', 127)).toEqual({ at: 'left' });
   expect(ends('\x04', 130)).toEqual({ at: 'left' });
+  // Killed by a server without memory, soon after Enter: only a word of leaving says it was meant.
+  expect(ends('make\r', 137)).toEqual(broke(137));
+  expect(ends('exit\rmake\r', 137)).toEqual(broke(137));
+  expect(ends('make\rexit\r', 137)).toEqual({ at: 'left' });
+  expect(ends('exit 137\r', 137)).toEqual({ at: 'left' });
+  expect(ends('\x04', 137)).toEqual({ at: 'left' });
   // Enter was long ago: that was the start of what broke.
   expect(ends('make\r', 137, true)).toEqual(broke(137));
   expect(ends('', 0)).toEqual({ at: 'left' });

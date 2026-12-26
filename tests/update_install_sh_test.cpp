@@ -957,11 +957,19 @@ TEST_CASE("install.sh finds out before the download that it cannot write", "[upd
     const Fixture f;
     std::filesystem::create_directories(f.bin);
     std::filesystem::permissions(f.bin.parent_path(), std::filesystem::perms::owner_all);
+    const auto theirs = f.bin / ".lol";
+    test::write_file(theirs, "", 0644);
+    std::filesystem::last_write_time(
+        theirs, std::filesystem::last_write_time(theirs) - std::chrono::hours{24});
+    const auto old = std::filesystem::last_write_time(theirs);
     const test::ReadOnlyDir locked{f.bin};
     CHECK(f.run("/usr/bin:/bin", {"LOL_SKIP_SIGNATURE=1"}) == 1);
     INFO(f.output());
     CHECK(f.output().contains(std::format("cannot write {}; fix: sudo chown", f.bin.string())));
     CHECK_FALSE(f.output().contains("downloading"));
+    // Asking why it cannot write touches no file that is there.
+    const bool untouched = std::filesystem::last_write_time(theirs) == old; // macOS cannot print it
+    CHECK(untouched);
 }
 
 TEST_CASE("install.sh ends on the line that makes lol run in this shell", "[update][slow]") {

@@ -231,8 +231,8 @@ private:
     static bool may_take(const Parsed& parsed, std::size_t at) {
         static constexpr std::array<std::string_view, 5> kDeletes{
             "rm", "unlink", "shred", "-delete", "eval"};
-        static constexpr std::array<std::string_view, 5> kReverts{
-            "checkout", "restore", "reset", "clean", "switch"};
+        static constexpr std::array<std::string_view, 7> kReverts{
+            "checkout", "restore", "reset", "clean", "switch", "read-tree", "checkout-index"};
         auto text = parsed.inside[at];
         for (const auto& word : parsed.commands[at]) {
             text += word + " ";
@@ -560,6 +560,12 @@ private:
             return whole_tree(*g, what, false);
         }
         if (g->sub == "checkout-index" && flag(g->args, 'f', "--force")) {
+            if (has(options(g->args), "--prefix") || has(options(g->args), "--temp")) {
+                return std::nullopt; // an export: it writes beside the tree
+            }
+            if (spliced || has(options(g->args), "--stdin")) {
+                return unseen(what);
+            }
             return flag(g->args, 'a', "--all") ? whole_tree(*g, what, false)
                                                : paths(*g, what, operands(g->args));
         }
@@ -1205,8 +1211,8 @@ private:
     };
 
     static Runs runs(std::span<const std::string> args) {
-        static constexpr std::array<std::string_view, 4> kTakes{
-            "checkout", "restore", "clean", "rm"};
+        static constexpr std::array<std::string_view, 5> kTakes{
+            "checkout", "restore", "clean", "rm", "checkout-index"};
         const Words all(args.begin(), args.end());
         Runs out{.words = Words(all.begin() + static_cast<std::ptrdiff_t>(command_index(all)),
                                 all.end())};

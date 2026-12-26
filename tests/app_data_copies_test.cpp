@@ -365,6 +365,51 @@ TEST_CASE("data copies: whose they are is noted before the first of them is made
     app.exec("COMMIT");
 }
 
+TEST_CASE("data copies: a lol that makes room takes none that another one makes just then",
+          "[app][concurrency]") {
+    // Before, it listed the new directory while nothing in it said whose it is, and deleted it when
+    // the copy was made.
+    const Rig r;
+    const std::jthread other([&r](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            prune_data_copies(r.kept, fs::file_time_type::clock::now(), 0);
+        }
+    });
+    int gone = 0;
+    for (int run = 0; run < 100; ++run) {
+        const auto copies = copy_data(r.kept, r.root, {"instance/app.sqlite"});
+        gone += fs::exists(copies.at(0).copy) ? 0 : 1;
+        (void)settle(r.kept, copies, {}, true);
+    }
+    CHECK(gone == 0);
+}
+
+TEST_CASE("data copies: what a lol killed while it made room left goes before anybody's copy",
+          "[app]") {
+    // Before, it counted towards the cap for seven days, and good copies went in its place.
+    const Rig r;
+    const auto now = fs::file_time_type::clock::now();
+    const auto size = fs::file_size(r.file) + 32; // and whose it is
+    const auto good = r.old_copy(3);
+    const auto run = r.old_copy(2)[0].copy.parent_path().parent_path();
+    const auto left = r.kept / ("." + run.filename().string());
+    fs::rename(run, left);
+    const auto making = r.kept / ".20261226-100000-999999999-9"; // it says whose it is in a moment
+    fs::create_directories(making);
+    SECTION("they are over the cap") {
+        prune_data_copies(r.kept, now, size);
+    }
+    SECTION("there is room for all") {
+        prune_data_copies(r.kept, now, 9 * size);
+    }
+    CHECK_FALSE(fs::exists(left));
+    CHECK(fs::exists(good[0].copy));
+    CHECK(fs::exists(making));
+    prune_data_copies(r.kept, now + 10min, 9 * size);
+    CHECK_FALSE(fs::exists(making));
+    CHECK(fs::exists(good[0].copy));
+}
+
 TEST_CASE("data copies: a process that has the pid of a lol that is gone keeps nothing", "[app]") {
     const Rig r;
     const auto now = fs::file_time_type::clock::now();

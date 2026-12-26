@@ -2,6 +2,7 @@
 
 #include "lol/agent/history.hpp"
 #include "lol/app/redact.hpp"
+#include "lol/tools/walk.hpp"
 
 #include <boost/json/array.hpp>
 #include <boost/json/object.hpp>
@@ -168,6 +169,17 @@ std::optional<std::vector<ui::Pastes::Piece>> typed_from_json(std::string_view j
         out.push_back({.text = std::string{text->get_string()}, .pasted = typed == nullptr});
     }
     return out;
+}
+
+std::filesystem::path typed_repo(const std::filesystem::path& checkout) {
+    const auto at = checkout.native().find("/.claude/worktrees/");
+    if (at == std::string::npos) {
+        return checkout;
+    }
+    std::filesystem::path outer = checkout.native().substr(0, at);
+    const auto linked = tools::search::git_dir(checkout).lexically_normal().parent_path();
+    return linked == (tools::search::git_dir(outer) / "worktrees").lexically_normal() ? outer
+                                                                                      : checkout;
 }
 
 store::Tokens tokens_of(const provider::Usage& u) {

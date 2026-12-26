@@ -87,8 +87,8 @@ struct Process {
 [[nodiscard]] std::map<pid_t, Process> processes();
 
 // Those of them in the group `pgid`; and those that still run in the session `leader` leads: macOS
-// does not say which session a zombie was in. Some thirty times cheaper, as the others are asked
-// only for their number.
+// does not say which session a zombie was in. On Linux some thirty times cheaper, as the others are
+// asked only for their number; macOS reads every process for a session.
 [[nodiscard]] std::map<pid_t, Process> group_of(pid_t pgid);
 [[nodiscard]] std::map<pid_t, Process> session_of(pid_t leader);
 

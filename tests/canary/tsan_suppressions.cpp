@@ -16,7 +16,8 @@ extern "C" const char* __tsan_default_suppressions() { // NOLINT(bugprone-reserv
     // No upstream issue: the cause is our uninstrumented build, and one built with TSan needs no
     // line here. It also hides a table freed during a lookup: OpenSSL frees it only at exit, so
     // join every thread that hashes or uses TLS before that.
-    // match_key is its memcmp: a function of its own at the triplets' -Os (ci/triplets).
+    // match_key is its memcmp, static in that file: a function of its own at the triplets' -Os
+    // (ci/triplets).
     return "race:^ossl_ht_get$\n"
            "race:^match_key$\n";
 }

@@ -477,7 +477,8 @@ jobs:
             --jq '.[] | select(.isDraft | not) | .tagName' > "$RUNNER_TEMP/published"
           git tag -l | grep -vxF -e "$GITHUB_REF_NAME" -f "$RUNNER_TEMP/published" | xargs -r -d '\n' git tag -d --
           sh ci/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
-          # Not the latest yet: nobody is given it before `verify` (major).
+          # Not the latest yet: before `verify` only who asks for it takes it, by its version or with
+          # `lol update --pre`, which is how `verify` does (major).
           case "$GITHUB_REF_NAME" in *-*) as=--prerelease ;; *) as=--latest=false ;; esac
           # gh uploads to a draft and publishes that: no release without all its files.
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
@@ -555,10 +556,14 @@ jobs:
 
   # Once it installs everywhere, a full release is what people get: `latest` for install.sh and
   # `lol update`, the branch v1 for developerz-ai/lol@v1 (docs/decisions/023-github-action.md). v1
-  # first: git refuses to move it back, so a tag of an older commit never becomes the latest.
+  # first: git refuses to move it back, so a tag of an older commit never becomes the latest. One tag
+  # at a time: between the two steps of one no other moves either.
   major:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     needs: [verify, verify-macos]
+    concurrency:
+      group: release-major
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

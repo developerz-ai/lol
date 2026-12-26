@@ -160,9 +160,10 @@ std::string_view past(std::string_view text, std::string_view marks) {
     return text.substr(std::min(text.find_first_not_of(marks), text.size()));
 }
 
-// `- **Deferred**: x` → `Deferred**: x`, `1. the docs` → `the docs`, `## Next` → `Next`; not `#12`.
+// `- **Deferred**: x` and the table's `| **Deferred**: x` → `Deferred**: x`, `1. the docs` → `the
+// docs`, `## Next` → `Next`; not `#12`.
 std::string_view past_bullet(std::string_view line) {
-    constexpr std::string_view kMarks = " \t\r*_->";
+    constexpr std::string_view kMarks = " \t\r*_->|";
     line = past(line, kMarks);
     if (line.starts_with("•")) {
         line = past(line.substr(std::string_view{"•"}.size()), kMarks);
@@ -238,7 +239,7 @@ std::vector<Sentence> read(std::string_view text) {
                     break;
                 }
             }
-            says = says.substr(0, says.find_last_not_of(" \t\r.*_") + 1);
+            says = says.substr(0, says.find_last_not_of(" \t\r.*_|") + 1);
             if (std::exchange(goes_on, false) && !out.empty() && !out.back().says.empty()) {
                 out.back().says += std::format(" {}", says);
             } else {
@@ -309,8 +310,7 @@ constexpr std::array<OwedLine, 3> kOwed{
       "; "},
      {Owed::Kind::variable, "Also named earlier in the run", ", "}}};
 
-// What the user must not miss of a report: each thing deferred, and each warning.
-std::vector<Owed> owed_in(std::string_view text) {
+bool warns(std::string_view sentence) {
     constexpr std::array<std::string_view, 16> kWarns{"warning",
                                                       "⚠",
                                                       "caution",
@@ -327,22 +327,33 @@ std::vector<Owed> owed_in(std::string_view text) {
                                                       "do not",
                                                       "don't",
                                                       "make sure"};
-    std::vector<Owed> out;
+    return starts_with_any(folded(sentence), kWarns);
+}
+
+// A text, and what the user must not miss of it: each thing deferred, and each warning.
+struct Told {
+    std::vector<Sentence> sentences{};
+    std::vector<Owed> owed{};
+};
+
+Told told_by(std::string_view text) {
+    Told out{.sentences = read(text)};
     std::string_view section;
     bool below = false; // a `Warning:` that has its line to itself
-    for (const auto& sentence : read(text)) {
+    for (const auto& sentence : out.sentences) {
         below = below && sentence.section == section;
         section = sentence.section;
-        const bool warns = starts_with_any(folded(sentence.says), kWarns);
-        if (warns && sentence.says.ends_with(':')) {
+        const bool warning = warns(sentence.says);
+        if (warning && sentence.says.ends_with(':')) {
             below = true;
             continue;
         }
-        const bool deferred = section == "Deferred" && !warns;
+        const bool deferred = section == "Deferred" && !warning;
         const auto what = deferred ? put_off(sentence.says) : std::string_view(sentence.says);
-        if (!what.empty() && (deferred || warns || below)) {
-            out.push_back({.kind = warns || below ? Owed::Kind::warned : Owed::Kind::deferred,
-                           .what = whole_marks(what)});
+        if (!what.empty() && (deferred || warning || below)) {
+            out.owed.push_back(
+                {.kind = warning || below ? Owed::Kind::warned : Owed::Kind::deferred,
+                 .what = whole_marks(what)});
         }
     }
     return out;
@@ -398,27 +409,43 @@ std::set<std::string> thing(const Owed& owed) {
     return first.size() > 1 ? first : meaning(what);
 }
 
-// Whether `text` speaks of it: a sentence with four of five of its words. Not one under `Verified`,
-// where a test of something else has the same words; and one word alone is no more than a mention,
-// but where the text defers it, too. What is wrongly not found costs a line, which claims nothing;
-// what is wrongly found would be lost.
-bool speaks_of(const std::vector<Sentence>& text, const Owed& owed) {
+// Four of five of `words` are in `text`.
+bool has(const std::set<std::string>& words, std::string_view text) {
+    const auto told = meaning(text);
+    const auto shared = std::ranges::count_if(words, [&](const auto& word) {
+        return std::ranges::any_of(told, [&](const auto& t) { return same_word(word, t); });
+    });
+    return !words.empty() && static_cast<std::size_t>(shared) * 5 >= words.size() * 4;
+}
+
+bool says_no(std::string_view text) {
+    const auto words = std::format(" {} ", folded(text));
+    return words.contains(" not ") || words.contains("n't ") || words.contains(" never ") ||
+           words.contains(" no ");
+}
+
+// Whether a later text speaks of it: in one sentence. Not in one under `Verified`, where a test of
+// something else has the same words; one word alone is no more than a mention, but where the text
+// defers it, too. A warning goes only for a warning of the same: the advice it warns against has
+// its words as well. What is wrongly not found costs a line, which claims nothing; what is wrongly
+// found would be lost.
+bool speaks_of(const Told& later, const Owed& owed) {
     if (owed.kind == Owed::Kind::variable) {
-        return std::ranges::any_of(text,
+        return std::ranges::any_of(later.sentences,
                                    [&](const Sentence& s) { return names(s.says, owed.what); });
     }
     const auto words = thing(owed);
-    return !words.empty() && std::ranges::any_of(text, [&](const Sentence& sentence) {
-        if (sentence.section == "Verified" ||
-            (words.size() == 1 && sentence.section != "Deferred")) {
-            return false;
-        }
-        const auto told =
-            meaning(std::format("{}{}", sentence.section == "PRs" ? "PR " : "", sentence.says));
-        const auto shared = std::ranges::count_if(words, [&](const auto& word) {
-            return std::ranges::any_of(told, [&](const auto& t) { return same_word(word, t); });
+    if (owed.kind == Owed::Kind::warned) {
+        return std::ranges::any_of(later.owed, [&](const Owed& now) {
+            return now.kind == owed.kind && says_no(now.what) == says_no(owed.what) &&
+                   has(words, now.what);
         });
-        return static_cast<std::size_t>(shared) * 5 >= words.size() * 4;
+    }
+    return std::ranges::any_of(later.sentences, [&](const Sentence& sentence) {
+        return sentence.section != "Verified" &&
+               (words.size() > 1 || sentence.section == "Deferred") &&
+               has(words,
+                   std::format("{}{}", sentence.section == "PRs" ? "PR " : "", sentence.says));
     });
 }
 
@@ -495,7 +522,7 @@ void Report::add(std::string said) {
     }
     const bool report = is_final_report(said);
     last_ = said;
-    const auto tells = read(said);
+    const auto tells = told_by(said);
     bool replaced = false;
     // An answer is one to what was said last; a report may be of the whole run.
     const auto last = report || parts_.empty() ? parts_.end() : std::next(parts_.begin());
@@ -504,13 +531,13 @@ void Report::add(std::string said) {
             return false;
         }
         replaced = true;
-        const auto since = read(part.since);
-        for (auto& owed : owed_in(part.said)) {
+        auto since = told_by(part.since);
+        for (auto& owed : told_by(part.said).owed) {
             if (!speaks_of(since, owed)) {
                 owed_.push_back(std::move(owed));
             }
         }
-        std::ranges::move(owed_in(part.since), std::back_inserter(owed_));
+        std::ranges::move(since.owed, std::back_inserter(owed_));
         if (report) { // one may be to set; PRs have a row of lol's own
             const auto old = part.said + part.since;
             for (const auto name : left_out(said, old) | std::views::filter(variable)) {

@@ -569,6 +569,23 @@ TEST_CASE("app checks: the judge gets each call by its whole line, with the wors
     CHECK(facts[1].detail == "a, b, c and 1 more");
     CHECK(facts[2].tree == Tree::unknown);
     CHECK(facts[2].detail == "a changed meanwhile");
+    // One that the run broke is not forgotten for another of the line, whichever comes first.
+    const auto red = [](Still still, bool broken) {
+        return CheckList::Check{
+            .command = "make",
+            .line = "make a; make b",
+            .exit = 2,
+            .standing = {.still = still, .files = {"a"}, .broken_here = broken}};
+    };
+    const std::vector<CheckList::Check> broken_first{red(Still::changed, true),
+                                                     red(Still::changed, false)};
+    CHECK(for_judge(broken_first).at(0).broken_here);
+    const std::vector<CheckList::Check> broken_last{red(Still::unknown, false),
+                                                    red(Still::changed, true)};
+    CHECK(for_judge(broken_last).at(0).broken_here);
+    const std::vector<CheckList::Check> neither{red(Still::changed, false),
+                                                red(Still::unknown, false)};
+    CHECK_FALSE(for_judge(neither).at(0).broken_here);
 }
 
 namespace {

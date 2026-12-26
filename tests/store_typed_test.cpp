@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -47,19 +49,46 @@ TEST_CASE("typed: the lines of a repository, newest first, each once", "[store]"
     REQUIRE(typed::add(db, second, "/r", "b"));
     REQUIRE(typed::add(db, other, "/r2", "elsewhere"));
     REQUIRE(typed::add(db, first, "/r", "a"));
-    const auto mine = typed::add(db, tree, "/r/.claude/worktrees/fix", "c");
+    const auto mine = typed::add(db, tree, "/r", "c");
     REQUIRE(mine);
     CHECK(typed::lines(db, "/r").value() == V{"c", "a", "b"});
-    // `lol -w` works in the same repository.
-    CHECK(typed::lines(db, "/r/.claude/worktrees/new").value() == V{"c", "a", "b"});
     CHECK(typed::lines(db, "/r2").value() == V{"elsewhere"});
     CHECK(typed::lines(db, "/r3").value().empty());
-    // This process has its own lines already.
-    CHECK(typed::lines(db, "/r", *mine).value() == V{"a", "b"});
+    // A process has its own lines already, and only those: another window's may be newer.
+    REQUIRE(typed::add(db, second, "/r", "d"));
+    CHECK(typed::lines(db, "/r", std::array{*mine}).value() == V{"d", "a", "b"});
 
     // A line goes with its session.
     REQUIRE(sessions::remove(db, first));
-    CHECK(typed::lines(db, "/r").value() == V{"c", "b"});
+    CHECK(typed::lines(db, "/r").value() == V{"d", "c", "b"});
+}
+
+TEST_CASE("typed: large pastes do not hide the short line before them", "[store]") {
+    const TempDir dir;
+    auto db = Db::open(dir.path() / "lol.db").value();
+    const auto id = session_in(db, "/r");
+    const auto paste = [](char c) { return std::string(std::size_t{200} << 10U, c); };
+    REQUIRE(typed::add(db, id, "/r", "/status"));
+    SECTION("the same one again and again") {
+        for (int i = 0; i < 22; ++i) {
+            REQUIRE(typed::add(db, id, "/r", paste('x')));
+        }
+        CHECK(typed::lines(db, "/r").value() == V{paste('x'), "/status"});
+    }
+    SECTION("more of them than there is room for") {
+        for (char c = 'a'; c < 'a' + 22; ++c) {
+            REQUIRE(typed::add(db, id, "/r", paste(c)));
+        }
+        const auto lines = typed::lines(db, "/r").value();
+        CHECK(lines.size() == typed::kBytes / paste('x').size() + 1);
+        CHECK(lines.back() == "/status");
+    }
+    SECTION("only so much is read to find it") {
+        for (std::size_t i = 0; i < typed::kRead / paste('x').size() + 1; ++i) {
+            REQUIRE(typed::add(db, id, "/r", paste('x')));
+        }
+        CHECK(typed::lines(db, "/r").value() == V{paste('x')});
+    }
 }
 
 TEST_CASE("typed: only as many lines, and as much text, as the prompt takes", "[store]") {

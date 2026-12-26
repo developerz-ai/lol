@@ -220,10 +220,12 @@ export function landing(template: string, status: string, values: Record<string,
 // The notes of a release without their section on installing, which ends each of them.
 export function withoutInstall(md: string): string {
   let level = 0; // of the heading that is being left out, with what stands under it
-  let code = false;
+  let fence = ""; // the marks that opened the code we are in: as many of the same close it
   const kept = md.split("\n").filter((line) => {
-    if (/^\s*```/.test(line)) code = !code;
-    const heading = code ? null : line.match(/^(#+) +(.*?)\s*$/);
+    const [, marks = "", info = ""] = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/) ?? [];
+    if (fence === "") fence = marks[0] === "`" && info.includes("`") ? "" : marks;
+    else if (marks.startsWith(fence) && info.trim() === "") fence = "";
+    const heading = fence !== "" ? null : line.match(/^(#+) +(.*?)\s*$/);
     if (heading && (level === 0 || (heading[1] as string).length <= level)) level = heading[2] === "Install" ? (heading[1] as string).length : 0;
     return level === 0;
   });

@@ -1063,8 +1063,16 @@ void down(Rig& r, int calls) {
     }
 }
 
-std::chrono::milliseconds slept(const Rig& r) {
-    return std::ranges::fold_left(r.clock.sleeps, std::chrono::milliseconds{0}, std::plus{});
+std::chrono::milliseconds slept(const auto& rig) {
+    return std::ranges::fold_left(rig.clock.sleeps, std::chrono::milliseconds{0}, std::plus{});
+}
+
+// A gateway whose accounts all cool down, which says so in the body alone.
+net::Response cooling(std::string_view seconds) {
+    return response(503,
+                    std::format(R"({{"error":{{"type":"overloaded_error","message":"cooling down",)"
+                                R"("router":{{"retryable":true,"retry_after_s":{}}}}}}})",
+                                seconds));
 }
 
 } // namespace
@@ -1094,6 +1102,24 @@ TEST_CASE("hub: a server that says when it is back is not asked before, nor left
     REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
     CHECK(slept(r) == waited);
     CHECK(r.seen.events() == std::vector<std::string>{"wait openrouter 503", "over openrouter 1"});
+}
+
+TEST_CASE("hub: a gateway is asked when it says, after an hour at the latest", "[app][provider]") {
+    // Failure first: a pool that cools for five hours was five hours of sleep, and in a new run it
+    // was taken for a typo in the URL.
+    using std::chrono::seconds;
+    const auto [told, waited] = GENERATE(table<const char*, seconds>(
+        {{"240", seconds{240}}, {"18000", seconds{3600}}, {"9000000000000000", seconds{3600}}}));
+    const bool worked_before = GENERATE(true, false);
+    CAPTURE(told, worked_before);
+    Rig r;
+    auto hub = r.hub(false);
+    if (worked_before) {
+        REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    }
+    r.net.script.emplace_back(cooling(told));
+    REQUIRE(ask(hub, "openrouter/z-ai/glm-5.3").has_value());
+    CHECK(slept(r) == waited);
 }
 
 TEST_CASE(
@@ -2087,6 +2113,22 @@ TEST_CASE("failover: a run its fallback has carried waits out an outage of that 
     const auto reply = ask(hub, "dead/z-ai/glm-5.3");
     REQUIRE(reply.has_value());
     CHECK(reply->provider == "openrouter");
+}
+
+TEST_CASE("failover: a gateway that cools down does not hold up a model that is back sooner",
+          "[app][provider][failover]") {
+    // Failure first: the time in the gateway's body outlasted the shorter one of the other's
+    // header.
+    FailoverRig r;
+    auto hub =
+        r.hub({{.ref = "openrouter/z-ai/glm-5.3", .then = {"openrouter/anthropic/claude-test"}}});
+    r.router.script.emplace_back(cooling("240"));
+    r.router.script.emplace_back(response(429, "slow down", {{"retry-after", "62"}}));
+    r.router.script.emplace_back(cooling("178")); // asked first again; then the other answers
+    const auto reply = ask(hub, "openrouter/z-ai/glm-5.3");
+    REQUIRE(reply.has_value());
+    CHECK(reply->model == "anthropic/claude-test");
+    CHECK(slept(r) == std::chrono::seconds{62});
 }
 
 TEST_CASE("failover: a host that answered before is retried, then the router fails over",

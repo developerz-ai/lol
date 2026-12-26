@@ -24,6 +24,7 @@ export const frontOf = async <T extends { readonly port: number }>(
     socket.on('data', (bytes) => stands || other.write(bytes));
     other.on('data', (bytes) => stands || socket.write(bytes));
     for (const each of [socket, other]) each.on('error', () => undefined);
+    other.on('close', () => others.delete(other));
     socket.on('close', () => {
       open.delete(socket);
       other.destroy();

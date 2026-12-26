@@ -799,11 +799,11 @@ TEST_CASE("e2e: Ctrl-C ends a REPL whose start waits for a git that hangs, and t
     auto repl = r.world.start(r.repo.root(), {"-m", kModel}, true);
     REQUIRE(repl.has_value());
     REQUIRE(appears(hanging));
-    // The prompt may stand by now, where the first one only clears the line.
+    // The prompt may stand by now: there it takes a second press within 2 s.
     std::optional<Exit> ended;
-    for (int key = 0; key < 3 && !ended; ++key) {
+    for (int key = 0; key < 10 && !ended; ++key) {
         REQUIRE(repl->write("\x03"));
-        ended = repl->wait(std::chrono::seconds{2});
+        ended = repl->wait(std::chrono::milliseconds{500});
     }
     REQUIRE(ended.has_value());
     CHECK(age(hanging) < kPrompt);
@@ -1367,12 +1367,11 @@ TEST_CASE("e2e: the `!command` keys of several providers are run side by side at
     // Three commands, not one: the same command runs once for all who ask.
     for (const auto* name : {"slow-a", "slow-b", "slow-c"}) {
         config << std::format("[{0}]\nurl = \"{1}\"\n"
-                              "key = \"!cd '{2}' && touch {0} && for i in $(seq 400); do "
+                              "key = \"!cd ~/met && touch {0} && for i in $(seq 400); do "
                               "[ -e slow-a ] && [ -e slow-b ] && [ -e slow-c ] && echo {0} && "
                               "exit; sleep 0.05; done; touch alone\"\n\n",
                               name,
-                              r.provider->base_url(),
-                              met.string());
+                              r.provider->base_url());
     }
     config.close();
     const auto ran = r.world.run(r.repo.root(), {"-p", "say ok"});

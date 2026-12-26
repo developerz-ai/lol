@@ -636,7 +636,8 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
   };
 
   /**
-   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run.
+   * ci: main's ci.yml run of the commit; published: gh api's answer; musl: its release.yml run;
+   * others: the releases there are, a draft with a "(draft)" behind it, null when gh fails.
    * The fake gh answers as the real one does: the --json fields only, through the --jq filter.
    */
   async function preflight(
@@ -644,10 +645,13 @@ describe('ci/release-preflight.sh grades the tag before anything is built (CI15)
     ci: string,
     published: 'no' | 'yes' | 'error',
     musl = '7 completed success',
+    others: readonly string[] | null = ['v1.1.0', 'v0.9.0'],
   ) {
+    const list = others?.map((o) => ({ tag_name: o.split(' ')[0], draft: o.endsWith('(draft)') }));
     const api = { no: 'echo "HTTP 404: Not Found" >&2; exit 1', yes: 'echo "{}"', error: 'exit 1' };
     const f = fakes({
       gh: `case "$1 $2" in
+  "api repos/o/r/releases?per_page=100") ${list ? `printf '%s' '${JSON.stringify(list)}' | jq -r "$4"` : 'exit 1'} ;;
   "run list") case "$*" in *release.yml*) runs='${runs(musl)}' ;; *) runs='${runs(ci)}' ;; esac
     while [ $# -gt 0 ]; do
       case "$1" in --json) fields=$2 ;; --jq) filter=$2 ;; esac
@@ -669,6 +673,7 @@ esac`,
     await git('init', '-q', '-b', 'main');
     await git('commit', '-q', '--allow-empty', '-m', 'one');
     await git('tag', '-a', 'v1.2.0', '-m', 'v1.2.0');
+    await git('tag', '-a', 'v1.4.0-rc.2', '-m', 'v1.4.0-rc.2');
     await git('tag', 'v1.2.1'); // lightweight
     await git('tag', '-a', 'v1.2', '-m', 'bad version');
     await git('checkout', '-q', '-b', 'side');
@@ -706,6 +711,35 @@ esac`,
       });
       expect(r.stderr).toContain(reason);
     }
+  });
+
+  // Failure first: with v1.13.0-rc.1 out, v1.12.0 was published, then its `verify` updated to the rc.
+  test('a version below a published one is refused: `lol update --pre` would take that one', async () => {
+    const graded = async (tag: string, others: readonly string[] | null) =>
+      preflight(tag, '6 completed success', 'no', undefined, others);
+    for (const [tag, others] of [
+      ['v1.2.0', []], // the first one
+      ['v1.2.0', ['v1.2.0-rc.10', 'v1.1.9', 'v0.40.0', 'v3.0.0 (draft)']],
+      ['v1.4.0-rc.2', ['v1.4.0-rc.1', 'v1.4.0-alpha.7', 'v1.3.0']],
+    ] as const)
+      expect({ tag, others, code: (await graded(tag, others)).code }).toEqual({
+        tag,
+        others,
+        code: 0,
+      });
+    for (const [tag, newer] of [
+      ['v1.2.0', 'v1.10.0'], // by number, not by letter
+      ['v1.2.0', 'v1.2.1-rc.1'],
+      ['v1.4.0-rc.2', 'v1.4.0-rc.10'],
+      ['v1.4.0-rc.2', 'v1.4.0'],
+    ] as const) {
+      const r = await graded(tag, ['v1.1.0', newer, 'v0.9.0']);
+      expect({ tag, newer, code: r.code }).toEqual({ tag, newer, code: 1 });
+      expect(r.stderr).toContain(`${newer} is published and newer`);
+    }
+    const unknown = await graded('v1.2.0', null);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain('cannot list the releases');
   });
 
   test("main's own release build of the commit comes first: its objects make the tag's build short", async () => {
@@ -830,6 +864,11 @@ esac`,
 
     const major = jobBody(release, 'major');
     expect(major).toContain('needs: [verify, verify-macos]');
+    // Two tags at once: one moves v1 and the latest, then the other; never one between the two steps
+    // of the other. The older one that comes second is refused by git (ci/release-major.sh).
+    expect(major).toMatch(
+      /\n {4}concurrency:\n {6}group: release-major\n {6}cancel-in-progress: false\n/,
+    );
     expect(major.indexOf('ci/release-major.sh')).toBeLessThan(major.indexOf('--latest'));
     expect(major).toContain(
       'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest',

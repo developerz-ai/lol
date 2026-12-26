@@ -6,7 +6,7 @@ import { problemIn, refuse } from '../../problem';
 import { afterMark, BOOT, ptyCommand, scriptBytes } from './command';
 import { connect, type Failure, type Opened } from './connect';
 import { type Gate, gate as theGate } from './gate';
-import { type ChannelOptions, LATE, OFFLINE, OPEN_WITHIN_MS, Trunk } from './trunk';
+import { type ChannelOptions, LATE, OFFLINE, OPEN_WITHIN_MS, Trunk, within } from './trunk';
 
 /** Seconds between tries after a loss. The last one goes on. */
 const PAUSES = [1, 2, 5, 10, 20, 30, 60, 120, 300];
@@ -109,6 +109,8 @@ export class Line {
   readonly #timeoutMs: number | undefined;
   /** The first one is the line; the rest are spare, for more channels. */
   #trunks: Trunk[] = [];
+  /** Each for one script alone. */
+  readonly #alone = new Set<Trunk>();
   #spare: Promise<void> | null = null;
   #retry: ReturnType<typeof setTimeout> | undefined;
   #still: ReturnType<typeof setInterval> | undefined;
@@ -159,7 +161,7 @@ export class Line {
     const trunks = this.#trunks;
     this.#trunks = [];
     this.#leashed.clear();
-    for (const trunk of trunks) trunk.hangUp();
+    for (const trunk of [...trunks, ...this.#alone]) trunk.hangUp();
   }
 
   async #dial(given: OpenWith = {}): Promise<{ opened: Opened } | { failure: Failure }> {
@@ -286,25 +288,29 @@ export class Line {
   async runAnew(script: string, options: RunOptions = {}): Promise<Ran> {
     if (!this.up) throw OFFLINE();
     const trunk = new Trunk(await this.#another(), false);
+    this.#alone.add(trunk);
     try {
       const open = async (how: ChannelOptions) =>
         (await trunk.channel(BOOT, how)) ?? Promise.reject(OFFLINE());
       return await this.#run(script, options, open);
     } finally {
+      this.#alone.delete(trunk);
       trunk.hangUp();
     }
   }
 
   /** A channel for `command`, on a connection that has room for it. */
   async #channel(command: string, options: ChannelOptions = {}): Promise<ClientChannel> {
+    const until = performance.now() + (options.timeoutMs ?? OPEN_WITHIN_MS);
     for (;;) {
       if (!this.up) throw OFFLINE();
+      const timeoutMs = until - performance.now();
       const trunk = this.#trunks.find((each) => each.hasRoom(command));
       if (trunk !== undefined) {
-        const channel = await trunk.channel(command, options);
+        const channel = await trunk.channel(command, { ...options, timeoutMs });
         if (channel !== null) return channel;
       } else if (this.#trunks.length < MAX_TRUNKS) {
-        await this.#widen();
+        await within(timeoutMs, this.#widen());
       } else {
         throw refuse('busy', 'Too much is open on this server at once. Close a terminal first.');
       }

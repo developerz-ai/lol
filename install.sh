@@ -248,7 +248,7 @@ target=$(trusted_dir "$install_dir") ||
 [ -w "$target" ] || {
     fix="run this as root"
     ! in_home "$target" || fix="sudo chown $uid $(word "$target") && chmod u+w $(word "$target")"
-    case $(LC_ALL=C touch "$target/.lol" 2>&1) in
+    case $(LC_ALL=C touch "$target/.lol.$$" 2>&1) in # a name of its own: it changes no file
     *ead-only*) die "cannot write $target: its file system is read-only; fix: $elsewhere" ;;
     esac
     die "cannot write $target; fix: $fix, or $elsewhere"

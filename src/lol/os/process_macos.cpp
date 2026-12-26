@@ -356,7 +356,10 @@ std::map<pid_t, Process> processes() {
 }
 
 std::map<pid_t, Process> group_of(pid_t pgid) {
-    return told_by(records(KERN_PROC_PGRP, pgid));
+    auto out = told_by(records(KERN_PROC_PGRP, pgid));
+    // The kernel picks them first and fills in their records after: one may have left in between.
+    std::erase_if(out, [pgid](const auto& p) { return p.second.pgrp != pgid && !p.second.zombie; });
+    return out;
 }
 
 std::map<pid_t, Process> session_of(pid_t leader) {

@@ -157,6 +157,8 @@ TEST_CASE("report: what was deferred or warned of is never lost", "[agent][run]"
           Pair{"Deferred:\n- **macOS**: no runner\n- src/**/x: a **slow** one",
                std::format("{}macOS: no runner; src/**/x: a **slow** one", kDeferred)},
           Pair{"Deferred: #13", std::format("{}#13", kDeferred)},
+          Pair{"| **Deferred:** | PDF export |\n| **Next:** | nothing |",
+               std::format("{}PDF export", kDeferred)},
           Pair{"Deferred: the docs\n**Warning:** restart the workers",
                std::format(
                    "{}the docs{}Warning: restart the workers", kDeferred, kWarned.substr(1))},
@@ -217,6 +219,23 @@ TEST_CASE("report: what a later one speaks of is not told again as deferred", "[
         left(with("Deferred: docs"), with("Assumed: the docs are in English")).ends_with(": docs"));
     CHECK(left(with("Deferred: Linux, macOS and Windows builds"), with("Assumed: Linux on x64"))
               .ends_with(": Linux, macOS and Windows builds"));
+}
+
+TEST_CASE("report: a warning goes only for one that says it again", "[agent][run]") {
+    // Seen by a reviewer: the advice it warned against took it away, being of the same words.
+    const auto first = with("Deferred: none\nWarning: Do not restart the workers");
+    for (const std::string_view then : {"Deferred: none\nNext: restart the workers",
+                                        "Deferred: none\nWarning: restart the workers",
+                                        "Assumed: the workers do not restart"}) {
+        CAPTURE(then);
+        CHECK(left(first, with(then)) ==
+              std::format("{}Warning: Do not restart the workers", kWarned));
+    }
+    for (const std::string_view then :
+         {"Do not restart the workers yet.", "**Warning:**\ndon't restart the workers"}) {
+        CAPTURE(then);
+        CHECK(left(first, with(then)).empty());
+    }
 }
 
 TEST_CASE("report: one that goes on with another's text keeps lol's word out of what is said",
