@@ -4,26 +4,28 @@ status: in_progress
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats"
 owner: developerz-ai
-percent: 90
-current_focus: "stopped by a usage limit on 2026-12-26 at 03:16: all rows are built, seven reviews ran, most of what they found is mended; draft PR 177 holds the tree"
+percent: 96
+current_focus: "all rows built, reviewed twice and mended; PR 177 waits for its review, then rc.1 and v1.11.0"
 slices:
-  - { file: overview.md, status: in_progress, percent: 90 }
+  - { file: overview.md, status: in_progress, percent: 96 }
 prs:
   - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: draft }
 evidence:
-  - "snapshot 8 (151eef42, ci run 51862747935): the web gate, all tidy legs, clang-19-e2e and the bench are green; macOS 3,794 of 3,795"
-  - "local, 2026-12-26 00:00: 480 of 480 end-to-end cases and every unit case (about 3,860) in shards on the shared build"
-  - "musl x86_64 15.61 MiB (v1.10.0: 16.95), release run 51835496564; first token 5.56 ms (7.28), idle 12.15 MiB (13.09)"
+  - "local, 2026-12-26 05:08: every unit and end-to-end case in 14 shards on the shared build, none red"
+  - "macOS: every unit case green on ec72286e (ci run 51891915209)"
+  - "musl x86_64 15.77 MiB (v1.10.0: 16.95), release run 51882812599; first token 5.56 ms (7.28), idle 12.15 MiB (13.09); peak of a first start 54 to 57 MiB (74 to 92)"
   - "a line typed one minute later into a long conversation: input price $0.0591 at $5/M (v1.10.0: $0.5210); 200 mixed steps: 24 % fewer input units"
-  - "guard fuzz, 6,000 lines, seed 80001: 0 lost (v1.10.0: 13), 87 needless stops (115)"
-  - "issue 166: the macOS test waited while nobody read lol's terminal; the old helper is red with a 5 kB terminal, the new one green; a Mac has not run it yet"
+  - "guard fuzz: 6,000 lines of seed 80001, 0 lost (v1.10.0: 13); the final guards on two fresh seeds, 14,000 commands, 0 lost"
   - "relay soak, servers cut at random: 0 pages, connections and streams left (before: 46, 47, 136); a new terminal in 2.7 round trips (about 7)"
+  - "five real tasks, two runs each, gpt-6-luna: v1.10.0 passed 7 of 10 for $0.322, v1.11 6 of 10 for $0.352: no difference that ten runs can show (evals/results/2026-12-26-v1.10-v1.11-gpt-6-luna.md)"
 works:
   - "the draft PR as compile farm: every compiler's errors in 10 minutes"
   - "a reviewer per area who did not write the code and may run the real binary: over 50 proven findings, among them a run that ended done with a red suite and a line that hung lol"
 tried_failed:
   - "20 seats before the shared build was green once: a pass of under 3 minutes took over an hour"
   - "every seat building for itself: 45 compilers took 18 GB of 24 on 2026-12-25 at 19:06; since then one build, in a cgroup with MemoryMax"
-deviations: []
-next_step: "1. CI of the newest snapshot: compile and tidy errors first (snapshot 9 had red tidy, bench, tsan and clang legs). 2. Finish four rows. guards: the review list of 8 is in, the last fuzz and guards_line_test 186, 268, guards_test 402 are not checked. ui: the review list of 9 is in, 120 end-to-end cases green; the reviewer scripts once more on the final binary; ui_repl_screen_test, ui_repl_test 225, ui_screen_test 358, app_screen_observer_test 148 were red on the build of 02:54. deck: the review list of 9 is in, but the script of the deck page is 0.7 KB over its budget. relay: done, the web gate is red in that budget only. 3. The reviewers of report, agent and net run their own scripts again on the mended binary (they were stopped in it). 4. Full suite, then CI green on every leg with the end-to-end step of the Mac (issue 166). 5. The v1.11 half of the comparison (tmp/lol/v111/ab/arm.sh; v1.10.0 passed 7 of 10 for $0.31). 6. The run on the landing page recorded again; README, guide, roadmap true. 7. PR 177 out of draft with the body in tmp/lol/v111/PR.md, threads answered, bin/pr-merge. 8. v1.11.0-rc.1 first (release.yml changed), then v1.11.0, the web images, the numbers PR; close 166 after a green nightly. Builds and suites only through a cgroup with MemoryMax (tmp/lol/v111/cap.sh)."
+  - "a judge that mends a figure or a changed test's reason in place (G31, G34): the reviewers showed that it let planted defects through; taken out whole, the judge is v1.10.0's word for word"
+deviations:
+  - "judge row: G31 and G34 stay open, both cost a round as before (00-thesis.md, Limits)"
+next_step: "1. PR 177: threads answered, bin/pr-merge. 2. v1.11.0-rc.1 (release.yml changed), then v1.11.0, the web images, the numbers PR with the landing page recorded on the released binary. 3. Close 166 after a green nightly."
 last_updated: 2026-12-26
