@@ -371,7 +371,10 @@ void Variables::learn(const Parsed& parsed, const std::filesystem::path& cwd) {
         if (known_.contains(name) || (held.values.empty() && !early.bare.contains(name))) {
             continue;
         }
-        add(name, held.values.empty() ? Filled{.values = {""}} : std::move(held));
+        if (held.values.empty()) {
+            held = {.values = {""}};
+        }
+        add(name, std::move(held));
     }
     for (int round = 1; learn_once(parsed, cwd, again) && again; ++round) {
         if (round == kRounds) {
