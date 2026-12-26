@@ -55,10 +55,12 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
-**The sidebar** has what waits for you on top, then every server with what is on it: each task with how far it is, each terminal by the program that runs in it. The arrow folds a server, and the button beside **Switch** folds the whole sidebar to icons.
+**The sidebar** has what waits for you on top, then every server with what is on it: each task with how far it is, each terminal by the program that runs in it. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to servers in list order; hover for their names.
 
 ## Terminals, side by side
-**Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. The two small buttons at a server's name start a terminal or a task on that one. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
+**Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
+
+The keyboard button beside the tabs shows shortcuts. Use the close button in the task header for the whole task, or the one beside the tabs for a shell started by lol. External tmux sessions have no close button.
 
 `exit` or Ctrl-D closes a terminal at once, and the one beside it gets the room. One that ended with an error stays, says why, and Enter starts a new one in the same folder. Closing one by hand asks while a program runs in it, or may have just started.
 

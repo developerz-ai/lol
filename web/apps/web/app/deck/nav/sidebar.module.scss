@@ -28,6 +28,8 @@
   flex: none;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-flow: column;
+  align-items: center;
   gap: t.space(2);
   padding: t.space(1) t.space(2) t.space(2);
 }
@@ -80,6 +82,19 @@
 
 .group {
   padding-block-start: t.space(2);
+
+  + .group {
+    @include t.rule(block-start);
+    margin-block-start: t.space(2);
+  }
+}
+
+.heading {
+  @include t.type(small);
+  margin: 0;
+  padding: 0 t.space(2) t.space(1);
+  font-weight: t.weight(semibold);
+  color: t.role('fg-muted');
 }
 
 .link {
@@ -100,7 +115,8 @@
     color: t.role('fg');
   }
 
-  &[aria-current='page'] {
+  &[aria-current] {
+    border-inline-start: t.stroke(hairline) solid t.role('fg-strong');
     background: t.role('fg', 0.11);
     color: t.role('fg-strong');
   }
@@ -116,9 +132,8 @@
   flex: 1;
 }
 
-// A server: the arrow that folds it, its name, and over the end of the row what can be started.
+// A server: the arrow that folds it, its name, and what can be started.
 .box {
-  position: relative;
   display: flex;
   align-items: center;
 
@@ -143,20 +158,6 @@
 .tools {
   flex: none;
   display: flex;
-
-  // Under a mouse they lie over the end of the row while it is there; the keyboard finds them too.
-  @media (hover: hover) and (pointer: fine) {
-    position: absolute;
-    inset-inline-end: t.rem(1px);
-    border-radius: t.radius(md);
-    background: t.role('surface');
-    opacity: 0;
-
-    .box:hover &,
-    .box:focus-within & {
-      opacity: 1;
-    }
-  }
 }
 
 .session {
@@ -224,7 +225,25 @@
 
   flex: 1;
   align-items: center;
+  min-block-size: 0;
+  overflow-y: auto;
   padding-block: t.space(3) t.space(2);
+}
+
+.shortcuts {
+  @include t.column(t.space(1));
+  @include t.figures;
+  @include t.rule(block-start);
+  padding-block-start: t.space(2);
+  overflow-y: auto;
+  min-block-size: t.space(10);
+
+  .link {
+    flex: none;
+    justify-content: center;
+    min-inline-size: t.space(8);
+    padding-inline: t.space(1);
+  }
 }
 
 .below {

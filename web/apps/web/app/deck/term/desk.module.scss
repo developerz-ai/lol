@@ -3,6 +3,7 @@
 .desk {
   display: flex;
   flex-direction: column;
+  min-inline-size: 0;
   block-size: 100%;
   min-block-size: 0;
 }
@@ -27,6 +28,10 @@
   align-items: center;
   gap: t.space(1);
   margin-inline-start: auto;
+  // Leave a scrollable tab and the new-terminal button beside the controls.
+  max-inline-size: calc(100% - #{t.rem(144px)});
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .coming {

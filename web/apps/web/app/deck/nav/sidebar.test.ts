@@ -25,6 +25,8 @@ describeStage(
       await it.until(() => rows().length > 8);
       expect(rows()[0]).toContain('Servers');
       expect(rows()[1]).toContain('acme/docs box-2');
+      expect(it.page().all('aside nav section a > span[title]')[2]?.textContent).toBe('box-2');
+      expect(it.page().all('aside nav h2')[0]?.textContent).toBe('Waits for you');
       const shown = rows().join('\n');
       expect(shown).toMatch(/box-1\nacme\/shop The cart.*57%\nacme\/shop/);
       // A terminal is called by what runs in it, with its folder after that.
@@ -55,6 +57,10 @@ describeStage(
     test('up and down walk the rows, left and right fold', async () => {
       const server = row('#/box/home/box-1');
       expect(await it.key(row('#/'), 'ArrowUp')).toBe(false);
+      expect(await it.key(server, 'End')).toBe(true);
+      expect(focused()).toBe('#/box/home/box-4');
+      expect(await it.key(server, 'Home')).toBe(true);
+      expect(focused()).toBe('#/');
       await it.key(server, 'ArrowDown');
       expect(focused()).toBe('#/session/home/1');
       // From a row that goes away to the server it belongs to.
@@ -88,6 +94,14 @@ describeStage(
       await it.until(() => lit().join() === '#/session/home/1');
     });
 
+    test('the terminal picker opens from a task without starting anything', async () => {
+      await it.press('New terminal on which server?');
+      expect(it.stage().nav.sheet()).toEqual({ name: 'switch', pick: 'terminal' });
+      expect(it.asked('session.start')).toEqual([]);
+      it.stage().nav.close();
+      await it.settle();
+    });
+
     test('each server starts a task or a terminal on itself, whatever is in view', async () => {
       await it.press('New task on box-2');
       expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });
@@ -117,6 +131,14 @@ describeStage(
       await it.press('Fold the sidebar');
       expect(rows()).toEqual([]);
       expect(it.button('New task')).toBeDefined();
+      const shortcuts = [...it.page().all('aside nav a[title]')];
+      expect(shortcuts.map((a) => a.getAttribute('title'))).toEqual([
+        'box-1',
+        'box-2',
+        expect.stringContaining('box-3-'),
+        'box-4',
+      ]);
+      expect(shortcuts[0]?.getAttribute('aria-current')).toBe('location');
       expect(JSON.parse(it.kept.get('lol.side') ?? '').narrow).toBe(true);
       await it.press('Show the sidebar');
       expect(rows().length).toBeGreaterThan(8);

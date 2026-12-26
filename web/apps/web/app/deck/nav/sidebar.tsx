@@ -4,6 +4,7 @@
 import type { JSX } from '@solidjs/web';
 import { Icon } from '@ultimat3/ui';
 import { iconArrowRightLeft } from '@ultimat3/ui/icons/arrow-right-left';
+import { iconChevronDown } from '@ultimat3/ui/icons/chevron-down';
 import { iconPanelLeft } from '@ultimat3/ui/icons/panel-left';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
 import { iconSettings } from '@ultimat3/ui/icons/settings';
@@ -72,6 +73,15 @@ function Count(): JSX.Element {
   );
 }
 
+function useCurrentBox(): () => DeckId | undefined {
+  const nav = useNav();
+  const deck = useDeck();
+  return createMemo(() => {
+    const place = nav.place();
+    return place.at === 'box' ? place.box : inView(deck, place)?.box;
+  });
+}
+
 function Whole(): JSX.Element {
   const t = useT();
   const deck = useDeck();
@@ -79,10 +89,9 @@ function Whole(): JSX.Element {
   const side = useSide();
   const opener = useOpener();
   const here = useHere();
-  /** Where the two buttons on top start something, if that is clear. */
+  const current = useCurrentBox();
   const at = (): string | undefined => {
-    const place = nav.place();
-    const box = place.at === 'box' ? place.box : inView(deck, place)?.box;
+    const box = current();
     return box === undefined ? undefined : deck.box(box)?.name;
   };
   const on = (what: string): string => {
@@ -125,6 +134,15 @@ function Whole(): JSX.Element {
         >
           {t('deck.terminal')}
         </Button>
+        <Show when={at() !== undefined}>
+          <IconButton
+            small
+            icon={iconChevronDown}
+            label={t('deck.switch.pick')}
+            disabled={opener.opening() !== undefined}
+            onClick={() => nav.open({ name: 'switch', pick: 'terminal' })}
+          />
+        </Show>
       </div>
       <nav class={styles.list} aria-label={t('deck.nav.label')}>
         <a
@@ -165,6 +183,7 @@ function Waiting(): JSX.Element {
   const more = (): number => deck.needs().length - shown().length;
   return (
     <section class={styles.group} aria-label={t('deck.needs.title')}>
+      <h2 class={styles.heading}>{t('deck.needs.title')}</h2>
       <For each={shown()}>{(id) => <SessionLink id={id} waits />}</For>
       <Show when={more() > 0}>
         <a
@@ -186,6 +205,7 @@ function Rail(): JSX.Element {
   const nav = useNav();
   const side = useSide();
   const opener = useOpener();
+  const current = useCurrentBox();
   return (
     <nav class={styles.rail} aria-label={t('deck.nav.label')}>
       <Home>
@@ -219,6 +239,21 @@ function Rail(): JSX.Element {
         disabled={opener.opening() !== undefined}
         onClick={() => opener.open()}
       />
+      <div class={styles.shortcuts}>
+        <For each={deck.boxIds()}>
+          {(id, index) => (
+            <a
+              class={styles.link}
+              href={linkOf({ at: 'box', box: id })}
+              title={deck.box(id)?.name}
+              aria-label={deck.box(id)?.name}
+              aria-current={current() === id ? 'location' : undefined}
+            >
+              {index() + 1}
+            </a>
+          )}
+        </For>
+      </div>
       <span class={styles.below}>
         <IconButton
           icon={iconSettings}
