@@ -1,6 +1,8 @@
 #include "lol/provider/router.hpp"
 
 #include <algorithm>
+#include <format>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -20,8 +22,30 @@ constexpr double kPerMillion = 1'000'000.0;
 constexpr double kCacheWriteMarkup = 1.25;
 constexpr double kHourWriteMarkup = 2.0;
 
-void keep_earliest(std::optional<SystemTime>& earliest, SystemTime t) {
-    earliest = earliest ? std::min(*earliest, t) : t;
+// The target out of fuel that is back first.
+struct Refill {
+    const Target* target;
+    SystemTime at;
+};
+
+void keep_first(std::optional<Refill>& first, const Target& target, SystemTime at) {
+    if (!first || at < first->at) {
+        first = Refill{.target = &target, .at = at};
+    }
+}
+
+// The names in a gateway's refusal, for a line on the screen.
+std::string names(const Error& error) {
+    constexpr std::size_t kShown = 3;
+    const auto verdict = gateway_verdict(error);
+    std::string out;
+    for (std::size_t i = 0; verdict && i < verdict->cooling.size(); ++i) {
+        if (i == kShown) {
+            return out + std::format(" and {} more", verdict->cooling.size() - kShown);
+        }
+        out += (i == 0 ? "" : ", ") + verdict->cooling[i];
+    }
+    return out;
 }
 
 // When the server of a target that failed said to come back; nullopt: it did not say.
@@ -311,7 +335,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         std::optional<Error> last{};
         std::optional<Error> failed{}; // the last target that failed for a reason other than fuel
         Soonest soonest{};
-        std::optional<SystemTime> earliest_reset{};
+        std::optional<Refill> refill{};
         std::vector<const Target*> pass{};
         const auto add = [&pass](const std::vector<Target>& targets) {
             for (const auto& target : targets) {
@@ -330,7 +354,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                 const auto& name = target->provider->name();
                 if (const auto until =
                         deps_.gauge.exhausted_until(name, target->model, deps_.clock.now())) {
-                    keep_earliest(earliest_reset, *until);
+                    keep_first(refill, *target, *until);
                     skipped.push_back(target);
                     if (!passed_over) {
                         passed_over.emplace(target, *until);
@@ -388,7 +412,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                     if (reset) {
                         // Recorded even when output already went out: the next turn must not
                         // call a model that is out of fuel.
-                        deps_.gauge.mark_exhausted(name, target->model, *reset);
+                        deps_.gauge.mark_exhausted(name, target->model, *reset, names(error));
                     }
                     if (refuses_content(error)) {
                         note_refusal(*target, request);
@@ -396,7 +420,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
                         co_return std::unexpected(std::move(error)); // never retry after output
                     }
                     if (reset) { // a wait, not a failure: no retries
-                        keep_earliest(earliest_reset, *reset);
+                        keep_first(refill, *target, *reset);
                         out_of_fuel = true;
                         last = std::move(error);
                         break;
@@ -435,7 +459,7 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
             if (!pass.empty()) {
                 continue;
             }
-            if (!failed && !earliest_reset && !refusers.empty()) {
+            if (!failed && !refill && !refusers.empty()) {
                 nobody_else = true;
                 pass = std::exchange(refusers, {});
                 continue;
@@ -456,18 +480,38 @@ boost::asio::awaitable<std::expected<Message, Error>> Router::stream_targets(Req
         // its retries, and waiting for another's quota would retry it forever.
         if (failed) {
             co_return std::unexpected(
-                is_retryable(*failed) ? std::move(soonest).take(earliest_reset, deps_.clock.now())
-                                      : std::move(*failed));
+                is_retryable(*failed)
+                    ? std::move(soonest).take(refill ? std::optional{refill->at} : std::nullopt,
+                                              deps_.clock.now())
+                    : std::move(*failed));
         }
-        if (!earliest_reset) {
+        if (!refill) {
             co_return std::unexpected(
                 last ? std::move(*last)
                      : Error{.kind = ErrorKind::config, .message = "no target could be tried"});
         }
-        if (deps_.listener != nullptr) {
-            deps_.listener->on_park(*earliest_reset);
+        const auto& [spent, back] = *refill;
+        if (!request.wait_out_outages ||
+            (request.longest_park && back - deps_.clock.now() > *request.longest_park)) {
+            co_return std::unexpected(Error{.kind = ErrorKind::http,
+                                            .status = 429,
+                                            .message = "out of quota",
+                                            .provider = spent->provider->name(),
+                                            .model = spent->model,
+                                            .back_at = back});
         }
-        if (!co_await sleep_until(deps_.clock, *earliest_reset)) {
+        if (deps_.listener != nullptr) {
+            const auto ref = [](const Target& target) {
+                return std::format("{}/{}", target.provider->name(), target.model);
+            };
+            const auto& asked = targets_.front();
+            deps_.listener->on_park(
+                {.until = back,
+                 .model = ref(asked),
+                 .stand_in = spent == &asked ? std::string{} : ref(*spent),
+                 .accounts = deps_.gauge.accounts_of(spent->provider->name(), spent->model)});
+        }
+        if (!co_await sleep_until(deps_.clock, back)) {
             co_return std::unexpected(cancelled());
         }
     }

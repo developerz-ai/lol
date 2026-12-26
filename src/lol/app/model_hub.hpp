@@ -280,7 +280,7 @@ private:
             , gauge_(deps.gauge) {}
 
         void on_usage(const provider::UsageRecord& record) override;
-        void on_park(provider::SystemTime until) override;
+        void on_park(const provider::Park& park) override;
         void on_failover(const provider::Error& error, const provider::Target& next) override;
         // Told once a run, until the model that is passed over should be back.
         void on_skip(const provider::Target& spent,

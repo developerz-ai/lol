@@ -391,9 +391,9 @@ void ModelHub::Relay::on_usage(const provider::UsageRecord& record) {
     }
 }
 
-void ModelHub::Relay::on_park(provider::SystemTime until) {
+void ModelHub::Relay::on_park(const provider::Park& park) {
     if (next_ != nullptr) {
-        next_->on_park(until);
+        next_->on_park(park);
     }
 }
 
@@ -857,6 +857,15 @@ ModelHub::stream(const provider::Request& request, provider::EventSink& sink) {
             co_return reply;
         }
         auto& error = reply.error();
+        if (error.back_at) {
+            error.message += " until " + until_text(*error.back_at, deps_.clock.now());
+            if (const auto accounts = deps_.gauge.accounts_of(error.provider, error.model);
+                !accounts.empty()) {
+                error.message += ": " + accounts;
+            }
+            log::warn("not waiting for it: {}", provider::describe(error));
+            co_return reply;
+        }
         std::chrono::milliseconds gap{0};
         if (provider::is_cut_off(error)) {
             outages_.answered(ref->provider);

@@ -585,9 +585,7 @@ int run_headless(const cli::Run& run, const std::filesystem::path& cwd) {
         [&session = **session](std::string_view model_ref, const provider::Usage& usage) {
             return session.price(model_ref, usage);
         },
-        [&session = **session](std::string_view model_ref) {
-            return session.context_window(model_ref);
-        });
+        [&session = **session](std::string_view model_ref) { return session.served(model_ref); });
     (*session)->observers().add(board);
     const auto invocation = agent::parse_input(prompt, agent::imports::CommandCatalog{});
     board.begin(std::string{agent::first_line((*session)->scrubber().scrub(prompt))},

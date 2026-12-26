@@ -177,6 +177,31 @@ TEST_CASE("loop: a 503 before output lets the next model of the list answer that
     CHECK(std::ranges::contains(rig.observer.notices, "▶ failover: model-a → model-b (503)"));
 }
 
+TEST_CASE("loop: a worker whose model is out of quota for days says so, and main can go on",
+          "[agent][loop]") {
+    Rig rig;
+    auto spent = fake_error(429, "");
+    spent.message = "out of quota until Dec 31 14:13 (4d20h): team plan";
+    spent.back_at = std::chrono::system_clock::now() + std::chrono::hours{116};
+    rig.provider.push(FakeProvider::Reply(std::unexpected(spent)));
+    auto spec = rig.spec();
+    spec.models = {"model-a"}; // nobody to stand in
+    const bool main = GENERATE(true, false);
+    spec.role = main ? "main" : "worker";
+    auto end = run_async([&](auto ex) {
+        return [](auto ex2, Rig& r, AgentSpec s) -> asio::awaitable<TurnEnd> {
+            Agent agent(ex2, std::move(s), r.services());
+            co_return co_await agent.run("hi");
+        }(ex, rig, spec);
+    });
+    CHECK(end.status == TurnEnd::Status::failed);
+    CHECK(end.text.contains("until Dec 31 14:13 (4d20h): team plan"));
+    CHECK(end.text.contains("`task {model}`") == !main);
+    // Main waits until it is back: nobody else could go on.
+    CHECK(rig.provider.requests().at(0).longest_park ==
+          (main ? std::nullopt : std::optional{std::chrono::minutes{60}}));
+}
+
 TEST_CASE("loop: a 400 is no reason to try the next model", "[agent][loop]") {
     Rig rig;
     rig.provider.push(FakeProvider::Reply(std::unexpected(fake_error(400, "bad request"))));

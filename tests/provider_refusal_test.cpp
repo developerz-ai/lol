@@ -47,7 +47,7 @@ struct Listener final : RouterListener {
 
     void on_usage(const UsageRecord& record) override { usage.push_back(record); }
 
-    void on_park(SystemTime /*until*/) override {}
+    void on_park(const Park& /*park*/) override {}
 
     void on_failover(const Error& error, const Target& next) override {
         failovers.push_back(in_brief(error) + " → " + next.model);

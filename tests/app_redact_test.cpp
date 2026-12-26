@@ -40,6 +40,10 @@ struct Seen final : agent::Observer {
     void on_mail(std::string_view /*from*/, std::string_view /*to*/, std::string_view t) override {
         rest += t;
     }
+
+    void on_park(const provider::Park& park) override {
+        rest += park.model + park.stand_in + park.accounts;
+    }
 };
 
 } // namespace
@@ -85,6 +89,7 @@ TEST_CASE("app: no observer sees a key, not even one split across text deltas", 
                    provider::ToolCall{.id = "t", .name = "bash", .args = {{"command", key}}});
     fanout.on_tool_result("main", provider::ToolResult{.call_id = "t", .content = key});
     fanout.on_mail("a", "b", key);
+    fanout.on_park({.model = "p/" + key, .stand_in = "q/" + key, .accounts = "plan " + key});
     // A colour code inside it: the screen drops the code, and would show the key.
     fanout.on_tool_result(
         "main",

@@ -45,7 +45,7 @@ How much of a plan's window is used, and what your key used today, comes from a 
 | What happened | What lol does |
 |---|---|
 | one account reached its limit | nothing: the router takes another one |
-| every account reached its limit | the run waits and goes on by itself: `⏸ out of fuel until 13:18` |
+| every account that serves the model reached its limit | the run waits and goes on by itself, and says for what: `⏸ work.router/glm-5.4 is out of fuel until 13:18: team plan`. Only a worker had it: after an hour the work goes to another model |
 | one account needs a login | `/usage` says so, the others go on |
 | no account is left without a login | the run ends with the router's message, which says where to log in. `lol -c` goes on after that |
 

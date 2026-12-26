@@ -355,6 +355,14 @@ TEST_CASE("ui panel: a row shows provider/model[window] and its output speed", "
     CHECK(wide[0].starts_with(" ● worker:x   work/gpt-6.2-sol[400k]   edit a.cpp"));
     CHECK(wide[0].ends_with("27m   239k · 84 t/s"));
     CHECK(text::width(wide[0]) <= 100);
+    rows[0].served_by = "sub"; // behind a router, whose accounts
+    CHECK(panel(rows, kNow, 100, Style{})[0].contains("   work/sub/gpt-6.2-sol[400k]   edit"));
+    rows[0].model = "tesserae.router/deepseek/deepseek-v4.1-flash-1214";
+    rows[0].served_by = "openrouter";
+    CHECK(panel(rows, kNow, 120, Style{})[0].contains(
+        "   tesserae/openrouter/deepseek-v4.1-flash-1214[400k]   edit"));
+    CHECK(panel(rows, kNow, 80, Style{})[0].contains("   deepseek-v4.1-flash-1214   edit"));
+    rows[0].served_by.clear();
     rows[0].model = "anthropic/claude-opus-5-5";
     rows[0].context_window = 1'000'000;
     CHECK(panel(rows, kNow, 100, Style{})[0].find("anthropic/claude-opus-5-5[1m]   edit") !=

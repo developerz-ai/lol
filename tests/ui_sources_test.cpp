@@ -187,3 +187,11 @@ TEST_CASE("ui sources: at any width no row is too wide and no fact is lost", "[u
         }
     }
 }
+
+TEST_CASE("ui sources: whose accounts serve a model, in a word", "[ui]") {
+    CHECK(served_by("subscription", "anthropic-oauth") == "sub");
+    CHECK(served_by("metered", "openrouter") == "openrouter");
+    CHECK(served_by("metered", "") == "api");
+    CHECK(served_by("free", "openrouter") == "free");
+    CHECK(served_by("", "") == ""); // no gateway
+}

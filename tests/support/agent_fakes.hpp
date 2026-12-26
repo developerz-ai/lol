@@ -139,6 +139,7 @@ struct Recorded {
     Messages messages; // shared with the request: shows if the loop ever changed one it sent
     std::vector<std::string> tools;
     bool wait_out_outages = true;
+    std::optional<std::chrono::minutes> longest_park{};
     std::string session_secret{};
     bool cache = true;
     std::string agent{};
@@ -249,6 +250,7 @@ public:
                          .messages = req.messages,
                          .tools = {},
                          .wait_out_outages = req.wait_out_outages,
+                         .longest_park = req.longest_park,
                          .session_secret = req.session_secret,
                          .cache = req.cache,
                          .agent = req.agent,
@@ -541,7 +543,7 @@ public:
             "agent {} {} {} {}", name, role, state == AgentPhase::start ? "start" : "done", model));
     }
 
-    void on_judging() override { add("judging"); }
+    void on_judging(std::string_view /*model*/) override { add("judging"); }
 
     void on_ask(std::string_view agent, std::string_view model) override {
         add(std::format("ask {} {}", agent, model));

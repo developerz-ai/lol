@@ -234,6 +234,8 @@ TEST_CASE("app: a --json line is UTF-8 whatever bytes come in", "[app]") {
     clean();
     s.events.notice(bad);
     clean();
+    s.events.park({.model = bad, .stand_in = bad, .accounts = bad});
+    clean();
     s.events.judge(false, {bad});
     clean();
     s.events.done(0, bad);

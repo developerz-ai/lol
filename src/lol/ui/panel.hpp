@@ -36,6 +36,7 @@ struct AgentRow {
     // The full ref: a row shows `provider/model[window]` (the provider without its profile, the
     // model's last part), the table (Ctrl-T) all of it.
     std::string model{};
+    std::string served_by{};          // `sub`: behind a gateway, whose accounts (ui::served_by)
     std::uint64_t context_window = 0; // the model's, in tokens; 0 = unknown, no brackets
     double out_tps = 0; // output tokens/s of its last reply over that reply's stream; 0 = unknown
 
