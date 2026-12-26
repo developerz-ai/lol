@@ -222,7 +222,7 @@ describeStage(
     test('the terminals of a server have one page: another one is a tab of it', async () => {
       await it.until(() => server.fake.terminals.length === 1);
       expect(it.text('main h1')).toBe('box-2');
-      expect(it.text('main header')).toContain('htop · /home/me');
+      expect(it.text('main header')).toContain('htop · ~');
       expect(tabs()).toEqual(['htop']);
       await it.press('New terminal (Alt Shift T)');
       await it.until(() => server.fake.terminals.length === 2);

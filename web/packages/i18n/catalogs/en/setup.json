@@ -159,7 +159,6 @@
     "byKeyWords": "Run this where you can sign in to the server, then add it here.",
     "byOwn": "My own key",
     "byPassword": "Password",
-    "down": "Move down",
     "edit": "Name and limit",
     "exists": "On your list already: {names}",
     "how": "How the relay signs in",
@@ -175,7 +174,6 @@
     "relay": "Relay",
     "remove": "Remove",
     "title": "Add a server",
-    "up": "Move up",
     "wrong": "This is no address: {text}"
   },
   "settings": {

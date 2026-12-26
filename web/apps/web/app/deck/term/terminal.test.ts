@@ -206,3 +206,25 @@ describeStage(
   },
   { globals: phone.globals, media: ['(pointer: coarse)'] },
 );
+
+const card = browser();
+card.load.fails = true;
+card.fake.drawn = { cols: 112, rows: 30 };
+describeStage(
+  'terminal',
+  (it) => {
+    test('it is measured as it will be drawn, and not opened in another size before', async () => {
+      await it.until(() => it.button('Open again') !== undefined);
+      const el = it.page().find(PLACE);
+      if (el === null) expect.unreachable('no place for the screen');
+      // The room is there before xterm is.
+      it.page().resize(el, { width: 600, height: 300 });
+      card.load.fails = false;
+      await it.press('Open again');
+      await it.until(() => it.stage().sizes.length > 0);
+      const widths = new Set(it.stage().sizes.map(({ cols }) => cols));
+      expect([...widths]).toEqual([112]);
+    });
+  },
+  { globals: card.globals },
+);

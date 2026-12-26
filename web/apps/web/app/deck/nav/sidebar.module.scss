@@ -80,6 +80,12 @@
   overscroll-behavior: contain;
 }
 
+// In a sheet, which scrolls and has its own room at the sides.
+.over {
+  padding: 0;
+  overflow: visible;
+}
+
 .group {
   padding-block-start: t.space(2);
 
@@ -170,21 +176,6 @@
 
 .beside {
   padding-inline-start: t.space(10);
-}
-
-.icon {
-  flex: none;
-  color: t.role('fg-muted');
-}
-
-.goal {
-  color: t.role('fg-muted');
-}
-
-.state {
-  flex: none;
-  max-inline-size: 50%;
-  overflow: hidden;
 }
 
 .dim {

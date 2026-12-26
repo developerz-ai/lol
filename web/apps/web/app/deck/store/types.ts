@@ -113,7 +113,7 @@ export interface Deck {
   /** Something here made the page fail: the next visit starts without it. */
   distrust(): void;
 
-  /** In the order of the list: never reorders because something changed. */
+  /** By name, over all relays: never reorders because something else changed. */
   boxIds(): readonly DeckId[];
   box(id: DeckId): Box | undefined;
   /** Newer than `Box.vitals`: this is the one to show. */

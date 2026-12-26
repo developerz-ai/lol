@@ -36,7 +36,7 @@ export function BottomBar(): JSX.Element {
         </span>
         {t('deck.fleet.title')}
       </a>
-      <button type="button" class={styles.item} onClick={() => nav.open({ name: 'switch' })}>
+      <button type="button" class={styles.item} onClick={() => nav.open({ name: 'side' })}>
         <span class={styles.icon}>
           <Icon glyph={iconArrowRightLeft} />
         </span>

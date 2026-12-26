@@ -1,0 +1,19 @@
+@use '../../../shared/tokens' as t;
+
+.path {
+  display: flex;
+  min-inline-size: 0;
+}
+
+.start {
+  @include t.truncate;
+
+  // Gives way before the end does.
+  flex: 0 1000 auto;
+}
+
+.end {
+  @include t.truncate;
+
+  flex: 0 1 auto;
+}

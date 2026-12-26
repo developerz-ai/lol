@@ -1,0 +1,74 @@
+// The way from one task to another on a phone, as a thumb uses it.
+import { expect, test } from '@ultimat3/testing';
+import { describeStage } from '../../../test/stage';
+
+describeStage('side-phone', (it) => {
+  const HERE = 'home/1';
+  const rows = () => [...it.page().all('dialog a[data-row]')];
+  const tap = async (href: string) => {
+    let stopped = false;
+    const row = rows().findLast((each) => each.getAttribute('href') === href);
+    if (row === undefined) expect.unreachable(`no row leads to ${href}`);
+    it.page().fire(row, 'click', {
+      preventDefault: () => {
+        stopped = true;
+      },
+    });
+    await it.settle();
+    return stopped;
+  };
+
+  test('it is the sidebar: what waits, then every server; the one in view is marked', async () => {
+    const words = rows().map((row) => row.textContent.trim());
+    expect(words[0]).toContain('Servers');
+    expect(words[1]).toContain('acme/docs box-2');
+    expect(words.join('\n')).toMatch(/box-1\nThe cart.*57% acme\/shop\nterminal acme\/shop/);
+    const lit = rows().filter((row) => row.getAttribute('aria-current') === 'page');
+    expect(lit.map((row) => row.getAttribute('href'))).toEqual(['#/session/home/1']);
+    // A field would bring the keyboard up over the list.
+    expect(it.page().find('dialog input')).toBeNull();
+  });
+
+  test('a row leads there, and back from there is where one was, without the sheet', async () => {
+    expect(await tap('#/session/home/9')).toBe(true);
+    expect(it.stage().nav.sheet()).toBeUndefined();
+    await it.arrives({ at: 'session', session: 'home/9' });
+    it.stage().nav.back();
+    await it.arrives({ at: 'session', session: HERE });
+    expect(it.stage().nav.sheet()).toBeUndefined();
+  });
+
+  test('the head of a page opens it, and says how much waits elsewhere', async () => {
+    const count = () => it.page().find('main header button span[title]');
+    expect(count()?.textContent.trim()).toBe('3');
+    it.stage().nav.go({ at: 'session', session: 'home/2' }, { replace: true });
+    await it.settle();
+    // The one in view says itself that it waits.
+    expect(count()?.textContent.trim()).toBe('2');
+    it.stage().nav.go({ at: 'session', session: HERE }, { replace: true });
+    await it.settle();
+    await it.press('Switch to a task, server or folder');
+    expect(it.stage().nav.sheet()).toEqual({ name: 'side' });
+    await it.until(() => rows().length > 0);
+  });
+
+  test('the row one is on closes it, and what is held with Ctrl is the browser’s', async () => {
+    it.page().fire(rows()[0] as never, 'click', { ctrlKey: true });
+    await it.settle();
+    expect(it.stage().nav.sheet()).toEqual({ name: 'side' });
+    await tap('#/session/home/1');
+    expect(it.stage().nav.sheet()).toBeUndefined();
+    expect(it.stage().nav.place()).toEqual({ at: 'session', session: HERE });
+  });
+
+  test('its field leads to the search, and a server starts work from here', async () => {
+    it.stage().nav.open({ name: 'side' });
+    await it.until(() => rows().length > 0);
+    await it.press('Task, server or folder');
+    expect(it.stage().nav.sheet()).toEqual({ name: 'switch' });
+    it.stage().nav.open({ name: 'side' });
+    await it.until(() => rows().length > 0);
+    await it.press('New task on box-2');
+    expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });
+  });
+});

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { SessionState } from '@web/protocol';
-import { goalOf, isRunning, needsYou, takesPlace, terminalName } from './state';
+import { goalOf, isActive, isRunning, needsYou, takesPlace, terminalName } from './state';
 
 const STATES: readonly SessionState[] = [
   'queued',
@@ -29,6 +29,16 @@ test('what runs goes on by itself', () => {
     'asking',
     'parked',
   ]);
+});
+
+test('a terminal is alive while a program runs in it, a task while its work goes on', () => {
+  const shell = { kind: 'shell', state: 'idle' } as const;
+  expect(isActive({ ...shell, runs: 'claude' })).toBe(true);
+  // At its prompt, and where nobody can tell.
+  expect(isActive({ ...shell, runs: null })).toBe(false);
+  expect(isActive(shell)).toBe(false);
+  expect(isActive({ kind: 'lol', state: 'working' })).toBe(true);
+  expect(isActive({ kind: 'lol', state: 'done' })).toBe(false);
 });
 
 test('a place is taken by a lol whose process is there; not by a terminal or somebody else’s', () => {

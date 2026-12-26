@@ -109,6 +109,15 @@
   @media (pointer: coarse) {
     min-block-size: t.touch(target);
   }
+
+  // Two lines: which and how it is, then the goal or the folder, and the server.
+  @include t.respond-down(md) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: t.space(3);
+    row-gap: 0;
+    padding-block: t.space(1);
+  }
 }
 
 .name {
@@ -117,6 +126,17 @@
   flex: none;
   max-inline-size: 60%;
   font-weight: t.weight(medium);
+
+  @include t.respond-down(md) {
+    max-inline-size: none;
+  }
+}
+
+.state {
+  @include t.respond-down(md) {
+    grid-area: 1 / 2;
+    text-align: end;
+  }
 }
 
 .more {
@@ -124,6 +144,12 @@
 
   flex: 1;
   color: t.role('fg-muted');
+
+  @include t.respond-down(md) {
+    @include t.type(small);
+
+    grid-row: 2;
+  }
 }
 
 .on {
@@ -133,6 +159,12 @@
   flex: none;
   max-inline-size: 30%;
   color: t.role('fg-muted');
+
+  @include t.respond-down(md) {
+    grid-row: 2;
+    max-inline-size: 45vw;
+    text-align: end;
+  }
 }
 
 .none {

@@ -25,6 +25,7 @@ import { PlainNav } from './nav/plain-nav';
 import { RelayLines } from './nav/relay-lines';
 import { Shortcuts } from './nav/shortcuts';
 import { createSide, SideContext, useSide } from './nav/side';
+import { SideSheet } from './nav/side-sheet';
 import { Sidebar } from './nav/sidebar';
 import { TabTitle } from './nav/tab-title';
 import { Button } from './parts/button';
@@ -299,6 +300,8 @@ function Sheets(): JSX.Element {
               return <AddBox relay={sheet.relay} onClose={close} />;
             case 'switch':
               return <Switcher pick={sheet.pick} onClose={close} />;
+            case 'side':
+              return <SideSheet onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
           }

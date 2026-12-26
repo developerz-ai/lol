@@ -55,7 +55,7 @@ A task's page shows what lol says and does, its questions as buttons, and at the
 
 **Yellow means it needs you**: a question, a finished task you have not looked at, or something only you can fix. Nothing else is yellow.
 
-**The sidebar** has what waits for you on top, then every server with what is on it: each task with how far it is, each terminal by the program that runs in it. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to servers in list order; hover for their names.
+**The sidebar** has what waits for you on top, then every server by name, with what is on it. Each row has two lines: what the task was asked to do or the program that runs in the terminal, and under it the folder. What is bold is at work or waits for you; grey is a terminal at its prompt. Each online server has two buttons: the terminal opens a shell there, and **+** opens the new lol task dialog. Home and End jump to the ends of the list. The arrow folds a server, and the button beside **Switch** folds the sidebar. The numbered links take you to the servers in the same order; hover for their names.
 
 ## Terminals, side by side
 **Terminal** at the top of the sidebar opens a shell on the server you are looking at, in the same folder. Use the arrow beside **Terminal** to pick another server without leaving your work. Split a terminal to the right or down, drag the line between the two, and give each its own work: `htop` in one, the logs in the other.
@@ -76,7 +76,7 @@ The keyboard button beside the tabs shows shortcuts. Use the close button in the
 These work inside a terminal too, where every other key is the shell's. Outside of one, `?` shows all keys. The layout is there again after a reload, in the same browser only.
 
 ## On the phone
-There is no sidebar: the page of all servers is that list, and terminals that stand side by side are tabs.
+**Switch** at the bottom opens the same list as the sidebar, with the one you are looking at marked: tap a row to go there. On the page of a task or a terminal, tap its name at the top. A yellow number beside the name says how many others wait for you. The field on top of the list searches tasks, servers and folders. Terminals that stand side by side are tabs.
 
 Open the page and add it to the home screen. In Settings, under **This device**, switch on **Tell this device when a task needs you**: a question, a finished run or one that is stuck, and nothing else, also when the page is closed. A tap opens the task. On an iPhone or iPad this works only from the home screen.
 

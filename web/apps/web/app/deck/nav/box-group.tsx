@@ -9,6 +9,7 @@ import { useT } from '../parts/text';
 import { useDeck } from '../store/context';
 import type { DeckId } from '../store/types';
 import { FoldArrow, Folded } from './fold';
+import { useFollow } from './follow';
 import { useNav } from './nav';
 import { inView, useOpener } from './new-terminal';
 import { linkOf } from './place';
@@ -31,6 +32,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
   const nav = useNav();
   const side = useSide();
   const opener = useOpener();
+  const follow = useFollow();
   const listId = createUniqueId();
   let head: HTMLElement | undefined;
   const box = createMemo(() => deck.box(props.id));
@@ -81,6 +83,7 @@ export function BoxGroup(props: { readonly id: DeckId }): JSX.Element {
             walk(event);
             fold(event);
           }}
+          onClick={follow}
           href={linkOf({ at: 'box', box: props.id })}
           aria-current={here()}
         >
