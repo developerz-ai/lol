@@ -18,7 +18,7 @@ test('a lol in a terminal is told as well, and only what is in front of somebody
   await page.ask('session.look', { sessions: [`${id}.2`] });
   host.tell(1, 'done', shell); // open, and behind another
   expect(world.notices.map(({ notice }) => notice)).toEqual([
-    { title: 'acme/shop: done', body: 'shop', session },
+    { title: 'lol: done', body: 'shop', session },
   ]);
   host.tell(1, 'working', shell);
   await page.ask('session.look', { sessions: [session] });
