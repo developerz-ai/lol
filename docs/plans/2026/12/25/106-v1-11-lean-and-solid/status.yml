@@ -1,16 +1,18 @@
 plan: 106-v1-11-lean-and-solid
 title: "v1.11: lean and solid"
-status: in_progress
+status: done
 created_by: "claude (opus 5.6), coordinator"
 worked_by: "claude (opus 5.6), coordinator + 20 seats"
 owner: developerz-ai
-percent: 96
-current_focus: "PR 177: round 2 of its review (21 threads) is mended and pushed; its answers are not posted yet"
+percent: 100
+current_focus: "none: v1.11.0 is out and lol on the web runs it"
 slices:
-  - { file: overview.md, status: in_progress, percent: 96 }
+  - { file: overview.md, status: done, percent: 100 }
 prs:
-  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: draft }
+  - { id: 1, slices: [overview.md], base: main, depends_on: [], gate: "bin/check, by CI's legs", number: 177, state: merged }
 evidence:
+  - "v1.11.0, 2026-12-26: release run 51929435676 green after v1.11.0-rc.1, whose update from 1.10.0 kept all 15 sessions of a real lol.db; start 0.611 ms, 15.86 MiB, idle 12.2 MiB, six agents 24.2 MiB, first token 6.7 ms"
+  - "review of PR 177: 119 threads in four rounds, all answered and resolved; the full gate by hand green, 28 legs (ci run 51918750140)"
   - "local, 2026-12-26 05:08: every unit and end-to-end case in 14 shards on the shared build, none red"
   - "macOS: every unit case green on ec72286e (ci run 51891915209)"
   - "musl x86_64 15.77 MiB (v1.10.0: 16.95), release run 51882812599; first token 5.56 ms (7.28), idle 12.15 MiB (13.09); peak of a first start 54 to 57 MiB (74 to 92)"
@@ -27,5 +29,5 @@ tried_failed:
   - "a judge that mends a figure or a changed test's reason in place (G31, G34): the reviewers showed that it let planted defects through; taken out whole, the judge is v1.10.0's word for word"
 deviations:
   - "judge row: G31 and G34 stay open, both cost a round as before (00-thesis.md, Limits)"
-next_step: "1. PR 177: CI of the head green (the full local suite did not run on the last mends in guards, worktree, markdown, gate_baseline), then post the 21 answers, the next review, bin/pr-merge. 2. v1.11.0-rc.1 (release.yml changed), then v1.11.0, the web images and the relay looked at live, the numbers PR with the landing page recorded on the released binary. 3. Close 166 after a green nightly: on 106b50ec all 4,488 tests passed on a Mac, by hand."
+next_step: "None in this plan. Issue 166 closes with the first green scheduled run on main; the same gate, Mac and fuzz included, was green by hand on the branch (ci run 51918750140)."
 last_updated: 2026-12-26
