@@ -48,51 +48,84 @@ const keeper = (out = '', notes = makeNotes(), auto?: boolean) => {
   return { keep, state, settle, notes };
 };
 
+/** A reading of a server that has been up for a month. */
+const hear = ({ keep }: ReturnType<typeof keeper>, vitals: Omit<Vitals, 'at'>, up = 30 * 86_400) =>
+  keep.hear(vitals, up);
+
 const kinds = ({ keep }: ReturnType<typeof keeper>): string[] =>
   keep.care().alerts.map(({ kind, level, value }) => `${kind} ${level} ${value}`);
 
 test('a value that swings around a line is one alert, and it ends only well below', () => {
   const it = keeper();
-  it.keep.hear(at(79));
+  hear(it, at(79));
   expect(kinds(it)).toEqual([]);
   it.state.now = 1000;
-  it.keep.hear(at(81));
+  hear(it, at(81));
   it.state.now = 2000;
-  it.keep.hear(at(78));
+  hear(it, at(78));
   expect(it.keep.care().alerts).toEqual([{ kind: 'disk', level: 'warn', value: 78, at: 1000 }]);
   it.state.now = 3000;
-  it.keep.hear(at(91));
-  it.keep.hear(at(88));
+  hear(it, at(91));
+  hear(it, at(88));
   expect(it.keep.care().alerts).toEqual([{ kind: 'disk', level: 'bad', value: 88, at: 3000 }]);
-  it.keep.hear(at(86));
+  hear(it, at(86));
   expect(kinds(it)).toEqual(['disk warn 86']);
-  it.keep.hear(at(76));
+  hear(it, at(76));
   expect(kinds(it)).toEqual([]);
 });
 
 test('memory counts when it stays, load per core, and a kill for six hours', () => {
   const it = keeper();
-  it.keep.hear(at(10, 97, 9));
+  hear(it, at(10, 97, 9));
   expect(kinds(it)).toEqual(['load warn 2.3']);
   it.state.now = 60_000;
-  it.keep.hear(at(10, 97, 16));
+  hear(it, at(10, 97, 16));
   expect(kinds(it)).toEqual(['memory bad 97', 'load bad 4']);
-  it.keep.oom('node');
-  it.keep.hear(at(10, 20));
+  it.keep.oom('node', false);
+  hear(it, at(10, 20));
   expect(kinds(it)).toEqual(['oom bad node']);
   it.state.now += 6 * 60 * 60_000;
-  it.keep.hear(at(10, 20));
+  hear(it, at(10, 20));
   expect(kinds(it)).toEqual([]);
   // The page hears of each change and of nothing else.
   const { changes } = it.state;
-  it.keep.hear(at(10, 20));
+  hear(it, at(10, 20));
   expect(it.state.changes).toBe(changes);
+});
+
+test('a program at a ceiling of its own is no full server, and is told for half an hour', () => {
+  const it = keeper();
+  it.keep.oom('tsc', true);
+  hear(it, at(10, 5));
+  expect(kinds(it)).toEqual(['oom warn tsc']);
+  // The server itself ran out: that is the worse news, and the next small one does not hide it.
+  it.keep.oom('postgres', false);
+  it.keep.oom('tsc', true);
+  expect(kinds(it)).toEqual(['oom bad postgres']);
+  it.keep.oom('node', false);
+  expect(kinds(it)).toEqual(['oom bad node']);
+
+  const small = keeper();
+  small.keep.oom('tsc', true);
+  small.state.now = 30 * 60_000;
+  hear(small, at(10, 5));
+  expect(kinds(small)).toEqual([]);
+});
+
+test('what was killed before the server was started again is over', () => {
+  const it = keeper();
+  it.keep.oom('node', false);
+  it.state.now = 60_000;
+  hear(it, at(10, 5), 61);
+  expect(kinds(it)).toEqual(['oom bad node']);
+  hear(it, at(10, 5), 20);
+  expect(kinds(it)).toEqual([]);
 });
 
 test('on a full disk nothing goes by itself, it is offered', async () => {
   const it = keeper(`packages ${2 * GB}\nbuilds ${3 * GB}\n`);
   for (let i = 0; i < 3; i += 1) {
-    it.keep.hear(at(99));
+    hear(it, at(99));
     await it.settle();
     it.state.now += 2 * 60 * 60_000;
   }
@@ -107,9 +140,9 @@ test('on a full disk nothing goes by itself, it is offered', async () => {
 test('where it may: over 80 % it says what could go, over 90 % that goes, once an hour', async () => {
   const out = `packages ${2 * GB}\njournal ${GB}\nsomething 5\nbuilds ${3 * GB}\n`;
   const it = keeper(out, makeNotes(), true);
-  it.keep.hear(at(85));
+  hear(it, at(85));
   await it.settle();
-  it.keep.hear(at(85));
+  hear(it, at(85));
   await it.settle();
   expect(it.state.runs).toEqual(['measure']);
   expect(it.keep.care().reclaim?.map(({ id }) => id)).toEqual(['builds', 'packages', 'journal']);
@@ -117,7 +150,7 @@ test('where it may: over 80 % it says what could go, over 90 % that goes, once a
   it.state.out = '4000000000\n';
   it.state.now = 5000;
   for (let i = 0; i < 3; i += 1) {
-    it.keep.hear(at(95));
+    hear(it, at(95));
     await it.settle();
   }
   // Logs, crash dumps and old browsers are not made again by themselves: they are only offered.
@@ -126,7 +159,7 @@ test('where it may: over 80 % it says what could go, over 90 % that goes, once a
   expect(it.keep.care().lastClean).toEqual({ at: 5000, freed: 4_000_000_000, auto: true });
   expect(it.state.cleaned).toBe(1);
   it.state.now += 60 * 60_000;
-  it.keep.hear(at(95));
+  hear(it, at(95));
   await it.settle();
   expect(it.state.runs.filter((run) => run.startsWith('clean'))).toHaveLength(2);
 
@@ -142,7 +175,7 @@ test('only what is on the list can be freed, and a failure is told', async () =>
   await expect(it.keep.clean(['packages'])).rejects.toThrow('Nothing could be freed');
   await expect(it.keep.measure()).rejects.toThrow('could not be measured');
   // By itself: nobody is there to hear it.
-  it.keep.hear(at(99));
+  hear(it, at(99));
   await it.settle();
   expect(it.keep.care().lastClean).toBeUndefined();
 });

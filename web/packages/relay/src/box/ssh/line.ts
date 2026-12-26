@@ -119,7 +119,7 @@ export class Line {
   /** Rises with every `open`, `reconnect` and `close`: what an older one still does is dropped. */
   #turn = 0;
   readonly #leashed = new Set<ClientChannel>();
-  #watched = false;
+  #expected = false;
 
   constructor(target: LineTarget, events: LineEvents, options: LineOptions = {}) {
     this.#target = target;
@@ -241,7 +241,7 @@ export class Line {
   #hold(opened: Opened, turn: number, first: boolean): void {
     const trunk = new Trunk(opened, !first);
     this.#trunks.push(trunk);
-    if (first) trunk.keepOneAhead(this.#watched);
+    if (first) trunk.keepOneAhead(this.#expected);
     trunk.onClose(() => {
       this.#trunks = this.#trunks.filter((other) => other !== trunk);
       if (!first || turn !== this.#turn) return;
@@ -255,9 +255,9 @@ export class Line {
     });
   }
 
-  /** While somebody looks at the box, the next thing they ask of it finds a channel open. */
-  watch(on: boolean): void {
-    this.#watched = on;
+  /** While somebody may ask something of the box, the next thing they do finds a channel open. */
+  expect(on: boolean): void {
+    this.#expected = on;
     this.#trunks[0]?.keepOneAhead(on);
   }
 

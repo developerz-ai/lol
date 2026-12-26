@@ -3,13 +3,17 @@
 // would end the terminals that run in them. Here the panels are whoever's they were.
 
 import type { JSX } from '@solidjs/web';
-import { createEffect, For } from 'solid-js';
+import { Icon } from '@ultimat3/ui';
+import { iconX } from '@ultimat3/ui/icons/x';
+import { createEffect, For, Show } from 'solid-js';
 import { tabStep } from './tab-step';
 import styles from './tabs.module.scss';
 
 export interface TabItem<V extends string> {
   readonly value: V;
   readonly label: string;
+  /** It can be closed: what its cross says. */
+  readonly close?: string;
 }
 
 export interface TabsProps<V extends string> {
@@ -18,10 +22,14 @@ export interface TabsProps<V extends string> {
   readonly value: V;
   readonly items: readonly TabItem<V>[];
   readonly onChange: (value: V) => void;
+  /** By its cross, the middle button or Delete. */
+  readonly onClose?: (value: V) => void;
 }
 
 export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
   let list: HTMLDivElement | undefined;
+  const cells = (): readonly HTMLElement[] =>
+    list === undefined ? [] : [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
   // A new one is the last, and on a phone that is beyond the edge.
   createEffect(
     () => props.items.findIndex((item) => item.value === props.value),
@@ -36,7 +44,10 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
     if (next === undefined || item === undefined) return;
     event.preventDefault();
     props.onChange(item.value);
-    (list?.children[next] as HTMLElement | undefined)?.focus();
+    cells()[next]?.focus();
+  };
+  const close = (item: TabItem<V>): void => {
+    if (item.close !== undefined) props.onClose?.(item.value);
   };
   return (
     <div
@@ -49,17 +60,40 @@ export function Tabs<V extends string>(props: TabsProps<V>): JSX.Element {
     >
       <For each={props.items} keyed={(item) => item.value}>
         {(item) => (
-          <button
-            type="button"
-            role="tab"
-            class={styles.tab}
-            aria-selected={item().value === props.value ? 'true' : 'false'}
-            tabindex={item().value === props.value ? 0 : -1}
-            onClick={() => props.onChange(item().value)}
-            onKeyDown={step}
-          >
-            {item().label}
-          </button>
+          <span class={styles.cell} role="presentation">
+            <button
+              type="button"
+              role="tab"
+              class={styles.tab}
+              aria-selected={item().value === props.value ? 'true' : 'false'}
+              tabindex={item().value === props.value ? 0 : -1}
+              onClick={() => props.onChange(item().value)}
+              onAuxClick={(event) => {
+                if (event.button === 1) close(item());
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Delete') close(item());
+                else step(event);
+              }}
+            >
+              {item().label}
+            </button>
+            <Show when={item().close}>
+              {(label) => (
+                // For a hand: a keyboard walks the tabs alone, and has Delete on each.
+                <button
+                  type="button"
+                  class={styles.close}
+                  title={label()}
+                  aria-label={label()}
+                  tabindex={-1}
+                  onClick={() => close(item())}
+                >
+                  <Icon glyph={iconX} />
+                </button>
+              )}
+            </Show>
+          </span>
         )}
       </For>
     </div>

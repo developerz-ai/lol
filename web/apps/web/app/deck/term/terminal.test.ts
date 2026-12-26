@@ -93,6 +93,34 @@ describeStage(
       desk.clip.refuses = false;
     });
 
+    test('a link asks before it opens: the whole address, to open or to copy', async () => {
+      const href = 'https://example.com/a/long/way?token=1#end';
+      desk.fake.follow(href);
+      await it.until(() => it.page().find('dialog') !== null);
+      expect(it.stage().nav.sheet()).toEqual({ name: 'link', href });
+      expect(it.text('dialog')).toContain('Open example.com?');
+      expect(it.text('dialog p')).toBe(href);
+      const link = it.page().find('dialog footer a');
+      expect(link?.getAttribute('href')).toBe(href);
+      expect(link?.getAttribute('target')).toBe('_blank');
+      expect(document.activeElement as unknown).toBe(link);
+      desk.clip.refuses = true;
+      await it.press('Copy');
+      expect(it.stage().nav.sheet()).toBeDefined(); // to be copied by hand
+      desk.clip.refuses = false;
+      await it.press('Copy');
+      expect(desk.clip.text).toBe(href);
+      expect(it.stage().nav.sheet()).toBeUndefined();
+      desk.fake.follow(href);
+      await it.until(() => it.page().find('dialog') !== null);
+      await it.press('Open in a new tab');
+      expect(it.stage().nav.sheet()).toBeUndefined();
+      // A program can call anything a link.
+      desk.fake.follow('javascript:alert(1)');
+      await it.settle();
+      expect(it.stage().nav.sheet()).toBeUndefined();
+    });
+
     test('a server that goes away is waited for; the screen stays until the new one is here', async () => {
       it.stage().setRelay('home', { state: 'lost' });
       await it.settle();
@@ -149,6 +177,14 @@ describeStage(
       expect(it.asked('box.reconnect')).toEqual([{ box: 'home/box-1' }]);
       it.stage().setBox('home/box-1', { state: 'online' });
       await it.settle();
+    });
+
+    test('lol’s own terminal goes with its page: else the relay thinks that somebody looks', async () => {
+      expect(desk.fake.terminals[0]?.disposed).toBe(false);
+      expect(said()).toBeDefined();
+      it.stage().nav.go({ at: 'fleet' });
+      await it.until(() => desk.fake.terminals[0]?.disposed === true);
+      expect(said()).toBeUndefined();
     });
   },
   { globals: desk.globals },

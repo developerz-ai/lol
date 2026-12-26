@@ -9,6 +9,7 @@ import {
   Errored,
   Loading,
   Match,
+  onCleanup,
   onSettled,
   Show,
   Switch,
@@ -18,6 +19,8 @@ import styles from './app.module.scss';
 import { BoxPage } from './box/box-page';
 import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
+import { CloseQuestion } from './nav/close-question';
+import { CloserContext, createCloser } from './nav/closer';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
 import type { SettingsSection } from './nav/place';
@@ -37,7 +40,10 @@ import { ToastRegion, useToast } from './parts/toast';
 import { DeckContext, useDeck } from './store/context';
 import { quiet } from './store/relay';
 import type { Deck, DeckId } from './store/types';
+import { later } from './term/browser-host';
 import { EarlyKeys } from './term/early-keys';
+import { createPool, PoolContext } from './term/pool';
+import { DesksContext, hearsOfDesks } from './term/splits';
 
 const SessionPage = part(() => import('./session/session-page'), 'SessionPage');
 const ShellsPage = part(() => import('./term/shells-page'), 'ShellsPage');
@@ -48,6 +54,7 @@ const Join = part(() => import('./setup/join'), 'Join');
 const AddBox = part(() => import('./setup/add-box'), 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
+const LinkSheet = part(() => import('./nav/link-sheet'), 'LinkSheet');
 
 setOver(() => import('./parts/over'));
 
@@ -65,9 +72,9 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
           <NavContext value={props.nav}>
             <SideContext value={createSide(() => localStorage)}>
               <ToastRegion>
-                <Opening>
+                <Terminals>
                   <Frame />
-                </Opening>
+                </Terminals>
               </ToastRegion>
             </SideContext>
           </NavContext>
@@ -77,12 +84,25 @@ export function DeckApp(props: DeckAppProps): JSX.Element {
   );
 }
 
-/** One place that opens terminals, for every button and key that asks for one. */
-function Opening(props: { readonly children: JSX.Element }): JSX.Element {
-  const opener = createOpener(useDeck(), useNav(), useToast());
+/**
+ * One place that opens and closes terminals, for every button and key that asks for it, and keeps
+ * what is not in view.
+ */
+function Terminals(props: { readonly children: JSX.Element }): JSX.Element {
+  const [deck, toast] = [useDeck(), useToast()];
+  const opener = createOpener(deck, useNav(), toast);
+  const pool = createPool(later);
+  onCleanup(() => pool.clear());
   return (
     <OpenerContext value={opener}>
-      {props.children}
+      <CloserContext value={createCloser(deck, toast)}>
+        <PoolContext value={pool}>
+          <DesksContext value={hearsOfDesks(() => localStorage)}>
+            {props.children}
+            <CloseQuestion />
+          </DesksContext>
+        </PoolContext>
+      </CloserContext>
       <Show when={opener.opening() !== undefined}>
         <EarlyKeys early={opener.early} place={COMING} />
       </Show>
@@ -301,6 +321,8 @@ function Sheets(): JSX.Element {
               return <Switcher pick={sheet.pick} onClose={close} />;
             case 'keys':
               return <KeySheet onClose={close} />;
+            case 'link':
+              return <LinkSheet href={sheet.href} onClose={close} />;
           }
         }}
       </Show>

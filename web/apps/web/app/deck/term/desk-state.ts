@@ -77,7 +77,7 @@ let count = 0;
 export const createDesk = (input: DeskInput): DeskState => {
   const { of, store } = input;
   /** As somebody made them; what is gone by now is still in there, and tells who its neighbour was. */
-  const [kept, setKept] = createSignal<Desk>(readDesk(store, of));
+  const [kept, setKept] = createSignal<Desk>(untrack(() => readDesk(store, of)));
   /** Not to be seen here any more, and maybe still on the relay's list. */
   const [closed, setClosed] = createSignal<ReadonlySet<PaneId>>(new Set());
   const [broken, setBroken] = createSignal<ReadonlySet<PaneId>>(new Set());

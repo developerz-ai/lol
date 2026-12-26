@@ -2,6 +2,7 @@
 // in it can become markup. A block that did not change keeps its element while the last one grows.
 import type { JSX } from '@solidjs/web';
 import { createMemo, For } from 'solid-js';
+import { AwayLink } from '../nav/away-link';
 import { asSeen } from '../parts/from-relay';
 import { webPage } from '../parts/web-page';
 import { CopyButton } from './copy-button';
@@ -15,9 +16,9 @@ type Inline = Extract<Block, { kind: 'paragraph' }>['children'][number];
 /** A model's `javascript:` or a file's path is text. */
 const away = (href: string, children: JSX.Element): JSX.Element =>
   webPage(href) !== undefined ? (
-    <a href={webPage(href)} target="_blank" rel="noreferrer" class={styles.link}>
+    <AwayLink href={href} class={styles.link}>
       {children}
-    </a>
+    </AwayLink>
   ) : (
     children
   );

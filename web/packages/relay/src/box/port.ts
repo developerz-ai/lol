@@ -154,6 +154,8 @@ export interface BoxHost {
   edit(spec: BoxSpec): void;
   /** Vitals every 2 s while on, else slow. */
   watch(on: boolean): void;
+  /** While somebody may ask something of it a channel is open for that, so it has one way to go. */
+  expect(on: boolean): void;
   /** Every setup step again. */
   setup(): void;
   /** The providers changed: write them there, now or when it is back. */

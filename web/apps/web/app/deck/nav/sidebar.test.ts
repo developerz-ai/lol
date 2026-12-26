@@ -102,6 +102,31 @@ describeStage(
       await it.settle();
     });
 
+    test('a terminal closes from its row, at its prompt at once', async () => {
+      it.stage().set('home/9', { runs: null, name: 'notes' });
+      await it.settle();
+      await it.press('Close notes');
+      expect(it.asked('session.close')).toEqual([{ session: 'home/9' }]);
+      expect(rows().join()).not.toContain('notes');
+      expect(it.stage().nav.place()).toEqual({ at: 'session', session: TASK });
+      // Tasks are closed on their page, where it says what is lost.
+      const crosses = [...it.page().all('aside nav button')].filter((button) =>
+        button.getAttribute('aria-label')?.startsWith('Close '),
+      );
+      expect(crosses).toHaveLength(it.stage().deck.beside(TASK).length);
+    });
+
+    test('where something runs its row asks first', async () => {
+      const [shell = ''] = it.stage().deck.beside(TASK);
+      it.stage().set(shell, { runs: 'vim' });
+      await it.settle();
+      await it.press('Close vim');
+      await it.until(() => it.page().find('dialog') !== null);
+      expect(it.text('dialog')).toContain('Close vim?');
+      await it.press('Keep it');
+      expect(it.asked('session.close')).toHaveLength(1);
+    });
+
     test('each server starts a task or a terminal on itself, whatever is in view', async () => {
       await it.press('New task on box-2');
       expect(it.stage().nav.sheet()).toMatchObject({ name: 'start', box: 'home/box-2' });

@@ -33,10 +33,11 @@ import type {
   Terminal,
   TermSink,
 } from './port';
-import { type Probe, type Seen, startProbe, TOO_LOUD } from './probe';
+import { type Probe, type Seen, SILENT, startProbe, TOO_LOUD } from './probe';
 import { Recent } from './recent';
 import { Sessions } from './sessions';
 import { Line, type LineOptions } from './ssh/line';
+import { OFFLINE } from './ssh/trunk';
 import { Steps } from './steps';
 import { openTerminal } from './terminal/open';
 
@@ -45,11 +46,6 @@ const AGAIN_MS = 1000;
 
 /** Without a word of the probe, which speaks every half minute at least. */
 const SILENT_MS = 90_000;
-const SILENT: Problem = {
-  code: 'silent',
-  message: 'The server is there, but nothing on it answers any more.',
-  fix: 'It may be out of memory, or one of its disks hangs. The relay tries again by itself.',
-};
 
 /** A release of lol that is not out yet, or a download that failed. */
 const LOL_AGAIN_MS = 30 * 60_000;
@@ -64,8 +60,6 @@ export interface HostOptions extends LineOptions {
   readonly silentMs?: number;
   readonly lolAgainMs?: number;
 }
-
-const OFFLINE = () => refuse('offline', 'The server is not connected right now.');
 
 export class Host implements BoxHost {
   readonly #env: BoxEnv;
@@ -340,10 +334,10 @@ export class Host implements BoxHost {
       // Not before: the sessions of a box that is online are taken for all it has.
       if (this.#state === 'connecting') this.#become('online', 'done');
     }
-    if (what.t === 'oom') this.#keeper.oom(what.name);
+    if (what.t === 'oom') this.#keeper.oom(what.name, what.capped);
     if (what.t !== 'vitals') return;
     this.#vitals = { at: Date.now(), ...what.vitals };
-    this.#keeper.hear(what.vitals);
+    this.#keeper.hear(what.vitals, what.up);
     this.#events.vitals(this.#vitals);
   }
 
@@ -370,7 +364,10 @@ export class Host implements BoxHost {
   watch(on: boolean): void {
     if (this.#watched !== on) this.#probe?.fast(on);
     this.#watched = on;
-    this.#line.watch(on);
+  }
+
+  expect(on: boolean): void {
+    this.#line.expect(on);
   }
 
   setup(): void {

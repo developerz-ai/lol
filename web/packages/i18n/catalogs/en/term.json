@@ -31,6 +31,7 @@
     "agent": "Agent",
     "close": "Close {name}",
     "closeAction": "Close the terminal",
+    "closeTheirs": "It was not started from here: an editor or somebody else may use it. What runs in it ends for them too.",
     "closeTitle": "Close {name}?",
     "label": "Agent and terminals",
     "shell": "Shell",

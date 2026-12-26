@@ -157,6 +157,11 @@ resume) # id lol-session by-itself limit
   [[ ! -e $d/queued ]] || echo queued
   [[ ! -e $d/last ]] || cat "$d/last" >&2
   ;;
+end-other) # name: a session of the user's own tmux
+  timeout 5 tmux -u kill-session -t "=$2" </dev/null 2>/dev/null
+  # Gone already is what was wanted.
+  (($? != 124)) || { echo "$SILENT" >&2; exit 1; }
+  ;;
 end) # id limit
   d=$web/$2
   [[ -d $d ]] || exit 3

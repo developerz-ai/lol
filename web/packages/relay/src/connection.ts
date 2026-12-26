@@ -196,7 +196,7 @@ export class Connection {
     const member = known ?? (await this.join(identity, input.password));
     this.parts.rename(member, identity);
     if (input.notify !== undefined) member.store.setNotifyToken(input.notify);
-    const page = new Page(this.wire, identity.until);
+    const page = new Page(this.wire, identity.until, this.since);
     // Closed while it was asked: nothing may stay behind for it.
     if (this.ended) throw refuse('bad_token', 'The page is gone.');
     member.connect(page);
@@ -264,10 +264,10 @@ export class Connection {
     this.closed();
   }
 
-  /** The socket is gone, from whichever end. */
-  closed(): void {
+  /** The socket is gone, from whichever end; `code` when it was not ours that closed it. */
+  closed(code?: number): void {
     this.ended = true;
-    if (this.page !== null) this.member?.disconnect(this.page);
+    if (this.page !== null) this.member?.disconnect(this.page, code);
     this.page = null;
     this.member = null;
   }

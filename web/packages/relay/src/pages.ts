@@ -20,6 +20,10 @@ export class Pages implements Iterable<Page> {
     return this.open.values();
   }
 
+  get any(): boolean {
+    return this.open.size > 0;
+  }
+
   add(page: Page): void {
     if (this.open.size >= MOST) {
       throw refuse(

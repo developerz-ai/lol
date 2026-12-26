@@ -42,6 +42,30 @@ describeStage('task-works', (it) => {
     expect(it.text('main')).toContain('+   return voucher ? sum - voucher.amount : sum;');
   });
 
+  test('a link in what lol wrote says where it leads; held with a key it is the browser’s', async () => {
+    const href = 'https://example.com/run/7';
+    const text = `The log is [here](${href}), and [there](file:///etc).`;
+    it.stage().push('home/1', at([words(text)], it.stage().deck.now()));
+    await it.until(() => it.page().find(`main a[href="${href}"]`) !== null);
+    const link = it.page().find(`main a[href="${href}"]`);
+    if (link === null) expect.unreachable('no link');
+    let kept = 0;
+    const click = async (held: object): Promise<void> => {
+      it.page().fire(link, 'click', { preventDefault: () => (kept += 1), ...held });
+      await it.settle();
+    };
+    for (const held of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+      await click(held);
+    }
+    expect([kept, it.stage().nav.sheet()]).toEqual([0, undefined]);
+    await click({});
+    expect([kept, it.stage().nav.sheet()]).toEqual([1, { name: 'link', href }]);
+    await it.until(() => it.page().find('dialog') !== null);
+    expect(it.text('dialog')).toContain('Open example.com?');
+    it.stage().nav.close();
+    await it.settle();
+  });
+
   test('an agent opens to its own words and calls', async () => {
     await it.press('worker:src/orders');
     expect(it.text('main')).toContain('The job reads first and locks after it.');

@@ -243,11 +243,7 @@ export abstract class ScriptedSessions {
   }
 
   async end(id: string): Promise<void> {
-    const { lol, session } = this.find(id);
-    if (session.external) {
-      throw refuse('invalid', 'Somebody else started this one; it is not closed from here.');
-    }
-    lol?.stop();
+    this.find(id).lol?.stop();
     this.live.delete(id);
     this.events.sessionGone(id);
     this.queue();
@@ -280,7 +276,7 @@ export abstract class ScriptedSessions {
         this.events.session(live.session);
       },
       exited: () => {
-        if (!session.external) void this.end(id);
+        void this.end(id);
       },
     });
   }

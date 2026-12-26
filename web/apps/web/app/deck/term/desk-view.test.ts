@@ -189,6 +189,26 @@ describeStage(
       expect(panes()).toEqual([id]);
     });
 
+    test('each tab has its cross, the agent and lol’s own terminal have none', async () => {
+      const crosses = () =>
+        [...it.page().all('[role="tablist"] button')]
+          .map((button) => button.getAttribute('aria-label'))
+          .filter((label) => label !== null);
+      expect(crosses()).toEqual(['Close Shell']);
+      const asked = it.asked('session.start').length;
+      it.stage().answer('session.start', it.stage().usual('session.start'));
+      task.hold('T');
+      await it.until(() => it.asked('session.start').length > asked && tabs().length === 4);
+      const place = it.stage().nav.place();
+      const made = place.at === 'session' ? (place.tab ?? '') : '';
+      it.stage().set(made, { runs: null });
+      await it.settle();
+      // The middle button, or Delete on the tab, does the same.
+      await it.key('[role="tab"][aria-selected="true"]', 'Delete');
+      expect(it.asked('session.close').at(-1)).toEqual({ session: made });
+      expect(tabs()).toHaveLength(3);
+    });
+
     test('one at its prompt closes at a press; where something runs it asks', async () => {
       const place = it.stage().nav.place();
       const id = place.at === 'session' ? (place.tab ?? '') : '';
@@ -233,21 +253,54 @@ describeStage(
       expect(tabs()).toHaveLength(2);
     });
 
-    test('a tmux of somebody else is looked at: no agent, and nothing here ends it', async () => {
+    test('from a server to another and back: the same terminal, nothing asked of the server', async () => {
+      await layOut();
+      await it.until(() => it.stage().term(HTOP) !== undefined);
+      const here = it.stage().nav.place();
+      const [first] = server.fake.terminals;
+      const opened = () => it.stage().sizes.filter(({ session }) => session === HTOP).length;
+      const go = (session: string, tab?: string): void =>
+        it.stage().nav.go({ at: 'session', session, ...(tab ? { tab } : {}) }, { replace: true });
+      go(HTOP);
+      await it.settle();
+      const cards = server.fake.cards;
+      go(TASK, SHELL);
+      await it.until(() => panes().includes(SHELL));
+      await it.until(() => server.fake.terminals.length === 3);
+      expect(first?.disposed).toBe(false);
+      expect(server.fake.cards).toBeLessThanOrEqual(cards);
+      // It goes on over there, and what it says meanwhile is on it.
+      it.stage()
+        .term(HTOP)
+        ?.data(new TextEncoder().encode('meanwhile'), () => {});
+      expect(first?.written).toContain('meanwhile');
+      const before = opened();
+      go(HTOP);
+      await it.until(() => panes().includes(HTOP));
+      await it.settle();
+      expect(server.fake.terminals).toHaveLength(3);
+      expect(it.page().find('[data-state]')?.getAttribute('data-state')).toBe('live');
+      // Its size again, as another page may have had it; no terminal anew.
+      expect(opened()).toBeLessThanOrEqual(before + 1);
+      expect(it.stage().term(HTOP)).toBeDefined();
+      it.stage().nav.go(here, { replace: true });
+      await it.settle();
+    });
+
+    test('a tmux of somebody else can be closed as well, and always asks', async () => {
       const place = it.stage().nav.place();
-      it.stage().set(HTOP, { external: true });
+      it.stage().set(HTOP, { external: true, runs: null });
       it.stage().nav.go({ at: 'session', session: HTOP }, { replace: true });
       await it.settle();
       expect(panes()).toEqual([HTOP]);
       expect(it.text('main')).not.toContain('Agent');
-      expect(it.button('Close htop')).toBeUndefined();
       server.hold('X');
-      await it.settle();
-      expect(it.page().find('dialog')).toBeNull();
+      await it.until(() => it.page().find('dialog') !== null);
+      expect(it.text('dialog')).toContain('It was not started from here');
+      await it.press('Keep it');
       expect(it.asked('session.close')).toEqual([]);
-      it.stage().set(HTOP, { external: false });
+      it.stage().set(HTOP, { external: false, runs: 'htop' });
       await it.settle();
-      expect(it.button('Close htop')).toBeDefined();
       it.stage().nav.go(place, { replace: true });
     });
 
@@ -281,7 +334,8 @@ describeStage(
       expect(it.asked('session.start')).toEqual([]);
       const seen: (string | null)[] = [];
       for (const tab of it.page().all('[role="tab"]')) {
-        Object.assign(tab, { scrollIntoView: () => seen.push(tab.textContent) });
+        // With its cross.
+        Object.assign(tab.parentNode ?? tab, { scrollIntoView: () => seen.push(tab.textContent) });
       }
       await choose('Shell');
       expect(panes()).toEqual([SHELL]);

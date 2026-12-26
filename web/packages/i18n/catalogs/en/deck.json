@@ -8,7 +8,8 @@
     "load": "Overloaded: load {load} per core",
     "memory": "Memory almost full: {free} left",
     "memoryPlain": "Memory almost full",
-    "oom": "{name} was ended: out of memory"
+    "oom": "{name} was ended {time} ago: the server was out of memory",
+    "oomOwn": "{name} was ended {time} ago: it reached the memory limit it runs under"
   },
   "back": "Back",
   "box": {
@@ -94,6 +95,11 @@
     "title": "Keys"
   },
   "left": "{time} left",
+  "link": {
+    "cancel": "Cancel",
+    "open": "Open in a new tab",
+    "title": "Open {host}?"
+  },
   "meter": {
     "cpu": "cpu",
     "disk": "disk",
@@ -161,6 +167,7 @@
     "runs_one": "1 runs",
     "runs_other": "{count} run",
     "show": "Unfold {name}",
+    "split": "Side by side with {names}",
     "unfold": "Show the sidebar"
   },
   "state": {

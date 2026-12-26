@@ -11,7 +11,11 @@ export const later = (fn: () => void, ms: number): (() => void) => {
   return () => clearTimeout(timer);
 };
 
-export const browserHost = (el: HTMLElement, copy: (text: string) => void): ScreenHost => {
+export const browserHost = (
+  el: HTMLElement,
+  /** Of whoever shows it. */
+  acts: Pick<ScreenHost, 'copy' | 'visit'>,
+): ScreenHost => {
   const style = getComputedStyle(el);
   return {
     page: document,
@@ -19,8 +23,7 @@ export const browserHost = (el: HTMLElement, copy: (text: string) => void): Scre
     hand: matchMedia('(pointer: coarse)').matches,
     theme: () => themeOf((name) => style.getPropertyValue(`--color-${name}`)),
     font: style.getPropertyValue('--font-mono').trim() || 'monospace',
-    copy,
-    visit: (link) => void open(link, '_blank', 'noopener,noreferrer'),
+    ...acts,
     later,
     frames: (tick) => frameLoop(tick, { el }),
   };

@@ -4,8 +4,9 @@ import type { Session, SessionState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
 import { Tally } from './bounds';
 import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
+import { Others } from './others';
 import type { Notes, StartSession } from './port';
-import type { Front, Meta, Other, Seen, SeenSession } from './probe';
+import type { Front, Meta, Seen, SeenSession } from './probe';
 import common from './scripts/common.sh' with { type: 'text' };
 import into from './scripts/into.sh' with { type: 'text' };
 import runText from './scripts/run.sh' with { type: 'text' };
@@ -14,7 +15,7 @@ import confText from './scripts/tmux.conf' with { type: 'text' };
 import { quote } from './ssh/command';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
-import { markOf, otherName, viewOf, viewOfOther } from './view';
+import { markOf, otherName, viewOf } from './view';
 import { Waiting } from './waiting';
 
 const script = `run_text=${quote((into + runText).trimEnd())}
@@ -58,7 +59,8 @@ export class Sessions {
   readonly #tally: Tally;
   #seen = new Map<string, SeenSession>();
   readonly #fronts = new Map<string, Front>();
-  #others: readonly Other[] = [];
+  /** Of the user's own tmux. */
+  readonly #others: Others;
   /** What the page has of each, as text, so that only a change is told. */
   readonly #told = new Map<string, string>();
   /** Those a new probe has not spoken of yet; gone when it is through. */
@@ -74,7 +76,7 @@ export class Sessions {
   /** Could not be started again: a person has to look. */
   readonly #givenUp = new Set<string>();
   #bootedAt = 0;
-  #oomAt = Number.NEGATIVE_INFINITY;
+  #oom = { at: Number.NEGATIVE_INFINITY, capped: false };
   #filling = false;
   /** What is typed to the lols. */
   readonly talk: Talk;
@@ -83,6 +85,13 @@ export class Sessions {
     this.#env = env;
     this.#kept = new Waiting(env.notes);
     this.#tally = new Tally((bytes) => env.keep(bytes));
+    this.#others = new Others({
+      box: env.box,
+      home: () => this.#home,
+      changed: (session) => this.#tellOnce(session),
+      gone: (id) => void (this.#told.delete(id) && env.gone(id)),
+      end: (name) => this.#script('end-other', name),
+    });
     this.talk = new Talk({
       find: (id) => this.#find(id),
       run: (text, options) => env.run(text, options),
@@ -99,7 +108,7 @@ export class Sessions {
       ...[...this.#seen.values()]
         .filter((seen) => !this.#ending.has(seen.id))
         .map((seen) => this.#view(seen)),
-      ...this.#others.map((other) => viewOfOther(other, this.#env.box, this.#home)),
+      ...this.#others.list(),
     ];
   }
 
@@ -107,6 +116,7 @@ export class Sessions {
   begin(): void {
     this.#unheard = new Set([...this.#seen.keys()].filter((id) => !this.#lost.has(id)));
     this.#complete = false;
+    this.#others.begin();
   }
 
   /** The server was installed anew: its files, and with them the sessions, are gone. */
@@ -153,10 +163,10 @@ export class Sessions {
         this.fill(); // what could not begin, on a full disk for one, may by now
         return;
       case 'oom':
-        this.#oomAt = Date.now();
+        this.#oom = { at: Date.now(), capped: what.capped };
         return;
       case 'others':
-        this.#hearOthers(what.list);
+        this.#others.hear(what.list);
         return;
       case 'gone':
         this.#drop(what.id);
@@ -218,21 +228,6 @@ export class Sessions {
     this.#tell(id);
   }
 
-  #hearOthers(others: readonly Other[]): void {
-    const before = this.#others;
-    this.#others = others;
-    for (const other of others) {
-      const session = viewOfOther(other, this.#env.box, this.#home);
-      this.#tellOnce(session);
-    }
-    for (const { name, path, created, cmd } of before) {
-      if (others.some((other) => other.name === name)) continue;
-      const { id } = viewOfOther({ name, path, created, cmd }, this.#env.box, this.#home);
-      this.#told.delete(id);
-      this.#env.gone(id);
-    }
-  }
-
   #view(seen: SeenSession): Session {
     const { box, notes } = this.#env;
     // Until the probe has seen it again.
@@ -277,7 +272,9 @@ export class Sessions {
   #cause(seen: SeenSession): string {
     const last = seen.state === null ? seen.meta.created : seen.state.changed_at * 1000;
     if (last < this.#bootedAt) return 'The server was restarted.';
-    if (Date.now() - this.#oomAt < OOM_MS) return 'The server ran out of memory.';
+    const oom = Date.now() - this.#oom.at < OOM_MS;
+    if (oom && this.#oom.capped) return 'It used all the memory that one task may have here.';
+    if (oom) return 'The server ran out of memory.';
     return 'lol was cut off in the middle of its work.';
   }
 
@@ -355,7 +352,10 @@ export class Sessions {
     const seen = this.#seen.get(local);
     if (seen !== undefined && !this.#ending.has(local)) return seen;
     if (otherName(local) !== null) {
-      throw refuse('not_ours', 'This one was not started by lol. It can only be looked at.');
+      throw refuse(
+        'not_ours',
+        'This terminal was not started from here: it can be used and closed.',
+      );
     }
     throw refuse('not_found', 'This session is not there any more.');
   }
@@ -364,9 +364,7 @@ export class Sessions {
   tmux(id: string): { readonly name: string; readonly ours: boolean } {
     const local = id.slice(id.indexOf('.') + 1);
     const name = otherName(local);
-    if (name !== null && this.#others.some((other) => other.name === name)) {
-      return { name, ours: false };
-    }
+    if (name !== null) return this.#others.tmux(name);
     const seen = this.#find(id);
     if (seen.queued) throw refuse('not_started', 'It waits in the queue and has no terminal yet.');
     if (!seen.live) throw refuse('not_running', 'Its terminal is gone.', 'Resume it, or close it.');
@@ -475,6 +473,8 @@ export class Sessions {
 
   /** Off the list at once; the shells opened beside it go with it. */
   async end(id: string): Promise<void> {
+    const theirs = otherName(id.slice(id.indexOf('.') + 1));
+    if (theirs !== null) return this.#others.end(theirs);
     const seen = this.#find(id);
     const beside = [...this.#seen.values()].filter((other) => other.meta.beside === seen.id);
     await Promise.all([seen, ...beside].map((each) => this.#end(each.id)));

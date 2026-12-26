@@ -56,7 +56,8 @@ const LINES: Readonly<
 };
 /** A test run may eat the memory for a moment: only what stays is told. */
 const MEMORY_STAYS_MS = 60_000;
-const OOM_SHOWN_MS = 6 * 60 * 60_000;
+/** How long a kill is told: of a server that was full, and of one program at a ceiling of its own. */
+const OOM_SHOWN_MS: Readonly<Record<Level, number>> = { bad: 6 * 60 * 60_000, warn: 30 * 60_000 };
 
 /** Docker's list of its build cache can have thousands of entries. */
 const MAX_MEASURED = 4 * 1024 * 1024;
@@ -151,17 +152,23 @@ export class Keeper {
     };
   }
 
-  /** The kernel killed `name` for its memory. */
-  oom(name: string): void {
+  /** The kernel killed `name` for its memory; `capped`: only that program was at its ceiling. */
+  oom(name: string, capped: boolean): void {
     const at = this.#now();
+    const level = capped ? 'warn' : 'bad';
+    const before = this.#alerts.find((alert) => alert.kind === 'oom');
+    // A server that was full is the worse news, and stays.
+    if (capped && before?.level === 'bad') return;
     this.#set([
-      ...this.#alerts.filter((alert) => alert.kind !== 'oom'),
-      { kind: 'oom', level: 'bad', value: name, at },
+      ...this.#alerts.filter((alert) => alert !== before),
+      { kind: 'oom', level, value: name, at },
     ]);
   }
 
-  hear(vitals: Omit<Vitals, 'at'>): void {
+  /** `up`: seconds since the server was started. */
+  hear(vitals: Omit<Vitals, 'at'>, up: number): void {
     const now = this.#now();
+    const booted = now - up * 1000;
     const disk = percent(vitals.disk);
     const memory = percent(vitals.mem);
     if (memory < LINES.memory.warn[0]) this.#memorySince = null;
@@ -173,7 +180,10 @@ export class Keeper {
       this.#alert('disk', Math.round(disk), now),
       ...(stays || known ? [this.#alert('memory', Math.round(memory), now)] : []),
       this.#alert('load', Math.round((vitals.load[1] / this.#env.cores()) * 10) / 10, now),
-      this.#alerts.find((alert) => alert.kind === 'oom' && now - alert.at < OOM_SHOWN_MS),
+      // What was killed before the server was started again is over.
+      this.#alerts.find(
+        ({ kind, level, at }) => kind === 'oom' && at >= booted && now - at < OOM_SHOWN_MS[level],
+      ),
     ];
     this.#set(next.filter((alert) => alert !== undefined));
     this.#keep(disk, now);

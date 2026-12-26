@@ -115,6 +115,7 @@ export const openTerminal = async (
     },
     quiet: true, // an empty line would let go of the session
   });
+  term.begin();
   const opened = pipe;
   return {
     write: (bytes) => term.write(bytes),

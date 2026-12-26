@@ -56,6 +56,9 @@ export class FakeHost implements BoxHost {
   early = '';
   spec: BoxSpec;
 
+  /** Whether a channel is held open for whoever may ask. */
+  expected = false;
+
   constructor(
     readonly env: BoxEnv,
     readonly events: BoxEvents,
@@ -119,6 +122,9 @@ export class FakeHost implements BoxHost {
   edit(spec: BoxSpec): void {
     this.spec = spec;
     this.note('edit', spec.name, spec.order, spec.limit);
+  }
+  expect(on: boolean): void {
+    this.expected = on;
   }
   watch(on: boolean): void {
     this.note('watch', on);
