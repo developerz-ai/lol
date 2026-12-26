@@ -14,11 +14,11 @@ import {
   Switch,
   untrack,
 } from 'solid-js';
+import { askLink } from '../nav/away-link';
 import { useNav } from '../nav/nav';
 import { Button } from '../parts/button';
 import { Keys } from '../parts/keys';
 import { useT } from '../parts/text';
-import { webPage } from '../parts/web-page';
 import { useDeck } from '../store/context';
 import { problemOf } from '../store/error';
 import { quiet } from '../store/relay';
@@ -162,10 +162,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
       screen()?.fit(font);
     },
     copy,
-    visit: (link) => {
-      const href = webPage(link);
-      if (href !== undefined) nav.open({ name: 'link', href });
-    },
+    visit: (link) => void askLink(nav, link),
   };
   // From here on it is ours, also what happens before it is seen.
   live?.give(owner);
@@ -314,7 +311,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
               <Show when={note() === 'copied'}>
                 <Icon glyph={iconCheck} />
               </Show>
-              {note() === 'copied' ? t('term.copied') : t('term.clipboardRefused')}
+              {note() === 'copied' ? t('deck.copied') : t('term.clipboardRefused')}
             </span>
           </Match>
           <Match when={state().at === 'lost'}>
@@ -352,7 +349,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
             </Button>
           </Show>
           <Button onClick={again}>
-            {isGone() ? t('term.anew') : t('term.again')} <Keys combo="enter" />
+            {isGone() ? t('deck.newTerminal') : t('term.again')} <Keys combo="enter" />
           </Button>
         </div>
       </Show>

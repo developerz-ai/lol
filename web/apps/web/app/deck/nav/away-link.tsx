@@ -3,7 +3,14 @@
 
 import type { JSX } from '@solidjs/web';
 import { webPage } from '../parts/web-page';
-import { useNav } from './nav';
+import { type Nav, useNav } from './nav';
+
+/** Asks before it leads away; answers whether it is a web page at all. */
+export const askLink = (nav: Nav, address: string): boolean => {
+  const href = webPage(address);
+  if (href !== undefined) nav.open({ name: 'link', href });
+  return href !== undefined;
+};
 
 export function AwayLink(props: {
   readonly href: string;
@@ -18,10 +25,8 @@ export function AwayLink(props: {
       rel="noreferrer"
       class={props.class}
       onClick={(event) => {
-        const href = webPage(props.href);
-        if (href === undefined || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        event.preventDefault();
-        nav.open({ name: 'link', href });
+        if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (askLink(nav, props.href)) event.preventDefault();
       }}
     >
       {props.children}

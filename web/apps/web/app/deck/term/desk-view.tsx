@@ -2,6 +2,7 @@
 // keys that split, close and walk them. A task's page has the agent among them.
 
 import type { JSX } from '@solidjs/web';
+import type { IconGlyph } from '@ultimat3/ui';
 import { iconColumns2 } from '@ultimat3/ui/icons/columns-2';
 import { iconKeyboard } from '@ultimat3/ui/icons/keyboard';
 import { iconPlus } from '@ultimat3/ui/icons/plus';
@@ -27,7 +28,7 @@ import styles from './desk.module.scss';
 import { createDesk } from './desk-state';
 import { EarlyKeys } from './early-keys';
 import { Panes } from './panes';
-import { panesOf } from './split';
+import { panesOf, type Way } from './split';
 import { useDesks } from './splits';
 import { Terminal } from './terminal';
 
@@ -101,7 +102,7 @@ export function Desk(props: DeskProps): JSX.Element {
     const shells = panes.map((id) => {
       const session = known(id);
       if (id === 'agent') return { id, base: t('term.tabs.agent') };
-      if (id === 'term') return { id, base: t('term.tabs.terminal') };
+      if (id === 'term') return { id, base: t('deck.terminal') };
       if (session === undefined) return { id, base: t('term.tabs.shell') };
       // Where the task itself works the folder says nothing.
       const isHome = session.dir === home && typeof session.runs !== 'string';
@@ -116,13 +117,14 @@ export function Desk(props: DeskProps): JSX.Element {
   const closes = (pane: PaneId): boolean =>
     pane !== 'agent' && pane !== 'term' && !desk.isComing(pane);
   /** What the cross of a tab closes: of several panes the one that was used last. */
-  const itemOf = (panes: readonly PaneId[], last: PaneId): TabItem<PaneId> => ({
+  const itemOf = (panes: readonly PaneId[], last: PaneId) => ({
+    last,
     value: panes[0] ?? '',
     label: panes.map(name).join(' | '),
     ...(closes(last) ? { close: t('term.tabs.close', { name: name(last) }) } : {}),
   });
   /** On a narrow window each pane is a tab. */
-  const items = createMemo((): readonly TabItem<PaneId>[] => {
+  const items = createMemo((): readonly (TabItem<PaneId> & { readonly last: PaneId })[] => {
     const front = desk.front();
     return roomy()
       ? desk.tabs().map((tab) => {
@@ -165,12 +167,8 @@ export function Desk(props: DeskProps): JSX.Element {
     if (pane !== undefined) closer.close(pane, name(pane), () => desk.close(pane));
   };
   /** By the cross of a tab. */
-  const closeTab = (value: PaneId): void => {
-    const tab = desk.tabs().find((each) => panesOf(each)[0] === value);
-    const front = desk.front();
-    if (!roomy() || tab === undefined) close(value);
-    else close(front !== undefined && panesOf(tab).includes(front) ? front : desk.lastIn(tab));
-  };
+  const closeTab = (value: PaneId): void =>
+    close(items().find((item) => item.value === value)?.last);
 
   /** How each pane is given the keys. */
   const keys = new Map<PaneId, () => void>([
@@ -222,6 +220,24 @@ export function Desk(props: DeskProps): JSX.Element {
     }
   });
 
+  const Split = (one: {
+    readonly way: Way;
+    readonly icon: IconGlyph;
+    readonly keys: string;
+    readonly children: JSX.Element;
+  }): JSX.Element => (
+    <Button
+      small
+      kind="quiet"
+      icon={one.icon}
+      title={keyNames(one.keys, isApple(navigator.platform))}
+      disabled={desk.busy()}
+      onClick={() => void desk.split(one.way)}
+    >
+      {one.children}
+    </Button>
+  );
+
   return (
     <div
       class={styles.desk}
@@ -247,26 +263,12 @@ export function Desk(props: DeskProps): JSX.Element {
         />
         <span class={styles.tools}>
           <Show when={roomy()}>
-            <Button
-              small
-              kind="quiet"
-              icon={iconColumns2}
-              title={keyNames('alt+shift+r', isApple(navigator.platform))}
-              disabled={desk.busy()}
-              onClick={() => void desk.split('row')}
-            >
+            <Split way="row" icon={iconColumns2} keys="alt+shift+r">
               {t('term.panes.right')}
-            </Button>
-            <Button
-              small
-              kind="quiet"
-              icon={iconRows2}
-              title={keyNames('alt+shift+d', isApple(navigator.platform))}
-              disabled={desk.busy()}
-              onClick={() => void desk.split('column')}
-            >
+            </Split>
+            <Split way="column" icon={iconRows2} keys="alt+shift+d">
               {t('term.panes.down')}
-            </Button>
+            </Split>
           </Show>
           <IconButton
             small

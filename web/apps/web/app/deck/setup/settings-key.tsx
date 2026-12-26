@@ -132,7 +132,7 @@ function Bring(props: { readonly relay: RelayLink; readonly onClose: () => void 
           {t('setup.key.use')}
         </Button>
         <Button kind="quiet" onClick={() => props.onClose()}>
-          {t('setup.provider.cancel')}
+          {t('deck.cancel')}
         </Button>
       </div>
     </div>

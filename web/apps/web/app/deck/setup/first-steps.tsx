@@ -158,7 +158,7 @@ export function FirstSteps(): JSX.Element {
 
         <Step
           number={3}
-          title={t('setup.step.servers')}
+          title={t('deck.fleet.title')}
           done={readyBox() !== undefined}
           later={relay() === undefined}
         >

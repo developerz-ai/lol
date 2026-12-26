@@ -352,6 +352,8 @@ describeStage(
       expect(seen).toEqual(['Shell']);
       expect(it.button('Close Shell')).toBeDefined();
       await it.press('Keys');
+      // It is there once its part of the script is.
+      await it.until(() => it.stage().nav.sheet() !== undefined);
       expect(it.stage().nav.sheet()).toEqual({ name: 'keys' });
       expect(it.asked('session.close')).toEqual([]);
     });

@@ -100,7 +100,7 @@ export function Rail(): JSX.Element {
   const prs = createMemo(() => (now().prs.length > 0 ? now().prs : session().prs));
   const facts = createMemo(() =>
     [
-      [t('session.rail.model'), session().model ?? undefined],
+      [t('setup.model.label'), session().model ?? undefined],
       [
         t('session.rail.time'),
         session().goal === null
@@ -115,13 +115,13 @@ export function Rail(): JSX.Element {
     <div class={styles.rail}>
       <Show when={goalOf(session())}>
         {(goal) => (
-          <Part name={t('session.rail.goal')}>
+          <Part name={t('session.compose.asGoal')}>
             <p class={styles.goal}>{goal()}</p>
           </Part>
         )}
       </Show>
       <Show when={now().todo.length > 0}>
-        <Part name={t('session.rail.todo')} note={t('session.rail.progress', countOf(now().todo))}>
+        <Part name={t('session.rail.todo')} note={t('deck.ofSteps', countOf(now().todo))}>
           <TodoList items={now().todo} />
         </Part>
       </Show>

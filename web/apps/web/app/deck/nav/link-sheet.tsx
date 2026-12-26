@@ -5,31 +5,11 @@
 import type { JSX } from '@solidjs/web';
 import { iconCopy } from '@ultimat3/ui/icons/copy';
 import { iconExternalLink } from '@ultimat3/ui/icons/external-link';
-import { onSettled } from 'solid-js';
 import { Button, LinkButton } from '../parts/button';
 import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
 import { useToast } from '../parts/toast';
 import styles from './link-sheet.module.scss';
-
-/** In the sheet, so drawn when that is: the sheet itself is loaded after the page. */
-function Address(props: { readonly href: string }): JSX.Element {
-  let line: HTMLElement | undefined;
-  // Enter opens it.
-  onSettled(() => {
-    line?.closest('dialog')?.querySelector<HTMLElement>('footer a')?.focus();
-  });
-  return (
-    <p
-      class={styles.address}
-      ref={(el) => {
-        line = el;
-      }}
-    >
-      {props.href}
-    </p>
-  );
-}
 
 export function LinkSheet(props: {
   /** Of a web page. */
@@ -52,9 +32,10 @@ export function LinkSheet(props: {
     <Sheet
       title={t('deck.link.title', { host: new URL(props.href).host })}
       onClose={props.onClose}
+      focus="footer a"
       footer={
         <>
-          <Button onClick={props.onClose}>{t('deck.link.cancel')}</Button>
+          <Button onClick={props.onClose}>{t('deck.cancel')}</Button>
           <Button icon={iconCopy} onClick={() => void copy()}>
             {t('deck.copy')}
           </Button>
@@ -70,7 +51,7 @@ export function LinkSheet(props: {
         </>
       }
     >
-      <Address href={props.href} />
+      <p class={styles.address}>{props.href}</p>
     </Sheet>
   );
 }

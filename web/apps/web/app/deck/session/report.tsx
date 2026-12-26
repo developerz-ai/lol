@@ -60,7 +60,7 @@ export function Report(props: { readonly block: EndBlock }): JSX.Element {
       it === null ? undefined : money(t, it.cost_usd, it.cost_estimated === true),
       it === null || it.tokens === 0
         ? undefined
-        : t('session.end.tokens', { tokens: tokens(t, it.tokens) }),
+        : t('session.agents.tokens', { tokens: tokens(t, it.tokens) }),
       clock(t.locale, props.block.at, deck.now()),
     ]
       .filter((each) => each !== undefined)
@@ -103,7 +103,7 @@ export function Report(props: { readonly block: EndBlock }): JSX.Element {
             <Rows name={t('session.end.failed')} rows={it().failed} bad machine />
             <Show when={it().prs.length > 0}>
               <div class={styles.group}>
-                <h3 class={styles.label}>{t('session.end.prs')}</h3>
+                <h3 class={styles.label}>{t('session.rail.prs')}</h3>
                 <PrList prs={it().prs} />
               </div>
             </Show>
@@ -125,12 +125,12 @@ export function Report(props: { readonly block: EndBlock }): JSX.Element {
           >
             <Show when={props.block.run}>
               <Button kind="primary" onClick={() => actions.again()}>
-                {t('session.end.again')}
+                {t('session.head.again')}
               </Button>
             </Show>
           </Show>
           <Show when={props.block.run}>
-            <Button onClick={() => actions.close()}>{t('session.end.close')}</Button>
+            <Button onClick={() => actions.close()}>{t('session.head.close')}</Button>
           </Show>
         </div>
       </Show>

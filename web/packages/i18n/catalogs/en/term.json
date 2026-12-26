@@ -1,8 +1,6 @@
 {
   "again": "Open again",
-  "anew": "New terminal",
   "clipboardRefused": "The browser does not allow the clipboard here",
-  "copied": "Copied",
   "ended": "This terminal has ended.",
   "endedCode": "This terminal ended with code {code}.",
   "keys": {
@@ -11,12 +9,10 @@
     "down": "Down",
     "esc": "Escape",
     "escShort": "Esc",
-    "label": "Keys",
     "left": "Left",
     "paste": "Paste",
     "right": "Right",
     "tab": "Tab",
-    "tabShort": "Tab",
     "up": "Up"
   },
   "killed": "This terminal was killed (code 137). Mostly that means that the server ran out of memory.",
@@ -34,7 +30,6 @@
     "closeTheirs": "It was not started from here: an editor or somebody else may use it. What runs in it ends for them too.",
     "closeTitle": "Close {name}?",
     "label": "Agent and terminals",
-    "shell": "Shell",
-    "terminal": "Terminal"
+    "shell": "Shell"
   }
 }

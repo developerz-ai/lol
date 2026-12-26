@@ -23,7 +23,7 @@ export function OfferList(props: OfferListProps): JSX.Element {
       case 'command':
         return t(`session.command.${offer.name}`);
       case 'level':
-        return offer.name === 'auto' ? t('session.command.auto') : undefined;
+        return offer.name === 'auto' ? t('setup.model.own') : undefined;
       case 'model':
         return offer.ref;
     }

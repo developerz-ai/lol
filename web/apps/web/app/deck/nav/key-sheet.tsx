@@ -14,15 +14,15 @@ export function KeySheet(props: { readonly onClose: () => void }): JSX.Element {
     { combos: ['n', 'alt+shift+n'], does: t('deck.newTask') },
     { combos: ['t', 'alt+shift+t'], does: t('deck.newTerminal') },
     { combos: ['alt+shift+b'], does: t('deck.keys.side') },
-    { combos: ['h'], does: t('deck.keys.home') },
+    { combos: ['h'], does: t('deck.nav.home') },
     { combos: ['?'], does: t('deck.keys.title') },
   ];
   const panes = [
-    { combos: ['alt+shift+r'], does: t('deck.keys.right') },
-    { combos: ['alt+shift+d'], does: t('deck.keys.down') },
+    { combos: ['alt+shift+r'], does: t('term.panes.right') },
+    { combos: ['alt+shift+d'], does: t('term.panes.down') },
     { combos: ['alt+shift+arrows'], does: t('deck.keys.move') },
     { combos: ['alt+shift+plus', 'alt+shift+minus'], does: t('deck.keys.grow') },
-    { combos: ['alt+shift+x'], does: t('deck.keys.close') },
+    { combos: ['alt+shift+x'], does: t('term.tabs.closeAction') },
   ];
   const List = (list: { readonly rows: typeof rows }): JSX.Element => (
     <dl class={styles.keys}>

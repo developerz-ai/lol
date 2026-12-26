@@ -96,7 +96,7 @@ function Row(props: {
           label={t('setup.server.menu', { name: props.provider.name })}
           items={[
             { label: t('setup.provider.change'), onSelect: () => setOver('change') },
-            { label: t('setup.provider.remove'), danger: true, onSelect: () => setOver('remove') },
+            { label: t('setup.server.remove'), danger: true, onSelect: () => setOver('remove') },
           ]}
         />
       </div>
@@ -118,8 +118,8 @@ function Row(props: {
       </Show>
       <Show when={over() === 'remove'}>
         <Confirm
-          title={t('setup.provider.removeTitle', { name: props.provider.name })}
-          action={t('setup.provider.remove')}
+          title={t('deck.remove.title', { name: props.provider.name })}
+          action={t('setup.server.remove')}
           onConfirm={remove}
           onClose={() => setOver(undefined)}
         >

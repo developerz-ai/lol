@@ -203,7 +203,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
     const relay = deck.relays().length > 1 ? deck.relayOf(box.id)?.name : undefined;
     return [
       relay === undefined ? box.name : `${box.name} (${relay})`,
-      box.state === 'online' ? undefined : t('start.offline'),
+      box.state === 'online' ? undefined : t('deck.box.offline'),
       hasPlace
         ? tasks === 0
           ? t('start.free')
@@ -217,7 +217,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
   };
   const usualModel = (): string => {
     const ref = deck.relayOf(boxId() ?? '')?.defaults()?.model;
-    return ref == null ? t('start.modelOwn') : modelName(ref);
+    return ref == null ? t('setup.model.own') : modelName(ref);
   };
   const readModels = async (): Promise<void> => {
     const box = boxId();
@@ -238,7 +238,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
 
   return (
     <Sheet
-      title={t('start.title')}
+      title={t('deck.newTask')}
       onClose={props.onClose}
       footer={
         loads().length === 0 ? undefined : (
@@ -255,7 +255,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
             title={t('start.noServer.title')}
             action={
               <Button kind="primary" onClick={() => nav.open({ name: 'add-box' })}>
-                {t('start.noServer.add')}
+                {t('setup.server.title')}
               </Button>
             }
           >
@@ -271,8 +271,8 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
               autofocus
               rows={3}
               value={text()}
-              aria-label={t('start.what')}
-              placeholder={t('start.what')}
+              aria-label={t('session.compose.goal')}
+              placeholder={t('session.compose.goal')}
               onInput={(event) => type(event.currentTarget.value)}
               onKeyDown={(event) => {
                 const byFinger = matchMedia('(pointer: coarse)').matches;
@@ -288,9 +288,13 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
             label={t('start.as.label')}
             value={how()}
             options={[
-              { value: 'goal', label: t('start.as.goal'), hint: t('start.as.goalHint') },
-              { value: 'message', label: t('start.as.message'), hint: t('start.as.messageHint') },
-              { value: 'shell', label: t('start.as.shell'), hint: t('start.as.shellHint') },
+              { value: 'goal', label: t('session.compose.asGoal'), hint: t('start.as.goalHint') },
+              {
+                value: 'message',
+                label: t('session.compose.asMessage'),
+                hint: t('start.as.messageHint'),
+              },
+              { value: 'shell', label: t('deck.terminal'), hint: t('start.as.shellHint') },
             ]}
             onChange={setHow}
           />
@@ -346,7 +350,7 @@ export function StartSheet(props: StartSheetProps): JSX.Element {
             >
               {(all) => (
                 <SelectField
-                  label={t('start.model')}
+                  label={t('setup.model.label')}
                   value={model()}
                   options={[
                     { value: '', label: t('start.modelDefault', { model: usualModel() }) },

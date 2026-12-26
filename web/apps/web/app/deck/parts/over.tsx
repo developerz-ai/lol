@@ -12,7 +12,7 @@ import {
   toastStore,
 } from '@ultimat3/ui';
 import type { Problem } from '@web/protocol';
-import { createSignal, flush, onCleanup, onSettled, Show } from 'solid-js';
+import { createSignal, flush, onCleanup, onSettled, Show, untrack } from 'solid-js';
 import { problemOf } from '../store/error';
 import { Button, IconButton } from './button';
 import type { MenuProps } from './menu';
@@ -69,10 +69,13 @@ const NARROW = '(width < 48rem)';
 
 /**
  * Closes the dialog in it when it is taken away: only then does the browser give the focus back to
- * who opened it, and "Back" takes a sheet away without a word.
+ * who opened it, and "Back" takes a sheet away without a word. `focus` has it first.
  */
-const closedOnLeaving = (): ((el: HTMLElement) => void) => {
+const closedOnLeaving = (focus: string | undefined): ((el: HTMLElement) => void) => {
   let around: HTMLElement | undefined;
+  onSettled(() => {
+    if (focus !== undefined) around?.querySelector<HTMLElement>(focus)?.focus();
+  });
   onCleanup(() => around?.querySelector('dialog')?.close());
   return (el) => {
     around = el;
@@ -83,7 +86,7 @@ export function SheetOver(props: SheetProps): JSX.Element {
   // Read once: a dialog that turned into a drawer would lose what is typed in it.
   const { matches: narrow } = matchMedia(NARROW);
   return (
-    <span class={sheet.around} ref={closedOnLeaving()}>
+    <span class={sheet.around} ref={closedOnLeaving(untrack(() => props.focus))}>
       {narrow ? (
         <Drawer
           open
@@ -116,11 +119,6 @@ export function ConfirmOver(props: ConfirmProps): JSX.Element {
   const t = useT();
   const [busy, setBusy] = createSignal(false);
   const [trouble, setTrouble] = createSignal<Problem | undefined>();
-  let words: HTMLElement | undefined;
-  // The way out has the focus: Enter by mistake takes nothing away.
-  onSettled(() => {
-    words?.closest('dialog')?.querySelector<HTMLElement>('footer button')?.focus();
-  });
   // Not while it runs: a refusal would be told to nobody.
   const close = (): void => {
     if (!busy()) props.onClose();
@@ -140,6 +138,8 @@ export function ConfirmOver(props: ConfirmProps): JSX.Element {
     <SheetOver
       title={props.title}
       onClose={close}
+      // The way out: Enter by mistake takes nothing away.
+      focus="footer button"
       footer={
         <>
           <Button onClick={close}>{t('deck.keep')}</Button>
@@ -149,14 +149,7 @@ export function ConfirmOver(props: ConfirmProps): JSX.Element {
         </>
       }
     >
-      <p
-        class={sheet.question}
-        ref={(el) => {
-          words = el;
-        }}
-      >
-        {props.children}
-      </p>
+      <p class={sheet.question}>{props.children}</p>
       <Show when={trouble()}>{(why) => <Trouble problem={why()} />}</Show>
     </SheetOver>
   );

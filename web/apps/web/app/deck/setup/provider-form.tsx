@@ -209,7 +209,7 @@ function KeyForm(props: ProviderFormProps & { readonly kind: Kind }): JSX.Elemen
         <Show when={props.onCancel}>
           {(cancel) => (
             <Button kind="quiet" onClick={() => cancel()()}>
-              {t('setup.provider.cancel')}
+              {t('deck.cancel')}
             </Button>
           )}
         </Show>

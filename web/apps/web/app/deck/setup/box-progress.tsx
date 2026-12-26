@@ -43,7 +43,7 @@ function Progress(props: { readonly box: Box }): JSX.Element {
     });
   };
   const again = (name: 'box.setup' | 'box.reconnect'): JSX.Element => (
-    <Button onClick={() => ask(name)}>{t('setup.box.again')}</Button>
+    <Button onClick={() => ask(name)}>{t('deck.retry')}</Button>
   );
   return (
     <section class={styles.box}>

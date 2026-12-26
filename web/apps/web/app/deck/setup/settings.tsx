@@ -27,13 +27,11 @@ export function Settings(props: { readonly section?: SettingsSection | undefined
   const name = (each: SettingsSection): string => t(`setup.settings.${each}`);
   return (
     <>
-      <PageHeader
-        title={props.section === undefined ? t('setup.settings.title') : name(section())}
-      />
+      <PageHeader title={props.section === undefined ? t('deck.nav.settings') : name(section())} />
       <div
         class={[styles.settings, { [styles.list ?? '']: props.section === undefined }] as string[]}
       >
-        <nav class={styles.nav} aria-label={t('setup.settings.title')}>
+        <nav class={styles.nav} aria-label={t('deck.nav.settings')}>
           <For each={SECTIONS}>
             {(each) => (
               <a

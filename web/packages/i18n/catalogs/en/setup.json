@@ -7,7 +7,6 @@
     "signedInAs": "Signed in with GitHub as {login}"
   },
   "box": {
-    "again": "Try again",
     "byKey": "Or put the key there yourself, then try again.",
     "byPassword": "Sign in with password",
     "password": "Password of {user}",
@@ -18,8 +17,6 @@
     "stranger": "This server shows another identity than before. Did you reinstall it?",
     "strangerNo": "No",
     "strangerSure": "The relay signs in to it with your key and gives it your provider keys. Only do this if you reinstalled it yourself.",
-    "strangerTitle": "Trust the new {name}?",
-    "strangerTrust": "Trust it",
     "strangerWords": "If not, something may stand between the relay and your server: do not go on. This is the fingerprint it shows now. On the server, ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub prints its own.",
     "strangerYes": "Yes, it is mine"
   },
@@ -89,7 +86,6 @@
     "approve": "Open the router and approve this code. The rest happens by itself.",
     "badCode": "The router sent something that is no code. Try again, or use one of its API keys under \"Another address\".",
     "badPage": "The router names no page to approve on. Try again, or use one of its API keys under \"Another address\".",
-    "cancel": "Cancel",
     "change": "Change",
     "check": "Check and save",
     "connect": "Sign in",
@@ -108,8 +104,6 @@
     "noKey": "no key",
     "none": "No provider yet. A task needs one.",
     "open": "Open {host}",
-    "remove": "Remove",
-    "removeTitle": "Remove {name}?",
     "removeWords": "Its key is deleted from the relay and from your servers. Tasks that use it stop at their next step.",
     "routerExample": "https://router.example.com",
     "routerHint": "One address for many models, with a sign-in of its own.",
@@ -135,13 +129,10 @@
     "linkExample": "https://lol.developerz.ai/deck#/join/…",
     "linkHint": "Or its address: then you are asked for its password.",
     "linkWrong": "This is no link of a relay. It looks like https://lol.developerz.ai/deck#/join/relay.example.com~password.",
-    "menu": "More for {name}",
-    "name": "Name",
     "none": "No relay yet.",
     "own": "Run this on a Linux server that is always on. One that lol will work on is fine.",
     "ownThen": "After about two minutes it prints a link. Open it, or paste it here. If somebody else runs a relay for you, ask them for its link.",
     "rename": "Rename",
-    "save": "Save",
     "state": {
       "connecting": "connecting",
       "lost": "no connection",
@@ -150,7 +141,6 @@
     }
   },
   "server": {
-    "add": "Add server",
     "addMany": "Add {count} servers",
     "another": "Add another server",
     "byBrought": "My key is there",
@@ -160,10 +150,8 @@
     "byOwn": "My own key",
     "byPassword": "Password",
     "down": "Move down",
-    "edit": "Name and limit",
     "exists": "On your list already: {names}",
     "how": "How the relay signs in",
-    "label": "Servers",
     "labelExample": "root@203.0.113.7\nubuntu@box-1.example.com:2222",
     "labelHint": "One per line. A piece of your ssh config works too.",
     "menu": "More for {name}",
@@ -184,7 +172,6 @@
     "look": "This device",
     "providers": "Providers and model",
     "relays": "Relays and servers",
-    "title": "Settings",
     "which": "On relay"
   },
   "step": {
@@ -192,7 +179,6 @@
     "provider": "AI provider",
     "providerIs": "Who runs the models. The relay checks the key at once and gives it to your servers.",
     "relay": "Relay",
-    "servers": "Servers",
     "serversIs": "Where lol works. The relay installs what is missing and shows each step."
   },
   "title": "Set up lol"

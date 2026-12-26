@@ -21,6 +21,7 @@ import { Fleet } from './fleet/fleet';
 import { BottomBar } from './nav/bottom-bar';
 import { CloseQuestion } from './nav/close-question';
 import { CloserContext, createCloser } from './nav/closer';
+import { LinkSheet } from './nav/link-sheet';
 import { type Nav, NavContext, useNav } from './nav/nav';
 import { COMING, createOpener, OpenerContext } from './nav/new-terminal';
 import type { SettingsSection } from './nav/place';
@@ -54,7 +55,6 @@ const Join = part(() => import('./setup/join'), 'Join');
 const AddBox = part(() => import('./setup/add-box'), 'AddBox');
 const Switcher = part(() => import('./nav/switcher'), 'Switcher');
 const KeySheet = part(() => import('./nav/key-sheet'), 'KeySheet');
-const LinkSheet = part(() => import('./nav/link-sheet'), 'LinkSheet');
 
 setOver(() => import('./parts/over'));
 

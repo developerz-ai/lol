@@ -74,12 +74,12 @@ export function KeyBar(props: KeyBarProps): JSX.Element {
     return `${styles.word} ${props.sticky === 'once' ? styles.once : styles.locked}`;
   };
   return (
-    <div class={styles.bar} role="toolbar" aria-label={t('term.keys.label')}>
+    <div class={styles.bar} role="toolbar" aria-label={t('deck.keys.title')}>
       <Key label={t('term.keys.esc')} class={styles.word} onPress={() => props.onKey('esc')}>
         {t('term.keys.escShort')}
       </Key>
       <Key label={t('term.keys.tab')} class={styles.word} onPress={() => props.onKey('tab')}>
-        {t('term.keys.tabShort')}
+        {t('term.keys.tab')}
       </Key>
       <Key
         label={t('term.keys.ctrl')}
