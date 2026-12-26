@@ -51,8 +51,8 @@ export interface Other {
   readonly name: string;
   readonly path: string;
   readonly cmd: string;
-  /** Unix seconds. */
-  readonly created: number;
+  /** When it began, in ms: tmux tells the second, the rest is its number there. */
+  readonly began: number;
 }
 
 export type Seen =
@@ -147,7 +147,7 @@ const readOther = (value: unknown): readonly Other[] => {
           name,
           path: short(raw.path, MAX_PATH) ?? '',
           cmd: short(raw.cmd, NAME) ?? '',
-          created: number(raw.created),
+          began: number(raw.began),
         },
       ];
 };

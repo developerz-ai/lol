@@ -54,7 +54,7 @@ others() {
       [[ $line != @others ]] || return
     done < <(
       timeout 2 tmux -u list-sessions \
-        -F $'@x\t#{session_created}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null
+        -F $'@x\t#{session_created} #{session_id}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null
       (($? == 124)) || echo @others
     )
   else

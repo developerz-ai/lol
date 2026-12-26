@@ -15,10 +15,10 @@ test("one of the user's own tmux is closed, and off the list though an older loo
   await sessions.end(id, began);
   expect(sessions.list().map(({ goal }) => goal)).toEqual(["it's my work"]);
   expect(await box.sshd.shell(`tmux list-sessions -F '#{session_name}'`)).toBe("it's my work\n");
-  const other = { path: '/', cmd: 'bash', created: began / 1000 };
+  const other = { path: '/', cmd: 'bash' };
   const both = [
-    { ...other, name: "it's" },
-    { ...other, name: "it's my work" },
+    { ...other, name: "it's", began },
+    { ...other, name: "it's my work", began: work?.startedAt ?? 0 },
   ];
   sessions.hear({ t: 'others', list: both });
   expect(sessions.list()).toHaveLength(1);
@@ -30,6 +30,7 @@ test("one of the user's own tmux is closed, and off the list though an older loo
   await expect(sessions.end(id, began)).rejects.toThrow('not there any more');
   // The last one takes the tmux server with it: then none is there, which is no failure either.
   await box.sshd.shell('tmux kill-server');
+  sessions.hear({ t: 'others', list: both.slice(1) });
   await sessions.end(work?.id ?? '', work?.startedAt);
   expect(sessions.list()).toEqual([]);
 });
@@ -43,23 +44,24 @@ test('another one that took the name since is left alone, before the next look a
   const [id, began] = [work()?.id ?? '', work()?.startedAt ?? 0];
   // Whoever does not say which one is meant ends none: a page that only left it, for one.
   await expect(sessions.end(id)).rejects.toThrow('left alone');
-  // tmux counts in seconds.
-  await box.sshd.shell(`tmux kill-session -t =work
-    until [ "$(date +%s)" -gt ${began / 1000} ]; do sleep 0.02; done
-    tmux new-session -d -s work`);
+  await box.sshd.shell('tmux kill-session -t =work; tmux new-session -d -s work');
   const other = { name: 'work', path: '/', cmd: 'bash' };
-  sessions.hear({ t: 'others', list: [{ ...other, created: began / 1000 }] });
+  sessions.hear({ t: 'others', list: [{ ...other, began }] });
   await sessions.end(id, began);
   expect(await names()).toBe('keep\nwork\n');
   // It has the name, but it is not the one that was closed: the next look shows it.
-  const created = Number(
-    await box.sshd.shell(`tmux display-message -p -t =work: '#{session_created}'`),
-  );
-  sessions.hear({ t: 'others', list: [{ ...other, created }] });
-  expect(work()).toMatchObject({ id, startedAt: created * 1000 });
+  const seen = (await box.again()).list().find(({ goal }) => goal === 'work');
+  const now = seen?.startedAt ?? 0;
+  sessions.hear({ t: 'others', list: [{ ...other, began: now }] });
+  expect(work()).toMatchObject({ id, startedAt: now });
   await expect(sessions.end(id, began)).rejects.toThrow('left alone');
   expect(await names()).toBe('keep\nwork\n');
-  await sessions.end(id, created * 1000);
+  // tmux counts in seconds: one that began in the same second had another number.
+  sessions.hear({ t: 'others', list: [{ ...other, began: now - 1 }] });
+  await sessions.end(id, now - 1);
+  expect(await names()).toBe('keep\nwork\n');
+  sessions.hear({ t: 'others', list: [{ ...other, began: now }] });
+  await sessions.end(id, now);
   expect(await names()).toBe('keep\n');
 });
 
@@ -75,8 +77,8 @@ test.each([
   await box.sshd.shell('tmux new-session -d -s work');
   const sessions = await box.again();
   const [work] = sessions.list();
-  // Only when it is asked for the numbers: the looks go on as before.
-  const stub = `case "$*" in *session_id*) ${does} ;; esac\nexec /usr/bin/tmux "$@"`;
+  // Only for the question of the close: the looks go on as before.
+  const stub = `case "$*" in *"_id} #{session_created}"*) ${does} ;; esac\nexec /usr/bin/tmux "$@"`;
   await box.sshd.write('bin/tmux', `#!/bin/sh\n${stub}\n`, 0o755);
   await expect(sessions.end(work?.id ?? '', work?.startedAt)).rejects.toThrow(says);
   expect(sessions.list()).toEqual(work === undefined ? [] : [work]);

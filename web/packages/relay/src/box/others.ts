@@ -10,8 +10,8 @@ export interface OthersEnv {
   home(): string;
   changed(session: Session): void;
   gone(id: string): void;
-  /** Ends the one that has this name there since `created`, and no other. */
-  end(name: string, created: number): Promise<unknown>;
+  /** Ends the one with this name that began then, and no other. */
+  end(name: string, began: number): Promise<unknown>;
 }
 
 const GONE = () => refuse('not_found', 'This tmux session is not there any more.');
@@ -39,7 +39,7 @@ export class Others {
 
   hear(told: readonly Other[]): void {
     this.#told = true;
-    const isEnded = ({ name, created }: Other): boolean => this.#ended.get(name) === created;
+    const isEnded = ({ name, began }: Other): boolean => this.#ended.get(name) === began;
     const stale = new Set(told.filter(isEnded).map(({ name }) => name));
     for (const name of this.#ended.keys()) if (!stale.has(name)) this.#ended.delete(name);
     this.#keep(told.filter((other) => !isEnded(other)));
@@ -61,12 +61,12 @@ export class Others {
   async end(name: string, startedAt: number | undefined): Promise<void> {
     const other = this.#list.find((each) => each.name === name);
     if (other === undefined) throw GONE();
-    if (this.#view(other).startedAt !== startedAt) {
+    if (other.began !== startedAt) {
       throw refuse('not_ours', 'Another terminal has this name by now. It was left alone.');
     }
-    await this.#env.end(name, other.created);
-    this.#ended.set(name, other.created);
-    this.#keep(this.#list.filter((each) => each.name !== name || each.created !== other.created));
+    await this.#env.end(name, other.began);
+    this.#ended.set(name, other.began);
+    this.#keep(this.#list.filter((each) => each.name !== name || each.began !== other.began));
   }
 
   #has(name: string): boolean {

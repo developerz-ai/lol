@@ -16,7 +16,10 @@ function whole(n) { return sprintf("%.0f", n) }
   split($0, x, "\t")
   # The folder is last: it may have a tab in its name.
   path = substr($0, length(x[1] x[2] x[3] x[4]) + 5)
-  others = others (others == "" ? "" : ",") "{\"created\":" (x[2] + 0) ",\"name\":" text(x[3]) \
+  # tmux tells the second it began; its number is the rest, so that two of one second differ.
+  split(x[2], at, " [$]")
+  others = others (others == "" ? "" : ",") "{\"began\":" whole(at[1] * 1000 + at[2] % 1000) \
+    ",\"name\":" text(x[3]) \
     ",\"path\":" text(path) ",\"cmd\":" text(x[4]) "}"
   next
 }

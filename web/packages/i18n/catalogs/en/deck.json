@@ -10,7 +10,7 @@
     "memoryPlain": "Memory almost full",
     "oom": "{name} was ended {time} ago: the server was out of memory",
     "oomOwn": "{name} was ended {time} ago: it reached its own memory limit",
-    "oomPlain": "A program was ended: out of memory"
+    "oomPlain": "A program was ended {time} ago: out of memory"
   },
   "back": "Back",
   "box": {

@@ -15,16 +15,20 @@ t() { timeout 5 tmux -u -L lol "$@"; }
 SILENT='tmux on the server does not answer.'
 
 # Asks the user's own tmux: `said` is its last line, `code` how that went, empty when it never told,
-# and `one` the number of the session that $was names, as `<created> <name>`.
+# and `one` the number of the session that $was names, as `<when it began> <name>`: in the probe's
+# milliseconds, the second and then its number, as two of one second would be the same otherwise.
 theirs() {
   local line
   said='' code=''
   while IFS= read -r -t 6 line; do
-    case $line in
-      =*) code=${line#=} ;;
-      '$'*) [[ ${line#* } != "$was" ]] || one=${line%% *} ;;
-      *) said=$line ;;
-    esac
+    if [[ $line =~ ^\$([0-9]+)\ ([0-9]+)\ (.*)$ ]]; then
+      line="$((BASH_REMATCH[2] * 1000 + BASH_REMATCH[1] % 1000)) ${BASH_REMATCH[3]}"
+      [[ $line != "$was" ]] || one="\$${BASH_REMATCH[1]}"
+    elif [[ $line == =* ]]; then
+      code=${line#=}
+    else
+      said=$line
+    fi
   done < <(
     timeout 5 tmux -u "$@" 2>&1 </dev/null 9>&-
     echo "=$?"
@@ -174,7 +178,7 @@ resume) # id lol-session by-itself limit
   [[ ! -e $d/queued ]] || echo queued
   [[ ! -e $d/last ]] || cat "$d/last" >&2
   ;;
-end-other) # name created: the session of the user's own tmux that has this name since then
+end-other) # name began: the session of the user's own tmux that has this name since then
   one='' was="$3 $2"
   theirs list-sessions -F '#{session_id} #{session_created} #{session_name}'
   # By its number, which tmux gives to no other: the name may be another one's a moment later.

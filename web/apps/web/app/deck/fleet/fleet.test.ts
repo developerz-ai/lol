@@ -176,7 +176,7 @@ describeStage('fleet', (it) => {
       care: { alerts: [{ kind: 'oom', level: 'warn', value: '', at }] },
     });
     await it.settle();
-    expect(main()).toContain('A program was ended: out of memory');
+    expect(main()).toContain('A program was ended 40s ago: out of memory');
   });
 
   test('a full server says that the next task waits', async () => {

@@ -90,7 +90,7 @@ export class Sessions {
       home: () => this.#home,
       changed: (session) => this.#tellOnce(session),
       gone: (id) => void (this.#told.delete(id) && env.gone(id)),
-      end: (name, created) => this.#script('end-other', name, String(created)),
+      end: (name, began) => this.#script('end-other', name, String(began)),
     });
     this.talk = new Talk({
       find: (id) => this.#find(id),

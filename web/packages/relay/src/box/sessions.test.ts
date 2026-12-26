@@ -452,7 +452,7 @@ test('all a server says of its sessions is counted, and let go with them', () =>
     changed: () => undefined,
     gone: () => undefined,
   });
-  const other = { name: 'work', path: '/srv', cmd: 'vim', created: 1 };
+  const other = { name: 'work', path: '/srv', cmd: 'vim', began: 1000 };
   expect(sessions.hear({ t: 'others', list: [other] }, 4000)).toBe(true);
   expect(sessions.hear({ t: 'others', list: [] }, 100)).toBe(true);
   expect(bytes).toBe(100);

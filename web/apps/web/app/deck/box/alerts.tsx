@@ -16,6 +16,13 @@ const left = (
 ): number | undefined =>
   meter === undefined || meter.total === 0 ? undefined : meter.total - meter.used;
 
+/** Without a name nobody knows why either. */
+const OOM = {
+  bad: 'deck.alert.oom',
+  warn: 'deck.alert.oomOwn',
+  plain: 'deck.alert.oomPlain',
+} as const;
+
 const alertWords = (
   t: DeckTranslator,
   alert: Alert,
@@ -39,9 +46,7 @@ const alertWords = (
     case 'load':
       return t('deck.alert.load', { load: decimal(t.locale, Number(alert.value)) });
     case 'oom':
-      // Without a name nobody knows why either.
-      if (alert.value === '') return t('deck.alert.oomPlain');
-      return t(alert.level === 'bad' ? 'deck.alert.oom' : 'deck.alert.oomOwn', {
+      return t(OOM[alert.value === '' ? 'plain' : alert.level], {
         name: String(alert.value),
         time: duration(t.locale, (now - alert.at) / 1000),
       });
