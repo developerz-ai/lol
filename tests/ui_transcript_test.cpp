@@ -63,7 +63,7 @@ struct Run {
 
 TEST_CASE("ui transcript: a scripted run matches the 10-ui layout, at ≤ 10 Hz", "[ui]") {
     Run run;
-    REQUIRE(run.screen.open(1));
+    REQUIRE(run.screen.open());
     run.view =
         RunView{.goal = "/goal MCP + web search",
                 .models = {"opus", "glm"},

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <format>
 #include <optional>
 #include <string>
@@ -404,43 +405,39 @@ TEST_CASE("ui terminal: exit() restores the terminal too", "[ui][pty]") {
     CHECK(echo_on(child.terminal()));
 }
 
-TEST_CASE("ui terminal: cursor position report, and its timeout", "[ui][pty]") {
-    test::PtyChild child{24, 80, [] {
-                             auto raw = RawMode::enter(STDIN_FILENO);
-                             if (!raw) {
-                                 return 90;
-                             }
-                             FdSink out{STDOUT_FILENO};
-                             const auto now = [] { return std::chrono::steady_clock::now(); };
-                             if (!ask_cursor(out)) {
-                                 return 92;
-                             }
-                             const auto row = cursor_row(STDIN_FILENO, now() + 5s);
-                             const auto none = cursor_row(STDIN_FILENO, now() + 50ms);
-                             if (!row || row->typed != "xRab" || !none || none->row) {
-                                 return 91;
-                             }
-                             return static_cast<int>(row->row.value_or(93));
-                         }};
+TEST_CASE("ui terminal: a window that changed its size and changed it back is counted",
+          "[ui][pty]") {
+    // The kernel tells a program of both; two that come together may count as one.
+    test::PtyChild child{
+        24, 80, [] {
+            const auto until = [](const auto& done) {
+                const auto deadline = std::chrono::steady_clock::now() + 10s;
+                while (!done() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(1ms);
+                }
+            };
+            FdSink out{STDOUT_FILENO};
+            {
+                const auto guard = TerminalGuard::install(STDIN_FILENO);
+                if (!guard || out.resizes() != 0 || !out.write("ready")) {
+                    return 90;
+                }
+                until([&] { return out.resizes() > 0 && out.size() == Size{24, 80}; });
+                if (out.resizes() == 0 || !out.write("counted")) {
+                    return 91;
+                }
+            }
+            struct sigaction now{};
+            ::sigaction(SIGWINCH, nullptr, &now);
+            return now.sa_handler == SIG_DFL ? 0 : 92; // as it was before the guard
+        }};
     REQUIRE(child.ok());
-    REQUIRE(child.wait_for("\x1b[6n"));
-    child.type("xR\x1b[7;12Rab"); // what is typed around the report, even an `R`, is kept
-    CHECK(child.wait_exit() == 7);
-    const auto size = terminal_size(child.terminal());
-    REQUIRE(size.has_value());
-    CHECK(size.value_or(Size{}).cols == 80);
-}
-
-TEST_CASE("ui terminal: a cursor report that is there counts past the deadline", "[ui]") {
-    const Pipe p;
-    const auto past = std::chrono::steady_clock::now() - 1s;
-    REQUIRE(::write(p.w, "hi", 2) == 2);
-    const auto none = cursor_row(p.r, past);
-    REQUIRE(none.has_value());
-    CHECK_FALSE(none.value_or(CursorAnswer{}).row.has_value());
-    CHECK(none.value_or(CursorAnswer{}).typed == "hi"); // no answer, and nothing lost
-    REQUIRE(::write(p.w, "\x1b[7;1R", 6) == 6);
-    CHECK(cursor_row(p.r, past).value_or(CursorAnswer{}).row == 7U);
+    REQUIRE(child.wait_for("ready"));
+    CHECK(terminal_size(child.terminal()) == Size{24, 80});
+    child.resize(20, 80);
+    child.resize(24, 80);
+    CHECK(child.wait_for("counted"));
+    CHECK(child.wait_exit() == 0);
 }
 
 TEST_CASE("ui terminal: quiet mode drops the echo and keeps Ctrl-C", "[ui]") {

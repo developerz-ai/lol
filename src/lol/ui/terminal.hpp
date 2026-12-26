@@ -42,7 +42,9 @@ public:
 
     [[nodiscard]] std::optional<Size> size() const override { return terminal_size(fd_); }
 
-    [[nodiscard]] std::size_t taken() const override; // as the TerminalGuard counts it
+    // As the TerminalGuard counts them.
+    [[nodiscard]] std::size_t taken() const override;
+    [[nodiscard]] std::size_t resizes() const override;
 
 private:
     // How much of `bytes` was taken before nothing was for `patience_ms` (-1: waits for all).
@@ -91,6 +93,7 @@ private:
 // own mode, until `fg`. The guard then puts lol's mode back and counts it (FdSink::taken), for the
 // Screen to draw anew. Woken without the terminal (`bg`) lol stops again: it would draw over the
 // shell's lines, and its keys would go to two programs.
+// It counts how often the window's size was said to change, too (FdSink::resizes).
 // One guard per process; a second one fails with
 // Code::busy. `fd` is the terminal's input, whose mode it keeps; the reset bytes go to `out` (`fd`
 // when -1): with `lol </dev/tty` stdin is read-only.
@@ -150,21 +153,8 @@ private:
     std::vector<std::pair<int, int>> restore_; // fd, the flags it had
 };
 
-// Asks the terminal where the cursor is (DSR 6). Needs a RawMode, or it echoes its answer.
-[[nodiscard]] std::expected<void, Error> ask_cursor(Sink& out);
-
 // Has the terminal put marks around a paste (bracketed paste); the TerminalGuard ends that.
 [[nodiscard]] std::expected<void, Error> mark_pastes(Sink& out);
-
-struct CursorAnswer {
-    std::optional<std::size_t> row; // 1-based; nullopt when no answer came in time
-    std::string typed;              // what else came in meanwhile: the user's, a few KB at most
-};
-
-// What it answered on `in`, waiting for it until `deadline` at most: some terminals never answer.
-// One that came in time is taken even past the deadline.
-[[nodiscard]] std::expected<CursorAnswer, Error>
-cursor_row(int in, std::chrono::steady_clock::time_point deadline);
 
 // Waits up to `timeout` for input on `fd` and decodes what arrived; empty on timeout. A paste is
 // read to its end. `typed` counts as read already, and is taken.
