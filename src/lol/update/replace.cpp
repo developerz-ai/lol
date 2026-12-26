@@ -233,10 +233,17 @@ StagedBinary::~StagedBinary() {
 
 std::expected<void, Error> StagedBinary::commit(const fs::path& target, const FileId& replaces) {
     // From the look to the rename the file there is nobody else's: of two updates one looks when
-    // the other is through, and finds another file. On a file system without locks only the look is
-    // left. Closed, `old` gives the lock back.
-    const os::Fd old{::open(target.c_str(), O_RDONLY | O_CLOEXEC)};
-    while (old && ::flock(old.get(), LOCK_EX) != 0 && errno == EINTR) {
+    // the other is through, and finds another file. The lock is on the file, or on its folder where
+    // one may run it and not read it; closed, `held` gives it back. On a file system without locks
+    // only the look is left: an update in a home on NFS must not fail for that.
+    os::Fd held{::open(target.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (!held && errno == EACCES) {
+        held = os::Fd{::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    }
+    if (!held) {
+        return std::unexpected(io_error("cannot open", target, errno));
+    }
+    while (::flock(held.get(), LOCK_EX) != 0 && errno == EINTR) {
     }
     const auto there = file_at(target);
     if (!there) {

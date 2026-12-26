@@ -370,13 +370,24 @@ TEST_CASE("of two updates that end at once the second looks when the first is th
     const TempDir dir;
     const auto exe = dir.path() / "lol";
     test::write_file(exe, "0.1.0", 0755);
-    const auto began_with = file_at(exe).value();
+    auto began_with = file_at(exe).value();
     auto slow = StagedBinary::write(dir.path(), "0.2.0").value();
+    // Either is enough for an update, and so for its lock.
+    auto locked = exe;
+    SECTION("in a folder that nobody can list") {
+        std::filesystem::permissions(dir.path(), std::filesystem::perms{0300});
+    }
+    SECTION("of a file that one can run and not read") {
+        if (::geteuid() == 0) {
+            SKIP("root can read it");
+        }
+        std::filesystem::permissions(exe, std::filesystem::perms{0111});
+        began_with = file_at(exe).value();
+        locked = dir.path();
+    }
     // The quicker one is between its look and its rename.
-    const int held = ::open(exe.c_str(), O_RDONLY | O_CLOEXEC);
+    const int held = ::open(locked.c_str(), O_RDONLY | O_CLOEXEC);
     REQUIRE(::flock(held, LOCK_EX) == 0);
-    // Nobody can list the folder: that is enough for an update, and so for its lock.
-    std::filesystem::permissions(dir.path(), std::filesystem::perms{0300});
     auto ended = std::async(std::launch::async, [&] { return slow.commit(exe, began_with); });
     CHECK(ended.wait_for(std::chrono::milliseconds{200}) == std::future_status::timeout);
     test::write_file(dir.path() / "other", "0.3.0", 0755);
