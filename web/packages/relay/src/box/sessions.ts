@@ -3,6 +3,7 @@
 import type { Session, SessionState } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
 import { Tally } from './bounds';
+import { Fate } from './fate';
 import { absolute, folderIn, nameLike, newId, newMeta } from './new-session';
 import { Others } from './others';
 import type { Notes, StartSession } from './port';
@@ -15,7 +16,7 @@ import confText from './scripts/tmux.conf' with { type: 'text' };
 import { quote } from './ssh/command';
 import type { Ran, RunOptions } from './ssh/line';
 import { failed, inputLine, Talk } from './talk';
-import { markOf, OOM_WORDS, otherName, viewOf } from './view';
+import { markOf, otherName, viewOf } from './view';
 import { Waiting } from './waiting';
 
 const script = `run_text=${quote((into + runText).trimEnd())}
@@ -24,8 +25,6 @@ ${common}${into}${sessionScript}`;
 
 /** A run that died longer ago than this is not taken up by itself any more. */
 const FRESH_MS = 7 * 24 * 60 * 60_000;
-/** A session that ends this soon after the kernel killed something for memory died of that. */
-const OOM_MS = 2 * 60_000;
 const MAX_TRIES = 3;
 /** On one box, open ones. Whoever has more closes some first. */
 const MAX_SESSIONS = 200;
@@ -75,8 +74,7 @@ export class Sessions {
   readonly #reviving = new Set<string>();
   /** Could not be started again: a person has to look. */
   readonly #givenUp = new Set<string>();
-  #bootedAt = 0;
-  #oom = { at: Number.NEGATIVE_INFINITY, words: '' };
+  readonly #fate = new Fate();
   #filling = false;
   /** What is typed to the lols. */
   readonly talk: Talk;
@@ -162,13 +160,12 @@ export class Sessions {
         this.#home = what.home;
         return;
       case 'vitals':
-        // The clock of the box, to the second: two readings of it differ by a little.
-        this.#bootedAt = Date.now() - what.up * 1000;
+        this.#fate.up(what.up);
         for (const seen of this.#seen.values()) this.#revive(seen);
         this.fill(); // what could not begin, on a full disk for one, may by now
         return;
       case 'oom':
-        this.#oom = { at: Date.now(), words: OOM_WORDS[`${what.capped}`] };
+        this.#fate.oom(what.capped);
         return;
       case 'others':
         this.#others.hear(what.list);
@@ -273,18 +270,10 @@ export class Sessions {
     if (this.#told.delete(`${box}.${id}`)) this.#env.gone(`${box}.${id}`);
   }
 
-  /** Why its process went, in a sentence. */
-  #cause(seen: SeenSession): string {
-    const last = seen.state === null ? seen.meta.created : seen.state.changed_at * 1000;
-    if (last < this.#bootedAt) return 'The server was restarted.';
-    if (Date.now() - this.#oom.at < OOM_MS) return this.#oom.words;
-    return 'lol was cut off in the middle of its work.';
-  }
-
   /** lol that died with work left goes on by itself. */
   #revive(seen: SeenSession): void {
     const { state, meta, id } = seen;
-    if (!this.#complete || this.#bootedAt === 0 || seen.live || seen.queued || seen.bye) return;
+    if (!this.#complete || !this.#fate.known || seen.live || seen.queued || seen.bye) return;
     if (meta.kind !== 'lol' || this.#reviving.has(id) || this.#ending.has(id)) return;
     if (this.#givenUp.has(id)) return;
     // Killed before it had said anything, but with something to do.
@@ -293,18 +282,21 @@ export class Sessions {
     const since = state === null ? meta.created : state.changed_at * 1000;
     if (Date.now() - since > FRESH_MS) return;
     if (seen.tries >= MAX_TRIES) {
-      this.#note(id, `${this.#cause(seen)} It went on by itself ${MAX_TRIES} times before.`);
+      this.#note(id, `${this.#fate.cause(seen)} It went on by itself ${MAX_TRIES} times before.`);
       return;
     }
     this.#reviving.add(id);
-    this.#note(id, `${this.#cause(seen)} It goes on by itself.`);
+    this.#note(id, `${this.#fate.cause(seen)} It goes on by itself.`);
     void this.#script('resume', id, state?.session ?? '', 'yes', String(this.#env.limit()))
       .catch((error: unknown) => {
         const why = problemIn(error);
         this.#reviving.delete(id);
         if (why?.code === 'offline') return; // the next connection looks at it again
         this.#givenUp.add(id);
-        this.#note(id, `${this.#cause(seen)} It could not go on: ${why?.message ?? 'no answer'}`);
+        this.#note(
+          id,
+          `${this.#fate.cause(seen)} It could not go on: ${why?.message ?? 'no answer'}`,
+        );
       })
       .finally(() => this.#env.poke());
   }

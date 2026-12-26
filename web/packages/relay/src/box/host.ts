@@ -11,7 +11,7 @@ import type {
   Vitals,
 } from '@web/protocol';
 import { problemIn, refuse } from '../problem';
-import { distrust, trust } from './authorized';
+import { distrust, STILL_REFUSED, trust } from './authorized';
 import { once, type Share, shareOf } from './bounds';
 import { Keeper } from './care';
 import { earlier } from './events';
@@ -226,16 +226,7 @@ export class Host implements BoxHost {
 
   #leave(why: Problem, refused: boolean): void {
     this.#over();
-    const told =
-      this.#trusted && why.code === 'refused_key'
-        ? (problemIn(
-            refuse(
-              'refused_key',
-              'Your key was added there, but the server still refuses it.',
-              'Look for PubkeyAuthentication and AuthorizedKeysFile in its sshd settings.',
-            ),
-          ) ?? why)
-        : why;
+    const told = this.#trusted && why.code === 'refused_key' ? STILL_REFUSED : why;
     this.#become(refused ? 'refused' : 'offline', 'failed', told);
   }
 
