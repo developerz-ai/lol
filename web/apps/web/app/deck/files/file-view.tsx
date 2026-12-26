@@ -53,8 +53,10 @@ export function FileView(props: {
   };
   /** `instead`: of this draft, which goes once the text of the server is here. */
   const read = async (instead?: Draft): Promise<void> => {
+    setBusy(true); // one save at a time, also of a window that is closed by now
     await savedBefore(box, path);
     if (closed) return;
+    setBusy(false);
     setDraft(draftOf(box, path));
     setWhy(undefined);
     try {
@@ -73,7 +75,9 @@ export function FileView(props: {
     const from = draft() ?? known();
     if (from === undefined || from.ends === null) return;
     setIsSaved(false);
-    keep(next === known()?.text ? undefined : { text: next, stamp: from.stamp, ends: from.ends });
+    // While one is on its way nobody knows what the server will have.
+    const isBack = next === known()?.text && !busy();
+    keep(isBack ? undefined : { text: next, stamp: from.stamp, ends: from.ends });
   };
   const write = async (mine: Draft): Promise<void> => {
     try {

@@ -252,7 +252,11 @@ describeStage('shells', (it) => {
     await it.until(() => text() !== null);
     await it.type('dialog textarea', 'one\n2\n');
     const answer = Promise.withResolvers<void>();
-    it.stage().answer('files.write', async ({ text: next }) => {
+    const saves = it.asked('files.write').length;
+    it.stage().answer('files.write', async ({ text: next, stamp }) => {
+      if (stamp !== `of ${kept}`) {
+        throw it.stage().refuse({ code: 'changed', message: 'The file has changed meanwhile.' });
+      }
       await answer.promise;
       kept = next;
       return { stamp: `of ${kept}` };
@@ -260,6 +264,8 @@ describeStage('shells', (it) => {
     await it.press('Save');
     await again('src/a.ts');
     await it.type('dialog textarea', 'one\n2\n3\n');
+    await it.key('dialog textarea', 's', { ctrlKey: true });
+    expect(it.asked('files.write').length - saves).toBe(1); // it waits for the one before
     answer.resolve();
     await it.until(() => it.asked('files.read').length > 1);
     await it.settle();
@@ -267,6 +273,39 @@ describeStage('shells', (it) => {
     await it.press('Save');
     await it.until(() => it.text('dialog').includes('Saved'));
     expect(kept).toBe('one\r\n2\r\n3\r\n');
+  });
+
+  test('typed back while a save is on its way, that is what stands there', async () => {
+    await open();
+    await it.press('src/a.ts');
+    await it.until(() => text() !== null);
+    await it.type('dialog textarea', 'one\n2\n');
+    const answer = Promise.withResolvers<void>();
+    it.stage().answer('files.write', async ({ text: next }) => {
+      await answer.promise;
+      kept = next;
+      return { stamp: `of ${kept}` };
+    });
+    await it.press('Save');
+    await it.type('dialog textarea', 'one\ntwo\n');
+    answer.resolve();
+    await it.until(() => it.text('dialog').includes('Not saved') && kept === 'one\r\n2\r\n');
+    await it.settle();
+    expect(text()?.value).toBe('one\ntwo\n');
+    await it.press('Save');
+    await it.until(() => it.text('dialog').includes('Saved'));
+    expect(kept).toBe('one\r\ntwo\r\n');
+  });
+
+  test('a git that gives up is told over the tree, which is there all the same', async () => {
+    await it.until(() => it.stage().deck.session('home/9') !== undefined);
+    serve();
+    it.stage().answer('files.changed', () => {
+      throw it.stage().refuse({ code: 'box_failed', message: 'git could not say it.' });
+    });
+    await it.press('Files');
+    await it.until(() => it.text('dialog').includes('README.md'));
+    expect(it.text('dialog')).toMatch(/Changed.*git could not say it\..*README\.md/);
   });
 
   test('what cannot be read says why, and one with two kinds of ends cannot be written', async () => {

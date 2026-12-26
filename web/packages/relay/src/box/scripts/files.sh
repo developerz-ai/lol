@@ -38,8 +38,9 @@ case $1 in
     head -c "$4" >"$part" || exit 1
     [[ $(stat -c %s "$part") == "$4" ]] || { echo 'It was cut off on its way.' >&2; exit 1; }
     new=$(stamp "$part")
-    # Two of these at once: the second one sees what the first has written.
-    { exec 9<"$dir" && flock -w 10 9; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
+    # Two of these at once: the second one sees what the first has written, in this folder or to this
+    # file by another of its names.
+    { exec 9<"$dir" 8<"$to" && flock -w 10 9 && flock -w 10 8; } || { echo 'Another save there takes too long.' >&2 && exit 1; }
     now=$(stamp "$to")
     # The answer to this very save was lost on its way.
     [[ $now == "$new" ]] && { printf %s "$new"; exit 0; }

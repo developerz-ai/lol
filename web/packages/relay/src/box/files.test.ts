@@ -202,12 +202,22 @@ test('a git that gives up is told as that, and never as a folder without changes
   expect((await at.run(['changed', at.dir])).code).toBe(1);
 });
 
-test('a file with two names stays one, and one that grows while it is read is refused', async () => {
-  await using at = await here(`printf old >a && ln a b
-    printf '#!/bin/sh\\nexec /usr/bin/head "$@"\\n' >bin/head && chmod 755 bin/head
-    head -c 10000 /dev/zero | tr '\\\\0' a >log`);
-  expect((await at.write('a', 'new', await at.stampOf('a'))).code).toBe(0);
-  expect(await Bun.file(join(at.dir, 'b')).text()).toBe('new');
+test('a file with two names stays one, and of two saves by both names one is refused', async () => {
+  await using at = await here('mkdir x y && printf old >x/a && ln x/a y/b');
+  for (let round = 0; round < 10; round += 1) {
+    const from = await at.stampOf('x/a');
+    const saves = ['x/a', 'y/b'].map(
+      async (name) => (await at.write(name, name + round, from)).code,
+    );
+    expect((await Promise.all(saves)).toSorted((a, b) => a - b)).toEqual([0, 11]);
+    expect(await at.stampOf('y/b')).toBe(await at.stampOf('x/a'));
+  }
+});
+
+test('one that grows while it is read is read up to the limit, and refused', async () => {
+  // It has room when it is looked at, and gets longer as the reading begins.
+  await using at = await here(`head -c 9000 /dev/zero | tr '\\\\0' a >log
+    printf '#!/bin/sh\\nprintf %%02000d 0 >>log\\nexec /usr/bin/head "$@"\\n' >bin/head && chmod 755 bin/head`);
   expect((await at.run(['read', join(at.dir, 'log'), '9999'])).code).toBe(6);
 });
 

@@ -3,13 +3,15 @@
 
 import type { JSX } from '@solidjs/web';
 import { iconCornerLeftUp } from '@ultimat3/ui/icons/corner-left-up';
-import type { ChangedFiles } from '@web/protocol';
+import type { ChangedFiles, Problem } from '@web/protocol';
 import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
 import { IconButton } from '../parts/button';
 import { PathText } from '../parts/path-text';
 import { Sheet } from '../parts/sheet';
 import { useT } from '../parts/text';
+import { Trouble } from '../parts/trouble';
 import { useDeck } from '../store/context';
+import { problemOf } from '../store/error';
 import type { DeckId } from '../store/types';
 import { draftOf, unsavedOn } from './drafts';
 import { FileView } from './file-view';
@@ -43,20 +45,30 @@ export function FilesWindow(props: {
   const [dir, setDir] = createSignal(untrack(() => props.dir));
   const [open, setOpen] = createSignal<string>();
   const [changed, setChanged] = createSignal<ChangedFiles>({ files: [], more: false });
+  const [why, setWhy] = createSignal<Problem>();
   const rows = createMemo(() => rowsOf(box, changed()));
   const look = (): void => {
-    // Not a word when it fails: the tree says what is wrong with the server.
-    deck
-      .call(box, 'files.changed', { box, dir: untrack(dir) })
-      .then(setChanged, () => setChanged((was) => ({ ...was })));
+    // Of a server that is away the tree says it.
+    deck.call(box, 'files.changed', { box, dir: untrack(dir) }).then(
+      (found) => {
+        setChanged(found);
+        setWhy(undefined);
+      },
+      (error) => {
+        setChanged((was) => ({ ...was })); // what is unsaved is looked at anew
+        const problem = problemOf(error);
+        setWhy(problem.code === 'box_failed' ? problem : undefined);
+      },
+    );
   };
   onSettled(look);
   return (
     <Sheet wide title={t('deck.files.title')} onClose={props.onClose}>
       <div class={styles.window} data-open={open() === undefined ? undefined : 'true'}>
         <nav class={styles.side} aria-label={t('deck.files.title')}>
-          <Show when={rows().length > 0}>
+          <Show when={rows().length > 0 || why() !== undefined}>
             <h3 class={styles.group}>{t('deck.files.changedTitle')}</h3>
+            <Show when={why()}>{(problem) => <Trouble inline problem={problem()} />}</Show>
             <ul class={styles.rows}>
               <For each={rows()}>
                 {(file) => (
