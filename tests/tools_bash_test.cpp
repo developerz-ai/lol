@@ -563,6 +563,8 @@ TEST_CASE("background returns a task id and a reminder wakes the agent on exit",
     auto r = h.call(bash_tool(), args);
     CHECK_FALSE(r.is_error);
     CHECK(r.content.starts_with("task bg_1 started"));
+    // One that was not told wrote a second command that waits for the first, and sat in it.
+    CHECK(r.content.contains("end your turn, it wakes you"));
     CHECK(wakes == 0);
     REQUIRE(gate.say("\n"));
     REQUIRE(lol::test::run_until(h.io, [&] { return wakes > 0; }));

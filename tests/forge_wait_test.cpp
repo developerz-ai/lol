@@ -53,7 +53,8 @@ TEST_CASE("pr wait returns a task id and wakes once when the verdict leaves pend
     const auto r = w.h.call(lol::tools::forge::pr_tool(), {{"action", "wait"}, {"pr", 12}});
     REQUIRE_FALSE(r.is_error);
     CHECK(r.content.starts_with("task bg_"));
-    CHECK(r.content.find("never poll") != std::string::npos);
+    // One that was only told not to poll wrote a program that waits, and sat in it.
+    CHECK(r.content.ends_with("or end your turn: it wakes you. Never poll."));
     REQUIRE(run_until(w.h.io, [&] { return w.gh.state().live_waits() == 0; }));
     const auto got = w.h.agent.reminders->drain();
     REQUIRE(got.size() == 1);
